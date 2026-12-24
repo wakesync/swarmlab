@@ -32,11 +32,12 @@ import math
 import os
 import re
 import shlex
+import stat
 import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -50,14 +51,16 @@ from swarmlab.adapters import oss_ticket_pack as oss
 from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_symlinks_in_path
 from swarmlab.harness.live_agent import wire_prompt_token_upper_bound
 from swarmlab.harness.reasoning import parse_message
-from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights, read_rows
+from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights
 from swarmlab.rlvr.gym_eval import STUDENT, canonical, digest
 
 ROOT = Path(__file__).resolve().parents[1]
 Row = dict[str, Any]
 Split = Literal["train", "held_out"]
-# Status, lower-case headers, body.
-Reply = tuple[int, dict[str, str], bytes]
+# Every header as received. Folding them into a dict would hide conflicting duplicates.
+Headers = Sequence[tuple[str, str]]
+# Status, headers, body.
+Reply = tuple[int, Headers, bytes]
 Transport = Callable[[str, dict[str, str], bytes, float], Reply]
 CountTokens = Callable[[str], int]
 
@@ -211,8 +214,19 @@ def check_teacher(teacher: str, route: str) -> None:
         raise ValueError(f"refusing closed or frontier route {route!r}")
 
 
-def checked_provenance(obj: Row, headers: Mapping[str, str], teacher: str) -> Row:
+def _router_headers(headers: Headers) -> dict[str, str]:
+    """Return the router's own headers by lower-case name, refusing conflicting duplicates."""
+    found: dict[str, str] = {}
+    for raw_name, value in headers:
+        name = raw_name.lower()
+        if name.startswith("x-swarmlab-") and found.setdefault(name, value) != value:
+            raise ProvenanceError("conflicting duplicate x-swarmlab header")
+    return found
+
+
+def checked_provenance(obj: Row, raw_headers: Headers, teacher: str) -> Row:
     """Return router provenance, or refuse a reply that is not the requested open teacher."""
+    headers = _router_headers(raw_headers)
     raw: object = obj.get("swarmlab_meta")
     if not isinstance(raw, dict):
         raise ProvenanceError("reply has no swarmlab_meta")
@@ -233,7 +247,10 @@ def checked_provenance(obj: Row, headers: Mapping[str, str], teacher: str) -> Ro
         raise ProvenanceError(f"served_model {served!r} is not verified open_weight_oss")
     if _open_pair(served, teacher) is not DataRightsLane.GREEN:
         raise ProvenanceError(f"served_model {served!r} is not the requested teacher")
-    request_id: object = headers.get("x-swarmlab-request-id", obj.get("id"))
+    body_id: object = obj.get("id")
+    request_id: object = headers.get("x-swarmlab-request-id", body_id)
+    if body_id is not None and body_id != request_id:
+        raise ProvenanceError("request ID differs between header and body")
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
         raise ProvenanceError("no router-minted request ID, so the row could never be attested")
     fields["request_id"] = request_id
@@ -309,12 +326,17 @@ def _harness_id(task: GymTask) -> str:
 def build_row(
     task: GymTask,
     sample: int,
-    episode_id: str,
+    root_attempt_id: str,
+    attempt_id: str,
     obj: Row,
     provenance: Row,
     count_tokens: CountTokens | None,
 ) -> tuple[Row, str | None]:
-    """Return the row and, when it is not usable for training, the reason."""
+    """Return the row and, when it is not usable for training, the reason.
+
+    ``root_attempt_id`` names the task and sample. ``attempt_id`` names the one HTTP call
+    that produced the text, so events of earlier lost calls never match this row.
+    """
     usage = _usage(obj)
     row: Row = {
         **provenance,
@@ -323,9 +345,10 @@ def build_row(
         "problem_family": task.problem_id,
         "repo_id": task.problem_id,
         "harness_id": _harness_id(task),
-        "root_attempt_id": episode_id,
-        "attempt_id": episode_id,
-        "episode_id": episode_id,
+        "root_attempt_id": root_attempt_id,
+        "attempt_id": attempt_id,
+        # Witness receipts bind attempt_id and require episode_id to be the same.
+        "episode_id": attempt_id,
         "sample": sample,
         "split": task.split,
         "never_train": task.split != "train",
@@ -424,10 +447,37 @@ def call_cost(obj: Row, rates: Rates, reserved: int) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _append(path: Path, row: Row) -> None:
-    """Append one line durably. A failed write leaves no partial line behind."""
+# Everything a sweep reads or writes in one output directory.
+_STATE_FILES = (
+    ".lock",
+    "manifest.json",
+    "manifest.json.tmp",
+    "journal.jsonl",
+    "rejected.jsonl",
+    "corpus/attempts.jsonl",
+)
+
+
+def _open(path: Path, flags: int) -> int:
+    """Open a state file. Links could redirect writes or join the train and held-out trees."""
+    refuse_symlinks_in_path(path.absolute())
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"refusing linked or special file: {path}")
+    return fd
+
+
+def _real_directory(path: Path) -> None:
+    refuse_symlinks_in_path(path.absolute())
+    os.close(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+
+
+def _append(path: Path, row: Row) -> bytes:
+    """Append one line durably and return it. A failed write leaves no partial line behind."""
     data = (canonical(row) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = _open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     try:
         size = os.fstat(fd).st_size
         if os.write(fd, data) != len(data):
@@ -436,22 +486,62 @@ def _append(path: Path, row: Row) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+    return data
 
 
-def _load(path: Path) -> list[Row]:
-    """Read JSONL, first dropping a final line that a crash cut short."""
-    if not path.exists():
-        return []
-    data = path.read_bytes()
-    keep = data.rfind(b"\n") + 1
-    if keep != len(data):
-        os.truncate(path, keep)
-    return read_rows(path)
+def _unique(pairs: list[tuple[str, Any]]) -> Row:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def _object(data: bytes, path: Path) -> Row:
+    value: object = json.loads(data, object_pairs_hook=_unique)
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    return cast(Row, value)
+
+
+def _load(path: Path, committed: tuple[int, str] | None = None) -> tuple[list[Row], bytes]:
+    """Read JSONL rows and their bytes, dropping a final line that a crash cut short.
+
+    ``committed`` is the row count and SHA-256 from the last manifest. A crash may leave newer
+    rows after those, but the committed bytes must be unchanged. Nothing is written otherwise.
+    """
+    try:
+        fd = _open(path, os.O_RDWR)
+    except FileNotFoundError:
+        fd = None
+    try:
+        data = b""
+        if fd is not None:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read()
+        whole = data[: data.rfind(b"\n") + 1]
+        lines = whole.splitlines(keepends=True)
+        if committed is not None:
+            count, sha256 = committed
+            if len(lines) < count:
+                raise ValueError(f"{path} is missing rows its manifest counts")
+            if hashlib.sha256(b"".join(lines[:count])).hexdigest() != sha256:
+                raise ValueError(f"{path} does not match its manifest digest")
+        rows = [_object(line, path) for line in lines]
+        if fd is not None and len(whole) != len(data):
+            os.ftruncate(fd, len(whole))
+            os.fsync(fd)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return rows, whole
 
 
 def _replace(path: Path, row: Row) -> None:
+    refuse_symlinks_in_path(path.absolute())
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf8") as stream:
+    refuse_symlinks_in_path(temporary.absolute())
+    temporary.unlink(missing_ok=True)
+    fd = _open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    with os.fdopen(fd, "w", encoding="utf8") as stream:
         stream.write(json.dumps(row, indent=2, sort_keys=True, allow_nan=False) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
@@ -468,11 +558,15 @@ class Lane:
         self.run_id: str | None = None
         self.attempts: list[Row] = []
         self.rejected: list[Row] = []
+        # Digest of the attempts this process loaded or wrote, never of whatever is on disk.
+        self.attempts_hash = hashlib.sha256()
 
     def open(self, stack: ExitStack) -> None:
-        refuse_symlinks_in_path(self.root.absolute())
+        for name in _STATE_FILES:
+            refuse_symlinks_in_path((self.root / name).absolute())
         self.root.mkdir(parents=True, exist_ok=True)
-        lock = stack.enter_context((self.root / ".lock").open("a"))
+        lock = _open(self.root / ".lock", os.O_RDWR | os.O_CREAT)
+        stack.callback(os.close, lock)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -482,31 +576,51 @@ class Lane:
             if any(p.name not in (".lock", "manifest.json.tmp") for p in self.root.iterdir()):
                 raise ValueError(f"{self.root} has files but no manifest")
             return
-        manifest = cast(Row, json.loads(path.read_text()))
+        with os.fdopen(_open(path, os.O_RDONLY), "rb") as stream:
+            manifest = _object(stream.read(), path)
         if manifest.get("kind") != KIND or manifest.get("split") != self.split:
             raise ValueError(f"{path} belongs to another split or tool")
         if manifest.get("config") != self.config:
             raise ValueError(f"{self.root} was started with other settings, use a new directory")
         self.run_id = cast(str, manifest["run_id"])
-        self.attempts, self.rejected = _load(self.attempts_path), _load(self.rejected_path)
-        for row in self.attempts:
-            if (
-                classify_data_rights(row) is not DataRightsLane.GREEN
-                or row.get("split") != self.split
-                or row.get("never_train") is not (self.split != "train")
-                or row.get("witness_verified") is not False
-            ):
-                raise ValueError(f"{self.attempts_path} holds a row this sweep cannot have written")
+        count, sha256 = manifest["attempts"], manifest["attempts_sha256"]
+        if type(count) is not int or count < 0 or not isinstance(sha256, str):
+            raise ValueError(f"{path} is corrupt")
+        self.attempts, data = _load(self.attempts_path, (count, sha256))
+        self.attempts_hash.update(data)
+        self.rejected, _ = _load(self.rejected_path)
+        for source, rows in (
+            (self.attempts_path, self.attempts),
+            (self.rejected_path, self.rejected),
+        ):
+            if not all(map(self._could_have_written, rows)):
+                raise ValueError(f"{source} holds a row this sweep cannot have written")
+
+    def _could_have_written(self, row: Row) -> bool:
+        served, request_id = row.get("served_model"), row.get("request_id")
+        return (
+            classify_data_rights(row) is DataRightsLane.GREEN
+            and isinstance(served, str)
+            and _open_pair(served, self.config["teacher"]) is DataRightsLane.GREEN
+            and isinstance(request_id, str)
+            and _REQUEST_ID.fullmatch(request_id) is not None
+            and isinstance(row.get("root_attempt_id"), str)
+            and isinstance(row.get("attempt_id"), str)
+            and row.get("episode_id") == row["attempt_id"]
+            and row.get("split") == self.split
+            and row.get("never_train") is (self.split != "train")
+            and row.get("witness_verified") is False
+        )
 
     def done(self) -> set[str]:
-        ids = [cast(str, row["episode_id"]) for row in self.attempts + self.rejected]
+        ids = [cast(str, row["root_attempt_id"]) for row in self.attempts + self.rejected]
         if len(set(ids)) != len(ids):
             raise ValueError(f"duplicate episode in {self.root}")
         return set(ids)
 
     def add(self, row: Row, reason: str | None) -> None:
         if reason is None:
-            _append(self.attempts_path, row)
+            self.attempts_hash.update(_append(self.attempts_path, row))
             self.attempts.append(row)
         else:
             row["rejection_reason"] = reason
@@ -514,8 +628,6 @@ class Lane:
             self.rejected.append(row)
 
     def write_manifest(self, status: str, totals: Row) -> None:
-        self.attempts_path.parent.mkdir(exist_ok=True)
-        blob = self.attempts_path.read_bytes() if self.attempts_path.exists() else b""
         _replace(
             self.root / "manifest.json",
             dict(
@@ -526,12 +638,17 @@ class Lane:
                 config=self.config,
                 status=status,
                 attempts=len(self.attempts),
-                attempts_sha256=hashlib.sha256(blob).hexdigest(),
+                attempts_sha256=self.attempts_hash.hexdigest(),
                 rejected=len(self.rejected),
                 witness_verified=0,
                 **totals,
             ),
         )
+        # After the manifest, because a directory with files but no manifest is refused.
+        corpus = self.attempts_path.parent
+        refuse_symlinks_in_path(corpus.absolute())
+        corpus.mkdir(exist_ok=True)
+        _real_directory(corpus)
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +702,9 @@ class Settings:
             harness_id=HARNESS_ID,
             max_tokens=self.max_tokens,
             temperature=self.temperature,
+            # Stored spend was priced at these rates, so changing them would bend the cap.
+            prompt_usd_per_mtok=self.rates.prompt,
+            completion_usd_per_mtok=self.rates.completion,
             student_tokenizer_sha256=hashlib.sha256(tokenizer).hexdigest() if tokenizer else None,
             prompts={task.problem_id: digest(task.prompt) for task in tasks},
         )
@@ -596,6 +716,7 @@ class Episode:
     sample: int
 
     def id(self, run_id: str) -> str:
+        """Stable across retries and resumes. Stored as root_attempt_id."""
         return "l2-" + digest(canonical([run_id, self.task.problem_id, self.sample]))[:32]
 
 
@@ -607,6 +728,15 @@ def episodes(settings: Settings, lanes: dict[Split, list[GymTask]]) -> list[Epis
         for sample in range(settings.samples)
         for task in tasks
     ]
+
+
+@dataclass(frozen=True)
+class Call:
+    """One reserved HTTP call. The router logs ``attempt_id``, so no two calls share one."""
+
+    number: int
+    attempt_id: str
+    reserved: int
 
 
 class Sweep:
@@ -634,14 +764,23 @@ class Sweep:
             self.stop = self.stop or reason
             self.lock.notify_all()
 
-    def _reserve(self, episode: str, split: Split, amount: int) -> int | None:
-        """Journal the worst-case cost before the call. Return a call number, or None to stop."""
+    def _reserve(self, episode: str, split: Split, amount: int) -> Call | None:
+        """Journal the worst-case cost before the call. Return the call, or None to stop."""
         with self.lock:
             while self.stop is None:
                 if self.spent + self.held + amount <= self.settings.budget:
-                    call = self.calls
-                    entry = dict(event="reserve", call=call, episode_id=episode, split=split)
-                    _append(self.journal, {**entry, "nano_usd": amount})
+                    call = Call(self.calls, "l2-" + uuid.uuid4().hex, amount)
+                    _append(
+                        self.journal,
+                        dict(
+                            event="reserve",
+                            call=call.number,
+                            root_attempt_id=episode,
+                            attempt_id=call.attempt_id,
+                            split=split,
+                            nano_usd=amount,
+                        ),
+                    )
                     self.calls += 1
                     self.held += amount
                     self.started.add(episode)
@@ -653,42 +792,79 @@ class Sweep:
                 self.lock.wait()
             return None
 
-    def _settle(self, call: int, reserved: int, cost: int, outcome: str) -> None:
+    def _settle(self, call: Call, cost: int, outcome: str, row: Row | None = None) -> None:
+        entry: Row = dict(event="settle", call=call.number, nano_usd=cost, outcome=outcome)
+        if row is not None:
+            entry["row_sha256"] = digest(canonical(row))
         with self.lock:
-            self.held -= reserved
+            self.held -= call.reserved
             self.spent += cost
             self.lock.notify_all()
-            _append(self.journal, dict(event="settle", call=call, nano_usd=cost, outcome=outcome))
+            _append(self.journal, entry)
+
+    def _read_journal(self) -> tuple[dict[int, Row], dict[int, Row]]:
+        """Return reservations and settlements by call number, or refuse the whole journal."""
+        reserved: dict[int, Row] = {}
+        settled: dict[int, Row] = {}
+        attempt_ids: set[str] = set()
+        for entry in _load(self.journal)[0]:
+            event, call, amount = (entry.get(key) for key in ("event", "call", "nano_usd"))
+            if event not in ("reserve", "settle"):
+                raise ValueError("corrupt journal: unknown event")
+            if type(call) is not int or call < 0 or type(amount) is not int or amount < 0:
+                raise ValueError("corrupt journal: invalid call or amount")
+            if event == "reserve":
+                root, attempt = entry.get("root_attempt_id"), entry.get("attempt_id")
+                if not isinstance(root, str) or not isinstance(attempt, str):
+                    raise ValueError("corrupt journal: invalid attempt")
+                if call in reserved or attempt in attempt_ids:
+                    raise ValueError("corrupt journal: duplicate reservation")
+                reserved[call] = entry
+                attempt_ids.add(attempt)
+            elif call not in reserved:
+                raise ValueError("corrupt journal: settlement without reservation")
+            elif call in settled:
+                raise ValueError("corrupt journal: duplicate settlement")
+            else:
+                settled[call] = entry
+        return reserved, settled
 
     def _restore(self) -> set[str]:
         """Rebuild spend and progress. A call that never settled counts at its full reservation."""
+        reserved, settled = self._read_journal()
+        by_attempt = {cast(str, entry["attempt_id"]): entry for entry in reserved.values()}
         done: set[str] = set()
-        for lane in self.lanes.values():
+        stored: set[int] = set()
+        for split, lane in self.lanes.items():
             done |= lane.done()
-            for row in lane.attempts + lane.rejected:
-                self.request_ids.add(cast(str, row["request_id"]))
-        reserved: dict[int, Row] = {}
-        recorded: set[str] = set()
-        for entry in _load(self.journal):
-            call, amount = entry["call"], entry["nano_usd"]
-            if type(call) is not int or type(amount) is not int or amount < 0:
-                raise ValueError("corrupt journal")
-            if entry["event"] == "reserve":
-                if call in reserved:
-                    raise ValueError("corrupt journal")
-                reserved[call] = entry
-                self.spent += amount
-                self.started.add(cast(str, entry["episode_id"]))
-                self.calls = max(self.calls, call + 1)
-            else:
-                start = reserved[call]
-                self.spent += amount - cast(int, start["nano_usd"])
-                if entry["outcome"] in ("attempt", "rejected") and start["split"] in self.lanes:
-                    recorded.add(cast(str, start["episode_id"]))
-        if not done <= self.started:
-            raise ValueError("journal does not cover every stored row")
-        if not recorded <= done:
-            raise ValueError("journal names finished episodes whose rows are missing")
+            rows = [("attempt", row) for row in lane.attempts]
+            rows += [("rejected", row) for row in lane.rejected]
+            for outcome, row in rows:
+                request_id = cast(str, row["request_id"])
+                if request_id in self.request_ids:
+                    raise ValueError("stored rows share a request ID")
+                self.request_ids.add(request_id)
+                start = by_attempt.get(cast(str, row["attempt_id"]))
+                if start is None or (start["root_attempt_id"], start.get("split")) != (
+                    row["root_attempt_id"],
+                    split,
+                ):
+                    raise ValueError("journal does not cover every stored row")
+                # The call has no settlement if the process died right after storing the row.
+                end = settled.get(start["call"])
+                if end is not None and (end.get("outcome"), end.get("row_sha256")) != (
+                    outcome,
+                    digest(canonical(row)),
+                ):
+                    raise ValueError("stored row does not match the journal")
+                stored.add(start["call"])
+        for call, end in settled.items():
+            finished = end.get("outcome") in ("attempt", "rejected")
+            if finished and reserved[call].get("split") in self.lanes and call not in stored:
+                raise ValueError("journal names finished episodes whose rows are missing")
+        self.spent = sum(settled.get(call, start)["nano_usd"] for call, start in reserved.items())
+        self.started = {cast(str, start["root_attempt_id"]) for start in reserved.values()}
+        self.calls = max(reserved, default=-1) + 1
         return done
 
     def _pending(self, planned: list[Episode], done: set[str]) -> list[Episode]:
@@ -705,17 +881,17 @@ class Sweep:
             pending.append(episode)
         return pending
 
-    def _finish(self, episode: Episode, key: str, call: int, reserved: int, reply: Reply) -> bool:
+    def _finish(self, episode: Episode, key: str, call: Call, reply: Reply) -> bool:
         """Store a 200 reply. Return False if it was not a usable response at all."""
         try:
             parsed: object = json.loads(reply[2])
         except (ValueError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
-            self._settle(call, reserved, reserved, "invalid response")
+            self._settle(call, call.reserved, "invalid response")
             return False
         obj = cast(Row, parsed)
-        cost = call_cost(obj, self.settings.rates, reserved)
+        cost = call_cost(obj, self.settings.rates, call.reserved)
         try:
             provenance = checked_provenance(obj, reply[1], self.settings.teacher)
             with self.lock:
@@ -724,54 +900,60 @@ class Sweep:
                 self.request_ids.add(provenance["request_id"])
         except ProvenanceError as exc:
             # Never store the text. A misrouted reply means every later call is suspect.
-            self._settle(call, reserved, cost, f"refused: {exc}")
+            self._settle(call, cost, f"refused: {exc}")
             self.halt(f"refused reply: {exc}")
             return True
         row, reason = build_row(
-            episode.task, episode.sample, key, obj, provenance, self.count_tokens
+            episode.task,
+            episode.sample,
+            key,
+            call.attempt_id,
+            obj,
+            provenance,
+            self.count_tokens,
         )
         if classify_data_rights(row) is not DataRightsLane.GREEN:
-            self._settle(call, reserved, cost, "refused: row is not GREEN")
+            self._settle(call, cost, "refused: row is not GREEN")
             self.halt("refused reply: row is not GREEN")
             return True
         with self.lock:
             self.lanes[episode.task.split].add(row, reason)
-        self._settle(call, reserved, cost, "attempt" if reason is None else "rejected")
+        self._settle(call, cost, "attempt" if reason is None else "rejected", row)
         return True
 
     def _run(self, episode: Episode) -> None:
         key = episode.id(self.run_id)
         body = self.settings.body(episode.task)
         reserved = self.settings.reservation(episode.task)
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.token}",
-            "X-Swarmlab-Attempt-Id": key,
-            "X-Swarmlab-Episode-Id": key,
-        }
         for attempt in range(self.settings.retries + 1):
             if attempt:
                 time.sleep(min(20.0, 2.0**attempt))
             call = self._reserve(key, episode.task.split, reserved)
             if call is None:
                 return
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.token}",
+                "X-Swarmlab-Attempt-Id": call.attempt_id,
+                "X-Swarmlab-Episode-Id": call.attempt_id,
+            }
             try:
                 reply = self.transport(self.url, headers, body, self.settings.timeout_s)
             except ConnectionRefusedError:
-                self._settle(call, reserved, 0, "connection refused")
+                self._settle(call, 0, "connection refused")
                 continue
             except (OSError, http.client.HTTPException) as exc:
                 # The upstream may have billed a reply that was lost.
-                self._settle(call, reserved, reserved, type(exc).__name__)
+                self._settle(call, reserved, type(exc).__name__)
                 continue
             status = reply[0]
             if status == 200:
-                if self._finish(episode, key, call, reserved, reply):
+                if self._finish(episode, key, call, reply):
                     self.failed_in_a_row = 0
                     return
                 continue
             unbilled = 400 <= status < 500 and status != 408
-            self._settle(call, reserved, 0 if unbilled else reserved, f"HTTP {status}")
+            self._settle(call, 0 if unbilled else reserved, f"HTTP {status}")
             if unbilled and status != 429:
                 self.halt(f"router refused the request: HTTP {status}")
                 return
@@ -812,6 +994,7 @@ class Sweep:
                     raise ValueError("held-out directory belongs to another run")
                 lane.run_id = self.run_id
             done = self._restore()
+            earlier_calls = self.calls
             planned = episodes(self.settings, tasks)
             pending = self._pending(planned, done)
             for lane in self.lanes.values():
@@ -832,7 +1015,8 @@ class Sweep:
         return dict(
             run_id=self.run_id,
             planned=len(planned),
-            attempted_now=len(pending),
+            # HTTP calls made by this invocation, retries included.
+            attempted_now=self.calls - earlier_calls,
             failed=self.failed,
             attempts={split: len(lane.attempts) for split, lane in self.lanes.items()},
             rejected={split: len(lane.rejected) for split, lane in self.lanes.items()},
@@ -852,13 +1036,22 @@ def http_transport(url: str, headers: dict[str, str], body: bytes, timeout_s: fl
         data = response.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
             raise http.client.HTTPException("response too large")
-        return response.status, {k.lower(): v for k, v in response.getheaders()}, data
+        return response.status, response.getheaders(), data
     finally:
         connection.close()
 
 
 def completions_url(raw: str) -> str:
-    parts = urlsplit(raw.rstrip("/"))
+    # urlsplit silently drops some control characters, so check the text as given.
+    if not raw.isascii() or not raw.isprintable() or " " in raw or "\\" in raw:
+        raise ValueError("--router-url must not hold spaces, control characters or backslashes")
+    try:
+        parts = urlsplit(raw.rstrip("/"))
+        port = parts.port
+    except ValueError:
+        raise ValueError("--router-url is malformed or has an invalid port") from None
+    if port == 0:
+        raise ValueError("--router-url must not use port 0")
     local = parts.scheme == "http" and parts.hostname in ("127.0.0.1", "::1", "localhost")
     if not parts.hostname or not (local or parts.scheme == "https"):
         raise ValueError("--router-url must use HTTPS or loopback HTTP")

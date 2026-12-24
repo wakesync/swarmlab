@@ -1,6 +1,7 @@
 """Offline tests for the Loop 2 Gym sweep. The router is always a fake."""
 
 import difflib
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -116,7 +117,7 @@ class Router:
                 episode_id=headers["X-Swarmlab-Episode-Id"],
             )
         )
-        return status or 200, sent, json.dumps(reply).encode()
+        return status or 200, list(sent.items()), json.dumps(reply).encode()
 
 
 def _args(out: Path, *extra: str, budget: str = "5", episodes: str = "100") -> list[str]:
@@ -133,6 +134,22 @@ def _rows(out: Path) -> list[Row]:
 
 def _manifest(out: Path) -> Row:
     return json.loads((out / "manifest.json").read_text())
+
+
+def _reseal(out: Path) -> None:
+    """Make the manifest digest match edited rows, so that only later checks can object."""
+    data = (out / "corpus/attempts.jsonl").read_bytes()
+    manifest = _manifest(out)
+    manifest.update(attempts=data.count(b"\n"), attempts_sha256=hashlib.sha256(data).hexdigest())
+    (out / "manifest.json").write_text(json.dumps(manifest))
+
+
+def _write_rows(path: Path, rows: list[Row]) -> None:
+    path.write_text("".join(s.canonical(row) + "\n" for row in rows))
+
+
+def _reject_all(_number: int, reply: Row, _headers: dict[str, str]) -> None:
+    reply["choices"][0]["message"]["content"] = "no patch"
 
 
 def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
@@ -284,7 +301,7 @@ def test_rows_pass_distill_and_stay_split(tmp_path: Path) -> None:
         assert row["problem_id"].startswith(row["pack_id"] + ":")
         assert row["witness_verified"] is False
         assert row["token_count"] is None
-        assert row["root_attempt_id"] == row["attempt_id"] == row["episode_id"]
+        assert row["attempt_id"] == row["episode_id"] != row["root_attempt_id"]
         user, assistant = row["messages"]
         assert (user["role"], assistant["role"]) == ("user", "assistant")
         assert assistant["reasoning_content"]
@@ -426,6 +443,7 @@ def test_resume_refuses_an_edited_witness_label(
     assert s.main(_args(tmp_path), Router()) == 0
     path = tmp_path / "corpus/attempts.jsonl"
     path.write_text(path.read_text().replace('"witness_verified":false', '"witness_verified":true'))
+    _reseal(tmp_path)
     assert "cannot have written" in _refused(_args(tmp_path), capsys)
 
 
@@ -558,3 +576,317 @@ def test_router_url_is_checked(url: str) -> None:
 def test_router_url_forms() -> None:
     for url in (URL, URL + "/", URL + "/v1", URL + "/v1/chat/completions"):
         assert s.completions_url(url) == URL + "/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        *(f"https://router.example/a{c}b" for c in " \t\r\n\0\x1f\x7f\x85\u2003\\"),
+        " https://router.example",
+        "https://router.example\n",
+        "https://router.example:0",
+        "https://router.example:65536",
+        "https://router.example:-1",
+        "https://router.example:port",
+        "https://[::1",
+    ],
+)
+def test_malformed_router_url_is_refused_before_any_write(
+    url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "--router-url" in _refused([*_args(tmp_path / "out"), "--router-url", url], capsys)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("duplicate settle", "duplicate settlement"),
+        ("orphan settle", "settlement without reservation"),
+        ("unknown event", "unknown event"),
+        ("missing event", "unknown event"),
+        ("duplicate reserve", "duplicate reservation"),
+        ("reused attempt", "duplicate reservation"),
+    ],
+)
+def test_resume_refuses_a_corrupt_journal(
+    fault: str, reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert s.main(_args(tmp_path, episodes="1"), Router()) == 0
+    journal, manifest = tmp_path / "journal.jsonl", (tmp_path / "manifest.json").read_bytes()
+    reserve, settle = d.read_rows(journal)
+    extra = {
+        "duplicate settle": settle,
+        "orphan settle": {**settle, "call": 7},
+        "unknown event": {**settle, "event": "refund"},
+        "missing event": {k: v for k, v in settle.items() if k != "event"},
+        "duplicate reserve": reserve,
+        "reused attempt": {**reserve, "call": 7},
+    }[fault]
+    _write_rows(journal, [reserve, settle, extra])
+    assert reason in _refused(_args(tmp_path), capsys)
+    assert (tmp_path / "manifest.json").read_bytes() == manifest
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_retry_after_a_lost_200_can_still_be_attested(crash: bool, tmp_path: Path) -> None:
+    router = Router()
+    owners: list[str] = []
+
+    def lossy(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Any:
+        owners.append(headers["X-Swarmlab-Attempt-Id"])
+        reply = router(url, headers, body, timeout)
+        if len(owners) == 1:
+            # The router has logged its 200, but the client never sees it.
+            raise KeyboardInterrupt if crash else http.client.RemoteDisconnected("lost")
+        return reply
+
+    argv = _args(tmp_path, "--concurrency", "1", episodes="1")
+    if crash:
+        with pytest.raises(KeyboardInterrupt):
+            s.main(argv, lossy)
+    assert s.main(argv, lossy) == 0
+    assert len(set(owners)) == len(router.events) == 2
+    assert [event["http"] for event in router.events] == [200, 200]
+    assert len({event["request_id"] for event in router.events}) == 2
+    (row,) = _rows(tmp_path)
+    assert row["attempt_id"] == row["episode_id"] == owners[1]
+    reservations = [r for r in d.read_rows(tmp_path / "journal.jsonl") if r["event"] == "reserve"]
+    assert {r["root_attempt_id"] for r in reservations} == {row["root_attempt_id"]}
+    (enriched,) = d.enrich_provenance_from_router_events([row], router.events)
+    assert enriched["provider_model_verified"] is True
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_held_out_corpus_cannot_link_into_the_train_corpus(
+    resume: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, held = tmp_path / "out", tmp_path / "held"
+    argv = _args(out, "--include-held-out", "--held-out-out-dir", str(held))
+    if resume:
+        assert s.main(argv, Router()) == 0
+        (held / "corpus").rename(tmp_path / "moved")
+    else:
+        assert s.main(_args(out), Router()) == 0
+        held.mkdir()
+    before = (out / "corpus/attempts.jsonl").read_bytes()
+    (held / "corpus").symlink_to(out / "corpus", target_is_directory=True)
+    assert "symlink" in _refused(argv, capsys)
+    assert (out / "corpus/attempts.jsonl").read_bytes() == before
+
+
+@pytest.mark.parametrize("name", s._STATE_FILES)
+@pytest.mark.parametrize("exists", [False, True])
+def test_fresh_run_never_writes_through_a_symlink(
+    name: str, exists: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, victim = tmp_path / "out", tmp_path / "victim"
+    (out / name).parent.mkdir(parents=True)
+    if exists:
+        victim.write_text("precious")
+    (out / name).symlink_to(victim)
+    assert "symlink" in _refused(_args(out), capsys)
+    assert victim.exists() is exists
+    assert not exists or victim.read_text() == "precious"
+
+
+@pytest.mark.parametrize("name", ["journal.jsonl", "rejected.jsonl", "corpus/attempts.jsonl"])
+def test_resume_never_truncates_through_a_link(
+    name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, victim = tmp_path / "out", tmp_path / "victim"
+    assert s.main(_args(out, episodes="1"), Router()) == 0
+    victim.write_text("no newline, so tail repair would empty this")
+    before = victim.read_bytes()
+    (out / name).unlink(missing_ok=True)
+    (out / name).symlink_to(victim)
+    assert "symlink" in _refused(_args(out), capsys)
+    # The loader must refuse by itself as well, for links made after the startup check.
+    with pytest.raises(ValueError, match="symlink"):
+        s._load(out / name)
+    (out / name).unlink()
+    (out / name).hardlink_to(victim)
+    assert "linked" in _refused(_args(out), capsys)
+    assert victim.read_bytes() == before
+
+
+def test_stale_manifest_temporary_file_is_replaced(tmp_path: Path) -> None:
+    (tmp_path / "manifest.json.tmp").write_text("cut sho")
+    assert s.main(_args(tmp_path, episodes="1"), Router()) == 0
+    assert _manifest(tmp_path)["status"] == "done"
+    assert not (tmp_path / "manifest.json.tmp").exists()
+
+
+@pytest.mark.parametrize("flag", ["--prompt-usd-per-mtok", "--completion-usd-per-mtok"])
+def test_resume_refuses_changed_prices(
+    flag: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert s.main(_args(tmp_path, episodes="1"), Router()) == 0
+    config = _manifest(tmp_path)["config"]
+    assert (config["prompt_usd_per_mtok"], config["completion_usd_per_mtok"]) == (1.0, 4.0)
+    assert "other settings" in _refused(_args(tmp_path, flag, "0.5"), capsys)
+
+
+def test_resume_refuses_corpus_bytes_that_differ_from_the_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert s.main(_args(tmp_path, episodes="2"), Router()) == 0
+    path, manifest = tmp_path / "corpus/attempts.jsonl", tmp_path / "manifest.json"
+    sealed = manifest.read_bytes()
+    tampered = path.read_bytes().replace(b"plan 1", b"plan X") + b'{"torn":'
+    path.write_bytes(tampered)
+    assert "manifest digest" in _refused(_args(tmp_path), capsys)
+    # Refusing must leave the evidence alone.
+    assert path.read_bytes() == tampered
+    assert manifest.read_bytes() == sealed
+
+
+def test_resume_accepts_rows_newer_than_the_manifest_unless_edited(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = _args(tmp_path, "--concurrency", "1", episodes="2")
+    assert s.main(_args(tmp_path, episodes="1"), Router()) == 0
+    older = (tmp_path / "manifest.json").read_bytes()
+    router = Router()
+    router.requests = [{}]
+    assert s.main(argv, router) == 0
+    # The process died after the second row and before the next manifest write.
+    (tmp_path / "manifest.json").write_bytes(older)
+    path = tmp_path / "corpus/attempts.jsonl"
+    good = path.read_bytes()
+    path.write_bytes(good.replace(b"plan 2", b"plan X"))
+    assert "does not match the journal" in _refused(argv, capsys)
+    path.write_bytes(good)
+    again = Router()
+    assert s.main(argv, again) == 0
+    assert not again.requests
+    assert path.read_bytes() == good
+    assert _manifest(tmp_path)["attempts"] == 2
+    assert _manifest(tmp_path)["attempts_sha256"] == hashlib.sha256(good).hexdigest()
+
+
+def test_attempted_now_counts_calls_of_this_invocation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def attempted() -> int:
+        return json.loads(capsys.readouterr().out)["attempted_now"]
+
+    router = Router()
+    assert s.main(_args(tmp_path / "a", budget="0.001"), router) == 3
+    assert attempted() == len(router.requests) == 0
+    router = Router(lambda number, _reply, _headers: 503 if number == 1 else None)
+    assert s.main(_args(tmp_path / "b", episodes="1"), router) == 0
+    assert attempted() == len(router.requests) == 2
+    router = Router()
+    router.requests = [{}] * 2
+    assert s.main(_args(tmp_path / "b", episodes="2"), router) == 0
+    assert attempted() == 1
+
+
+def test_request_id_must_agree_between_header_and_body(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def edit(_number: int, _reply: Row, headers: dict[str, str]) -> None:
+        headers["x-swarmlab-request-id"] = "swr-other"
+
+    assert s.main(_args(tmp_path, "--concurrency", "1"), Router(edit)) == 1
+    assert "request ID differs" in json.loads(capsys.readouterr().out)["stop_reason"]
+    assert not _rows(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "good", "bad"),
+    [
+        ("Served-Model", TEACHER, "claude-opus-5-6"),
+        ("Request-Id", "swr-1", "swr-2"),
+        ("Future-Field", "a", "b"),
+    ],
+)
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_conflicting_duplicate_headers_are_refused(
+    name: str, good: str, bad: str, bad_first: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pairs = [("X-SwarmLab-" + name, good), ("x-swarmlab-" + name.lower(), bad)]
+    if bad_first:
+        pairs.reverse()
+
+    class Response:
+        status = 200
+
+        def read(self, _limit: int) -> bytes:
+            return b"{}"
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return pairs
+
+    class Connection:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def request(self, *_args: object) -> None:
+            pass
+
+        def getresponse(self) -> Response:
+            return Response()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(s.http.client, "HTTPConnection", Connection)
+    _status, headers, _data = s.http_transport(URL, {}, b"", 1.0)
+    assert list(headers) == pairs
+    meta = dict(
+        served_model=TEACHER,
+        provider_model=TEACHER,
+        rights_class="open_weight_oss",
+        provider_model_verified=True,
+    )
+    obj = dict(id="swr-1", swarmlab_meta=meta)
+    with pytest.raises(s.ProvenanceError, match="conflicting duplicate"):
+        s.checked_provenance(obj, headers, TEACHER)
+    same = [(key, good) for key, _ in pairs]
+    assert s.checked_provenance(obj, same, TEACHER)["request_id"] == "swr-1"
+
+
+@pytest.mark.parametrize("name", ["corpus/attempts.jsonl", "rejected.jsonl"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(served_model="qwen3-32b", provider_model="qwen3-32b"),
+        dict(served_model="claude-opus-5-6"),
+        dict(rights_class="unverified_quarantined"),
+        dict(provider_model_verified=False),
+        dict(request_id="chatcmpl-1"),
+        dict(request_id=None),
+        dict(split="held_out"),
+        dict(never_train=True),
+        dict(witness_verified=True),
+        dict(episode_id="l2-other"),
+    ],
+)
+def test_resume_checks_every_stored_row(
+    name: str, change: Row, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    router = Router(_reject_all if name == "rejected.jsonl" else None)
+    assert s.main(_args(tmp_path, episodes="1"), router) == 0
+    path = tmp_path / name
+    (row,) = d.read_rows(path)
+    _write_rows(path, [{**row, **change}])
+    if name != "rejected.jsonl":
+        _reseal(tmp_path)
+    assert "cannot have written" in _refused(_args(tmp_path), capsys)
+
+
+def test_resume_refuses_a_request_id_shared_by_both_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def edit(number: int, reply: Row, headers: dict[str, str]) -> None:
+        if number == 2:
+            _reject_all(number, reply, headers)
+
+    assert s.main(_args(tmp_path, "--concurrency", "1", episodes="2"), Router(edit)) == 0
+    (attempt,) = _rows(tmp_path)
+    path = tmp_path / "rejected.jsonl"
+    (rejected,) = d.read_rows(path)
+    _write_rows(path, [{**rejected, "request_id": attempt["request_id"]}])
+    assert "share a request ID" in _refused(_args(tmp_path), capsys)
