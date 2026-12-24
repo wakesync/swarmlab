@@ -3,8 +3,11 @@
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-from swarmlab.contracts._telemetry_text import scrub_telemetry_text
-from swarmlab.harness._secret_guard import REDACTED, detect_in_object, redact_secrets
+from swarmlab.contracts._telemetry_text import (
+    has_credential_marker,
+    scrub_after_harness_email_filter,
+)
+from swarmlab.harness._secret_guard import REDACTED, detect_in_object
 from swarmlab.harness.scrub import scrub_text
 
 
@@ -16,13 +19,21 @@ def safe_reasoning(value: object, secrets: Sequence[str] = ()) -> str | None:
     if not value.strip():
         return None
     try:
-        value.encode("utf-8")
-        clean, hits = scrub_telemetry_text(value)
-        # A partial mask can leave a continuation. Blank the whole target,
-        # preserving the marker so replay rejects it rather than training on it.
-        if hits or detect_in_object(value, secrets) or scrub_text(clean)[1]:
-            return REDACTED
-        return redact_secrets(clean, secrets)
+        # Check the original and both ways a provider may split a token.
+        lines = value.splitlines()
+        clean = value
+        variants = (value, "".join(lines), "".join(line.strip() for line in lines))
+        for candidate in dict.fromkeys(variants):
+            if detect_in_object(candidate, secrets):
+                return REDACTED
+            filtered, _ = scrub_text(candidate)
+            filtered, _ = scrub_after_harness_email_filter(filtered)
+            if has_credential_marker(filtered) or detect_in_object(filtered, secrets):
+                return REDACTED
+            if candidate == value:
+                clean = filtered
+        # Omit oversized optional metadata rather than training on clipped text.
+        return clean if len(clean.encode("utf-8")) <= 32 * 1024 else None
     except (ValueError, RecursionError):
         return REDACTED
 
@@ -73,12 +84,21 @@ def parse_message(
             elif block.get("type") in ("text", "output_text", None) and isinstance(text, str):
                 visible.append(text)
         content = "".join(visible) if visible else None
-    parts = _parts(message.get("reasoning_content")) or _parts(message.get("reasoning")) or thoughts
+    parts = (
+        _parts(message.get("reasoning_content"))
+        or _parts(message.get("reasoning"))
+        or _parts(message.get("reasoning_details"))
+        or thoughts
+    )
     return content, safe_reasoning("\n".join(parts), secrets)
 
 
 def request_messages(messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
     return [
-        {k: v for k, v in m.items() if k not in ("reasoning_content", "reasoning")}
+        {
+            k: v
+            for k, v in m.items()
+            if k not in ("reasoning_content", "reasoning", "reasoning_details")
+        }
         for m in messages
     ]

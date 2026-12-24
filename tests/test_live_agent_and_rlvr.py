@@ -4937,6 +4937,12 @@ def honest(run, cmd, cores):
     ("fields", "expected"),
     [
         ({"reasoning_content": "first", "reasoning": "alias"}, "first"),
+        ({"reasoning_details": [{"type": "reasoning.text", "text": "detail"}]}, "detail"),
+        (
+            {"reasoning": [{"thinking": "hf_" + "Q" * 12 + " "}, {"thinking": " " + "Q" * 12}]},
+            "[REDACTED]",
+        ),
+        ({"reasoning": "long " * 8000}, None),
         ({"reasoning": "second"}, "second"),
         (
             {"reasoning": {"summary": [{"type": "summary_text", "text": "one"}, {"text": "two"}]}},

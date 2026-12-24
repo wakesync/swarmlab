@@ -1920,11 +1920,10 @@ def _build_tool_trace(
                 redacted_entries.append(cleaned_dict)
             continue
 
+        step_reasoning = safe_reasoning(entry.get("reasoning_content"), effective_extras)
         if "reasoning_content" in entry:
             entry = dict(entry)
-            reasoning = safe_reasoning(entry.pop("reasoning_content"), effective_extras)
-            if reasoning:
-                entry["reasoning_content"] = reasoning
+            entry.pop("reasoning_content")
         # Decode the JSON envelope before applying regexes to its string leaves.
         field = "output_summary" if entry.get("tool") == "llm.turn" else "input_summary"
         raw = entry.get(field)
@@ -1978,6 +1977,8 @@ def _build_tool_trace(
         )
         cleaned_dict = _as_dict(cleaned)
         if cleaned_dict is not None:
+            if step_reasoning and len(step_reasoning) <= config.max_trace_field_chars:
+                cleaned_dict["reasoning_content"] = step_reasoning
             if encoded is not None:
                 cleaned_dict[field] = encoded
             if ctx_output is not None:

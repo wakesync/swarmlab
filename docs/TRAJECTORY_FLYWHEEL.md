@@ -122,6 +122,8 @@ Open engineering work on this pipeline is tracked in [board/tasks/004-grpo-expor
 
 ### Provider-returned reasoning
 
+Capture currently covers the live harness, not `ticket_agent.py`.
+
 When a provider returns readable reasoning or a summary, the live harness stores it on the assistant transcript message and matching `llm.turn` step, separate from visible content and bounded tool summaries. It never requests or decodes opaque reasoning. Missing or blank text adds no serialized key and leaves v1 IDs unchanged. Present text participates in the trajectory hash after telemetry and credential scrubbing. Full releases can include this text; summary-only releases omit it.
 
 The harvester checks transcript agreement. The corpus bridge rejects tainted or clipped targets and retains clean `reasoning_content` on SFT and divergent DPO assistants. It excludes this metadata from outbound messages, decision context and split comparisons. Patch preference exports optionally include `chosen_reasoning` and `rejected_reasoning` arrays keyed by step index. RLVR trajectory rows contain the steps; `rlvr_tasks.jsonl` remains prompt-only. Existing size gates still apply. Use a training template that explicitly handles the optional field.

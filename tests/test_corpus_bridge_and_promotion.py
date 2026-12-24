@@ -5303,6 +5303,20 @@ def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> N
     ("note", "tamper", "reason"),
     [
         ("compare results", False, None),
+        ("git@github.com:wakesync/swarmlab.git", False, None),
+        (
+            "/home/" + "shad0w/projects/swarmlab/src/foo.py user@example.com 127.0.0.1:8080",
+            False,
+            None,
+        ),
+        ("sk-" + "proj-" + "B" * 48, False, "redacted_target"),
+        ("Bearer " + "B" * 24, False, "redacted_target"),
+        ("postgres://user:example@localhost/db", False, "redacted_target"),
+        (
+            "-----BEGIN " + "PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
+            False,
+            "redacted_target",
+        ),
         ("compare results", True, "transcript_mismatch"),
         ("hf_" + "Q" * 24, False, "redacted_target"),
         ("private fixture", False, "redacted_target"),
@@ -5329,7 +5343,12 @@ def test_reasoning_harvest_replay(
     else:
         assert report.sft_train_count == 1
         chat = json.loads((out / "sft_train.jsonl").read_text())["messages"]
-        assert chat[2]["reasoning_content"] == note
+        assert chat[2]["reasoning_content"] == (
+            "[REDACTED:home_path]/projects/swarmlab/src/foo.py "
+            "[REDACTED:email] [REDACTED:private_ip]"
+            if note.startswith("/home/")
+            else note
+        )
         assert "reasoning_content" not in chat[4]
         assert note not in (out / "rlvr_tasks.jsonl").read_text()
 

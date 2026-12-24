@@ -899,3 +899,26 @@ def test_run_rlvr_pilot_cli_end_to_end_prepare_train_evaluate(
     assert rc_replay == cli.EXIT_LEDGER_REPLAY_FAIL
     replay_out = cast(dict[str, object], json.loads(capsys.readouterr().out))
     assert replay_out["status"] == "CLAIM_1B_FALSIFIED_KILL_CRITERION"
+
+
+@pytest.mark.parametrize("gate", ["secret check", "held-out content leakage"])
+def test_loader_checks_reasoning(tmp_path: Path, gate: str) -> None:
+    held = list_dafny_repair_tasks(split="held_out")[0]
+    note = "hf_" + "Q" * 24 if gate == "secret check" else held.reference_solution
+    rec = _make_trajectory(
+        problem_id=list_dafny_repair_tasks(split="train")[0].task_id,
+        diff="--- a/x.dfy\n+++ b/x.dfy\n@@ -1 +1 @@\n-a\n+b\n",
+        verdict=Verdict.PASS,
+        metric=1.0,
+    )
+    step = rec.steps[0].model_copy(update={"reasoning_content": note, "tool_name": "llm.turn"})
+    rec = rec.model_copy(update={"steps": (step,)})
+    rec = rec.model_copy(update={"trajectory_id": compute_trajectory_id(rec)})
+    path = tmp_path / "reasoning.jsonl"
+    path.write_text(rec.model_dump_json() + "\n")
+    with pytest.raises(RlvrPilotError, match=gate + ".*reasoning_content"):
+        load_verified_rlvr_trajectories(
+            path,
+            held_out_problem_ids=[held.task_id],
+            held_out_forbidden_texts=[(held.task_id, held.reference_solution)],
+        )

@@ -61,6 +61,11 @@ _PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+
+def has_credential_marker(text: str) -> bool:
+    return re.search(r"\[REDACTED(?!:(?:email|home_path|private_ip)\])", text) is not None
+
+
 CREDENTIAL_PLACEHOLDER = "[REDACTED:password]"
 
 
@@ -77,12 +82,12 @@ def normalize_extra_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
 
 
 def _scrub_telemetry_text_impl(
-    text: str, secrets: tuple[str, ...], json_depth: int
+    text: str, secrets: tuple[str, ...], json_depth: int, scrub_email: bool = True
 ) -> tuple[str, int]:
     if json_depth < _MAX_JSON_EMBED_DEPTH:
         json_res = scrub_json_text(
             text,
-            lambda leaf: _scrub_telemetry_text_impl(leaf, secrets, json_depth + 1),
+            lambda leaf: _scrub_telemetry_text_impl(leaf, secrets, json_depth + 1, scrub_email),
             cred_replacement=CREDENTIAL_PLACEHOLDER,
             extra_secrets=secrets,
         )
@@ -114,13 +119,18 @@ def _scrub_telemetry_text_impl(
         if "." in current:
             current, count = _PII_RULES[2][0].subn(_PII_RULES[2][1], current)
             pass_count += count
-        if "@" in current:
+        if scrub_email and "@" in current:
             current, count = _PII_RULES[3][0].subn(_PII_RULES[3][1], current)
             pass_count += count
         total += pass_count
         if pass_count == 0:
             return current, total
     raise TelemetryScrubError("telemetry scrubbing did not converge")
+
+
+def scrub_after_harness_email_filter(text: str) -> tuple[str, int]:
+    """Apply telemetry rules without reclassifying SCP remotes as emails."""
+    return _scrub_telemetry_text_impl(text, (), 0, False)
 
 
 def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:

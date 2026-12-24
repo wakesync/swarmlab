@@ -5,6 +5,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
+from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.contracts.models import MetricDirection, TrajectoryRecord, Verdict
 
 
@@ -57,7 +58,7 @@ def preference_lines(
                     for step in record.steps
                     if step.tool_name == "llm.turn"
                     and step.reasoning_content
-                    and "[REDACTED" not in step.reasoning_content
+                    and not has_credential_marker(step.reasoning_content)
                 ]
                 if turns:
                     pair_payload[f"{side}_reasoning"] = turns
