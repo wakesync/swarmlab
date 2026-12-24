@@ -11,14 +11,19 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Callable, Iterable
+import secrets
+import stat
+from collections.abc import Callable, Generator, Iterable
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Never
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts.models import MetricDirection
 
+MAX_BYTES = 16 * 1024 * 1024
+BoundedInt = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
 type Row = dict[str, Any]
 AXES = ("cost_usd", "tokens", "witness_calls", "wall_seconds")
 CURVES = ("cost_usd", "witness_calls")
@@ -49,11 +54,11 @@ class Design(Frozen):
     arm_y: str = Field(min_length=1)
     problem_pack: Pack
     pack_lock_sha256: str
-    seeds: tuple[int, ...] = Field(min_length=1)
+    seeds: tuple[BoundedInt, ...] = Field(min_length=1)
     max_cost_usd: float = Field(gt=0)
-    max_tokens: int = Field(gt=0)
+    max_tokens: BoundedInt = Field(gt=0)
     max_wall_seconds: float = Field(gt=0)
-    max_witness_calls: int = Field(gt=0)
+    max_witness_calls: BoundedInt = Field(gt=0)
     baseline: float = Field(ge=0)
 
     def check(self) -> None:
@@ -66,13 +71,13 @@ class Design(Frozen):
 
 
 class Event(Frozen):
-    seed: int
+    seed: BoundedInt
     arm: str
     pack_lock_sha256: str
-    step: int = Field(ge=0)
+    step: BoundedInt = Field(ge=0)
     cost_usd: float = Field(ge=0)
-    tokens: int = Field(ge=0)
-    witness_calls: int = Field(ge=0)
+    tokens: BoundedInt = Field(ge=0)
+    witness_calls: BoundedInt = Field(ge=0)
     wall_seconds: float = Field(ge=0)
     verified_score: float | None = Field(ge=0)
     verified: bool
@@ -94,6 +99,7 @@ def _groups(trace: Trace) -> dict[tuple[int, str], list[Event]]:
     groups: dict[tuple[int, str], list[Event]] = {
         (s, a): [] for s in d.seeds for a in (d.arm_x, d.arm_y)
     }
+    seen: set[str] = set()
     for e in trace.events:
         key = e.seed, e.arm
         if (
@@ -102,11 +108,20 @@ def _groups(trace: Trace) -> dict[tuple[int, str], list[Event]]:
             or not e.receipt_id.strip()
         ):
             raise ValueError("foreign event")
+        if e.receipt_id in seen:
+            raise ValueError("duplicate receipt")
+        seen.add(e.receipt_id)
+        if e.failure == "verifier_reject" and not e.witness_calls:
+            raise ValueError("missing witness call")
         rows = groups[key]
         prev = rows[-1] if rows else None
         if prev and e.step <= prev.step:
             raise ValueError("duplicate or reversed step")
-        if e.verified and (e.verified_score is None or not e.witness_calls or e.failure):
+        if e.verified and (
+            e.verified_score is None
+            or e.witness_calls <= (prev.witness_calls if prev else 0)
+            or e.failure
+        ):
             raise ValueError("invalid verification")
         for k in AXES:
             if not (getattr(prev, k, 0) <= getattr(e, k) <= getattr(d, "max_" + k)):
@@ -153,8 +168,9 @@ def sign_test(signs: list[int]) -> Row:
 def _trial(rows: list[Event], d: Design, target: float, up: bool) -> Row:
     best = None
     hit = None
-    area = dict.fromkeys(CURVES, 0.0)
-    last = dict.fromkeys(CURVES, 0.0)
+    incumbent = Fraction(d.baseline)
+    area = dict.fromkeys(CURVES, Fraction())
+    last = dict.fromkeys(CURVES, Fraction())
     for e in rows:
         if not e.verified:
             continue
@@ -163,24 +179,26 @@ def _trial(rows: list[Event], d: Design, target: float, up: bool) -> Row:
         if hit is None and (score >= target if up else score <= target):
             hit = e
         for k in CURVES:
-            pos = getattr(e, k) / getattr(d, "max_" + k)
-            area[k] += (pos - last[k]) * (d.baseline if best is None else best)
+            pos = Fraction(getattr(e, k)) / Fraction(getattr(d, "max_" + k))
+            area[k] += (pos - last[k]) * incumbent
             last[k] = pos
+        incumbent = (max if up else min)(incumbent, Fraction(score))
         best = score if best is None else (max if up else min)(score, best)
     for k in CURVES:
-        area[k] += (1 - last[k]) * (d.baseline if best is None else best)
+        area[k] += (1 - last[k]) * incumbent
     end = rows[-1]
     observed = {k: getattr(end, k) for k in AXES}
-    failure = end.failure
+    failure = None if hit else end.failure
     if not hit and not failure:
         failure = (
             "budget_exhausted"
             if any(observed[k] == getattr(d, "max_" + k) for k in AXES)
             else "verifier_reject"
-            if not end.verified
+            if end.witness_calls and not end.verified
             else None
         )
     return dict(
+        infra_error=any(e.failure == "infra_error" for e in rows),
         censored=hit is None,
         to_target=None if not hit else {k: getattr(hit, k) for k in AXES},
         observed=observed,
@@ -191,20 +209,25 @@ def _trial(rows: list[Event], d: Design, target: float, up: bool) -> Row:
 
 
 def summarize(trace: Trace, target_score: float, direction: MetricDirection) -> Row:
-    if (
-        type(target_score) not in (int, float)
-        or not math.isfinite(target_score)
-        or target_score < 0
-    ):
+    if type(target_score) not in (int, float):
+        raise ValueError("invalid target")
+    try:
+        target_score = float(target_score)
+    except OverflowError as exc:
+        raise ValueError("invalid target") from exc
+    if not math.isfinite(target_score) or target_score < 0:
         raise ValueError("invalid target")
     direction = MetricDirection(direction)
     up = direction == MetricDirection.MAXIMIZE
     groups = _groups(trace)
     d = trace.design
+    if d.baseline > target_score if up else d.baseline < target_score:
+        raise ValueError("baseline incompatible with target")
     signs: dict[str, list[int]] = {k: [] for k in (*AXES, *("aupc_" + k for k in CURVES))}
     pairs: list[Row] = []
     for s in d.seeds:
         x, y = (_trial(groups[s, a], d, float(target_score), up) for a in (d.arm_x, d.arm_y))
+        quarantine = x["infra_error"] or y["infra_error"]
         ratios: Row = {}
         for k in AXES:
             a, b = ((t["to_target"] or t["observed"])[k] for t in (x, y))
@@ -214,18 +237,29 @@ def summarize(trace: Trace, target_score: float, direction: MetricDirection) -> 
             else:
                 sign = int(b > a) - int(a > b)
                 kind = "exact"
-            signs[k].append(sign)
-            ratios[k] = {kind: b / a} if a and kind != "unknown" else None
+            # Equal spend cannot establish a strict win on a plateau.
+            if not quarantine and (kind == "exact" or sign * (b - a) > 0):
+                signs[k].append(sign)
+            try:
+                ratio = b / a if a and kind != "unknown" else None
+            except OverflowError as exc:
+                raise ValueError("ratio overflow") from exc
+            if ratio is not None and not math.isfinite(ratio):
+                raise ValueError("ratio overflow")
+            ratios[k] = {kind: ratio} if ratio is not None else None
         for k in CURVES:
             delta = x["aupc"][k] - y["aupc"][k]
-            signs["aupc_" + k].append((int(delta > 0) - int(delta < 0)) * (1 if up else -1))
-        pairs.append(dict(seed=s, x=x, y=y, y_over_x=ratios))
+            if not quarantine:
+                signs["aupc_" + k].append((int(delta > 0) - int(delta < 0)) * (1 if up else -1))
+            for arm in (x, y):
+                arm["aupc"][k] = float(arm["aupc"][k])
+        pairs.append(dict(seed=s, x=x, y=y, y_over_x=ratios, infra_quarantined=quarantine))
     payload: Row = dict(
         trace=trace.model_dump(mode="json"),
         target_score=float(target_score),
         direction=direction.value,
         pairs=pairs,
-        tests={k: sign_test(v) for k, v in signs.items()},
+        tests={k: dict(sign_test(v), indeterminate=len(pairs) - len(v)) for k, v in signs.items()},
     )
     return dict(payload, receipt_digest=digest(payload))
 
@@ -236,10 +270,46 @@ def _unique(items: list[tuple[str, Any]]) -> Row:
     return dict(items)
 
 
+@contextlib.contextmanager
+def _directory(path: Path, *, create: bool = False) -> Generator[int]:
+    if ".." in path.parts:
+        raise ValueError("parent traversal")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open(path.anchor or ".", flags)
+    try:
+        for part in path.parts[bool(path.anchor) :]:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _reject_constant(value: str) -> Never:
+    raise ValueError("invalid JSON constant")
+
+
 def load(path: Path) -> Trace:
-    """Accept a sealed experiment receipt, validating all derived fields before retargeting."""
-    data: Row = json.loads(path.read_bytes(), object_pairs_hook=_unique)
-    return _validate(data)
+    """Accept only bounded regular receipts through pinned directories."""
+    with _directory(path.parent) as fd:
+        leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(leaf, "rb") as stream:
+            info = os.fstat(leaf)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+                raise ValueError("invalid receipt file")
+            raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("receipt too large")
+    try:
+        return _validate(
+            json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+        )
+    except (RecursionError, OverflowError) as exc:
+        raise ValueError("invalid receipt") from exc
 
 
 def _validate(data: Row) -> Trace:
@@ -265,32 +335,33 @@ def emit(out: Path, receipt: Row) -> None:
         "",
         f"Receipt: {digest({k: v for k, v in receipt.items() if k != 'receipt_digest'})}",
         "",
-        "X wins / losses / ties (two-sided sign test)",
+        "X wins / losses / ties / indeterminate (two-sided sign test)",
     ]
     for k in (*AXES, *("aupc_" + k for k in CURVES)):
         t = receipt["tests"][k]
         lines.append(
-            f"- {k}: {int(t['wins'])} / {int(t['losses'])} / {int(t['ties'])}; p={float(t['two_sided']):.6g}"
+            f"- {k}: {int(t['wins'])} / {int(t['losses'])} / {int(t['ties'])} / {int(t['indeterminate'])}; p={float(t['two_sided']):.6g}"
         )
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    fd = os.open(out.anchor or ".", flags)
-    try:
-        for part in out.parts[bool(out.anchor) :]:
-            if part == "..":
-                raise ValueError("parent traversal")
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(part, 0o700, dir_fd=fd)
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        for name, body in [("experiment_receipt.json", text), ("summary.md", "\n".join(lines))]:
-            with os.fdopen(
-                os.open(
-                    name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
-                ),
-                "w",
-                encoding="utf8",
-            ) as stream:
-                stream.write(body + "\n")
-    finally:
-        os.close(fd)
+    with _directory(out, create=True) as fd:
+        published: list[str] = []
+        try:
+            for name, body in [("summary.md", "\n".join(lines)), ("experiment_receipt.json", text)]:
+                temp = ".tmp-" + secrets.token_hex(16)
+                leaf = os.open(
+                    temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
+                )
+                try:
+                    with os.fdopen(leaf, "w", encoding="utf8") as stream:
+                        stream.write(body + "\n")
+                        stream.flush()
+                        os.fsync(leaf)
+                    os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                    published.append(name)
+                finally:
+                    os.unlink(temp, dir_fd=fd)
+                os.fsync(fd)
+        except BaseException:
+            for name in reversed(published):
+                os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
+            raise

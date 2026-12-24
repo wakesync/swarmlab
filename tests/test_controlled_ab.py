@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,10 +76,10 @@ def test_paired() -> None:
 
 
 def test_minimize_and_ties() -> None:
-    trace = run(design(), execute)
+    trace = run(design().model_copy(update={"baseline": 3.0}), execute)
     r = summarize(trace, 1, Direction.MINIMIZE)
     assert r["pairs"][0]["y_over_x"]["wall_seconds"] == {"upper": 0.5}
-    assert r["tests"]["tokens"]["losses"] == r["tests"]["tokens"]["ties"] == 1
+    assert r["tests"]["tokens"]["losses"] == r["tests"]["tokens"]["indeterminate"] == 1
     assert summarize(trace, 2, Direction.MINIMIZE)["tests"]["tokens"]["ties"] == 1
     assert sign_test([1] * 6 + [0]) == dict(
         wins=6, losses=0, ties=1, one_sided=1 / 64, two_sided=2 / 64, verdict="X"
@@ -92,6 +93,8 @@ def test_minimize_and_ties() -> None:
         ("step", 1),
         ("tokens", 0),
         ("witness_calls", 0),
+        ("witness_calls", 1),
+        ("tokens", 10**400),
         ("cost_usd", 0),
         ("wall_seconds", 0),
         ("tokens", 5),
@@ -163,4 +166,139 @@ def test_cli(tmp_path: Path) -> None:
             "--json",
         ]
     )
-    assert json.loads(result)["tests"]["tokens"]["ties"] == 6
+    assert json.loads(result)["tests"]["tokens"]["indeterminate"] == 6
+    bad = tmp_path / "deep"
+    bad.write_text("[" * 2000 + "]" * 2000)
+    proc = subprocess.run(
+        [
+            *cmd,
+            "summarize",
+            "--trace",
+            str(bad),
+            "--target",
+            "2",
+            "--direction",
+            "maximize",
+            "--out-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+    )
+    assert proc.returncode == 2 and b"Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("infra", [True, False])
+def test_early_stop(infra: bool) -> None:
+    d = design().model_copy(update={"seeds": tuple(range(6)), "max_cost_usd": 10.0})
+
+    def trial(d: Design, s: int, a: str) -> list[Event]:
+        e = execute(d, s, a)[0]
+        if a == "X":
+            return [e.model_copy(update={"verified": True, "cost_usd": 9.0})]
+        return [
+            e.model_copy(
+                update={
+                    "verified": False,
+                    "wall_seconds": 1 if infra else 4,
+                    "failure": "infra_error" if infra else None,
+                }
+            )
+        ]
+
+    r = summarize(run(d, trial), 2, Direction.MAXIMIZE)
+    assert r["pairs"][0]["y_over_x"]["cost_usd"]["lower"] < 1
+    assert r["pairs"][0]["infra_quarantined"] is infra
+    for t in r["tests"].values() if infra else [r["tests"]["cost_usd"]]:
+        assert t["indeterminate"] == 6 and t["wins"] == t["ties"] == t["losses"] == 0
+        assert t["verdict"] == "inconclusive"
+
+
+def test_exact_curve() -> None:
+    def trial(d: Design, s: int, a: str) -> list[Event]:
+        return [
+            e.model_copy(update={"verified": True, "verified_score": 0.1, "cost_usd": e.step * 0.3})
+            for e in execute(d, s, a)[: 1 if a == "X" else 2]
+        ]
+
+    t = run(design().model_copy(update={"seeds": tuple(range(6))}), trial)
+    for k in ("aupc_cost_usd", "aupc_witness_calls"):
+        result = summarize(t, 1, Direction.MAXIMIZE)["tests"][k]
+        assert result["ties"] == 6 and result["wins"] == result["losses"] == 0
+
+
+@pytest.mark.parametrize(
+    ("direction", "score", "target", "invalid"),
+    [(Direction.MAXIMIZE, 0, 2, 0), (Direction.MINIMIZE, 2, 0, 2)],
+)
+def test_baseline(direction: Direction, score: int, target: int, invalid: int) -> None:
+    def trial(d: Design, s: int, a: str) -> list[Event]:
+        return [
+            execute(d, s, a)[0].model_copy(
+                update={
+                    "verified": a == "X",
+                    "verified_score": score,
+                    "witness_calls": int(a == "X"),
+                }
+            )
+        ]
+
+    t = run(design().model_copy(update={"baseline": 1.0}), trial)
+    r = summarize(t, target, direction)
+    assert r["tests"]["aupc_cost_usd"]["ties"] == 2
+    assert r["pairs"][0]["x"]["aupc"]["cost_usd"] == 1
+    assert r["pairs"][0]["y"]["failure"] == "stopped"
+    assert r["pairs"][0]["y"]["best"] is None
+    with pytest.raises(ValueError):
+        summarize(t, invalid, direction)
+
+
+def test_receipts_and_hit() -> None:
+    t = run(design(), execute)
+    events = list(t.events)
+    events[1] = events[1].model_copy(update={"verified": False, "failure": "infra_error"})
+    p = summarize(Trace(design=t.design, events=tuple(events)), 2, Direction.MAXIMIZE)["pairs"][0]
+    assert p["infra_quarantined"] and p["x"]["failure"] is None
+    events[-3] = events[-3].model_copy(update={"receipt_id": events[0].receipt_id})
+    with pytest.raises(ValueError, match="duplicate receipt"):
+        summarize(Trace(design=t.design, events=tuple(events)), 2, Direction.MAXIMIZE)
+    with pytest.raises(ValueError):
+        summarize(t, 10**400, Direction.MAXIMIZE)
+    events = list(t.events)
+    events[0] = events[0].model_copy(update={"cost_usd": 5e-324})
+    with pytest.raises(ValueError, match="ratio"):
+        summarize(Trace(design=t.design, events=tuple(events)), 2, Direction.MAXIMIZE)
+
+
+def test_read_boundary(tmp_path: Path) -> None:
+    emit(tmp_path, summarize(run(design(), execute), 2, Direction.MAXIMIZE))
+    path = tmp_path / "experiment_receipt.json"
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    parent = tmp_path / "parent"
+    parent.symlink_to(tmp_path)
+    for bad in (link, parent / path.name):
+        with pytest.raises(OSError):
+            load(bad)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError):
+        load(fifo)
+    with path.open("ab") as stream:
+        stream.truncate(16 * 1024 * 1024 + 1)
+    with pytest.raises(ValueError, match="invalid receipt file"):
+        load(path)
+    path.write_text('{"extra":-Infinity}')
+    with pytest.raises(ValueError, match="constant"):
+        load(path)
+
+
+@pytest.mark.parametrize("existing", ["summary.md", "experiment_receipt.json"])
+def test_publish_collision(tmp_path: Path, existing: str) -> None:
+    r = summarize(run(design(), execute), 2, Direction.MAXIMIZE)
+    with pytest.raises(ValueError):
+        emit(tmp_path / "unused" / "..", r)
+    path = tmp_path / existing
+    path.write_text("original")
+    with pytest.raises(FileExistsError):
+        emit(tmp_path, r)
+    assert list(tmp_path.iterdir()) == [path] and path.read_text() == "original"
