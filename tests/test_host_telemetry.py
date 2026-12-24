@@ -245,7 +245,10 @@ def test_window(tmp_path: Path, enable_pmu: bool) -> None:
     vm = daemon.pool.create.return_value
     vm.artifact_digest = "a" * 64
     vm.vm_id = "vm"
-    vm.exec.return_value = MagicMock(exit_code=0, stdout="", stderr="", elapsed_ms=1.0)
+    vm.exec.return_value = MagicMock(
+        exit_code=0, stdout="", stderr="", elapsed_ms=1.0, guest_uid=1000
+    )
+    daemon._sign_verify_reply.return_value = {}
     req = worker._Verify(repo_path=str(tmp_path), patch="test", verify_cmd="true")
     with (
         patch.object(worker, "inspect_unified_diff", return_value=MagicMock(ok=True)),
