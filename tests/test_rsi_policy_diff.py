@@ -245,6 +245,7 @@ def test_cli(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
             timeout=15,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
         )
 
     missing = cli()
@@ -278,6 +279,11 @@ def test_cli(tmp_path: Path) -> None:
     link = tmp_path / "link"
     link.symlink_to(inventory)
     assert cli("--inventory", str(link)).returncode == 2
+    (tmp_path / "subdir").mkdir()
+    dotted = tmp_path / "subdir" / ".." / "inventory"
+    assert cli("--inventory", str(inventory)).returncode == 0
+    traversal = cli("--inventory", str(dotted))
+    assert traversal.returncode == 2 and "refused" in traversal.stderr
     inventory.write_text('{"task_ids":"oops"}')
     assert cli("--inventory", str(inventory)).returncode == 2
     assert cli("--task-id", "hidden", "--cap", "/max_tokens=2").returncode == 1
@@ -719,3 +725,91 @@ def test_more_model_constraints(tmp_path: Path) -> None:
         assert _run(tmp_path, sample, sample).exit_code == 1
     fake = _run(tmp_path, {}, {"~redacted-1": 1, "password": "abcd"})
     assert len({row["path"] for row in _rows(fake, "changes")}) == 2
+
+
+@pytest.mark.parametrize(
+    ("value", "source"),
+    [
+        ({"db_pass\u200bword_2": {"ChildMarker": "mysecret"}}, "key"),
+        ({"db_passw\u200bord_2": {"ChildMarker": "mysecret"}}, "key"),
+        ({"my_tok\u200ben": "mysecret"}, "key"),
+        ({"my_tok\u200ben": {"ChildMarker": ["mysecret"]}}, "key"),
+        (["my_tok\u200ben", "mysecret"], "pair"),
+        (["my_token", "my\u200bsecret"], "pair"),
+    ],
+)
+def test_invisible_credential_names(tmp_path: Path, value: object, source: str) -> None:
+    result = _run(tmp_path, {}, {"note": value})
+    assert any(r["source"] == source and r["rule"] == "secret" for r in _rows(result, "findings"))
+    for key in ("changes", "effective_changes"):
+        # Only the outer container itself may be described.
+        rows = [r for r in _rows(result, key) if r["path"] != "/note" or source == "pair"]
+        assert rows and all(r.get("redacted") is True and "new" not in r for r in rows)
+    for text in ("mysecret", "my\u200bsecret", "my_tok\u200ben", "ChildMarker"):
+        for output in (result.render(), result.render(True)):
+            assert text not in output and json.dumps(text)[1:-1] not in output
+            assert hashlib.sha256(text.encode()).hexdigest() not in output
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "sides"),
+    [
+        ({}, {}, (True, True)),
+        ({"feedback_style": "raw"}, {}, (True, True)),
+        ({}, {"feedback_style": "raw"}, (True, True)),
+        ({}, {"feedback_style": "diagnostic_diff"}, (True, False)),
+        ({"feedback_style": "diagnostic_diff"}, {}, (False, True)),
+    ],
+)
+def test_scans_effective_defaults(tmp_path: Path, a: Row, b: Row, sides: tuple[bool, bool]) -> None:
+    paths = _files(tmp_path, a, b)
+    result = audit(*paths, detector=detect_in_object, task_ids=["raw"])
+    assert result.exit_code == 1
+    assert _rows(result, "findings") == [
+        {
+            "path": "/feedback_style",
+            "source": "value",
+            "rule": "held_out_name",
+            "line": 1,
+            "present_old": sides[0],
+            "present_new": sides[1],
+        }
+    ]
+    custom = audit(
+        *_files(tmp_path, {"x": 1}, {"x": 1}),
+        detector=detect_in_object,
+        task_ids=["raw"],
+        levers={"/x": "limit"},
+    )
+    assert custom.exit_code == 0 and not custom.report["findings"]
+
+
+def test_parent_traversal(tmp_path: Path) -> None:
+    old, new = _files(tmp_path, {}, {})
+    (tmp_path / "subdir").mkdir()
+    dotted = tmp_path / "subdir" / ".." / "new"
+    assert dotted.read_bytes() == new.read_bytes()
+    for paths in ((dotted, new), (old, dotted)):
+        with pytest.raises(ValueError, match="parent traversal"):
+            audit(*paths, detector=detect_in_object, task_ids=["hidden"])
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "kind"),
+    [
+        ({"retry_temperature_bump": 0}, {"retry_temperature_bump": 0.0}, "type_changed"),
+        ({"retry_temperature_bump": 0}, {}, "removed"),
+        ({}, {"retry_temperature_bump": 0}, "added"),
+        ({"temperature": 1}, {"temperature": 1.0}, "type_changed"),
+    ],
+)
+def test_integer_decimal_equivalence(tmp_path: Path, a: Row, b: Row, kind: str) -> None:
+    result = _run(tmp_path, a, b)
+    assert not result.report["effective_changes"]
+    assert not result.report["flags"] and not result.report["violations"]
+    assert [r["kind"] for r in _rows(result, "changes")] == [kind]
+    changed = _run(tmp_path, {"temperature": 0}, {"temperature": 1})
+    assert _rows(changed, "flags") == [{"path": "/temperature", "rule": "behavior_changed"}]
+    # Integer-only fields still reject decimals, and booleans are never numbers.
+    for invalid in ({"max_turns": 6.0}, {"temperature": True}):
+        assert _run(tmp_path, {}, invalid).report["violations"]

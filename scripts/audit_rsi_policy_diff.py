@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Never
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.harness._secret_guard import detect_in_object
 from swarmlab.rsi.policy_diff import audit, load_inventory
 

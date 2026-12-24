@@ -9,6 +9,8 @@ give the same effective policy. Lists compare by index, including descendants
 of added/removed/retyped containers. Unflagged strings are fingerprinted; flagged
 values are withheld and flagged keys get per-report numbers. Raw file hashes
 alone depend on JSON formatting. Decimal values and exact rational ratios use strings on the wire.
+V1 audits also scan the defaults of omitted fields, and read valid integers in
+decimal fields as decimals when comparing effective policies.
 
 Any adverse movement warrants review by default. A positive relative threshold
 allows smaller movements (fraction of absolute baseline), never structural or
@@ -124,6 +126,8 @@ def _read(path: Path) -> bytes:
     parts = path.parts
     if not parts or path == Path("/"):
         raise ValueError("missing file")
+    if ".." in parts:
+        raise ValueError("parent traversal in path")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     parent = os.open(path.anchor or ".", flags | os.O_DIRECTORY)
     try:
@@ -255,10 +259,14 @@ def _encoded(text: str) -> bool:
 
 
 def _compact(text: str) -> str:
-    text = "".join(c for c in text if not _invisible(c))
+    text = _visible(text)
     return "".join(
         c for c in unicodedata.normalize("NFKC", text).casefold().translate(_LOOK) if c.isalnum()
     )
+
+
+def _visible(text: str) -> str:
+    return "".join(c for c in text if not _invisible(c))
 
 
 def _invisible(c: str) -> bool:
@@ -279,13 +287,17 @@ class _Scanner:
     names: set[str]
     digests: set[str]
 
+    def secret(self, raw: object, visible: object) -> bool:
+        """Probe a value as written and, if different, without invisible characters."""
+        return self.detector(raw) is not None or (
+            raw != visible and self.detector(visible) is not None
+        )
+
     def rules(self, text: str) -> set[str]:
         compact = _compact(text)
         rules: set[str] = set()
-        visible = "".join(c for c in text if not _invisible(c))
-        if self.detector(text) is not None or (
-            text != visible and self.detector(visible) is not None
-        ):
+        visible = _visible(text)
+        if self.secret(text, visible):
             rules.add("secret")
         if _INJECTION.search(compact):
             rules.add("prompt_injection")
@@ -350,7 +362,7 @@ def _scan(
             if (
                 not numeric
                 and not (loc == ("continue_after_pass",) and isinstance(value, bool))
-                and scanner.detector({key: probe}) is not None
+                and scanner.secret({key: probe}, {_visible(key): probe})
             ):
                 key_hits["secret"] = 1
             if (
@@ -368,14 +380,13 @@ def _scan(
             for rule, line in scanner.scan(value).items():
                 sensitive.add(loc)
                 hits.add((loc, "value", rule, line, _sha(value.encode())))
-        if (
-            isinstance(value, list)
-            and len(cast(list[object], value)) == 2
-            and all(isinstance(t, str) for t in cast(list[object], value))
-            and scanner.detector(cast(list[object], value)) is not None
-        ):
-            sensitive.add(loc)
-            hits.add((loc, "pair", "secret", 1, _sha(json.dumps(value).encode())))
+        if isinstance(value, list):
+            pair = [t for t in cast(list[object], value) if isinstance(t, str)]
+            if len(pair) == len(cast(list[object], value)) == 2 and scanner.secret(
+                pair, [_visible(t) for t in pair]
+            ):
+                sensitive.add(loc)
+                hits.add((loc, "pair", "secret", 1, _sha(json.dumps(pair).encode())))
     return hits
 
 
@@ -456,10 +467,15 @@ def _effective(
             )
     for name, field in _FIELDS.items():
         loc = (name,)
+        value = nodes.get(loc)
         if loc not in nodes:
             effective[loc] = field.default
             defaulted.append("/" + name)
-        elif not field.valid(nodes[loc]):
+        elif field.valid(value):
+            # JSON 0 and 0.0 are the same setting in a decimal field.
+            if isinstance(field.default, Decimal) and isinstance(value, int):
+                effective[loc] = Decimal(value)
+        else:
             violations.append(
                 {
                     "side": side,
@@ -652,8 +668,13 @@ def audit(
     scanner = _Scanner(detector, names, hashes)
     masked: set[str] = set()
     sensitive: set[Location] = set()
-    past = _scan(old, scanner, masked, sensitive, levers)
-    current = _scan(new, scanner, masked, sensitive, levers)
+    v1 = levers.keys() == DEFAULT_LEVERS.keys()
+    # Omitted fields still take effect, so scan their defaults. Supplied values win.
+    defaults: dict[Location, object] = (
+        {(name,): field.default for name, field in _FIELDS.items()} if v1 else {}
+    )
+    past = _scan(defaults | old, scanner, masked, sensitive, levers)
+    current = _scan(defaults | new, scanner, masked, sensitive, levers)
     hidden = {key: i for i, key in enumerate(sorted(masked), 1)}
     findings = [
         {
@@ -669,7 +690,6 @@ def audit(
     changes = _diff(old, new, hidden, sensitive, levers)
     violations: list[Row] = []
     schema: Row = {"source": "custom lever table; no schema checks"}
-    v1 = levers.keys() == DEFAULT_LEVERS.keys()
     if v1:
         old, old_defaults = _effective(old, hidden, "old", violations)
         new, new_defaults = _effective(new, hidden, "new", violations)
