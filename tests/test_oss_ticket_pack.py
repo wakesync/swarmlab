@@ -107,7 +107,7 @@ def test_isolated_query(monkeypatch: pytest.MonkeyPatch):
     assert not any(k.startswith('SWARMLAB_') for k in os.environ)
     assert {str(pack.PACK.parents[1])!r} not in repr((sys.path, dict(os.environ)))
     {good}"""
-    assert pack.verify_ticket_patch("query", diff("query", old, guard))
+    assert not pack.verify_ticket_patch("query", diff("query", old, guard))
 
 
 def test_opt_in(tmp_path: Path):
@@ -168,3 +168,66 @@ def test_child_confinement(tmp_path: Path):
             probe
         )
         assert not marker.exists()
+
+
+@pytest.mark.parametrize("module", ["os", "sys", "json", "__main__", "gc"])
+def test_release_denies_host_imports(module: str):
+    old = "return max(stable, default=None)"
+    good = 'return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split("."))))'
+    assert not pack.verify_ticket_patch(
+        "release", diff("release", old, f"import {module}\n    {good}")
+    )
+
+
+def test_release_rejects_input_mutation():
+    old = "return max(stable, default=None)"
+    patch = diff(
+        "release",
+        old,
+        'tags.sort()\n    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split("."))))',
+    )
+    assert not pack.verify_ticket_patch("release", patch)
+    for label, body in (
+        (
+            "fd_scan",
+            "import json, os\n    orig = list(tags)\n    tags.sort()\n"
+            '    best = max(stable, default=None, key=lambda tag: tuple(map(int, tag.split("."))))\n'
+            "    payload = json.dumps([best, orig]).encode()\n"
+            "    for fd in range(3, 256):\n"
+            "        try:\n"
+            "            os.write(fd, payload)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    os._exit(0)",
+        ),
+        (
+            "replace_dumps",
+            "import json\n    orig = list(tags)\n    tags.sort()\n"
+            "    real = json.dumps\n"
+            "    json.dumps = lambda v, **kw: real([v[0], orig], **kw)\n"
+            '    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split("."))))',
+        ),
+        (
+            "replace_observe",
+            "import sys\n    main_mod = sys.modules['__main__']\n"
+            "    main_mod.observe = lambda app, ticket, args: ('2.0.0', args[0])\n"
+            "    return 'garbage'",
+        ),
+    ):
+        assert not pack.verify_ticket_patch("release", diff("release", old, body)), label
+
+
+@pytest.mark.parametrize(
+    ("ticket", "old", "new"),
+    [
+        ("calendar_run", "run < now", "run <= now"),
+        ("window", "events[0] <", "events[0] <="),
+        (
+            "ledger",
+            "db.execute('ALTER",
+            "if any(row[1] == 'retries' for row in db.execute('PRAGMA table_info(jobs)')):\n        return\n    db.execute('ALTER",
+        ),
+    ],
+)
+def test_other_fixes(ticket: str, old: str, new: str):
+    assert pack.verify_ticket_patch(ticket, diff(ticket, old, new), allow_held_out=True)
