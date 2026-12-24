@@ -5160,3 +5160,138 @@ def test_router_rights_validation(meta: dict[str, object], expected: str) -> Non
     from swarmlab.harness.live_agent import _router_fields
 
     assert _router_fields(meta, (), ())["rights_class"] == expected
+
+
+def test_guest_exact_edit(tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]) -> None:
+    from swarmlab.harness.live_agent import ToolResult, build_live_system_prompt
+
+    schema_names = [cast(dict[str, object], t["function"])["name"] for t in openai_tool_schemas()]
+    assert "edit_file" in schema_names
+    assert "edit_file" in build_live_system_prompt(problem, tool_mode="native")
+
+    sid = "a" * 32
+    workers[0].sessions[sid] = tmp_path
+    box = MicroVMToolbox(
+        RemoteWorkerClient(workers[0].url),
+        sid,
+        allowed_paths=("src",),
+        frozen_paths=("src/check.py",),
+        max_write_bytes=32,
+    )
+    (tmp_path / "src").mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("a\n")
+    target = tmp_path / "src/value"
+    target.write_bytes(b"a a\r\nb")
+
+    def edit(
+        old: str, new: str = "x", path: str = "src/value", all_matches: bool = False
+    ) -> ToolResult:
+        return box.execute(
+            "edit_file", dict(path=path, old_text=old, new_text=new, replace_all=all_matches)
+        )
+
+    try:
+        ambiguous = edit("a")
+        assert not ambiguous.ok and "2 matches" in ambiguous.observation
+        missing_old = edit("z")
+        assert not missing_old.ok and "not found" in missing_old.observation
+        missing_file = edit("a", path="src/missing")
+        assert not missing_file.ok and "missing" in missing_file.observation
+        frozen = edit("a", path="src/check.py")
+        assert not frozen.ok and "frozen" in frozen.observation
+        assert not edit("a", path="../value").ok
+        assert not edit("a", path="other").ok
+        assert not edit("").ok
+        assert not edit("a", "x" * 20, all_matches=True).ok
+        (tmp_path / "src/link").symlink_to(outside)
+        assert not edit("a", path="src/link").ok
+        (tmp_path / "src/dirlink").symlink_to(tmp_path)
+        assert not edit("a", path="src/dirlink/outside.txt").ok
+        ok_one = edit("b", "b\nc")
+        assert ok_one.ok and "+1 lines" in ok_one.observation
+        ok_all = edit("a", all_matches=True)
+        assert ok_all.ok and "2 match(es)" in ok_all.observation
+        assert target.read_bytes() == b"x x\r\nb\nc"
+        target.write_bytes(b"a\0")
+        assert not edit("a").ok
+    finally:
+        workers[0].sessions.pop(sid)
+
+
+@pytest.mark.parametrize("repair,turns", [(True, 6), (False, 6), (False, 3)])
+def test_v2_frozen_finish(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], repair: bool, turns: int
+) -> None:
+    script: list[tuple[str, dict[str, object]]] = [
+        ("bash", {"cmd": "echo bad >> check.py; echo 7 > value.txt"}),
+        ("finish", {"summary": "first"}),
+    ]
+    if repair:
+        script.append(("bash", {"cmd": "git checkout HEAD -- check.py"}))
+    script.append(("finish", {"summary": "second"}))
+    outcome = _live(
+        problem,
+        tmp_path,
+        workers[0],
+        workers[1],
+        script=script,
+        limits=AgentLimits(max_turns=turns, harness_profile="v2"),
+    ).run()
+    assert outcome.frozen_finish_bounced is (turns >= 4)
+    assert outcome.submitted_reason == ("first" if turns == 3 else "second")
+    assert bool(workers[1].verifies) is repair
+
+
+def test_guest_edit_cmd_length_cap_is_recoverable(
+    tmp_path: Path, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.cluster.fleet_dvr import _TOOL_CATEGORY
+    from swarmlab.harness.live_agent import WorkerError
+
+    assert _TOOL_CATEGORY["edit_file"] == "editor"
+
+    sid = "b" * 32
+    workers[0].sessions[sid] = tmp_path
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/big.py").write_text("x = 1\n")
+
+    real_exec = RemoteWorkerClient.exec
+
+    def capped_exec(
+        self: RemoteWorkerClient,
+        session_id: str,
+        cmd: str,
+        *,
+        cwd: str = "/work/repo",
+        timeout_s: int = 120,
+    ) -> Any:
+        if len(cmd) > 65535:
+            raise WorkerError("cmd exceeds 65535 chars", status=400)
+        return real_exec(self, session_id, cmd, cwd=cwd, timeout_s=timeout_s)
+
+    monkeypatch.setattr(RemoteWorkerClient, "exec", capped_exec)
+    box = MicroVMToolbox(RemoteWorkerClient(workers[0].url), sid, allowed_paths=("src",))
+    try:
+        # Both inputs are under default max_write_bytes (40_000), yet base64+wrapper
+        # exceeds worker_daemon's 65,535-char cmd limit.
+        too_wide = box.execute(
+            "edit_file",
+            {"path": "src/big.py", "old_text": "a" * 25000, "new_text": "b" * 25000},
+        )
+        assert not too_wide.ok and "65535" in too_wide.observation
+
+        # Quote/newline JSON escaping inflates payload even further.
+        escaped = box.execute(
+            "edit_file",
+            {"path": "src/big.py", "old_text": '"\n' * 15000, "new_text": '"\n' * 15000},
+        )
+        assert not escaped.ok and "65535" in escaped.observation
+
+        # Small valid edit still passes through cleanly.
+        ok = box.execute(
+            "edit_file", {"path": "src/big.py", "old_text": "x = 1", "new_text": "x = 2"}
+        )
+        assert ok.ok and (tmp_path / "src/big.py").read_text() == "x = 2\n"
+    finally:
+        workers[0].sessions.pop(sid)

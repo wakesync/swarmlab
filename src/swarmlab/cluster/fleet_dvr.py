@@ -75,6 +75,7 @@ _TOOL_CATEGORY = {
     "search": "shell",
     "read_file": "editor",
     "write_file": "editor",
+    "edit_file": "editor",
     "finish": "editor",
 }
 _REFEREE_ACTIONS = frozenset({"continue", "stop_plateau", "stop_regressed"})

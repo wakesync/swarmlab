@@ -86,7 +86,10 @@ class _ScopedSession:
         self, name: str, args: Mapping[str, object], *, call_id: str | None = None, turn: int = 0
     ) -> ToolResult:
         self.guard()
-        if name == "write_file" and validate_write_path(args.get("path"), self.owned)[1]:
+        if (
+            name in {"write_file", "edit_file"}
+            and validate_write_path(args.get("path"), self.owned)[1]
+        ):
             return ToolResult(name, False, "refused: write only the ticket's files", None, 0)
         if name == "bash":
             command = args.get("cmd", args.get("command"))
