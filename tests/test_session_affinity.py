@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import pytest
 
+from swarmlab.cluster.gateway_lease import TURN_KEY_HEADER, GatewayChatClient, GatewaySlotLease
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.cluster.ticket_agent import TicketAgent
 from swarmlab.cluster.ticket_review import FamilyCheckedClient
@@ -19,7 +20,10 @@ from swarmlab.cluster.ticket_store import TicketStore
 from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
+    ChatCompletion,
     LiveMicroVMAgent,
+    LLMClientError,
+    ModelInfo,
     ModelPricing,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
@@ -239,6 +243,75 @@ def test_live_agent_accepts_client_without_affinity(tmp_path: Path) -> None:
     llm = ScriptedChatClient([_tool_turn("bash", {"cmd": "ls"}), _tool_turn("finish", {})])
     _, turns = _run_live(tmp_path, llm)
     assert turns == llm.calls == 2
+
+
+def test_gateway_chat_client_forwards_affinity_across_turns_and_retries(
+    server: RecordingLLM, tmp_path: Path
+) -> None:
+    lease = GatewaySlotLease("fleet-a", "run", "ep-1", 1, "slot-tok", None, None, nonce="a" * 32)
+    failures = [LLMClientError("timed out", billing="ambiguous")]
+    seen: list[tuple[str, str | None]] = []
+
+    class _RetryingAffinityClient:
+        def __init__(self, inner: OpenAICompatibleLLMClient, turn_key: str) -> None:
+            self._inner = inner
+            self._turn_key = turn_key
+
+        @property
+        def model_info(self) -> ModelInfo:
+            return self._inner.model_info
+
+        def complete(
+            self,
+            messages: Sequence[Mapping[str, object]],
+            *,
+            tools: Sequence[Mapping[str, object]] | None = None,
+            budget: BudgetMeter | None = None,
+            session_affinity: str | None = None,
+        ) -> ChatCompletion:
+            seen.append((self._turn_key, session_affinity))
+            if failures:
+                raise failures.pop(0)
+            return self._inner.complete(
+                messages, tools=tools, budget=budget, session_affinity=session_affinity
+            )
+
+    def make_client(_token: str, headers: Mapping[str, str]) -> ChatClient:
+        inner = OpenAICompatibleLLMClient(
+            base_url=server.url,
+            model="test-model",
+            api_key="k",
+            extra_headers=headers,
+            is_free_route=True,
+        )
+        return _RetryingAffinityClient(inner, headers[TURN_KEY_HEADER])
+
+    gateway_client = GatewayChatClient(
+        lease, make_client, retries=1, retry_backoff_s=0.0, sleep=lambda _: None
+    )
+    assert supports_session_affinity(gateway_client)
+
+    server.script = [("bash", {"cmd": "ls"}), FINISH]
+    session_id, turns = _run_live(tmp_path, gateway_client)
+    expected = f"swarmlab:two-stage-test:{session_id}"
+    assert turns == 2
+    # Turn 0 fails once with ambiguous billing and retries with the same turn key and affinity.
+    assert seen == [
+        (lease.turn_key(0), expected),
+        (lease.turn_key(0), expected),
+        (lease.turn_key(1), expected),
+    ]
+    assert server.affinities() == [[expected], [expected]]
+
+
+def test_gateway_chat_client_falls_back_for_legacy_inner_client() -> None:
+    lease = GatewaySlotLease("fleet-a", "run", "ep-2", 1, "slot-tok", None, None, nonce="b" * 32)
+    inner = ScriptedChatClient([_tool_turn("finish", {})])
+    gateway_client = GatewayChatClient(
+        lease, lambda _token, _headers: inner, retries=0, retry_backoff_s=0.0
+    )
+    gateway_client.complete(MESSAGES, session_affinity="swarmlab:two-stage-test:s-legacy")
+    assert inner.calls == 1
 
 
 # ---------------------------------------------------------------------------

@@ -54,6 +54,7 @@ from swarmlab.harness.live_agent import (
     ModelInfo,
     ModelPricing,
     OpenAICompatibleLLMClient,
+    supports_session_affinity,
 )
 
 __all__ = [
@@ -663,6 +664,7 @@ class GatewayChatClient:
         *,
         tools: Sequence[Mapping[str, object]] | None = None,
         budget: BudgetMeter | None = None,
+        session_affinity: str | None = None,
     ) -> ChatCompletion:
         with self._lock:
             turn = self._turn
@@ -673,7 +675,15 @@ class GatewayChatClient:
                     with contextlib.ExitStack() as stack:
                         self._pin_attempt(stack)
                         client = self._make(self._lease.token, headers)
-                        completion = client.complete(messages, tools=tools, budget=budget)
+                        if session_affinity is not None and supports_session_affinity(client):
+                            completion = client.complete(
+                                messages,
+                                tools=tools,
+                                budget=budget,
+                                session_affinity=session_affinity,
+                            )
+                        else:
+                            completion = client.complete(messages, tools=tools, budget=budget)
                         if self._record is not None:
                             self._record(headers[TURN_KEY_HEADER])
                 except LLMClientError as exc:
