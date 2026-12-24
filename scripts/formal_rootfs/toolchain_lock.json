@@ -1,0 +1,49 @@
+{
+  "base_image": "python:3.12-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+  "debian_snapshot": "20261218T000000Z",
+  "image_name": "swarmlab-formal-rootfs-v1.ext4",
+  "schema": "swarmlab.formal-rootfs-lock/v1",
+  "source_date_epoch": 1797552000,
+  "toolchains": {
+    "dafny": {
+      "archive_name": "dafny-4.11.0-x64-ubuntu-22.04.zip",
+      "guest_bin": "/usr/local/bin/dafny",
+      "guest_dir": "/opt/formal/dafny",
+      "sha256": "a46a9ff7cdd720f7955854c78e95df13f4cfe6b80691b05f8654fe19e8267179",
+      "size_bytes": 65307946,
+      "url": "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip",
+      "version": "4.11.0",
+      "version_prefix": "4.11.0"
+    },
+    "lean4": {
+      "archive_name": "lean-4.14.0-linux.tar.zst",
+      "guest_bin": "/opt/formal/lean4/bin/lean",
+      "guest_dir": "/opt/formal/lean4",
+      "lake_bin": "/opt/formal/lean4/bin/lake",
+      "lake_version": "5.0.0-410fab7",
+      "lake_version_substring": "Lean version 4.14.0",
+      "sha256": "320f18e7d58271d95fced740522b5a5ed41b85b2af5bf0e8ab9a8dbc380e450a",
+      "size_bytes": 249860945,
+      "toolchain": "leanprover/lean4:v4.14.0",
+      "url": "https://github.com/leanprover/lean4/releases/download/v4.14.0/lean-4.14.0-linux.tar.zst",
+      "version": "v4.14.0",
+      "version_prefix": "Lean (version 4.14.0"
+    },
+    "python3": {
+      "guest_bin": "/opt/swarmlab-venv/bin/python",
+      "uv_sha256": "e42e9e4a196ef75d1089715574eb1fe9bb62d390da05c6c8b36650a4de23d59f",
+      "uv_version": "0.10.10",
+      "version": "3.12"
+    },
+    "z3": {
+      "archive_name": "z3-4.12.6-x64-glibc-2.31.zip",
+      "guest_bin": "/usr/local/bin/z3",
+      "guest_dir": "/opt/formal/z3",
+      "sha256": "55e2cc2afd82be700c651dbc0f39602b71563d160c9d9a04f05a23488ea0b44d",
+      "size_bytes": 48161825,
+      "url": "https://github.com/Z3Prover/z3/releases/download/z3-4.12.6/z3-4.12.6-x64-glibc-2.31.zip",
+      "version": "4.12.6",
+      "version_prefix": "Z3 version 4.12.6"
+    }
+  }
+}

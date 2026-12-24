@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# PID 1 of the formal-verification Firecracker guest. Two modes:
+#   swarm.mode=vsockd  serve commands on AF_VSOCK port 5000
+#   otherwise          run /work/.swarm-run.sh once and record its result on /work
+export PATH=/opt/formal/lean4/bin:/opt/formal/dafny:/opt/formal/z3/bin:/opt/swarmlab-venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+ln -sfn /proc/self/fd /dev/fd
+ln -sfn /proc/self/fd/0 /dev/stdin
+ln -sfn /proc/self/fd/1 /dev/stdout
+ln -sfn /proc/self/fd/2 /dev/stderr
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=25% tmpfs /dev/shm
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=50% tmpfs /tmp
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=25% tmpfs /run
+hostname swarmlab-formal
+
+# Loopback only; no external network interface exists in this guest.
+ip link set lo up
+
+finish() {
+  sync
+  umount /work 2>/dev/null
+  python3 -c 'import ctypes; ctypes.CDLL(None).reboot(0x01234567)'
+  echo b >/proc/sysrq-trigger
+}
+
+if ! mount -t ext4 -o rw,noatime,nosuid,nodev /dev/vdb /work; then
+  echo "swarm-guest-init: no work disk" >/dev/console
+  finish
+fi
+chown 1000:1000 /work
+chmod 0755 /work
+if [ -d /work/repo ]; then
+  chown -R 1000:1000 /work/repo
+  chmod 0755 /work/repo
+fi
+
+if [[ " $(cat /proc/cmdline) " == *" swarm.mode=vsockd "* ]]; then
+  swarm-vsock-agent
+  finish
+fi
+
+mapfile -t guest_env </etc/swarmlab-guest.env
+workdir=/work
+[ -d /work/repo ] && workdir=/work/repo
+rc=127
+if [ -f /work/.swarm-run.sh ]; then
+  (
+    cd "$workdir" || exit 126
+    exec env -i "${guest_env[@]}" setpriv --reuid=1000 --regid=1000 --init-groups \
+      --no-new-privs bash /work/.swarm-run.sh
+  ) >/run/stdout 2>/run/stderr </dev/null
+  rc=$?
+else
+  echo "swarm-guest-init: no run script" >/run/stderr
+fi
+
+setpriv --reuid=1000 --regid=1000 --clear-groups bash -c 'kill -KILL -1' 2>/dev/null
+chown 0:0 /work
+rm -rf /work/.swarm-stdout /work/.swarm-stderr /work/.swarm-exitcode
+cp /run/stdout /work/.swarm-stdout &&
+  cp /run/stderr /work/.swarm-stderr &&
+  printf '%d\n' "$rc" >/work/.swarm-exitcode
+finish
