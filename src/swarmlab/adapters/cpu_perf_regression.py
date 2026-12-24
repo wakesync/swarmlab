@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from statistics import median
+from typing import Any, Literal, cast
 
 PACK = Path(__file__).resolve().parents[3] / "problems" / "cpu-perf-regression-v1"
 Split = Literal["train", "held_out"]
@@ -34,10 +36,12 @@ class Result:
 
 
 def list_tasks(split: Split | None = "train") -> tuple[Task, ...]:
+    if split not in (None, "train", "held_out"):
+        raise ValueError("unknown split")
     raw = (PACK / "manifest.json").read_bytes()
     if (
         hashlib.sha256(raw).hexdigest()
-        != "d97af3c32dfc2b7a81b7e971017a14b9d273d4273a6bcbc5ab473c5d48af3dab"
+        != "71bde46657e3af7fb4e7731306b8b5787e0f395474a054370b4cf687aa891ac5"
     ):
         raise ValueError("manifest drift")
     manifest = json.loads(raw)
@@ -61,8 +65,9 @@ def load_task(task_id: str) -> Task:
     raise ValueError("unknown task")
 
 
-def materialize_task(task_id: str, dest_dir: Path) -> Path:
-    load_task(task_id)
+def materialize_task(task_id: str, dest_dir: Path, *, allow_held_out: bool = False) -> Path:
+    if load_task(task_id).never_train and allow_held_out is not True:
+        raise ValueError("held out")
     dest_dir.mkdir(parents=True, exist_ok=True)
     if any(dest_dir.iterdir()):
         raise ValueError("expected empty destination")
@@ -119,9 +124,16 @@ def _source(text: str, base: str) -> str:
 
 
 def verify_candidate(
-    task_dir: Path, candidate_code_or_patch: str, reps: int = 3, paired: bool = True
+    task_dir: Path,
+    candidate_code_or_patch: str,
+    reps: int = 9,
+    paired: bool = True,
+    *,
+    expected_task_id: str | None = None,
 ) -> Result:
     try:
+        if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
+            raise ValueError("empty submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
         if {p.name for p in task_dir.iterdir()} != {".task", "test_public.py", "target.py"} or any(
@@ -129,6 +141,8 @@ def verify_candidate(
         ):
             raise ValueError("unexpected files")
         task = load_task((task_dir / ".task").read_text())
+        if expected_task_id is not None and expected_task_id != task.task_id:
+            raise ValueError("assignment mismatch")
         root = PACK / task.task_id
         if (task_dir / "test_public.py").read_bytes() != (root / "test_public.py").read_bytes():
             raise ValueError("public drift")
@@ -138,11 +152,55 @@ def verify_candidate(
             input=source,
             text=True,
             capture_output=True,
-            timeout=6,
+            timeout=30,
             check=True,
         )
-        data = json.loads(proc.stdout)
-        data["abba_ns"] = tuple(tuple(row) for row in data.get("abba_ns", []))
+        raw = json.loads(proc.stdout)
+        if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys():
+            raise ValueError("schema")
+        data = cast(dict[str, Any], raw)
+        rows = cast(list[list[int]], data["abba_ns"])
+        speed = data["speedup"]
+        if (
+            type(data["abba_ns"]) is not list
+            or not isinstance(data["error"], str)
+            or any(
+                type(data[k]) is not bool for k in ("public_passed", "hidden_passed", "improved")
+            )
+            or (data["hidden_passed"] and not data["public_passed"])
+        ):
+            raise ValueError("fields")
+        if data["verdict"] == "pass":
+            if (
+                not data["hidden_passed"]
+                or data["error"]
+                or len(rows) != reps
+                or type(speed) is not float
+                or not math.isfinite(speed)
+                or any(
+                    type(row) is not list
+                    or len(row) != 4
+                    or any(type(x) is not int or x <= 0 for x in row)
+                    or min(row[0], row[3]) < 100_000
+                    for row in rows
+                )
+            ):
+                raise ValueError("timings")
+            ratios = sorted((a + d) / (b + c) for a, b, c, d in rows)
+            if speed != median(ratios) or (
+                data["improved"] and (speed < 1.15 or ratios[(reps - 1) // 4] <= 1.05)
+            ):
+                raise ValueError("speedup")
+        elif data["verdict"] != "fail" or rows or speed is not None or data["improved"]:
+            raise ValueError("verdict")
+        data["abba_ns"] = tuple(tuple(row) for row in rows)
         return Result(**data)
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
         return Result(error="invalid submission or worker failure")

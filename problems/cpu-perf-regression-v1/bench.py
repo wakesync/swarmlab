@@ -3,8 +3,10 @@
 import ast
 import builtins
 import json
+import marshal
 import os
 import runpy
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -45,22 +47,71 @@ def module(code: Any) -> ModuleType:
     return target
 
 
-def measure(code: Any, args: tuple[object, ...]) -> tuple[list[int], int]:
-    # A fresh module per leg prevents reusing prior answers. Charge module setup too.
-    start = perf_counter_ns()
-    output: list[int] = module(code).solve(*args)
-    elapsed = perf_counter_ns() - start
-    if type(output) is not list or not all(type(v) is int for v in output) or elapsed <= 0:
-        raise ValueError("invalid result")
+def child() -> None:
+    # Only the trusted parent serializes marshal data. Never unmarshal replies.
+    source, args = marshal.load(sys.stdin.buffer)
+    code = compile_source(source)
+    with os.fdopen(os.dup(1), "wb") as reply:
+        os.dup2(2, 1)
+        reply.write(b"ready\n")
+        reply.flush()
+        if sys.stdin.buffer.read(1) != b"!":
+            raise ValueError("missing start")
+        answer = module(code).solve(*args)
+        if type(answer) is not list or any(type(x) is not int for x in answer):
+            raise ValueError("invalid answer")
+        reply.write(json.dumps(answer).encode() + b"\n")
+
+
+def measure(source: str, args: tuple[object, ...]) -> tuple[list[int], int]:
+    with subprocess.Popen(
+        [sys.executable, "-IBS", __file__, "--leg"],
+        env={},
+        cwd="/",
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        assert proc.stdin and proc.stdout
+        try:
+            marshal.dump((source, args), proc.stdin)
+            proc.stdin.flush()
+            if proc.stdout.readline() != b"ready\n":
+                raise ValueError("leg startup")
+            start = perf_counter_ns()
+            proc.stdin.write(b"!")
+            proc.stdin.flush()
+            raw = proc.stdout.readline(4_000_000)
+            elapsed = perf_counter_ns() - start
+            if not raw.endswith(b"\n") or proc.stdout.read(1) or proc.wait() or elapsed <= 0:
+                raise ValueError("leg failure")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    output = json.loads(raw)
+    if type(output) is not list or any(type(x) is not int for x in output):
+        raise ValueError("invalid output")
     return output, elapsed
+
+
+def solve_tree(source: str) -> str:
+    return ast.dump(
+        next(
+            n
+            for n in ast.parse(source).body
+            if isinstance(n, ast.FunctionDef) and n.name == "solve"
+        )
+    )
 
 
 def run(report: dict[str, Any]) -> None:
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     root = Path(sys.argv[1])
-    base = compile_source((root / "target.py").read_text())
-    candidate = compile_source(sys.stdin.read())
-    sys.modules["target"] = module(candidate)
+    base = (root / "target.py").read_text()
+    candidate = sys.stdin.read()
+    proxy = ModuleType("target")
+    proxy.solve = lambda *args: measure(candidate, args)[0]
+    sys.modules["target"] = proxy
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
         runpy.run_path(str(root / "test_public.py"))["Public"]
     )
@@ -91,12 +142,25 @@ def run(report: dict[str, Any]) -> None:
         verdict="pass",
         abba_ns=samples,
         speedup=speedup,
-        improved=speedup >= 1.10 and base != candidate,
+        improved=speedup >= 1.15
+        and sorted(ratios)[(len(ratios) - 1) // 4] > 1.05
+        and solve_tree(base) != solve_tree(candidate),
     )
 
 
 if __name__ == "__main__":
-    report: dict[str, Any] = dict(verdict="fail")
+    if sys.argv[1:] == ["--leg"]:
+        child()
+        sys.exit(0)
+    report: dict[str, Any] = dict(
+        verdict="fail",
+        public_passed=False,
+        hidden_passed=False,
+        improved=False,
+        abba_ns=[],
+        speedup=None,
+        error="",
+    )
     try:
         run(report)
     except Exception:

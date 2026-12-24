@@ -16,7 +16,7 @@ def test_split() -> None:
 
 @pytest.mark.parametrize("name", [t.task_id for t in list_tasks(None)])
 def test_baseline(tmp_path: Path, name: str) -> None:
-    root = materialize_task(name, tmp_path)
+    root = materialize_task(name, tmp_path, allow_held_out=True)
     assert not (root / "hidden_tests.py").exists()
     result = verify_candidate(root, (root / "target.py").read_text(), reps=1)
     assert result.verdict == "pass" and result.public_passed and result.hidden_passed
@@ -40,7 +40,7 @@ def test_baseline(tmp_path: Path, name: str) -> None:
     ],
 )
 def test_speedup(tmp_path: Path, name: str, code: str) -> None:
-    root = materialize_task(name, tmp_path)
+    root = materialize_task(name, tmp_path, allow_held_out=True)
     patch = "".join(
         difflib.unified_diff(
             (root / "target.py").read_text().splitlines(True),
@@ -51,7 +51,7 @@ def test_speedup(tmp_path: Path, name: str, code: str) -> None:
     )
     result = verify_candidate(root, patch)
     assert result.improved and result.speedup and result.speedup > 1.5
-    assert result.hidden_passed and result.public_passed and len(result.abba_ns) == 3
+    assert result.hidden_passed and result.public_passed and len(result.abba_ns) == 9
     print(name, result.speedup)
 
 
@@ -74,3 +74,44 @@ def test_bad(tmp_path: Path) -> None:
     )
     result = verify_candidate(root, code)
     assert result.hidden_passed and result.verdict == "fail" and result.speedup is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'def solve(*args):\n g=(g.gi_frame.f_back for _ in [0])\n return next(g).f_back.f_locals["expected"]',
+        'def solve(*args):\n g=(g.gi_frame.f_back for _ in [0])\n next(g).f_back.f_globals["median"]=lambda _:99.0\n return []',
+        'import statistics\ndef solve(*args): return statistics.sys.modules["__main__"].expected',
+        """import os
+print('{"verdict":"pass","improved":true}',flush=True)
+os._exit(0)""",
+    ],
+)
+def test_worker_isolation(tmp_path: Path, code: str) -> None:
+    result = verify_candidate(materialize_task("rolling", tmp_path), code)
+    assert result.verdict != "pass" and not result.improved
+
+
+def test_noop(tmp_path: Path) -> None:
+    root = materialize_task("rolling", tmp_path)
+    code = (root / "target.py").read_text() + "\nUNUSED = 1\n"
+    result = verify_candidate(root, code, expected_task_id="rolling")
+    assert result.verdict == "pass" and not result.improved
+    assert verify_candidate(root, code, expected_task_id="frequency").verdict == "fail"
+    assert verify_candidate(root, None).verdict == "fail"  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError):
+        list_tasks("invalid")  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="held out"):
+        materialize_task(list_tasks("held_out")[0].task_id, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "raw", ["null", "[]", "{}", "not-json", '{"verdict":"pass","improved":true}']
+)
+def test_invalid_report(tmp_path: Path, raw: str) -> None:
+    from unittest.mock import patch
+
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = raw
+        result = verify_candidate(materialize_task("rolling", tmp_path), "pass")
+        assert result.verdict == "fail" and not result.improved and result.error

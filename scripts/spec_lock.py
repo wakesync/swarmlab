@@ -13,6 +13,7 @@ required to exist as real non-symlink directories.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import sys
@@ -123,6 +124,29 @@ def _verify_lean4_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) 
     verifier(lock_obj)
 
 
+def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
+    try:
+        raw = lock_path.read_bytes()
+        if (
+            hashlib.sha256(raw).hexdigest()
+            != "a4cbe9ef326c0c69396da16e20cb29adbb2f0f25331bdfb1bce88afa852a5808"
+        ):
+            raise ValueError("CPU lock drift")
+        expected: dict[str, str] = json.loads(raw)
+        for path in pack_dir.rglob("*"):
+            if path.is_symlink() or (
+                path.is_file()
+                and path != lock_path
+                and str(path.relative_to(pack_dir)) not in expected
+            ):
+                raise ValueError("unexpected CPU pack entry")
+        for name, digest in expected.items():
+            if hashlib.sha256((pack_dir / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"CPU pack drift: {name}")
+    except OSError as exc:
+        raise ValueError("unreadable CPU pack") from exc
+
+
 _PackVerifier = Callable[[Path, Path], None]
 
 
@@ -134,6 +158,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
             )
             for name in ("flashprove", *FP2_PACKS)
         },
+        "cpu-perf-regression-v1": _verify_cpu_pack,
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
         ),
@@ -144,6 +169,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
 
 
 PINNED_PACK_NAMES: tuple[str, ...] = (
+    "cpu-perf-regression-v1",
     "dafny-repair-mini",
     "flashprove",
     "lean4-proof-mini",
