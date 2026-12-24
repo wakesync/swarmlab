@@ -63,6 +63,7 @@ DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_TIMEOUT_SECONDS = 60.0
 _READ_CHUNK_BYTES = 65_536
 _MAX_FIREWALL_DEPTH = 16
+_MAX_CONTENT_LENGTH_DIGITS = 20
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$", re.ASCII)
@@ -71,7 +72,12 @@ _HOSTNAME_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*$", re.ASCII)
 _CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_SEP_RE = re.compile(r"[-_]+")
 _GYM_TOKEN_RE = re.compile(r"^gym[0-9]*$")
+
+# Exact FlashProve Witness metric keys exempted ONLY directly under receipt.metrics
+# with finite numeric (non-bool) values.
+_ALLOWED_RECEIPT_METRICS_KEYS = frozenset({"heldout_used", "heldout_pool_size"})
 
 # Explicit public-Arena marker keys. At least one valid public marker must be
 # present on every status document, receipts envelope, or un-enveloped row.
@@ -172,6 +178,15 @@ KNOWN_REPO_HELD_OUT_PROBLEM_IDS: frozenset[str] = frozenset(
         "calendar_run",
         "window",
     }
+)
+
+
+def _normalize_problem_id_key(problem_id: str) -> str:
+    return _SEP_RE.sub("_", unicodedata.normalize("NFKC", problem_id).strip().lower())
+
+
+_NORMALIZED_REPO_HELD_OUT_IDS: frozenset[str] = frozenset(
+    _normalize_problem_id_key(pid) for pid in KNOWN_REPO_HELD_OUT_PROBLEM_IDS
 )
 
 # Exact partition of VerificationReceipt fields by Witness Ed25519 signature scope
@@ -381,24 +396,51 @@ def _loads_strict(text: str) -> object:
 
 
 def _constant_time_str_eq(left: str, right: str) -> bool:
-    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+    try:
+        left_bytes = left.encode("utf-8")
+        right_bytes = right.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(left_bytes, right_bytes)
 
 
 def _normalize_hex64(value: str, label: str) -> str:
     cleaned = value.strip().lower()
+    if _has_forbidden_control_char(cleaned):
+        raise JoinCliError(f"{label} contains forbidden control characters")
     if not _HEX64_RE.fullmatch(cleaned):
         raise JoinCliError(f"{label} must be 64 hexadecimal characters")
     return cleaned
 
 
+def _is_forbidden_control_char(ch: str) -> bool:
+    code = ord(ch)
+    if code < 32 or 0x7F <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
+        return True
+    return unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
 def _has_forbidden_control_char(text: str) -> bool:
+    return any(_is_forbidden_control_char(ch) for ch in text)
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Escape ASCII/Unicode control, formatting, separator, and surrogate characters."""
+    if not _has_forbidden_control_char(text):
+        return text
+    out: list[str] = []
     for ch in text:
-        code = ord(ch)
-        if code < 32 or 0x7F <= code <= 0x9F:
-            return True
-        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
-            return True
-    return False
+        if _is_forbidden_control_char(ch):
+            code = ord(ch)
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _require_nonempty_printable(value: object, label: str) -> str:
@@ -615,7 +657,11 @@ def validate_readonly_url(url: str) -> ValidatedEndpoint:
         try:
             numeric = socket.inet_aton(host)
         except OSError:
-            if not _HOSTNAME_RE.fullmatch(host):
+            if (
+                not _HOSTNAME_RE.fullmatch(host)
+                or len(host) > 253
+                or any(len(label) > 63 for label in host.split("."))
+            ):
                 raise UnsafeUrlError("URL hostname is invalid") from None
         else:
             if str(ipaddress.IPv4Address(numeric)) != host:
@@ -660,7 +706,14 @@ def _parse_content_length(response: http.client.HTTPResponse, *, max_bytes: int)
     cleaned = raw_values[0].strip()
     if not _ASCII_DIGITS_RE.fullmatch(cleaned):
         raise UnsafeUrlError("invalid Content-Length header")
-    declared = int(cleaned)
+    if len(cleaned) > _MAX_CONTENT_LENGTH_DIGITS:
+        raise UnsafeUrlError(
+            f"Content-Length header exceeds maximum allowed size ({max_bytes} bytes)"
+        )
+    try:
+        declared = int(cleaned)
+    except ValueError:
+        raise UnsafeUrlError("invalid Content-Length header") from None
     if declared > max_bytes:
         raise UnsafeUrlError(f"response exceeds maximum allowed size ({max_bytes} bytes)")
     return declared
@@ -682,7 +735,7 @@ def fetch_readonly_bytes(
     deadline = time.monotonic() + timeout
     try:
         infos = socket.getaddrinfo(endpoint.host, endpoint.port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise UnsafeUrlError(f"DNS lookup failed for {endpoint.host}: {exc}") from None
     if not infos:
         raise UnsafeUrlError(f"no addresses resolved for {endpoint.host}")
@@ -827,12 +880,59 @@ def _is_known_repo_held_out(problem_id: str) -> bool:
     cleaned = unicodedata.normalize("NFKC", problem_id).strip().lower()
     if cleaned in KNOWN_REPO_HELD_OUT_PROBLEM_IDS:
         return True
+    if _normalize_problem_id_key(cleaned) in _NORMALIZED_REPO_HELD_OUT_IDS:
+        return True
     for sep in (":", "/"):
         if sep in cleaned:
             tail = cleaned.rsplit(sep, 1)[-1]
-            if tail in KNOWN_REPO_HELD_OUT_PROBLEM_IDS:
+            if (
+                tail in KNOWN_REPO_HELD_OUT_PROBLEM_IDS
+                or _normalize_problem_id_key(tail) in _NORMALIZED_REPO_HELD_OUT_IDS
+            ):
                 return True
     return False
+
+
+def _assert_safe_receipt_metrics(value: object, *, context: str) -> None:
+    """Validate receipt.metrics with a narrow exemption for FlashProve Witness counters.
+
+    Only the exact keys ``heldout_used`` and ``heldout_pool_size`` directly under
+    ``receipt.metrics`` with finite numeric (non-bool) values are exempted. All other
+    ``held_out`` / ``heldout`` keys and all nested occurrences fail closed.
+    """
+    if not isinstance(value, Mapping):
+        raise FirewallViolationError(f"{context}: must be a JSON object")
+    mapping = cast("Mapping[object, object]", value)
+    for raw_key, item in mapping.items():
+        if not isinstance(raw_key, str):
+            raise FirewallViolationError(f"{context}: non-string JSON key refused")
+        if raw_key in _ALLOWED_RECEIPT_METRICS_KEYS:
+            try:
+                _require_finite_number(item, f"{context}.{raw_key}")
+            except JoinCliError as exc:
+                raise FirewallViolationError(
+                    f"{context}: exempted FlashProve metric {raw_key!r} must be a finite number"
+                ) from exc
+            continue
+        if _is_forbidden_label(raw_key):
+            raise FirewallViolationError(f"{context}: refusing restricted key {raw_key!r}")
+        if raw_key in ("public", "is_public") and item is not True:
+            raise FirewallViolationError(
+                f"{context}: refusing non-public nested marker {raw_key!r}={item!r}"
+            )
+        if raw_key == "visibility" and (
+            not isinstance(item, str) or _normalize_token(item) not in _ALLOWED_PUBLIC_VISIBILITIES
+        ):
+            raise FirewallViolationError(
+                f"{context}: refusing non-public nested visibility {raw_key!r}={item!r}"
+            )
+        if raw_key == "split" and (
+            not isinstance(item, str) or _normalize_token(item) not in _ALLOWED_PUBLIC_SPLITS
+        ):
+            raise FirewallViolationError(
+                f"{context}: refusing non-public nested split {raw_key!r}={item!r}"
+            )
+        _assert_safe_nested_value(item, context=f"{context}.{raw_key}", depth=2)
 
 
 def _assert_safe_nested_value(value: object, *, context: str, depth: int) -> None:
@@ -882,6 +982,7 @@ def assert_public_arena_record(
     context: str = "record",
     allowed_keys: frozenset[str] | None = None,
     require_public_marker: bool = True,
+    allow_flashprove_metrics: bool = False,
     _depth: int = 0,
 ) -> bool:
     """Fail-closed allowlist public-Arena firewall over a JSON object.
@@ -942,6 +1043,9 @@ def assert_public_arena_record(
                         f"{context}: refusing restricted tag {item!r} in {raw_key!r}"
                     )
             continue
+        if raw_key == "metrics" and allow_flashprove_metrics:
+            _assert_safe_receipt_metrics(value, context=f"{context}.metrics")
+            continue
 
         _assert_safe_nested_value(value, context=f"{context}.{raw_key}", depth=_depth + 1)
 
@@ -964,6 +1068,65 @@ def _extract_manifest_string_ids(raw: object, label: str) -> set[str]:
     return out
 
 
+def _classify_manifest_markers(
+    mapping: Mapping[str, object], *, context: str
+) -> Literal["public", "held_out", "non_public", "neutral"]:
+    """Classify public, held-out, or non-public markers on a manifest object fail-closed."""
+    saw_public = False
+    saw_held_out = False
+    saw_non_public = False
+
+    for key in ("public", "is_public"):
+        if key in mapping and mapping[key] is not None:
+            val = mapping[key]
+            if not isinstance(val, bool):
+                raise FirewallViolationError(f"{context}: {key!r} must be a boolean")
+            if val is True:
+                saw_public = True
+            else:
+                saw_held_out = True
+
+    for key in ("never_train", "held_out"):
+        if key in mapping and mapping[key] is not None:
+            val = mapping[key]
+            if not isinstance(val, bool):
+                raise FirewallViolationError(f"{context}: {key!r} must be a boolean")
+            if val is True:
+                saw_held_out = True
+
+    if "visibility" in mapping and mapping["visibility"] is not None:
+        vis_val = mapping["visibility"]
+        if not isinstance(vis_val, str) or not vis_val.strip():
+            raise FirewallViolationError(f"{context}: 'visibility' must be a non-empty string")
+        if _normalize_token(vis_val) in _ALLOWED_PUBLIC_VISIBILITIES:
+            saw_public = True
+        else:
+            saw_held_out = True
+
+    if "split" in mapping and mapping["split"] is not None:
+        split_val = mapping["split"]
+        if not isinstance(split_val, str) or not split_val.strip():
+            raise FirewallViolationError(f"{context}: 'split' must be a non-empty string")
+        if _normalize_token(split_val) in _ALLOWED_PUBLIC_SPLITS:
+            saw_public = True
+        elif _is_forbidden_label(split_val):
+            saw_held_out = True
+        else:
+            saw_non_public = True
+
+    if saw_public and (saw_held_out or saw_non_public):
+        raise FirewallViolationError(
+            f"{context}: contradictory public and non-public classification markers"
+        )
+    if saw_held_out:
+        return "held_out"
+    if saw_non_public:
+        return "non_public"
+    if saw_public:
+        return "public"
+    return "neutral"
+
+
 def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> PublicArenaManifest:
     """Load and validate an optional local ``--public-manifest`` JSON file fail-closed."""
     text = read_local_text(path, max_bytes=max_bytes)
@@ -972,31 +1135,28 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
         raise FirewallViolationError("public manifest must be a JSON object")
     obj = cast("Mapping[str, object]", parsed)
 
+    root_cls = _classify_manifest_markers(obj, context="public manifest")
+    if root_cls == "held_out":
+        raise FirewallViolationError(
+            "public manifest root declares non-public or held-out classification"
+        )
+
     allowed: set[str] = set()
     held_out: set[str] = set()
 
     # Explicit public problem ID lists.
     for key in ("public_problem_ids", "public_hill_ids"):
         if key in obj:
+            if root_cls == "non_public":
+                raise FirewallViolationError(
+                    f"public manifest root has non-public split contradicting {key!r}"
+                )
             allowed.update(_extract_manifest_string_ids(obj[key], key))
 
     # Plain problem_ids / hill_ids require an explicit public marker on the manifest.
     for key in ("problem_ids", "hill_ids"):
         if key in obj:
-            has_pub_marker = (
-                obj.get("public") is True
-                or obj.get("is_public") is True
-                or (
-                    isinstance(obj.get("visibility"), str)
-                    and _normalize_token(cast(str, obj["visibility"]))
-                    in _ALLOWED_PUBLIC_VISIBILITIES
-                )
-                or (
-                    isinstance(obj.get("split"), str)
-                    and _normalize_token(cast(str, obj["split"])) in _ALLOWED_PUBLIC_SPLITS
-                )
-            )
-            if not has_pub_marker:
+            if root_cls != "public":
                 raise FirewallViolationError(
                     f"public manifest using {key!r} must include an explicit public marker"
                 )
@@ -1022,35 +1182,16 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
             if raw_id is None:
                 raw_id = entry_map.get("task_id")
             pid = _require_nonempty_printable(raw_id, f"manifest.{list_key}[{idx}].problem_id")
-            split_val = entry_map.get("split")
-            vis_val = entry_map.get("visibility")
-            is_held_out_entry = (
-                entry_map.get("never_train") is True
-                or entry_map.get("held_out") is True
-                or entry_map.get("public") is False
-                or entry_map.get("is_public") is False
-                or (isinstance(split_val, str) and _is_forbidden_label(split_val))
-                or (isinstance(vis_val, str) and _is_forbidden_label(vis_val))
+            entry_cls = _classify_manifest_markers(
+                entry_map, context=f"public manifest {list_key}[{idx}]"
             )
-            if is_held_out_entry:
+            if entry_cls == "held_out":
                 held_out.add(pid)
-                continue
-            is_explicit_public_entry = (
-                entry_map.get("public") is True
-                or entry_map.get("is_public") is True
-                or (
-                    isinstance(split_val, str)
-                    and _normalize_token(split_val) in _ALLOWED_PUBLIC_SPLITS
-                )
-                or (
-                    isinstance(vis_val, str)
-                    and _normalize_token(vis_val) in _ALLOWED_PUBLIC_VISIBILITIES
-                )
-            )
-            if is_explicit_public_entry:
+            elif entry_cls == "public":
                 allowed.add(pid)
 
-    # Track-based Arena pack manifests (e.g. problems/yukon-proximity-prize/manifest.json).
+    # Track-based Arena pack manifests (e.g. repo Yukon track manifests with explicit
+    # pack-level public classification OR per-track/per-problem public markers).
     if "tracks" in obj:
         raw_tracks = obj["tracks"]
         if not isinstance(raw_tracks, list):
@@ -1068,21 +1209,24 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
             pid = _require_nonempty_printable(
                 prob_map.get("problem_id"), f"manifest.tracks[{idx}].problem.problem_id"
             )
-            track_split = track_map.get("split")
-            prob_split = prob_map.get("split")
-            is_held_out_track = (
-                track_map.get("never_train") is True
-                or track_map.get("held_out") is True
-                or track_map.get("public") is False
-                or prob_map.get("never_train") is True
-                or prob_map.get("held_out") is True
-                or prob_map.get("public") is False
-                or (isinstance(track_split, str) and _is_forbidden_label(track_split))
-                or (isinstance(prob_split, str) and _is_forbidden_label(prob_split))
+            track_cls = _classify_manifest_markers(
+                track_map, context=f"public manifest tracks[{idx}]"
             )
-            if is_held_out_track:
+            prob_cls = _classify_manifest_markers(
+                prob_map, context=f"public manifest tracks[{idx}].problem"
+            )
+            if (track_cls == "public" and prob_cls in ("held_out", "non_public")) or (
+                prob_cls == "public" and track_cls in ("held_out", "non_public")
+            ):
+                raise FirewallViolationError(
+                    f"public manifest tracks[{idx}]: contradictory classification "
+                    "between track and problem"
+                )
+            if "held_out" in (track_cls, prob_cls):
                 held_out.add(pid)
-            else:
+            elif "non_public" in (track_cls, prob_cls):
+                continue
+            elif "public" in (track_cls, prob_cls) or root_cls == "public":
                 allowed.add(pid)
 
     if not allowed and not held_out:
@@ -1090,7 +1234,12 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
             "public manifest must declare at least one public or held-out problem ID"
         )
 
-    overlap = allowed & held_out
+    normalized_held_out = {_normalize_problem_id_key(pid) for pid in held_out}
+    overlap = {
+        pid
+        for pid in allowed
+        if pid in held_out or _normalize_problem_id_key(pid) in normalized_held_out
+    }
     if overlap:
         raise FirewallViolationError(
             f"public manifest lists problem ID(s) as both public and held-out: {sorted(overlap)!r}"
@@ -1131,7 +1280,13 @@ def _assert_allowed_problem_id(
             f"{context}: refusing known repo held-out problem_id {problem_id!r}"
         )
     if manifest is not None:
-        if problem_id in manifest.held_out_problem_ids:
+        normalized_manifest_held_out = {
+            _normalize_problem_id_key(pid) for pid in manifest.held_out_problem_ids
+        }
+        if (
+            problem_id in manifest.held_out_problem_ids
+            or _normalize_problem_id_key(problem_id) in normalized_manifest_held_out
+        ):
             raise FirewallViolationError(
                 f"{context}: refusing manifest held-out problem_id {problem_id!r}"
             )
@@ -1516,8 +1671,9 @@ def _parse_receipt_collection(
     if isinstance(single, Mapping):
         obj = cast("Mapping[str, object]", single)
         if "receipts" in obj:
+            envelope_meta = {k: v for k, v in obj.items() if k != "receipts"}
             assert_public_arena_record(
-                obj,
+                envelope_meta,
                 context="receipts_envelope",
                 allowed_keys=_RECEIPT_ENVELOPE_ALLOWED_KEYS,
                 require_public_marker=True,
@@ -1580,8 +1736,9 @@ def _parse_verified_receipt_row(
     receipt_body: dict[str, object]
 
     if "receipt" in row:
+        wrapper_meta = {k: v for k, v in row.items() if k != "receipt"}
         assert_public_arena_record(
-            row,
+            wrapper_meta,
             context=ctx,
             allowed_keys=_RECEIPT_WRAPPER_ALLOWED_KEYS,
             require_public_marker=require_row_public_marker,
@@ -1595,6 +1752,7 @@ def _parse_verified_receipt_row(
             context=f"{ctx}.receipt",
             allowed_keys=_VERIFICATION_RECEIPT_ALLOWED_KEYS,
             require_public_marker=False,
+            allow_flashprove_metrics=True,
         )
         receipt_body = dict(inner_map)
     else:
@@ -1603,6 +1761,7 @@ def _parse_verified_receipt_row(
             context=ctx,
             allowed_keys=_DIRECT_RECEIPT_ROW_ALLOWED_KEYS,
             require_public_marker=require_row_public_marker,
+            allow_flashprove_metrics=True,
         )
         receipt_body = {k: v for k, v in row.items() if k not in _PUBLIC_MARKER_KEYS}
 
@@ -1758,7 +1917,13 @@ def verify_receipt_file(
 
 
 def _write_json(payload: Mapping[str, object]) -> None:
-    sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+    sys.stdout.write(serialized.replace("\x7f", "\\u007f") + "\n")
+
+
+def _write_cli_error(message: str, *, prefix: str = "error") -> None:
+    """Write a single-line terminal-safe error/FAIL message to stderr."""
+    sys.stderr.write(f"{prefix}: {_sanitize_terminal_text(message)}\n")
 
 
 def _resolve_public_key_arg(args: argparse.Namespace) -> str:
@@ -1864,7 +2029,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         if args.json:
             _write_json({"error": str(exc), "ok": False})
         else:
-            sys.stderr.write(f"error: {exc}\n")
+            _write_cli_error(str(exc), prefix="error")
         return 1
 
     if args.json:
@@ -1898,7 +2063,7 @@ def _cmd_receipts(args: argparse.Namespace) -> int:
         if args.json:
             _write_json({"error": str(exc), "ok": False})
         else:
-            sys.stderr.write(f"error: {exc}\n")
+            _write_cli_error(str(exc), prefix="error")
         return 1
 
     if args.json:
@@ -1936,7 +2101,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
                 }
             )
         else:
-            sys.stderr.write(f"FAIL: {exc}\n")
+            _write_cli_error(str(exc), prefix="FAIL")
         return 1
 
     result = verify_receipt_file(
@@ -1959,7 +2124,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         )
     else:
         detail = "; ".join(result.errors) if result.errors else "verification failed"
-        sys.stderr.write(f"FAIL: {detail}\n")
+        _write_cli_error(detail, prefix="FAIL")
     return 0 if result.verified else 1
 
 
