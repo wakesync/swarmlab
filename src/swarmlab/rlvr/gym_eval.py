@@ -6,6 +6,7 @@ One base checkpoint (seed 0), three adapters per arm (seeds 1..3).
 
 import hashlib
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
@@ -72,11 +73,14 @@ def preflight(path: Path) -> Gym:
     teachers: dict[str, set[str]] = {}
     families: Counter[str] = Counter()
     for a in "BCD":
-        counts = Counter(str(r["problem_family"]) for r in arms[a])
+        counts = Counter(str(r["problem_family"]).strip().casefold() for r in arms[a])
         if len(counts) != 16 or set(counts.values()) != {20} or (families and counts != families):
             raise ValueError("expected matched 16 x 20 families")
         families = counts
-        teachers[a] = {r["served_model"].strip().lower().split("/")[-1] for r in arms[a]}
+        teachers[a] = {
+            re.sub(r"[:@][a-z0-9._-]+$", "", str(r["served_model"]).strip().lower().split("/")[-1])
+            for r in arms[a]
+        }
     if (
         any(len(t) != 1 for t in teachers.values())
         or teachers["C"] != teachers["D"]

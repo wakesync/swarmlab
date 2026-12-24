@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 
@@ -173,3 +174,83 @@ def test_commands(manifest: Path, tmp_path: Path) -> None:
         ]
     )
     assert "SYNTHETIC PASS" in (out / "report.md").read_text()
+
+
+def _build_custom_manifest(
+    root: Path,
+    models: dict[str, str],
+    family_fn: dict[str, Callable[[int], str]] | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    events: list[g.Row] = []
+    for name in ("openfrontier", "unverified", "sft_train", "held_out_repo", "held_out_harness"):
+        held = name.startswith("held")
+        rows: list[g.Row] = []
+        for i in range(4 if held else 320):
+            key = f"{name}-{i}"
+            if held:
+                family = key
+            elif family_fn and name in family_fn:
+                family = family_fn[name](i)
+            else:
+                family = f"train-{i // 20}"
+            model = models.get(name, "deepseek-r1" if name == "openfrontier" else "qwen")
+            common = dict(
+                served_model=model,
+                provider_model=model,
+                rights_class="open_weight_oss",
+                provider_model_verified=True,
+                attempt_id=key,
+                episode_id=key,
+                request_id="swr-" + key,
+            )
+            events.append(dict(http=200, **common))
+            rows.append(
+                dict(
+                    **common,
+                    problem_id=f"{name}:{family}",
+                    problem_family=family,
+                    repo_id=key,
+                    harness_id=key,
+                    root_attempt_id=key,
+                    token_count=32,
+                    witness_verified=name != "unverified",
+                    messages=[
+                        dict(role="user", content=family),
+                        dict(role="assistant", content=key, reasoning_content="plan"),
+                    ],
+                )
+            )
+        export(root / f"{name}.jsonl", rows)
+    source = root / "events"
+    export(source, events)
+    out = root / "built"
+    d.build_ablation(root, source, out, g.STUDENT)
+    return out / "manifest.json"
+
+
+def test_teacher_tags_and_family_casefold(tmp_path: Path) -> None:
+    same_ckpt = _build_custom_manifest(
+        tmp_path / "same_ckpt",
+        {
+            "openfrontier": "vllm/Qwen/Qwen3-32B:fp8",
+            "unverified": "Qwen/Qwen3-32B",
+            "sft_train": "Qwen/Qwen3-32B",
+        },
+    )
+    with pytest.raises(ValueError, match="distinct B teacher"):
+        g.preflight(same_ckpt)
+
+    def _upper_first(i: int) -> str:
+        return f"TRAIN-{i // 20}" if i < 20 else f"train-{i // 20}"
+
+    tagged_cd = _build_custom_manifest(
+        tmp_path / "tagged_cd",
+        {
+            "openfrontier": "deepseek-r1",
+            "unverified": "vllm/Qwen/Qwen3-32B:fp8",
+            "sft_train": "together/Qwen/Qwen3-32B",
+        },
+        family_fn={"unverified": _upper_first},
+    )
+    assert g.preflight(tagged_cd).budget == 320 * 32
