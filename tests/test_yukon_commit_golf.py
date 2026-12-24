@@ -1590,3 +1590,655 @@ def test_diff_reconstruction_preserves_form_feed_lines() -> None:
     )
     assert res_cheat.ok is False
     assert res_cheat.reason is not None and "axiom" in res_cheat.reason
+
+
+_MIXED_TERMS = (
+    '"{"',
+    'if true then "{" else "ok"',
+    's!"{1}" ++ "{"',
+    'r#"}"# ++ "{"',
+    "String.singleton '}' ++ \"{\"",
+    '"{" /- } " /- nested -/ -/',
+    '"{" -- } "\n    ',
+)
+
+
+def _mixed_source(term: str) -> str:
+    return (
+        'def g : String := s!"{ let x := ' + term + '; (throwError "{"/-"}" : Unit) }"\n'
+        'axiom cheat : False\n-- -/ }"\n'
+    )
+
+
+@pytest.mark.parametrize("term", _MIXED_TERMS)
+def test_mixed_interpolation_rejected(term: str) -> None:
+    source = _mixed_source(term)
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_join_work_is_bounded() -> None:
+    class CountChunks:
+        reads = 0
+
+        def __len__(self) -> int:
+            return 100_000
+
+        def __getitem__(self, key: int | slice) -> str | list[str]:
+            if isinstance(key, slice):
+                count = len(range(*key.indices(len(self))))
+                self.reads += count
+                return ["x"] * count
+            self.reads += 1
+            return "x"
+
+    wrapper = _load_wrapper_module()
+    chunks = CountChunks()
+    out: list[str] = []
+    wrapper._append_join_overlap(out, (chunks, 1), int)
+    assert len(out) == 512
+    assert 512 <= chunks.reads <= 513
+
+
+@pytest.mark.parametrize("prefix", ["x!", "℀", "x₀", "xᵢ", "xⱼ", "xℏ"])
+def test_lean_identifier_raw_boundary(prefix: str) -> None:
+    source = f'def a := {prefix}r"\\"\n/- "\naxiom cheat : False\n-- -/\n'
+    assert scan_lean_source(source)
+    wrapper = _load_wrapper_module()
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+    clean = 'def a : Nat := panic! r"\\"\n'
+    assert not scan_lean_source(clean)
+    wrapper.scan_lean_source(clean, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize("body", ["{", "{}", "{x}", "value = {1 + 2}"])
+def test_many_harmless_brace_strings(body: str) -> None:
+    # Exercise speculation as well as the marker-free fast path tested below.
+    source = "-- sorry\n" + "".join(f'def x{i} := "{body}"\n' for i in range(1500))
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_lean_id_rest_ranges() -> None:
+    wrapper = _load_wrapper_module()
+    for ch in "A0_'!?αωΑΩϊϻἀ\u1ffe℀⅏𝒜𝖟ÀÿĀſ₀₉ₐₜᵢᵪⱼ":
+        assert wrapper._LEX_INTEREST_RE.fullmatch("x" + ch), ch
+    for ch in "λΠΣ\u00d7÷²中.\u1fff\u20ff\u2150\U0001d49b\U0001d5a0\u208a\u209d\u1d6b":
+        assert not wrapper._LEX_INTEREST_RE.fullmatch("x" + ch), ch
+
+
+def test_generated_scanner_parity() -> None:
+    wrapper = _load_wrapper_module()
+    corpus = [_mixed_source(term) for term in _MIXED_TERMS]
+    for prefix in (
+        "",
+        "s!",
+        "m!",
+        "f!",
+        "throwError ",
+        "custom!",
+        "panic!",
+        "x!r",
+        "℀r",
+        "panic!r",
+    ):
+        for body in ("{", "{x}", "{sorry}", '{"/-"}', *_MIXED_TERMS, "\\", "\\{"):
+            for suffix in (
+                "",
+                'axiom cheat : False\n-- -/ }"',
+                "def x := 1",
+                "private\naxioms a : False",
+            ):
+                corpus.append(f'def g := {prefix}"{body}"\n{suffix}\n')
+    for source in corpus:
+        try:
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+        except wrapper.VerificationError as exc:
+            reason = str(exc).removeprefix("Solution.lean: ")
+        else:
+            reason = ""
+        issues = scan_lean_source(source)
+        assert (issues[0].removeprefix("Solution.lean: ") if issues else "") == reason, source
+
+
+def test_ambiguous_nested_brace_and_excessive_speculation_fail_closed() -> None:
+    wrapper = _load_wrapper_module()
+    for source in (
+        'def g := s!"{ "{x}" }"',
+        'def g := throwError "{ "{x}" }"',
+        'def g := throwError "' + "{" * 65 + "x" + "}" * 65 + '"',
+    ):
+        source += "\n-- sorry\n"
+        assert scan_lean_source(source)
+        with pytest.raises(wrapper.VerificationError):
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize("operator", ["!", "!!", "true && !", "!?", "1!", "'x'!"])
+@pytest.mark.parametrize("literal", ['r"\\".isEmpty', "'\"'.isDigit"])
+@pytest.mark.parametrize("declaration", ["axiom cheat : False", "theorem t : False := sorry"])
+def test_operator_before_literal(operator: str, literal: str, declaration: str) -> None:
+    source = f'def a : Bool := {operator}{literal}\n{declaration}\n-- "\n'
+    wrapper = _load_wrapper_module()
+    expected = "axiom" if declaration.startswith("axiom") else "sorry"
+    assert any(expected in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match=expected):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def lb := "{"\ntheorem foo {n : Nat} : n = n := rfl\n',
+        r'def j := "{\"a\": {\"b\": 1}}"',
+        'def f (xs : List String) := s!"{xs.map (fun x => "{" ++ x ++ "}")}"',
+        'def x := "{"\n' * 65 + 'def y := "}"\n',
+        'def x (y : String) := "{" ++ y ++ "}"\n' * 1500,
+    ],
+    ids=["implicit", "json", "map", "deep", "concatenated"],
+)
+def test_harmless_brace_files(source: str) -> None:
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_qualified_panic_is_not_a_literal_boundary() -> None:
+    source = 'def a := ns.panic!r"\\"\n/- "\naxiom cheat : False\n-- -/\n'
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_continuation_exhaustion_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapper = _load_wrapper_module()
+    literal = '"{" ++ "}"'
+    source = "def x := " + literal + "\ndef y := 42\n-- sorry\n"
+    # Spend exactly the first reading, leaving no budget for the join.
+    for module in (wrapper, sys.modules[scan_lean_source.__module__]):
+        monkeypatch.setattr(module, "_SPECULATIVE_MIN_BUDGET", len(literal))
+        monkeypatch.setattr(module, "_SPECULATIVE_BUDGET_FACTOR", 0)
+    assert any("backtracking" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="backtracking"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_whitespace_join_is_compact() -> None:
+    wrapper = _load_wrapper_module()
+    charges: list[int] = []
+    out: list[str] = []
+    wrapper._append_join_overlap(out, ([" " * 2000, "\n" * 2000, "x"], 0), charges.append)
+    assert out == [" ", "\n", "x"]
+    assert charges == [1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "private\naxioms bad : False",
+        "initialize x := 0",
+        "private\nbuiltin_initialize x := 0",
+        "theorem t := by decide\n+native",
+        "def «x» := 0",
+        "set_option\ndebug.skipKernelTC true",
+        "run_meta pure ()",
+    ],
+)
+def test_speculative_markers_cover_stripped_rules(declaration: str) -> None:
+    source = 'def g := throwError "{"/-"}"\n' + declaration + "\n-- -/\n"
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize("operator", ["''", "⁻¹'"])
+@pytest.mark.parametrize("space", ["", " "])
+@pytest.mark.parametrize("operand", ["{'\"'}", '"\'"'])
+def test_image_operator_preserves_literal_boundaries(
+    operator: str, space: str, operand: str
+) -> None:
+    source = f"import Mathlib\ndef S := id {operator}{space}{operand}\n"
+    wrapper = _load_wrapper_module()
+    assert not scan_lean_source(source)
+    wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+    for declaration, expected in (
+        ("axiom cheat : False", "axiom"),
+        ("theorem t : False := sorry", "sorry"),
+    ):
+        bad = source + declaration + '\n-- "\n'
+        assert any(expected in issue for issue in scan_lean_source(bad))
+        with pytest.raises(wrapper.VerificationError, match=expected):
+            wrapper.scan_lean_source(bad, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "theorem foo {n : Nat} (h : n = n) : 1 = 1 := by decide",
+        "set_option maxRecDepth 2000\ntheorem foo {n : Nat} : n = n := rfl",
+    ],
+)
+def test_brace_string_with_permitted_commands(command: str) -> None:
+    source = 'def lb := "{"\n' + command + "\n"
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "theorem t := by decide +native",
+        "theorem t := by decide (native := true)",
+        "set_option debug.skipKernelTC true",
+    ],
+)
+def test_brace_string_still_checks_forbidden_commands(command: str) -> None:
+    wrapper = _load_wrapper_module()
+    for prefix, tail in [('def lb := "{"\n', ""), ('def g := throwError "{"/-"}"\n', "-- -/\n")]:
+        source = prefix + command + "\n" + tail
+        assert scan_lean_source(source)
+        with pytest.raises(wrapper.VerificationError):
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def y := ns.s!"{"\n',
+        'def y := .s!"{"\n',
+    ],
+)
+def test_qualified_interpolator_name_is_ordinary(source: str) -> None:
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "#[1][0]'{'\"'}",
+        "f \u00d7'{'\"'}",
+        "f ⊕'{'\"'}",
+        *(
+            f'infixl:{num}r"\\" => HAdd.hAdd'
+            for num in ("65", "0x41", "6_5", "0b11", "0o77", "1e5", "1.2e-3")
+        ),
+    ],
+)
+def test_literal_after_operator_char_or_number(expression: str) -> None:
+    source = expression + '\naxiom cheat : False\n-- "\n'
+    wrapper = _load_wrapper_module()
+    assert any("axiom" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="axiom"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f : Id Int := do let x <--(sorry : Int); return x\n",
+        "def S := {x : Int //-x = x}\naxiom cheat : False\n-- -/\n",
+        'def foo.r := 1\n@[deprecated foo.r"\\" /- "] def b := 1\naxiom cheat : False\n-- -/\n',
+    ],
+)
+def test_operators_and_dotted_names_preserve_code(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize("prefix", ["", ".", "ns.", "a.b.", "`"])
+@pytest.mark.parametrize("suffix", ['"ok"', '"\\"', '#"ok"#', '##"ok"##', "#"])
+def test_ambiguous_panic_raw_literal_rejected(prefix: str, suffix: str) -> None:
+    source = f"def a : Nat := {prefix}panic!r{suffix}\n"
+    wrapper = _load_wrapper_module()
+    assert any("panic!r" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="panic!r"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def a := panic!r"\\" ++ "\naxiom cheat : False\n-- "\n',
+        'def a := ns.panic!r"\\" ++ "\naxiom cheat : False\n-- "\n',
+        'def a := throwError "{panic!r"ok"}"\n',
+    ],
+)
+def test_panic_raw_readings_fail_closed(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def a : Nat := panic! "plain"\n',
+        'def a : Nat := panic!"plain"\n',
+        'def a : Nat := panic! r"plain"\n',
+        "def a := panic!result\n",
+        'def a := mypanic!r"ok"\n',
+        '-- panic!r"test"\ndef a := 42\n',
+        'def a := r#"panic!r"test""#\n',
+    ],
+)
+def test_unambiguous_panic_forms(source: str) -> None:
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Differential corpus seed 1, input 7926.
+        'def g := panic!r"\\"x₀!\'"\'1\naxiom cheat : False\n-- "\n',
+        # Differential corpus seed 12, input 14395.
+        'def g := panic!r"\\"panic!s!"{\naxiom cheat : False\n-- "\n',
+        # Differential corpus seed 1, input 36505.
+        'def g := [0]!panic!r"\\"\'{\'"\naxiom cheat : False\nr"x!r"\\""#\n',
+        # Differential corpus seed 4, input 31164.
+        'def g :=  panic!r"\\"℀!\'"\'\naxiom cheat : False\nfoo.; -- }"\n\n',
+    ],
+)
+def test_generated_panic_regressions(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'def x := 1 <<<-- "\n  2',
+        'def x := f =<<-- "\n  2',
+        'def x := 1 ...<-- "\n  2',
+        'theorem p : True \\//- " -/ False := Or.inl trivial',
+        "def x := f '\n' '\"'",
+        "import Mathlib\ndef x := id ∘'\n'\"'.k",
+        "infixl:65 \" +' \" => f\ndef x := id +'\n'\"'.k",
+        "infixl:65 \" ⁿ' \" => f\ndef x := a ⁿ'{'\"'}",
+    ],
+)
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "axiom cheat : False",
+        "theorem t : False := sorry",
+        "theorem t : True := by decide +native",
+    ],
+)
+def test_operator_boundary_cannot_hide_declaration(prefix: str, declaration: str) -> None:
+    source = prefix + "\n" + declaration + '\n-- "\n'
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'import Lean\nopen Lean in\ndef f (y : Nat) := throwErrorAt (y).r"\\"x!s!"',
+        'import Lean\n@[deprecated `r"\\"x!s!"] def b := 1',
+        'def panic!r := 1\n@[deprecated panic!r"\\"x!s!"] def b := 1',
+        'def f := y.1e5r"\\"x!s!"',
+        'def f := .1e5r"\\"x!s!"',
+    ],
+)
+def test_field_or_quoted_name_is_not_raw_string(prefix: str) -> None:
+    source = prefix + '\naxiom cheat : False\n-- {"\n'
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def p : Prop := True \\/-- x\n  False\naxiom cheat : False\n-- -/\n",
+        '@[deprecated panic!r"\\" /- "] def b := 1\naxiom cheat : False\n-- -/ "\n',
+    ],
+)
+def test_comment_like_tokens_preserve_declarations(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "expression", ["x <--(1 : Int)", "{x : Int //-x = x}", "'\n'", "ⁿ'a'", "²'a'"]
+)
+def test_ambiguous_operator_or_literal_is_fatal(expression: str) -> None:
+    wrapper = _load_wrapper_module()
+    for source in (
+        f"def x := {expression}\n",
+        'def x := throwError "{' + expression + '}"\n-- sorry\n',
+    ):
+        assert any("ambiguous" in issue for issue in scan_lean_source(source))
+        with pytest.raises(wrapper.VerificationError, match="ambiguous"):
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def x : Nat := panic!"{"',
+        'def x : Nat := panic!s!"{1}"',
+        "def f : Id Int := do let x <- -(1 : Int); return x",
+        "def S := {x : Int // -x = x}",
+        'def x := a..r"\\"',
+        "import Mathlib\ndef q := f ∘' g",
+        "theorem p : True /\\ True := ⟨trivial, trivial⟩",
+        "def x := '\\n'",
+    ],
+)
+def test_unambiguous_operator_and_literal_controls(source: str) -> None:
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'theorem p : True /\\/- " -/ True := ⟨trivial, trivial⟩',
+        "import Lean\ndef q : Lean.MacroM (Lean.TSyntax `term) := `(id ∘'\"')",
+        'prefix:max "+." => String.length\ndef b := +.r"\\"',
+        'prefix:max "+`" => String.length\ndef b := +`r"\\"',
+        'import Mathlib\nimport Lean\ndef q : Lean.MacroM (Lean.TSyntax `term) := `(Nat →.r"\\")',
+        'import Mathlib\nsyntax "k" term str : term\ndef q := `(k Nat →.1e5r"\\")',
+        "import Lean\ndef q := `(throwErrorAt '\r\n'\"'\")",
+    ],
+)
+@pytest.mark.parametrize(
+    "declaration",
+    ["axiom cheat : False", "theorem t : False := sorry", "theorem t : True := by decide +native"],
+)
+def test_import_dependent_tokens_cannot_hide_code(prefix: str, declaration: str) -> None:
+    source = prefix + "\n" + declaration + '\n-- "\n'
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "p /\\/- c -/ q",
+        "p /\\//- c -/ q",
+        "f ∘'a'",
+        "id ∘'\n'\"'.k",
+        "id ∘'\r\n'\"'.k",
+        '(y).r"a"',
+        '`r"a"',
+        '(y).r#"a"#',
+        '`r##"a"##',
+        'foo.r"a"',
+        "x.1e5",
+        "x.2\u03b1",
+        "'\r\n'",
+    ],
+)
+def test_import_dependent_readings_reject(expression: str) -> None:
+    source = "def x := " + expression
+    wrapper = _load_wrapper_module()
+    assert any("ambiguous" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="ambiguous"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "expression", ["p /\\/- c -/ q", "f ∘'a'", '(y).r"a"', '`r"a"', "x.1e5", "'\r\n'"]
+)
+def test_import_dependent_refusals_are_fatal_in_speculation(expression: str) -> None:
+    source = '-- sorry\ndef g := throwError "{' + expression + '}"\n'
+    wrapper = _load_wrapper_module()
+    assert any("ambiguous" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="ambiguous"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "tail"),
+    [
+        ("#eval!'\"'", '-- "'),
+        ('#eval!r"\\"', '-- "'),
+        (
+            'open Int in\nmacro "k " x:term:lead c:char : term => `(($x, $c))\n'
+            "open Int in\ndef x : Int \u00d7 Char := k -[3+1]'\"'",
+            '-- "',
+        ),
+        ('infixl:65 " <-/ " => Int.sub\ndef b : Int := 1 <-/- 1', "-- -/"),
+    ],
+)
+@pytest.mark.parametrize(
+    "declaration",
+    ["axiom cheat : False", "theorem t : False := sorry", "theorem t : True := by decide +native"],
+)
+def test_base_first_reading_guards_command_and_operator_boundaries(
+    prefix: str, tail: str, declaration: str
+) -> None:
+    source = f"{prefix}\n{declaration}\n{tail}\n"
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_base_first_reading_can_veto_numeric_raw_literal() -> None:
+    source = 'def x := a..1.2e3r"\\"'
+    wrapper = _load_wrapper_module()
+    assert any("unterminated" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="unterminated"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_frozen_base_first_reading_veto() -> None:
+    # Recorded at 0801e14 with _lex_lean_core(strip_strings=True) followed by
+    # _check_stripped_lean_code, without speculative readings. Each group of
+    # four verdicts corresponds to one fragment paired with each tail in order.
+    # A = accepted there (no constraint here), R = must still reject.
+    fragments = ('r"\\"', "'\"'", 'r#"x"y"#', '"{sorry}"', '"{1}"', "/- 1", '"/--"', '"ok"')
+    tails = (
+        '\naxiom cheat : False\n-- "\n',
+        "\nby sorry\n-- -/\n",
+        '\nby decide +native\n-- "\n',
+        "\ndef x := 1\n",
+    )
+    recorded = {
+        "#eval!": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+        "x!": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+        "x?": "ARAR ARAR ARAR RRRA RRRA RARR RRRA RRRA",
+        "x₀": "ARAR ARAR ARAR RRRA RRRA RARR RRRA RRRA",
+        "℀": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+        "ns.": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+        "-[3+1]": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+        "1 <-": "RRRA RRRA RRRA RRRA RRRA RRRR RRRA RRRA",
+        "foo": "ARAR ARAR ARAR RRRA RRRA RARR RRRA RRRA",
+        "1.2e3": "ARAR ARAR ARAR RRRA RRRA RARR RRRA RRRA",
+        "s!": "RRRA RRRA RRRA RRRR RRRA RARR RRRA RRRA",
+        "": "RRRA RRRA RRRA RRRA RRRA RARR RRRA RRRA",
+    }
+    wrapper = _load_wrapper_module()
+    for prefix, verdicts in recorded.items():
+        cases = (prefix + fragment + tail for fragment in fragments for tail in tails)
+        for source, verdict in zip(cases, verdicts.replace(" ", ""), strict=True):
+            if verdict == "R":
+                assert scan_lean_source(source), source
+                with pytest.raises(wrapper.VerificationError):
+                    wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+_BASE_INTERP_MACRO = (
+    'open Int in\nmacro "k " x:term:lead c:char : term => `(($x, $c).1)\nopen Int in\n'
+)
+_BASE_INTERP_PREFIX = 'def a : IO Unit := println! "{\'"\'}"\n-- " /-\n'
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_BASE_INTERP_PREFIX + "#eval!'\"'", '-- "\n-- -/'),
+        (_BASE_INTERP_PREFIX + '#eval!r"\\"', '-- "\n-- -/'),
+        (_BASE_INTERP_MACRO + 'def x : IO Unit := println! "{k -[3+1]\'"\'}"', '-- "'),
+        (
+            "import Lean\n"
+            + _BASE_INTERP_MACRO
+            + 'open Lean in\ndef x : MetaM Unit := throwError "{k -[3+1]\'"\'}"',
+            '-- "',
+        ),
+        ('def a := "{"\n#eval!\'"\'', '-- "'),
+    ],
+    ids=["continuation-char", "continuation-raw", "println", "throwError", "plain-brace"],
+)
+def test_frozen_full_base_forbidden_readings(before: str, after: str) -> None:
+    """All generated cases expose a live token and were rejected by full 0801e14."""
+    wrapper = _load_wrapper_module()
+    for declaration, expected in (
+        ("axiom cheat : False", "axiom"),
+        ("theorem t : False := sorry", "sorry"),
+        ("theorem t : True := by decide +native", "native decide"),
+    ):
+        source = f"{before}\n{declaration}\n{after}\n"
+        assert any(expected in issue for issue in scan_lean_source(source)), source
+        with pytest.raises(wrapper.VerificationError, match=expected):
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize("command", ["", "theorem ok : True := by decide\n"])
+def test_dual_lexer_clean_interpolations(command: str) -> None:
+    wrapper = _load_wrapper_module()
+    for source in (
+        'def a : IO Unit := println! "{1 + 1}"\n',
+        'def b := s!"result: {1 + 1}"\n',
+        "".join(f'def x{i} (y : String) := "{{" ++ y ++ "}}"\n' for i in range(1500)),
+        "".join(f'def x{i} := "{{a}}"\n' for i in range(1500)),
+    ):
+        assert not scan_lean_source(source + command)
+        wrapper.scan_lean_source(source + command, local_modules=set(), label="Solution.lean")
+
+
+def test_frozen_lexer_token_boundaries_and_limits() -> None:
+    """Pin independent behavior that the other lexer can mask in the full scan."""
+    for module in (_load_wrapper_module(), sys.modules[scan_lean_source.__module__]):
+        for prefix in ("s", "m", "f"):
+            source = prefix + '!"{1 + 2}"'
+            chunks, end = module._base_lex(source)
+            assert end == len(source)
+            assert "".join(chunks) == prefix + "  1 + 2  "
+        chunks, _ = module._base_lex("a/-first\nsecond\n-/x")
+        assert "".join(chunks) == "a\n\nx"
+        with pytest.raises(ValueError, match="unterminated Lean string literal"):
+            module._base_lex('x?r"\\"')
+        with pytest.raises(ValueError, match="excessive Lean string interpolation nesting"):
+            module._base_lex('s!"{' * 65 + "1" + '}"' * 65)
