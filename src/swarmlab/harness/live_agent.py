@@ -44,7 +44,6 @@ import json
 import logging
 import math
 import os
-import queue
 import re
 import shlex
 import socket
@@ -425,27 +424,27 @@ def _read_bounded(response: IO[bytes], limit: int) -> bytes:
     return data
 
 
-def _error_body_message(exc: urllib.error.HTTPError) -> str:
+def _error_body(exc: urllib.error.HTTPError) -> tuple[str, str | None]:
+    """Read an error reply once. Return its message and the worker's ``error_code``."""
     try:
         raw = exc.read(_MAX_ERROR_BODY_BYTES)
     except (OSError, HTTPException):
-        return ""
+        return "", None
     finally:
         exc.close()
     try:
         parsed: object = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError:
-        return raw.decode("utf-8", errors="replace")
-    if isinstance(parsed, dict):
-        parsed_map = cast(dict[str, object], parsed)
-        error = parsed_map.get("error")
-        if isinstance(error, str):
-            return error
-        if isinstance(error, dict):
-            message = cast(dict[str, object], error).get("message")
-            if isinstance(message, str):
-                return message
-    return ""
+        return raw.decode("utf-8", errors="replace"), None
+    if not isinstance(parsed, dict):
+        return "", None
+    parsed_map = cast(dict[str, object], parsed)
+    raw_code = parsed_map.get("error_code")
+    code = raw_code if isinstance(raw_code, str) else None
+    error = parsed_map.get("error")
+    if isinstance(error, dict):
+        error = cast(dict[str, object], error).get("message")
+    return (error if isinstance(error, str) else ""), code
 
 
 # ---------------------------------------------------------------------------
@@ -457,11 +456,17 @@ class WorkerError(RuntimeError):
     """Raised when the worker daemon is unreachable or rejects a request."""
 
     def __init__(
-        self, message: str, status: int | None = None, *, retry_after_s: int | None = None
+        self,
+        message: str,
+        status: int | None = None,
+        *,
+        retry_after_s: int | None = None,
+        error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after_s = retry_after_s
+        self.error_code = error_code
 
 
 class WorkerProtocolError(WorkerError):
@@ -1177,7 +1182,9 @@ class RemoteWorkerClient:
         self._timeout_s = timeout_s
         self._max_response_bytes = max_response_bytes
         # Session lease epochs, present only for workers with hibernation enabled.
+        # The think-hint thread reads and updates them concurrently with the agent.
         self._leases: dict[str, int] = {}
+        self._lease_lock = threading.Lock()
         # Workers live on a private mesh: never route through environment proxies.
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirectHandler()
@@ -1215,12 +1222,14 @@ class RemoteWorkerClient:
             with self._opener.open(request, timeout=timeout_s or self._timeout_s) as response:
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
-            detail = _diagnostic(_error_body_message(exc), secrets)
+            message, error_code = _error_body(exc)
+            detail = _diagnostic(message, secrets)
             raise WorkerError(
                 f"worker {method} {path.split('?', 1)[0]} returned HTTP {exc.code}"
                 + (f": {detail}" if detail else ""),
                 status=exc.code,
                 retry_after_s=_retry_after_s(exc.headers),
+                error_code=error_code,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as exc:
             # A reply cut short is a transport outage, like a reset connection.
@@ -1306,7 +1315,7 @@ class RemoteWorkerClient:
             )
         obj = self._request("POST", "/v1/sessions", payload, timeout_s=self._timeout_s + 180)
         if isinstance(created := obj.get("session_id"), str):
-            self._note_lease(created, obj.get("hibernation"))
+            self._note_lease(created, obj.get("hibernation"), created=True)
         return self._parse(
             lambda: SessionInfo(
                 session_id=_get_str(obj, "session_id"),
@@ -1324,19 +1333,23 @@ class RemoteWorkerClient:
             raise WorkerProtocolError("invalid session id")
         return f"/v1/sessions/{session_id}{suffix}"
 
-    def _note_lease(self, session_id: str, view: object) -> None:
+    def _note_lease(self, session_id: str, view: object, *, created: bool = False) -> None:
+        """Advance a lease epoch. Late replies never lower one or revive a deleted session."""
         if isinstance(view, dict):
             epoch = cast(dict[object, object], view).get("lease_epoch")
             if type(epoch) is int and epoch >= 0:
-                self._leases[session_id] = epoch
+                with self._lease_lock:
+                    if created or session_id in self._leases:
+                        self._leases[session_id] = max(epoch, self._leases.get(session_id, 0))
 
     def _guest_request(
         self, session_id: str, suffix: str, payload: Mapping[str, object], *, timeout_s: float
     ) -> dict[str, object]:
-        """Send one guest operation, waiting while a sleeping session is queued to wake.
+        """Send one guest operation, waiting while its session is busy or queued to wake.
 
-        Only a 429 with Retry-After is resent: the worker sends it before the guest sees
-        the operation, so no command can run twice.
+        Only a 429, or a 409 marked ``session_busy``, is resent, and only with Retry-After.
+        The worker sends those before the guest sees the operation, so the unchanged request
+        cannot run twice. Any other 409, such as a stale epoch, is final.
         """
         deadline = time.monotonic() + WAKE_RETRY_BUDGET_S
         while True:
@@ -1346,7 +1359,10 @@ class RemoteWorkerClient:
                 )
             except WorkerError as exc:
                 delay = exc.retry_after_s
-                if exc.status != 429 or delay is None or time.monotonic() + delay > deadline:
+                refused = exc.status == 429 or (
+                    exc.status == 409 and exc.error_code == "session_busy"
+                )
+                if not refused or delay is None or time.monotonic() + delay > deadline:
                     raise
                 time.sleep(delay)
                 continue
@@ -1354,7 +1370,8 @@ class RemoteWorkerClient:
             return obj
 
     def supports_think_hints(self, session_id: str) -> bool:
-        return session_id in self._leases
+        with self._lease_lock:
+            return session_id in self._leases
 
     def think(
         self,
@@ -1366,7 +1383,8 @@ class RemoteWorkerClient:
         timeout_s: float = 2.0,
     ) -> None:
         """Send one advisory think hint. Raises ``WorkerError`` like any other request."""
-        epoch = self._leases.get(session_id)
+        with self._lease_lock:
+            epoch = self._leases.get(session_id)
         if epoch is None:
             return
         obj = self._request(
@@ -1412,7 +1430,8 @@ class RemoteWorkerClient:
         )
 
     def delete_session(self, session_id: str) -> bool:
-        self._leases.pop(session_id, None)
+        with self._lease_lock:
+            self._leases.pop(session_id, None)
         obj = self._request("DELETE", self._session_path(session_id))
         return obj.get("ok") is True
 
@@ -1918,7 +1937,7 @@ class OpenAICompatibleLLMClient:
             with self._opener.open(request, timeout=self._timeout_s) as response:
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
-            detail = _diagnostic(_error_body_message(exc), secrets)
+            detail = _diagnostic(_error_body(exc)[0], secrets)
             definite = 400 <= exc.code < 500 and exc.code not in (408, 499)
             raise LLMClientError(
                 f"chat completions returned HTTP {exc.code}" + (f": {detail}" if detail else ""),
@@ -4535,44 +4554,53 @@ def _contributor_slug(text: str) -> str:
 class ThinkHinter:
     """Send think hints from one background thread. The agent never waits on or sees them.
 
-    At most two hints are queued. When the worker is slow, newer hints are dropped: the
-    worker falls back to idle detection and the next exec wakes the session anyway.
+    When the worker is slow, only the newest hints are kept. A new ``end`` replaces all that
+    is queued and a new ``start`` replaces a queued ``start``, so at most two hints wait and
+    the latest ``end`` is never dropped for a stale ``start``. ``close`` returns at once, and
+    the thread still sends a queued ``end`` before it exits.
     """
 
     def __init__(self, send: Callable[..., object], session_id: str) -> None:
         self._send = send
         self._session_id = session_id
-        self._queue: queue.Queue[tuple[Literal["start", "end"], int, int] | None] = queue.Queue(2)
+        self._pending: list[tuple[Literal["start", "end"], int, int]] = []
+        self._ready = threading.Condition()
         self._closed = False
         self._last_wait_ms = 0
         self._started_at = 0.0
         self._thread = threading.Thread(target=self._run, name="think-hints", daemon=True)
         self._thread.start()
 
-    def _put(self, item: tuple[Literal["start", "end"], int, int] | None) -> None:
-        with contextlib.suppress(queue.Full):
-            self._queue.put_nowait(item)
-
     def start(self, turn_seq: int) -> None:
         self._started_at = time.monotonic()
         # Predict from the previous turn; the first turn makes no claim.
-        self._put(("start", turn_seq, self._last_wait_ms))
+        with self._ready:
+            if not self._closed:
+                ends = [hint for hint in self._pending if hint[0] == "end"]
+                self._pending = [*ends, ("start", turn_seq, self._last_wait_ms)]
+                self._ready.notify()
 
     def end(self, turn_seq: int) -> None:
         elapsed = int((time.monotonic() - self._started_at) * 1000)
         self._last_wait_ms = max(0, min(3_600_000, elapsed))
-        self._put(("end", turn_seq, 0))
+        with self._ready:
+            if not self._closed:
+                self._pending = [("end", turn_seq, 0)]
+                self._ready.notify()
 
     def close(self) -> None:
-        self._closed = True
-        self._put(None)
+        with self._ready:
+            self._closed = True
+            self._pending = [hint for hint in self._pending if hint[0] == "end"]
+            self._ready.notify()
 
     def _run(self) -> None:
-        while not self._closed:
-            item = self._queue.get()
-            if item is None:
-                return
-            phase, turn_seq, wait_ms = item
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: bool(self._pending) or self._closed)
+                if not self._pending:
+                    return
+                phase, turn_seq, wait_ms = self._pending.pop(0)
             try:
                 self._send(
                     self._session_id, phase=phase, turn_seq=turn_seq, expected_wait_ms=wait_ms

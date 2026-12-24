@@ -5,6 +5,7 @@ module supplies clocks, host pressure and IO around it:
 
 - ``_lock`` guards only in-memory state. No capture, restore, demotion, teardown, host
   callback or event sink runs while it is held.
+- ``_sample_lock`` orders host pressure samples. It is taken before ``_lock``, never inside.
 - Each session has one ``owner`` lock. Its holder is the only thread allowed to do
   transition IO, and every step is re-checked by CAS.
 - Missing evidence fails closed. A live jail whose cgroup is not confirmed empty keeps its
@@ -84,7 +85,7 @@ from swarmlab.sandbox.checkpoint import (
     Image,
     RestoredCheckpoint,
 )
-from swarmlab.sandbox.snapshot_tiers import IntegrityError, Tier
+from swarmlab.sandbox.snapshot_tiers import IntegrityError, PinInUseError, Tier
 
 from .host_pressure import sample_memory_io_psi
 
@@ -96,6 +97,9 @@ _MAX_CACHED_HINTS = 128
 _MAX_OUTBOX_EVENTS = 4096
 _BACKLOG_WINDOW_MS = 10_000
 _WAIT_SLICE_S = 0.05
+# Wire codes that tell a busy session (resend the same request) from a fenced epoch (do not).
+SESSION_BUSY = "session_busy"
+STALE_EPOCH = "stale_epoch"
 
 type HostHold = Literal["none", "reserved", "attached"]
 type PressureSampler = Callable[[int], HostPressureSample]
@@ -104,10 +108,18 @@ type PressureSampler = Callable[[int], HostPressureSample]
 class HibernationRejected(Exception):
     """A request the controller refused before any guest side effect."""
 
-    def __init__(self, code: int, reason: str, *, retry_after_s: int | None = None) -> None:
+    def __init__(
+        self,
+        code: int,
+        reason: str,
+        *,
+        retry_after_s: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(reason)
         self.code = code
         self.reason = reason
+        self.error_code = error_code
         self.retry_after_s = (
             None if retry_after_s is None else max(1, min(MAX_RETRY_AFTER_S, retry_after_s))
         )
@@ -322,8 +334,14 @@ class HibernationController[V]:
         sleep: Callable[[float], None] = time.sleep,
         sink: EventSink | None = None,
         worker_epoch: int | None = None,
+        foreign_slots: Callable[[], int] = lambda: 0,
     ) -> None:
+        """``foreign_slots`` counts physical slots held by work this controller does not own.
+
+        It is called under the controller lock, so it must not block or take a lock.
+        """
         self.config = config
+        self._foreign_slots = foreign_slots
         self.engine = engine
         self.adapter = adapter
         self.host = host
@@ -349,6 +367,9 @@ class HibernationController[V]:
         self._wake_ids = itertools.count(1)
         self._backlog: deque[int] = deque(maxlen=1024)
         self._garbage: deque[Callable[[], None]] = deque()
+        self._garbage_lock = threading.Lock()
+        self._sample_lock = threading.Lock()
+        self._oom_pending = False
         self._outbox: deque[TransitionEvent] = deque()
         self._sink_lock = threading.Lock()
         self._dispatched_seq = 0
@@ -411,8 +432,15 @@ class HibernationController[V]:
             if failed:
                 return
 
-    def _retry(self, code: int, reason: str) -> HibernationRejected:
-        return HibernationRejected(code, reason, retry_after_s=self.config.retry_after_s)
+    def _retry(
+        self, code: int, reason: str, *, error_code: str | None = None
+    ) -> HibernationRejected:
+        return HibernationRejected(
+            code, reason, retry_after_s=self.config.retry_after_s, error_code=error_code
+        )
+
+    def _busy(self) -> HibernationRejected:
+        return self._retry(409, "session busy", error_code=SESSION_BUSY)
 
     def _live(self, sid: str) -> _Session[V]:
         s = self._sessions.get(sid)
@@ -458,6 +486,10 @@ class HibernationController[V]:
             r.state not in TERMINAL_STATES or r.unsafe_debt for r in self._state.attempt_records()
         )
 
+    def _free_slots(self) -> int:
+        """Active tokens that also have a physical slot behind them."""
+        return max(0, self._state.active_tokens_free - self._foreign_slots())
+
     def _admissible(self, now: int) -> int:
         """New sessions admissible now, after queued wakes and reserved wake headroom."""
         decision = pressure_decision(self._state.pressure, now_ms=now, config=self.config.pressure)
@@ -468,9 +500,7 @@ class HibernationController[V]:
             self.config.wake_headroom_slots, len(self._sleepers()), self.active_capacity - 1
         )
         held_back = max(headroom, len(self._queued_wakes(now)))
-        return max(
-            0, min(self._state.active_tokens_free - held_back, self.max_logical - self._logical())
-        )
+        return max(0, min(self._free_slots() - held_back, self.max_logical - self._logical()))
 
     # -- admission ---------------------------------------------------------------------
 
@@ -539,13 +569,16 @@ class HibernationController[V]:
         return view
 
     def abort_boot(self, sid: str, vm: V | None) -> None:
-        """Settle a failed boot. The caller releases its own boot-time reservations.
+        """Settle a failed boot.
 
-        A surviving jail still costs a controller token until a sweep confirms it is gone.
+        With a VM, the host must already have attached it. This call then owns the teardown
+        and releases the host reservation once, now or in the sweep that confirms the jail is
+        gone. Without a VM, the caller releases its own boot-time reservations.
         """
         with self._lock:
             s = self._sessions[sid]
             s.vm, s.deleting, s.delete_reason = vm, True, "boot_failed"
+            s.host = "none" if vm is None else "attached"
         with s.owner:
             self._destroy(s)
         self.flush_events()
@@ -561,7 +594,7 @@ class HibernationController[V]:
         with self._lock:
             s = self._live(sid)
             if s.op_active or s.op_waiting:
-                raise self._retry(409, "session busy")
+                raise self._busy()
             s.op_waiting = True
         try:
             while True:
@@ -652,9 +685,9 @@ class HibernationController[V]:
                 raise self._retry(429, "too many hints")
             s.hint_times.append(now)
             if lease_epoch != self._rec(s).lease_epoch:
-                raise HibernationRejected(409, "stale epoch")
+                raise HibernationRejected(409, "stale epoch", error_code=STALE_EPOCH)
             if phase is ThinkPhase.START and (s.op_active or s.op_waiting):
-                raise self._retry(409, "session busy")
+                raise self._busy()
             result = apply_think_hint(
                 self._state,
                 ThinkHint(
@@ -693,7 +726,7 @@ class HibernationController[V]:
             if self._rec(s).state in TERMINAL_STATES:
                 raise HibernationRejected(410, "session expired or lost")
             if s.op_active:
-                raise self._retry(409, "session busy")
+                raise self._busy()
             self._mark_deleting(s, "delete")
         if not s.owner.acquire(timeout=self.config.delete_wait_s):
             # Cancellation is recorded: the owner settles it, or a sweep does.
@@ -764,18 +797,52 @@ class HibernationController[V]:
             self._collect(restored.release)
 
     def _collect(self, action: Callable[[], None]) -> None:
+        """Run one cleanup, or queue it for ``_drain_garbage`` if it fails."""
         try:
             action()
         except Exception:
-            # Pinned parents and transient IO errors resolve later; sweeps retry in order.
-            self._garbage.append(action)
+            with self._garbage_lock:
+                self._garbage.append(action)
 
-    def _reap_stale(self, s: _Session[V]) -> None:
-        if self.engine is not None:
-            # Newest first: a delta pins its parent.
-            for handle in reversed(s.stale):
-                self._collect(lambda h=handle, e=self.engine: e.reap(h))
-        s.stale.clear()
+    def _drain_garbage(self) -> None:
+        """Retry failed cleanups, newest first, until a pass completes none of them.
+
+        One cleanup can unblock another: a delta pins its parent, and a lease pins its bytes.
+        """
+        progressed = True
+        while progressed:
+            with self._garbage_lock:
+                batch = list(self._garbage)
+                self._garbage.clear()
+            failed: list[Callable[[], None]] = []
+            for action in reversed(batch):
+                try:
+                    action()
+                except Exception:
+                    failed.append(action)
+            with self._garbage_lock:
+                self._garbage.extendleft(failed)
+            progressed = bool(failed) and len(failed) < len(batch)
+
+    def _reap_stale(self, s: _Session[V], *, final: bool = False) -> None:
+        """Reap consumed checkpoints, newest first because a delta pins its parent.
+
+        A parent of a live delta stays with its session until the chain changes, so sweeps
+        do not keep retrying it. ``final`` queues every failure for the sweeps instead.
+        """
+        engine = self.engine
+        stale, s.stale = s.stale, []
+        if engine is None:
+            return
+        for handle in reversed(stale):
+            try:
+                engine.reap(handle)
+            except Exception as exc:
+                if isinstance(exc, PinInUseError) and not final:
+                    s.stale.insert(0, handle)
+                else:
+                    with self._garbage_lock:
+                        self._garbage.append(lambda h=handle: engine.reap(h))
 
     def _dispose(self, s: _Session[V]) -> None:
         """Drop every checkpoint of a terminal session with no surviving jail."""
@@ -787,7 +854,7 @@ class HibernationController[V]:
         if fenced is not None and isinstance(self.engine, _FencedStore):
             store = self.engine
             self._collect(lambda: store.discard_fenced(fenced, cgroup_empty=True))
-        self._reap_stale(s)
+        self._reap_stale(s, final=True)
         s.template = None
 
     def _settle(self, s: _Session[V]) -> bool:
@@ -902,9 +969,10 @@ class HibernationController[V]:
     def _schedule_wakes(self) -> None:
         with self._lock:
             queued = self._queued_wakes(self._now())
-            for s in queued[: self._state.active_tokens_free]:
+            free = self._free_slots()
+            for s in queued[:free]:
                 self._submit(s, self._thaw)
-            if len(queued) > self._state.active_tokens_free:
+            if len(queued) > free:
                 self._kick.set()
 
     def _expire(self, s: _Session[V]) -> bool:
@@ -1070,34 +1138,44 @@ class HibernationController[V]:
         engine, handle, template = self.engine, s.handle, s.template
         with self._lock:
             started = self._now()
-            rec = self._rec(s)
             if (
                 engine is None
                 or handle is None
                 or template is None
-                or rec.state not in HIBERNATED_STATES
+                or self._rec(s).state not in HIBERNATED_STATES
                 or s.wake_seq is None
                 or s.deleting
             ):
                 return False
-            begun = begin_thaw(
-                self._state,
-                s.sid,
-                expected_epoch=rec.state_epoch,
-                now_ms=started,
-                expected_generation_handle=_handle_token(handle),
-            )
-            if not begun.accepted:
-                return False
-            self._apply(begun)
-            if self._rec(s).state != HibernationState.THAWING:
-                return False
+        # Reserve before the transition. A full host is ordinary contention: the wake stays
+        # queued and the session never leaves its sleeping state.
+        try:
+            self.host.reserve(s.sid, template)
+        except HibernationRejected:
+            return False
+        except Exception as exc:
+            logger.warning("thaw reservation failed: %s", type(exc).__name__)
+            return False
+        s.host = "reserved"
+        with self._lock:
+            if not s.deleting:
+                begun = begin_thaw(
+                    self._state,
+                    s.sid,
+                    expected_epoch=self._rec(s).state_epoch,
+                    now_ms=self._now(),
+                    expected_generation_handle=_handle_token(handle),
+                )
+                if begun.accepted:
+                    self._apply(begun)
+            thawing = self._rec(s).state == HibernationState.THAWING
+        if not thawing:
+            self._drop_host(s)
+            return False
 
         restored: RestoredCheckpoint | None = None
         resumed = False
         try:
-            self.host.reserve(s.sid, template)
-            s.host = "reserved"
             restored = engine.restore(handle, tenant=s.tenant, attempt=s.sid)
             vm = self.adapter.new_jail(template)
             s.vm = vm
@@ -1148,9 +1226,8 @@ class HibernationController[V]:
     ) -> None:
         """Retry only failures known to precede resume. Anything later loses the session."""
         logger.warning("thaw failed: %s", type(exc).__name__)
-        # A full host is ordinary contention, not evidence against the checkpoint.
-        contended = isinstance(exc, HibernationRejected)
-        s.thaw_failures += not contended
+        # A delete or expiry noticed mid-thaw is not evidence against the checkpoint.
+        s.thaw_failures += not isinstance(exc, HibernationRejected)
         empty = s.vm is None or self._teardown(s.vm)
         if empty:
             self._drop_host(s)
@@ -1242,26 +1319,35 @@ class HibernationController[V]:
     # -- periodic sweep ----------------------------------------------------------------
 
     def sample_pressure(self) -> None:
-        now = self._now()
-        try:
-            sample = self.sampler(now)
-        except Exception as exc:
-            logger.warning("hibernation pressure sampling failed: %s", type(exc).__name__)
-            sample = missing_sample(now)
-        with self._lock:
-            current = self._now()
-            sample = replace(
-                sample,
-                queued_wakes=len(self._queued_wakes(current)),
-                admission_backlog=self._recent_backlog(current),
-            )
-            self._state, _ = ingest_pressure_sample(self._state, sample)
+        """Take and ingest one sample. The sampler reports each OOM kill only once."""
+        # Serialized, or a newer sample could be ingested first and discard an older OOM edge.
+        with self._sample_lock:
+            now = self._now()
+            try:
+                sample = self.sampler(now)
+            except Exception as exc:
+                logger.warning("hibernation pressure sampling failed: %s", type(exc).__name__)
+                sample = missing_sample(now)
+            # Two samples in one millisecond share a timestamp, and the second is ignored.
+            # Carry its OOM edge into the next sample that is ingested.
+            self._oom_pending = self._oom_pending or sample.oom_event is not False
+            with self._lock:
+                current = self._now()
+                sample = replace(
+                    sample,
+                    queued_wakes=len(self._queued_wakes(current)),
+                    admission_backlog=self._recent_backlog(current),
+                    oom_event=self._oom_pending,
+                )
+                previous_ms = self._state.pressure.last_sample_ms
+                self._state, _ = ingest_pressure_sample(self._state, sample)
+                if self._state.pressure.last_sample_ms != previous_ms:
+                    self._oom_pending = False
 
     def sweep(self) -> None:
         """Run one policy pass. Slow work is queued on the IO executor."""
         self.sample_pressure()
-        for _ in range(len(self._garbage)):
-            self._collect(self._garbage.popleft())
+        self._drain_garbage()
         with self._lock:
             now = self._now()
             for s in self._sessions.values():
@@ -1313,7 +1399,7 @@ class HibernationController[V]:
             self.config.dwell.plentiful_free_active_tokens,
             len(self._queued_wakes(now)) + self._recent_backlog(now) + headroom,
         )
-        wanted = demand - self._state.active_tokens_free - capturing
+        wanted = demand - self._free_slots() - capturing
         for _, _, s in sorted(idle, key=lambda item: item[:2]):
             if wanted <= 0:
                 break
@@ -1381,8 +1467,7 @@ class HibernationController[V]:
                     self._settle(s)
                 except Exception:
                     logger.exception("hibernation shutdown cleanup failed")
-        for _ in range(len(self._garbage)):
-            self._collect(self._garbage.popleft())
+        self._drain_garbage()
         self.flush_events()
 
     # -- health ------------------------------------------------------------------------

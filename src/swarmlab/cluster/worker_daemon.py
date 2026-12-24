@@ -1080,6 +1080,7 @@ class ClusterWorkerDaemon:
                 engine=deps.engine,
                 now_ms=deps.now_ms,
                 sink=deps.sink,
+                foreign_slots=lambda: self.active_verifies,
             )
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
@@ -1305,8 +1306,10 @@ class ClusterWorkerDaemon:
     def release_resident(self, sid: str) -> None:
         with self.lock:
             slot = self.sessions.pop(sid)
+        # A late sweep can confirm the cgroup is gone, but not that the GPU was left clean.
+        fault = None if slot.vm.teardown_clean else "VM teardown failed"
         try:
-            self._release_gpu(slot.gpu, None)
+            self._release_gpu(slot.gpu, fault)
         finally:
             self._release_session()
 
@@ -2072,6 +2075,27 @@ class ClusterWorkerDaemon:
         finally:
             self._release_gpu(gpu, fault)
 
+    def _publish_slot(
+        self,
+        sid: str,
+        req: _Create,
+        vm: FirecrackerInteractiveSession,
+        gpu: GpuLease | None,
+        held: tuple[int, int],
+    ) -> None:
+        """Move boot-time reservations onto a session slot. Caller holds ``lock``."""
+        req_mem, req_disk = held
+        assert self._reserved_mem_mib >= req_mem >= 0
+        assert self._reserved_ramdisk_mib >= req_disk >= 0
+        self._reserved_mem_mib -= req_mem
+        self._reserved_ramdisk_mib -= req_disk
+        self.sessions[sid] = _Slot(
+            vm,
+            gpu=gpu,
+            mem_mib=req.mem_mib,
+            work_mib=req.work_mib if self.thin is None else 0,
+        )
+
     def _create(self, req: _Create) -> dict[str, object]:
         try:
             self._acquire(verify=False)
@@ -2174,36 +2198,29 @@ class ClusterWorkerDaemon:
             with self.lock:
                 if self.stop_event.is_set():
                     raise _HTTPError(503, "worker stopping")
-                slot = _Slot(
-                    vm,
-                    gpu=gpu,
-                    mem_mib=req.mem_mib,
-                    work_mib=req.work_mib if self.thin is None else 0,
-                )
-                assert self._reserved_mem_mib >= req_mem >= 0
-                assert self._reserved_ramdisk_mib >= req_disk >= 0
-                self._reserved_mem_mib -= req_mem
-                self._reserved_ramdisk_mib -= req_disk
+                self._publish_slot(sid, req, vm, gpu, (req_mem, req_disk))
                 req_mem = 0
                 req_disk = 0
-                self.sessions[sid] = slot
             if self.hibernation is not None:
-                try:
-                    response["hibernation"] = self.hibernation.activate(sid, vm)
-                except BaseException:
-                    with self.lock:
-                        del self.sessions[sid]
-                    raise
+                response["hibernation"] = self.hibernation.activate(sid, vm)
             return response
         except BaseException as error:
-            try:
-                if self.hibernation is not None and registered:
-                    self.hibernation.abort_boot(sid, vm)
-                self._close_gpu_vm(vm, gpu)
-            finally:
-                if req_mem or req_disk:
-                    self._release_resources(req_mem, req_disk)
-                self._release_session()
+            if self.hibernation is not None and registered and vm is not None:
+                # The slot, memory and GPU stay charged until the controller confirms the
+                # jail is gone. It then frees them once, through release_resident.
+                with self.lock:
+                    if sid not in self.sessions:
+                        self._publish_slot(sid, req, vm, gpu, (req_mem, req_disk))
+                self.hibernation.abort_boot(sid, vm)
+            else:
+                try:
+                    if self.hibernation is not None and registered:
+                        self.hibernation.abort_boot(sid, None)
+                    self._close_gpu_vm(vm, gpu)
+                finally:
+                    if req_mem or req_disk:
+                        self._release_resources(req_mem, req_disk)
+                    self._release_session()
             if isinstance(error, ThinPressure):
                 raise _HTTPError(429, "thin pool high watermark") from error
             if isinstance(error, ThinUnavailable):
@@ -2822,7 +2839,8 @@ class ClusterWorkerDaemon:
                 except OSError:
                     tiers[name] = 0
         capacity = controller.health(tiers)
-        # Verifies share the physical slots but never belong to the controller.
+        # Verifies share the physical slots but never belong to the controller. It already
+        # subtracts them from admissible_new, after holding back slots for wakes.
         capacity["active_exec_slots"] = min(
             self.max_sessions, cast(int, capacity["active_exec_slots"]) + verifies
         )
@@ -2993,6 +3011,8 @@ class ClusterWorkerDaemon:
                     code, payload = exc.code, {"error": str(exc)}
                 except HibernationRejected as exc:
                     code, payload = exc.code, {"error": exc.reason}
+                    if exc.error_code is not None:
+                        payload["error_code"] = exc.error_code
                     retry_after = exc.retry_after_s
                 except GuestTimeoutError:
                     logging.getLogger(__name__).exception(

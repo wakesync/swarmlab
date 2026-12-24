@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import threading
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from http.client import HTTPMessage
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
@@ -71,10 +73,13 @@ from swarmlab.sandbox.checkpoint import (
 )
 from swarmlab.sandbox.firecracker import (
     CommandResult,
+    FirecrackerBackend,
     FirecrackerInteractiveSession,
     FirecrackerSnapshotPool,
     GuestTimeoutError,
+    RunReceipt,
 )
+from swarmlab.sandbox.gpu_slot_pool import GpuSlotPool, parse_gpu_device_specs
 from swarmlab.sandbox.snapshot_tiers import IntegrityError, StorageSpaceError, Tier
 from test_s5_engine import engine as local_engine
 
@@ -267,8 +272,11 @@ class Rig:
         slots: int = 1,
         config: HibernationConfig | None = CONFIG,
         engine: CheckpointEngine | None = None,
+        gpu_pool: GpuSlotPool | None = None,
     ) -> None:
         self.clock = Clock()
+        self.verify_gate = threading.Event()
+        self.verify_gate.set()
         self.adapter = FakeAdapter()
         self.fake = FakeEngine()
         self.events: list[TransitionEvent] = []
@@ -283,6 +291,28 @@ class Rig:
 
         monkeypatch.setattr(pool, "create", create)
         monkeypatch.setattr(pool, "pending_artifact_stage_mib", lambda: 0)
+
+        def run_verify(*_args: object) -> tuple[RunReceipt, str]:
+            assert self.verify_gate.wait(10)
+            receipt = RunReceipt(
+                run_id="r",
+                node="n",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                vm_wall_ms=1.0,
+                total_ms=1.0,
+                timed_out=False,
+                network_mode="none",
+                rootfs_read_only=True,
+                guest_uid=1000,
+                network_interfaces=0,
+                firecracker_rc=0,
+            )
+            return receipt, "0" * 64
+
+        monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", run_verify)
+        monkeypatch.setattr(FirecrackerBackend, "pending_artifact_stage_mib", Mock(return_value=0))
         deps = None
         if config is not None:
             deps = wd.HibernationDeps(
@@ -303,6 +333,8 @@ class Rig:
             mem_overhead_mib=0,
             hibernation_config=config,
             hibernation_deps=deps,
+            gpu_pool=gpu_pool,
+            hardware="cpu_firecracker" if gpu_pool is None else "gpu_h100",
         )
         # start() needs Firecracker assets. The handler and controller do not.
         self.daemon.thread.start()
@@ -340,6 +372,20 @@ class Rig:
 
     def exec(self, sid: str, cmd: str) -> Reply:
         return self.call("POST", f"/v1/sessions/{sid}/exec", {"cmd": cmd})
+
+    def verify(self) -> Reply:
+        return self.call("POST", "/v1/verify", {"verify_cmd": "true", "mem_mib": 128})
+
+    def hold_verify(self) -> threading.Thread:
+        """Occupy one physical slot with a verify until ``verify_gate`` is set."""
+        self.verify_gate.clear()
+        thread = threading.Thread(target=self.verify)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while self.daemon.active_verifies != 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return thread
 
     def think(self, sid: str, phase: str, turn: int, **extra: object) -> Reply:
         view = self.ctl.session_view(sid)
@@ -384,6 +430,7 @@ class Rig:
 
     def close(self) -> None:
         self.adapter.cgroup_empties = True
+        self.verify_gate.set()
         if self.fake.gate is not None:
             self.fake.gate.set()
         self.daemon.close()
@@ -467,6 +514,39 @@ def test_round_trip_with_the_real_checkpoint_engine(make_rig: MakeRig, tmp_path:
     assert engine.store.entries == {}
 
 
+@pytest.mark.parametrize("flaky", [False, True])
+def test_close_reaps_a_whole_delta_chain(
+    make_rig: MakeRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flaky: bool
+) -> None:
+    engine = local_engine(tmp_path)
+    rig = make_rig(engine=engine)
+    sid = rig.create()
+    for cmd in ("one", "two", "three", "four"):
+        assert rig.exec(sid, cmd).status == 200
+        rig.hibernate(sid)
+        # Parents of the live delta wait with their session. Sweeps do not retry them.
+        rig.sweep(1_000)
+        assert not rig.ctl._garbage
+    assert len(engine.store.entries) == 4
+
+    if flaky:
+        # Every first reap fails, so close() has to finish the chain from the garbage queue.
+        seen: set[str] = set()
+        real_reap = engine.reap
+
+        def reap(handle: GenerationHandle) -> None:
+            if handle.id not in seen:
+                seen.add(handle.id)
+                raise OSError("transient")
+            real_reap(handle)
+
+        monkeypatch.setattr(engine, "reap", reap)
+    rig.close()
+    assert len(rig.ctl._garbage) == 0
+    assert local_engine(tmp_path, init=False).store.entries == {}
+    assert not list((tmp_path / "store" / "hot").iterdir())
+
+
 def test_oversubscribed_sessions_share_one_slot(make_rig: MakeRig) -> None:
     rig = make_rig()
     a = rig.create()
@@ -527,7 +607,9 @@ def test_wakes_during_capture_coalesce(make_rig: MakeRig) -> None:
         assert time.monotonic() < deadline
         time.sleep(0.01)
     # A second operation is refused at once, and an end hint only joins the queued wake.
-    assert rig.exec(sid, "three").status == 409
+    busy = rig.exec(sid, "three")
+    assert (busy.status, busy.body["error_code"]) == (409, "session_busy")
+    assert busy.retry_after == "1"
     assert rig.think(sid, "end", 1).status == 200
     rig.fake.gate.set()
     waiter.join(10)
@@ -571,7 +653,9 @@ def test_think_validates_authenticates_and_fences(make_rig: MakeRig) -> None:
         {"tenant": "other"},
     ):
         assert rig.call("POST", path, {**good, **bad}).status == 400, bad
-    assert rig.think(sid, "start", 1, lease_epoch=99).status == 409
+    stale = rig.think(sid, "start", 1, lease_epoch=99)
+    assert (stale.status, stale.body["error_code"]) == (409, "stale_epoch")
+    assert stale.retry_after is None
     assert rig.call("POST", f"/v1/sessions/{'0' * 32}/think", good).status == 404
     assert rig.state(sid) == S.ACTIVE_EXEC
 
@@ -718,6 +802,114 @@ def test_uncertain_capture_keeps_debt_until_the_cgroup_is_empty(
     rig.sweep(1_000)
     assert rig.ctl.state.unsafe_active_debt == 0
     assert rig.create()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_failed_boot_keeps_its_slot_until_the_jail_is_gone(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch, published: bool
+) -> None:
+    rig = make_rig()
+    released: list[str] = []
+    real_release = rig.daemon.release_resident
+
+    def release(sid: str) -> None:
+        released.append(sid)
+        real_release(sid)
+
+    def fail(*_args: object) -> None:
+        raise RuntimeError("boot failed")
+
+    monkeypatch.setattr(rig.daemon, "release_resident", release)
+    rig.adapter.cgroup_empties = False
+    with monkeypatch.context() as patch:
+        if published:
+            patch.setattr(rig.ctl, "activate", fail)
+            assert rig.try_create().status == 503
+        else:
+            patch.setattr(rig.daemon, "_seed_guest", fail)
+            patch.setattr(rig.daemon, "patch_paths", ("*",))
+            seed = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
+            request = wd._Create.model_construct(mem_mib=128, work_mib=32, seed_patch=seed)
+            with pytest.raises(RuntimeError, match="boot failed"):
+                rig.daemon._create(request)
+    # One teardown was tried, by the controller. close() was not called on the side.
+    assert rig.adapter.calls == ["teardown"] and not rig.vms[0].closed
+    assert rig.ctl.state.unsafe_active_debt == 1
+    assert rig.verify().status == 429 and rig.try_create().status == 429
+    rig.sweep(1_000)
+    assert rig.verify().status == 429 and not released
+
+    rig.adapter.cgroup_empties = True
+    rig.sweep(1_000)
+    rig.sweep(1_000)
+    assert len(released) == 1 and rig.ctl.state.unsafe_active_debt == 0
+    assert rig.daemon._admitted_sessions == 0
+    assert rig.verify().status == 200
+    assert rig.create()
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_unclean_teardown_quarantines_the_gpu(make_rig: MakeRig, clean: bool) -> None:
+    gpus = GpuSlotPool(parse_gpu_device_specs(["0"]))
+    rig = make_rig(gpu_pool=gpus)
+    sid = rig.create()
+    rig.vms[0].teardown_clean = clean
+    rig.adapter.cgroup_empties = clean
+    assert rig.call("DELETE", f"/v1/sessions/{sid}").status == 200
+    assert gpus.health_snapshot()["active_gpu_slots"] == int(not clean)
+    # The sweep proves the cgroup is empty. That does not make the GPU clean.
+    rig.adapter.cgroup_empties = True
+    rig.sweep(1_000)
+    health = gpus.health_snapshot()
+    assert health["active_gpu_slots"] == 0
+    assert health["quarantined_gpus"] == ({} if clean else {0: "VM teardown failed"})
+    assert rig.try_create().status == (200 if clean else 503)
+
+
+def test_verify_slots_count_against_wake_headroom(make_rig: MakeRig) -> None:
+    rig = make_rig(slots=2)
+    a, b = rig.create(), rig.create()
+    rig.hibernate(a)
+    assert rig.call("DELETE", f"/v1/sessions/{b}").status == 200
+
+    def admissible() -> object:
+        return rig.call("GET", "/v1/health").body["hibernation_v1"]["admissible_new"]
+
+    assert admissible() == 1
+    held = rig.hold_verify()
+    assert admissible() == 0
+    refused = rig.try_create()
+    assert refused.status == 429 and refused.retry_after == "1"
+    # The slot that was held back is there for the sleeper.
+    assert rig.exec(a, "a1").status == 200
+    rig.verify_gate.set()
+    held.join(10)
+
+
+def test_wake_waits_quietly_while_a_verify_holds_the_slot(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig()
+    sid = rig.create()
+    rig.hibernate(sid)
+    held = rig.hold_verify()
+    before = rig.ctl.state.get_attempt(sid)
+    events = len(rig.events)
+    assert before is not None
+    assert rig.exec(sid, "one").status == 429
+    # Even if a thaw loses the race for the slot, it must not leave the sleeping state.
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.ctl, "_foreign_slots", lambda: 0)
+        assert rig.exec(sid, "one").status == 429
+        assert rig.ctl.wait_idle()
+    after = rig.ctl.state.get_attempt(sid)
+    assert after is not None and after.wake_pending
+    assert after.state_epoch == before.state_epoch
+    assert S.THAWING not in [e.to_state for e in rig.events[events:]]
+
+    rig.verify_gate.set()
+    held.join(10)
+    assert rig.exec(sid, "one").body["stdout"] == "one"
 
 
 def test_thaw_retries_only_before_resume(make_rig: MakeRig) -> None:
@@ -923,6 +1115,58 @@ def test_host_sampler_reports_missing_psi(tmp_path: Path) -> None:
     assert sample(3).oom_event
 
 
+def _sampled(
+    clock: Clock, sampler: Callable[[int], HostPressureSample]
+) -> HibernationController[FakeVM]:
+    return HibernationController(
+        CONFIG,
+        active_capacity=1,
+        adapter=FakeAdapter(),
+        host=Mock(),
+        sampler=sampler,
+        now_ms=clock,
+    )
+
+
+def test_concurrent_samples_keep_an_oom_edge() -> None:
+    clock, entered, release = Clock(), threading.Event(), threading.Event()
+
+    def sampler(now: int) -> HostPressureSample:
+        first = not entered.is_set()
+        entered.set()
+        if first:
+            assert release.wait(10)
+        return replace(GOOD, timestamp_ms=now, oom_event=first)
+
+    ctl = _sampled(clock, sampler)
+    slow = threading.Thread(target=ctl.sample_pressure)
+    slow.start()
+    assert entered.wait(5)
+    clock.now += 100
+    # Unserialized, this later sample would be ingested first and the OOM one discarded.
+    fast = threading.Thread(target=ctl.sample_pressure)
+    fast.start()
+    fast.join(0.3)
+    release.set()
+    slow.join(5)
+    fast.join(5)
+    assert ctl.state.pressure.oom_latched
+    assert ctl.state.pressure.last_sample_ms == clock.now
+    ctl.close()
+
+
+def test_oom_edge_survives_a_shared_timestamp() -> None:
+    clock, edges = Clock(), iter([False, True, False])
+    ctl = _sampled(clock, lambda now: replace(GOOD, timestamp_ms=now, oom_event=next(edges)))
+    ctl.sample_pressure()
+    ctl.sample_pressure()  # Same millisecond, so the state machine ignores this sample.
+    assert not ctl.state.pressure.oom_latched
+    clock.now += 1
+    ctl.sample_pressure()
+    assert ctl.state.pressure.oom_latched and not ctl._oom_pending
+    ctl.close()
+
+
 # -- disabled by default ---------------------------------------------------------------
 
 
@@ -1116,6 +1360,46 @@ def test_affinity_survives_restart_and_resolves_registered_urls(tmp_path: Path) 
     assert store.release("attempt", "session") and not store.release("attempt", "session")
 
 
+def test_affinity_update_cannot_open_an_early_takeover(tmp_path: Path) -> None:
+    registry = _registry()
+    registry.register(
+        WorkerRecord("b", "http://b:1", "cpu", hibernation=capacity(worker_epoch=9)), now=0.0
+    )
+    store = SessionAffinityStore(registry, tmp_path / "affinity.json")
+    other = _affinity(worker_id="b", worker_epoch=9, expires_at_s=200.0)
+    store.bind(_affinity(), now=1.0)
+    with pytest.raises(ValueError, match="already expired"):
+        store.bind(_affinity(expires_at_s=2.0), now=3.0)
+    for lease_epoch in (1, 2):
+        with pytest.raises(ValueError, match="shorten"):
+            store.bind(_affinity(expires_at_s=4.5, lease_epoch=lease_epoch), now=3.0)
+    for now in (4.0, 5.0, 99.0):
+        with pytest.raises(ValueError, match="still owned"):
+            store.bind(other, now=now)
+        assert store.resolve("attempt", "session", now=now)[0] == _affinity()
+    store.bind(other, now=100.0)
+    assert store.resolve("attempt", "session", now=101.0)[0] == other
+
+
+def test_affinity_never_rolls_back_a_committed_op(tmp_path: Path) -> None:
+    store = SessionAffinityStore(_registry(), tmp_path / "affinity.json")
+    store.bind(_affinity(last_committed_op=None), now=1.0)
+    latest = _affinity(last_committed_op="op-2", op_seq=2)
+    store.bind(latest, now=2.0)
+    store.bind(latest, now=2.0)
+    for stale in (
+        {"last_committed_op": "op-1", "op_seq": 1},
+        {"last_committed_op": "op-x", "op_seq": 2},
+        {"last_committed_op": None, "op_seq": 0},
+        {"last_committed_op": "op-1", "op_seq": 1, "expires_at_s": 150.0},
+    ):
+        with pytest.raises(ValueError, match="roll back"):
+            store.bind(_affinity(**stale), now=3.0)
+    renewed = _affinity(last_committed_op="op-3", op_seq=3, expires_at_s=150.0)
+    store.bind(renewed, now=3.0)
+    assert store.resolve("attempt", "session", now=4.0)[0] == renewed
+
+
 def test_affinity_never_accepts_a_url(tmp_path: Path) -> None:
     path = tmp_path / "affinity.json"
     store = SessionAffinityStore(_registry(), path)
@@ -1208,6 +1492,152 @@ def test_slow_hints_never_block_the_agent() -> None:
     release.set()
     hinter._thread.join(5)
     assert not hinter._thread.is_alive()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_close_still_sends_a_queued_end_hint(fails: bool) -> None:
+    entered, release = threading.Event(), threading.Event()
+    sent: list[tuple[str, int]] = []
+
+    def send(_sid: str, *, phase: str, turn_seq: int, expected_wait_ms: int) -> None:
+        sent.append((phase, turn_seq))
+        entered.set()
+        assert release.wait(10)
+        if fails:
+            raise RuntimeError("worker down")
+
+    hinter = ThinkHinter(send, "s")
+    hinter.start(1)
+    assert entered.wait(5)
+    hinter.end(1)
+    started = time.monotonic()
+    hinter.close()
+    assert time.monotonic() - started < 1.0
+    hinter.start(2)  # Refused after close.
+    release.set()
+    hinter._thread.join(5)
+    assert not hinter._thread.is_alive()
+    assert sent == [("start", 1), ("end", 1)]
+
+
+def test_the_latest_end_hint_outlives_stale_starts() -> None:
+    entered, release = threading.Event(), threading.Event()
+    sent: list[tuple[str, int]] = []
+
+    def send(_sid: str, *, phase: str, turn_seq: int, expected_wait_ms: int) -> None:
+        sent.append((phase, turn_seq))
+        entered.set()
+        assert release.wait(10)
+
+    hinter = ThinkHinter(send, "s")
+    hinter.start(1)
+    assert entered.wait(5)
+    for turn in range(1, 20):
+        hinter.end(turn)
+        hinter.start(turn + 1)
+        assert len(hinter._pending) <= 2
+    hinter.end(20)
+    hinter.close()
+    release.set()
+    hinter._thread.join(5)
+    assert sent == [("start", 1), ("end", 20)]
+
+
+class FakeTransport:
+    """Answers client requests in order. Each reply is ``(status, body, retry_after)``."""
+
+    def __init__(self, *replies: tuple[int, dict[str, object], str | None]) -> None:
+        self.replies = list(replies)
+        self.bodies: list[bytes] = []
+
+    def open(self, request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        self.bodies.append(cast(bytes, request.data))
+        status, body, retry_after = self.replies.pop(0)
+        raw = io.BytesIO(json.dumps(body).encode())
+        if status == 200:
+            return raw
+        headers = HTTPMessage()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        raise urllib.error.HTTPError(request.full_url, status, "", headers, raw)
+
+
+EXEC_OK: dict[str, object] = {"exit_code": 0, "stdout": "ok", "stderr": "", "elapsed_ms": 1.0}
+
+
+def _client(transport: FakeTransport) -> RemoteWorkerClient:
+    client = RemoteWorkerClient("http://w:1")
+    cast(Any, client)._opener = transport
+    return client
+
+
+def test_client_retries_a_busy_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    monkeypatch.setattr(live_agent.time, "sleep", delays.append)
+    busy: dict[str, object] = {"error": "session busy", "error_code": "session_busy"}
+    transport = FakeTransport((409, busy, "2"), (200, EXEC_OK, None))
+    assert _client(transport).exec("s", "cmd").stdout == "ok"
+    assert delays == [2]
+    assert len(transport.bodies) == 2 and transport.bodies[0] == transport.bodies[1]
+
+
+@pytest.mark.parametrize(
+    ("body", "retry_after"),
+    [
+        ({"error": "stale epoch", "error_code": "stale_epoch"}, None),
+        ({"error": "stale epoch", "error_code": "stale_epoch"}, "1"),
+        ({"error": "session busy", "error_code": "session_busy"}, None),
+        ({"error": "session busy"}, "1"),
+    ],
+)
+def test_client_never_retries_other_conflicts(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], retry_after: str | None
+) -> None:
+    monkeypatch.setattr(live_agent.time, "sleep", Mock(side_effect=AssertionError("slept")))
+    transport = FakeTransport((409, body, retry_after))
+    with pytest.raises(WorkerError) as exc:
+        _client(transport).exec("s", "cmd")
+    assert exc.value.status == 409 and exc.value.error_code == body.get("error_code")
+    assert len(transport.bodies) == 1
+
+
+def test_late_replies_cannot_rewind_or_revive_a_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = RemoteWorkerClient("http://w:1")
+    client._note_lease("s", {"lease_epoch": 1}, created=True)
+    in_think, release = threading.Event(), threading.Event()
+    sent: list[object] = []
+
+    def request(
+        method: str, path: str, payload: dict[str, object] | None = None, **_kwargs: object
+    ) -> dict[str, object]:
+        if path.endswith("/think"):
+            assert payload is not None
+            sent.append(payload["lease_epoch"])
+            in_think.set()
+            assert release.wait(10)
+            return {"lease_epoch": 1}
+        if path.endswith("/exec"):
+            return {**EXEC_OK, "hibernation": {"lease_epoch": 5}}
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "_request", request)
+
+    def think_during(action: Callable[[], object]) -> None:
+        in_think.clear()
+        release.clear()
+        hint = threading.Thread(target=lambda: client.think("s", phase="end", turn_seq=1))
+        hint.start()
+        assert in_think.wait(5)
+        action()
+        release.set()
+        hint.join(5)
+        assert not hint.is_alive()
+
+    think_during(lambda: client.exec("s", "cmd"))
+    assert client._leases == {"s": 5}
+    think_during(lambda: client.delete_session("s"))
+    assert sent == [1, 5]
+    assert not client.supports_think_hints("s") and client._leases == {}
 
 
 def test_client_hints_and_wake_retry_against_a_worker(

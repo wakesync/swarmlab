@@ -979,7 +979,10 @@ class SessionAffinityLost(LookupError):
 
 @dataclass(frozen=True)
 class SessionAffinity:
-    """Which worker incarnation owns one session."""
+    """Which worker incarnation owns one session.
+
+    ``op_seq`` orders ``last_committed_op``: it grows with every committed operation.
+    """
 
     attempt_id: str
     session_id: str
@@ -988,6 +991,7 @@ class SessionAffinity:
     lease_epoch: int
     expires_at_s: float
     last_committed_op: str | None = None
+    op_seq: int = 0
 
     def __post_init__(self) -> None:
         for name in ("attempt_id", "session_id", "worker_id"):
@@ -998,6 +1002,9 @@ class SessionAffinity:
         object.__setattr__(self, "expires_at_s", expires)
         if self.last_committed_op is not None:
             _require_nonempty_str(self.last_committed_op, "last_committed_op")
+        _require_int(self.op_seq, "op_seq", maximum=(1 << 53) - 1)
+        if self.op_seq and self.last_committed_op is None:
+            raise ValueError("op_seq requires last_committed_op")
 
 
 class SessionAffinityStore:
@@ -1042,7 +1049,11 @@ class SessionAffinityStore:
         self._records = records
 
     def bind(self, record: SessionAffinity, *, now: float | None = None) -> None:
-        """Record or advance ownership. Refuses stale epochs and live handoffs."""
+        """Record or advance ownership. Refuses stale epochs and live handoffs.
+
+        A live lease never gets shorter and its committed operation never goes back. Only
+        ``release`` ends ownership early, once the owner's teardown is confirmed.
+        """
         _require_instance(record, SessionAffinity, "record")
         ts = time.time() if now is None else _require_nonneg_float(now, "now")
         worker = self._registry.get(record.worker_id)
@@ -1050,6 +1061,8 @@ class SessionAffinityStore:
             raise ValueError("worker is not registered with hibernation capacity")
         if worker.hibernation.worker_epoch != record.worker_epoch:
             raise ValueError("stale worker_epoch")
+        if record.expires_at_s <= ts:
+            raise ValueError("affinity is already expired")
         owner = (record.worker_id, record.worker_epoch)
         key = (record.attempt_id, record.session_id)
         with self._lock:
@@ -1059,6 +1072,14 @@ class SessionAffinityStore:
                     raise ValueError("session is still owned by another worker incarnation")
                 if record.lease_epoch < current.lease_epoch:
                     raise ValueError("stale lease_epoch")
+                if record.expires_at_s < current.expires_at_s:
+                    raise ValueError("update would shorten a live lease")
+                if record.op_seq < current.op_seq or (
+                    record.op_seq == current.op_seq
+                    and current.last_committed_op is not None
+                    and record.last_committed_op != current.last_committed_op
+                ):
+                    raise ValueError("update would roll back last_committed_op")
             self._commit_locked({**self._records, key: record})
 
     def resolve(
