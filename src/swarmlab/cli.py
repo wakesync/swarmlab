@@ -54,7 +54,7 @@ from swarmlab.contracts import (
     verify_frontier_determinism,
 )
 from swarmlab.contracts.ledger_db import LedgerUnavailableError
-from swarmlab.contracts.ledger_import import export_ledger, stopped_attempts
+from swarmlab.contracts.ledger_import import export_ledger
 from swarmlab.contracts.work_ticket import (
     WorkTicket,
     decode_ticket,
@@ -539,14 +539,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_ledger(args: argparse.Namespace) -> int:
-    skipped = export_ledger(
+    result = export_ledger(
         Path(args.ledger),
         Path(args.out),
         skip_unsafe_niches=args.skip_unsafe_niches,
         drop_stops=args.drop_stops,
     )
-    dropped = stopped_attempts(Path(args.ledger)) if args.drop_stops else []
-    _print_json({"ok": True, "out": args.out, "skipped_niches": skipped, "dropped_stops": dropped})
+    _print_json(
+        {
+            "ok": True,
+            "out": args.out,
+            "skipped_niches": result.skipped_niches,
+            "dropped_stops": result.dropped_stops,
+        }
+    )
     return 0
 
 

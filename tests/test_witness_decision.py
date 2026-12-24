@@ -21,7 +21,13 @@ from hypothesis import strategies as st
 from swarmlab.cluster.fleet_dvr import FLEET_EVENT_KINDS, project_fleet_payload
 from swarmlab.cluster.fleet_runner import build_parser, config_from_args, niche_reference
 from swarmlab.cluster.live_gate import PatchGuardGate
-from swarmlab.contracts import EvidenceLevel, LedgerStore, MetricDirection, ProblemSpec
+from swarmlab.contracts import (
+    EvidenceLevel,
+    LedgerIntegrityError,
+    LedgerStore,
+    MetricDirection,
+    ProblemSpec,
+)
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheConfig, NicheEntry, describe_unified_diff
 from swarmlab.harness import live_agent as live
@@ -34,10 +40,11 @@ from swarmlab.harness.live_agent import (
     WitnessScreenPolicy,
     audit_cohort,
     guarded_frontier,
+    normalized_patch,
     sha256_utf8,
 )
 from swarmlab.telemetry.schema import EventKind
-from test_map_elites_fleet import _make_config, _make_outcome
+from test_map_elites_fleet import _make_config, _make_outcome, _stored_archive
 from test_two_stage_witness import (
     ScriptedChatClient,
     StubWorker,
@@ -341,6 +348,55 @@ def test_an_interrupted_niche_quorum_can_still_enter_its_niche(tmp_path: Path) -
     assert (calls, again.replicates) == (4, 4)
 
 
+@pytest.mark.parametrize(
+    ("rival_scores", "lost", "admitted"),
+    [
+        ([1.1, 0.9, 0.91], live.LostQuorum(), False),
+        ([0.9, 0.91, 0.92, 0.93], None, False),
+        # An interrupted batch judged nothing, so the other attempt may still win.
+        ([1.1, 0.9, 0.91], None, True),
+    ],
+)
+def test_a_duplicate_racing_a_judged_patch_never_enters_the_niche(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rival_scores: list[float],
+    lost: live.LostQuorum | None,
+    admitted: bool,
+) -> None:
+    from swarmlab.cluster.fleet_runner import FleetRunner
+
+    config = _make_config(
+        tmp_path, min_witness_replicates=4, noise_floor_ratio=0.01, baseline_metric=1.0
+    )
+    runner = FleetRunner(config)
+    patch = _niche_patch("a.rs")
+    publish, extend = live.record_live_attempt, live._FrontierReplay.extend
+    raced = False
+    rivals: list[LiveRunOutcome] = []
+
+    def race(replay: live._FrontierReplay, raw: Any) -> None:
+        """Commit the rival after the winner read the history, before it takes the lock."""
+        nonlocal raced
+        extend(replay, raw)
+        if not raced:
+            raced = True
+            with monkeypatch.context() as context:
+                context.setattr(live, "record_live_attempt", partial(publish, lost=lost))
+                rivals.append(_make_outcome(runner, scores=rival_scores, patch_diff=patch))
+
+    monkeypatch.setattr(live._FrontierReplay, "extend", race)
+    # The other score only changes the hypothesis, which makes it a separate attempt.
+    winner = _make_outcome(runner, score=2.0, scores=[2.0, 2.01, 2.02, 2.03], patch_diff=patch)
+    (rival,) = rivals
+    assert winner.attempt is not None and rival.attempt is not None
+    assert winner.attempt.attempt_id != rival.attempt.attempt_id
+    assert winner.candidate is not None and winner.candidate.witness_replicates == 4
+    elites = [e.attempt_id for e in _stored_archive(config).entries.values()]
+    assert elites == ([winner.attempt.attempt_id] if admitted else [])
+    assert (winner.niche_commit is not None) == admitted
+
+
 def test_a_floor_above_one_never_stops() -> None:
     policy = relay.Policy(noise_floor_ratio=2.0, quorum=4)
     bars = [(1.0, False)]
@@ -567,6 +623,22 @@ def test_cli_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         config_from_args(build_parser().parse_args([*base, *flags]))
 
 
+def test_normalized_patch_reads_header_lookalikes_inside_a_hunk_as_code() -> None:
+    def patch(added: str, removed: str, path: str = "b.c") -> str:
+        return (
+            f"--- a/a.c\n+++ b/a.c\n@@ -1,3 +1,3 @@\n x\n{removed}\n{added}\n\n"
+            f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-1\n+2\n"
+        )
+
+    base = normalized_patch(patch("+++i;", "--- note"))
+    first = ["--- a/a.c", "+++ b/a.c", "---note", "+++i;"]
+    assert base.splitlines() == [*first, "--- a/b.c", "+++ b/b.c", "-1", "+2"]
+    assert normalized_patch(patch("+++i ;", "---  note ")) == base
+    assert normalized_patch(patch("+++j;", "--- note")) != base
+    # Lines after a finished hunk are headers again, so a path keeps its spacing.
+    assert "+++ b/b .c" in normalized_patch(patch("+++i;", "--- note", "b .c")).splitlines()
+
+
 def test_saved_replicates_are_countable_metric_samples() -> None:
     assert FLEET_EVENT_KINDS["witness.saved"] is EventKind.METRIC_SAMPLE
     out = project_fleet_payload("witness.saved", {"reason": "quorum_lost", "replicate": 3})
@@ -711,6 +783,26 @@ def test_replay_treats_a_recorded_stop_as_judged(
     result = run.report()
     assert (result["recorded_stops"], result["recorded_replicates_saved"]) == (1, 1)
     assert (result["promotions"], result["replay_mismatches"]) == (0, 0)
+
+
+def test_replay_checks_a_stop_like_the_live_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = ReplayRun(tmp_path, quorum=4)
+    publish = live.record_live_attempt
+    with monkeypatch.context() as context:
+        context.setattr(live, "record_live_attempt", partial(publish, lost=live.LostQuorum(None)))
+        run.add([1.1, 0.9, 0.91], [1, 2, 3], verdict_at=4)
+    ((raw,),) = run.sql(run.LEDGER, "SELECT body FROM stops")
+    content = json.loads(raw)
+    del content["stop_id"]
+    other = live._encode_stop({**content, "baseline": 1.05})
+    run.sql(run.LEDGER, "UPDATE stops SET body=?", other)
+    result = run.report()
+    assert (result["recorded_stops"], result["stops_under_other_rules"]) == (0, 1)
+    run.sql(run.LEDGER, "UPDATE stops SET body=?", other.replace(b"1.05", b"1.06"))
+    with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
+        run.report()
 
 
 def test_replay_does_not_count_a_quorum_the_first_replicate_did_not_earn(tmp_path: Path) -> None:

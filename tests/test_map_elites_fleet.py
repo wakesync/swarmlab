@@ -645,8 +645,9 @@ def test_zero_trust_insertion_gate(tmp_path: Path, change: dict[str, Any]) -> No
     result = _make_outcome(runner, **change)
     assert runner._report_niche(cfg.tasks[0].problem, result) is None
     assert not _stored_archive(cfg).entries
-    # Positive control: the same gate admits a clean result.
-    _make_outcome(runner)
+    # Positive control: the same gate admits a clean result. It needs its own patch,
+    # because some of the rejected batches above already judged theirs.
+    _make_outcome(runner, score=5.0)
     assert list(_stored_archive(cfg).entries) == ["a.rs"]
 
 

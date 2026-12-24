@@ -3117,7 +3117,8 @@ class FleetRunner:
         """Zero-trust insertion gate, run inside the publication transaction.
 
         ``candidate`` was measured from the same receipts that are being committed,
-        so its verdict, security, evidence floor and base are already enforced.
+        so its verdict, security, evidence floor and base are already enforced. It is
+        None for a patch that an earlier batch already judged.
         """
         quorum = self._config.min_witness_replicates
         descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)

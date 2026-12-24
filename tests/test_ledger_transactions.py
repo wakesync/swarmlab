@@ -609,7 +609,7 @@ def test_export_keeps_relative_niche_paths(tmp_path: Path) -> None:
     root, out = tmp_path / "ledger", tmp_path / "out"
     names = ("a/shared.json", "b/shared.json", "shared.json")
     _with_niches(root, *names)
-    assert export_ledger(root, out) == []
+    assert export_ledger(root, out).skipped_niches == []
     assert {name: (out / name).read_bytes() for name in names} == {n: n.encode() for n in names}
 
 
@@ -634,7 +634,7 @@ def test_export_refuses_unsafe_or_colliding_niches(
     with pytest.raises(ValueError, match="cannot export niche archive"):
         export_ledger(root, out)
     assert not out.exists()
-    assert export_ledger(root, out, skip_unsafe_niches=True) == skipped
+    assert export_ledger(root, out, skip_unsafe_niches=True).skipped_niches == skipped
     assert (out / "safe.json").read_bytes() == b"safe.json"
     assert not list(tmp_path.rglob("shared.json"))
     with file_view(root) as view:

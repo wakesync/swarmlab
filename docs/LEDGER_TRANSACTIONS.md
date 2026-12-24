@@ -84,6 +84,8 @@ A mismatch is reported as corruption. The hash detects damage and records moved 
 batches. It is not a signature: someone who can write the database can forge a record.
 
 Only a stop record makes an under-quorum batch final, and only under the same rules.
+If two attempts with the same patch are verified at once, the first judged batch wins. The
+later one is stored as a duplicate and can neither promote nor enter the niche archive.
 Every other partial batch was interrupted, so its patch can be measured again.
 
 The first stop also raises the ledger schema from 1 to 2. Older code refuses schema 2

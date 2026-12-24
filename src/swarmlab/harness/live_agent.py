@@ -2975,9 +2975,16 @@ class WitnessScreenPolicy:
 def normalized_patch(patch_diff: str) -> str:
     """Drop index lines, hunk positions, context, blank changes and spacing."""
     out: list[str] = []
-    for line in patch_diff.splitlines():
-        if line.startswith(("diff ", "+++", "---")):
-            out.append(line)
+    old = new = 0  # Lines left in the current hunk, where "+++i;" is code and not a header.
+    for line in patch_diff.split("\n"):
+        in_hunk = old > 0 or new > 0
+        if in_hunk:
+            old -= line[:1] in ("", " ", "\r", "\t", "-")
+            new -= line[:1] in ("", " ", "\r", "\t", "+")
+        elif hunk := _DIFF_HUNK_HEADER_RE.match(line):
+            old, new = int(hunk[2] or 1), int(hunk[4] or 1)
+        if not in_hunk and line.startswith(("diff ", "+++", "---")):
+            out.append(line.rstrip("\r"))
         elif line[:1] in ("+", "-") and line[1:].strip():
             out.append(line[0] + "".join(line[1:].split()))
     return "\n".join(out)
@@ -4209,7 +4216,8 @@ DEFAULT_POLICY = relay.Policy()
 _COMMIT_RETRY_S = 0.25
 _LOOKUP_GRACE_S = 5.0
 # Runs inside the publication transaction, and again on every retry. The result of
-# the committed try is returned as ``RecordedAttempt.niche_commit``.
+# the committed try is returned as ``RecordedAttempt.niche_commit``. The candidate is
+# None when nothing was measured or the patch was already judged.
 type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
 
 
@@ -4372,7 +4380,8 @@ def record_live_attempt(
                 }
                 save_stop(db, seq, _encode_stop(content))
             if niche_update is not None:
-                niche_commit = niche_update(db, candidate)
+                # A judged patch stays judged: a racing duplicate is not a second draw.
+                niche_commit = niche_update(db, None if duplicate else candidate)
         return decision
 
     uncertain = False

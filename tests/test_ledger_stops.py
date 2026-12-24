@@ -17,9 +17,10 @@ from typing import Any
 import pytest
 
 import ledger_compat_probe as probe
+from swarmlab import cli
 from swarmlab.contracts import LedgerIntegrityError
 from swarmlab.contracts.ledger_db import DB_NAME, audit_key
-from swarmlab.contracts.ledger_import import export_ledger, file_view, stopped_attempts
+from swarmlab.contracts.ledger_import import export_ledger, file_view
 from swarmlab.harness.live_agent import LostQuorum, NicheReference, guarded_frontier
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,12 +57,16 @@ def old(tmp_path_factory: pytest.TempPathFactory) -> Run:
     return run
 
 
-def schema(root: Path) -> str:
+def rows(root: Path, sql: str) -> list[Any]:
     db = sqlite3.connect(root / DB_NAME)
     try:
-        return db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0]
+        return db.execute(sql).fetchall()
     finally:
         db.close()
+
+
+def schema(root: Path) -> str:
+    return rows(root, "SELECT value FROM meta WHERE key='schema'")[0][0]
 
 
 def execute(root: Path, sql: str, *args: object) -> None:
@@ -110,15 +115,19 @@ def test_first_stop_locks_old_code_out_instead_of_giving_a_redraw(tmp_path: Path
     assert not probe.publish(tmp_path, "2", WIN)
 
 
-def test_export_is_the_only_way_back_and_names_what_it_drops(tmp_path: Path, old: Run) -> None:
+def test_export_is_the_only_way_back_and_names_what_it_drops(
+    tmp_path: Path, old: Run, capsys: pytest.CaptureFixture[str]
+) -> None:
     root, out = tmp_path / "ledger", tmp_path / "out"
     stop(root)
     key = audit_key(root).hex()
     with pytest.raises(ValueError, match="1 stopped quorums"):
         export_ledger(root, out)
     assert not out.exists()
-    assert len(stopped_attempts(root)) == 1
-    export_ledger(root, out, drop_stops=True)
+    ((attempt_id,),) = rows(root, "SELECT attempt_id FROM batches")
+    args = ["export-ledger", "--ledger", str(root), "--out", str(out), "--drop-stops"]
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["dropped_stops"] == [attempt_id]
     assert not any(key.encode() in p.read_bytes() for p in out.rglob("*") if p.is_file())
     with file_view(root) as view:
         assert (view / "attempts").is_dir()
@@ -150,7 +159,7 @@ def test_an_unsupported_stop_claim_is_not_recorded(
     tmp_path: Path, scores: list[float], niche: NicheReference | None
 ) -> None:
     probe.publish(tmp_path, "2", scores, lost=LostQuorum(niche))
-    assert schema(tmp_path) == "1" and not stopped_attempts(tmp_path)
+    assert schema(tmp_path) == "1"
 
 
 def test_a_tampered_or_misplaced_stop_is_corruption(tmp_path: Path) -> None:

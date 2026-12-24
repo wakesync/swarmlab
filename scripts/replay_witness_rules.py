@@ -30,18 +30,23 @@ import sys
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
-from swarmlab.contracts import EvidenceLevel
+from swarmlab.contracts import EvidenceLevel, ProblemSpec
 from swarmlab.contracts.ledger_db import load_stops
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
-from swarmlab.harness.live_agent import normalized_patch
+from swarmlab.harness.live_agent import (
+    _decode_stop,  # pyright: ignore[reportPrivateUsage]
+    _stop_binding,  # pyright: ignore[reportPrivateUsage]
+    _stop_rules,  # pyright: ignore[reportPrivateUsage]
+    normalized_patch,
+)
 
 Json = dict[str, Any]
 Bar = tuple[float | None, bool]
@@ -191,6 +196,10 @@ def load(run: Path) -> Hill:
             "SELECT kind, id, body FROM records WHERE kind IN ('attempts', 'receipts')"
         ):
             records[kind][key] = json.loads(body)
+        ((raw_problem,),) = db.execute(
+            "SELECT body FROM records WHERE kind='problems' AND id=?", (envelope["problem_id"],)
+        ).fetchall()
+        problem = ProblemSpec.model_validate_json(raw_problem)
         stops = load_stops(db)
         rows = db.execute("SELECT seq, attempt_id, receipt_ids, decision FROM batches ORDER BY seq")
         published: list[tuple[int, str, list[str], Json]] = [
@@ -198,10 +207,11 @@ def load(run: Path) -> Hill:
         ]
     final = NicheArchive.from_dict(envelope["archive"])
     archive = NicheArchive(final.direction, final.baseline_metric, final.config)
-    floor = int(EvidenceLevel[str(envelope["evidence_floor"]).upper()])
+    floor = EvidenceLevel[str(envelope["evidence_floor"]).upper()]
     policy = relay.Policy(
         final.config.min_delta, final.config.noise_floor_ratio, envelope["min_replicates"]
     )
+    stop_rules = _stop_rules(policy, floor, final.baseline_metric)
     minimize = final.direction == "minimize"
     hill = Hill(run.name, policy, minimize)
     patches = [a["patch_diff"] for a in records["attempts"].values()]
@@ -297,8 +307,9 @@ def load(run: Path) -> Hill:
         if "promoted" in decision and decision["promoted"] != batch.promoted:
             hill.counts["replay_mismatches"] += 1
         if measured and seq in stops:
-            stop: Json = json.loads(stops[seq])
-            if stop["policy"] != asdict(policy) or stop["evidence_floor"] != floor:
+            # Raises on a damaged or misplaced record, as the live reader does.
+            stop = _decode_stop(stops[seq], _stop_binding(problem, aid, ids))
+            if any(stop.get(key) != value for key, value in stop_rules.items()):
                 hill.counts["stops_under_other_rules"] += 1
                 continue
             hill.counts["recorded_stops"] += 1

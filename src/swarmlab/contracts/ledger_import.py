@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
@@ -249,13 +250,16 @@ def _write_new(out: Path, name: str, body: bytes) -> None:
         handle.write(body)
 
 
-def stopped_attempts(root: Path) -> list[str]:
-    """Attempts whose quorum was deliberately stopped, in publication order."""
-    with transaction(root) as db:
-        return _stopped(db)
+@dataclass(frozen=True)
+class ExportResult:
+    """What an export left out, read in the same transaction as what it wrote."""
+
+    skipped_niches: list[str]
+    dropped_stops: list[str]
 
 
 def _stopped(db: sqlite3.Connection) -> list[str]:
+    """Attempts whose quorum was deliberately stopped, in publication order."""
     stops = load_stops(db)
     rows = db.execute("SELECT seq, attempt_id FROM batches ORDER BY seq").fetchall()
     return [str(attempt_id) for seq, attempt_id in rows if seq in stops]
@@ -263,16 +267,17 @@ def _stopped(db: sqlite3.Connection) -> list[str]:
 
 def export_ledger(
     root: Path, out: Path, *, skip_unsafe_niches: bool = False, drop_stops: bool = False
-) -> list[str]:
+) -> ExportResult:
     """Write the one-file-per-record layout to ``out``, which must be new or empty.
 
     Niche archives keep their path relative to the ledger. A key that is unsafe or
     collides, such as the absolute path of an archive outside the ledger, raises
     ``ValueError`` before anything is written. ``skip_unsafe_niches`` leaves those
-    archives out instead and returns their keys.
+    archives out instead and reports their keys.
 
     The file layout cannot hold a stop record, so a reader of the export would let a
     stopped patch be measured again. That raises too, unless ``drop_stops`` accepts it.
+    The attempts affected are then reported.
     """
     if out.is_symlink():
         raise ValueError(f"export directory must not be a symlink: {out}")
@@ -320,7 +325,7 @@ def export_ledger(
         if (root / kind).is_dir():
             # Artifacts are immutable, so a view can share them.
             shutil.copytree(root / kind, out / kind, copy_function=_link_or_copy)
-    return skipped
+    return ExportResult(skipped, stopped)
 
 
 def _link_or_copy(src: str, dst: str) -> None:
