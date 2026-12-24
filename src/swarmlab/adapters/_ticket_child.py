@@ -129,7 +129,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "tau",
         "trunc",
     ),
-    "operator": ("attrgetter", "itemgetter", "methodcaller"),
+    "operator": ("itemgetter",),
     "re": (
         "ASCII",
         "DOTALL",
@@ -281,6 +281,10 @@ def _compile_candidate(source: str, allowed_modules: frozenset[str]) -> Any:
             node.attr.startswith("__") or node.attr in FRAME_ATTRIBUTES
         ):
             raise ValueError("unsupported introspection")
+        if isinstance(node, ast.MatchClass) and any(
+            attr.startswith("_") or attr in FRAME_ATTRIBUTES for attr in node.kwd_attrs
+        ):
+            raise ValueError("unsupported introspection")
     return compile(tree, "<candidate>", "exec")
 
 
@@ -365,24 +369,108 @@ def confine() -> None:
     sys.addaudithook(audit)
 
 
+def _make_restricted_import(proxies: dict[str, FrozenNamespace]) -> Any:
+    code = compile(
+        "def _imp(name, globals_dict=None, locals_dict=None, fromlist=(), level=0):\n"
+        "    if level != 0 or name not in proxies:\n"
+        "        raise ImportError(name)\n"
+        "    if fromlist or '.' not in name:\n"
+        "        return proxies[name]\n"
+        "    return proxies[name.split('.', 1)[0]]\n",
+        "<restricted_import>",
+        "exec",
+    )
+    ns: dict[str, object] = {"proxies": proxies, "ImportError": ImportError}
+    FunctionType(code, ns)()
+    return ns["_imp"]
+
+
+def _make_blocked_import() -> Any:
+    code = compile(
+        "def _deny(*args, **kwargs):\n    raise ImportError('imports disabled')\n",
+        "<blocked_import>",
+        "exec",
+    )
+    ns: dict[str, object] = {"ImportError": ImportError}
+    FunctionType(code, ns)()
+    return ns["_deny"]
+
+
+def _make_json_encoder() -> Any:
+    # Self-contained serializer independent of json.JSONEncoder module globals.
+    encode_str = json.encoder.encode_basestring
+    isfinite = importlib.import_module("math").isfinite
+    code = compile(
+        "def _enc(value):\n"
+        "    if value is None:\n"
+        "        return 'null'\n"
+        "    if value is True:\n"
+        "        return 'true'\n"
+        "    if value is False:\n"
+        "        return 'false'\n"
+        "    if type(value) is int:\n"
+        "        return str(value)\n"
+        "    if type(value) is float:\n"
+        "        if not isfinite(value):\n"
+        "            raise ValueError('non-finite float')\n"
+        "        return repr(value)\n"
+        "    if type(value) is str:\n"
+        "        return encode_str(value)\n"
+        "    if type(value) in (list, tuple):\n"
+        "        return '[' + ', '.join(_enc(item) for item in value) + ']'\n"
+        "    if type(value) is dict:\n"
+        "        items = []\n"
+        "        for k, v in value.items():\n"
+        "            if type(k) is not str:\n"
+        "                raise TypeError('dict keys must be str')\n"
+        "            items.append(encode_str(k) + ': ' + _enc(v))\n"
+        "        return '{' + ', '.join(items) + '}'\n"
+        "    raise TypeError('unsupported json type')\n",
+        "<json_encoder>",
+        "exec",
+    )
+    ns: dict[str, object] = {
+        "encode_str": encode_str,
+        "isfinite": isfinite,
+        "type": type,
+        "int": int,
+        "float": float,
+        "str": str,
+        "repr": repr,
+        "list": list,
+        "tuple": tuple,
+        "dict": dict,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+    }
+    FunctionType(code, ns)()
+    return ns["_enc"]
+
+
+def _make_observe() -> Any:
+    ns: dict[str, object] = {
+        "sqlite3": FrozenNamespace(
+            connect=sqlite3.connect, OperationalError=sqlite3.OperationalError
+        ),
+        "deque": deque,
+        "datetime": FrozenNamespace(fromisoformat=datetime.fromisoformat),
+        "getattr": getattr,
+        "iter": iter,
+        "next": next,
+        "list": list,
+        "len": len,
+        "range": range,
+        "KeyError": KeyError,
+    }
+    return FunctionType(observe.__code__, ns)
+
+
 def main() -> None:
     # Build allowlisted pure-stdlib proxies before confinement locks file descriptors.
     proxies = _build_proxies()
     allowed_modules = frozenset(proxies)
-
-    def restricted_import(
-        name: str,
-        globals_dict: object = None,
-        locals_dict: object = None,
-        fromlist: tuple[str, ...] = (),
-        level: int = 0,
-    ) -> FrozenNamespace:
-        if level != 0 or name not in proxies:
-            raise ImportError(name)
-        if fromlist or "." not in name:
-            return proxies[name]
-        return proxies[name.split(".", 1)[0]]
-
+    restricted_import = _make_restricted_import(proxies)
+    blocked_import = _make_blocked_import()
     safe_builtins: dict[str, object] = {
         **{name: getattr(builtins, name) for name in SAFE_BUILTIN_NAMES},
         "__import__": restricted_import,
@@ -390,19 +478,25 @@ def main() -> None:
     source, args = json.load(sys.stdin)
     ticket, result_fd = sys.argv[1], int(sys.argv[2])
     code = _compile_candidate(source, allowed_modules)
-    # Bind grading functions locally before confinement and candidate execution.
-    observe_fn = observe
-    dumps_fn = json.dumps
+    # Bind isolated grading helpers locally before confinement and clearing host modules.
+    observe_fn = _make_observe()
+    encode_fn = _make_json_encoder()
     write_fn = os.write
+    func_type = FunctionType
+    len_fn = len
+    val_err = ValueError
     app = ModuleType(ticket)
     app.__dict__["__builtins__"] = safe_builtins
     confine()
+    sys.modules.clear()
+    builtins.__import__ = blocked_import
+    globals().clear()
     # Run precompiled candidate code without triggering an exec audit event.
-    FunctionType(code, app.__dict__)()
+    func_type(code, app.__dict__)()
     value = observe_fn(app, ticket, args)
-    payload = dumps_fn(value, allow_nan=False).encode()
-    if len(payload) > 4096 or write_fn(result_fd, payload) != len(payload):
-        raise ValueError("invalid result length")
+    payload = encode_fn(value).encode()
+    if len_fn(payload) > 4096 or write_fn(result_fd, payload) != len_fn(payload):
+        raise val_err("invalid result length")
 
 
 if __name__ == "__main__":

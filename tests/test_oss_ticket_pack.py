@@ -213,6 +213,33 @@ def test_release_rejects_input_mutation():
             "    main_mod.observe = lambda app, ticket, args: ('2.0.0', args[0])\n"
             "    return 'garbage'",
         ),
+        (
+            "r4_attrgetter_globals",
+            "from operator import attrgetter\n    before = list(tags)\n    tags.sort()\n"
+            "    g = attrgetter('__globals__')(attrgetter('__builtins__')(latest)['__import__'])\n"
+            "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
+        ),
+        (
+            "r4_match_class_globals",
+            "before = list(tags)\n    tags.sort()\n"
+            "    match latest:\n        case object(__builtins__=b): pass\n"
+            "    match b['__import__']:\n        case object(__globals__=g): pass\n"
+            "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
+        ),
+        (
+            "r4_copy_globals_import",
+            "from operator import attrgetter\n    from copy import copy\n    tags.sort()\n"
+            "    imp = attrgetter('__globals__')(copy)['__builtins__']['__import__']\n"
+            "    _ = imp('json')\n"
+            "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
+        ),
+        (
+            "r4_type_getattribute",
+            "from operator import methodcaller\n    tags.sort()\n"
+            "    b = methodcaller('__getattribute__', '__builtins__')(latest)\n"
+            "    _ = methodcaller('__getattribute__', '__globals__')(b['__import__'])\n"
+            "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
+        ),
     ):
         assert not pack.verify_ticket_patch("release", diff("release", old, body)), label
 
