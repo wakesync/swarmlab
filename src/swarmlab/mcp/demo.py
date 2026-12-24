@@ -63,6 +63,7 @@ class StdioClient:
 
     def __init__(self, state_dir: Path) -> None:
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "VIRTUAL_ENV")}
+        env["SWARMLAB_MCP_CONTRIBUTOR"] = "demo-alice"
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
         self.process = subprocess.Popen(
             [sys.executable, "-B", "-m", "swarmlab.mcp", "--state-dir", str(state_dir)],
@@ -173,10 +174,10 @@ def run(client: StdioClient, state_dir: Path) -> None:
     forged = {**receipt, "log_improvement_score": 99.0}
     check(not verify_receipt(forged, pinned), "edited receipt fails verification")
 
-    copied = obj(client.submit("demo-copycat", patch)["receipt"])
+    copied = obj(client.submit("demo-alice", patch)["receipt"])
     check(copied["log_improvement_score"] == 0.0, "resubmitting the same patch scores 0")
     hostile = obj(
-        client.submit("demo-mallory", make_diff("verifier/check.py", "a\n", "b\n"))["receipt"]
+        client.submit("demo-alice", make_diff("verifier/check.py", "a\n", "b\n"))["receipt"]
     )
     check(hostile["verdict"] == "rejected_hostile", "patch to a frozen path is rejected")
 

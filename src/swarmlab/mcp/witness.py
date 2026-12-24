@@ -180,6 +180,7 @@ def _bounty(
 ) -> BountySpec:
     files = {path: base}
     return BountySpec(
+        executes_code=False,
         problem=ProblemSpec(
             problem_id=bounty_id,
             title=title,
@@ -189,6 +190,7 @@ def _bounty(
             allowed_paths=(path,),
             frozen_paths=("verifier", "bounty.json"),
             verifier=VerifierSpec(
+                timeout_seconds=1800,
                 command=("python", "-m", "swarmlab.mcp.witness", "--bounty", bounty_id),
                 metric_key=metric_key,
                 direction=direction,

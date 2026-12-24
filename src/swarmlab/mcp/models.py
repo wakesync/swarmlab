@@ -22,6 +22,11 @@ Hex64 = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")
 Nonce = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{32,128}$")]
 
 
+SubmissionState = Literal[
+    "revealed", "queued", "running", "pending", "verified", "rejected", "expired"
+]
+
+
 class McpError(Exception):
     """An expected refusal. ``code`` is stable; ``message`` never echoes patch text."""
 
@@ -33,7 +38,7 @@ class McpError(Exception):
 
 @dataclass(frozen=True)
 class Limits:
-    """Anti-DoS limits. Contributor IDs are self-asserted, so global caps matter too."""
+    """Anti-DoS limits. Apply principal and shared database caps together."""
 
     max_patch_bytes: int = 256 * 1024
     lease_seconds: int = 3600
@@ -41,7 +46,8 @@ class Limits:
     active_leases_total: int = 500
     claims_per_hour: int = 20
     submissions_per_hour: int = 20
-    queued_ttl_seconds: int = 300
+    queued_ttl_seconds: int = 1800
+    workers: int = 4
     max_queued: int = 100
     max_witness_attempts: int = 3
 
@@ -55,6 +61,11 @@ class BountySpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    executes_code: bool = True
+    verification_seconds: int = Field(default=1800, ge=1, le=86400)
+    timed: bool = False
+    min_replicates: int = Field(default=3, ge=2, le=31)
+    noise_floor_ratio: float = Field(default=0.02, ge=0, lt=1)
     problem: ProblemSpec
     domain: str = Field(min_length=1, max_length=64)
     base_files: dict[str, str] = Field(min_length=1)

@@ -62,6 +62,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.state_dir or _default_state_dir(),
         SAMPLE_BOUNTIES,
         sample_witness(),
+        principal=os.environ.get("SWARMLAB_MCP_CONTRIBUTOR", "operator"),
         attested_runner_keys=args.attested_runner_key,
     )
     service.recover()
@@ -70,7 +71,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         serve_stdio(service, sys.stdin.buffer, sys.stdout.buffer)
         return 0
     try:
-        server = McpHttpServer((args.host, args.port), service, os.environ.get(TOKEN_ENV) or None)
+        server = McpHttpServer(
+            (args.host, args.port),
+            service,
+            os.environ.get(TOKEN_ENV) or None,
+            contributor_id=service.principal or "operator",
+        )
     except ValueError as exc:
         parser.error(f"{exc} (set {TOKEN_ENV})")
     with server:

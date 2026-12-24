@@ -80,6 +80,7 @@ def make_service(
         path / "state",
         SAMPLE_BOUNTIES,
         witness or sample_witness(),
+        principal=None,
         limits=limits,
         attested_runner_keys=runner_keys,
         clock=clock,
@@ -326,7 +327,12 @@ def test_deposit_ledger_can_refuse(tmp_path: Path, clock: Clock) -> None:
             return f"{contributor_id} has no deposit for {action}"
 
     service = BountyService(
-        tmp_path / "state", SAMPLE_BOUNTIES, sample_witness(), deposits=Closed(), clock=clock
+        tmp_path / "state",
+        SAMPLE_BOUNTIES,
+        sample_witness(),
+        principal="alice",
+        deposits=Closed(),
+        clock=clock,
     )
     refused("deposit_required", lambda: claim(service))
 
@@ -442,6 +448,9 @@ def test_concurrent_identical_results_are_credited_once(service: BountyService) 
 
     with ThreadPoolExecutor(6) as pool:
         results = list(pool.map(go, names))
+    results = [
+        service.get_receipt(GetReceiptArgs(submission_id=str(r["submission_id"]))) for r in results
+    ]
     scores = [float(str(obj(r["receipt"])["log_improvement_score"])) for r in results]
     assert sum(score > 0 for score in scores) == 1
 
@@ -687,3 +696,81 @@ def test_http_read_deadline(service: BountyService, prefix: bytes) -> None:
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_active_worker_survives_retries_and_clock_advance(tmp_path: Path, clock: Clock) -> None:
+    entered, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def slow(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        calls.append(attempt.attempt_id)
+        entered.set()
+        assert release.wait(5)
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path, clock, slow, Limits(max_queued=1))
+    patch = ruler_patch(RULER_55)
+    lease = claim(svc)
+    commit(svc, lease, patch)
+    args = SubmitPatchArgs(lease_id=lease, contributor_id="alice", patch_diff=patch, nonce=NONCE)
+    try:
+        first = svc.submit_patch(args, background=True)
+        assert entered.wait(2)
+        clock.now += 301
+        claim(svc, "bob")
+        refused("queue_full", lambda: submit(svc, patch, "bob"))
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(svc.submit_patch, [args] * 4))
+        assert all(
+            r["status"] == "running" and r["submission_id"] == first["submission_id"]
+            for r in replies
+        )
+    finally:
+        release.set()
+        svc.close()
+    assert len(calls) == 1
+    assert svc.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def test_bound_principal(tmp_path: Path) -> None:
+    svc = BountyService(tmp_path, SAMPLE_BOUNTIES, sample_witness(), principal="alice")
+    for n in range(500):
+        refused("unauthorized", lambda n=n: claim(svc, f"invented-{n}"))
+    for _ in range(3):
+        claim(svc)
+    refused("lease_limit", lambda: claim(svc))
+
+
+def test_priority_before_reveal(service: BountyService) -> None:
+    patch = ruler_patch(RULER_55)
+    lease = claim(service)
+    commit(service, lease, patch)
+    bob = submit(service, patch, "bob")
+    assert bob["status"] == "pending" and bob["receipt"] is None
+    assert obj(reveal(service, lease, patch)["receipt"])["marginal_delta"] == 25
+    result = service.get_receipt(GetReceiptArgs(submission_id=str(bob["submission_id"])))
+    assert obj(result["receipt"])["log_improvement_score"] == 0
+
+
+def test_unaccepted_code_never_advances(tmp_path: Path) -> None:
+    spec = GOLOMB.model_copy(update={"executes_code": True})
+    svc = BountyService(tmp_path, [spec], sample_witness(), principal="alice")
+    assert submit(svc, ruler_patch(RULER_55))["status"] == "rejected"
+    assert svc.store.current_best()[spec.bounty_id] == 80
+
+
+def test_timed_quorum_noise_and_duplicate_credit(tmp_path: Path) -> None:
+    spec = GOLOMB.model_copy(update={"timed": True, "noise_floor_ratio": 0.02})
+    values = iter([79.0, 79.0, 40.0, 75.0, 75.0, 75.0, 70.0, 70.0, 70.0])
+
+    def noisy(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        r = sample_witness()(problem, attempt).model_copy(update={"metric_value": next(values)})
+        return r.model_copy(update={"receipt_id": compute_receipt_id(r)})
+
+    svc = BountyService(tmp_path, [spec], noisy, principal="alice")
+    scores = [
+        obj(submit(svc, ruler_patch(RULER_55))["receipt"])["marginal_delta"] for _ in range(3)
+    ]
+    assert scores == [0, 5, 0]
+    assert svc.store.current_best()[spec.bounty_id] == 75
+    assert next(values, None) is None
