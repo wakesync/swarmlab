@@ -1740,13 +1740,17 @@ def _verify_result_integrity(res: TargetArmResult) -> None:
             f"{label}: attempts_executed ({res.attempts_executed}) exceeds "
             f"max_attempts ({res.budget.max_attempts})"
         )
+    if res.attempts_rejected_budget not in (0, 1):
+        raise BudgetConfigurationError(
+            f"{label}: attempts_rejected_budget ({res.attempts_rejected_budget}) must be 0 or 1"
+        )
     if res.attempts_rejected_budget == 0 and (
         res.rejected_cost_usd > _BUDGET_EPS or res.rejected_wall_seconds > _BUDGET_EPS
     ):
         raise FrontierEvalError(
             f"{label}: non-zero rejected spend/wall with attempts_rejected_budget=0"
         )
-    if res.attempts_rejected_budget > 0 and res.stop_reason not in (
+    if res.attempts_rejected_budget == 1 and res.stop_reason not in (
         "max_cost_usd",
         "max_wall_seconds",
     ):
@@ -1771,6 +1775,16 @@ def _verify_result_integrity(res: TargetArmResult) -> None:
         if pt.attempt_index != idx:
             raise FrontierEvalError(
                 f"{label}: trajectory attempt_index drift at position {idx}: got {pt.attempt_index}"
+            )
+        if cum_cost >= res.budget.max_cost_usd - _BUDGET_EPS:
+            raise BudgetConfigurationError(
+                f"{label}: trajectory attempt {idx} occurs after max_cost_usd "
+                f"({res.budget.max_cost_usd}) was already exhausted ({cum_cost})"
+            )
+        if cum_wall >= res.budget.max_wall_seconds - _BUDGET_EPS:
+            raise BudgetConfigurationError(
+                f"{label}: trajectory attempt {idx} occurs after max_wall_seconds "
+                f"({res.budget.max_wall_seconds}) was already exhausted ({cum_wall})"
             )
         cum_cost += pt.attempt_cost_usd
         cum_wall += pt.attempt_wall_seconds
@@ -1906,6 +1920,62 @@ def _verify_result_integrity(res: TargetArmResult) -> None:
             f"{label}: cost_per_unit_log_improvement ({res.cost_per_unit_log_improvement}) "
             f"!= replayed ({expected_cost_per_log})"
         )
+
+    attempts_exhausted = res.attempts_executed == res.budget.max_attempts
+    cost_exhausted = cum_cost >= res.budget.max_cost_usd - _BUDGET_EPS
+    wall_exhausted = cum_wall >= res.budget.max_wall_seconds - _BUDGET_EPS
+
+    if res.attempts_rejected_budget == 1:
+        if attempts_exhausted or cost_exhausted or wall_exhausted:
+            raise BudgetConfigurationError(
+                f"{label}: attempts_rejected_budget=1 is inconsistent with already-exhausted "
+                f"budget (attempts={res.attempts_executed}/{res.budget.max_attempts}, "
+                f"cost={cum_cost}/{res.budget.max_cost_usd}, "
+                f"wall={cum_wall}/{res.budget.max_wall_seconds})"
+            )
+        if res.stop_reason == "max_cost_usd":
+            if (
+                res.rejected_cost_usd <= 0.0
+                or cum_cost + res.rejected_cost_usd <= res.budget.max_cost_usd + _BUDGET_EPS
+            ):
+                raise BudgetConfigurationError(
+                    f"{label}: attempts_rejected_budget=1 with stop_reason='max_cost_usd' "
+                    f"requires rejected_cost_usd > 0 and total_cost_usd + rejected_cost_usd > "
+                    f"max_cost_usd ({res.budget.max_cost_usd}), got "
+                    f"{cum_cost} + {res.rejected_cost_usd}"
+                )
+        else:
+            if cum_cost + res.rejected_cost_usd > res.budget.max_cost_usd + _BUDGET_EPS:
+                raise FrontierEvalError(
+                    f"{label}: stop_reason='max_wall_seconds' inconsistent with rejected "
+                    f"attempt exceeding max_cost_usd ({cum_cost} + {res.rejected_cost_usd} > "
+                    f"{res.budget.max_cost_usd})"
+                )
+            if (
+                res.rejected_wall_seconds <= 0.0
+                or cum_wall + res.rejected_wall_seconds <= res.budget.max_wall_seconds + _BUDGET_EPS
+            ):
+                raise BudgetConfigurationError(
+                    f"{label}: attempts_rejected_budget=1 with stop_reason='max_wall_seconds' "
+                    f"requires rejected_wall_seconds > 0 and "
+                    f"total_wall_seconds + rejected_wall_seconds > "
+                    f"max_wall_seconds ({res.budget.max_wall_seconds}), got "
+                    f"{cum_wall} + {res.rejected_wall_seconds}"
+                )
+    else:
+        if attempts_exhausted:
+            expected_stop_reason: StopReason = "max_attempts"
+        elif cost_exhausted:
+            expected_stop_reason = "max_cost_usd"
+        elif wall_exhausted:
+            expected_stop_reason = "max_wall_seconds"
+        else:
+            expected_stop_reason = "solver_stopped"
+        if res.stop_reason != expected_stop_reason:
+            raise FrontierEvalError(
+                f"{label}: stop_reason={res.stop_reason!r} inconsistent with "
+                f"replayed terminal state (expected {expected_stop_reason!r})"
+            )
 
 
 def _normalize_run_budget_key(raw_key: str) -> str:

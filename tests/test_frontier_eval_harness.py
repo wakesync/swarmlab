@@ -1669,3 +1669,326 @@ def test_p2_4_matched_target_absent_arm_and_pairwise_shared_only_deltas() -> Non
     assert cmp_row.winner == "arm-b"
     # Verify TargetArmResult type import stays exercised cleanly.
     assert isinstance(run_a_two.results[0], TargetArmResult)
+
+
+# ---------------------------------------------------------------------------
+# 7. R3 Regression Tests (Astra P1-2 & P2-2 Replay Terminal-State Consistency)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_2_replay_rejects_post_cap_attempts_excess_rejections_and_bad_stop_reason(
+    tmp_path: Path,
+) -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-r3", label="R3 Replay Arm")
+    target = registry.build_targets(
+        pack_ids=(yukon_proximity_prize.PACK_ID,),
+        tracks={yukon_proximity_prize.PACK_ID: ("binary-irs-reduction-threshold-lower",)},
+    )[0]
+
+    def _assert_rejected(
+        payload: dict[str, object],
+        name: str,
+        exc_type: type[Exception],
+    ) -> None:
+        bad_file = tmp_path / f"{name}.json"
+        atomic_write_json(bad_file, payload)
+        with pytest.raises(exc_type):
+            load_eval_runs(bad_file, registry=registry)
+        run_obj = FrontierEvalRun.model_validate_json(json.dumps(payload))
+        with pytest.raises(exc_type):
+            summarize_frontier_runs([run_obj], registry=registry)
+
+    # 1. Post-cap zero-cost/zero-wall attempt advancing frontier after max_cost_usd exhausted.
+    cost_cap_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=3, max_cost_usd=0.5, max_wall_seconds=30.0),
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"c{ctx.attempt_index}",
+            cost_usd=0.5,
+            wall_seconds=2.0,
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="r3-cost-cap",
+    )
+    assert cost_cap_run.results[0].attempts_executed == 1
+    assert cost_cap_run.results[0].stop_reason == "max_cost_usd"
+
+    forged_post_cost = cost_cap_run.model_dump(mode="json")
+    r0 = forged_post_cost["results"][0]
+    inc_log_2 = math.log(120.0 / 60.0)
+    cum_log_2 = math.log(120.0 / 53.0)
+    r0["anytime_trajectory"].append(
+        {
+            "attempt_index": 2,
+            "candidate_id": "post-cap-freebie",
+            "verified": True,
+            "metric_value": 120.0,
+            "attempt_cost_usd": 0.0,
+            "attempt_wall_seconds": 0.0,
+            "cumulative_cost_usd": 0.5,
+            "cumulative_wall_seconds": 2.0,
+            "best_verified_metric": 120.0,
+            "is_improvement": True,
+            "incremental_log_improvement": inc_log_2,
+            "cumulative_log_improvement": cum_log_2,
+            "receipt_id": None,
+            "failure_reason": None,
+            "evidence_level": "offline_callback",
+        }
+    )
+    r0["attempts_executed"] = 2
+    r0["verified_attempts"] = 2
+    r0["improvement_count"] = 2
+    r0["best_verified_metric"] = 120.0
+    r0["cumulative_log_improvement"] = cum_log_2
+    r0["cost_per_verified_improvement"] = 0.5 / 2
+    r0["cost_per_unit_log_improvement"] = 0.5 / cum_log_2
+    _assert_rejected(forged_post_cost, "post_cost_cap_freebie", BudgetConfigurationError)
+
+    # 2. Post-cap zero-cost/zero-wall attempt advancing frontier after max_wall_seconds exhausted.
+    wall_cap_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=3, max_cost_usd=5.0, max_wall_seconds=10.0),
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"w{ctx.attempt_index}",
+            cost_usd=0.1,
+            wall_seconds=10.0,
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="r3-wall-cap",
+    )
+    assert wall_cap_run.results[0].attempts_executed == 1
+    assert wall_cap_run.results[0].stop_reason == "max_wall_seconds"
+
+    forged_post_wall = wall_cap_run.model_dump(mode="json")
+    rw0 = forged_post_wall["results"][0]
+    rw0["anytime_trajectory"].append(
+        {
+            "attempt_index": 2,
+            "candidate_id": "post-wall-freebie",
+            "verified": True,
+            "metric_value": 120.0,
+            "attempt_cost_usd": 0.0,
+            "attempt_wall_seconds": 0.0,
+            "cumulative_cost_usd": 0.1,
+            "cumulative_wall_seconds": 10.0,
+            "best_verified_metric": 120.0,
+            "is_improvement": True,
+            "incremental_log_improvement": inc_log_2,
+            "cumulative_log_improvement": cum_log_2,
+            "receipt_id": None,
+            "failure_reason": None,
+            "evidence_level": "offline_callback",
+        }
+    )
+    rw0["attempts_executed"] = 2
+    rw0["verified_attempts"] = 2
+    rw0["improvement_count"] = 2
+    rw0["best_verified_metric"] = 120.0
+    rw0["cumulative_log_improvement"] = cum_log_2
+    rw0["cost_per_verified_improvement"] = 0.1 / 2
+    rw0["cost_per_unit_log_improvement"] = 0.1 / cum_log_2
+    _assert_rejected(forged_post_wall, "post_wall_cap_freebie", BudgetConfigurationError)
+
+    # 3. attempts_rejected_budget > 1 rejected (execution stops on first budget rejection).
+    rejected_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=4, max_cost_usd=0.5, max_wall_seconds=100.0),
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"r{ctx.attempt_index}",
+            cost_usd=0.2 if ctx.attempt_index == 1 else 0.4,
+            wall_seconds=2.0,
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="r3-rejected-once",
+    )
+    assert rejected_run.results[0].attempts_rejected_budget == 1
+    assert summarize_frontier_runs([rejected_run], registry=registry).arms == ("arm-r3",)
+
+    for bad_rej_count in (2, 3):
+        forged_multi_rej = rejected_run.model_dump(mode="json")
+        forged_multi_rej["results"][0]["attempts_rejected_budget"] = bad_rej_count
+        _assert_rejected(
+            forged_multi_rej,
+            f"multi_rejected_{bad_rej_count}",
+            BudgetConfigurationError,
+        )
+
+    # 4. Inconsistent stop_reason rejected across every terminal boundary.
+    max_attempts_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=2, max_cost_usd=2.0, max_wall_seconds=30.0),
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"a{ctx.attempt_index}",
+            cost_usd=0.2,
+            wall_seconds=2.0,
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="r3-max-attempts",
+    )
+    assert max_attempts_run.results[0].stop_reason == "max_attempts"
+
+    solver_stopped_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=3, max_cost_usd=2.0, max_wall_seconds=30.0),
+        solver=lambda ctx: (
+            CandidateProposal(candidate_id="s1", cost_usd=0.2, wall_seconds=2.0)
+            if ctx.attempt_index == 1
+            else None
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="r3-solver-stopped",
+    )
+    assert solver_stopped_run.results[0].stop_reason == "solver_stopped"
+
+    stop_reason_cases: list[tuple[str, FrontierEvalRun, tuple[str, ...]]] = [
+        ("max_attempts", max_attempts_run, ("solver_stopped", "max_cost_usd", "max_wall_seconds")),
+        (
+            "solver_stopped",
+            solver_stopped_run,
+            ("max_attempts", "max_cost_usd", "max_wall_seconds"),
+        ),
+        ("cost_cap", cost_cap_run, ("solver_stopped", "max_attempts", "max_wall_seconds")),
+        ("wall_cap", wall_cap_run, ("solver_stopped", "max_attempts", "max_cost_usd")),
+    ]
+    for case_name, base_run, bad_reasons in stop_reason_cases:
+        for bad_reason in bad_reasons:
+            tampered = base_run.model_dump(mode="json")
+            tampered["results"][0]["stop_reason"] = bad_reason
+            _assert_rejected(tampered, f"bad_stop_{case_name}_{bad_reason}", FrontierEvalError)
+
+    # 5. attempts_rejected_budget=1 is impossible after budget/attempts already exhausted.
+    for case_name, base_run in (
+        ("after_max_attempts", max_attempts_run),
+        ("after_cost_cap", cost_cap_run),
+        ("after_wall_cap", wall_cap_run),
+    ):
+        tampered = base_run.model_dump(mode="json")
+        res_d = tampered["results"][0]
+        res_d["attempts_rejected_budget"] = 1
+        res_d["stop_reason"] = "max_cost_usd"
+        res_d["rejected_cost_usd"] = 1.0
+        total_actual = res_d["total_cost_usd"] + 1.0
+        res_d["cost_per_verified_improvement"] = total_actual / res_d["improvement_count"]
+        res_d["cost_per_unit_log_improvement"] = total_actual / res_d["cumulative_log_improvement"]
+        _assert_rejected(tampered, f"rej_after_{case_name}", BudgetConfigurationError)
+
+
+def test_r3_p2_2_replay_requires_rejected_attempt_to_exceed_remaining_budget(
+    tmp_path: Path,
+) -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-p22", label="R3 P2-2 Arm")
+    target = registry.build_targets(
+        pack_ids=(yukon_proximity_prize.PACK_ID,),
+        tracks={yukon_proximity_prize.PACK_ID: ("binary-irs-reduction-threshold-lower",)},
+    )[0]
+    budget = BudgetSpec(max_attempts=3, max_cost_usd=1.0, max_wall_seconds=20.0)
+
+    # Base run: 1 attempt executed (cost=0.25, wall=4.0), unexhausted budget, solver_stopped.
+    base_run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=budget,
+        solver=lambda ctx: (
+            CandidateProposal(candidate_id="c1", cost_usd=0.25, wall_seconds=4.0)
+            if ctx.attempt_index == 1
+            else None
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=106.0),
+        run_id="r3-p22-base",
+    )
+    base_dict = base_run.model_dump(mode="json")
+    expected_log = math.log(106.0 / 53.0)
+
+    def _mutate_rejection(
+        stop_reason: str,
+        rej_cost: float,
+        rej_wall: float,
+    ) -> dict[str, object]:
+        payload = json.loads(json.dumps(base_dict))
+        res_d = payload["results"][0]
+        res_d["attempts_rejected_budget"] = 1
+        res_d["stop_reason"] = stop_reason
+        res_d["rejected_cost_usd"] = rej_cost
+        res_d["rejected_wall_seconds"] = rej_wall
+        actual_cost = 0.25 + rej_cost
+        res_d["cost_per_verified_improvement"] = actual_cost
+        res_d["cost_per_unit_log_improvement"] = actual_cost / expected_log
+        return payload
+
+    def _assert_rejected(
+        payload: dict[str, object],
+        name: str,
+        exc_type: type[Exception],
+    ) -> None:
+        bad_file = tmp_path / f"{name}.json"
+        atomic_write_json(bad_file, payload)
+        with pytest.raises(exc_type):
+            load_eval_runs(bad_file, registry=registry)
+        run_obj = FrontierEvalRun.model_validate_json(json.dumps(payload))
+        with pytest.raises(exc_type):
+            summarize_frontier_runs([run_obj], registry=registry)
+
+    # 1. Zero rejected_cost_usd and zero rejected_wall_seconds on unexhausted budget -> rejected.
+    _assert_rejected(
+        _mutate_rejection("max_cost_usd", 0.0, 0.0),
+        "zero_rej_cost_stop",
+        BudgetConfigurationError,
+    )
+    _assert_rejected(
+        _mutate_rejection("max_wall_seconds", 0.0, 0.0),
+        "zero_rej_wall_stop",
+        BudgetConfigurationError,
+    )
+
+    # 2. Positive rejected spend/wall that STILL fits within remaining budget -> rejected.
+    _assert_rejected(
+        _mutate_rejection("max_cost_usd", 0.50, 1.0),  # 0.25 + 0.50 = 0.75 <= 1.0
+        "under_cap_rej_cost",
+        BudgetConfigurationError,
+    )
+    _assert_rejected(
+        _mutate_rejection("max_wall_seconds", 0.10, 10.0),  # 4.0 + 10.0 = 14.0 <= 20.0
+        "under_cap_rej_wall",
+        BudgetConfigurationError,
+    )
+
+    # 3. Stop reason does not match exceeded budget dimension -> rejected.
+    _assert_rejected(
+        _mutate_rejection("max_cost_usd", 0.10, 25.0),  # wall exceeded, cost not exceeded
+        "wrong_dim_cost_stop",
+        BudgetConfigurationError,
+    )
+    _assert_rejected(
+        _mutate_rejection(
+            "max_wall_seconds", 0.90, 25.0
+        ),  # cost exceeded first -> must be max_cost_usd
+        "wrong_precedence_wall_stop",
+        FrontierEvalError,
+    )
+
+    # 4. Positive controls: demonstrably over-budget cost or wall rejections validate cleanly.
+    valid_cost_rej = _mutate_rejection("max_cost_usd", 0.80, 2.0)  # 0.25 + 0.80 = 1.05 > 1.0
+    valid_cost_file = tmp_path / "valid_cost_rej.json"
+    atomic_write_json(valid_cost_file, valid_cost_rej)
+    loaded_cost = load_eval_runs(valid_cost_file, registry=registry)
+    assert summarize_frontier_runs(loaded_cost, registry=registry).arms == ("arm-p22",)
+
+    valid_wall_rej = _mutate_rejection("max_wall_seconds", 0.10, 17.0)  # 4.0 + 17.0 = 21.0 > 20.0
+    valid_wall_file = tmp_path / "valid_wall_rej.json"
+    atomic_write_json(valid_wall_file, valid_wall_rej)
+    loaded_wall = load_eval_runs(valid_wall_file, registry=registry)
+    assert summarize_frontier_runs(loaded_wall, registry=registry).arms == ("arm-p22",)
