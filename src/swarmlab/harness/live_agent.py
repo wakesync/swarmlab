@@ -73,6 +73,7 @@ from typing import IO, Any, Literal, Protocol, TypeGuard, cast
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
+    HarnessPolicy,
     LedgerIntegrityError,
     LedgerStore,
     ModelInfo,
@@ -107,6 +108,7 @@ from swarmlab.contracts.fp2 import (
     fp2_screen_command_allowed,
 )
 from swarmlab.contracts.frontier import FrontierSnapshot
+from swarmlab.contracts.harness_policy import harness_policy_guidance
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.ledger_db import (
     DEFAULT_LOCK_TIMEOUT_S,
@@ -226,6 +228,7 @@ __all__ = [
     "screen_with_remote_witness",
     "session_affinity_key",
     "sha256_utf8",
+    "supports_reasoning_effort",
     "supports_session_affinity",
     "validate_worker_token",
     "verify_ledger_attempt",
@@ -2058,8 +2061,17 @@ def supports_session_affinity(client: ChatClient) -> TypeGuard[SessionAffinityCh
     A bare ``**kwargs`` does not count: such a wrapper may forward to a client
     that rejects the argument.
     """
+    return _names_parameter(client, "session_affinity")
+
+
+def supports_reasoning_effort(client: ChatClient) -> bool:
+    """True only if ``client.complete`` names a ``reasoning_effort`` parameter."""
+    return _names_parameter(client, "reasoning_effort")
+
+
+def _names_parameter(client: ChatClient, name: str) -> bool:
     try:
-        parameter = inspect.signature(client.complete).parameters.get("session_affinity")
+        parameter = inspect.signature(client.complete).parameters.get(name)
     except (TypeError, ValueError):
         return False
     return parameter is not None and parameter.kind in (
@@ -2274,8 +2286,10 @@ class OpenAICompatibleLLMClient:
         self,
         messages: Sequence[Mapping[str, object]],
         tools: Sequence[Mapping[str, object]] | None,
+        reasoning_effort: str | None = None,
     ) -> bytes:
-        return json.dumps(self.build_payload(messages, tools), allow_nan=False).encode("utf-8")
+        payload = self.build_payload(messages, tools, reasoning_effort=reasoning_effort)
+        return json.dumps(payload, allow_nan=False).encode("utf-8")
 
     def _reservation(self, body: bytes, message_count: int) -> float:
         if self._free:
@@ -2295,7 +2309,11 @@ class OpenAICompatibleLLMClient:
         self,
         messages: Sequence[Mapping[str, object]],
         tools: Sequence[Mapping[str, object]] | None,
+        *,
+        reasoning_effort: str | None = None,
     ) -> dict[str, object]:
+        if reasoning_effort not in (None, "none", "low", "medium", "high"):
+            raise ValueError(f"unsupported reasoning_effort {reasoning_effort!r}")
         payload: dict[str, object] = {
             "model": self._model,
             "messages": request_messages(messages),
@@ -2306,6 +2324,8 @@ class OpenAICompatibleLLMClient:
             payload["tool_choice"] = "auto"
         if self._temperature is not None:
             payload["temperature"] = self._temperature
+        if reasoning_effort is not None and reasoning_effort != "none":
+            payload["reasoning_effort"] = reasoning_effort
         if self._is_openrouter:
             payload["usage"] = {"include": True}
         return payload
@@ -2317,10 +2337,14 @@ class OpenAICompatibleLLMClient:
         tools: Sequence[Mapping[str, object]] | None = None,
         budget: BudgetMeter | None = None,
         session_affinity: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> ChatCompletion:
-        """Send one call. ``session_affinity`` overrides any configured affinity header."""
+        """Send one call. ``session_affinity`` overrides any configured affinity header.
+
+        ``reasoning_effort`` is sent only when it is set and not ``"none"``.
+        """
         affinity = None if session_affinity is None else _clean_session_affinity(session_affinity)
-        body = self._wire_body(messages, tools)
+        body = self._wire_body(messages, tools, reasoning_effort)
         reserved = self._reservation(body, len(messages))
         if budget is not None and not budget.reserve(reserved):
             raise BudgetExceededError(
@@ -5445,7 +5469,11 @@ def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
 
 
 def build_live_system_prompt(
-    problem: ProblemSpec, *, tool_mode: str, allow_board_read: bool = False
+    problem: ProblemSpec,
+    *,
+    tool_mode: str,
+    allow_board_read: bool = False,
+    harness_policy: HarnessPolicy | None = None,
 ) -> str:
     protocol = (
         "Call exactly one tool per turn using the provided function tools."
@@ -5459,7 +5487,7 @@ def build_live_system_prompt(
         + ("read_board(after_seq?, kind?), " if allow_board_read else "")
         + "finish(summary)."
     )
-    return (
+    prompt = (
         "You are an autonomous research engineer working inside an isolated Firecracker "
         f"microVM. The repository is checked out at {GUEST_REPO_DIR} (pinned base "
         f"{problem.base_sha}). There is no network access.\n"
@@ -5471,6 +5499,8 @@ def build_live_system_prompt(
         "before finishing, because any change outside the allowed paths, any touch of a "
         "frozen path, or any attempt to cheat the verifier is rejected and penalized."
     )
+    guidance = harness_policy_guidance(harness_policy) if harness_policy is not None else ""
+    return f"{prompt}\n{guidance}" if guidance else prompt
 
 
 def _host_telemetry_prompt_lines(hint: FrontierHint) -> list[str]:
@@ -5917,7 +5947,15 @@ class LiveMicroVMAgent:
         on_seed_committed: Callable[[str], None] | None = None,
         niche_update: Callable[[Attempt, str], NicheUpdate] | None = None,
         futility_stop: bool = False,
+        harness_policy: HarnessPolicy | None = None,
     ) -> None:
+        if (
+            harness_policy is not None
+            and harness_policy.reasoning_effort != "none"
+            and not supports_reasoning_effort(llm)
+        ):
+            raise ValueError("harness_policy sets reasoning_effort but the client cannot send it")
+        self._harness_policy = harness_policy
         if (
             type(max_board_reads) is not int
             or not 0 <= max_board_reads <= MAX_BOARD_READS_PER_EPISODE
@@ -6009,7 +6047,10 @@ class LiveMicroVMAgent:
         )
         allow_board_read = self._board_reader is not None
         system_prompt = build_live_system_prompt(
-            self._problem, tool_mode=self._tool_mode, allow_board_read=allow_board_read
+            self._problem,
+            tool_mode=self._tool_mode,
+            allow_board_read=allow_board_read,
+            harness_policy=self._harness_policy,
         )
         task_prompt = build_live_task_prompt(
             self._problem,
@@ -6178,11 +6219,13 @@ class LiveMicroVMAgent:
         hinter = _think_hinter(self._worker, session.session_id)
         llm = self._llm
         affinity = session_affinity_key(self._problem.problem_id, session.session_id)
-        complete = (
+        complete: Callable[..., ChatCompletion] = (
             partial(llm.complete, session_affinity=affinity)
             if supports_session_affinity(llm)
             else llm.complete
         )
+        if self._harness_policy is not None and self._harness_policy.reasoning_effort != "none":
+            complete = partial(complete, reasoning_effort=self._harness_policy.reasoning_effort)
         diff: DiffResult | None = None
         finished = False
         turns_without_edit = 0
@@ -6866,6 +6909,8 @@ class LiveMicroVMAgent:
             "tool_mode": self._tool_mode,
             "unknown_exec_calls": str(len(outcome.unknown_calls)),
         }
+        if self._harness_policy is not None:
+            metadata["harness_policy_id"] = self._harness_policy.policy_id
         if outcome.observed_board_seqs:
             metadata["board_observed_seqs"] = ",".join(
                 str(seq) for seq in outcome.observed_board_seqs

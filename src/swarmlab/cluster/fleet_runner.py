@@ -110,6 +110,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
+from swarmlab.contracts.harness_policy import HarnessPolicy, load_harness_policy
 from swarmlab.contracts.ledger_db import (
     DEFAULT_LOCK_TIMEOUT_S,
     SNAPSHOT_LOCK_TIMEOUT_REASON,
@@ -137,6 +138,7 @@ from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
+    MAX_TOOL_OUTPUT_BYTES,
     NICHE_ELIGIBLE_STATUSES,
     AgentLimits,
     BoardKindFilter,
@@ -1292,6 +1294,7 @@ class FleetConfig:
     niche_max_niches: int = 32
     niche_exploration_c: float = 1.414
     niche_archive_path: Path | None = None
+    harness_policy: HarnessPolicy | None = None
 
     def __post_init__(self) -> None:
         if self.niche_axis not in _NICHE_AXIS_CHOICES:
@@ -2831,6 +2834,7 @@ class FleetRunner:
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
                     niche_update=self._niche_update if self._config.niche_archive else None,
                     futility_stop=self._config.witness_futility_stop,
+                    harness_policy=self._config.harness_policy,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -4282,7 +4286,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Model id that is an explicitly free route (repeat). ':free' ids are free too.",
     )
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--harness-policy",
+        type=Path,
+        default=None,
+        help="HarnessPolicy JSON. Supplies prompt guidance, reasoning effort and temperature, "
+        "plus defaults for --max-turns, --max-tokens and --tool-output-bytes. Explicit flags win.",
+    )
+    parser.add_argument("--max-tokens", type=int, default=None, help="Default: 4096.")
     parser.add_argument(
         "--max-tokens-field",
         choices=MAX_TOKENS_FIELD_CHOICES,
@@ -4301,7 +4312,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--daemon", action="store_true", help="Run continuously until stopped.")
     parser.add_argument("--max-budget-usd", type=float, required=True)
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
-    parser.add_argument("--max-turns", type=int, default=24)
+    parser.add_argument("--max-turns", type=int, default=None, help="Default: 24.")
     parser.add_argument("--harness-profile", choices=("v1", "v2"), default="v1")
     parser.add_argument(
         "--baseline-metric",
@@ -4406,7 +4417,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=80,
         help="Minimum Gate 2 confidence (0..100) required to stop an episode (default: 80).",
     )
-    parser.add_argument("--tool-output-bytes", type=int, default=8000, help="v2 per-call cap")
+    parser.add_argument(
+        "--tool-output-bytes", type=int, default=None, help="v2 per-call cap (default: 8000)"
+    )
     parser.add_argument("--bench-timeout-s", type=int, default=900)
     parser.add_argument("--exec-timeout-s", type=int, default=120)
     parser.add_argument("--vcpus", type=int, default=2)
@@ -4864,7 +4877,13 @@ def _referee_hook_factory_from_args(
     )
 
 
+def _flag_or(value: int | None, default: int) -> int:
+    return default if value is None else int(value)
+
+
 def config_from_args(args: argparse.Namespace) -> FleetConfig:
+    policy_path = cast(Path | None, getattr(args, "harness_policy", None))
+    policy = load_harness_policy(policy_path) if policy_path is not None else None
     models = cast(list[str], args.model)
     prices = parse_price_table(cast(list[str], args.price))
     free = set(cast(list[str], args.free_model))
@@ -4885,7 +4904,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         tasks.append(FleetTask(problem=problem, source=source, gate=task_gate))
     llm_url = str(args.llm_url)
     api_key_env = str(args.api_key_env) if args.api_key_env else None
-    max_tokens = int(args.max_tokens)
+    max_tokens = _flag_or(args.max_tokens, policy.max_tokens if policy else 4096)
     max_tokens_field = cast(
         Literal["auto", "max_tokens", "max_completion_tokens"],
         getattr(args, "max_tokens_field", "auto") or "auto",
@@ -4903,6 +4922,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             is_free_route=model in free,
             max_tokens=max_tokens,
             max_tokens_field=max_tokens_field,
+            temperature=policy.temperature if policy else None,
         )
 
     token_env = str(args.worker_token_env)
@@ -4961,12 +4981,15 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         daemon=bool(args.daemon),
         max_budget_usd=float(args.max_budget_usd),
         limits=AgentLimits(
-            max_turns=int(args.max_turns),
+            max_turns=_flag_or(args.max_turns, policy.max_turns if policy else 24),
             harness_profile=args.harness_profile,
             baseline_metric=args.baseline_metric,
             noise_floor_pct=args.noise_floor_pct,
             profile_summary=profile_summary,
-            tool_output_bytes=args.tool_output_bytes,
+            tool_output_bytes=_flag_or(
+                args.tool_output_bytes,
+                min(policy.tool_output_bytes, MAX_TOOL_OUTPUT_BYTES) if policy else 8000,
+            ),
             exec_timeout_s=int(args.exec_timeout_s),
             bench_timeout_s=args.bench_timeout_s,
             per_run_budget_usd=float(args.per_run_budget_usd),
@@ -5005,6 +5028,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         niche_max_niches=int(getattr(args, "niche_max_niches", 32)),
         niche_exploration_c=float(getattr(args, "niche_exploration_c", 1.414)),
         niche_archive_path=getattr(args, "niche_archive_path", None),
+        harness_policy=policy,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,
