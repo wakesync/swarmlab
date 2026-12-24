@@ -1136,21 +1136,18 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
     obj = cast("Mapping[str, object]", parsed)
 
     root_cls = _classify_manifest_markers(obj, context="public manifest")
-    if root_cls == "held_out":
+    if root_cls in ("held_out", "non_public"):
         raise FirewallViolationError(
             "public manifest root declares non-public or held-out classification"
         )
 
     allowed: set[str] = set()
     held_out: set[str] = set()
+    non_public: set[str] = set()
 
     # Explicit public problem ID lists.
     for key in ("public_problem_ids", "public_hill_ids"):
         if key in obj:
-            if root_cls == "non_public":
-                raise FirewallViolationError(
-                    f"public manifest root has non-public split contradicting {key!r}"
-                )
             allowed.update(_extract_manifest_string_ids(obj[key], key))
 
     # Plain problem_ids / hill_ids require an explicit public marker on the manifest.
@@ -1187,6 +1184,8 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
             )
             if entry_cls == "held_out":
                 held_out.add(pid)
+            elif entry_cls == "non_public":
+                non_public.add(pid)
             elif entry_cls == "public":
                 allowed.add(pid)
 
@@ -1225,7 +1224,7 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
             if "held_out" in (track_cls, prob_cls):
                 held_out.add(pid)
             elif "non_public" in (track_cls, prob_cls):
-                continue
+                non_public.add(pid)
             elif "public" in (track_cls, prob_cls) or root_cls == "public":
                 allowed.add(pid)
 
@@ -1243,6 +1242,18 @@ def load_public_manifest(path: Path, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> P
     if overlap:
         raise FirewallViolationError(
             f"public manifest lists problem ID(s) as both public and held-out: {sorted(overlap)!r}"
+        )
+
+    normalized_non_public = {_normalize_problem_id_key(pid) for pid in non_public}
+    non_public_overlap = {
+        pid
+        for pid in allowed
+        if pid in non_public or _normalize_problem_id_key(pid) in normalized_non_public
+    }
+    if non_public_overlap:
+        raise FirewallViolationError(
+            "public manifest lists problem ID(s) as both public and non-public: "
+            f"{sorted(non_public_overlap)!r}"
         )
 
     for pid in sorted(allowed):

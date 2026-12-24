@@ -2642,3 +2642,105 @@ def test_p2_4_known_repo_held_out_separator_normalization(
     )
     with pytest.raises(join_cli.FirewallViolationError):
         join_cli.load_public_manifest(bad_manifest)
+
+
+# ---------------------------------------------------------------------------
+# R4 manifest contradiction closures (root non_public + public/non_public overlap)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "split": "train",
+            "tracks": [{"visibility": "public", "problem": {"problem_id": "root-train-track"}}],
+        },
+        {
+            "split": "train",
+            "tracks": [{"problem": {"problem_id": "root-train-prob", "public": True}}],
+        },
+        {
+            "split": "train",
+            "tasks": [{"problem_id": "root-train-task", "public": True}],
+        },
+        {
+            "split": "dev",
+            "public_problem_ids": ["root-dev-pub"],
+        },
+        {
+            "is_public": False,
+            "tracks": [{"visibility": "public", "problem": {"problem_id": "root-false-track"}}],
+        },
+        {
+            "visibility": "private",
+            "tracks": [{"visibility": "public", "problem": {"problem_id": "root-priv-track"}}],
+        },
+    ],
+)
+def test_r4_root_non_public_manifest_rejects_public_children(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    """R4 Astra P2: root non_public/private manifest fails closed and never admits public tracks."""
+    bad_manifest = tmp_path / "root_non_public.json"
+    bad_manifest.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(join_cli.FirewallViolationError):
+        join_cli.load_public_manifest(bad_manifest)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "public_problem_ids": ["arena-hill-alpha"],
+            "tracks": [{"split": "train", "problem": {"problem_id": "arena-hill-alpha"}}],
+        },
+        {
+            "public_problem_ids": ["arena-hill-alpha"],
+            "tracks": [{"problem": {"problem_id": "arena-hill-alpha", "split": "train"}}],
+        },
+        {
+            "public_problem_ids": ["arena-hill-alpha"],
+            "tasks": [{"task_id": "arena-hill-alpha", "split": "train"}],
+        },
+        {
+            "public_problem_ids": ["arena-hill-alpha"],
+            "problems": [{"problem_id": "arena-hill-alpha", "split": "train"}],
+        },
+        {
+            "public_problem_ids": ["arena-hill-alpha"],
+            "tracks": [{"split": "train", "problem": {"problem_id": "ARENA_HILL_ALPHA"}}],
+        },
+        {
+            "tracks": [
+                {"visibility": "public", "problem": {"problem_id": "dup-track-id"}},
+                {"split": "train", "problem": {"problem_id": "dup-track-id"}},
+            ]
+        },
+    ],
+)
+def test_r4_public_and_non_public_id_overlap_rejected(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    """R4 Opus P3: an ID listed as both public and non-public/train fails closed."""
+    bad_manifest = tmp_path / "overlap_non_public.json"
+    bad_manifest.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(join_cli.FirewallViolationError, match="non-public"):
+        join_cli.load_public_manifest(bad_manifest)
+
+
+def test_r4_disjoint_public_and_train_ids_still_allowed(tmp_path: Path) -> None:
+    """R4 positive control: disjoint public_problem_ids and train tracks still load cleanly."""
+    good_manifest = tmp_path / "disjoint_public_train.json"
+    good_manifest.write_text(
+        json.dumps(
+            {
+                "public_problem_ids": ["arena-hill-alpha"],
+                "tracks": [{"split": "train", "problem": {"problem_id": "arena-hill-beta"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = join_cli.load_public_manifest(good_manifest)
+    assert loaded.allowed_problem_ids == frozenset({"arena-hill-alpha"})
+    assert "arena-hill-beta" not in loaded.allowed_problem_ids
