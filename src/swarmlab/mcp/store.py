@@ -1,7 +1,7 @@
 """SQLite WAL state: leases, commitments, submissions, receipts and leaderboards.
 
 A lease moves ``leased -> committed -> revealed -> queued -> running -> verified|rejected``, or
-to ``expired`` from leased, committed or queued. Every move is a compare-and-swap inside a
+to ``expired`` from leased, committed or revealed. Every move is a compare-and-swap inside a
 ``BEGIN IMMEDIATE`` transaction, so servers sharing one database cannot double-credit.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import os
 import sqlite3
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -208,14 +209,11 @@ class McpStore:
     def claim(self, lease: Lease, now: float, limits: Limits) -> None:
         with self._tx() as conn:
             self._expire(conn, now)
-            active = (
-                "SELECT COUNT(*) FROM leases WHERE (expires_at > ? OR state='pending')"
-                " AND state IN ('leased','committed','revealed','queued','running','pending')"
-            )
-            own = conn.execute(active + " AND contributor_id = ?", (now, lease.contributor_id))
+            active = "SELECT COUNT(*) FROM leases WHERE state IN ('leased','committed','revealed','queued','running')"
+            own = conn.execute(active + " AND contributor_id = ?", (lease.contributor_id,))
             if int(own.fetchone()[0]) >= limits.active_leases_per_contributor:
                 raise McpError("lease_limit", "too many active leases for this contributor")
-            if int(conn.execute(active, (now,)).fetchone()[0]) >= limits.active_leases_total:
+            if int(conn.execute(active).fetchone()[0]) >= limits.active_leases_total:
                 raise McpError("server_busy", "too many active leases on this server")
             conn.execute(
                 "INSERT INTO leases VALUES (?, ?, ?, 'leased', ?, ?,NULL,NULL,NULL)",
@@ -225,7 +223,7 @@ class McpStore:
     @staticmethod
     def _expire(conn: sqlite3.Connection, now: float) -> None:
         conn.execute(
-            "UPDATE leases SET state = 'expired' WHERE state IN ('leased','committed','revealed','queued','running')"
+            "UPDATE leases SET state = 'expired' WHERE state IN ('leased','committed','revealed')"
             " AND expires_at <= ?",
             (now,),
         )
@@ -248,7 +246,9 @@ class McpStore:
         with self._tx() as conn:
             return self._owned_lease(conn, lease_id, contributor_id, now)
 
-    def commit(self, lease_id: str, contributor_id: str, commit_hash: str, now: float) -> bool:
+    def commit(
+        self, lease_id: str, contributor_id: str, commit_hash: str, now: float, reveal_seconds: int
+    ) -> bool:
         """Record a commitment. Returns False when this exact call was already recorded."""
         with self._tx() as conn:
             lease = self._owned_lease(conn, lease_id, contributor_id, now)
@@ -267,6 +267,10 @@ class McpStore:
             except sqlite3.IntegrityError as exc:
                 raise McpError("commitment_reused", "this commitment was already used") from exc
             _cas(conn, lease_id, "leased", "committed")
+            conn.execute(
+                "UPDATE leases SET expires_at=min(expires_at,?) WHERE lease_id=?",
+                (now + reveal_seconds, lease_id),
+            )
             return True
 
     def reveal(
@@ -316,10 +320,6 @@ class McpStore:
             if int(queued[0]) > limits.max_queued:
                 raise McpError("queue_full", "the Witness queue is full; send this call again")
             conn.execute(
-                "UPDATE leases SET expires_at = ? WHERE lease_id = ?",
-                (now + limits.queued_ttl_seconds, submission.lease_id),
-            )
-            conn.execute(
                 "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
                 (attempt_json, submission.submission_id),
             )
@@ -329,24 +329,24 @@ class McpStore:
         with self._tx() as conn:
             return (
                 conn.execute(
-                    "UPDATE leases SET state='running',worker_id=?,heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='queued' AND expires_at>?",
-                    (worker, now, now + ttl, sub.lease_id, now),
+                    "UPDATE leases SET state='running',worker_id=?,heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='queued'",
+                    (worker, now, now + ttl, sub.lease_id),
                 ).rowcount
                 == 1
             )
 
-    def heartbeat(self, lease: str, worker: str, now: float, ttl: int) -> None:
+    def heartbeat(self, lease: str, worker: str, now: float) -> None:
         with self._tx() as conn:
             conn.execute(
-                "UPDATE leases SET heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='running' AND worker_id=? AND expires_at>?",
-                (now, now + ttl, lease, worker, now),
+                "UPDATE leases SET heartbeat_at=? WHERE lease_id=? AND state='running' AND worker_id=? AND expires_at>?",
+                (now, lease, worker, now),
             )
 
-    def requeue(self, sub: Submission, deadline: float) -> None:
+    def requeue(self, sub: Submission) -> None:
         with self._tx() as conn:
             conn.execute(
-                "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL,expires_at=? WHERE lease_id=? AND state='running' AND worker_id=?",
-                (deadline, sub.lease_id, sub.worker_id),
+                "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL WHERE lease_id=? AND state='running' AND worker_id=?",
+                (sub.lease_id, sub.worker_id),
             )
 
     def pending(self) -> list[tuple[Submission, str]]:
@@ -354,12 +354,13 @@ class McpStore:
             rows = conn.execute(_SUBMISSION_SQL + "l.state='pending' ORDER BY c.rowid").fetchall()
             return [(_submission(r), str(r["pending_json"])) for r in rows]
 
-    def note_witness_failure(self, submission_id: str) -> int:
+    def note_witness_failure(self, sub: Submission) -> int:
         with self._tx() as conn:
+            submission_id = sub.submission_id
             conn.execute(
                 "UPDATE submissions SET witness_attempts = witness_attempts + 1"
-                " WHERE submission_id = ?",
-                (submission_id,),
+                " WHERE submission_id = ? AND lease_id IN (SELECT lease_id FROM leases WHERE state='running' AND worker_id=?)",
+                (submission_id, sub.worker_id),
             )
             row = conn.execute(
                 "SELECT witness_attempts FROM submissions WHERE submission_id = ?",
@@ -384,11 +385,13 @@ class McpStore:
         with self._tx() as conn:
             self._expire(conn, now)
             row = conn.execute(
-                "SELECT b.current_best, l.state FROM bounties b JOIN leases l USING (bounty_id)"
+                "SELECT b.current_best, l.state, l.worker_id FROM bounties b JOIN leases l USING (bounty_id)"
                 " WHERE l.lease_id = ?",
                 (submission.lease_id,),
             ).fetchone()
-            if str(row["state"]) == old_state:
+            if str(row["state"]) == old_state and (
+                old_state != "running" or row["worker_id"] == submission.worker_id
+            ):
                 best = float(row["current_best"])
                 # Opaque earlier commitments can still prove priority. Never sign a
                 # provisional award: wait for their reveal, failure or expiry.
@@ -410,7 +413,7 @@ class McpStore:
                         ).fetchone()
                     )
                 duplicate = conn.execute(
-                    "SELECT 1 FROM submissions JOIN leases USING(lease_id) JOIN receipts USING(submission_id) JOIN open_arena USING(receipt_id) WHERE bounty_id=? AND patch_sha256=? AND log_score>0 LIMIT 1",
+                    "SELECT 1 FROM submissions JOIN leases USING(lease_id) JOIN receipts USING(submission_id) JOIN open_arena USING(receipt_id) WHERE bounty_id=? AND patch_sha256=? LIMIT 1",
                     (spec.bounty_id, submission.patch_sha256),
                 ).fetchone()
                 receipt = build(best, duplicate is None)
@@ -455,6 +458,42 @@ class McpStore:
         with self._tx() as conn:
             row = conn.execute(_SUBMISSION_SQL + column + " = ?", (value,)).fetchone()
         return None if row is None else _submission(row)
+
+    def reclaim(self, now: float) -> None:
+        """SQLite workers share one host. Recover dead PIDs even before timeout."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT lease_id,worker_id,expires_at FROM leases WHERE state='running'"
+            ).fetchall()
+            for lease, token, deadline in rows:
+                if deadline > now:
+                    pid, sep, _ = (token or "").partition(":")
+                    if not sep or not pid.isdecimal() or os.name != "posix":
+                        continue
+                    try:
+                        os.kill(int(pid), 0)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        continue
+                    else:
+                        continue
+                conn.execute(
+                    "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL WHERE lease_id=?",
+                    (lease,),
+                )
+
+    def settled(self, sub: Submission) -> bool:
+        with self._tx() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM submissions JOIN leases USING(lease_id) JOIN commitments c USING(lease_id)"
+                    " WHERE bounty_id=? AND patch_sha256=? AND (state='verified' OR"
+                    " (state='pending' AND c.rowid < (SELECT rowid FROM commitments WHERE lease_id=?))) LIMIT 1",
+                    (sub.bounty_id, sub.patch_sha256, sub.lease_id),
+                ).fetchone()
+                is not None
+            )
 
     def queued(self) -> list[Submission]:
         with self._tx() as conn:

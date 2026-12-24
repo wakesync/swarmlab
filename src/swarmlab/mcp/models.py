@@ -46,7 +46,8 @@ class Limits:
     active_leases_total: int = 500
     claims_per_hour: int = 20
     submissions_per_hour: int = 20
-    queued_ttl_seconds: int = 1800
+    reveal_seconds: int = 60
+    retry_delay_ms: int = 500
     workers: int = 4
     max_queued: int = 100
     max_witness_attempts: int = 3

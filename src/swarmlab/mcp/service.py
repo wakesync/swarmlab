@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -111,6 +114,8 @@ class BountyService:
         # None is only for trusted, in-process multi-user callers.
         self.principal = principal
         self._clock = clock
+        self._scheduled: set[str] = set()
+        self._schedule_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self._limits.workers)
 
     def close(self) -> None:
@@ -123,6 +128,7 @@ class BountyService:
     def recover(self) -> int:
         """Finish submissions that were queued when an earlier process stopped."""
         self.store.expire(self._clock())
+        self.store.reclaim(self._clock())
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
         for submission in pending:
             self._run_witness(submission)
@@ -196,7 +202,11 @@ class BountyService:
         if self.principal is not None and self.principal != args.contributor_id:
             raise McpError("unauthorized", "contributor not registered for this service")
         recorded = self.store.commit(
-            args.lease_id, args.contributor_id, args.commit_hash, self._clock()
+            args.lease_id,
+            args.contributor_id,
+            args.commit_hash,
+            self._clock(),
+            self._limits.reveal_seconds,
         )
         return {"lease_id": args.lease_id, "status": "committed", "newly_recorded": recorded}
 
@@ -229,15 +239,17 @@ class BountyService:
                 )
                 return self._status(submission)
             attempt = self._attempt(submission, bounty, patch)
-            added = self.store.enqueue(
-                submission, attempt.model_dump_json(), self._limits, self._clock()
-            )
+            self.store.enqueue(submission, attempt.model_dump_json(), self._limits, self._clock())
             submission = self._reload(submission)
-            if added and submission.state == "queued":
-                if background:
-                    self._pool.submit(self._process, submission)
-                else:
-                    submission = self._run_witness(submission)
+        if submission.state == "queued":
+            if background:
+                # Retries must not multiply executor entries or bypass backoff.
+                with self._schedule_lock:
+                    if submission.submission_id not in self._scheduled:
+                        self._pool.submit(self._process, submission)
+                        self._scheduled.add(submission.submission_id)
+            else:
+                submission = self._run_witness(submission)
         return self._status(submission)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
@@ -305,28 +317,50 @@ class BountyService:
         return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
 
     def _process(self, submission: Submission) -> None:
-        for _ in range(self._limits.max_witness_attempts):
+        try:
+            self._retry(submission)
+        finally:
+            with self._schedule_lock:
+                self._scheduled.discard(submission.submission_id)
+
+    def _retry(self, submission: Submission) -> None:
+        for index in range(self._limits.max_witness_attempts):
+            if index:
+                time.sleep(min(10.0, self._limits.retry_delay_ms / 1000 * 2 ** min(index - 1, 16)))
             submission = self._run_witness(submission)
             if submission.state != "queued":
                 break
 
     def _run_witness(self, submission: Submission) -> Submission:
         """Verify a queued submission. If the Witness crashes it stays queued for a retry."""
-        worker = secrets.token_hex(16)
+        worker = f"{os.getpid()}:{secrets.token_hex(16)}"
         spec = self._bounties[submission.bounty_id]
         ttl = spec.verification_seconds
         if not self.store.start(submission, worker, self._clock(), ttl):
             return self._reload(submission)
+        submission = self._reload(submission)
+        if submission.worker_id != worker:
+            return submission
+        if self.store.settled(submission):
+            return self._finalize(
+                submission, "running", Verdict.FAIL, None, "duplicate: patch already settled"
+            )
+        deadline = time.monotonic() + ttl
         stop = threading.Event()
 
         def beat() -> None:
             while not stop.wait(min(30, ttl / 3)):
-                self.store.heartbeat(submission.lease_id, worker, self._clock(), ttl)
+                if time.monotonic() >= deadline:
+                    return
+                try:
+                    self.store.heartbeat(submission.lease_id, worker, self._clock())
+                except sqlite3.OperationalError:
+                    logging.getLogger(__name__).warning("Witness heartbeat failed", exc_info=True)
 
         thread = threading.Thread(target=beat, daemon=True)
         thread.start()
         try:
-            return self._verify(self._reload(submission), spec)
+            return self._verify(submission, spec, deadline)
         finally:
             stop.set()
             thread.join()
@@ -339,7 +373,7 @@ class BountyService:
                     sub, "pending", Verdict.PASS, VerificationReceipt.model_validate_json(raw), None
                 )
 
-    def _verify(self, submission: Submission, bounty: BountySpec) -> Submission:
+    def _verify(self, submission: Submission, bounty: BountySpec, deadline: float) -> Submission:
         assert submission.attempt_json is not None
         attempt = Attempt.model_validate_json(submission.attempt_json)
         problem = bounty.problem.model_copy(
@@ -351,12 +385,29 @@ class BountyService:
         )
         samples: list[VerificationReceipt] = []
         for _ in range(bounty.min_replicates if bounty.timed else 1):
+            # Only the pool worker may mutate the ledger. A backend ignoring its
+            # timeout cannot hold the slot or publish a late result.
+            result: Future[VerificationReceipt] = Future()
+
+            def invoke(target: Future[VerificationReceipt] = result) -> None:
+                try:
+                    target.set_result(self._witness(problem, attempt))
+                except Exception as exc:
+                    target.set_exception(exc)
+
+            threading.Thread(target=invoke, daemon=True).start()
             try:
-                witnessed = self._witness(problem, attempt)
+                witnessed = result.result(timeout=max(0, deadline - time.monotonic()))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
             except Exception:
-                tries = self.store.note_witness_failure(submission.submission_id)
+                if time.monotonic() >= deadline:
+                    return self._finalize(
+                        submission, "running", Verdict.ERROR, None, "Witness deadline exceeded"
+                    )
+                tries = self.store.note_witness_failure(submission)
                 if tries < self._limits.max_witness_attempts:
-                    self.store.requeue(submission, self._clock() + self._limits.queued_ttl_seconds)
+                    self.store.requeue(submission)
                     return self._reload(submission)
                 return self._finalize(
                     submission, "running", Verdict.ERROR, None, "the Witness failed repeatedly"

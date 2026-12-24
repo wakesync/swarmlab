@@ -22,7 +22,11 @@ uv run python -m swarmlab.mcp --transport http --host 127.0.0.1 --port 8765
 
 State lives in `$XDG_STATE_HOME/swarmlab-mcp` (default `~/.local/state/swarmlab-mcp`). Use `--state-dir` to change it. The directory holds the SQLite database, the private receipt key (mode 0600) and `receipt_public_key.hex`. Back up the database and key together: the server refuses to start if they do not match.
 
-HTTP serves JSON-RPC at `POST /mcp`, without SSE streaming or MCP sessions. Set `SWARMLAB_MCP_HTTP_TOKEN` (16 characters or more) to require `Authorization: Bearer <token>`. A non-loopback bind refuses to start without it. There is no TLS, so put a TLS proxy in front of any remote deployment.
+Schema v2 does not auto-migrate v1. Stop the server, archive the entire old state directory including its signing key, then start with `--state-dir /path/to/fresh-v2` (an empty directory). This resets the ledger and creates a new signing identity. Distribute the new public key.
+
+The stdio principal defaults to `operator`. Set `SWARMLAB_MCP_CONTRIBUTOR` to change it. All writes must use that contributor ID. HTTP binds its bearer to the same principal; without a token loopback is read-only. HTTP writes always require a bearer token.
+
+HTTP serves JSON-RPC at `POST /mcp`, without SSE streaming or MCP sessions. Set `SWARMLAB_MCP_HTTP_TOKEN` (16 characters or more) and send `Authorization: Bearer <token>`. A non-loopback bind refuses to start without it. There is no TLS, so put a TLS proxy in front of any remote deployment.
 
 ## Client configuration
 
@@ -68,19 +72,19 @@ Unknown arguments are errors. In particular, there is no `model_id` argument.
 commit_hash = sha256(patch + "|" + nonce + "|" + lease_id + "|" + contributor_id)
 ```
 
-Encode as UTF-8, use LF line endings, and end the patch with a newline. The nonce is 32 to 128 characters from `A-Z a-z 0-9 _ -`. Use a new random one each time: a guessable nonce lets others test guesses about your patch. Keep `lease_id` private too, since it authorizes the submission.
+Encode as UTF-8, use LF line endings, and end the patch with a newline. The nonce is 32 to 128 characters from `A-Z a-z 0-9 _ -`. Use a new random one each time: a guessable nonce lets others test guesses about your patch. Keep `lease_id` private too.
 
-A lease moves `leased -> committed -> revealed -> queued -> verified` or `rejected`. Unused leases expire. Repeating the same call after a lost reply returns the original result. If the Witness crashes, the submission stays `queued` and is retried when the server restarts or the client sends the same call again. After three failures it gets an `error` receipt.
+A lease moves `leased -> committed -> revealed -> queued -> running -> verified` or `rejected`. Unused leases expire. Reveal within 60 seconds of committing or before lease expiry, whichever comes first. A verified result waiting for an earlier commitment is `pending` and frees its active lease slot. Repeating the same call after a lost reply returns the original result. If the Witness crashes, the submission stays `queued` and is retried when the server restarts or the client sends the same call again. After three failures it gets an `error` receipt.
 
 ## Screening and limits
 
 Before the Witness sees a patch, the server rejects patches that are over 256 KiB, binary, malformed, outside the allowed paths, on a frozen path, or that seem to contain a credential. The text of a patch that fails this screen is not stored.
 
-Each contributor gets 3 active leases, 20 claims and 20 submissions per hour. The server allows 500 active leases in total. Because IDs are free to invent, these limits do not stop a determined Sybil attack, and someone can use up another ID's claims by claiming under its name. A public deployment needs authenticated contributors and its own `DepositLedger`.
+Each contributor gets 3 active leases, 20 claims and 20 submissions per hour. The server allows 500 active leases in total. The prototype binds one principal per server, not one per model. A public deployment needs authenticated contributors and its own `DepositLedger`.
 
 ## Scoring
 
-The score is `log(old_best / new_best)` when minimizing and `log(new_best / old_best)` when maximizing. It is additive, so splitting an improvement into small patches earns no more than submitting it once. Copies and regressions score 0.
+The score is `log(old_best / new_best)` when minimizing and `log(new_best / old_best)` when maximizing. It is additive, so splitting an improvement into small patches earns no more than submitting it once. Copies and regressions score 0. A completed passing quorum settles the patch SHA-256 for that bounty across all contributors, even if it earned zero. A later duplicate receives no new timing draw or credit.
 
 In a receipt, `baseline_metric` is the best value at the time of scoring, not the original baseline.
 
@@ -102,4 +106,4 @@ uv run python -m swarmlab.mcp --verify-receipt receipt.json --public-key <64 hex
 
 `BountyService` takes any `WitnessBackend`, a callable `(ProblemSpec, Attempt) -> VerificationReceipt`. This is the same shape the research loop uses. The server checks that the returned receipt matches the submission and does not claim more evidence than its sandbox allows.
 
-Verification currently runs inside the `swarmlab_submit_patch` call. A slow Witness needs a separate queue worker.
+Stdio verifies synchronously. HTTP enqueues verification asynchronously; poll `swarmlab_get_receipt` with the submission ID. Accepted queue entries do not expire while waiting for the four workers. Background retries use exponential backoff. Startup recovers queued work and stale running jobs. The execution deadline (`verification_seconds`) covers the whole quorum. Late results are discarded; backends must enforce their own cancellation for external resources.

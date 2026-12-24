@@ -5,6 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import multiprocessing
+import os
 import socket
 import sqlite3
 import threading
@@ -41,7 +43,7 @@ from swarmlab.mcp.models import (
     SubmitPatchArgs,
 )
 from swarmlab.mcp.prescreen import commit_hash, screen_patch
-from swarmlab.mcp.receipts import KEY_FILE, log_improvement, verify_receipt
+from swarmlab.mcp.receipts import KEY_FILE, McpReceipt, log_improvement, verify_receipt
 from swarmlab.mcp.server import MAX_MESSAGE_BYTES, McpHttpServer, McpSession
 from swarmlab.mcp.service import DATABASE_FILE, BountyService
 from swarmlab.mcp.witness import SAMPLE_BOUNTIES, WitnessBackend, sample_witness
@@ -415,7 +417,8 @@ def test_copies_and_regressions_score_zero(service: BountyService) -> None:
     assert obj(submit(service, ruler_patch(RULER_55))["receipt"])["marginal_delta"] == 25.0
     for who, marks in (("bob", RULER_55), ("carol", RULER_70)):
         receipt = obj(submit(service, ruler_patch(marks), who)["receipt"])
-        assert (receipt["verdict"], receipt["log_improvement_score"]) == ("pass", 0.0)
+        assert receipt["log_improvement_score"] == 0.0
+        assert receipt["verdict"] == ("fail" if who == "bob" else "pass")
         assert receipt["baseline_metric"] == 55.0
 
 
@@ -644,21 +647,6 @@ def test_huge_hunk_is_rejected_before_queue(tmp_path: Path, clock: Clock) -> Non
     assert submit(service, patch)["status"] == "verified"
 
 
-def test_queue_ttl_releases_slot(tmp_path: Path, clock: Clock) -> None:
-    def broken(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
-        raise RuntimeError("offline")
-
-    service = make_service(tmp_path, clock, broken, Limits(max_queued=1, queued_ttl_seconds=2))
-    first = submit(service, ruler_patch(RULER_55))
-    assert first["status"] == "queued"
-    clock.now += 2
-    assert (
-        service.get_receipt(GetReceiptArgs(submission_id=str(first["submission_id"])))["status"]
-        == "expired"
-    )
-    assert submit(service, ruler_patch(RULER_55))["status"] == "queued"
-
-
 @pytest.mark.parametrize(
     "prefix",
     [
@@ -759,7 +747,8 @@ def test_unaccepted_code_never_advances(tmp_path: Path) -> None:
     assert svc.store.current_best()[spec.bounty_id] == 80
 
 
-def test_timed_quorum_noise_and_duplicate_credit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("who", ["alice", "bob"])
+def test_timed_quorum_noise_and_duplicate_credit(tmp_path: Path, who: str) -> None:
     spec = GOLOMB.model_copy(update={"timed": True, "noise_floor_ratio": 0.02})
     values = iter([79.0, 79.0, 40.0, 75.0, 75.0, 75.0, 70.0, 70.0, 70.0])
 
@@ -767,10 +756,177 @@ def test_timed_quorum_noise_and_duplicate_credit(tmp_path: Path) -> None:
         r = sample_witness()(problem, attempt).model_copy(update={"metric_value": next(values)})
         return r.model_copy(update={"receipt_id": compute_receipt_id(r)})
 
-    svc = BountyService(tmp_path, [spec], noisy, principal="alice")
+    svc = BountyService(tmp_path, [spec], noisy, principal=None)
     scores = [
-        obj(submit(svc, ruler_patch(RULER_55))["receipt"])["marginal_delta"] for _ in range(3)
+        obj(submit(svc, ruler_patch(RULER_55), name)["receipt"])["marginal_delta"]
+        for name in ("alice", who, who)
     ]
-    assert scores == [0, 5, 0]
-    assert svc.store.current_best()[spec.bounty_id] == 75
-    assert next(values, None) is None
+    assert scores == [0, 0, 0]
+    assert svc.store.current_best()[spec.bounty_id] == 80
+    assert next(values) == 75
+
+
+def offline(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+    raise RuntimeError("offline")
+
+
+def test_recover_running_and_fence(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline)
+    submit(svc, ruler_patch(RULER_55))
+    sub = svc.store.queued()[0]
+    assert svc.store.start(sub, "dead", clock(), 1)
+    old = svc.store.find(submission_id=sub.submission_id)
+    assert old is not None
+    clock.now += 2
+    restarted = make_service(tmp_path, clock)
+    restarted.store.reclaim(clock())
+    assert restarted.store.start(sub, "new", clock(), 1)
+
+    def forbidden(best: float, eligible: bool) -> McpReceipt:
+        pytest.fail("stale worker signed a result")
+
+    assert (
+        restarted.store.finalize(old, "running", GOLOMB, forbidden, None, clock()).worker_id
+        == "new"
+    )
+    clock.now += 2
+    assert restarted.recover() == 1
+    assert restarted.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def test_recover_long_queue(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline)
+    ids = [submit(svc, ruler_patch(RULER_55 + " " * i + "\n"))["submission_id"] for i in range(3)]
+    clock.now += 7200
+    restarted = make_service(tmp_path, clock)
+    assert restarted.recover() == 3
+    for sid in ids:
+        assert restarted.get_receipt(GetReceiptArgs(submission_id=str(sid)))["status"] == "verified"
+
+
+def test_pending_frees_cap(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, limits=Limits(active_leases_per_contributor=1))
+    patch = ruler_patch(RULER_55)
+    commit(svc, claim(svc), patch)
+    r = submit(svc, patch, "bob")
+    assert r["status"] == "pending"
+    claim(svc, "bob")
+    clock.now += 61
+    assert (
+        svc.get_receipt(GetReceiptArgs(submission_id=str(r["submission_id"])))["status"]
+        == "verified"
+    )
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_retry_dispatch(tmp_path: Path, clock: Clock, background: bool) -> None:
+    times: list[float] = []
+
+    def flaky(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        times.append(time.monotonic())
+        if len(times) < 3:
+            raise RuntimeError
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path, clock, flaky, Limits(retry_delay_ms=20))
+    patch = ruler_patch(RULER_55)
+    lease = claim(svc)
+    commit(svc, lease, patch)
+    if background:
+        svc.submit_patch(
+            SubmitPatchArgs(lease_id=lease, contributor_id="alice", patch_diff=patch, nonce=NONCE),
+            background=True,
+        )
+        svc.close()
+        assert times[1] - times[0] >= 0.02 and times[2] - times[1] >= 0.04
+    else:
+        assert [reveal(svc, lease, patch)["status"] for _ in range(3)] == [
+            "queued",
+            "queued",
+            "verified",
+        ]
+    assert svc.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def test_deadline_and_heartbeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    def hung(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        release.wait(5)
+        return sample_witness()(problem, attempt)
+
+    svc = BountyService(
+        tmp_path, [GOLOMB.model_copy(update={"verification_seconds": 1})], hung, principal=None
+    )
+    beats: list[float] = []
+    original = svc.store.heartbeat
+
+    def flaky(lease: str, worker: str, now: float) -> None:
+        beats.append(now)
+        if len(beats) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        original(lease, worker, now)
+
+    monkeypatch.setattr(svc.store, "heartbeat", flaky)
+    start = time.monotonic()
+    try:
+        r = submit(svc, ruler_patch(RULER_55))
+        assert time.monotonic() - start < 3 and len(beats) >= 2
+        assert obj(r["receipt"])["failure_reason"] == "Witness deadline exceeded"
+    finally:
+        release.set()
+    assert svc.store.current_best()[GOLOMB.bounty_id] == 80
+
+
+def test_fifth_job_waits_without_expiry(tmp_path: Path, clock: Clock) -> None:
+    barrier = threading.Barrier(5)
+    release = threading.Event()
+
+    def busy(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        if attempt.contributor_id != "user4":
+            barrier.wait(timeout=5)
+            release.wait(5)
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path, clock, busy)
+    last: Json = {}
+    try:
+        for i in range(5):
+            who = f"user{i}"
+            patch = ruler_patch(RULER_55 if i == 4 else RULER_70)
+            lease = claim(svc, who)
+            commit(svc, lease, patch, who)
+            last = svc.submit_patch(
+                SubmitPatchArgs(lease_id=lease, contributor_id=who, patch_diff=patch, nonce=NONCE),
+                background=True,
+            )
+        barrier.wait(timeout=5)
+        clock.now += 1801
+        query = GetReceiptArgs(submission_id=str(last["submission_id"]))
+        assert svc.get_receipt(query)["status"] == "queued"
+    finally:
+        release.set()
+        svc.close()
+    assert svc.get_receipt(query)["status"] == "verified"
+    assert svc.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def crash_mid_witness(path: Path) -> None:
+    def crash(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        os._exit(42)
+
+    submit(make_service(path, Clock(), crash), ruler_patch(RULER_55))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local PID liveness check")
+def test_restart_after_process_death(tmp_path: Path, clock: Clock) -> None:
+    child = multiprocessing.get_context("spawn").Process(target=crash_mid_witness, args=(tmp_path,))
+    child.start()
+    child.join(10)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 42
+    restarted = make_service(tmp_path, clock)
+    assert restarted.recover() == 1
+    assert restarted.store.current_best()[GOLOMB.bounty_id] == 55
