@@ -1090,31 +1090,46 @@ def _file_references(code: str) -> Counter[str]:
     params: set[int] = set()
     items: dict[int, str] = {}
     importing = False
+    public_import = False
+    attributes: list[bool] = []
+    attribute_end = -2
     for i, token in enumerate(tokens):
         prev = tokens[i - 1] if i else ""
         following = tokens[i + 1] if i + 1 < len(tokens) else ""
         depth = len(shadows)
+        if token == "[":
+            attributes.append(prev == "#" or tokens[max(0, i - 2) : i] == ["#", "!"])
+        elif token == "]" and attributes and attributes.pop():
+            attribute_end = i
         if token == "use":
+            # Restricted visibility pub(...) also ends immediately before use.
+            public_import = prev in ("pub", ")")
             importing = True
             shadows[-1].clear()
         elif token == "|" and depth in params:
             params.remove(depth)
             closures.setdefault(depth, owners[-1])
             owners[-1] += "/closure"
-        elif token == "|" and prev in (
-            "=",
-            "move",
-            "(",
-            "[",
-            "{",
-            ",",
-            ";",
-            "return",
-            ">",
-            "|",
-            "async",
-            ":",
-            "&",
+        elif token == "|" and (
+            attribute_end == i - 1
+            or prev
+            in (
+                "break",
+                "yield",
+                "=",
+                "move",
+                "(",
+                "[",
+                "{",
+                ",",
+                ";",
+                "return",
+                ">",
+                "|",
+                "async",
+                ":",
+                "&",
+            )
         ):
             params.add(depth)
         elif token in ("fn", "mod", "impl", "trait") and following != "(":
@@ -1146,7 +1161,13 @@ def _file_references(code: str) -> Counter[str]:
                 pending[depth] = token
             elif importing or prev in ("::", ".") or token not in shadows[-1]:
                 if importing or following != "(":
-                    counts["indirect"] += 1
+                    # Private imports grant no budget for exports or function values.
+                    kind = "value"
+                    if importing:
+                        kind = "export" if public_import else "import"
+                        if following == "as" and i + 2 < len(tokens):
+                            kind += ":alias:" + tokens[i + 2]
+                    counts[f"{kind}:{owners[-1]}:{token}"] += 1
                 else:
                     counts[token] += 1
                     counts[owners[-1] + ":" + token] += 1

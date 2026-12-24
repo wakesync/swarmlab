@@ -246,7 +246,13 @@ def test_allow_safe_refactor(inspect_patch: Callable[[str], GateDecision], after
 
 @pytest.mark.parametrize(
     "closure",
-    ["|p| crate::read_file(p)", "move |p| { crate::read_file(p) }", "|| crate::read_file(path)"],
+    [
+        "loop { break |p| crate::read_file(p) }",
+        "{ #[inline] |p| crate::read_file(p) }",
+        "|p| crate::read_file(p)",
+        "move |p| { crate::read_file(p) }",
+        "|| crate::read_file(path)",
+    ],
 )
 def test_helper_export(inspect_patch: Callable[[str], GateDecision], closure: str) -> None:
     after = _BASE.replace(
@@ -295,6 +301,9 @@ def test_base_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file: str
         original(repo, script, main)
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(before)
+        if file == "compile/routines.rs":
+            (repo / "verifier/src/memory.rs").write_text("fn run() {}\n")
+            subprocess.run(["git", "add", "verifier/src/memory.rs"], cwd=repo, check=True)
         subprocess.run(["git", "add", name], cwd=repo, check=True)
         subprocess.run(
             [
@@ -323,6 +332,39 @@ def test_base_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file: str
         )
     )
     assert PatchGuardGate(mirror=tmp_path / "repo").inspect(problem, patch).ok
+    gate = PatchGuardGate(mirror=tmp_path / "repo")
+    for replacement in (
+        "use crate::read_file as grab;",
+        "pub(crate) use crate::read_file as grab;",
+        "pub(super) use crate::read_file;",
+        "pub const GRAB: fn(&str) -> &'static [u8] = crate::read_file;",
+    ):
+        after = before.replace("use crate::read_file;", replacement)
+        patch = "".join(
+            unified_diff(before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name)
+        )
+        assert gate.inspect(problem, patch).verdict == Verdict.REJECTED_VACUOUS, replacement
+    if file == "compile/routines.rs":
+        after = before.replace("use crate::create;", "pub(crate) use crate::create as make;")
+        patch = "".join(
+            unified_diff(before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name)
+        )
+        patch += "".join(
+            unified_diff(
+                ["fn run() {}\n"],
+                ['fn run() { crate::compile::routines::make("steps"); }\n'],
+                "a/verifier/src/memory.rs",
+                "b/verifier/src/memory.rs",
+            )
+        )
+        assert gate.inspect(problem, patch).verdict == Verdict.REJECTED_VACUOUS
+
+
+def test_indexed_or(inspect_patch: Callable[[str], GateDecision]) -> None:
+    after = _BASE.replace(
+        "let data = read_file(path);", "let data = a[i] | b | read_file(path).len();"
+    )
+    assert inspect_patch(after).ok
 
 
 def test_preserve_diagnostics_on_args_refactor() -> None:
