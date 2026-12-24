@@ -38,13 +38,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
 from swarmlab.contracts import EvidenceLevel, ProblemSpec
-from swarmlab.contracts.ledger_db import load_stops
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
 from swarmlab.harness.live_agent import (
-    _decode_stop,  # pyright: ignore[reportPrivateUsage]
-    _stop_binding,  # pyright: ignore[reportPrivateUsage]
-    _stop_rules,  # pyright: ignore[reportPrivateUsage]
+    _checked_stops,  # pyright: ignore[reportPrivateUsage]
+    _stop_judges,  # pyright: ignore[reportPrivateUsage]
     normalized_patch,
     settles_niche,
 )
@@ -190,6 +188,9 @@ def _stop_range(
 def load(run: Path) -> Hill:
     screens, verdicts = _events(run / "telemetry.sqlite")
     with _open(run / "ledger" / "ledger.sqlite3") as db:
+        # One snapshot for every query, so a batch published meanwhile is either fully
+        # visible or not at all. Closing the connection ends the transaction.
+        db.execute("BEGIN")
         stored = db.execute("SELECT body FROM niches").fetchall()
         if len(stored) != 1:
             raise ValueError(f"{run}: expected one stored niche archive for policy and baseline")
@@ -203,7 +204,8 @@ def load(run: Path) -> Hill:
             "SELECT body FROM records WHERE kind='problems' AND id=?", (envelope["problem_id"],)
         ).fetchall()
         problem = ProblemSpec.model_validate_json(raw_problem)
-        stops = load_stops(db)
+        # Raises on a damaged or misplaced record, as the live reader does.
+        stops = _checked_stops(db, problem)
         rows = db.execute("SELECT seq, attempt_id, receipt_ids, decision FROM batches ORDER BY seq")
         published: list[tuple[int, str, list[str], Json]] = [
             (seq, aid, json.loads(ids), json.loads(decision)) for seq, aid, ids, decision in rows
@@ -214,7 +216,6 @@ def load(run: Path) -> Hill:
     policy = relay.Policy(
         final.config.min_delta, final.config.noise_floor_ratio, envelope["min_replicates"]
     )
-    stop_rules = _stop_rules(policy, floor, final.baseline_metric)
     minimize = final.direction == "minimize"
     hill = Hill(run.name, policy, minimize)
     patches = [a["patch_diff"] for a in records["attempts"].values()]
@@ -311,16 +312,28 @@ def load(run: Path) -> Hill:
         )
         if "promoted" in decision and decision["promoted"] != batch.promoted:
             hill.counts["replay_mismatches"] += 1
-        if measured and seq in stops:
-            # Raises on a damaged or misplaced record, as the live reader does.
-            stop = _decode_stop(stops[seq], _stop_binding(problem, aid, ids))
-            if any(stop.get(key) != value for key, value in stop_rules.items()):
+        if not measured:
+            continue
+        stopped = len(values) < policy.quorum
+        if stopped:
+            # Like the live reader, only judge by a stop while the patch has a try left.
+            if seq not in stops or patch in now.niche_seen:
+                continue
+            if not _stop_judges(
+                stops[seq],
+                candidate,
+                values,
+                policy,
+                floor,
+                baseline=final.baseline_metric,
+                score=now.score,
+                frontier_judged=patch in now.seen,
+                minimize=minimize,
+            ):
                 hill.counts["stops_under_other_rules"] += 1
                 continue
             hill.counts["recorded_stops"] += 1
             hill.counts["recorded_replicates_saved"] += policy.quorum - len(values)
-        elif not measured or len(values) < policy.quorum:
-            continue
         # The archive names every attempt it ever accepted. Some runs had it turned off, so
         # inserting everything that qualifies would invent niches that never existed.
         if len(values) >= policy.quorum and aid in final.seen_attempt_ids:
@@ -338,7 +351,7 @@ def load(run: Path) -> Hill:
             batch.niche_insert = result.accepted
         score = candidate.metric if batch.promoted else now.score
         niche_seen = now.niche_seen
-        if seq in stops or settles_niche(records["attempts"][aid]["metadata"]):
+        if stopped or settles_niche(records["attempts"][aid]["metadata"]):
             niche_seen |= {patch}
         states.append(State(committed, score, archive, now.seen | {patch}, niche_seen))
     if {e.attempt_id for e in archive.entries.values()} != {

@@ -79,8 +79,9 @@ old niche archive file.
 With `--witness-futility-stop`, a quorum that can no longer win is stopped and a stop
 record is stored in the same transaction as its batch. The record names the attempt,
 receipts, base, policy, evidence floor, baseline and references, and carries a hash of
-its content. Readers check it against the batch and recompute the loss from the receipts.
-A mismatch is reported as corruption. The hash detects damage and records moved between
+its content. Replay checks the hash and batch of every stop on the ledger, even one that no
+longer matters to it. Before a stop judges a patch, replay also recomputes the loss from the
+receipts. A mismatch is reported as corruption. The hash detects damage and records moved between
 batches. It is not a signature: someone who can write the database can forge a record.
 
 Only a stop record makes an under-quorum batch final, and only under the same rules.
@@ -88,7 +89,8 @@ If two attempts with the same patch are verified at once, the first judged batch
 later one is stored as a duplicate and can neither promote nor enter the niche archive.
 There is one exception. A run that ended in `llm_error` or `worker_error` may publish a full
 quorum but may not enter the archive. Its patch is judged for the frontier only, so a later
-clean run can still enter a niche with a quorum of its own. A stop is final for both,
+clean run can still enter a niche with a quorum of its own. A missing or unknown run status
+counts as judged for both. A stop is final for both,
 whatever the status of its run.
 Every other partial batch was interrupted, so its patch can be measured again.
 

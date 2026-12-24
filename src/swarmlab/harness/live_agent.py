@@ -3924,7 +3924,7 @@ class _RawBatch:
     attempt_id: str
     attempt: bytes | None
     receipts: tuple[tuple[str, bytes], ...]
-    stop: bytes | None = None
+    stop: Mapping[str, Any] | None = None
 
     def decode(self, problem: ProblemSpec) -> tuple[Attempt | None, list[VerificationReceipt]]:
         samples = [_decode_record(VerificationReceipt, rid, raw) for rid, raw in self.receipts]
@@ -3936,6 +3936,30 @@ class _RawBatch:
             return None, samples
         attempt = _decode_record(Attempt, self.attempt_id, self.attempt)
         return (attempt if attempt.problem_id == problem.problem_id else None), samples
+
+
+def _checked_stops(
+    db: sqlite3.Connection, problem: ProblemSpec, after: int = 0
+) -> dict[int, dict[str, Any]]:
+    """Decode every stop on the ledger, each checked against the batch it is attached to.
+
+    This covers all problems and does not ask whether the stop still matters. A stop that
+    was moved away leaves its patch looking retryable, so it must be caught where it is now.
+    """
+    out: dict[int, dict[str, Any]] = {}
+    for seq, raw in load_stops(db, after).items():
+        row = db.execute(
+            "SELECT problem_id, attempt_id, receipt_ids FROM batches WHERE seq=?", (seq,)
+        ).fetchone()
+        if row is None:
+            raise LedgerIntegrityError(f"quorum stop record {seq} has no batch")
+        binding = _stop_binding(problem, row[1], json.loads(row[2]))
+        if row[0] != problem.problem_id:
+            # Only the base of the caller's own problem is known here.
+            del binding["base_sha"]
+            binding["problem_id"] = row[0]
+        out[seq] = _decode_stop(raw, binding)
+    return out
 
 
 def _raw_batches(
@@ -3955,7 +3979,8 @@ def _raw_batches(
         ).fetchone()
         return None if row is None else bytes(row[0])
 
-    stops = load_stops(db, after)
+    # Reads of a single attempt never use stops.
+    stops = {} if attempt_id else _checked_stops(db, problem, after)
     out: list[_RawBatch] = []
     for seq, problem_id, owner, receipt_ids in rows:
         if problem_id != problem.problem_id:
@@ -4079,6 +4104,52 @@ def _decode_stop(raw: bytes, binding: Mapping[str, object]) -> dict[str, Any]:
     return content
 
 
+def _open_bars(
+    score: float | None, frontier_judged: bool, niche: NicheReference | None
+) -> list[tuple[float | None, bool]]:
+    """The ``(reference, allow_equal)`` bars a patch may still win."""
+    bars: list[tuple[float | None, bool]] = [] if frontier_judged else [(score, False)]
+    if niche is not None:
+        bars.append((niche.reference, niche.allow_equal))
+    return bars
+
+
+def _stop_judges(
+    stop: Mapping[str, Any],
+    candidate: relay.SeedCandidate,
+    values: Sequence[float],
+    policy: relay.Policy,
+    floor: EvidenceLevel,
+    *,
+    baseline: float | None,
+    score: float | None,
+    frontier_judged: bool,
+    minimize: bool,
+) -> bool:
+    """Whether a checked stop judges its batch under the caller's rules.
+
+    The claim is recomputed from the receipts, so a stop that the evidence does
+    not support is corruption and never silently blocks a patch.
+    """
+    rules = _stop_rules(policy, floor, baseline)
+    if any(stop.get(key) != value for key, value in rules.items()):
+        return False
+    try:
+        niche = None if stop["niche"] is None else NicheReference(**stop["niche"])
+        supported = stop["frontier_reference"] == score and relay.quorum_lost(
+            candidate,
+            values,
+            _open_bars(score, frontier_judged, niche),
+            policy,
+            minimize=minimize,
+        )
+    except (KeyError, TypeError) as exc:
+        raise LedgerIntegrityError("malformed quorum stop record") from exc
+    if not supported:
+        raise LedgerIntegrityError("quorum stop record is not supported by its receipts")
+    return True
+
+
 def _validate_baseline_metric(value: object) -> float | None:
     if value is None:
         return None
@@ -4140,14 +4211,17 @@ def _replay_ledger(
 
 # Runs that ended any other way publish evidence but may not enter the niche archive.
 NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
+# The only ineligible statuses that leave the niche open for a clean retry.
+NICHE_RETRY_STATUSES: frozenset[str] = frozenset({"llm_error", "worker_error"})
 
 
 def settles_niche(metadata: Mapping[str, str]) -> bool:
     """Whether a full quorum of this attempt was also its patch's one try at a niche.
 
-    An attempt that does not name its status counts as settled.
+    Only the documented error statuses leave it open. A missing or unknown status counts
+    as settled, so a status nobody has considered cannot buy a patch another draw.
     """
-    return metadata.get("run_status", "submitted") in NICHE_ELIGIBLE_STATUSES
+    return metadata.get("run_status") not in NICHE_RETRY_STATUSES
 
 
 class _FrontierReplay:
@@ -4205,28 +4279,22 @@ class _FrontierReplay:
                 self.score = candidate.metric
 
     def _stopped(
-        self, raw: bytes, candidate: relay.SeedCandidate, samples: Sequence[VerificationReceipt]
+        self,
+        stop: Mapping[str, Any],
+        candidate: relay.SeedCandidate,
+        samples: Sequence[VerificationReceipt],
     ) -> bool:
-        """Whether a stored stop judges this batch under the caller's rules.
-
-        The claim is recomputed from the receipts, so a stop that the evidence does
-        not support is corruption and never silently blocks a patch.
-        """
-        ids = [r.receipt_id for r in samples]
-        stop = _decode_stop(raw, _stop_binding(self.problem, candidate.attempt_id, ids))
-        rules = _stop_rules(self.policy, self.floor, self.baseline)
-        if any(stop.get(key) != value for key, value in rules.items()):
-            return False
-        try:
-            niche = None if stop["niche"] is None else NicheReference(**stop["niche"])
-            supported = stop["frontier_reference"] == self.score and self.lost(
-                candidate, samples, niche
-            )
-        except (KeyError, TypeError) as exc:
-            raise LedgerIntegrityError("malformed quorum stop record") from exc
-        if not supported:
-            raise LedgerIntegrityError("quorum stop record is not supported by its receipts")
-        return True
+        return _stop_judges(
+            stop,
+            candidate,
+            [r.metric_value for r in samples if r.metric_value is not None],
+            self.policy,
+            self.floor,
+            baseline=self.baseline,
+            score=self.score,
+            frontier_judged=candidate.patch_diff in self.seen,
+            minimize=self.problem.verifier.direction.value == "minimize",
+        )
 
     def lost(
         self,
@@ -4235,13 +4303,10 @@ class _FrontierReplay:
         niche: NicheReference | None,
     ) -> bool:
         """Whether the batch can no longer win anything its patch may still win."""
-        bars = [] if candidate.patch_diff in self.seen else [(self.score, False)]
-        if niche is not None:
-            bars.append((niche.reference, niche.allow_equal))
         return relay.quorum_lost(
             candidate,
             [r.metric_value for r in samples if r.metric_value is not None],
-            bars,
+            _open_bars(self.score, candidate.patch_diff in self.seen, niche),
             self.policy,
             minimize=self.problem.verifier.direction.value == "minimize",
         )

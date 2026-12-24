@@ -7,6 +7,7 @@ import math
 import runpy
 import sqlite3
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -803,6 +804,72 @@ def test_replay_checks_a_stop_like_the_live_reader(
     run.sql(run.LEDGER, "UPDATE stops SET body=?", other.replace(b"1.05", b"1.06"))
     with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
         run.report()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"frontier_reference": 1.05},
+        {"niche": {"reference": 0.5, "niche_key": "a.rs", "allow_equal": False}},
+        {"niche": {"unknown": 1}},
+    ],
+)
+def test_replay_and_live_reader_both_reject_an_unsupported_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]
+) -> None:
+    run = ReplayRun(tmp_path, quorum=4)
+    publish = live.record_live_attempt
+    with monkeypatch.context() as context:
+        context.setattr(live, "record_live_attempt", partial(publish, lost=live.LostQuorum(None)))
+        run.add([1.1, 0.9, 0.91], [1, 2, 3], verdict_at=4)
+    ((raw,),) = run.sql(run.LEDGER, "SELECT body FROM stops")
+    content = json.loads(raw)
+    del content["stop_id"]
+    # The hash and the batch are right. Only the claim is wrong.
+    run.sql(run.LEDGER, "UPDATE stops SET body=?", live._encode_stop({**content, **change}))
+    config = run.runner._config
+    policy = relay.Policy(config.min_delta, config.noise_floor_ratio, 4)
+    with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
+        guarded_frontier(
+            config.ledger_root,
+            config.tasks[0].problem,
+            config.evidence_floor,
+            policy,
+            baseline_metric=1.0,
+        )
+    with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
+        run.report()
+
+
+def test_replay_reads_one_snapshot_during_a_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    script = runpy.run_path("scripts/replay_witness_rules.py")
+    # ``run.report`` edits the receipts, and then the rival could not publish.
+    before = script["report"](script["load"](tmp_path), [])
+    names = script["load"].__globals__
+    checked_stops = names["_checked_stops"]
+    rivals: list[Future[str]] = []
+
+    with ThreadPoolExecutor(1) as pool:
+
+        def race(*args: Any) -> Any:
+            """Publish after the records were read and before the batches are."""
+            scores, times = [3.0, 3.01, 3.02], [5.0, 6.0, 7.0]
+            rivals.append(pool.submit(run.add, scores, times, path="b.rs", verdict_at=8))
+            # The snapshot holds the rival's COMMIT back, so this normally times out.
+            wait(rivals, timeout=1.0)
+            return checked_stops(*args)
+
+        monkeypatch.setitem(names, "_checked_stops", race)
+        during = script["report"](script["load"](tmp_path), [])
+        (rival,) = rivals
+        rival.result(timeout=30)
+    assert during == before
+    after = run.report()
+    assert (after["batches"], after["promotions"], after["niche_archive_mismatch"]) == (2, 2, 0)
 
 
 def test_replay_does_not_count_a_quorum_the_first_replicate_did_not_earn(tmp_path: Path) -> None:

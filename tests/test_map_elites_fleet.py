@@ -649,9 +649,32 @@ def test_zero_trust_insertion_gate(tmp_path: Path, change: dict[str, Any]) -> No
     result = _make_outcome(runner, **change)
     assert runner._report_niche(cfg.tasks[0].problem, result) is None
     assert not _stored_archive(cfg).entries
-    # Positive control: the same gate admits a clean result for the same patch.
-    _make_outcome(runner)
+    # Positive control: the same gate admits a clean result. A run status that is not a
+    # documented error uses up its patch's try, so the control needs another patch then.
+    settled = change.get("status") not in (None, *live.NICHE_RETRY_STATUSES)
+    clean = _make_outcome(runner)
+    assert (clean.niche_commit is None) == settled
+    _make_outcome(runner, score=5.0)
     assert list(_stored_archive(cfg).entries) == ["a.rs"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "settled"),
+    [
+        ({"run_status": "submitted"}, True),
+        ({"run_status": "max_turns"}, True),
+        ({"run_status": "budget_exhausted"}, True),
+        ({"run_status": "llm_error"}, False),
+        ({"run_status": "worker_error"}, False),
+        ({"run_status": "some_future_status"}, True),
+        ({"run_status": ""}, True),
+        ({}, True),
+    ],
+)
+def test_only_documented_error_statuses_leave_the_niche_open(
+    metadata: dict[str, str], settled: bool
+) -> None:
+    assert live.settles_niche(metadata) == settled
 
 
 @pytest.mark.parametrize("status", ["llm_error", "worker_error"])

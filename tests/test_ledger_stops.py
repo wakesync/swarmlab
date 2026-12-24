@@ -177,6 +177,25 @@ def test_a_tampered_or_misplaced_stop_is_corruption(tmp_path: Path) -> None:
             probe.read(root)
 
 
+@pytest.mark.parametrize("target", ["full quorum", "judged patch", "other problem", "no batch"])
+def test_a_stop_moved_where_it_is_not_needed_is_still_corruption(
+    tmp_path: Path, target: str
+) -> None:
+    stop(tmp_path)
+    probe.publish(tmp_path, "3", [1.1] * 5)
+    probe.publish(tmp_path, "3", LOST)
+    if target == "other problem":
+        execute(tmp_path, "UPDATE batches SET problem_id='other' WHERE seq=2")
+    probe.read(tmp_path)
+    seq = {"judged patch": 3, "no batch": 99}.get(target, 2)
+    execute(tmp_path, "UPDATE stops SET seq=?", seq)
+    # Unnoticed, the move would make the stopped patch retryable.
+    with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
+        probe.read(tmp_path)
+    with pytest.raises(LedgerIntegrityError, match="quorum stop record"):
+        probe.publish(tmp_path, "2", WIN)
+
+
 def test_batch_and_stop_commit_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from swarmlab.harness import live_agent
 
