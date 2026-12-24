@@ -140,6 +140,12 @@ def _verify_yukon_commit_golf_pack(pack_dir: Path, lock_path: Path, *, problems_
     verifier(pack_dir, lock_path)
 
 
+def _verify_yukon_consensus_fast_pack(pack_dir: Path, lock_path: Path) -> None:
+    mod = importlib.import_module("swarmlab.adapters.yukon_consensus_fast")
+    verifier = cast(Callable[[Path, Path], None], mod.verify_yukon_consensus_fast_pack)
+    verifier(pack_dir, lock_path)
+
+
 def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
     try:
         raw = lock_path.read_bytes()
@@ -197,6 +203,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "yukon-commit-golf": lambda pdir, lpath: _verify_yukon_commit_golf_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "yukon-consensus-fast": _verify_yukon_consensus_fast_pack,
     }
 
 
@@ -207,6 +214,7 @@ PINNED_PACK_NAMES: tuple[str, ...] = (
     "lean4-proof-mini",
     "oss-ticket-pack-v1",
     "yukon-commit-golf",
+    "yukon-consensus-fast",
     *FP2_PACKS,
 )
 

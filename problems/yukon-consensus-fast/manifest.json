@@ -1,0 +1,104 @@
+{
+  "pack_id": "yukon-consensus-fast",
+  "pack_version": 1,
+  "upstream": {
+    "challenge": "eigenlabs/consensus-fast",
+    "track": "full",
+    "repo_url": "https://github.com/Layr-Labs/consensus-fast-public",
+    "commit": "4324f3d69b5fc155594e0782e3b9340a6e58491a",
+    "editable_paths": ["submission"],
+    "setup_command": ["bash", "scripts/setup.sh"],
+    "benchmark_command": ["python3", "scripts/run.py", "--mode", "dev"],
+    "score_path": "scripts/score.json",
+    "max_submission_bytes": 33554432,
+    "lean_toolchain": "leanprover/lean4:v4.35.0",
+    "mathlib_rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+    "permitted_axioms": ["Classical.choice", "Quot.sound", "propext"],
+    "required_declarations": [
+      "Consensus.Challenge.submission",
+      "Consensus.Challenge.certificate",
+      "ConsensusCandidate.protocol"
+    ]
+  },
+  "digests": {
+    "contract_sha256": "2336a2cfaec24a761811c8dba7a15cab938eb6fc2e9626ab5db64cae9bc2115a",
+    "profile_sha256": "00f78d2bc36cba63daad2c9ac53cce0a10294703ddf717584c22916fbd319a20",
+    "frozen_tree_sha256": "2097c50862b8ad66274ba009ac8dc143fd024f90a392d999b49005d669264027",
+    "pinned_submission_sha256": "a2a2c30a697b9b570cfd996e2e2f36cecec1c8692b643d893524c07cbceb842f",
+    "starter_submission_sha256": "bbdd9e8475ff25c6d01caefef7e9832ac751eded2fdc65bdd6a538b7d0a35a33"
+  },
+  "scoring": {
+    "direction": "minimize",
+    "unit": "ns",
+    "metric": "commit_last_from_input",
+    "aggregation": "behaviour_weighted_mean_of_worst_decoy",
+    "rounding": "ceil",
+    "profile_id": "consensus-fast-dev-v5",
+    "behaviour_weights_percent": {
+      "honest-behaving": 40,
+      "crash": 20,
+      "withhold": 20,
+      "split-brain": 20
+    },
+    "nodes": 7,
+    "faulty_nodes": 2,
+    "decoys_per_behaviour": 21,
+    "executions": 84,
+    "latency_floor_ns": 50010000,
+    "seed_mode": "public",
+    "public_master_seed": 20261111,
+    "network": {
+      "model": "constant delay, one FIFO uplink and downlink per node, no random loss",
+      "propagation_delay": "50ms",
+      "bandwidth": "100Mbit",
+      "datagram_header_bytes": 5,
+      "packet_header_bytes": 66
+    },
+    "compute_model": "fixed cost table, not host time"
+  },
+  "reference_scores": [
+    {
+      "name": "hosted baseline (starter submission)",
+      "score": 942834900,
+      "unit": "ns",
+      "seeds": "secret",
+      "submission_sha256": "bbdd9e8475ff25c6d01caefef7e9832ac751eded2fdc65bdd6a538b7d0a35a33",
+      "source": "https://api.yukon.org/api/challenges field baselineScore",
+      "retrieved_at": "2026-12-24T19:55:21Z",
+      "evidence": "CLAIMED_ONLY"
+    },
+    {
+      "name": "hosted current best (submission at the pinned commit)",
+      "score": 121614352,
+      "unit": "ns",
+      "seeds": "secret",
+      "submission_sha256": "a2a2c30a697b9b570cfd996e2e2f36cecec1c8692b643d893524c07cbceb842f",
+      "source": "https://api.yukon.org/api/challenges field currentBestScore",
+      "retrieved_at": "2026-12-24T19:55:21Z",
+      "evidence": "CLAIMED_ONLY"
+    },
+    {
+      "name": "public-seed baseline (starter submission)",
+      "score": 942923028,
+      "unit": "ns",
+      "seeds": "public",
+      "submission_sha256": "bbdd9e8475ff25c6d01caefef7e9832ac751eded2fdc65bdd6a538b7d0a35a33",
+      "source": "BASELINE.json at the pinned commit",
+      "retrieved_at": "2026-12-24",
+      "evidence": "CLAIMED_ONLY"
+    }
+  ],
+  "api_snapshot": {
+    "retrieved_at": "2026-12-24T19:55:21Z",
+    "source_ref": "4324f3d69b5fc155594e0782e3b9340a6e58491a",
+    "status": "open",
+    "closes_at": "2026-12-25T01:00:00.000Z"
+  },
+  "unverified": [
+    "No Lean proof was checked and no simulation was run while building this pack: Lean is not on the build host's PATH.",
+    "The wrapper has only been run against a fake harness, never against the real upstream one.",
+    "The public-seed score of the submission at the pinned commit is unknown, so the ProblemSpec has no baseline_metric.",
+    "Running upstream's Docker-based grader inside a Firecracker Witness guest has not been tried."
+  ],
+  "human_submission_gate": "External submissions (yukon submit or PRs against Layr-Labs/consensus-fast-public) are forbidden inside SwarmLab and require explicit human approval."
+}

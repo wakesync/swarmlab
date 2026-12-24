@@ -1,0 +1,12 @@
+{
+  "file_sha256": {
+    "README.md": "135618f06a2155a6bd28c4895cb7ec0f8b6eaba5757aeb7af56c8c99a253f87f",
+    "manifest.json": "fd051734068d27d2caab31b2f3658a8e886e6162ea6f647d0f34edb6b344e085",
+    "verify_wrapper.py": "ea26e9ccafe63f84b86ad7d7e489efafde0e7719d48c916b46ddec94ac4ac17c"
+  },
+  "kind": "swarmlab.yukon_consensus_fast_lock.v1",
+  "pack_id": "yukon-consensus-fast",
+  "pack_version": 1,
+  "pinned_base_sha": "4324f3d69b5fc155594e0782e3b9340a6e58491a",
+  "spec_sha256": "ea7671e40b7b8c40a2a6c8dc96d6a8fc9e6186f07abe79878e754724636a086a"
+}
