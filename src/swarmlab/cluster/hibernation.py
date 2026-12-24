@@ -97,6 +97,8 @@ _MAX_CACHED_HINTS = 128
 _MAX_OUTBOX_EVENTS = 4096
 _BACKLOG_WINDOW_MS = 10_000
 _WAIT_SLICE_S = 0.05
+# Pause between tries to reserve host resources for one queued wake.
+_THAW_RETRY_S = 0.05
 # Wire codes that tell a busy session (resend the same request) from a fenced epoch (do not).
 SESSION_BUSY = "session_busy"
 STALE_EPOCH = "stale_epoch"
@@ -246,6 +248,8 @@ class _Session[V]:
     delete_reason: str = "delete"
     job_queued: bool = False
     thaw_failures: int = 0
+    # Real monotonic time before which a wake refused by the host is not tried again.
+    thaw_retry_at: float = 0.0
     wake_seq: int | None = None
     capture_ms: int = 0
     # Sleeping checkpoint, and the consumed one whose mapping may still back the live VM.
@@ -785,6 +789,11 @@ class HibernationController[V]:
         held, s.host, s.vm = s.host, "none", None
         if held == "attached":
             self.host.release(s.sid)
+            # Room opened up, so wakes the host refused may try again at once.
+            with self._lock:
+                for other in self._sessions.values():
+                    other.thaw_retry_at = 0.0
+                self._changed.notify_all()
         elif held == "reserved":
             self.host.cancel(s.sid)
 
@@ -970,9 +979,12 @@ class HibernationController[V]:
         with self._lock:
             queued = self._queued_wakes(self._now())
             free = self._free_slots()
-            for s in queued[:free]:
+            # A cooling wake keeps its place, so a younger one cannot starve it.
+            now = time.monotonic()
+            ready = [s for s in queued[:free] if now >= s.thaw_retry_at]
+            for s in ready:
                 self._submit(s, self._thaw)
-            if len(queued) > free:
+            if len(queued) > len(ready):
                 self._kick.set()
 
     def _expire(self, s: _Session[V]) -> bool:
@@ -1151,10 +1163,10 @@ class HibernationController[V]:
         # queued and the session never leaves its sleeping state.
         try:
             self.host.reserve(s.sid, template)
-        except HibernationRejected:
-            return False
         except Exception as exc:
-            logger.warning("thaw reservation failed: %s", type(exc).__name__)
+            if not isinstance(exc, HibernationRejected):
+                logger.warning("thaw reservation failed: %s", type(exc).__name__)
+            self._defer_thaw(s)
             return False
         s.host = "reserved"
         with self._lock:
@@ -1171,6 +1183,7 @@ class HibernationController[V]:
             thawing = self._rec(s).state == HibernationState.THAWING
         if not thawing:
             self._drop_host(s)
+            self._defer_thaw(s)
             return False
 
         restored: RestoredCheckpoint | None = None
@@ -1215,6 +1228,11 @@ class HibernationController[V]:
             s.thaw_failures = 0
             self._state = record_rtt_sample(self._state, s.capture_ms + max(0, now - started))
         return True
+
+    def _defer_thaw(self, s: _Session[V]) -> None:
+        """Pace the next try. Finishing this job wakes ``begin_op``, which would retry at once."""
+        with self._lock:
+            s.thaw_retry_at = time.monotonic() + _THAW_RETRY_S
 
     def _fail_thaw(
         self,

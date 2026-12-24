@@ -18,6 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from swarmlab.cluster import hibernation as hib
 from swarmlab.cluster import worker_daemon as wd
 from swarmlab.cluster.hibernation import (
     GuestReadiness,
@@ -910,6 +911,83 @@ def test_wake_waits_quietly_while_a_verify_holds_the_slot(
     rig.verify_gate.set()
     held.join(10)
     assert rig.exec(sid, "one").body["stdout"] == "one"
+
+
+def _reject_reservations(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, rejecting: Callable[[int], bool]
+) -> list[float]:
+    """Refuse host resources while ``rejecting(attempt)``. Returns the time of each attempt."""
+    attempts: list[float] = []
+    reserve = rig.daemon._reserve_resources
+
+    def fake(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        attempts.append(time.monotonic())
+        if rejecting(len(attempts)):
+            raise wd._HTTPError(429, "insufficient host memory")
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(rig.daemon, "_reserve_resources", fake)
+    return attempts
+
+
+def test_refused_thaw_reservations_are_paced(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig()
+    sid = rig.create()
+    rig.exec(sid, "one")
+    rig.hibernate(sid)
+    # The slot is free, but memory or ramdisk is not.
+    rejecting = True
+    attempts = _reject_reservations(rig, monkeypatch, lambda _n: rejecting)
+    refused = rig.exec(sid, "two")
+    assert refused.status == 429 and refused.retry_after == "1"
+    assert rig.ctl.wait_idle()
+    assert 2 <= len(attempts) <= 10
+    assert rig.state(sid) == S.HIBERNATED_RAM
+
+    rejecting = False
+    assert rig.exec(sid, "two").body["stdout"] == "one,two"
+
+
+def test_wake_is_fast_after_a_brief_refusal(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig(config=replace(CONFIG, wake_wait_s=10.0))
+    sid = rig.create()
+    rig.exec(sid, "one")
+    rig.hibernate(sid)
+    attempts = _reject_reservations(rig, monkeypatch, lambda n: n <= 2)
+    started = time.monotonic()
+    assert rig.exec(sid, "two").body["stdout"] == "one,two"
+    assert len(attempts) == 3
+    assert time.monotonic() - started < 2
+
+
+def test_a_released_session_ends_the_thaw_cooldown(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the release can end a cooldown this long.
+    monkeypatch.setattr(hib, "_THAW_RETRY_S", 60.0)
+    rig = make_rig(slots=2, config=replace(CONFIG, wake_wait_s=10.0))
+    a, b = rig.create(), rig.create()
+    rig.exec(a, "one")
+    rig.hibernate(a)
+    rejecting = True
+    attempts = _reject_reservations(rig, monkeypatch, lambda _n: rejecting)
+    replies: list[Reply] = []
+    waiter = threading.Thread(target=lambda: replies.append(rig.exec(a, "two")))
+    waiter.start()
+    deadline = time.monotonic() + 5
+    while not attempts:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert rig.ctl.wait_idle()
+    rejecting = False
+    assert rig.call("DELETE", f"/v1/sessions/{b}").status == 200
+    waiter.join(5)
+    assert not waiter.is_alive()
+    assert replies[0].body["stdout"] == "one,two" and len(attempts) == 2
 
 
 def test_thaw_retries_only_before_resume(make_rig: MakeRig) -> None:
