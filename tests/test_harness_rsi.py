@@ -674,6 +674,90 @@ def test_promotion_needs_durable_evidence_first(
     assert _tree(tmp_path) == before
 
 
+def _fail_live_write(
+    archive: RSIArchive, monkeypatch: pytest.MonkeyPatch, check: Callable[[], None]
+) -> None:
+    """Fail a promotion at its live policy write, after the archive line is durable."""
+    real = os.replace
+    failed: list[Path] = []
+
+    def fail(src: Path, dst: Path) -> None:
+        if dst == archive.live_policy_out and not failed:
+            assert [r.name for r in archive.records()][-1:] == ["profile"]
+            check()
+            failed.append(dst)
+            raise OSError("disk")
+        real(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="disk") as caught:
+            archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert failed and not getattr(caught.value, "__notes__", [])
+
+
+def test_failed_promotion_leaves_an_absent_archive_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _archive(tmp_path, live_policy_out=tmp_path / "live.json")
+    before = _tree(tmp_path)
+    assert not archive.archive_path.exists()
+    _fail_live_write(archive, monkeypatch, lambda: None)
+    assert not archive.archive_path.exists()
+    assert _tree(tmp_path) == before
+    archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert [r.promoted for r in archive.records()] == [True]
+
+
+@pytest.mark.parametrize(
+    "tail", [b"", b'{"partial": 1', b"\xff\x00" * 4096], ids=["clean", "torn", "torn-binary"]
+)
+@pytest.mark.parametrize("earlier", [False, True])
+def test_failed_promotion_restores_a_torn_archive_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool, tail: bytes
+) -> None:
+    archive = _archive(tmp_path, live_policy_out=tmp_path / "live.json")
+    if earlier:
+        archive.append(_record(name="earlier"))
+    with archive.archive_path.open("ab") as handle:
+        handle.write(tail)
+    raw = archive.archive_path.read_bytes()
+    before = _tree(tmp_path)
+
+    def tail_was_dropped() -> None:
+        assert not tail or tail not in archive.archive_path.read_bytes()
+
+    _fail_live_write(archive, monkeypatch, tail_was_dropped)
+    assert archive.archive_path.read_bytes() == raw
+    assert _tree(tmp_path) == before
+    archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert len(archive.records()) == 1 + earlier
+
+
+@pytest.mark.parametrize("damage", ["symlink", "short"])
+def test_archive_that_cannot_be_restored_keeps_the_pending_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    archive = _seeded_archive(tmp_path)
+    target = tmp_path / "target"
+    target.write_bytes(b"untouched")
+
+    def broken_append(_record: RSIGenerationRecord) -> None:
+        archive.archive_path.unlink()
+        if damage == "symlink":
+            archive.archive_path.symlink_to(target)
+        else:
+            archive.archive_path.write_bytes(b"short")
+        raise OSError("disk")
+
+    monkeypatch.setattr(archive, "append", broken_append)
+    with pytest.raises(OSError, match="disk") as caught:
+        archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert "rollback is incomplete" in caught.value.__notes__[0]
+    assert archive.pending_path.exists() and target.read_bytes() == b"untouched"
+    assert archive.load_incumbent() == DEFAULT_HARNESS_POLICY
+
+
 @pytest.mark.parametrize("crash_at", ["append", "incumbent.json", "policy.json", "clear"])
 def test_restart_finishes_a_promotion_cut_off_by_a_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_at: str

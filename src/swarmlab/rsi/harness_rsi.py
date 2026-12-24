@@ -716,11 +716,15 @@ class RSIArchive:
     def load_incumbent(self) -> HarnessPolicy:
         return load_harness_policy(self.incumbent_path)
 
-    def _complete(self) -> bytes:
+    def _raw(self) -> bytes | None:
+        """The exact archive bytes. ``None`` means that the archive is absent."""
         try:
-            raw = read_regular_file(self.archive_path, max_bytes=_MAX_ARCHIVE_BYTES)
+            return read_regular_file(self.archive_path, max_bytes=_MAX_ARCHIVE_BYTES)
         except FileNotFoundError:
-            return b""
+            return None
+
+    def _complete(self) -> bytes:
+        raw = self._raw() or b""
         # A crash can leave a last line without a newline. It was never acknowledged.
         return raw[: raw.rfind(b"\n") + 1]
 
@@ -804,7 +808,7 @@ class RSIArchive:
         policies = snapshot_files(
             path for policy in self._policy_paths() for path in (policy, _backup(policy))
         )
-        archive_size = len(self._complete())
+        archive_raw = self._raw()
         try:
             pending = _PendingPromotion(record=record, live_policy_out=self._live_name())
             write_file_atomic(self.pending_path, _json_line(pending).encode())
@@ -812,7 +816,7 @@ class RSIArchive:
         except BaseException as exc:
             try:
                 restore_files(policies)
-                self._truncate_archive(archive_size)
+                self._restore_archive(archive_raw)
                 self._clear_pending()
             except (OSError, ValueError) as failed:
                 exc.add_note(f"rollback is incomplete, the next start will finish: {failed}")
@@ -853,11 +857,23 @@ class RSIArchive:
         self.pending_path.unlink(missing_ok=True)
         fsync_dir(self.state_dir)
 
-    def _truncate_archive(self, size: int) -> None:
-        """Drop a line whose promotion failed."""
+    def _restore_archive(self, original: bytes | None) -> None:
+        """Put the archive back to its bytes from before a failed promotion.
+
+        Complete lines are never rewritten. Only what follows them can differ: the
+        failed promotion's line, or a torn last line that the append dropped.
+        """
         refuse_symlinks(self.archive_path)
-        if not self.archive_path.exists():
+        if original is None:
+            self.archive_path.unlink(missing_ok=True)
+            fsync_dir(self.state_dir)
             return
+        clean = original.rfind(b"\n") + 1
         with self.archive_path.open("r+b") as handle:
-            handle.truncate(min(size, handle.seek(0, os.SEEK_END)))
+            if handle.seek(0, os.SEEK_END) < clean:
+                raise ValueError(f"archive lost complete lines: {self.archive_path}")
+            handle.truncate(clean)
+            handle.seek(clean)
+            handle.write(original[clean:])
+            handle.flush()
             os.fsync(handle.fileno())
