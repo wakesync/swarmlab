@@ -843,16 +843,35 @@ def test_bad_messages_do_not_hide_other_gaps(tmp_path: Path, messages: object) -
     assert ("router_events", "request without router event") in found
 
 
-@pytest.mark.parametrize(
-    "turn",
-    [
-        dict(role="assistant", content="   ", reasoning_content="r"),
-        dict(role="assistant", content="", reasoning_content="r"),
-        dict(role="assistant", content=None, reasoning_content="r"),
-        dict(role="assistant", content="", reasoning_content="r", tool_calls=[]),
-        dict(role="assistant", content="", reasoning_content="r", tool_calls=[{"id": "only"}]),
-    ],
-)
+EMPTY_TURNS: list[d.Row] = [
+    dict(role="assistant", content="   ", reasoning_content="r"),
+    dict(role="assistant", content="", reasoning_content="r"),
+    dict(role="assistant", content=None, reasoning_content="r"),
+    dict(role="assistant", content="", reasoning_content="r", tool_calls=[]),
+    dict(role="assistant", content="", reasoning_content="r", tool_calls=[{"id": "only"}]),
+    dict(
+        role="assistant",
+        content=None,
+        reasoning_content="r",
+        tool_calls=[{"function": dict[str, object]()}],
+    ),
+    dict(
+        role="assistant",
+        content=None,
+        reasoning_content="r",
+        tool_calls=[{"type": "function", "function": None}],
+    ),
+    dict(role="assistant", content=None, reasoning_content="r", tool_calls=[{"name": "   "}]),
+    dict(
+        role="assistant",
+        content=None,
+        reasoning_content="r",
+        tool_calls=[{"type": "function", "function": {"name": "   "}}],
+    ),
+]
+
+
+@pytest.mark.parametrize("turn", EMPTY_TURNS)
 def test_empty_assistant_turns_are_refused(tmp_path: Path, turn: d.Row) -> None:
     for arm in ("openfrontier", "sft_train"):
         rows = attested(pack_corpus())

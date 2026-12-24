@@ -405,19 +405,23 @@ def _answer(m: Row) -> str:
 
 
 def _tool_calls(m: Row) -> list[object]:
-    """Return normalized non-empty tool calls on an assistant turn."""
+    """Return normalized non-empty tool calls with a concrete call name."""
     found: object = m.get("tool_calls")
     if not isinstance(found, list) or not found:
         return []
     calls: list[object] = []
     for call in cast(list[object], found):
         # Call IDs differ between copies of one call.
-        if isinstance(call, dict):
-            normalized = {k: v for k, v in cast(Row, call).items() if k != "id"}
-            if normalized:
-                calls.append(normalized)
-        elif _concrete(call):
-            calls.append(call)
+        if not isinstance(call, dict):
+            continue
+        raw = cast(Row, call)
+        if "function" in raw:
+            fn = raw.get("function")
+            if not isinstance(fn, dict) or not _concrete(cast(Row, fn).get("name")):
+                continue
+        elif not _concrete(raw.get("name")):
+            continue
+        calls.append({k: v for k, v in raw.items() if k != "id"})
     return calls
 
 
