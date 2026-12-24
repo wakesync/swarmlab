@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Outer harness RSI loop: propose, evaluate, gate and promote ``HarnessPolicy`` changes.
 
-Each generation measures the incumbent again on the train tasks, asks a proposer
-tier for candidates, measures them on the same tasks and gates the paired deltas.
+Each generation asks a proposer tier for candidates, measures them interleaved with
+the incumbent on the same train tasks and gates the paired deltas.
 Only the best passing candidate reaches the sealed held-out evaluator. See
 docs/HARNESS_RSI.md.
 
@@ -54,12 +54,12 @@ from swarmlab.contracts.harness_policy import (
     refuse_symlinks,
     write_file_atomic,
 )
-from swarmlab.rlvr.distill import classify_data_rights
+from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights
 from swarmlab.rsi.harness_rsi import (
     CPU_PACK,
     TICKET_PACK,
     HoldoutGateResult,
-    PairedGateResult,
+    RightsClass,
     RSIArchive,
     RSIGateConfig,
     RSIGenerationRecord,
@@ -68,6 +68,7 @@ from swarmlab.rsi.harness_rsi import (
     build_proposer_messages,
     evaluate_holdout_gate,
     evaluate_train_gate,
+    merge_rights,
     parse_candidate_proposals,
     score_observation,
 )
@@ -85,6 +86,10 @@ CODE_BLOCK = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.
 
 class RouterError(RuntimeError):
     """The router call failed. The episode is unmeasured, not wrong."""
+
+
+class VerifierError(RuntimeError):
+    """The verifier itself failed. The episode is unmeasured, not wrong."""
 
 
 class BudgetExhausted(RuntimeError):
@@ -378,6 +383,8 @@ class PackTasks:
                 result = cpu_pack.verify_candidate(
                     root, source, reps=CPU_REPS, paired=True, expected_task_id=task_id
                 )
+            if result.infra_error is not None:
+                raise VerifierError(f"verifier failed: {result.infra_error}")
             if result.verdict == "pass" and result.speedup is not None:
                 if result.improved:
                     return Grade(True, f"accepted, speedup {result.speedup:.3f}x", result.speedup)
@@ -416,16 +423,19 @@ class PackTasks:
 
         def grade(source: str) -> Grade:
             with self._lanes.lane():
-                failures = ticket_pack.visible_failures(
+                result = ticket_pack.verify_visible_cases(
                     task_id, source, allow_held_out=allow_held_out
                 )
-                if failures:
-                    suites = ", ".join(sorted({str(f["suite"]) for f in failures}))
-                    return Grade(False, f"visible {suites} cases failed", None, failures)
-                passed = ticket_pack.verify_ticket_patch(
-                    task_id, unified(filename, base, source), allow_held_out=allow_held_out
-                )
-            if passed:
+                if result.passed:
+                    result = ticket_pack.verify_ticket_patch(
+                        task_id, unified(filename, base, source), allow_held_out=allow_held_out
+                    )
+            if result.infra_error is not None:
+                raise VerifierError(f"verifier failed: {result.infra_error}")
+            if result.failures:
+                suites = ", ".join(sorted({str(f["suite"]) for f in result.failures}))
+                return Grade(False, f"visible {suites} cases failed", None, result.failures)
+            if result.passed:
                 return Grade(True, "accepted")
             return Grade(False, "visible cases passed, but hidden edge cases failed")
 
@@ -557,6 +567,7 @@ def merge_provenance(metas: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
         and len(models) == 1
         and all(m.get("provider_model_verified") is True for m in known)
     )
+    merged: RightsClass
     if "closed_frontier_quarantined" in rights:
         merged = "closed_frontier_quarantined"
     elif verified and rights == {"open_weight_oss"}:
@@ -572,6 +583,18 @@ def merge_provenance(metas: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
     }
 
 
+def proposer_provenance(meta: dict[str, Any] | None) -> tuple[str, RightsClass]:
+    """Model name and rights of one proposer reply. Model names count as evidence too."""
+    provenance = merge_provenance([meta])
+    lane = classify_data_rights(provenance)
+    rights: RightsClass = "unverified_quarantined"
+    if lane == DataRightsLane.RED:
+        rights = "closed_frontier_quarantined"
+    elif lane == DataRightsLane.GREEN:
+        rights = "open_weight_oss"
+    return str(provenance["provider_model"])[:200], rights
+
+
 def run_episode(
     task: Task,
     policy: HarnessPolicy,
@@ -582,9 +605,14 @@ def run_episode(
     eval_tier: str,
     escalate_tier: str,
     config: RSIGateConfig,
+    policy_rights: RightsClass = "unverified_quarantined",
     stopping: Callable[[], bool] = lambda: False,
 ) -> EpisodeResult:
-    """Run one multi-turn episode with every policy lever applied."""
+    """Run one multi-turn episode with every policy lever applied.
+
+    The policy text is part of the exported prompt, so ``policy_rights`` limits the
+    rights of the row.
+    """
     started = time.monotonic()
     episode_id = f"hrsi-{uuid.uuid4().hex}"
     messages = opening_messages(task, policy)
@@ -637,7 +665,11 @@ def run_episode(
         trace.append(traced)
 
         code = extract_code(reply.content)
-        grade = task.grade(code) if code else Grade(False, "no ```python block found")
+        try:
+            grade = task.grade(code) if code else Grade(False, "no ```python block found")
+        except VerifierError as exc:
+            best, error = None, str(exc)
+            break
         if grade.passed and code:
             accepted += 1
             if best is None or grade.value > best[1].value:
@@ -666,7 +698,10 @@ def run_episode(
 
     if best is not None and accepted > 1:
         # The best of several noisy timings is biased upward. Measure the winner again.
-        best = (best[0], task.grade(best[0]))
+        try:
+            best = (best[0], task.grade(best[0]))
+        except VerifierError as exc:
+            best, error = None, str(exc)
     passed = best is not None and best[1].passed
     speedup = best[1].speedup if best else None
     observation = TaskObservation(
@@ -685,6 +720,8 @@ def run_episode(
             task.pack, passed=passed, speedup=speedup, turns=turns, cost_usd=cost, config=config
         ),
     )
+    provenance = merge_provenance(metas)
+    solver_rights: RightsClass = provenance["rights_class"]
     row: dict[str, Any] = {
         "episode_id": episode_id,
         "attempt_id": episode_id,
@@ -706,7 +743,11 @@ def run_episode(
         "diff": unified(task.filename, task.base, best[0]) if best else "",
         "messages": trace,
         "swarmlab_meta": metas,
-        **merge_provenance(metas),
+        **provenance,
+        "solver_rights_class": solver_rights,
+        "harness_policy_rights_class": policy_rights,
+        # Corpus tools classify a row by this field again, so it must cover the policy text.
+        "rights_class": merge_rights([solver_rights, policy_rights]),
     }
     row["data_rights_lane"] = classify_data_rights(row).value
     return EpisodeResult(observation, row)
@@ -729,6 +770,13 @@ class LoopSettings:
     unsandboxed_reason: str = ""
 
 
+@dataclass(frozen=True)
+class Proposer:
+    tier: str
+    model: str
+    rights: RightsClass
+
+
 class HarnessRSILoop:
     def __init__(
         self,
@@ -745,6 +793,8 @@ class HarnessRSILoop:
         self.stopping = False
         self._secret = secret
         self._lock = threading.Lock()
+        self._rights: dict[str, RightsClass] = {}
+        self._evidence: list[TaskObservation] = []
         self._episodes_path = archive.state_dir / "episodes.jsonl"
         self._status_path = archive.state_dir / "status.json"
         self._status: dict[str, Any] = {
@@ -792,6 +842,7 @@ class HarnessRSILoop:
                     eval_tier=self.settings.eval_tier,
                     escalate_tier=self.settings.escalate_tier,
                     config=self.archive.config,
+                    policy_rights=self._rights.get(policy.policy_id, "unverified_quarantined"),
                     stopping=lambda: self.stopping,
                 )
         except (BudgetExhausted, Stopping):
@@ -881,7 +932,7 @@ class HarnessRSILoop:
 
     def propose(
         self, generation: int, incumbent: HarnessPolicy, observations: Sequence[TaskObservation]
-    ) -> tuple[str, list[tuple[str, HarnessPolicy]]]:
+    ) -> tuple[Proposer, list[tuple[str, HarnessPolicy]]]:
         """Ask the tiers in rotation until one returns a usable new candidate."""
         messages = build_proposer_messages(
             incumbent, self.archive.records(), observations, self.settings.candidates
@@ -906,8 +957,19 @@ class HarnessRSILoop:
                 reply.content, incumbent, seen, max_candidates=self.settings.candidates
             )
             if found:
-                return tier, found
-        return "", []
+                return Proposer(tier, *proposer_provenance(reply.meta)), found
+        return Proposer("", "unknown", "unverified_quarantined"), []
+
+    def _proposer_evidence(self, incumbent: HarnessPolicy) -> list[TaskObservation]:
+        """Train results of the incumbent for the proposer. They never reach a gate."""
+        known = self._evidence
+        if (
+            not known
+            or known[0].policy_id != incumbent.policy_id
+            or any(obs.error for obs in known)
+        ):
+            (self._evidence,) = self.evaluate_train([incumbent])
+        return self._evidence
 
     def run_generation(self, generation: int) -> bool:
         """Run one generation. Returns False when it produced no candidate to test."""
@@ -915,15 +977,20 @@ class HarnessRSILoop:
         self.update_status(
             phase="incumbent", generation=generation, incumbent_policy_id=incumbent.policy_id
         )
-        # Never reuse old incumbent scores: the promoted one was selected for being high.
-        (baseline,) = self.evaluate_train([incumbent])
+        self._rights = {incumbent.policy_id: self.archive.policy_rights(incumbent)}
+        evidence = self._proposer_evidence(incumbent)
         self.update_status(phase="proposing")
-        proposer, candidates = self.propose(generation, incumbent, baseline)
+        proposer, candidates = self.propose(generation, incumbent, evidence)
         if not candidates:
             self.update_status(phase="no_candidates")
             return False
         self.update_status(phase="candidates", candidates=[p.policy_id for _, p in candidates])
-        arms = self.evaluate_train([policy for _, policy in candidates])
+        rights = self.archive.proposal_rights(incumbent, proposer.rights)
+        self._rights |= {policy.policy_id: rights for _, policy in candidates}
+        # Measure the incumbent again, interleaved with the candidates: an outage then hits
+        # every arm, and no gate reads scores that were seen or selected before.
+        baseline, *arms = self.evaluate_train([incumbent, *(policy for _, policy in candidates)])
+        self._evidence = baseline
         # Bonferroni: several candidates share one incumbent sample.
         config = self.archive.config.model_copy(
             update={"alpha": self.archive.config.alpha / len(candidates)}
@@ -936,28 +1003,34 @@ class HarnessRSILoop:
             if index == chosen:
                 self.update_status(phase="holdout")
                 holdout = self.sealed_holdout(incumbent, policy)
-            promoted = index == chosen and self._promote(policy, gate, holdout)
-            self.archive.append(
-                RSIGenerationRecord(
-                    generation=generation,
-                    name=name,
-                    proposer=proposer,
-                    incumbent_policy_id=incumbent.policy_id,
-                    candidate_policy_id=policy.policy_id,
-                    candidate_policy=policy,
-                    train_gate=gate,
-                    holdout_gate=holdout,
-                    promoted=promoted,
-                    created_at=datetime.now(UTC).isoformat(),
-                )
+            record = RSIGenerationRecord(
+                generation=generation,
+                name=name,
+                proposer=proposer.tier,
+                proposer_model=proposer.model,
+                proposer_rights_class=proposer.rights,
+                policy_rights_class=self._rights[policy.policy_id],
+                incumbent_policy_id=incumbent.policy_id,
+                candidate_policy_id=policy.policy_id,
+                candidate_policy=policy,
+                train_gate=gate,
+                holdout_gate=holdout,
+                created_at=datetime.now(UTC).isoformat(),
             )
+            if index != chosen or record.holdout_verdict == "FAIL":
+                self.archive.append(record)
+                continue
+            # Writes the archive record itself, before it changes any policy.
+            self.archive.promote_incumbent(record)
+            with self._lock:
+                self._status["promotions"] += 1
         self.update_status(
             phase="idle",
             candidates=[],
             incumbent_policy_id=self.archive.load_incumbent().policy_id,
             last_generation={
                 "generation": generation,
-                "proposer": proposer,
+                "proposer": proposer.tier,
                 "train_verdicts": {
                     policy.policy_id: gate.verdict
                     for (_, policy), gate in zip(candidates, gates, strict=True)
@@ -965,16 +1038,6 @@ class HarnessRSILoop:
                 "holdout_policy_id": None if chosen is None else candidates[chosen][1].policy_id,
             },
         )
-        return True
-
-    def _promote(
-        self, policy: HarnessPolicy, gate: PairedGateResult, holdout: HoldoutGateResult | None
-    ) -> bool:
-        if holdout is not None and holdout.verdict != "PASS":
-            return False
-        self.archive.promote_incumbent(policy, train_gate=gate, holdout_gate=holdout)
-        with self._lock:
-            self._status["promotions"] += 1
         return True
 
     def run(self, generations: int | None, *, idle_s: float = 60.0) -> str:

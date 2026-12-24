@@ -3,7 +3,8 @@
 A :class:`HarnessPolicy` never contains task text, credentials or verifier
 settings. Files are read and written fail-closed: symlinks, FIFOs, oversized
 files, duplicate JSON keys and non-finite constants are refused, and every
-replacement first makes the previous bytes durable in ``<name>.bak``.
+replacement first makes the previous bytes durable in ``<name>.bak``. A failed
+replacement puts back both the file and its ``.bak``.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Final, Literal, Self, cast
 
@@ -23,12 +25,15 @@ __all__ = [
     "DEFAULT_HARNESS_POLICY",
     "MAX_POLICY_BYTES",
     "HarnessPolicy",
+    "fsync_dir",
     "harness_policy_guidance",
     "load_harness_policy",
     "loads_strict_json",
     "read_regular_file",
     "refuse_symlinks",
+    "restore_files",
     "save_harness_policy_atomic",
+    "snapshot_files",
     "write_file_atomic",
 ]
 
@@ -176,7 +181,8 @@ def read_regular_file(path: Path, *, max_bytes: int) -> bytes:
         os.close(fd)
 
 
-def _fsync_dir(directory: Path) -> None:
+def fsync_dir(directory: Path) -> None:
+    """Make renames, creations and removals in ``directory`` durable."""
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(directory, flags)
     try:
@@ -202,7 +208,40 @@ def write_file_atomic(path: Path, data: bytes) -> None:
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-    _fsync_dir(path.parent)
+    fsync_dir(path.parent)
+
+
+def snapshot_files(paths: Iterable[Path]) -> dict[Path, bytes | None]:
+    """Read the exact bytes of each policy file. ``None`` means that it is absent."""
+    out: dict[Path, bytes | None] = {}
+    for path in paths:
+        try:
+            out[path] = read_regular_file(path, max_bytes=MAX_POLICY_BYTES)
+        except FileNotFoundError:
+            out[path] = None
+    return out
+
+
+def restore_files(snapshot: Mapping[Path, bytes | None]) -> None:
+    """Put every file back to its snapshot bytes, or remove it when it was absent.
+
+    Tries every file before it raises the first error, so one bad path cannot
+    keep the others from being restored.
+    """
+    failure: Exception | None = None
+    for path, data in snapshot.items():
+        try:
+            if snapshot_files([path])[path] == data:
+                continue
+            if data is None:
+                path.unlink()
+                fsync_dir(path.parent)
+            else:
+                write_file_atomic(path, data)
+        except (OSError, ValueError) as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def load_harness_policy(path: Path | str) -> HarnessPolicy:
@@ -227,19 +266,24 @@ def save_harness_policy_atomic(path: Path | str, policy: HarnessPolicy) -> Path 
 
     The previous bytes are durable in ``<name>.bak`` before the replacement
     starts. Saving identical bytes is a no-op, so it never overwrites the
-    rollback snapshot with the current policy.
+    rollback snapshot with the current policy. On any failure, also after the
+    replacement itself, both files get their previous bytes back.
     """
     file_path = Path(path)
     data = (json.dumps(policy.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode()
-    try:
-        previous = read_regular_file(file_path, max_bytes=MAX_POLICY_BYTES)
-    except FileNotFoundError:
-        previous = None
+    backup = file_path.with_name(file_path.name + ".bak")
+    before = snapshot_files([file_path, backup])
+    previous = before[file_path]
     if previous == data:
         return None
-    backup: Path | None = None
-    if previous is not None:
-        backup = file_path.with_name(file_path.name + ".bak")
-        write_file_atomic(backup, previous)
-    write_file_atomic(file_path, data)
-    return backup
+    try:
+        if previous is not None:
+            write_file_atomic(backup, previous)
+        write_file_atomic(file_path, data)
+    except BaseException as exc:
+        try:
+            restore_files(before)
+        except (OSError, ValueError) as failed:
+            exc.add_note(f"restoring the previous policy also failed: {failed}")
+        raise
+    return None if previous is None else backup

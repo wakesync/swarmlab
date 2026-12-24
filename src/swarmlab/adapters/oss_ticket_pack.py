@@ -12,6 +12,7 @@ import secrets
 import socket
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -19,6 +20,33 @@ from typing import cast
 PACK = Path(__file__).resolve().parents[3] / "problems/oss-ticket-pack-v1"
 TRAIN = ("query", "release", "settings", "backoff", "records", "patcher", "routes", "chunks")
 HELD_OUT = ("ledger", "window", "calendar_run", "pointer")
+
+
+@dataclass(frozen=True)
+class TicketResult:
+    """One verifier result. It is true only for an accepted submission.
+
+    ``infra_error`` is set when the verifier itself failed. The submission is then
+    unmeasured, not wrong.
+    """
+
+    passed: bool
+    failures: tuple[dict[str, object], ...] = ()
+    infra_error: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.passed
+
+
+class _InfraError(RuntimeError):
+    """The pinned pack no longer behaves as pinned, so no submission can be judged."""
+
+
+_FAILURES = (OSError, ValueError, RecursionError, subprocess.SubprocessError, _InfraError)
+
+
+def _infra(exc: Exception) -> TicketResult:
+    return TicketResult(False, infra_error=f"{type(exc).__name__}: {exc}"[:500])
 
 
 def _git(repo: Path, *args: str, patch: bytes = b"") -> bytes:
@@ -166,64 +194,105 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
             if len(pair) != 2:
                 return False
             actual = pair[0]
-        return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(
-            case["expected"], sort_keys=True, allow_nan=False
-        )
+        expected = json.dumps(case["expected"], sort_keys=True, allow_nan=False)
+        try:
+            return json.dumps(actual, sort_keys=True, allow_nan=False) == expected
+        except (ValueError, RecursionError):
+            return False
 
 
-def visible_failures(
-    ticket_id: str, source: str, *, allow_held_out: bool = False
-) -> tuple[dict[str, object], ...]:
-    """Failing public and regression cases, which the worker checkout already shows.
+def _require_working_baseline(
+    ticket_id: str, files: dict[str, bytes], cases: dict[str, list[dict[str, object]]]
+) -> None:
+    """Raise unless the pinned base passes its public cases.
 
-    Never reports the hidden suite. This executes code, not a sandbox.
+    A crashed child looks the same for a broken host and a broken submission. Only
+    a baseline that still works puts the blame on the submission.
     """
-    _check_ticket(ticket_id, allow_held_out)
-    cases = json.loads(_load(ticket_id)["cases.json"])
     with TemporaryDirectory() as tmp:
         repo = Path(tmp)
-        (repo / f"{ticket_id}.py").write_text(source, encoding="utf-8")
-        return tuple(
-            {"suite": suite, "inputs": case["inputs"], "expected": case["expected"]}
-            for suite in ("public", "regression")
-            for case in cases[suite]
-            if not _matches(repo, ticket_id, case)
-        )
+        (repo / f"{ticket_id}.py").write_bytes(files[f"{ticket_id}.py.txt"])
+        if not cases["public"] or not all(_matches(repo, ticket_id, c) for c in cases["public"]):
+            raise _InfraError("the pinned baseline fails its public cases")
 
 
-def verify_ticket_patch(ticket_id: str, patch_diff: str, *, allow_held_out: bool = False) -> bool:
+def verify_visible_cases(
+    ticket_id: str, source: str, *, allow_held_out: bool = False
+) -> TicketResult:
+    """Grade the public and regression cases, which the worker checkout already shows.
+
+    ``failures`` lists the failing cases. Never reports the hidden suite. This
+    executes code, not a sandbox.
+    """
+    _check_ticket(ticket_id, allow_held_out)
+    try:
+        data = source.encode("utf-8")
+    except UnicodeEncodeError:
+        return TicketResult(False)
+    try:
+        files = _load(ticket_id)
+        cases = json.loads(files["cases.json"])
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / f"{ticket_id}.py").write_bytes(data)
+            failures: tuple[dict[str, object], ...] = tuple(
+                {"suite": suite, "inputs": case["inputs"], "expected": case["expected"]}
+                for suite in ("public", "regression")
+                for case in cases[suite]
+                if not _matches(repo, ticket_id, case)
+            )
+        if failures:
+            _require_working_baseline(ticket_id, files, cases)
+        return TicketResult(not failures, failures)
+    except _FAILURES as exc:
+        return _infra(exc)
+
+
+def verify_ticket_patch(
+    ticket_id: str, patch_diff: str, *, allow_held_out: bool = False
+) -> TicketResult:
     """Grade a unified diff in a fresh repo. This executes code, not a sandbox."""
     _check_ticket(ticket_id, allow_held_out)
+    rejected = TicketResult(False)
     try:
         files = _load(ticket_id)
         cases = json.loads(files["cases.json"])
         with TemporaryDirectory() as tmp:
             repo = _checkout(ticket_id, Path(tmp) / "repo", files)
-            if not cases["public"] or not all(
-                _matches(repo, ticket_id, c) for c in cases["public"]
-            ):
-                return False
+            _require_working_baseline(ticket_id, files, cases)
             for suite in ("regression", "hidden"):
                 if not cases[suite] or all(_matches(repo, ticket_id, c) for c in cases[suite]):
-                    return False
+                    raise _InfraError(f"the pinned baseline passes its {suite} cases")
             # Apply only to the index. Export just the allowed regular blob, never
             # candidate paths, links, test files or mode changes.
-            _git(repo, "apply", "--cached", "-", patch=patch_diff.encode())
+            try:
+                _git(repo, "apply", "--cached", "-", patch=patch_diff.encode())
+            except (UnicodeEncodeError, subprocess.CalledProcessError):
+                # Raises when git cannot write at all. Otherwise the patch is at fault.
+                _git(repo, "hash-object", "-w", "--stdin", patch=b"probe")
+                return rejected
             name = f"{ticket_id}.py"
             if _git(repo, "diff", "--cached", "--name-only", "-z") != name.encode() + b"\0":
-                return False
+                return rejected
             if not _git(repo, "ls-files", "-s", name).startswith(b"100644 "):
-                return False
+                return rejected
             source = _git(repo, "show", ":" + name)
+            try:
+                source.decode("utf-8")
+            except UnicodeDecodeError:
+                return rejected
             (repo / name).write_bytes(source)
             frozen = {p: p.read_bytes() for p in repo.iterdir() if p.is_file()}
             for suite in ("regression", "public", "hidden"):
                 for case in cases[suite]:
-                    if not _matches(repo, ticket_id, case) or any(
+                    if not _matches(repo, ticket_id, case):
+                        _require_working_baseline(ticket_id, files, cases)
+                        return rejected
+                    if any(
                         p.is_symlink() or not p.is_file() or p.read_bytes() != data
                         for p, data in frozen.items()
                     ):
-                        return False
-            return True
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-        return False
+                        return rejected
+            return TicketResult(True)
+    except _FAILURES as exc:
+        return _infra(exc)

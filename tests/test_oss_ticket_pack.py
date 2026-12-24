@@ -315,3 +315,33 @@ def test_query_defaultdict_fix():
         "    return out",
     )
     assert pack.verify_ticket_patch("query", patch)
+
+
+def test_verifier_outage_is_not_a_wrong_answer(monkeypatch: pytest.MonkeyPatch):
+    good = diff("query", "parse_qs(raw)", "parse_qs(raw, keep_blank_values=True)")
+    base = (pack.PACK / "query/query.py.txt").read_text()
+    for source in (base, "def group(", "import os\nos._exit(0)\n"):
+        result = pack.verify_visible_cases("query", source)
+        assert not result and result.failures and result.infra_error is None
+    for patch in ("bad patch", "\ud800", diff("query", "parse_qs(raw)", "parse_qs(")):
+        result = pack.verify_ticket_patch("query", patch)
+        assert not result and result.infra_error is None
+
+    def no_spawn(*_args: object, **_kwargs: object) -> None:
+        raise OSError("no processes left")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pack.subprocess, "run", no_spawn)
+        for result in (
+            pack.verify_visible_cases("query", base),
+            pack.verify_ticket_patch("query", good),
+        ):
+            assert not result and "no processes left" in (result.infra_error or "")
+
+    # A child that dies on every input, the baseline included, is a broken host.
+    monkeypatch.setattr(pack, "_CHILD", "raise SystemExit(1)")
+    for result in (
+        pack.verify_visible_cases("query", base),
+        pack.verify_ticket_patch("query", good),
+    ):
+        assert not result and "baseline" in (result.infra_error or "")

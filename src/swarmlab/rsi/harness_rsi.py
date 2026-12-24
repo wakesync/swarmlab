@@ -19,26 +19,32 @@ import random
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from statistics import fmean, pvariance
-from typing import Final, Literal, Self, cast
+from typing import Final, Literal, NamedTuple, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.contracts import (
+    DEFAULT_HARNESS_POLICY,
     HarnessPolicy,
     load_harness_policy,
     save_harness_policy_atomic,
 )
 from swarmlab.contracts.harness_policy import (
+    fsync_dir,
     loads_strict_json,
     read_regular_file,
     refuse_symlinks,
+    restore_files,
+    snapshot_files,
+    write_file_atomic,
 )
 
 __all__ = [
     "CPU_PACK",
+    "MANAGED_FILES",
     "TICKET_PACK",
     "HoldoutGateResult",
     "PackDeltaSummary",
@@ -46,11 +52,13 @@ __all__ = [
     "RSIArchive",
     "RSIGateConfig",
     "RSIGenerationRecord",
+    "RightsClass",
     "TaskObservation",
     "append_line",
     "build_proposer_messages",
     "evaluate_holdout_gate",
     "evaluate_train_gate",
+    "merge_rights",
     "paired_randomization_test",
     "parse_candidate_proposals",
     "score_observation",
@@ -58,14 +66,27 @@ __all__ = [
 
 CPU_PACK: Final[str] = "cpu-perf-regression-v1"
 TICKET_PACK: Final[str] = "oss-ticket-pack-v1"
+MANAGED_FILES: Final[tuple[str, ...]] = (
+    "archive.jsonl",
+    "incumbent.json",
+    "incumbent.json.bak",
+    "pending-promotion.json",
+    "status.json",
+    "episodes.jsonl",
+    "lock",
+)
 _EXACT_LIMIT: Final[int] = 16
 _MAX_ARCHIVE_BYTES: Final[int] = 64 * 1024 * 1024
+_MAX_PENDING_BYTES: Final[int] = 1024 * 1024
 _MAX_PROPOSAL_CHARS: Final[int] = 200_000
 _EPS: Final[float] = 1e-12
 
 type Split = Literal["train", "held_out"]
 type TrainVerdict = Literal["PROMOTE", "REJECT", "INSUFFICIENT_DATA"]
 type HoldoutVerdict = Literal["PASS", "FAIL"]
+type RightsClass = Literal[
+    "open_weight_oss", "unverified_quarantined", "closed_frontier_quarantined"
+]
 
 
 class _Strict(BaseModel):
@@ -112,6 +133,8 @@ class TaskObservation(_Strict):
 
 
 class PackDeltaSummary(_Strict):
+    """``n_pairs`` counts tasks, here and in both gate results. Seeds are averaged first."""
+
     pack: str
     n_pairs: int = Field(ge=1)
     incumbent_mean: float
@@ -146,6 +169,14 @@ class HoldoutGateResult(_Strict):
     packs: tuple[PackDeltaSummary, ...]
 
 
+def merge_rights(sources: Iterable[RightsClass]) -> RightsClass:
+    """The most restrictive class. No source at all counts as unverified."""
+    found = set(sources)
+    if "closed_frontier_quarantined" in found:
+        return "closed_frontier_quarantined"
+    return "open_weight_oss" if found == {"open_weight_oss"} else "unverified_quarantined"
+
+
 class RSIGenerationRecord(_Strict):
     schema_version: Literal["swarmlab.harness-rsi-generation.v1"] = (
         "swarmlab.harness-rsi-generation.v1"
@@ -153,6 +184,10 @@ class RSIGenerationRecord(_Strict):
     generation: int = Field(ge=0)
     name: str = Field(min_length=1, max_length=120)
     proposer: str = Field(default="", max_length=200)
+    proposer_model: str = Field(default="unknown", max_length=200)
+    proposer_rights_class: RightsClass = "unverified_quarantined"
+    # Covers the whole lineage: the proposer and every policy the text came from.
+    policy_rights_class: RightsClass = "unverified_quarantined"
     incumbent_policy_id: str
     candidate_policy_id: str
     candidate_policy: HarnessPolicy
@@ -169,6 +204,9 @@ class RSIGenerationRecord(_Strict):
     def _bound(self) -> Self:
         if self.candidate_policy.policy_id != self.candidate_policy_id:
             raise ValueError("candidate_policy does not match candidate_policy_id")
+        rights = self.policy_rights_class
+        if merge_rights([rights, self.proposer_rights_class]) != rights:
+            raise ValueError("policy rights must not be wider than the proposer's rights")
         for gate in (self.train_gate, self.holdout_gate):
             if gate is not None and (gate.incumbent_policy_id, gate.candidate_policy_id) != (
                 self.incumbent_policy_id,
@@ -281,19 +319,44 @@ def _delta(incumbent: TaskObservation, candidate: TaskObservation) -> float:
     return min(0.0, delta) if incumbent.error else delta
 
 
-def _pack_summaries(
-    pairs: Sequence[tuple[TaskObservation, TaskObservation]],
-) -> tuple[PackDeltaSummary, ...]:
-    groups: dict[str, list[tuple[TaskObservation, TaskObservation]]] = defaultdict(list)
+class _TaskMean(NamedTuple):
+    pack: str
+    incumbent: float
+    candidate: float
+    delta: float
+
+
+def _task_means(pairs: Sequence[tuple[TaskObservation, TaskObservation]]) -> list[_TaskMean]:
+    """Average the seeds of each task. Repeats of one task are not independent evidence."""
+    groups: dict[tuple[str, str], list[tuple[TaskObservation, TaskObservation]]] = defaultdict(list)
     for pair in pairs:
-        groups[pair[0].pack].append(pair)
+        groups[pair[0].pack, pair[0].task_id].append(pair)
+    out: list[_TaskMean] = []
+    for (pack, _), group in sorted(groups.items()):
+        delta = fmean(_delta(a, b) for a, b in group)
+        out.append(
+            _TaskMean(
+                pack,
+                fmean(a.score for a, _ in group),
+                fmean(b.score for _, b in group),
+                # Seeds that cancel out must not leave a rounding residue that counts as nonzero.
+                0.0 if abs(delta) <= _EPS else delta,
+            )
+        )
+    return out
+
+
+def _pack_summaries(tasks: Sequence[_TaskMean]) -> tuple[PackDeltaSummary, ...]:
+    groups: dict[str, list[_TaskMean]] = defaultdict(list)
+    for task in tasks:
+        groups[task.pack].append(task)
     return tuple(
         PackDeltaSummary(
             pack=pack,
             n_pairs=len(group),
-            incumbent_mean=fmean(a.score for a, _ in group),
-            candidate_mean=fmean(b.score for _, b in group),
-            mean_delta=fmean(_delta(a, b) for a, b in group),
+            incumbent_mean=fmean(t.incumbent for t in group),
+            candidate_mean=fmean(t.candidate for t in group),
+            mean_delta=fmean(t.delta for t in group),
         )
         for pack, group in sorted(groups.items())
     )
@@ -309,20 +372,20 @@ def evaluate_train_gate(
     config: RSIGateConfig,
 ) -> PairedGateResult:
     """Paired train comparison. Malformed or unmatched evidence raises ``ValueError``."""
-    pairs = _pairs(incumbent_obs, candidate_obs, "train")
-    deltas = [_delta(a, b) for a, b in pairs]
+    tasks = _task_means(_pairs(incumbent_obs, candidate_obs, "train"))
+    deltas = [task.delta for task in tasks]
     mean_delta = fmean(deltas) if deltas else 0.0
     nonzero = sum(d != 0.0 for d in deltas)
     p_value = paired_randomization_test(
         deltas, seed=config.randomization_seed, samples=config.randomization_samples
     )
-    packs = _pack_summaries(pairs)
+    packs = _pack_summaries(tasks)
     incumbent_errors, candidate_errors = _error_rate(incumbent_obs), _error_rate(candidate_obs)
 
     reasons: list[str] = []
     verdict: TrainVerdict
-    if len(pairs) < config.min_pairs:
-        reasons.append(f"{len(pairs)} pairs < {config.min_pairs}")
+    if len(tasks) < config.min_pairs:
+        reasons.append(f"{len(tasks)} pairs < {config.min_pairs}")
     if nonzero < config.min_nonzero_pairs:
         reasons.append(f"{nonzero} nonzero pairs < {config.min_nonzero_pairs}")
     if reasons:
@@ -348,7 +411,7 @@ def evaluate_train_gate(
         reasons=tuple(reasons),
         incumbent_policy_id=incumbent_obs[0].policy_id if incumbent_obs else "",
         candidate_policy_id=candidate_obs[0].policy_id if candidate_obs else "",
-        n_pairs=len(pairs),
+        n_pairs=len(tasks),
         nonzero_pairs=nonzero,
         mean_delta=mean_delta,
         p_value=p_value,
@@ -371,8 +434,8 @@ def evaluate_holdout_gate(
     """
     if not incumbent_obs or not candidate_obs:
         raise ValueError("holdout observations must be non-empty")
-    pairs = _pairs(incumbent_obs, candidate_obs, "held_out")
-    packs = _pack_summaries(pairs)
+    tasks = _task_means(_pairs(incumbent_obs, candidate_obs, "held_out"))
+    packs = _pack_summaries(tasks)
     incumbent_errors, candidate_errors = _error_rate(incumbent_obs), _error_rate(candidate_obs)
     failed = (
         incumbent_errors > 0.0
@@ -383,7 +446,7 @@ def evaluate_holdout_gate(
         verdict="FAIL" if failed else "PASS",
         incumbent_policy_id=incumbent_obs[0].policy_id,
         candidate_policy_id=candidate_obs[0].policy_id,
-        n_pairs=len(pairs),
+        n_pairs=len(tasks),
         incumbent_error_rate=incumbent_errors,
         candidate_error_rate=candidate_errors,
         packs=packs,
@@ -587,6 +650,25 @@ def append_line(path: Path, line: str) -> None:
         while view:
             view = view[handle.write(view) :]
         os.fsync(handle.fileno())
+    if not size:
+        fsync_dir(path.parent)
+
+
+class _PendingPromotion(_Strict):
+    """Written before a promotion changes anything, removed after its last step."""
+
+    schema_version: Literal["swarmlab.harness-rsi-pending.v1"] = "swarmlab.harness-rsi-pending.v1"
+    record: RSIGenerationRecord
+    live_policy_out: str | None
+
+
+def _backup(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def _json_line(model: BaseModel) -> str:
+    # ASCII only: U+0085, U+2028 and U+2029 are line breaks to some readers.
+    return json.dumps(model.model_dump(mode="json"), ensure_ascii=True, allow_nan=False)
 
 
 class RSIArchive:
@@ -603,20 +685,29 @@ class RSIArchive:
         self.config = config or RSIGateConfig()
         self.archive_path = self.state_dir / "archive.jsonl"
         self.incumbent_path = self.state_dir / "incumbent.json"
-        self.live_policy_out = None if live_policy_out is None else Path(live_policy_out)
+        self.pending_path = self.state_dir / "pending-promotion.json"
+        self.live_policy_out = None if live_policy_out is None else Path(live_policy_out).absolute()
         refuse_symlinks(self.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
         if self.live_policy_out is not None:
             refuse_symlinks(self.live_policy_out)
-            if self.live_policy_out.resolve() in {
-                self.archive_path.resolve(),
-                self.incumbent_path.resolve(),
+            live = self.live_policy_out.resolve()
+            managed = {(self.state_dir / name).resolve() for name in MANAGED_FILES}
+            state = self.state_dir.resolve()
+            if managed & {live, _backup(live), *live.parents} or {live, _backup(live)} & {
+                state,
+                *state.parents,
             }:
-                raise ValueError("live_policy_out must not be an archive file")
+                raise ValueError("live_policy_out must not be an archive file or its backup")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
 
     def initialize_incumbent(self, default: HarnessPolicy) -> HarnessPolicy:
-        """Return the stored incumbent, or store ``default``. Never touches the live policy."""
+        """Return the stored incumbent, or store ``default``.
+
+        Finishes a promotion that a crash interrupted. Otherwise it never touches
+        the live policy. The caller must hold the state directory's lock.
+        """
         refuse_symlinks(self.incumbent_path)
+        self._finish_pending()
         if self.incumbent_path.exists():
             return load_harness_policy(self.incumbent_path)
         save_harness_policy_atomic(self.incumbent_path, default)
@@ -625,14 +716,18 @@ class RSIArchive:
     def load_incumbent(self) -> HarnessPolicy:
         return load_harness_policy(self.incumbent_path)
 
-    def _lines(self) -> Iterator[str]:
+    def _complete(self) -> bytes:
         try:
             raw = read_regular_file(self.archive_path, max_bytes=_MAX_ARCHIVE_BYTES)
         except FileNotFoundError:
-            return
+            return b""
         # A crash can leave a last line without a newline. It was never acknowledged.
-        complete = raw[: raw.rfind(b"\n") + 1]
-        yield from complete.decode("utf-8").splitlines()
+        return raw[: raw.rfind(b"\n") + 1]
+
+    def _lines(self) -> Iterator[str]:
+        # Only b"\n" ends a record. str.splitlines would also split inside a policy text.
+        for line in self._complete().split(b"\n")[:-1]:
+            yield line.decode("utf-8")
 
     def records(self) -> list[RSIGenerationRecord]:
         """Load every complete record. A corrupt complete line raises ``ValueError``."""
@@ -643,7 +738,7 @@ class RSIArchive:
         return out
 
     def append(self, record: RSIGenerationRecord) -> None:
-        append_line(self.archive_path, record.model_dump_json())
+        append_line(self.archive_path, _json_line(record))
 
     def seen_policy_ids(self) -> set[str]:
         seen = {self.load_incumbent().policy_id}
@@ -651,32 +746,118 @@ class RSIArchive:
             seen |= {record.incumbent_policy_id, record.candidate_policy_id}
         return seen
 
-    def promote_incumbent(
-        self,
-        candidate: HarnessPolicy,
-        *,
-        train_gate: PairedGateResult,
-        holdout_gate: HoldoutGateResult | None = None,
-    ) -> None:
-        """Replace the incumbent (and live policy). Raises ``ValueError`` unless gates pass."""
-        if train_gate.verdict != "PROMOTE":
-            raise ValueError(f"promotion refused: train gate is {train_gate.verdict}")
-        if holdout_gate is None:
+    def policy_rights(self, policy: HarnessPolicy) -> RightsClass:
+        """Rights of a stored policy, from the archive records with its ID or strategy text.
+
+        Only the built-in default is known to be free of model output.
+        """
+        text = policy.system_strategy.strip()
+        found: list[RightsClass] = [
+            record.policy_rights_class
+            for record in self.records()
+            if record.candidate_policy_id == policy.policy_id
+            or (text and record.candidate_policy.system_strategy.strip() == text)
+        ]
+        if not found and policy == DEFAULT_HARNESS_POLICY:
+            return "open_weight_oss"
+        return merge_rights(found)
+
+    def proposal_rights(self, incumbent: HarnessPolicy, proposer: RightsClass) -> RightsClass:
+        """Rights of a new proposal: the proposer plus every archived proposal.
+
+        An open proposer that has read a closed model's strategy or name may repeat it.
+        """
+        shown: list[RightsClass] = [record.policy_rights_class for record in self.records()]
+        return merge_rights([proposer, self.policy_rights(incumbent), *shown])
+
+    def _policy_paths(self) -> list[Path]:
+        live = self.live_policy_out
+        return [self.incumbent_path] if live is None else [self.incumbent_path, live]
+
+    def _live_name(self) -> str | None:
+        return None if self.live_policy_out is None else str(self.live_policy_out)
+
+    def _require_passing_gates(self, record: RSIGenerationRecord) -> None:
+        if record.train_gate.verdict != "PROMOTE":
+            raise ValueError(f"promotion refused: train gate is {record.train_gate.verdict}")
+        if record.holdout_gate is None:
             if self.config.require_holdout:
                 raise ValueError("promotion refused: holdout gate is required")
-        elif holdout_gate.verdict != "PASS":
+        elif record.holdout_gate.verdict != "PASS":
             raise ValueError("promotion refused: holdout gate failed")
-        previous = self.load_incumbent()
-        for gate in (train_gate, holdout_gate):
-            if gate is not None and (gate.incumbent_policy_id, gate.candidate_policy_id) != (
-                previous.policy_id,
-                candidate.policy_id,
-            ):
-                raise ValueError("promotion refused: gate evidence belongs to other policies")
-        save_harness_policy_atomic(self.incumbent_path, candidate)
-        if self.live_policy_out is not None:
+
+    def promote_incumbent(self, record: RSIGenerationRecord) -> RSIGenerationRecord:
+        """Archive ``record`` as promoted, then replace the incumbent and the live policy.
+
+        Raises ``ValueError`` unless the gates pass. The archive line is durable
+        before any policy changes. On failure every policy file, every ``.bak`` and
+        the archive go back to their previous bytes. If that also fails, or the
+        process dies, the pending file stays and the next start finishes the promotion.
+        """
+        self._require_passing_gates(record)
+        if record.incumbent_policy_id != self.load_incumbent().policy_id:
+            raise ValueError("promotion refused: gate evidence belongs to other policies")
+        refuse_symlinks(self.pending_path)
+        if self.pending_path.exists():
+            raise ValueError("promotion refused: an earlier promotion is unfinished")
+        record = record.model_copy(update={"promoted": True})
+        policies = snapshot_files(
+            path for policy in self._policy_paths() for path in (policy, _backup(policy))
+        )
+        archive_size = len(self._complete())
+        try:
+            pending = _PendingPromotion(record=record, live_policy_out=self._live_name())
+            write_file_atomic(self.pending_path, _json_line(pending).encode())
+            self._apply(record)
+        except BaseException as exc:
             try:
-                save_harness_policy_atomic(self.live_policy_out, candidate)
-            except BaseException:
-                save_harness_policy_atomic(self.incumbent_path, previous)
-                raise
+                restore_files(policies)
+                self._truncate_archive(archive_size)
+                self._clear_pending()
+            except (OSError, ValueError) as failed:
+                exc.add_note(f"rollback is incomplete, the next start will finish: {failed}")
+            raise
+        return record
+
+    def _apply(self, record: RSIGenerationRecord) -> None:
+        """Every step is skipped when it is already done, so a restart can repeat this."""
+        if record not in self.records():
+            self.append(record)
+        for path in self._policy_paths():
+            save_harness_policy_atomic(path, record.candidate_policy)
+        self._clear_pending()
+
+    def _finish_pending(self) -> None:
+        try:
+            raw = read_regular_file(self.pending_path, max_bytes=_MAX_PENDING_BYTES)
+        except FileNotFoundError:
+            return
+        text = raw.decode("utf-8")
+        loads_strict_json(text)
+        pending = _PendingPromotion.model_validate_json(text, strict=True)
+        record = pending.record
+        self._require_passing_gates(record)
+        if pending.live_policy_out != self._live_name():
+            raise ValueError(
+                "an unfinished promotion used another live policy path: "
+                f"{pending.live_policy_out or 'none'}"
+            )
+        if self.load_incumbent().policy_id not in (
+            record.incumbent_policy_id,
+            record.candidate_policy_id,
+        ):
+            raise ValueError("an unfinished promotion does not match the incumbent")
+        self._apply(record)
+
+    def _clear_pending(self) -> None:
+        self.pending_path.unlink(missing_ok=True)
+        fsync_dir(self.state_dir)
+
+    def _truncate_archive(self, size: int) -> None:
+        """Drop a line whose promotion failed."""
+        refuse_symlinks(self.archive_path)
+        if not self.archive_path.exists():
+            return
+        with self.archive_path.open("r+b") as handle:
+            handle.truncate(min(size, handle.seek(0, os.SEEK_END)))
+            os.fsync(handle.fileno())

@@ -18,6 +18,8 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
+from swarmlab.adapters import cpu_perf_regression as cpu_pack
+from swarmlab.adapters import oss_ticket_pack as ticket_pack
 from swarmlab.cluster.fleet_runner import build_parser, config_from_args
 from swarmlab.cluster.gateway_lease import GatewayChatClient, GatewaySlotLease
 from swarmlab.cluster.live_gate import PatchGuardGate
@@ -28,6 +30,7 @@ from swarmlab.contracts import (
     load_harness_policy,
     save_harness_policy_atomic,
 )
+from swarmlab.contracts import harness_policy as policy_files
 from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatCompletion,
@@ -37,8 +40,10 @@ from swarmlab.harness.live_agent import (
     RemoteWorkerClient,
     build_live_system_prompt,
 )
+from swarmlab.rlvr.distill import classify_data_rights
 from swarmlab.rsi.harness_rsi import (
     CPU_PACK,
+    MANAGED_FILES,
     TICKET_PACK,
     HoldoutGateResult,
     PairedGateResult,
@@ -336,6 +341,32 @@ def test_train_gate_refusals(candidate: list[float], verdict: str) -> None:
     assert gate.verdict == verdict and gate.reasons
 
 
+def _repeat(arm: list[TaskObservation], seeds: int) -> list[TaskObservation]:
+    return [obs.model_copy(update={"seed": seed}) for seed in range(seeds) for obs in arm]
+
+
+def test_repeated_seeds_are_not_independent_evidence() -> None:
+    base = _arm(DEFAULT_HARNESS_POLICY, [1.0] * 8)
+    better = _arm(CANDIDATE, [2.0] * 2 + [1.0] * 6)
+    once = evaluate_train_gate(base, better, CONFIG)
+    many = evaluate_train_gate(_repeat(base, 8), _repeat(better, 8), CONFIG)
+    assert once.verdict == many.verdict == "INSUFFICIENT_DATA"
+    assert once.p_value == many.p_value == 0.25
+    assert (many.n_pairs, many.nonzero_pairs, many.packs[0].n_pairs) == (8, 2, 8)
+    # Two tasks stay two tasks, whatever the thresholds.
+    loose = CONFIG.model_copy(update={"min_pairs": 2, "min_nonzero_pairs": 2})
+    assert evaluate_train_gate(_repeat(base, 8), _repeat(better, 8), loose).verdict == "REJECT"
+
+    # Seeds that cancel out leave no nonzero pair behind, also not by rounding.
+    left = _repeat(_arm(DEFAULT_HARNESS_POLICY, [1.0] * 8), 3)
+    shift = (0.1, 0.2, -0.3)
+    right = [
+        o.model_copy(update={"score": 1.0 + shift[o.seed]})
+        for o in _repeat(_arm(CANDIDATE, [1.0] * 8), 3)
+    ]
+    assert evaluate_train_gate(left, right, CONFIG).nonzero_pairs == 0
+
+
 def test_train_gate_rejects_candidate_errors_and_pack_regression() -> None:
     base = _arm(DEFAULT_HARNESS_POLICY, [1.0] * 12)
     errors = evaluate_train_gate(base, _arm(CANDIDATE, [9.0] * 12, errors=2), CONFIG)
@@ -491,7 +522,9 @@ def test_archive_promotes_and_keeps_rollback(tmp_path: Path) -> None:
     live = tmp_path / "live.json"
     save_harness_policy_atomic(live, DEFAULT_HARNESS_POLICY)
     archive = _archive(tmp_path, live_policy_out=live)
-    archive.promote_incumbent(CANDIDATE, train_gate=_train(), holdout_gate=_holdout())
+    record = archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert record.promoted and archive.records() == [record]
+    assert not archive.pending_path.exists()
     for path in (archive.incumbent_path, live):
         assert load_harness_policy(path) == CANDIDATE
         assert load_harness_policy(path.with_name(path.name + ".bak")) == DEFAULT_HARNESS_POLICY
@@ -501,26 +534,25 @@ def test_archive_promotes_and_keeps_rollback(tmp_path: Path) -> None:
 def test_archive_refuses_promotion_without_matching_evidence(tmp_path: Path) -> None:
     live = tmp_path / "live.json"
     archive = _archive(tmp_path, live_policy_out=live)
-    other = HarnessPolicy(max_turns=9)
-    cases: list[tuple[HarnessPolicy, PairedGateResult, HoldoutGateResult | None, str]] = [
-        (CANDIDATE, _train(-0.5), _holdout(), "train gate"),
-        (CANDIDATE, _train(n=7), _holdout(), "train gate"),
-        (CANDIDATE, _train(), None, "holdout gate is required"),
-        (CANDIDATE, _train(), _holdout(-1.0), "holdout gate failed"),
-        (other, _train(), _holdout(), "other policies"),
+    cases: list[tuple[PairedGateResult, HoldoutGateResult | None, str]] = [
+        (_train(-0.5), _holdout(), "train gate"),
+        (_train(n=7), _holdout(), "train gate"),
+        (_train(), None, "holdout gate is required"),
+        (_train(), _holdout(-1.0), "holdout gate failed"),
     ]
-    for policy, train, holdout, message in cases:
+    for train, holdout, message in cases:
         with pytest.raises(ValueError, match=message):
-            archive.promote_incumbent(policy, train_gate=train, holdout_gate=holdout)
+            archive.promote_incumbent(_record(train_gate=train, holdout_gate=holdout))
     assert archive.load_incumbent() == DEFAULT_HARNESS_POLICY and not live.exists()
+    assert archive.records() == []
 
     relaxed = RSIArchive(tmp_path / "state", config=RSIGateConfig(require_holdout=False))
     with pytest.raises(ValueError, match="holdout gate failed"):
-        relaxed.promote_incumbent(CANDIDATE, train_gate=_train(), holdout_gate=_holdout(-1.0))
-    relaxed.promote_incumbent(CANDIDATE, train_gate=_train())
+        relaxed.promote_incumbent(_record(holdout_gate=_holdout(-1.0)))
+    relaxed.promote_incumbent(_record())
     # The same evidence is stale once the incumbent has changed.
     with pytest.raises(ValueError, match="other policies"):
-        relaxed.promote_incumbent(CANDIDATE, train_gate=_train())
+        relaxed.promote_incumbent(_record())
 
 
 def test_archive_restores_incumbent_when_live_write_fails(tmp_path: Path) -> None:
@@ -528,8 +560,180 @@ def test_archive_restores_incumbent_when_live_write_fails(tmp_path: Path) -> Non
     archive = _archive(tmp_path, live_policy_out=live)
     live.symlink_to(tmp_path / "elsewhere")
     with pytest.raises(ValueError, match="symlink"):
-        archive.promote_incumbent(CANDIDATE, train_gate=_train(), holdout_gate=_holdout())
+        archive.promote_incumbent(_record(holdout_gate=_holdout()))
     assert archive.load_incumbent() == DEFAULT_HARNESS_POLICY
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _seeded_archive(tmp_path: Path, *, backups: bool = True) -> RSIArchive:
+    """An archive with one record, a live policy and, optionally, older ``.bak`` files."""
+    live = tmp_path / "live" / "policy.json"
+    archive = _archive(tmp_path, live_policy_out=live)
+    save_harness_policy_atomic(live, HarnessPolicy(max_turns=11))
+    if backups:
+        for index, path in enumerate((archive.incumbent_path, live)):
+            path.with_name(path.name + ".bak").write_bytes(b"older rollback point %d\n" % index)
+    archive.append(_record(name="earlier"))
+    return archive
+
+
+PROMOTION_TARGETS = (
+    "pending-promotion.json",
+    "incumbent.json.bak",
+    "incumbent.json",
+    "policy.json.bak",
+    "policy.json",
+)
+
+
+@pytest.mark.parametrize("backups", [True, False])
+@pytest.mark.parametrize("stage", ["before", "after", "fsync"])
+@pytest.mark.parametrize("target", PROMOTION_TARGETS)
+def test_failed_promotion_restores_every_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, stage: str, backups: bool
+) -> None:
+    archive = _seeded_archive(tmp_path, backups=backups)
+    before = _tree(tmp_path)
+    real_replace, real_fsync = os.replace, policy_files.fsync_dir
+    failed: list[str] = []
+    armed: list[Path] = []
+
+    def fail_replace(src: Path, dst: Path) -> None:
+        hit = not failed and dst.name == target
+        if hit and stage == "before":
+            failed.append(target)
+            raise OSError("disk")
+        real_replace(src, dst)
+        if hit and stage == "after":
+            failed.append(target)
+            raise OSError("disk")
+        if hit:
+            armed.append(dst.parent)
+
+    def fail_fsync(directory: Path) -> None:
+        if armed and not failed:
+            failed.append(target)
+            raise OSError("disk")
+        real_fsync(directory)
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    monkeypatch.setattr(policy_files, "fsync_dir", fail_fsync)
+    with pytest.raises(OSError, match="disk"):
+        archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert failed == [target]
+    assert _tree(tmp_path) == before
+    # The same promotion works once the disk does.
+    archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert archive.load_incumbent() == CANDIDATE
+
+
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_failed_policy_save_keeps_the_older_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_replace: bool
+) -> None:
+    path = tmp_path / "policy.json"
+    save_harness_policy_atomic(path, DEFAULT_HARNESS_POLICY)
+    save_harness_policy_atomic(path, HarnessPolicy(max_turns=9))
+    before = _tree(tmp_path)
+    real = os.replace
+    failed: list[Path] = []
+
+    def fail(src: Path, dst: Path) -> None:
+        if dst != path or failed:
+            return real(src, dst)
+        failed.append(dst)
+        if after_replace:
+            real(src, dst)
+        raise OSError("disk")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="disk"):
+        save_harness_policy_atomic(path, CANDIDATE)
+    assert failed and _tree(tmp_path) == before
+
+
+def test_promotion_needs_durable_evidence_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _seeded_archive(tmp_path)
+    before = _tree(tmp_path)
+
+    def torn_append(record: RSIGenerationRecord) -> None:
+        assert _tree(tmp_path)["state/incumbent.json"] == before["state/incumbent.json"]
+        with archive.archive_path.open("ab") as handle:
+            handle.write(b'{"torn')
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "append", torn_append)
+        with pytest.raises(OSError, match="no space"):
+            archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("crash_at", ["append", "incumbent.json", "policy.json", "clear"])
+def test_restart_finishes_a_promotion_cut_off_by_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_at: str
+) -> None:
+    archive = _seeded_archive(tmp_path)
+    live = archive.live_policy_out
+    assert live is not None
+    real = os.replace
+
+    class Crash(BaseException):
+        pass
+
+    def crash(*_args: object) -> None:
+        raise Crash
+
+    def crash_replace(src: Path, dst: Path) -> None:
+        if dst.name == crash_at:
+            raise Crash
+        real(src, dst)
+
+    # A dead process runs no rollback, so disable every rollback step.
+    with monkeypatch.context() as patch:
+        patch.setattr("swarmlab.rsi.harness_rsi.restore_files", crash)
+        patch.setattr(policy_files, "restore_files", crash)
+        patch.setattr(os, "replace", crash_replace)
+        if crash_at == "append":
+            patch.setattr(archive, "append", crash)
+        if crash_at == "clear":
+            patch.setattr(archive, "_clear_pending", crash)
+        with pytest.raises(Crash):
+            archive.promote_incumbent(_record(holdout_gate=_holdout()))
+    assert archive.pending_path.exists()
+
+    with pytest.raises(ValueError, match="another live policy path"):
+        RSIArchive(archive.state_dir).initialize_incumbent(DEFAULT_HARNESS_POLICY)
+    restarted = RSIArchive(archive.state_dir, live_policy_out=live)
+    assert restarted.initialize_incumbent(DEFAULT_HARNESS_POLICY) == CANDIDATE
+    assert load_harness_policy(live) == CANDIDATE and not archive.pending_path.exists()
+    assert [(r.name, r.promoted) for r in restarted.records()] == [
+        ("earlier", False),
+        ("profile", True),
+    ]
+    backup = load_harness_policy(archive.incumbent_path.with_name("incumbent.json.bak"))
+    assert backup == DEFAULT_HARNESS_POLICY
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_archive_round_trips_unicode_line_separators(tmp_path: Path, separator: str) -> None:
+    policy = HarnessPolicy(system_strategy=f"first{separator}second")
+    train = _train().model_copy(update={"candidate_policy_id": policy.policy_id})
+    record = _record(
+        candidate_policy=policy, candidate_policy_id=policy.policy_id, train_gate=train
+    )
+    archive = _archive(tmp_path)
+    archive.append(record)
+    assert archive.archive_path.read_bytes().isascii()
+    # Lines that an older version wrote without escapes stay readable.
+    append_line(archive.archive_path, record.model_dump_json())
+    assert separator.encode() in archive.archive_path.read_bytes()
+    assert archive.records() == [record, record]
 
 
 def test_archive_log_round_trip_torn_tail_and_corruption(tmp_path: Path) -> None:
@@ -560,8 +764,10 @@ def test_archive_refuses_links_and_collisions(tmp_path: Path) -> None:
     (tmp_path / "link").symlink_to(tmp_path / "state")
     with pytest.raises(ValueError, match="symlink"):
         RSIArchive(tmp_path / "link")
-    with pytest.raises(ValueError, match="archive file"):
-        RSIArchive(tmp_path / "state", live_policy_out=tmp_path / "state/incumbent.json")
+    for name in (*MANAGED_FILES, "lock/policy.json", "../new", ".."):
+        with pytest.raises(ValueError, match="archive file"):
+            RSIArchive(tmp_path / "new", live_policy_out=tmp_path / "new" / name)
+        assert not (tmp_path / "new").exists()
     os.mkfifo(tmp_path / "fifo")
     with pytest.raises((ValueError, OSError)):
         append_line(tmp_path / "fifo", "x")
@@ -573,6 +779,11 @@ def test_record_must_be_consistent() -> None:
         {"incumbent_policy_id": "hp-wrong"},
         {"promoted": True, "train_gate": _train(-0.5)},
         {"promoted": True, "holdout_gate": _holdout(-1.0)},
+        {"policy_rights_class": "open_weight_oss"},
+        {
+            "proposer_rights_class": "closed_frontier_quarantined",
+            "policy_rights_class": "unverified_quarantined",
+        },
     ):
         with pytest.raises(ValidationError):
             _record(**changes)
@@ -732,9 +943,16 @@ class ScriptedChat:
         return reply
 
 
-def _episode(chat: ScriptedChat, pack: str = CPU_PACK, **levers: Any) -> Any:
+def _episode(
+    chat: ScriptedChat,
+    pack: str = CPU_PACK,
+    *,
+    task: Any = None,
+    policy_rights: str = "open_weight_oss",
+    **levers: Any,
+) -> Any:
     return runner.run_episode(
-        runner.SmokeTasks().open(pack, "smoke-train-0", Path()),
+        task or runner.SmokeTasks().open(pack, "smoke-train-0", Path()),
         HarnessPolicy(**levers),
         0,
         "train",
@@ -742,6 +960,7 @@ def _episode(chat: ScriptedChat, pack: str = CPU_PACK, **levers: Any) -> Any:
         eval_tier="eval",
         escalate_tier="strong",
         config=CONFIG,
+        policy_rights=policy_rights,
     )
 
 
@@ -795,6 +1014,30 @@ def test_episode_router_failure_is_an_error_only_before_a_pass() -> None:
         ScriptedChat(_reply(4), failure), continue_after_pass=True, refinement_turns=2
     ).observation
     assert later.passed and later.speedup == 4.0 and not later.error
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_episode_verifier_outage_is_an_error_even_after_a_pass(fail_at: int) -> None:
+    task = runner.SmokeTasks().open(CPU_PACK, "smoke-train-0", Path())
+    calls: list[str] = []
+
+    def grade(source: str) -> Any:
+        calls.append(source)
+        if len(calls) == fail_at:
+            raise runner.VerifierError("verifier failed: OSError")
+        return task.grade(source)
+
+    # Two passing turns, so the third call is the final measurement of the winner.
+    result = _episode(
+        ScriptedChat(_reply(4), _reply(8)),
+        task=replace(task, grade=grade),
+        continue_after_pass=True,
+        refinement_turns=1,
+    )
+    obs = result.observation
+    assert len(calls) == fail_at and obs.error == "verifier failed: OSError"
+    assert (obs.passed, obs.score, obs.speedup) == (False, 0.0, None)
+    assert result.row["verified"] is False
 
 
 def test_opening_and_feedback_levers() -> None:
@@ -853,6 +1096,38 @@ def test_exported_rights_lane_fails_closed(metas: list[dict[str, Any] | None], l
     row = _episode(ScriptedChat(*replies)).row
     assert row["data_rights_lane"] == lane and row["swarmlab_meta"] == metas
     assert row["messages"][2]["reasoning_content"] == "because"
+
+
+@pytest.mark.parametrize(
+    ("policy_rights", "lane"),
+    [
+        ("open_weight_oss", "green"),
+        ("unverified_quarantined", "amber"),
+        ("closed_frontier_quarantined", "red"),
+    ],
+)
+def test_policy_text_limits_the_rights_of_an_open_solver(policy_rights: str, lane: str) -> None:
+    chat = ScriptedChat(_reply(3, meta=GREEN))
+    row = _episode(chat, policy_rights=policy_rights, system_strategy="Closed words.").row
+    assert "Closed words." in row["messages"][0]["content"]
+    assert row["data_rights_lane"] == lane and row["rights_class"] == policy_rights
+    assert row["solver_rights_class"] == "open_weight_oss"
+    # Corpus tools ignore the stored lane and classify the row again.
+    assert classify_data_rights(row) == lane
+
+
+@pytest.mark.parametrize(
+    ("meta", "rights"),
+    [
+        (GREEN, "open_weight_oss"),
+        (CLOSED, "closed_frontier_quarantined"),
+        ({**GREEN, "provider_model": "claude-opus"}, "closed_frontier_quarantined"),
+        ({**GREEN, "provider_model_verified": False}, "unverified_quarantined"),
+        (None, "unverified_quarantined"),
+    ],
+)
+def test_proposer_provenance_fails_closed(meta: dict[str, Any] | None, rights: str) -> None:
+    assert runner.proposer_provenance(meta)[1] == rights
 
 
 # ---------------------------------------------------------------------------
@@ -1023,6 +1298,103 @@ def test_loop_rejects_candidate_that_regresses_on_holdout(tmp_path: Path) -> Non
     assert not any("held_out" in p or "held-out detail" in p for p in prompts)
 
 
+def _with_meta(proposer: dict[str, Any] | None) -> Any:
+    """The smoke model with a verified open solver and the given proposer attribution."""
+
+    def chat(tier: str, messages: Any, **kwargs: Any) -> Any:
+        reply = runner.smoke_chat(tier, messages, **kwargs)
+        is_proposer = kwargs["affinity"].startswith("hrsi-proposer-")
+        return replace(reply, meta=proposer if is_proposer else GREEN)
+
+    return chat
+
+
+def _lanes(loop: Any) -> dict[str, set[str]]:
+    lanes: dict[str, set[str]] = {}
+    for line in (loop.archive.state_dir / "episodes.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        lanes.setdefault(row["harness_policy_id"], set()).add(row["data_rights_lane"])
+    return lanes
+
+
+@pytest.mark.parametrize(("proposer", "lane"), [(CLOSED, "red"), (None, "amber"), (GREEN, "green")])
+def test_proposer_rights_follow_the_policy_through_promotion_and_restart(
+    tmp_path: Path, proposer: dict[str, Any] | None, lane: str
+) -> None:
+    loop = _loop(tmp_path, chat=_with_meta(proposer))
+    loop.run(1)
+    record = loop.archive.records()[0]
+    default, promoted = DEFAULT_HARNESS_POLICY.policy_id, record.candidate_policy_id
+    assert record.promoted and loop.archive.load_incumbent().policy_id == promoted
+    assert record.proposer_model == ("unknown" if proposer is None else "qwen3-32b")
+    assert _lanes(loop)[default] == {"green"} and _lanes(loop)[promoted] == {lane}
+
+    # A new process knows the incumbent only from disk, and an open proposer that has
+    # read the archived text cannot make it green again.
+    (loop.archive.state_dir / "episodes.jsonl").unlink()
+    restarted = _loop(tmp_path, chat=_with_meta(GREEN))
+    restarted.run(1)
+    lanes = _lanes(restarted)
+    assert promoted in lanes and len(lanes) == 2 and set(map(str, lanes)) != {default}
+    assert all(found == {lane} for found in lanes.values())
+
+
+def test_loop_does_not_promote_when_the_evidence_append_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = _loop(tmp_path)
+
+    def fail(_record: object) -> None:
+        raise OSError("no space")
+
+    monkeypatch.setattr(loop.archive, "append", fail)
+    with pytest.raises(OSError, match="no space"):
+        loop.run(1)
+    assert loop.archive.load_incumbent() == DEFAULT_HARNESS_POLICY
+    assert loop.archive.records() == [] and not loop.archive.pending_path.exists()
+    assert json.loads((tmp_path / "state/status.json").read_text())["promotions"] == 0
+
+
+def test_gated_arms_are_interleaved_and_an_outage_cannot_promote(tmp_path: Path) -> None:
+    loop = _loop(tmp_path)
+    loop.settings = replace(loop.settings, concurrency=1)
+    order: list[tuple[str, str, str]] = []
+    real = loop._train_episode
+
+    def record(policy: HarnessPolicy, pack: str, task_id: str, seed: int) -> Any:
+        order.append((policy.policy_id, pack, task_id))
+        return real(policy, pack, task_id, seed)
+
+    loop._train_episode = record
+    loop.run(1)
+    # 16 episodes for the proposer, then three arms per task.
+    gated = order[16:]
+    assert len(gated) == 48
+    for start in range(0, 48, 3):
+        group = gated[start : start + 3]
+        assert group[0][0] == DEFAULT_HARNESS_POLICY.policy_id
+        assert len({key[1:] for key in group}) == 1 and len({key[0] for key in group}) == 3
+
+    class Outage(runner.SmokeTasks):
+        """The verifier fails for the incumbent's answers only."""
+
+        def open(self, pack: str, task_id: str, root: Path, *, allow_held_out: bool = False) -> Any:
+            task: Any = runner.SmokeTasks().open(pack, task_id, root, allow_held_out=allow_held_out)
+
+            def grade(source: str) -> Any:
+                if "LEVEL = 2" in source:
+                    raise runner.VerifierError("verifier failed: OSError")
+                return task.grade(source)
+
+            return replace(task, grade=grade)
+
+    broken = _loop(tmp_path / "broken", Outage())
+    broken.run(1)
+    assert not any(r.promoted for r in broken.archive.records())
+    assert broken.archive.records()[0].train_gate.incumbent_error_rate == 1.0
+    assert broken.archive.load_incumbent() == DEFAULT_HARNESS_POLICY
+
+
 def test_loop_stops_on_budget_and_keeps_incumbent(tmp_path: Path) -> None:
     def chat(tier: str, messages: Any, **kwargs: Any) -> Any:
         raise runner.BudgetExhausted("budget exhausted")
@@ -1070,9 +1442,15 @@ def test_cli_refusals(
         ([*state, "--allow-unsandboxed-reason", "test"], "router token"),
         ([*state, "--dry-run-smoke", "--live-policy-out", str(tmp_path / "x")], "smoke run"),
     ]
+    cases += [
+        ([*state, "--dry-run-smoke", "--live-policy-out", str(tmp_path / "state" / n)], "archive")
+        for n in ("incumbent.json.bak", "lock", "status.json", "episodes.jsonl")
+    ]
     for argv, message in cases:
         assert runner.main(argv) == 2
         assert message in capsys.readouterr().err
+    # Every refusal came before the state directory or its lock existed.
+    assert not (tmp_path / "state").exists()
     assert runner.main([*state, "--dry-run-smoke"]) == 0
     monkeypatch.setenv(runner.TOKEN_ENV, "router-secret")
     assert runner.main([*state, "--allow-unsandboxed-reason", "test"]) == 2
@@ -1092,6 +1470,25 @@ def test_pack_tasks_keep_held_out_sealed(tmp_path: Path) -> None:
     for index, (pack, task_id) in enumerate(held_out):
         with pytest.raises(ValueError, match="held"):
             tasks.open(pack, task_id, tmp_path / str(index))
+
+
+def _no_spawn(*_args: object, **_kwargs: object) -> Any:
+    raise BlockingIOError(11, "Resource temporarily unavailable")
+
+
+@pytest.mark.parametrize("pack", [CPU_PACK, TICKET_PACK])
+def test_real_pack_outage_is_an_error_not_a_wrong_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pack: str
+) -> None:
+    module = cpu_pack if pack == CPU_PACK else ticket_pack
+    task_id = "rolling" if pack == CPU_PACK else "query"
+    task = runner.PackTasks(runner.VerifyLanes(1)).open(pack, task_id, tmp_path)
+    before = os.sched_getaffinity(0)
+    monkeypatch.setattr(module.subprocess, "Popen", _no_spawn)
+    reply = runner.Reply(f"```python\n{task.base}```", None, 0.0, None, "req")
+    obs = _episode(ScriptedChat(reply), task=task).observation
+    assert "BlockingIOError" in obs.error and not obs.passed and obs.turns == 1
+    assert os.sched_getaffinity(0) == before
 
 
 @pytest.mark.slow

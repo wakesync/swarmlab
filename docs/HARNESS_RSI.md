@@ -6,13 +6,16 @@ supports it. It never changes verifiers, tasks, gates or model weights.
 
 ## One generation
 
-1. Measure the incumbent on every train task. Old incumbent scores are never reused.
-2. Ask a proposer tier for candidates. Tiers rotate per generation, and the next tier is tried
+1. Ask a proposer tier for candidates. It sees the incumbent's latest train results, which are
+   measured first when there are none. Tiers rotate per generation, and the next tier is tried
    when one returns nothing usable.
-3. Measure each candidate on the same `(pack, task, seed)` grid.
+2. Measure the incumbent and all candidates on the same `(pack, task, seed)` grid, interleaved
+   per task and seed, so that a host problem hits every arm.
+3. Use only these fresh scores in the gates. Older incumbent scores never reach a gate.
 4. Apply the train gate to each candidate.
 5. Send only the best passing candidate to the sealed held-out evaluator.
-6. Promote it if the held-out gate passes. Append every candidate to the archive either way.
+6. Promote it if the held-out gate passes. Every candidate gets an archive record either way, and
+   a promotion writes its record before it changes a policy.
 
 | Pack | Train | Held out | Score of a verified episode |
 | --- | --- | --- | --- |
@@ -25,13 +28,16 @@ Penalties are 0.03 per turn after the first and 0.05 per USD. A failed episode s
 
 `src/swarmlab/rsi/harness_rsi.py` holds the gates. `RSIGateConfig` holds the thresholds.
 
-- **Train:** at least 8 pairs and 4 nonzero deltas, mean delta of at least 0.03, a one-sided
+- **Train:** at least 8 tasks and 4 nonzero task deltas, mean delta of at least 0.03, a one-sided
   sign-flip p-value at or below alpha, a candidate error rate of at most 10%, and no pack worse
   by more than 0.01. Alpha is 0.05 divided by the number of candidates in the generation.
 - **Held out:** no pack may score lower than the incumbent, and the incumbent must have no
   unmeasured episode.
+- Seeds are averaged per task first. More seeds reduce noise but never add independent pairs.
 - Unmatched pairs, duplicate keys, mixed policies and wrong splits raise an error.
-- An infrastructure error in the incumbent arm never counts as a candidate win.
+- An infrastructure error in the incumbent arm never counts as a candidate win. This includes a
+  verifier failure. When a submission fails, the verifier checks the pinned baseline as well, and
+  if that fails too, the episode is an error and not a wrong answer.
 
 The held-out gate is a non-regression check, not a second significance test. With one seed it
 covers eight tasks, and CPU timing noise alone can fail it. Its default tolerance is zero, so a
@@ -83,10 +89,23 @@ as well. A route that ignores `max_tokens` can overshoot the cap by the calls in
 | `incumbent.json`, `incumbent.json.bak` | Current policy and the one before it |
 | `archive.jsonl` | One record per evaluated candidate, with gate results |
 | `episodes.jsonl` | Verified train episodes with messages, reasoning and `data_rights_lane` |
+| `pending-promotion.json` | Exists only during a promotion |
 | `status.json` | Live phase, budget and counters |
 
-A lock allows one loop per directory, and smoke and live runs cannot share one. Episodes served
-by closed models are labeled `red`. Filter by `data_rights_lane` before any training use.
+A lock allows one loop per directory, and smoke and live runs cannot share one. `--live-policy-out`
+and its `.bak` must not be one of these files.
+
+A failed promotion restores both policies, their `.bak` files and the archive. After a crash, the
+next start finishes the pending promotion. It needs the same `--live-policy-out`.
+
+## Data rights
+
+An episode contains the policy text, so its `data_rights_lane` covers the solver and the proposer.
+A closed solver or proposer makes it `red`. An unknown one makes it at most `amber`. Only a
+verified open-weight solver with an open-weight policy is `green`. A policy inherits the class of
+the incumbent and of every earlier proposal in the archive. The archive stores the class,
+so it survives a restart. Records without one count as unknown. Filter by `data_rights_lane` before
+any training use.
 
 To roll back, stop the loop and copy the `.bak` file over the policy file. Do this for the live
 policy file too.
