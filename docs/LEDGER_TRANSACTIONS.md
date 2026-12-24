@@ -74,6 +74,39 @@ was added, edited or deleted. So keep the old files in place after the import. T
 check does not detect writes made while a runner is already running, or changes to the
 old niche archive file.
 
+## Quorum stops
+
+With `--witness-futility-stop`, a quorum that can no longer win is stopped and a stop
+record is stored in the same transaction as its batch. The record names the attempt,
+receipts, base, policy, evidence floor, baseline and references, and carries a hash of
+its content. Replay checks the hash and batch of every stop on the ledger, even one that no
+longer matters to it. Before a stop judges a patch, replay also recomputes the loss from the
+receipts. A mismatch is reported as corruption. The hash detects damage and records moved between
+batches. It is not a signature: someone who can write the database can forge a record.
+
+Only a stop record makes an under-quorum batch final, and only under the same rules.
+If two attempts with the same patch are verified at once, the first judged batch wins. The
+later one is stored as a duplicate and can neither promote nor enter the niche archive.
+There is one exception. A run that ended in `llm_error` or `worker_error` may publish a full
+quorum but may not enter the archive. Its patch is judged for the frontier only, so a later
+clean run can still enter a niche with a quorum of its own. A missing or unknown run status
+counts as judged for both. A stop is final for both,
+whatever the status of its run.
+Every other partial batch was interrupted, so its patch can be measured again.
+
+The first stop also raises the ledger schema from 1 to 2. Older code refuses schema 2
+instead of measuring a stopped patch again.
+
+| Ledger | Older code | This code |
+| --- | --- | --- |
+| Schema 1, partial batches from older code | Retryable | Retryable |
+| Schema 1, written by this code without a stop | Works as before | Works |
+| Schema 2, after the first stop | Refuses every read and write | Stopped patches stay judged |
+
+In a mixed fleet, the first stop makes every older process on that ledger fail, including
+verifications it has in flight. So keep the flag off until all of them run this code.
+Turning the flag off later stops new records but does not lower the schema.
+
 ## Reading and rollback
 
 `LedgerStore` and the CLI read either layout. For tools that parse the files:
@@ -91,6 +124,11 @@ Pass `--skip-unsafe-niches` to leave such archives out. The output lists them un
 To roll back, stop all runners, export to a new directory and point the older
 version at it. The original files are the snapshot from before the import, so using
 them directly drops everything published since.
+
+The file layout has no place for stop records, so the export refuses a ledger that has
+any. `--drop-stops` accepts the loss and lists the affected attempts under
+`dropped_stops`. Older code can then measure those patches again, and one of them could
+promote on the new draw. Without a stop record a rollback loses nothing.
 
 The portfolio state file needs the same care. An older supervisor rejects a state
 file with the three `backpressure_*` hill fields. Back the file up before upgrading,

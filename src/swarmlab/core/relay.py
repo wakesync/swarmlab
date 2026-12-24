@@ -1,8 +1,9 @@
 """Pure relay policy. The caller supplies independently witnessed measurements."""
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from enum import IntEnum
-from math import isfinite
+from math import inf, isfinite, nextafter
 
 
 def witnessed_median(values: list[float], *, minimize: bool) -> float:
@@ -115,3 +116,77 @@ class Policy:
             noise_floor_ratio=self.noise_floor_ratio,
             min_witness_replicates=self.quorum,
         )
+
+
+def screen_threshold(
+    reference: float,
+    policy: Policy,
+    *,
+    minimize: bool,
+    margin_ratio: float = 0,
+    min_delta: float = 0,
+    noise_allowance_ratio: float | None = None,
+) -> float:
+    """Worst screen metric that still earns a full verify.
+
+    With ``noise_allowance_ratio`` the screen must show the promotion floor less
+    that allowance, and is never looser than the reference itself.
+    """
+    required = min_delta - abs(reference) * margin_ratio
+    if noise_allowance_ratio is not None:
+        floor = max(policy.min_delta, abs(reference) * policy.noise_floor_ratio)
+        required = max(0.0, floor - abs(reference) * noise_allowance_ratio)
+    return reference - required if minimize else reference + required
+
+
+def quorum_reachable(
+    candidate: SeedCandidate,
+    values: Sequence[float],
+    current: float | None,
+    policy: Policy,
+    *,
+    minimize: bool,
+    allow_equal: bool = False,
+) -> bool:
+    """Whether some finite values for the missing replicates could still be accepted.
+
+    Acceptance is monotone in every replicate, so filling the gaps with the best
+    finite float decides it exactly. ``False`` means the quorum is already lost.
+    ``True`` never accepts anything: that still takes every replicate.
+    ``allow_equal`` is the empty-niche rule, which only asks for no regression.
+    """
+    best = nextafter(-inf if minimize else inf, 0.0)
+    filled = [*values, *[best] * (policy.quorum - len(values))]
+    if not filled or not all(isfinite(v) for v in values):
+        return False
+    median = witnessed_median(filled, minimize=minimize)
+    complete = replace(candidate, metric=median, witness_replicates=len(filled))
+    if allow_equal and current is not None:
+        # Without a reference, ``accepts`` checks only the evidence and the policy.
+        return (
+            policy.accepts(complete, None, minimize)
+            and isfinite(current)
+            and (median <= current if minimize else median >= current)
+        )
+    return policy.accepts(complete, current, minimize)
+
+
+def quorum_lost(
+    candidate: SeedCandidate,
+    values: Sequence[float],
+    bars: Sequence[tuple[float | None, bool]],
+    policy: Policy,
+    *,
+    minimize: bool,
+) -> bool:
+    """Whether the quorum can no longer meet any ``(reference, allow_equal)`` bar.
+
+    References only improve, so a lost quorum stays lost. The exception is a noise
+    floor above 100%, where a better reference can have an easier bar.
+    """
+    return policy.noise_floor_ratio <= 1 and not any(
+        quorum_reachable(
+            candidate, values, reference, policy, minimize=minimize, allow_equal=allow_equal
+        )
+        for reference, allow_equal in bars
+    )

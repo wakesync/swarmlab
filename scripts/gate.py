@@ -49,23 +49,30 @@ VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
 MAX_JOBS = 64
 CANCEL_POLL_SECONDS = 0.2
 
-# Seconds per test file measured on hosted runners (2026-12-22), used only to
+# Seconds per test file measured on hosted runners (2026-12-24), used only to
 # balance `test --shard i/n`. A stale or missing entry can skew the balance but can
 # never drop a file. Refresh from the junit-shard-*.xml files in the CI artifacts.
 DEFAULT_TEST_SECONDS = 3
 TEST_SECONDS: dict[str, int] = {
     "tests/test_live_agent_and_rlvr.py": 123,
+    "tests/test_witness_decision.py": 110,
+    "tests/test_ticket_agent.py": 87,
     "tests/test_fp2_packs.py": 79,
+    "tests/test_ticket_checker.py": 72,
     "tests/test_firecracker_cluster.py": 67,
     "tests/test_two_stage_witness.py": 62,
+    "tests/test_cpu_perf_regression.py": 59,
+    "tests/test_scrub_multiline.py": 59,
     "tests/test_smithers_sidecar.py": 57,
     "tests/test_liquid_fuzzer.py": 50,
     "tests/test_reference_bench_admission.py": 45,
     "tests/test_run1_staging.py": 42,
     "tests/test_indexer_bench.py": 40,
+    "tests/test_oss_ticket_pack.py": 32,
     "tests/test_anti_vacuity.py": 31,
     "tests/test_witness_admission.py": 27,
     "tests/test_arena_benchmark.py": 26,
+    "tests/test_s5_engine.py": 21,
     "tests/test_itf_jobticket.py": 19,
     "tests/test_swarm_experiments.py": 18,
     "tests/test_openswarm_runner.py": 18,

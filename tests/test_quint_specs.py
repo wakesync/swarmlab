@@ -76,6 +76,7 @@ def test_lifecycle_simulations() -> None:
         "PASS counterexample relay_lineage inv_cumulative_base step=buggyBaseStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_ledger_monotone step=buggyLedgerStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_frontier_monotone step=buggyFrontierStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_stop_is_final step=buggyRedrawStep seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_pin step=steal seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_fence step=stale seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_once step=duplicate seed=35 exit=1",

@@ -73,6 +73,7 @@ from swarmlab.harness.live_agent import (
     ChatToolCall,
     DiffResult,
     FrontierHint,
+    LiveMicroVMAgent,
     LiveRunOutcome,
     LLMUsage,
     RepoSource,
@@ -455,6 +456,27 @@ def _run_fleet(
     runner = FleetRunner(config)
     runner.run()
     return runner
+
+
+def test_saved_replicates_name_their_witness_node(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submit = LiveMicroVMAgent._submit
+
+    def submit_and_save(self: LiveMicroVMAgent, *args: Any) -> None:
+        submit(self, *args)
+        self._emit("witness.saved", {"reason": "quorum_lost", "replicate": 2})
+
+    monkeypatch.setattr(LiveMicroVMAgent, "_submit", submit_and_save)
+    _run_fleet(tmp_path, problem, workers, [3], concurrency=1, board=None, prompts=[])
+    with TelemetryStore(tmp_path / "telemetry.db") as store:
+        events = list(store.iter_events("fleet-dvr"))
+    (saved,) = [e for e in events if e.payload.get("event") == "witness.saved"]
+    (verdict,) = [e for e in events if e.kind is EventKind.ORACLE_VERDICT]
+    assert saved.payload["witness_node_id"] == verdict.payload["witness_node_id"] != saved.node_id
 
 
 def test_two_agent_fleet_dvr_bundle_keeps_vms_cohort_frontier_and_lifecycle(

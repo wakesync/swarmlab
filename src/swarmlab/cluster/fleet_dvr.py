@@ -52,6 +52,7 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     # are operational signals, never Witness oracle verdicts.
     "witness.screen": EventKind.METRIC_SAMPLE,
     "witness.admission": EventKind.METRIC_SAMPLE,
+    "witness.saved": EventKind.METRIC_SAMPLE,
     "referee.verdict": EventKind.METRIC_SAMPLE,
     "referee.error": EventKind.METRIC_SAMPLE,
     # MAP-Elites branched frontier telemetry (operational archive signals,
@@ -213,6 +214,10 @@ def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str,
         if "value" not in out:
             wait_ms = _finite_float(out.get("queue_wait_ms"))
             out["value"] = wait_ms if wait_ms is not None else 0.0
+    elif kind == "witness.saved":
+        # One event per replicate not run, so a plain count is the saving.
+        out.setdefault("name", "witness_saved")
+        out.setdefault("value", 1.0)
     elif kind == "referee.verdict":
         action = out.get("action")
         if "name" not in out:

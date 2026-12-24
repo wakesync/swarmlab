@@ -41,6 +41,7 @@ import base64
 import contextlib
 import fnmatch
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -81,6 +82,9 @@ from swarmlab.contracts import (
     Verdict,
     VerificationReceipt,
     attempt_id_matches_content,
+    canonical_json,
+    canonical_json_bytes,
+    canonical_sha256,
     compute_attempt_id,
     compute_frontier,
     compute_marginal_delta,
@@ -106,6 +110,9 @@ from swarmlab.contracts.ledger_db import (
     PUBLICATION_LOCK_TIMEOUT_S,
     LedgerUnavailableError,
     append_batch,
+    audit_key,
+    load_stops,
+    save_stop,
     transaction,
 )
 from swarmlab.contracts.ledger_import import ensure_ledger
@@ -2909,6 +2916,12 @@ class WitnessScreenPolicy:
     timeout_seconds: int = 300
     margin_ratio: float = 0.0
     min_delta: float = 0.0
+    # Opt-in: ask the screen for the promotion floor less this noise allowance,
+    # instead of a plain margin around the reference. Never looser than the reference.
+    noise_allowance_ratio: float | None = None
+    # Share of would-be threshold rejections that get a full verify anyway.
+    audit_fraction: float = 0.0
+    audit_seed: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -2933,6 +2946,65 @@ class WitnessScreenPolicy:
             or self.min_delta < 0.0
         ):
             raise ValueError("WitnessScreenPolicy.min_delta must be finite and >= 0.0")
+        allowance = self.noise_allowance_ratio
+        if allowance is not None:
+            if isinstance(allowance, bool) or not math.isfinite(allowance) or allowance < 0.0:
+                raise ValueError(
+                    "WitnessScreenPolicy.noise_allowance_ratio must be finite and >= 0.0"
+                )
+            if self.margin_ratio or self.min_delta:
+                raise ValueError(
+                    "WitnessScreenPolicy.noise_allowance_ratio replaces margin_ratio and min_delta"
+                )
+        if isinstance(self.audit_fraction, bool) or not 0.0 <= self.audit_fraction <= 1.0:
+            raise ValueError("WitnessScreenPolicy.audit_fraction must be in 0.0..1.0")
+        if self.audit_fraction and allowance is None:
+            raise ValueError("WitnessScreenPolicy.audit_fraction requires noise_allowance_ratio")
+        if type(self.audit_seed) is not int:
+            raise ValueError("WitnessScreenPolicy.audit_seed must be an integer")
+
+    def audits(self, key: bytes, cohort: str) -> bool:
+        """Keyed draw: the same cohort always gets the same answer.
+
+        ``key`` never leaves the ledger, so a submitter cannot compute the draw.
+        """
+        digest = hmac.digest(key, f"{self.audit_seed}:{cohort}".encode(), "sha256")
+        return int.from_bytes(digest[:8], "big") < self.audit_fraction * 2**64
+
+
+def normalized_patch(patch_diff: str) -> str:
+    """Drop index lines, hunk positions, context, blank changes and spacing."""
+    out: list[str] = []
+    old = new = 0  # Lines left in the current hunk, where "+++i;" is code and not a header.
+    for line in patch_diff.split("\n"):
+        in_hunk = old > 0 or new > 0
+        if in_hunk:
+            old -= line[:1] in ("", " ", "\r", "\t", "-")
+            new -= line[:1] in ("", " ", "\r", "\t", "+")
+        elif hunk := _DIFF_HUNK_HEADER_RE.match(line):
+            old, new = int(hunk[2] or 1), int(hunk[4] or 1)
+        if not in_hunk and line.startswith(("diff ", "+++", "---")):
+            out.append(line.rstrip("\r"))
+        elif line[:1] in ("+", "-") and line[1:].strip():
+            out.append(line[0] + "".join(line[1:].split()))
+    return "\n".join(out)
+
+
+def audit_cohort(
+    problem: ProblemSpec, patch_diff: str, screen: WitnessScreenPolicy, policy: relay.Policy
+) -> str:
+    """Identity of an audit draw. Excludes everything a resubmission changes."""
+    return canonical_sha256(
+        {
+            "problem_id": problem.problem_id,
+            "base_sha": problem.base_sha,
+            "verifier": problem.verifier.command,
+            "screen": screen.command,
+            "noise_allowance_ratio": screen.noise_allowance_ratio,
+            "policy": asdict(policy),
+            "patch": normalized_patch(patch_diff),
+        }
+    )
 
 
 @dataclass(frozen=True)
@@ -2958,8 +3030,14 @@ def _witness_screen_escalate(
     policy: WitnessScreenPolicy,
     direction: str,
     reference: float | None,
+    promotion: relay.Policy | None = None,
+    allow_equal: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(escalate_to_tier2, reason)`` for a Tier 1 Witness screen."""
+    """Return ``(escalate_to_tier2, reason)`` for a Tier 1 Witness screen.
+
+    An empty niche (``allow_equal``) has no promotion floor, so it always uses the
+    plain margin.
+    """
     if not screen.passed:
         return False, screen.reason or "screen failed"
     if not screen.security_acceptance:
@@ -2971,12 +3049,18 @@ def _witness_screen_escalate(
         return False, screen.reason or "screen metric missing or non-finite"
     if reference is None:
         return True, "no_reference"
+    threshold = relay.screen_threshold(
+        reference,
+        promotion or DEFAULT_POLICY,
+        minimize=direction == "minimize",
+        margin_ratio=policy.margin_ratio,
+        min_delta=policy.min_delta,
+        noise_allowance_ratio=None if allow_equal else policy.noise_allowance_ratio,
+    )
     if direction == "minimize":
-        threshold = reference + abs(reference) * policy.margin_ratio - policy.min_delta
         if screen.metric <= threshold:
             return True, "competitive"
         return False, f"screen metric {screen.metric:.6g} > threshold {threshold:.6g}"
-    threshold = reference - abs(reference) * policy.margin_ratio + policy.min_delta
     if screen.metric >= threshold:
         return True, "competitive"
     return False, f"screen metric {screen.metric:.6g} < threshold {threshold:.6g}"
@@ -3840,6 +3924,7 @@ class _RawBatch:
     attempt_id: str
     attempt: bytes | None
     receipts: tuple[tuple[str, bytes], ...]
+    stop: Mapping[str, Any] | None = None
 
     def decode(self, problem: ProblemSpec) -> tuple[Attempt | None, list[VerificationReceipt]]:
         samples = [_decode_record(VerificationReceipt, rid, raw) for rid, raw in self.receipts]
@@ -3851,6 +3936,30 @@ class _RawBatch:
             return None, samples
         attempt = _decode_record(Attempt, self.attempt_id, self.attempt)
         return (attempt if attempt.problem_id == problem.problem_id else None), samples
+
+
+def _checked_stops(
+    db: sqlite3.Connection, problem: ProblemSpec, after: int = 0
+) -> dict[int, dict[str, Any]]:
+    """Decode every stop on the ledger, each checked against the batch it is attached to.
+
+    This covers all problems and does not ask whether the stop still matters. A stop that
+    was moved away leaves its patch looking retryable, so it must be caught where it is now.
+    """
+    out: dict[int, dict[str, Any]] = {}
+    for seq, raw in load_stops(db, after).items():
+        row = db.execute(
+            "SELECT problem_id, attempt_id, receipt_ids FROM batches WHERE seq=?", (seq,)
+        ).fetchone()
+        if row is None:
+            raise LedgerIntegrityError(f"quorum stop record {seq} has no batch")
+        binding = _stop_binding(problem, row[1], json.loads(row[2]))
+        if row[0] != problem.problem_id:
+            # Only the base of the caller's own problem is known here.
+            del binding["base_sha"]
+            binding["problem_id"] = row[0]
+        out[seq] = _decode_stop(raw, binding)
+    return out
 
 
 def _raw_batches(
@@ -3870,6 +3979,8 @@ def _raw_batches(
         ).fetchone()
         return None if row is None else bytes(row[0])
 
+    # Reads of a single attempt never use stops.
+    stops = {} if attempt_id else _checked_stops(db, problem, after)
     out: list[_RawBatch] = []
     for seq, problem_id, owner, receipt_ids in rows:
         if problem_id != problem.problem_id:
@@ -3882,7 +3993,9 @@ def _raw_batches(
             samples.append((rid, raw))
         if not samples:
             raise ValueError(f"Invalid relay batches: batch {seq} is empty")
-        out.append(_RawBatch(int(seq), owner, body("attempts", owner), tuple(samples)))
+        out.append(
+            _RawBatch(int(seq), owner, body("attempts", owner), tuple(samples), stops.get(int(seq)))
+        )
     return out
 
 
@@ -3944,6 +4057,99 @@ class NicheReference:
 type NicheReferenceProbe = Callable[[str], NicheReference | None]
 
 
+@dataclass(frozen=True)
+class LostQuorum:
+    """The agent's reason to stop: the frontier and this niche bar are out of reach."""
+
+    niche: NicheReference | None = None
+
+
+_STOP_SCHEMA = "swarmlab.quorum-stop.v1"
+
+
+def _stop_rules(
+    policy: relay.Policy, floor: EvidenceLevel, baseline: float | None
+) -> dict[str, object]:
+    """The rules a stop was decided under. It says nothing about any other rules."""
+    return {"policy": asdict(policy), "evidence_floor": int(floor), "baseline": baseline}
+
+
+def _stop_binding(
+    problem: ProblemSpec, attempt_id: str, receipt_ids: Sequence[str]
+) -> dict[str, object]:
+    return {
+        "schema": _STOP_SCHEMA,
+        "problem_id": problem.problem_id,
+        "base_sha": problem.base_sha,
+        "attempt_id": attempt_id,
+        "receipt_ids": list(receipt_ids),
+    }
+
+
+def _encode_stop(content: Mapping[str, object]) -> bytes:
+    stop_id = sha256_text(f"{_STOP_SCHEMA}\0{canonical_json(content)}")
+    return canonical_json_bytes({**content, "stop_id": stop_id})
+
+
+def _decode_stop(raw: bytes, binding: Mapping[str, object]) -> dict[str, Any]:
+    """Check a stored stop against its own hash and the batch it is attached to."""
+    try:
+        content = cast(dict[str, Any], json.loads(raw))
+        content.pop("stop_id")
+        ok = _encode_stop(content) == raw and all(content[k] == v for k, v in binding.items())
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise LedgerIntegrityError("malformed quorum stop record") from exc
+    if not ok:
+        raise LedgerIntegrityError("quorum stop record does not match its batch")
+    return content
+
+
+def _open_bars(
+    score: float | None, frontier_judged: bool, niche: NicheReference | None
+) -> list[tuple[float | None, bool]]:
+    """The ``(reference, allow_equal)`` bars a patch may still win."""
+    bars: list[tuple[float | None, bool]] = [] if frontier_judged else [(score, False)]
+    if niche is not None:
+        bars.append((niche.reference, niche.allow_equal))
+    return bars
+
+
+def _stop_judges(
+    stop: Mapping[str, Any],
+    candidate: relay.SeedCandidate,
+    values: Sequence[float],
+    policy: relay.Policy,
+    floor: EvidenceLevel,
+    *,
+    baseline: float | None,
+    score: float | None,
+    frontier_judged: bool,
+    minimize: bool,
+) -> bool:
+    """Whether a checked stop judges its batch under the caller's rules.
+
+    The claim is recomputed from the receipts, so a stop that the evidence does
+    not support is corruption and never silently blocks a patch.
+    """
+    rules = _stop_rules(policy, floor, baseline)
+    if any(stop.get(key) != value for key, value in rules.items()):
+        return False
+    try:
+        niche = None if stop["niche"] is None else NicheReference(**stop["niche"])
+        supported = stop["frontier_reference"] == score and relay.quorum_lost(
+            candidate,
+            values,
+            _open_bars(score, frontier_judged, niche),
+            policy,
+            minimize=minimize,
+        )
+    except (KeyError, TypeError) as exc:
+        raise LedgerIntegrityError("malformed quorum stop record") from exc
+    if not supported:
+        raise LedgerIntegrityError("quorum stop record is not supported by its receipts")
+    return True
+
+
 def _validate_baseline_metric(value: object) -> float | None:
     if value is None:
         return None
@@ -3979,12 +4185,43 @@ def guarded_frontier(
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
+    replay = _replay_ledger(
+        root, problem, floor, policy, baseline_metric, timeout=timeout, check=check
+    )
+    return replay.seed, replay.delta, replay.batches, replay.seen
+
+
+def _replay_ledger(
+    root: Path,
+    problem: ProblemSpec,
+    floor: EvidenceLevel,
+    policy: relay.Policy,
+    baseline_metric: float | None,
+    *,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
+) -> _FrontierReplay:
     ensure_ledger(root, timeout=timeout, check=check)
     replay = _FrontierReplay(problem, floor, policy, baseline_metric)
     with transaction(root, timeout=timeout, check=check) as db:
         raw = _raw_batches(db, problem)
     replay.extend(raw)
-    return replay.seed, replay.delta, replay.batches, replay.seen
+    return replay
+
+
+# Runs that ended any other way publish evidence but may not enter the niche archive.
+NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
+# The only ineligible statuses that leave the niche open for a clean retry.
+NICHE_RETRY_STATUSES: frozenset[str] = frozenset({"llm_error", "worker_error"})
+
+
+def settles_niche(metadata: Mapping[str, str]) -> bool:
+    """Whether a full quorum of this attempt was also its patch's one try at a niche.
+
+    Only the documented error statuses leave it open. A missing or unknown status counts
+    as settled, so a status nobody has considered cannot buy a patch another draw.
+    """
+    return metadata.get("run_status") not in NICHE_RETRY_STATUSES
 
 
 class _FrontierReplay:
@@ -4002,12 +4239,16 @@ class _FrontierReplay:
         baseline_metric: float | None,
     ) -> None:
         self.problem, self.floor, self.policy = problem, floor, policy
-        self.score = resolve_effective_baseline(problem, baseline_metric)
+        self.baseline = self.score = resolve_effective_baseline(problem, baseline_metric)
         self.seed: relay.SeedCandidate | None = None
         self.delta = 0.0
         self.seq = 0
         self.batches: list[list[str]] = []
+        # Patches that had their one try at the frontier.
         self.seen: set[str] = set()
+        # The subset that also had its one try at a niche. A stop settles both, but a
+        # full quorum from a run that could not enter a niche settles only the frontier.
+        self.niche_seen: set[str] = set()
 
     def extend(self, raw: Sequence[_RawBatch]) -> None:
         direction = self.problem.verifier.direction
@@ -4015,10 +4256,21 @@ class _FrontierReplay:
             a, samples = item.decode(self.problem)
             self.seq = item.seq
             self.batches.append([r.receipt_id for r in samples])
-            if not a or a.patch_diff in self.seen:
+            if not a or a.patch_diff in self.niche_seen:
                 continue
             candidate = measured_candidate(self.problem, a, samples, self.floor)
-            if not candidate or len(samples) < self.policy.quorum:
+            if not candidate:
+                continue
+            if len(samples) < self.policy.quorum:
+                # Only a recorded stop is as final as a completed losing quorum. Any
+                # other partial batch was interrupted, so its patch may be retried.
+                if item.stop is not None and self._stopped(item.stop, candidate, samples):
+                    self.seen.add(a.patch_diff)
+                    self.niche_seen.add(a.patch_diff)
+                continue
+            if settles_niche(a.metadata):
+                self.niche_seen.add(a.patch_diff)
+            if a.patch_diff in self.seen:
                 continue
             self.seen.add(a.patch_diff)
             if self.policy.accepts(candidate, self.score, direction.value == "minimize"):
@@ -4026,12 +4278,46 @@ class _FrontierReplay:
                 self.seed = candidate
                 self.score = candidate.metric
 
+    def _stopped(
+        self,
+        stop: Mapping[str, Any],
+        candidate: relay.SeedCandidate,
+        samples: Sequence[VerificationReceipt],
+    ) -> bool:
+        return _stop_judges(
+            stop,
+            candidate,
+            [r.metric_value for r in samples if r.metric_value is not None],
+            self.policy,
+            self.floor,
+            baseline=self.baseline,
+            score=self.score,
+            frontier_judged=candidate.patch_diff in self.seen,
+            minimize=self.problem.verifier.direction.value == "minimize",
+        )
+
+    def lost(
+        self,
+        candidate: relay.SeedCandidate,
+        samples: Sequence[VerificationReceipt],
+        niche: NicheReference | None,
+    ) -> bool:
+        """Whether the batch can no longer win anything its patch may still win."""
+        return relay.quorum_lost(
+            candidate,
+            [r.metric_value for r in samples if r.metric_value is not None],
+            _open_bars(self.score, candidate.patch_diff in self.seen, niche),
+            self.policy,
+            minimize=self.problem.verifier.direction.value == "minimize",
+        )
+
 
 DEFAULT_POLICY = relay.Policy()
 _COMMIT_RETRY_S = 0.25
 _LOOKUP_GRACE_S = 5.0
 # Runs inside the publication transaction, and again on every retry. The result of
-# the committed try is returned as ``RecordedAttempt.niche_commit``.
+# the committed try is returned as ``RecordedAttempt.niche_commit``. The candidate is
+# None when nothing was measured or the patch already had its try at a niche.
 type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
 
 
@@ -4063,8 +4349,13 @@ def record_live_attempt(
     timeout: float = PUBLICATION_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
     niche_update: NicheUpdate | None = None,
+    lost: LostQuorum | None = None,
 ) -> RecordedAttempt:
     """Commit problem, attempt, ordered receipts, decision and niche update together.
+
+    ``lost`` marks an under-quorum batch as deliberately stopped, so its patch counts
+    as judged. It is rechecked against the committed frontier and stored in the same
+    transaction. From then on the ledger refuses code that cannot read stops.
 
     The frontier reference is replayed inside the write transaction from
     *eligible* receipts only (:func:`is_eligible_receipt`: security-accepted and
@@ -4166,7 +4457,7 @@ def record_live_attempt(
                         _decode_record(VerificationReceipt, record.receipt_id, bytes(row[0]))
                         continue
                 LedgerStore.put_record(db, path, record, payload)
-            append_batch(
+            seq = append_batch(
                 db,
                 publication,
                 problem.problem_id,
@@ -4174,8 +4465,24 @@ def record_live_attempt(
                 receipt_ids,
                 json.dumps(asdict(decision), sort_keys=True),
             )
+            if (
+                lost is not None
+                and candidate is not None
+                and len(samples) < policy.quorum
+                and attempt.patch_diff not in replay.niche_seen
+                and replay.lost(candidate, samples, lost.niche)
+            ):
+                content = {
+                    **_stop_binding(problem, attempt.attempt_id, receipt_ids),
+                    **_stop_rules(policy, evidence_floor, effective_baseline),
+                    "frontier_reference": reference,
+                    "niche": asdict(lost.niche) if lost.niche is not None else None,
+                }
+                save_stop(db, seq, _encode_stop(content))
             if niche_update is not None:
-                niche_commit = niche_update(db, candidate)
+                # One try per patch: a racing duplicate is not a second draw.
+                settled = attempt.patch_diff in replay.niche_seen
+                niche_commit = niche_update(db, None if settled else candidate)
         return decision
 
     uncertain = False
@@ -4989,6 +5296,7 @@ class LiveMicroVMAgent:
         niche_reference: NicheReferenceProbe | None = None,
         on_seed_committed: Callable[[str], None] | None = None,
         niche_update: Callable[[Attempt, str], NicheUpdate] | None = None,
+        futility_stop: bool = False,
     ) -> None:
         if (
             type(max_board_reads) is not int
@@ -5045,6 +5353,7 @@ class LiveMicroVMAgent:
         self._niche_reference = niche_reference
         self._on_seed_committed = on_seed_committed
         self._niche_update = niche_update
+        self._futility_stop = futility_stop
 
     @property
     def budget(self) -> BudgetMeter:
@@ -5813,6 +6122,56 @@ class LiveMicroVMAgent:
         )
         return verified[0].patch_diff if verified is not None else None
 
+    def _screen_decision(
+        self,
+        screen: WitnessScreenResult,
+        policy: WitnessScreenPolicy,
+        reference: float | None,
+        patch_diff: str,
+    ) -> tuple[bool, str, NicheReference | None]:
+        """Return ``(escalate, reason, niche)``, with ``niche`` set only when it decided."""
+        direction = self._problem.verifier.direction.value
+        escalated, reason = _witness_screen_escalate(
+            screen,
+            policy=policy,
+            direction=direction,
+            reference=reference,
+            promotion=self._policy,
+        )
+        if not escalated and self._niche_reference is not None:
+            target = self._niche_reference(patch_diff)
+            if target is not None:
+                niche_escalated, niche_reason = _witness_screen_escalate(
+                    screen,
+                    policy=policy,
+                    direction=direction,
+                    reference=target.reference,
+                    promotion=self._policy,
+                    allow_equal=target.allow_equal,
+                )
+                if niche_escalated:
+                    return True, f"niche_{niche_reason}", target
+        return escalated, reason, None
+
+    def _lost_quorum(
+        self,
+        candidate: relay.SeedCandidate,
+        values: Sequence[float],
+        reference: float | None,
+        seen: set[str],
+    ) -> LostQuorum | None:
+        """Why finishing the quorum cannot promote on the frontier or in a niche, or None."""
+        if self._niche_reference is None and self._niche_update is not None:
+            # Without a probe the niche bar is unknown, so never call it lost.
+            return None
+        niche = self._niche_reference(candidate.patch_diff) if self._niche_reference else None
+        bars = [] if candidate.patch_diff in seen else [(reference, False)]
+        if niche is not None:
+            bars.append((niche.reference, niche.allow_equal))
+        minimize = self._problem.verifier.direction.value == "minimize"
+        lost = relay.quorum_lost(candidate, values, bars, self._policy, minimize=minimize)
+        return LostQuorum(niche) if lost else None
+
     def _submit(
         self,
         diff: DiffResult,
@@ -5896,6 +6255,7 @@ class LiveMicroVMAgent:
             parent_attempt_id=parent,
         )
         self._emit("oracle.started", {"attempt_id": attempt.attempt_id})
+        audited = False
 
         if self._witness_screen is not None:
             pre_decision = self._gate.inspect(problem, attempt.patch_diff)
@@ -5934,31 +6294,14 @@ class LiveMicroVMAgent:
                     check=check_cancelled,
                 )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
-                direction = problem.verifier.direction.value
-                escalated, screen_reason = _witness_screen_escalate(
-                    screen,
-                    policy=self._witness_screen,
-                    direction=direction,
-                    reference=reference,
+                screen_policy = self._witness_screen
+                escalated, screen_reason, niche_used = self._screen_decision(
+                    screen, screen_policy, reference, attempt.patch_diff
                 )
-                niche_reference_used: float | None = None
-                niche_key_used: str | None = None
-                if not escalated and self._niche_reference is not None:
-                    niche_target = self._niche_reference(attempt.patch_diff)
-                    if niche_target is not None:
-                        niche_escalated, niche_reason = _witness_screen_escalate(
-                            screen,
-                            policy=self._witness_screen,
-                            direction=direction,
-                            reference=niche_target.reference,
-                        )
-                        if niche_escalated:
-                            escalated = True
-                            screen_reason = f"niche_{niche_reason}"
-                            niche_reference_used = niche_target.reference
-                            niche_key_used = niche_target.niche_key
                 screen_payload: dict[str, object] = {
                     "attempt_id": attempt.attempt_id,
+                    # Rejected patches never reach the ledger. This makes repeats countable.
+                    "patch_sha256": sha256_utf8(attempt.patch_diff),
                     "passed": screen.passed,
                     "metric": screen.metric,
                     "reference": reference,
@@ -5967,12 +6310,58 @@ class LiveMicroVMAgent:
                     "vm_wall_ms": screen.vm_wall_ms,
                     "node": screen.node,
                 }
-                if niche_key_used is not None:
-                    screen_payload["niche_key"] = niche_key_used
-                    screen_payload["niche_reference"] = niche_reference_used
+                if niche_used is not None and niche_used.niche_key is not None:
+                    screen_payload["niche_key"] = niche_used.niche_key
+                    screen_payload["niche_reference"] = niche_used.reference
+                    screen_payload["niche_allow_equal"] = niche_used.allow_equal
+                saved = False
+                if screen_policy.noise_allowance_ratio is not None:
+                    default_escalated = (
+                        escalated
+                        or self._screen_decision(
+                            screen,
+                            replace(screen_policy, noise_allowance_ratio=None, audit_fraction=0.0),
+                            reference,
+                            attempt.patch_diff,
+                        )[0]
+                    )
+                    cohort = audit_cohort(problem, attempt.patch_diff, screen_policy, self._policy)
+                    # Only the allowance's own rejections. The plain screen never paid
+                    # for the others, so auditing them would add cost.
+                    audited = (
+                        default_escalated
+                        and not escalated
+                        and screen_policy.audit_fraction > 0
+                        and screen_policy.audits(
+                            audit_key(self._ledger_root, check=check_cancelled), cohort
+                        )
+                    )
+                    if audited:
+                        escalated = True
+                        screen_reason = f"audit: {screen_reason}"
+                    saved = default_escalated and not escalated
+                    screen_payload.update(
+                        escalated=escalated,
+                        reason=screen_reason,
+                        audit=audited,
+                        audit_cohort=cohort,
+                        default_escalated=default_escalated,
+                    )
                 if screen.host_telemetry is not None:
                     screen_payload["host_telemetry"] = host_telemetry_compact(screen.host_telemetry)
                 self._emit("witness.screen", screen_payload)
+                if saved:
+                    # Only the first verify was certain to run under the default rule.
+                    self._emit(
+                        "witness.saved",
+                        {
+                            "attempt_id": attempt.attempt_id,
+                            "reason": "screen_below_promotion_bar",
+                            "replicate": 1,
+                            "quorum": self._policy.quorum,
+                            "reference": reference,
+                        },
+                    )
                 screen_hw = (
                     " | " + format_host_telemetry_brief(screen.host_telemetry)
                     if screen.host_telemetry is not None
@@ -6030,20 +6419,22 @@ class LiveMicroVMAgent:
         receipt, trace = evaluate()
         traces = [trace]
         additional: list[VerificationReceipt] = []
+        lost: LostQuorum | None = None
         effective_baseline = self._effective_baseline_metric()
+        reference = effective_baseline
         first = measured_candidate(problem, attempt, [receipt], self._evidence_floor)
         if first and self._policy.quorum > 1:
             # A finished replicate is in hand, so wait as long as a publication would.
-            seed, _, _, seen = guarded_frontier(
+            replay = _replay_ledger(
                 self._ledger_root,
                 problem,
                 self._evidence_floor,
                 self._policy,
-                baseline_metric=effective_baseline,
+                effective_baseline,
                 timeout=PUBLICATION_LOCK_TIMEOUT_S,
                 check=check_cancelled,
             )
-            reference = seed.metric if seed else effective_baseline
+            seen, reference = replay.seen, replay.score
             minimize = problem.verifier.direction.value == "minimize"
             single_policy = relay.Policy(self._policy.min_delta, self._policy.noise_floor_ratio)
             should_escalate = attempt.patch_diff not in seen and single_policy.accepts(
@@ -6051,7 +6442,7 @@ class LiveMicroVMAgent:
             )
             if (
                 not should_escalate
-                and attempt.patch_diff not in seen
+                and attempt.patch_diff not in replay.niche_seen
                 and self._niche_reference is not None
             ):
                 niche_target = self._niche_reference(attempt.patch_diff)
@@ -6079,9 +6470,26 @@ class LiveMicroVMAgent:
                         break
                     traces.append(replicate_trace)
                     additional.append(sample)
-                    if not measured_candidate(
-                        problem, attempt, [receipt, sample], self._evidence_floor
-                    ):
+                    done = [receipt, *additional]
+                    partial = measured_candidate(problem, attempt, done, self._evidence_floor)
+                    if not partial:
+                        break
+                    if not self._futility_stop or len(done) >= self._policy.quorum:
+                        continue
+                    # An older reference is easier to beat, so it is safe to keep.
+                    with contextlib.suppress(LedgerUnavailableError):
+                        seed, _, _, seen = guarded_frontier(
+                            self._ledger_root,
+                            problem,
+                            self._evidence_floor,
+                            self._policy,
+                            baseline_metric=effective_baseline,
+                            check=check_cancelled,
+                        )
+                        reference = seed.metric if seed else effective_baseline
+                    values = [r.metric_value for r in done if r.metric_value is not None]
+                    lost = self._lost_quorum(partial, values, reference, seen)
+                    if lost is not None:
                         break
         samples = [receipt, *additional]
         measured = measured_candidate(problem, attempt, samples, self._evidence_floor)
@@ -6166,7 +6574,22 @@ class LiveMicroVMAgent:
             niche_update=(
                 self._niche_update(attempt, outcome.status) if self._niche_update else None
             ),
+            lost=lost,
         )
+        if lost is not None:
+            # After the commit, so a cancelled publication never reports a saving.
+            for replicate in range(len(samples) + 1, self._policy.quorum + 1):
+                self._emit(
+                    "witness.saved",
+                    {
+                        "attempt_id": attempt.attempt_id,
+                        "reason": "quorum_lost",
+                        "replicate": replicate,
+                        "quorum": self._policy.quorum,
+                        "reference": reference,
+                        "estimated_vm_wall_ms": sum(t.vm_wall_ms for t in traces) / len(traces),
+                    },
+                )
         outcome.candidate = recorded.candidate
         outcome.replicates = 1 + len(additional)
         receipt, trace = next(
@@ -6209,6 +6632,8 @@ class LiveMicroVMAgent:
             "witness_node": trace.node,
             "witness_daemon_id": trace.daemon_id,
         }
+        if audited:
+            verdict_payload["screen_audit"] = True
         if trace.host_telemetry is not None:
             verdict_payload["host_telemetry"] = host_telemetry_compact(trace.host_telemetry)
         self._emit("oracle.verdict", verdict_payload)

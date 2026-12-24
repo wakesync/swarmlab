@@ -53,6 +53,7 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for a, b in zip(jobs[::2], jobs[1::2], strict=True):
         assert (a.pack, a.seed) == (b.pack, b.seed)
         assert a.pack != "hidden" and a.budget == b.budget == 2
+    assert all("--no-witness-futility-stop" in j.argv for j in jobs)
     assert "--board-db" not in jobs[0].argv and jobs[1].argv.count("a-high") == 2
     config = tmp_path / "spec.yaml"
     config.write_text(
@@ -70,6 +71,8 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for change in [
         dict(holdout_packs=["two"]),
         dict(extra_args=["--max-budget=5"]),
+        dict(extra_args=["--witness-futility-stop"]),
+        dict(extra_args=["--no-witness-futility-stop"]),
         dict(seeds=[1] * 8),
     ]:
         with pytest.raises(ValueError):

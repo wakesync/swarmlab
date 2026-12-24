@@ -135,6 +135,7 @@ from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
+    NICHE_ELIGIBLE_STATUSES,
     AgentLimits,
     BoardKindFilter,
     BoardReader,
@@ -228,7 +229,6 @@ def _bounded_telemetry_insert(
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
-_NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
 _FLEET_ARCHIVE_VERSION = 1
 _MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 _FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
@@ -1210,6 +1210,7 @@ class FleetConfig:
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
     witness_admission_group: str | None = None
     witness_screen: WitnessScreenPolicy | None = None
+    witness_futility_stop: bool = False
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
     niche_archive: bool = False
@@ -1483,6 +1484,46 @@ class _Frontier:
     summary: str
     updated_at: datetime
     seed: relay.SeedCandidate | None = None
+
+
+def niche_reference(archive: NicheArchive, patch_diff: str) -> NicheReference | None:
+    """Incumbent ``patch_diff`` must beat to enter ``archive``, or None if it cannot."""
+    if not is_substantive_unified_diff(patch_diff):
+        return None
+    descriptor = describe_unified_diff(patch_diff, axis=archive.config.axis)
+    if not descriptor.touched_paths:
+        return None
+    existing = archive.entries.get(descriptor.niche_key)
+    if existing is not None:
+        return NicheReference(
+            reference=existing.metric,
+            niche_key=descriptor.niche_key,
+            allow_equal=False,
+        )
+    if len(archive.entries) < archive.config.max_niches:
+        return NicheReference(
+            reference=archive.baseline_metric,
+            niche_key=descriptor.niche_key,
+            allow_equal=True,
+        )
+    best = archive.global_best()
+    non_best = [
+        item
+        for item in archive.entries.values()
+        if best is None or item.niche_key != best.niche_key
+    ]
+    if not non_best:
+        return None
+    minimize = archive.direction == "minimize"
+    worst = max(
+        non_best,
+        key=lambda e: (e.metric if minimize else -e.metric, e.attempt_id),
+    )
+    return NicheReference(
+        reference=worst.metric,
+        niche_key=descriptor.niche_key,
+        allow_equal=False,
+    )
 
 
 class FleetRunner:
@@ -2567,7 +2608,7 @@ class FleetRunner:
                         active.phase = RolloutPhase.RECORDED
                         active.last_line = f"verdict={payload.get('verdict')}"
                 extra: dict[str, object] = {}
-                if kind in ("oracle.started", "oracle.verdict", "witness.screen"):
+                if kind in ("oracle.started", "oracle.verdict", "witness.screen", "witness.saved"):
                     # Witness placement is recorded separately from research placement.
                     extra["witness_node_id"] = (
                         witness.node_id if witness is not None else node.node_id
@@ -2658,6 +2699,7 @@ class FleetRunner:
                     ),
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
                     niche_update=self._niche_update if self._config.niche_archive else None,
+                    futility_stop=self._config.witness_futility_stop,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -3052,46 +3094,13 @@ class FleetRunner:
 
     def _niche_reference_for_patch(self, patch_diff: str) -> NicheReference | None:
         """Return niche escalation target for ``patch_diff``, or None if not niche-eligible."""
-        if not self._config.niche_archive or not is_substantive_unified_diff(patch_diff):
+        if not self._config.niche_archive:
             return None
         with self._archive_lock:
             archive = self._archive
         if archive is None:
             return None
-        descriptor = describe_unified_diff(patch_diff, axis=archive.config.axis)
-        if not descriptor.touched_paths:
-            return None
-        existing = archive.entries.get(descriptor.niche_key)
-        if existing is not None:
-            return NicheReference(
-                reference=existing.metric,
-                niche_key=descriptor.niche_key,
-                allow_equal=False,
-            )
-        if len(archive.entries) < archive.config.max_niches:
-            return NicheReference(
-                reference=archive.baseline_metric,
-                niche_key=descriptor.niche_key,
-                allow_equal=True,
-            )
-        best = archive.global_best()
-        non_best = [
-            item
-            for item in archive.entries.values()
-            if best is None or item.niche_key != best.niche_key
-        ]
-        if not non_best:
-            return None
-        minimize = archive.direction == "minimize"
-        worst = max(
-            non_best,
-            key=lambda e: (e.metric if minimize else -e.metric, e.attempt_id),
-        )
-        return NicheReference(
-            reference=worst.metric,
-            niche_key=descriptor.niche_key,
-            allow_equal=False,
-        )
+        return niche_reference(archive, patch_diff)
 
     def _stored_niche(self, db: sqlite3.Connection) -> tuple[str, NicheArchive]:
         assert self._archive_path is not None
@@ -3108,12 +3117,13 @@ class FleetRunner:
         """Zero-trust insertion gate, run inside the publication transaction.
 
         ``candidate`` was measured from the same receipts that are being committed,
-        so its verdict, security, evidence floor and base are already enforced.
+        so its verdict, security, evidence floor and base are already enforced. It is
+        None for a patch that was stopped or already had its try at a niche.
         """
         quorum = self._config.min_witness_replicates
         descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)
         eligible = (
-            status in _NICHE_ELIGIBLE_STATUSES
+            status in NICHE_ELIGIBLE_STATUSES
             and bool(descriptor.touched_paths)
             and is_substantive_unified_diff(attempt.patch_diff)
         )
@@ -4194,6 +4204,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Relative margin around incumbent/baseline allowed to escalate from Tier 1 to Tier 2 (default: 0.0).",
     )
     parser.add_argument(
+        "--witness-screen-noise-allowance-ratio",
+        type=float,
+        default=None,
+        help="Opt in to a screen threshold of the promotion floor less this ratio, never looser than the incumbent (default: off).",
+    )
+    parser.add_argument(
+        "--witness-screen-audit-fraction",
+        type=float,
+        default=0.0,
+        help="Share of patches rejected only by the noise allowance to verify anyway, to estimate missed wins (default: 0.0).",
+    )
+    parser.add_argument(
+        "--witness-screen-audit-seed",
+        type=int,
+        default=0,
+        help="Change to draw a new audit sample. The draw is also keyed by a secret in the ledger (default: 0).",
+    )
+    parser.add_argument(
+        "--witness-futility-stop",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop a Witness quorum once no remaining replicate could make it promotable. Upgrade every process on the ledger first: older code refuses it after the first stop (default: off).",
+    )
+    parser.add_argument(
         "--referee-enabled",
         action="store_true",
         default=False,
@@ -4513,7 +4547,11 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
     raw_cmd = cast(str | None, getattr(args, "witness_screen_cmd", None))
     timeout_s = int(getattr(args, "witness_screen_timeout_s", 300))
     margin_ratio = float(getattr(args, "witness_screen_margin_ratio", 0.0))
+    allowance = cast(float | None, getattr(args, "witness_screen_noise_allowance_ratio", None))
+    audit_fraction = float(getattr(args, "witness_screen_audit_fraction", 0.0))
     if raw_cmd is None:
+        if allowance is not None or audit_fraction:
+            raise ValueError("--witness-screen-* threshold options require --witness-screen-cmd")
         if timeout_s < 1 or timeout_s > 86400:
             raise ValueError("--witness-screen-timeout-s must be an integer in 1..86400")
         if not math.isfinite(margin_ratio) or margin_ratio < 0.0:
@@ -4529,6 +4567,9 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
         command=parts,
         timeout_seconds=timeout_s,
         margin_ratio=margin_ratio,
+        noise_allowance_ratio=allowance,
+        audit_fraction=audit_fraction,
+        audit_seed=int(getattr(args, "witness_screen_audit_seed", 0)),
     )
 
 
@@ -4759,6 +4800,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
         witness_screen=witness_screen,
+        witness_futility_stop=bool(getattr(args, "witness_futility_stop", False)),
         referee_hook_factory=referee_hook_factory,
         niche_archive=bool(getattr(args, "niche_archive", False)),
         niche_axis=cast(NicheAxis, getattr(args, "niche_axis", "path")),
