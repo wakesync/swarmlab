@@ -435,12 +435,13 @@ def test_served_model_must_match_the_requested_one() -> None:
     for requested, served in ((ASTRA, OPUS), (OPUS, "claude-haiku-5"), (NEON, "mystery")):
         assert not same_lineage(requested, served)
 
-    def reply(client: FamilyCheckedClient, model: str) -> str:
+    def reply(client: FamilyCheckedClient, model: str, actual: str | None = None) -> str:
         choice = {"message": {"content": "ok"}, "finish_reason": "stop"}
         usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
         body = json.dumps({"model": model, "choices": [choice], "usage": usage}).encode()
         opener = MagicMock()
         response = opener.open.return_value.__enter__.return_value
+        response.headers = {"X-SwarmLab-Served-Model": actual} if actual else {}
         response.read.side_effect = [body, b""]
         response.status = 200
         client._opener = opener
@@ -450,6 +451,9 @@ def test_served_model_must_match_the_requested_one() -> None:
         "http://127.0.0.1:1/v1", ASTRA, pricing=ModelPricing(1.0, 1.0), api_key="k"
     )
     assert reply(client, ASTRA) == ASTRA
+    assert reply(client, ASTRA, ASTRA) == ASTRA
+    with pytest.raises(LLMClientError, match="served"):
+        reply(client, ASTRA, OPUS)
     with pytest.raises(LLMClientError, match="served"):
         reply(client, OPUS)
     with pytest.raises(LLMClientError, match="served"):

@@ -1660,6 +1660,47 @@ class ChatCompletion:
     model: str
     reasoning_content: str | None = None
 
+    served_model: str | None = None
+    provider_model: str | None = None
+    rights_class: str | None = None
+
+    def provenance(self, secrets: Sequence[str] = ()) -> dict[str, str]:
+        # Custom ChatClients must pass the same guard before publication.
+        return _router_fields(
+            {k: v for k in _ROUTER_KEYS if (v := getattr(self, k)) is not None}, (), secrets
+        )
+
+
+_ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
+_QUARANTINE = "closed_frontier_quarantined"
+
+
+def _router_fields(
+    meta: object, headers: Sequence[tuple[str, str]], secrets: Sequence[str]
+) -> dict[str, str]:
+    """Keep only bounded router identifiers. Never log rejected wire values."""
+    if not isinstance(meta, dict):
+        return {"rights_class": _QUARANTINE}
+    fields = cast(dict[str, object], meta)
+    result: dict[str, str] = {}
+    for key in _ROUTER_KEYS:
+        name = "x-swarmlab-" + key.replace("_", "-")
+        values: list[object] = [fields[key]] if key in fields else []
+        values.extend(v for k, v in headers if k.lower() == name)
+        if not values:
+            continue
+        value = values[0]
+        if (
+            not isinstance(value, str)
+            or any(v != value for v in values[1:])
+            or not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", value)
+            or value.lower().startswith("sk-")
+            or safe_reasoning(value, secrets) != value
+        ):
+            return {"rights_class": _QUARANTINE}
+        result[key] = value
+    return result
+
 
 class ChatClient(Protocol):
     """Anything that can produce one chat completion under a budget."""
@@ -1937,6 +1978,7 @@ class OpenAICompatibleLLMClient:
         started = time.monotonic()
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
+                response_headers = list(getattr(response, "headers", {}).items())
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
             detail = _diagnostic(_error_body(exc)[0], secrets)
@@ -1969,10 +2011,14 @@ class OpenAICompatibleLLMClient:
             obj = _as_dict(json.loads(raw.decode("utf-8")), "chat completion")
         except (UnicodeDecodeError, ValueError, RecursionError):
             raise LLMClientError("chat completions returned invalid JSON") from None
-        return self._parse_completion(obj, latency_ms, reserved)
+        return self._parse_completion(obj, latency_ms, reserved, response_headers)
 
     def _parse_completion(
-        self, obj: dict[str, object], latency_ms: int, reserved: float = 0.0
+        self,
+        obj: dict[str, object],
+        latency_ms: int,
+        reserved: float = 0.0,
+        headers: Sequence[tuple[str, str]] = (),
     ) -> ChatCompletion:
         choices = obj.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -2015,7 +2061,15 @@ class OpenAICompatibleLLMClient:
         usage = self._parse_usage(obj.get("usage"), reserved)
         finish_reason = choice.get("finish_reason")
         model = obj.get("model")
+        provenance = _router_fields(
+            obj.get("swarmlab_meta", {}),
+            headers,
+            (self._api_key,) if self._api_key else (),
+        )
         return ChatCompletion(
+            served_model=provenance.get("served_model"),
+            provider_model=provenance.get("provider_model"),
+            rights_class=provenance.get("rights_class"),
             content=content,
             reasoning_content=reasoning,
             tool_calls=tuple(calls),
@@ -3334,6 +3388,7 @@ class RecordedAttempt:
     transcript_path: Path | None = None
     # What the caller's ``niche_update`` returned for the transaction that committed.
     niche_commit: object | None = None
+    provenance: dict[str, str] = field(default_factory=dict[str, str])
 
 
 TRANSCRIPTS_DIR = "transcripts"
@@ -3940,6 +3995,11 @@ def record_live_attempt(
         ),
         candidate,
         niche_commit=niche_commit,
+        provenance=_router_fields(
+            {k: attempt.metadata[k] for k in _ROUTER_KEYS if k in attempt.metadata},
+            (),
+            sensitive_values,
+        ),
     )
     try:
         guarded_steps = [
@@ -3966,6 +4026,7 @@ def record_live_attempt(
         store.save_trajectory(trajectory)
         payload = {
             "schema": "swarmlab.live-transcript.v2",
+            **recorded.provenance,
             "trajectory_id": trajectory.trajectory_id,
             "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
@@ -4529,6 +4590,18 @@ class LiveRunOutcome:
     # Host-attested hardware profile of the selected Witness replay (or screen).
     host_telemetry: HostTelemetrySummary | None = None
 
+    turn_provenance: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+
+    @property
+    def provenance(self) -> dict[str, str]:
+        # Missing evidence on even one turn taints an otherwise attributed episode.
+        if not self.turn_provenance:
+            return {}
+        first = self.turn_provenance[0]
+        if any(turn != first for turn in self.turn_provenance):
+            return {"rights_class": _QUARANTINE}
+        return dict(first)
+
     @property
     def verdict(self) -> Verdict | None:
         return self.receipt.verdict if self.receipt else None
@@ -4992,6 +5065,7 @@ class LiveMicroVMAgent:
                         completion.usage.prompt_tokens + completion.usage.completion_tokens,
                         round(completion.usage.cost_usd * 1e6),
                     )
+                outcome.turn_provenance.append(completion.provenance(self._sensitive_values))
                 outcome.cost_usd += completion.usage.cost_usd
                 outcome.prompt_tokens += completion.usage.prompt_tokens
                 outcome.completion_tokens += completion.usage.completion_tokens
@@ -5517,6 +5591,7 @@ class LiveMicroVMAgent:
         )
         metadata = {
             "harness": "live_microvm_agent.v2",
+            **outcome.provenance,
             "run_status": outcome.status,
             "turns": str(outcome.turns),
             "tool_calls": str(outcome.tool_calls),
@@ -5774,6 +5849,7 @@ class LiveMicroVMAgent:
         )
         transcript: dict[str, object] = {
             "messages": messages,
+            **({"turn_provenance": outcome.turn_provenance} if outcome.provenance else {}),
             "status": outcome.status,
             "session_node": session.node,
             "session_daemon_id": session.daemon_id,
@@ -5849,6 +5925,7 @@ class LiveMicroVMAgent:
             else None
         )
         verdict_payload: dict[str, object] = {
+            **recorded.provenance,
             "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
             "verdict": receipt.verdict.value,

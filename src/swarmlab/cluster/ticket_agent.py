@@ -3882,8 +3882,9 @@ class TicketAgent:
                     budget_meter.hold(est_usd)
                     raise
 
-                if completion.model not in served_models:
-                    served_models.append(completion.model)
+                served = completion.served_model or completion.provider_model or completion.model
+                if served not in served_models:
+                    served_models.append(served)
                 actual_cents = charge_cents
                 meter_cost_ok = True
                 if completion.usage.cost_source == "held":
