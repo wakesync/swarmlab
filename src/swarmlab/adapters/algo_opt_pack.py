@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -15,8 +19,10 @@ from typing import Any, Literal, cast
 
 PACK_ID = "algo-opt-pack-v1"
 PACK = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-MANIFEST_SHA256 = "7b98534170c83c63a93cdb6a2c38173f4289e3d69d36aef756ddb767c97ac773"
-LOCK_SHA256 = "2d85e064e277bb4f00224de3fb35926d4616696d19a8593168fb7830e36d1062"
+MANIFEST_SHA256 = "3baba95bdb1c5e05849f0fa364888e667a2a220d49b4bfda362ba0118887ffcb"
+LOCK_SHA256 = "95e31a465f3c9fa844377864d424df27e224512f8f2d5700d73a59d5590afb20"
+MAX_CANDIDATE_BYTES = 65_536
+_SEED_LIMIT = 1 << 63
 
 Split = Literal["train", "held_out"]
 _BARE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -26,6 +32,7 @@ _BARE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 class Task:
     task_id: str
     canonical_id: str
+    problem_family: str
     split: Split
     never_train: bool
     domain: str
@@ -41,6 +48,7 @@ class Result:
     speedup: float | None = None
     improved: bool = False
     abba_ns: tuple[tuple[int, ...], ...] = ()
+    seeds: tuple[int, ...] = ()
     error: str = ""
 
 
@@ -80,6 +88,7 @@ def _parse_task_row(row: dict[str, Any]) -> Task:
     task = Task(
         task_id=str(row["task_id"]),
         canonical_id=str(row["canonical_id"]),
+        problem_family=str(row["problem_family"]),
         split=cast(Split, row["split"]),
         never_train=bool(row["never_train"]),
         domain=str(row["domain"]),
@@ -92,6 +101,8 @@ def _parse_task_row(row: dict[str, Any]) -> Task:
         raise ValueError("unknown split in manifest")
     if task.never_train != (task.split == "held_out"):
         raise ValueError("never_train mismatch")
+    if task.problem_family != f"{PACK_ID}:{task.split}:{task.task_id}":
+        raise ValueError("problem_family drift")
     return task
 
 
@@ -243,6 +254,62 @@ def _source(text: str, base: str) -> str:
     return "".join(out + old[pos:])
 
 
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    pid = getattr(proc, "pid", None)
+    if type(pid) is int and pid > 0:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        if proc.poll() is None:
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2)
+
+
+def _run_bench(cmd: list[str], source: str, *, timeout_s: float) -> str:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, _stderr = proc.communicate(input=source, timeout=timeout_s)
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    finally:
+        pid = getattr(proc, "pid", None)
+        if type(pid) is int and pid > 0:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            if proc.poll() is None:
+                proc.wait(timeout=2)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return stdout
+
+
+def _validate_replay_seeds(replay_seeds: Sequence[int] | None, reps: int) -> list[int] | None:
+    if replay_seeds is None:
+        return None
+    if not isinstance(replay_seeds, (list, tuple)) or len(replay_seeds) != 2 * reps:
+        raise ValueError("invalid replay_seeds")
+    seeds = list(replay_seeds)
+    if any(type(s) is not int or not 0 <= s < _SEED_LIMIT for s in seeds) or len(set(seeds)) != len(
+        seeds
+    ):
+        raise ValueError("invalid replay_seeds")
+    return seeds
+
+
 def verify_candidate(
     task_dir: Path,
     candidate_code_or_patch: str,
@@ -250,19 +317,39 @@ def verify_candidate(
     paired: bool = True,
     *,
     expected_task_id: str | None = None,
+    allow_held_out: bool = False,
+    replay_seeds: Sequence[int] | None = None,
+    timeout_s: float = 60.0,
 ) -> Result:
     """Verify candidate source or unified diff against a Witness-materialized task_dir."""
     try:
+        if type(allow_held_out) is not bool:
+            return Result(error="allow_held_out must be bool")
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
             raise ValueError("empty submission")
-        if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
+        if len(candidate_code_or_patch.encode("utf-8")) > MAX_CANDIDATE_BYTES:
+            raise ValueError("candidate too large")
+        if (
+            paired is not True
+            or type(reps) is not int
+            or not 1 <= reps <= 20
+            or type(timeout_s) not in (int, float)
+            or not math.isfinite(timeout_s)
+            or not 0 < timeout_s <= 600
+        ):
             raise ValueError("configuration")
+        validated_seeds = _validate_replay_seeds(replay_seeds, reps)
         if {p.name for p in task_dir.iterdir()} != {".task", "test_public.py", "target.py"} or any(
             p.is_symlink() or not p.is_file() for p in task_dir.iterdir()
         ):
             raise ValueError("unexpected files")
         raw_task_id = (task_dir / ".task").read_text(encoding="utf-8").strip()
-        task = load_task(raw_task_id, allow_held_out=True)
+        try:
+            task = load_task(raw_task_id, allow_held_out=allow_held_out)
+        except ValueError as exc:
+            if "held out" in str(exc):
+                return Result(error="held out task requires allow_held_out=True")
+            raise
         if raw_task_id not in (task.task_id, task.canonical_id):
             raise ValueError("task marker mismatch")
         if expected_task_id is not None and parse_task_id(expected_task_id) != task.task_id:
@@ -271,22 +358,31 @@ def verify_candidate(
         if (task_dir / "test_public.py").read_bytes() != (root / "test_public.py").read_bytes():
             raise ValueError("public drift")
         source = _source(candidate_code_or_patch, (root / "target.py").read_text(encoding="utf-8"))
-        proc = subprocess.run(
-            [sys.executable, "-IBS", str(PACK / "bench.py"), str(root), str(reps)],
-            input=source,
-            text=True,
-            capture_output=True,
-            timeout=60,
-            check=True,
-        )
-        raw = json.loads(proc.stdout)
+        if len(source.encode("utf-8")) > MAX_CANDIDATE_BYTES:
+            raise ValueError("candidate too large")
+        leg_timeout_s = min(10.0, max(1.0, float(timeout_s) / 2.0))
+        cmd = [
+            sys.executable,
+            "-IBS",
+            str(PACK / "bench.py"),
+            str(root),
+            str(reps),
+            "--leg-timeout",
+            f"{leg_timeout_s:.3f}",
+        ]
+        if validated_seeds is not None:
+            cmd.extend(["--seeds", ",".join(str(s) for s in validated_seeds)])
+        stdout = _run_bench(cmd, source, timeout_s=float(timeout_s))
+        raw = json.loads(stdout)
         if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys():
             raise ValueError("schema")
         data = cast(dict[str, Any], raw)
         rows = cast(list[list[int]], data["abba_ns"])
+        seeds = cast(list[int], data["seeds"])
         speed = data["speedup"]
         if (
             type(data["abba_ns"]) is not list
+            or type(data["seeds"]) is not list
             or not isinstance(data["error"], str)
             or any(
                 type(data[k]) is not bool for k in ("public_passed", "hidden_passed", "improved")
@@ -299,6 +395,10 @@ def verify_candidate(
                 not data["hidden_passed"]
                 or data["error"]
                 or len(rows) != reps
+                or len(seeds) != 2 * reps
+                or any(type(s) is not int or not 0 <= s < _SEED_LIMIT for s in seeds)
+                or len(set(seeds)) != len(seeds)
+                or (validated_seeds is not None and seeds != validated_seeds)
                 or type(speed) is not float
                 or not math.isfinite(speed)
                 or any(
@@ -315,9 +415,10 @@ def verify_candidate(
                 data["improved"] and (speed < 1.15 or ratios[(reps - 1) // 4] <= 1.05)
             ):
                 raise ValueError("speedup")
-        elif data["verdict"] != "fail" or rows or speed is not None or data["improved"]:
+        elif data["verdict"] != "fail" or rows or seeds or speed is not None or data["improved"]:
             raise ValueError("verdict")
         data["abba_ns"] = tuple(tuple(row) for row in rows)
+        data["seeds"] = tuple(seeds)
         return Result(**data)
     except (
         OSError,

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import difflib
+import os
 import runpy
 import shutil
+import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from swarmlab.adapters.algo_opt_pack import (
+    MAX_CANDIDATE_BYTES,
     PACK,
     PACK_ID,
     canonical_task_id,
@@ -23,6 +26,7 @@ from swarmlab.adapters.algo_opt_pack import (
     verify_pack_lock,
 )
 from swarmlab.adapters.cpu_perf_regression import list_tasks as list_cpu_tasks
+from swarmlab.rlvr import distill
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,7 +53,8 @@ def test_manifest_lock_splits_and_no_id_collisions(tmp_path: Path) -> None:
     assert parse_task_id("algo-opt-pack-v1:suffix_match") == "suffix_match"
     assert canonical_task_id("suffix_match") == "algo-opt-pack-v1:suffix_match"
 
-    # Zero task-ID collisions with cpu-perf-regression-v1 or oss-ticket-pack-v1.
+    # Zero task-ID collisions with cpu-perf-regression-v1 or oss-ticket-pack-v1,
+    # and no train task duplicates cpu-perf-regression-v1/percentile (sliding-window median).
     cpu_ids = {t.task_id for t in list_cpu_tasks(None)}
     oss_ids = {
         p.name
@@ -58,6 +63,13 @@ def test_manifest_lock_splits_and_no_id_collisions(tmp_path: Path) -> None:
     }
     assert ids.isdisjoint(cpu_ids)
     assert ids.isdisjoint(oss_ids)
+    train_ids = {t.task_id for t in train}
+    assert "median_stream" not in ids
+    assert "consistent_hash_ring" in train_ids
+    for t in train:
+        src = (PACK / t.task_id / "target.py").read_text(encoding="utf-8").lower()
+        assert "median" not in t.task_id and "percentile" not in t.task_id
+        assert "median" not in src and "percentile" not in src
 
     # Lock verification fails closed if any pack file is mutated.
     copied = tmp_path / "pack"
@@ -112,6 +124,7 @@ def test_all_32_baselines_pass_public_and_hidden(tmp_path: Path, task_id: str) -
         (root / "target.py").read_text(encoding="utf-8"),
         reps=1,
         expected_task_id=canonical,
+        allow_held_out=True,
     )
     assert result.verdict == "pass"
     assert result.public_passed
@@ -119,6 +132,8 @@ def test_all_32_baselines_pass_public_and_hidden(tmp_path: Path, task_id: str) -
     assert not result.improved
     assert len(result.abba_ns) == 1
     assert len(result.abba_ns[0]) == 4
+    assert len(result.seeds) == 2
+    assert len(set(result.seeds)) == 2
 
 
 def test_broken_candidates_fail_hidden_tests(tmp_path: Path) -> None:
@@ -301,6 +316,41 @@ def solve(seq: tuple[int, ...]) -> list[int]:
 """
 
 
+_OPT_CONSISTENT_HASH_RING = """from bisect import bisect_left
+
+
+def solve(
+    vnodes: tuple[tuple[int, int], ...],
+    keys: tuple[int, ...],
+    replicas: int,
+) -> list[int]:
+    if not vnodes or not keys or replicas <= 0:
+        return []
+    ring = sorted(vnodes)
+    positions = [p for p, _ in ring]
+    servers = [s for _, s in ring]
+    m = len(ring)
+    target_r = min(replicas, len(set(servers)))
+    out: list[int] = []
+    for key in keys:
+        idx = bisect_left(positions, key)
+        if idx == m:
+            idx = 0
+        seen: set[int] = set()
+        for _ in range(m):
+            sid = servers[idx]
+            if sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+                if len(seen) == target_r:
+                    break
+            idx += 1
+            if idx == m:
+                idx = 0
+    return out
+"""
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("task_id", "code", "use_patch", "allow_held_out"),
@@ -308,6 +358,7 @@ def solve(seq: tuple[int, ...]) -> list[int]:
         ("inversion_rank", _OPT_INVERSION_RANK, True, False),
         ("crc_table", _OPT_CRC_TABLE, True, False),
         ("lca_tree", _OPT_LCA_TREE, False, False),
+        ("consistent_hash_ring", _OPT_CONSISTENT_HASH_RING, False, False),
         ("longest_lis", _OPT_LONGEST_LIS, True, True),
     ],
 )
@@ -334,12 +385,14 @@ def test_real_optimizations_achieve_speedup_and_pass(
         submission,
         reps=5,
         expected_task_id=canonical_task_id(task_id),
+        allow_held_out=allow_held_out,
     )
     assert result.verdict == "pass"
     assert result.public_passed and result.hidden_passed
     assert result.improved
     assert result.speedup is not None and result.speedup > 2.5
     assert len(result.abba_ns) == 5
+    assert len(result.seeds) == 10
 
 
 @pytest.mark.parametrize("filename", ["hidden_tests.py", "bench.py", "test_public.py"])
@@ -356,10 +409,13 @@ def test_tamper_fails_closed(tmp_path: Path, filename: str) -> None:
     [
         'def solve(*args):\n g=(g.gi_frame.f_back for _ in [0])\n return next(g).f_back.f_locals["expected"]',
         'import statistics\ndef solve(*args): return statistics.sys.modules["__main__"].expected',
+        'import operator, statistics\ndef solve(*args): return operator.attrgetter("__globals__")(statistics.mean)["sys"].modules["__main__"].expected',
         'import os\nprint(\'{"verdict":"pass","improved":true}\', flush=True)\nos._exit(0)',
     ],
 )
 def test_worker_isolation(tmp_path: Path, code: str) -> None:
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    assert "operator" not in bench["EXPORTS"]
     root = materialize_task("inversion_rank", tmp_path)
     result = verify_candidate(root, code, reps=1)
     assert result.verdict != "pass" and not result.improved
@@ -397,8 +453,12 @@ def test_noop_expected_id_and_stdout_isolation(tmp_path: Path) -> None:
 )
 def test_invalid_worker_report_fails_closed(tmp_path: Path, raw: str) -> None:
     root = materialize_task("inversion_rank", tmp_path)
-    with patch("subprocess.run") as run_mock:
-        run_mock.return_value.stdout = raw
+    fake_proc = MagicMock()
+    fake_proc.pid = -1
+    fake_proc.returncode = 0
+    fake_proc.poll.return_value = 0
+    fake_proc.communicate.return_value = (raw, "")
+    with patch("subprocess.Popen", return_value=fake_proc):
         result = verify_candidate(root, "pass", reps=1)
         assert result.verdict == "fail" and not result.improved and result.error
 
@@ -408,3 +468,203 @@ def test_frame_attributes_rejected_at_compile(attr: str) -> None:
     bench = runpy.run_path(str(PACK / "bench.py"))
     with pytest.raises(ValueError, match="private attribute"):
         bench["compile_source"](f"def solve(x): return x.{attr}")
+
+
+def test_verify_candidate_held_out_firewall_fails_closed(tmp_path: Path) -> None:
+    held_task = load_tasks("held_out", allow_held_out=True)[0]
+    root = materialize_task(held_task.canonical_id, tmp_path / "held", allow_held_out=True)
+    code = (root / "target.py").read_text(encoding="utf-8")
+
+    with patch("subprocess.Popen") as popen_mock:
+        res_default = verify_candidate(root, code, reps=1)
+        assert res_default.verdict == "fail"
+        assert not res_default.improved
+        assert "held out" in res_default.error
+        popen_mock.assert_not_called()
+
+        res_non_bool = verify_candidate(
+            root,
+            code,
+            reps=1,
+            allow_held_out=1,  # pyright: ignore[reportArgumentType]
+        )
+        assert res_non_bool.verdict == "fail"
+        popen_mock.assert_not_called()
+
+    res_allowed = verify_candidate(root, code, reps=1, allow_held_out=True)
+    assert res_allowed.verdict == "pass"
+
+
+def test_regex_nfa_varied_patterns_and_dedup_cannot_beat_threshold(tmp_path: Path) -> None:
+    hidden = runpy.run_path(str(PACK / "regex_nfa" / "hidden_tests.py"))
+    pat1, strs1 = hidden["workload"](101)
+    pat2, strs2 = hidden["workload"](202)
+    pat3, strs3 = hidden["workload"](303)
+    assert len({pat1, pat2, pat3}) >= 2
+    assert len(set(strs1)) == len(strs1)
+    assert len(set(strs2)) == len(strs2)
+    assert len(set(strs3)) == len(strs3)
+
+    root = materialize_task("regex_nfa", tmp_path / "regex")
+    base_code = (root / "target.py").read_text(encoding="utf-8")
+    dedup_code = (
+        base_code.replace("def solve(", "def orig_solve(")
+        + """
+def solve(pattern: str, strings: tuple[str, ...]) -> list[int]:
+    cache: dict[str, int] = {}
+    out: list[int] = []
+    for s in strings:
+        if s not in cache:
+            cache[s] = orig_solve(pattern, (s,))[0]
+        out.append(cache[s])
+    return out
+"""
+    )
+    res = verify_candidate(root, dedup_code, reps=3)
+    assert res.verdict == "pass"
+    assert not res.improved
+
+
+def test_prime_sieve_range_hardening_and_source_size_cap(tmp_path: Path) -> None:
+    hidden = runpy.run_path(str(PACK / "prime_sieve_range" / "hidden_tests.py"))
+    max_case_hi = max(
+        (hi for (ranges,) in hidden["cases"]() for _, hi in ranges),
+        default=0,
+    )
+    assert max_case_hi >= 350_000
+
+    (r1,) = hidden["workload"](11)
+    (r2,) = hidden["workload"](22)
+    (r3,) = hidden["workload"](33)
+    min_los = {min(lo for lo, _ in r) for r in (r1, r2, r3)}
+    assert len(min_los) >= 2
+
+    root = materialize_task("prime_sieve_range", tmp_path / "prime", allow_held_out=True)
+    base_code = (root / "target.py").read_text(encoding="utf-8")
+    capped_50k = base_code.replace(
+        "        for x in range(start, hi + 1):",
+        "        if hi > 50_000:\n            out.append(0)\n            continue\n        for x in range(start, hi + 1):",
+    )
+    res_capped = verify_candidate(root, capped_50k, reps=1, allow_held_out=True)
+    assert res_capped.public_passed
+    assert not res_capped.hidden_passed
+    assert res_capped.verdict == "fail"
+
+    oversized = "TABLE = [" + ",".join(["1"] * (MAX_CANDIDATE_BYTES // 2)) + "]\n" + base_code
+    assert len(oversized.encode("utf-8")) > MAX_CANDIDATE_BYTES
+    res_big = verify_candidate(root, oversized, reps=1, allow_held_out=True)
+    assert res_big.verdict == "fail"
+    assert not res_big.improved
+
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    with pytest.raises(ValueError, match="candidate too large"):
+        bench["compile_source"](oversized)
+
+
+def test_split_disjoint_problem_families_pass_distill_validate_splits() -> None:
+    train = load_tasks("train")
+    held = load_tasks("held_out", allow_held_out=True)
+    train_families = {t.problem_family for t in train}
+    held_families = {t.problem_family for t in held}
+    assert len(train_families) == 16
+    assert len(held_families) == 16
+    assert train_families.isdisjoint(held_families)
+
+    def _row(task_idx: int, split_tag: str, canonical_id: str, family: str) -> dict[str, object]:
+        return {
+            "problem_id": canonical_id,
+            "problem_family": family,
+            "repo_id": f"swarmlab/{PACK_ID}/{split_tag}/{task_idx}",
+            "harness_id": f"{PACK_ID}:{split_tag}",
+            "root_attempt_id": f"root-{split_tag}-{task_idx}",
+            "messages": [{"role": "assistant", "content": f"solution-{split_tag}-{task_idx}"}],
+        }
+
+    train_rows = [_row(i, "train", t.canonical_id, t.problem_family) for i, t in enumerate(train)]
+    held_rows = [_row(i, "held_out", t.canonical_id, t.problem_family) for i, t in enumerate(held)]
+    distill.validate_splits(train_rows, held_rows, [])
+
+    leaked = dict(held_rows[0], problem_family=train_rows[0]["problem_family"])
+    with pytest.raises(ValueError, match="problem_family leakage"):
+        distill.validate_splits(train_rows, [leaked], [])
+
+
+def test_fresh_timing_seeds_recorded_and_replayable(tmp_path: Path) -> None:
+    root = materialize_task("inversion_rank", tmp_path / "inv")
+    base_code = (root / "target.py").read_text(encoding="utf-8")
+
+    r1 = verify_candidate(root, base_code, reps=2)
+    r2 = verify_candidate(root, base_code, reps=2)
+    assert r1.verdict == "pass" and r2.verdict == "pass"
+    assert len(r1.seeds) == 4 and len(r2.seeds) == 4
+    assert len(set(r1.seeds)) == 4
+    assert r1.seeds != r2.seeds
+
+    r3 = verify_candidate(root, base_code, reps=2, replay_seeds=r1.seeds)
+    assert r3.verdict == "pass"
+    assert r3.seeds == r1.seeds
+
+    for bad_seeds in (
+        (1, 2, 3),  # wrong length
+        (1, 1, 2, 3),  # duplicate
+        (-1, 2, 3, 4),  # negative
+        (1 << 63, 2, 3, 4),  # out of range
+        (True, 2, 3, 4),  # bool rejected
+    ):
+        bad = verify_candidate(root, base_code, reps=2, replay_seeds=bad_seeds)
+        assert bad.verdict == "fail" and not bad.seeds
+
+
+def _live_bench_pids() -> set[int]:
+    bench_str = str(PACK / "bench.py")
+    pids: set[int] = set()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return pids
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        if bench_str in cmdline:
+            pids.add(pid)
+    return pids
+
+
+def test_timeout_kills_process_tree_without_orphans(tmp_path: Path) -> None:
+    root = materialize_task("inversion_rank", tmp_path / "hang")
+    hang_code = "def solve(*args):\n    while True:\n        pass\n"
+    before = _live_bench_pids()
+    start = time.monotonic()
+    # timeout_s=0.6 < leg_timeout_s=1.0 so the outer verify_candidate timeout fires while --leg is running.
+    res = verify_candidate(root, hang_code, reps=1, timeout_s=0.6)
+    elapsed = time.monotonic() - start
+    assert res.verdict == "fail"
+    assert not res.improved
+    assert res.error
+    assert elapsed < 5.0
+
+    # Allow brief kernel reap settle, then assert zero orphan bench.py / --leg processes remain.
+    deadline = time.monotonic() + 1.0
+    leaked = _live_bench_pids() - before
+    while leaked and time.monotonic() < deadline:
+        time.sleep(0.05)
+        leaked = _live_bench_pids() - before
+    assert not leaked, f"orphan bench processes survived timeout: {leaked}"
+
+    # Also verify per-leg deadline inside bench.py kills the --leg child cleanly.
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    with pytest.raises(TimeoutError, match="leg timeout"):
+        bench["measure"](hang_code, ((1, 2, 3),), leg_timeout_s=0.4)
+    leaked_leg = _live_bench_pids() - before
+    assert not leaked_leg, f"orphan --leg processes survived per-leg timeout: {leaked_leg}"
+
+    # Memory bomb is blocked cleanly by RLIMIT_AS.
+    mem_bomb = "def solve(*args):\n    return [0] * (300 * 1024 * 1024)\n"
+    res_mem = verify_candidate(root, mem_bomb, reps=1, timeout_s=5.0)
+    assert res_mem.verdict == "fail" and not res_mem.improved

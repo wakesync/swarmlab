@@ -2,14 +2,24 @@
 
 import ast
 import builtins
+import contextlib
 import ctypes
 import json
 import marshal
+import math
 import os
 import resource
+import signal
 import sys
 from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
+
+MAX_CANDIDATE_BYTES = 65_536
+MAX_REPLY_BYTES = 4_000_000
+DEFAULT_LEG_TIMEOUT_S = 10.0
+DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
+_PR_SET_PDEATHSIG = 1
+_PR_SET_NO_NEW_PRIVS = 38
 
 
 class FrozenNamespace(SimpleNamespace):
@@ -39,9 +49,6 @@ EXPORTS = {
     ),
     "array": "array",
     "functools": "reduce partial cache lru_cache cmp_to_key",
-    "operator": (
-        "itemgetter attrgetter add sub mul truediv floordiv mod xor and_ or_ lt le eq ne gt ge"
-    ),
 }
 FRAME_ATTRIBUTES = frozenset(
     [
@@ -59,15 +66,32 @@ FRAME_ATTRIBUTES = frozenset(
 )
 
 
-def confine() -> None:
+def _set_rlimit(res: int, soft: int, hard: int) -> None:
+    cur_soft, cur_hard = resource.getrlimit(res)
+    if cur_hard != resource.RLIM_INFINITY:
+        hard = min(hard, cur_hard)
+    if cur_soft != resource.RLIM_INFINITY:
+        soft = min(soft, cur_soft)
+    soft = min(soft, hard)
+    resource.setrlimit(res, (soft, hard))
+
+
+def _kill_process_group(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def confine(cpu_limit_s: int = 10) -> None:
     sys.path.clear()
     os.environ.clear()
     if sys.platform == "linux":
         # PR_SET_NO_NEW_PRIVS. Existing pipes survive a zero descriptor limit.
-        if ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) != 0:
+        if ctypes.CDLL(None).prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             raise RuntimeError("no_new_privs failed")
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+    _set_rlimit(resource.RLIMIT_FSIZE, 0, 0)
+    _set_rlimit(resource.RLIMIT_NOFILE, 0, 0)
+    _set_rlimit(resource.RLIMIT_CPU, cpu_limit_s, cpu_limit_s)
+    _set_rlimit(resource.RLIMIT_AS, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MEMORY_LIMIT_BYTES)
     abort = os._exit
 
     def audit(event: str, args: tuple[object, ...]) -> None:
@@ -80,6 +104,8 @@ def confine() -> None:
 
 
 def compile_source(source: str) -> Any:
+    if len(source.encode("utf-8")) > MAX_CANDIDATE_BYTES:
+        raise ValueError("candidate too large")
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id.startswith("__"):
@@ -146,13 +172,21 @@ def module(code: Any, proxies: dict[str, FrozenNamespace]) -> ModuleType:
 
 
 def child() -> None:
+    if sys.platform == "linux":
+        # Ensure kernel kills this leg immediately if the parent dies unexpectedly.
+        ctypes.CDLL(None).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() == 1:
+            os._exit(98)
+    cpu_limit_s = 10
+    if len(sys.argv) >= 3:
+        cpu_limit_s = max(2, min(60, int(sys.argv[2])))
     # Only the trusted parent serializes marshal data. Never unmarshal replies.
     source, args = marshal.load(sys.stdin.buffer)
     code = compile_source(source)
     proxies = _build_proxies(_requested_exports(source))
     with os.fdopen(os.dup(1), "wb") as reply:
         os.dup2(2, 1)
-        confine()
+        confine(cpu_limit_s)
         reply.write(b"ready\n")
         reply.flush()
         if sys.stdin.buffer.read(1) != b"!":
@@ -163,42 +197,102 @@ def child() -> None:
         reply.write(json.dumps(answer).encode() + b"\n")
 
 
-def measure(source: str, args: tuple[object, ...]) -> tuple[list[int], int]:
+def _read_line_with_deadline(fd: int, buf: bytearray, deadline: float, max_bytes: int) -> bytes:
+    import selectors
+    from time import monotonic
+
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return line
+            if len(buf) >= max_bytes:
+                raise ValueError("leg output too large")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("leg timeout")
+            if not sel.select(remaining):
+                raise TimeoutError("leg timeout")
+            chunk = os.read(fd, min(65_536, max_bytes - len(buf)))
+            if not chunk:
+                raise ValueError("leg eof")
+            buf.extend(chunk)
+
+
+def measure(
+    source: str,
+    args: tuple[object, ...],
+    *,
+    leg_timeout_s: float = DEFAULT_LEG_TIMEOUT_S,
+) -> tuple[list[int], int]:
     import tempfile
 
     with tempfile.TemporaryDirectory() as directory:
         os.chmod(directory, 0o500)
-        return measure_in(directory, source, args)
+        return measure_in(directory, source, args, leg_timeout_s=leg_timeout_s)
 
 
-def measure_in(directory: str, source: str, args: tuple[object, ...]) -> tuple[list[int], int]:
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise ValueError("leg write failed")
+        view = view[written:]
+
+
+def measure_in(
+    directory: str,
+    source: str,
+    args: tuple[object, ...],
+    *,
+    leg_timeout_s: float = DEFAULT_LEG_TIMEOUT_S,
+) -> tuple[list[int], int]:
     import subprocess
-    from time import perf_counter_ns
+    from time import monotonic, perf_counter_ns
 
+    cpu_limit_s = max(2, min(60, math.ceil(leg_timeout_s) + 1))
+    payload = marshal.dumps((source, args))
     with subprocess.Popen(
-        [sys.executable, "-IBS", __file__, "--leg"],
+        [sys.executable, "-IBS", __file__, "--leg", str(cpu_limit_s)],
         env={},
         cwd=directory,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        bufsize=0,
+        start_new_session=True,
     ) as proc:
         assert proc.stdin and proc.stdout
+        in_fd = proc.stdin.fileno()
+        out_fd = proc.stdout.fileno()
+        buf = bytearray()
         try:
-            marshal.dump((source, args), proc.stdin)
-            proc.stdin.flush()
-            if proc.stdout.readline() != b"ready\n":
+            startup_deadline = monotonic() + min(leg_timeout_s, 10.0)
+            _write_all(in_fd, payload)
+            if _read_line_with_deadline(out_fd, buf, startup_deadline, 64) != b"ready\n":
                 raise ValueError("leg startup")
             start = perf_counter_ns()
-            proc.stdin.write(b"!")
-            proc.stdin.flush()
-            raw = proc.stdout.readline(4_000_000)
+            exec_deadline = monotonic() + leg_timeout_s
+            _write_all(in_fd, b"!")
+            raw = _read_line_with_deadline(out_fd, buf, exec_deadline, MAX_REPLY_BYTES)
             elapsed = perf_counter_ns() - start
-            if not raw.endswith(b"\n") or proc.stdout.read(1) or proc.wait() or elapsed <= 0:
+            remaining = max(0.2, exec_deadline - monotonic())
+            if (
+                not raw.endswith(b"\n")
+                or buf
+                or proc.wait(timeout=remaining) != 0
+                or os.read(out_fd, 1)
+                or elapsed <= 0
+            ):
                 raise ValueError("leg failure")
         finally:
-            if proc.poll() is None:
-                proc.kill()
+            _kill_process_group(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
     output = json.loads(raw)
     if type(output) is not list or any(type(x) is not int for x in output):
         raise ValueError("invalid output")
@@ -215,20 +309,61 @@ def solve_tree(source: str) -> str:
     )
 
 
+def _parse_replay_seeds(raw: str, expected_count: int) -> list[int]:
+    if not raw:
+        raise ValueError("empty seeds")
+    parts = raw.split(",")
+    if len(parts) != expected_count:
+        raise ValueError("seed count mismatch")
+    seeds: list[int] = []
+    seen: set[int] = set()
+    limit = 1 << 63
+    for part in parts:
+        seed = int(part)
+        if not 0 <= seed < limit or seed in seen:
+            raise ValueError("invalid seed")
+        seen.add(seed)
+        seeds.append(seed)
+    return seeds
+
+
 def run(report: dict[str, Any]) -> None:
+    import argparse
     import runpy
     import secrets
     import unittest
     from pathlib import Path
     from statistics import median
 
+    def _on_term(_signum: int, _frame: Any) -> None:
+        raise TimeoutError("terminated")
+
+    signal.signal(signal.SIGTERM, _on_term)
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("root")
+    parser.add_argument("reps", type=int)
+    parser.add_argument("--seeds", default=None)
+    parser.add_argument("--leg-timeout", type=float, default=DEFAULT_LEG_TIMEOUT_S)
+    cli = parser.parse_args(sys.argv[1:])
+
+    reps = cli.reps
+    leg_timeout_s = cli.leg_timeout
+    if reps < 1 or reps > 20 or not math.isfinite(leg_timeout_s) or leg_timeout_s <= 0:
+        raise ValueError("invalid cli args")
+    replay_seeds: list[int] | None = (
+        _parse_replay_seeds(cli.seeds, 2 * reps) if cli.seeds is not None else None
+    )
+
     if hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-    root = Path(sys.argv[1])
-    base = (root / "target.py").read_text()
-    candidate = sys.stdin.read()
+    root = Path(cli.root)
+    base = (root / "target.py").read_text(encoding="utf-8")
+    candidate = sys.stdin.read(MAX_CANDIDATE_BYTES + 1)
+    if len(candidate.encode("utf-8")) > MAX_CANDIDATE_BYTES:
+        raise ValueError("candidate too large")
     proxy = ModuleType("target")
-    proxy.solve = lambda *args: measure(candidate, args)[0]  # type: ignore[attr-defined]
+    proxy.solve = lambda *args: measure(candidate, args, leg_timeout_s=leg_timeout_s)[0]  # type: ignore[attr-defined]
     sys.modules["target"] = proxy
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
         runpy.run_path(str(root / "test_public.py"))["Public"]
@@ -240,27 +375,36 @@ def run(report: dict[str, Any]) -> None:
     report["public_passed"] = True
     hidden = runpy.run_path(str(root / "hidden_tests.py"))
     for args in hidden["cases"]():
-        if measure(base, args)[0] != measure(candidate, args)[0]:
+        if (
+            measure(base, args, leg_timeout_s=leg_timeout_s)[0]
+            != measure(candidate, args, leg_timeout_s=leg_timeout_s)[0]
+        ):
             return
     report["hidden_passed"] = True
     ratios: list[float] = []
     samples: list[tuple[int, ...]] = []
+    recorded_seeds: list[int] = []
     used: set[int] = set()
+    seed_iter = iter(replay_seeds) if replay_seeds is not None else None
 
-    def fresh_workload() -> Any:
-        seed = secrets.randbits(63)
-        while seed in used:
+    def next_workload() -> Any:
+        if seed_iter is not None:
+            seed = next(seed_iter)
+        else:
             seed = secrets.randbits(63)
+            while seed in used:
+                seed = secrets.randbits(63)
         used.add(seed)
+        recorded_seeds.append(seed)
         return hidden["workload"](seed)
 
-    for _ in range(int(sys.argv[2])):
-        args = fresh_workload()
-        expected, a = measure(base, args)
-        b1, b = measure(candidate, args)
-        args = fresh_workload()
-        b2, c = measure(candidate, args)
-        check, d = measure(base, args)
+    for _ in range(reps):
+        args = next_workload()
+        expected, a = measure(base, args, leg_timeout_s=leg_timeout_s)
+        b1, b = measure(candidate, args, leg_timeout_s=leg_timeout_s)
+        args = next_workload()
+        b2, c = measure(candidate, args, leg_timeout_s=leg_timeout_s)
+        check, d = measure(base, args, leg_timeout_s=leg_timeout_s)
         if not expected or not check or expected != b1 or b2 != check or min(a, d) < 100_000:
             return
         samples.append((a, b, c, d))
@@ -269,6 +413,7 @@ def run(report: dict[str, Any]) -> None:
     report.update(
         verdict="pass",
         abba_ns=samples,
+        seeds=recorded_seeds,
         speedup=speedup,
         improved=speedup >= 1.15
         and sorted(ratios)[(len(ratios) - 1) // 4] > 1.05
@@ -277,7 +422,7 @@ def run(report: dict[str, Any]) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--leg"]:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--leg":
         child()
         sys.exit(0)
     report: dict[str, Any] = dict(
@@ -286,6 +431,7 @@ if __name__ == "__main__":
         hidden_passed=False,
         improved=False,
         abba_ns=[],
+        seeds=[],
         speedup=None,
         error="",
     )

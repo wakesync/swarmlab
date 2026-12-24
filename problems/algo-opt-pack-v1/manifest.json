@@ -6,11 +6,12 @@
     "hidden_tests.py",
     "test_public.py"
   ],
-  "bench_sha256": "43f8fe07d0a3122f0aeeec28c2051dd5362b942366cc176df35ffbd337b54125",
+  "bench_sha256": "05abe8cf136112ed2bdb63cb7e4fc282b123bb2e95de27799e6b459d07599ddc",
   "tasks": [
     {
       "task_id": "suffix_match",
       "canonical_id": "algo-opt-pack-v1:suffix_match",
+      "problem_family": "algo-opt-pack-v1:train:suffix_match",
       "split": "train",
       "never_train": false,
       "domain": "strings",
@@ -24,6 +25,7 @@
     {
       "task_id": "graph_scc",
       "canonical_id": "algo-opt-pack-v1:graph_scc",
+      "problem_family": "algo-opt-pack-v1:train:graph_scc",
       "split": "train",
       "never_train": false,
       "domain": "graphs",
@@ -37,6 +39,7 @@
     {
       "task_id": "inversion_rank",
       "canonical_id": "algo-opt-pack-v1:inversion_rank",
+      "problem_family": "algo-opt-pack-v1:train:inversion_rank",
       "split": "train",
       "never_train": false,
       "domain": "order_statistics",
@@ -50,6 +53,7 @@
     {
       "task_id": "interval_union",
       "canonical_id": "algo-opt-pack-v1:interval_union",
+      "problem_family": "algo-opt-pack-v1:train:interval_union",
       "split": "train",
       "never_train": false,
       "domain": "intervals",
@@ -63,6 +67,7 @@
     {
       "task_id": "sparse_matmul",
       "canonical_id": "algo-opt-pack-v1:sparse_matmul",
+      "problem_family": "algo-opt-pack-v1:train:sparse_matmul",
       "split": "train",
       "never_train": false,
       "domain": "linear_algebra",
@@ -76,6 +81,7 @@
     {
       "task_id": "huffman_pack",
       "canonical_id": "algo-opt-pack-v1:huffman_pack",
+      "problem_family": "algo-opt-pack-v1:train:huffman_pack",
       "split": "train",
       "never_train": false,
       "domain": "compression",
@@ -89,6 +95,7 @@
     {
       "task_id": "rle_bitmap",
       "canonical_id": "algo-opt-pack-v1:rle_bitmap",
+      "problem_family": "algo-opt-pack-v1:train:rle_bitmap",
       "split": "train",
       "never_train": false,
       "domain": "compression",
@@ -102,6 +109,7 @@
     {
       "task_id": "astar_grid",
       "canonical_id": "algo-opt-pack-v1:astar_grid",
+      "problem_family": "algo-opt-pack-v1:train:astar_grid",
       "split": "train",
       "never_train": false,
       "domain": "pathfinding",
@@ -113,21 +121,23 @@
       }
     },
     {
-      "task_id": "median_stream",
-      "canonical_id": "algo-opt-pack-v1:median_stream",
+      "task_id": "consistent_hash_ring",
+      "canonical_id": "algo-opt-pack-v1:consistent_hash_ring",
+      "problem_family": "algo-opt-pack-v1:train:consistent_hash_ring",
       "split": "train",
       "never_train": false,
-      "domain": "streaming",
-      "expected_speedup": 4.0,
+      "domain": "distributed_systems",
+      "expected_speedup": 6.0,
       "sha256": {
-        "hidden_tests.py": "427c633156ebdaaed3cae9ae388b8044e152050eeee56b56498867fe77e7b71d",
-        "target.py": "9cef9954a49a3996e4dd8f6c0facb7864173e8d8a60e3241abee0ac93fa0da42",
-        "test_public.py": "67aa79621a49fe6f225639ed67d97a511c96b6a6b92726895a5d2a41ad840070"
+        "hidden_tests.py": "3aa7383ae1dccd3fe3e25c8141feda8722511e8312d9f83407512d1e22dc9e82",
+        "target.py": "fcf38e6ffaf9925a8d3980296f7fa6643026249dd2bd780d5f874521ec22ee17",
+        "test_public.py": "d9cc3fbfcf05fd3db361428d398eff99fce7a8e611f5804819182f89b6ffefab"
       }
     },
     {
       "task_id": "lca_tree",
       "canonical_id": "algo-opt-pack-v1:lca_tree",
+      "problem_family": "algo-opt-pack-v1:train:lca_tree",
       "split": "train",
       "never_train": false,
       "domain": "trees",
@@ -141,6 +151,7 @@
     {
       "task_id": "knapsack_dp",
       "canonical_id": "algo-opt-pack-v1:knapsack_dp",
+      "problem_family": "algo-opt-pack-v1:train:knapsack_dp",
       "split": "train",
       "never_train": false,
       "domain": "dynamic_programming",
@@ -154,6 +165,7 @@
     {
       "task_id": "trie_prefix",
       "canonical_id": "algo-opt-pack-v1:trie_prefix",
+      "problem_family": "algo-opt-pack-v1:train:trie_prefix",
       "split": "train",
       "never_train": false,
       "domain": "strings",
@@ -167,6 +179,7 @@
     {
       "task_id": "crc_table",
       "canonical_id": "algo-opt-pack-v1:crc_table",
+      "problem_family": "algo-opt-pack-v1:train:crc_table",
       "split": "train",
       "never_train": false,
       "domain": "systems_checksum",
@@ -180,6 +193,7 @@
     {
       "task_id": "radix_join",
       "canonical_id": "algo-opt-pack-v1:radix_join",
+      "problem_family": "algo-opt-pack-v1:train:radix_join",
       "split": "train",
       "never_train": false,
       "domain": "databases",
@@ -193,6 +207,7 @@
     {
       "task_id": "voronoi_nn",
       "canonical_id": "algo-opt-pack-v1:voronoi_nn",
+      "problem_family": "algo-opt-pack-v1:train:voronoi_nn",
       "split": "train",
       "never_train": false,
       "domain": "geometry",
@@ -206,12 +221,13 @@
     {
       "task_id": "regex_nfa",
       "canonical_id": "algo-opt-pack-v1:regex_nfa",
+      "problem_family": "algo-opt-pack-v1:train:regex_nfa",
       "split": "train",
       "never_train": false,
       "domain": "automata",
       "expected_speedup": 6.0,
       "sha256": {
-        "hidden_tests.py": "a0bf097cfd2dc614e1c571b6502b0ebf3eff64b69abf738773ea07110fd46010",
+        "hidden_tests.py": "7a27ad959e7b97c615c4091a91d0b157a66b1fabf758d4e58e9c92906f46796d",
         "target.py": "336911cf3ad2558d206d25fbbaa19a86ed2082d98f0a77e13d1dd6becf6958b5",
         "test_public.py": "05dbcc8a57415ac4dc80737e5d0bd4b30224c53c1d38eb15d319e35a4bbe32f7"
       }
@@ -219,6 +235,7 @@
     {
       "task_id": "longest_lis",
       "canonical_id": "algo-opt-pack-v1:longest_lis",
+      "problem_family": "algo-opt-pack-v1:held_out:longest_lis",
       "split": "held_out",
       "never_train": true,
       "domain": "dynamic_programming",
@@ -232,6 +249,7 @@
     {
       "task_id": "mst_weight",
       "canonical_id": "algo-opt-pack-v1:mst_weight",
+      "problem_family": "algo-opt-pack-v1:held_out:mst_weight",
       "split": "held_out",
       "never_train": true,
       "domain": "graphs",
@@ -245,6 +263,7 @@
     {
       "task_id": "dag_longest",
       "canonical_id": "algo-opt-pack-v1:dag_longest",
+      "problem_family": "algo-opt-pack-v1:held_out:dag_longest",
       "split": "held_out",
       "never_train": true,
       "domain": "graphs",
@@ -258,6 +277,7 @@
     {
       "task_id": "range_rmq",
       "canonical_id": "algo-opt-pack-v1:range_rmq",
+      "problem_family": "algo-opt-pack-v1:held_out:range_rmq",
       "split": "held_out",
       "never_train": true,
       "domain": "data_structures",
@@ -271,6 +291,7 @@
     {
       "task_id": "edit_band",
       "canonical_id": "algo-opt-pack-v1:edit_band",
+      "problem_family": "algo-opt-pack-v1:held_out:edit_band",
       "split": "held_out",
       "never_train": true,
       "domain": "strings",
@@ -284,6 +305,7 @@
     {
       "task_id": "convex_hull_area",
       "canonical_id": "algo-opt-pack-v1:convex_hull_area",
+      "problem_family": "algo-opt-pack-v1:held_out:convex_hull_area",
       "split": "held_out",
       "never_train": true,
       "domain": "geometry",
@@ -297,6 +319,7 @@
     {
       "task_id": "max_subarray_k",
       "canonical_id": "algo-opt-pack-v1:max_subarray_k",
+      "problem_family": "algo-opt-pack-v1:held_out:max_subarray_k",
       "split": "held_out",
       "never_train": true,
       "domain": "dynamic_programming",
@@ -310,6 +333,7 @@
     {
       "task_id": "bipartite_match",
       "canonical_id": "algo-opt-pack-v1:bipartite_match",
+      "problem_family": "algo-opt-pack-v1:held_out:bipartite_match",
       "split": "held_out",
       "never_train": true,
       "domain": "graphs",
@@ -323,6 +347,7 @@
     {
       "task_id": "fenwick_dynamic",
       "canonical_id": "algo-opt-pack-v1:fenwick_dynamic",
+      "problem_family": "algo-opt-pack-v1:held_out:fenwick_dynamic",
       "split": "held_out",
       "never_train": true,
       "domain": "data_structures",
@@ -336,6 +361,7 @@
     {
       "task_id": "bloom_join",
       "canonical_id": "algo-opt-pack-v1:bloom_join",
+      "problem_family": "algo-opt-pack-v1:held_out:bloom_join",
       "split": "held_out",
       "never_train": true,
       "domain": "databases",
@@ -349,12 +375,13 @@
     {
       "task_id": "prime_sieve_range",
       "canonical_id": "algo-opt-pack-v1:prime_sieve_range",
+      "problem_family": "algo-opt-pack-v1:held_out:prime_sieve_range",
       "split": "held_out",
       "never_train": true,
       "domain": "number_theory",
       "expected_speedup": 6.0,
       "sha256": {
-        "hidden_tests.py": "83d1b98d05197f5e8fa2f9fdf514b09300646ddccd22e99839b4ca43735f7d0d",
+        "hidden_tests.py": "42958d5f687faf491f78bbc4cba810d2ad6682d541ddea48c44b06797c6c7ee3",
         "target.py": "df3cd9b2837ffe83017816c9c6e5e6ed4988fff177ca57db24a5e4370168f71f",
         "test_public.py": "5ebac1f1b269ba360b8d575eac3d36851871fd150fe924cb2bf3dafef45b9a55"
       }
@@ -362,6 +389,7 @@
     {
       "task_id": "subseq_match",
       "canonical_id": "algo-opt-pack-v1:subseq_match",
+      "problem_family": "algo-opt-pack-v1:held_out:subseq_match",
       "split": "held_out",
       "never_train": true,
       "domain": "strings",
@@ -375,6 +403,7 @@
     {
       "task_id": "range_distinct",
       "canonical_id": "algo-opt-pack-v1:range_distinct",
+      "problem_family": "algo-opt-pack-v1:held_out:range_distinct",
       "split": "held_out",
       "never_train": true,
       "domain": "data_structures",
@@ -388,6 +417,7 @@
     {
       "task_id": "dijkstra_batch",
       "canonical_id": "algo-opt-pack-v1:dijkstra_batch",
+      "problem_family": "algo-opt-pack-v1:held_out:dijkstra_batch",
       "split": "held_out",
       "never_train": true,
       "domain": "graphs",
@@ -401,6 +431,7 @@
     {
       "task_id": "skyline_contour",
       "canonical_id": "algo-opt-pack-v1:skyline_contour",
+      "problem_family": "algo-opt-pack-v1:held_out:skyline_contour",
       "split": "held_out",
       "never_train": true,
       "domain": "geometry",
@@ -414,6 +445,7 @@
     {
       "task_id": "xor_max_pair",
       "canonical_id": "algo-opt-pack-v1:xor_max_pair",
+      "problem_family": "algo-opt-pack-v1:held_out:xor_max_pair",
       "split": "held_out",
       "never_train": true,
       "domain": "bitwise_structures",
