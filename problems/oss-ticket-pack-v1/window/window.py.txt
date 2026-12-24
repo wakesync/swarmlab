@@ -1,0 +1,7 @@
+def admit(events, now, width, limit):
+    while events and events[0] < now - width:
+        events.popleft()
+    if len(events) >= limit:
+        return False
+    events.append(now)
+    return True

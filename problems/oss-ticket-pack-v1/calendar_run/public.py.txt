@@ -1,0 +1,5 @@
+import calendar_run as app
+
+from datetime import datetime as dt
+assert app.upcoming(dt(2024,1,1,9), 10) == dt(2024,1,1,10)
+assert app.upcoming(dt(2024,1,1,11), 10) == dt(2024,1,2,10)

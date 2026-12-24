@@ -1,0 +1,12 @@
+{
+  "public": [
+    {"inputs": ["id INTEGER", [1], 1], "expected": [[[1, 0]]]}
+  ],
+  "regression": [
+    {"inputs": ["id INTEGER", [], 2], "expected": [[], []]}
+  ],
+  "hidden": [
+    {"inputs": [null, [], 1], "expected": ["OperationalError"]},
+    {"inputs": ["id INTEGER, retries INTEGER NOT NULL DEFAULT 0", [3, 8], 3], "expected": [[[3, 8]], [[3, 8]], [[3, 8]]]}
+  ]
+}

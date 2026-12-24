@@ -1,0 +1,13 @@
+{
+  "public": [
+    {"inputs": [[], [1, 2], 5, 1], "expected": [[true, false], [1]]}
+  ],
+  "regression": [
+    {"inputs": [[0], [5], 5, 1], "expected": [[true], [5]]}
+  ],
+  "hidden": [
+    {"inputs": [[1, 1, 2], [3, 3], 2, 2], "expected": [[true, false], [2, 3]]},
+    {"inputs": [[1, 1, 2], [8, 8], 7, 2], "expected": [[true, false], [2, 8]]},
+    {"inputs": [[1, 1, 2], [20, 20], 19, 2], "expected": [[true, false], [2, 20]]}
+  ]
+}

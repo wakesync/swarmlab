@@ -1,0 +1,4 @@
+def resolve(obj, path):
+    for token in path.split('/')[1:]:
+        obj = obj[token.replace('~0', '~').replace('~1', '/')]
+    return obj

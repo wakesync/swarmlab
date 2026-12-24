@@ -1,0 +1,6 @@
+from datetime import timedelta
+
+
+def upcoming(now, hour):
+    run = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return run + timedelta(days=1) if run < now else run

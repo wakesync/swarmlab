@@ -1,0 +1,10 @@
+import ledger as app
+
+import sqlite3
+db = sqlite3.connect(':memory:')
+db.execute('CREATE TABLE jobs(id INTEGER)')
+app.migrate(db)
+try:
+    app.migrate(db)
+except sqlite3.OperationalError as error:
+    raise AssertionError('duplicate migration') from error

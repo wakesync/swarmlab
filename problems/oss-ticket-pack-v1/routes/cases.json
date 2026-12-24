@@ -1,0 +1,13 @@
+{
+  "public": [
+    {"inputs": ["//a/b/"], "expected": ["a", "b"]},
+    {"inputs": ["/a%20b"], "expected": ["a b"]}
+  ],
+  "regression": [
+    {"inputs": ["/a%2Fb"], "expected": ["a/b"]}
+  ],
+  "hidden": [
+    {"inputs": ["/+/%2f/%252F//"], "expected": ["+", "/", "%2F"]},
+    {"inputs": ["/+/%2F/%252F//"], "expected": ["+", "/", "%2F"]}
+  ]
+}

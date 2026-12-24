@@ -1,0 +1,17 @@
+{
+  "ticket_id": "backoff",
+  "title": "Cap retry delay after jitter",
+  "description": "For zero-based attempts, add the supplied nonnegative jitter to exponential delay before enforcing the hard ceiling.",
+  "allowed_paths": [
+    "backoff.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

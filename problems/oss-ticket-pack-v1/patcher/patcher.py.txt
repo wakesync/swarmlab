@@ -1,0 +1,7 @@
+def replace(doc, changes):
+    result = doc.copy()
+    for parent, key, value in changes:
+        if key not in result[parent]:
+            raise KeyError(key)
+        result[parent][key] = value
+    return result

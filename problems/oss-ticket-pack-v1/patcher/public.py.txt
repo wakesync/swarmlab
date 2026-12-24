@@ -1,0 +1,4 @@
+import patcher as app
+
+assert app.replace({'a': {'b': 1}}, [('a','b',2)]) == {'a': {'b': 2}}
+assert app.replace({}, []) == {}

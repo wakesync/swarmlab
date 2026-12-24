@@ -1,0 +1,17 @@
+{
+  "ticket_id": "calendar_run",
+  "title": "Schedule strictly future daily runs",
+  "description": "Given a naive UTC datetime and hour, return the next daily run strictly after now at that hour with minute, second and microsecond zero.",
+  "allowed_paths": [
+    "calendar_run.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "held_out",
+  "never_train": true
+}

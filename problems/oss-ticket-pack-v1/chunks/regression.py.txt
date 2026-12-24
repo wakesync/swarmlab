@@ -1,0 +1,3 @@
+import chunks as app
+
+assert list(app.batch([1], 2)) == [[1]]

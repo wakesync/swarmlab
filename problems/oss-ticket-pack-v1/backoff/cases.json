@@ -1,0 +1,35 @@
+{
+  "public": [
+    {"inputs": [0, 2, 5, 1], "expected": 3},
+    {"inputs": [3, 1, 4, 0], "expected": 4}
+  ],
+  "regression": [
+    {"inputs": [2, 1, 5, 2], "expected": 5}
+  ],
+  "hidden": [
+    {"inputs": [0, 2, 9, 0.25], "expected": 2.25},
+    {"inputs": [0, 2, 9, 3], "expected": 5},
+    {"inputs": [0, 2, 9, 10], "expected": 9},
+    {"inputs": [1, 2, 9, 0.25], "expected": 4.25},
+    {"inputs": [1, 2, 9, 3], "expected": 7},
+    {"inputs": [1, 2, 9, 10], "expected": 9},
+    {"inputs": [2, 2, 9, 0.25], "expected": 8.25},
+    {"inputs": [2, 2, 9, 3], "expected": 9},
+    {"inputs": [2, 2, 9, 10], "expected": 9},
+    {"inputs": [3, 2, 9, 0.25], "expected": 9},
+    {"inputs": [3, 2, 9, 3], "expected": 9},
+    {"inputs": [3, 2, 9, 10], "expected": 9},
+    {"inputs": [4, 2, 9, 0.25], "expected": 9},
+    {"inputs": [4, 2, 9, 3], "expected": 9},
+    {"inputs": [4, 2, 9, 10], "expected": 9},
+    {"inputs": [5, 2, 9, 0.25], "expected": 9},
+    {"inputs": [5, 2, 9, 3], "expected": 9},
+    {"inputs": [5, 2, 9, 10], "expected": 9},
+    {"inputs": [6, 2, 9, 0.25], "expected": 9},
+    {"inputs": [6, 2, 9, 3], "expected": 9},
+    {"inputs": [6, 2, 9, 10], "expected": 9},
+    {"inputs": [7, 2, 9, 0.25], "expected": 9},
+    {"inputs": [7, 2, 9, 3], "expected": 9},
+    {"inputs": [7, 2, 9, 10], "expected": 9}
+  ]
+}

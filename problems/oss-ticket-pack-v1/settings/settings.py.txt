@@ -1,0 +1,7 @@
+import configparser
+
+
+def load(text):
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_string(text)
+    return dict(parser['env'])

@@ -1,0 +1,2 @@
+def delay(attempt, base, ceiling, jitter):
+    return min(ceiling, base * 2**attempt) + jitter

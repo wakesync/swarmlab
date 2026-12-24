@@ -147,6 +147,18 @@ def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
         raise ValueError("unreadable CPU pack") from exc
 
 
+def _verify_oss_ticket_pack(pack_dir: Path, lock_path: Path) -> None:
+    lock = _load_json_dict(lock_path, "OSS ticket lock", root_bound=pack_dir)
+    files: dict[str, str] = {}
+    for path in pack_dir.rglob("*"):
+        if path == lock_path or (not path.is_symlink() and path.is_dir()):
+            continue
+        _ensure_safe_file(path, root_bound=pack_dir, label="ticket fixture")
+        files[path.relative_to(pack_dir).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if lock != {"sha256": files}:
+        raise ValueError("OSS ticket fixtures differ from lock.json")
+
+
 _PackVerifier = Callable[[Path, Path], None]
 
 
@@ -162,6 +174,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "oss-ticket-pack-v1": _verify_oss_ticket_pack,
         "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
             pdir, lpath, problems_root=problems_root
         ),
@@ -173,6 +186,7 @@ PINNED_PACK_NAMES: tuple[str, ...] = (
     "dafny-repair-mini",
     "flashprove",
     "lean4-proof-mini",
+    "oss-ticket-pack-v1",
     *FP2_PACKS,
 )
 

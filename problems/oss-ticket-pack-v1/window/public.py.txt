@@ -1,0 +1,6 @@
+import window as app
+
+from collections import deque
+q = deque()
+assert app.admit(q, 1, 5, 1)
+assert not app.admit(q, 2, 5, 1)

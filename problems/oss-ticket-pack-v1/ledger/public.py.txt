@@ -1,0 +1,8 @@
+import ledger as app
+
+import sqlite3
+db = sqlite3.connect(':memory:')
+db.execute('CREATE TABLE jobs(id INTEGER)')
+db.execute('INSERT INTO jobs VALUES (1)')
+app.migrate(db)
+assert db.execute('SELECT * FROM jobs').fetchall() == [(1,0)]

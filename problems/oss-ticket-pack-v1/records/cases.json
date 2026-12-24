@@ -1,0 +1,14 @@
+{
+  "public": [
+    {"inputs": [["a,b,\n"]], "expected": [["a", "b", ""]]},
+    {"inputs": [[]], "expected": []}
+  ],
+  "regression": [
+    {"inputs": [["\"a,b\",c"]], "expected": [["a,b", "c"]]}
+  ],
+  "hidden": [
+    {"inputs": [["\"one\n", "two\"\"three\";x\n"], ";"], "expected": [["one\ntwo\"three", "x"]]},
+    {"inputs": [["\"one\n", "two\"\"three\"|x\n"], "|"], "expected": [["one\ntwo\"three", "x"]]},
+    {"inputs": [["\"one\n", "two\"\"three\",x\n"], ","], "expected": [["one\ntwo\"three", "x"]]}
+  ]
+}

@@ -1,0 +1,5 @@
+from urllib.parse import unquote
+
+
+def parts(path):
+    return [s for s in unquote(path).split('/') if s]

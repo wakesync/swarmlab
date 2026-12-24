@@ -1,0 +1,17 @@
+{
+  "ticket_id": "records",
+  "title": "Read quoted CSV records",
+  "description": "Parse an iterable of physical lines using the supplied delimiter. Respect escaped quotes and multiline fields. Return lists of strings.",
+  "allowed_paths": [
+    "records.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

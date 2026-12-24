@@ -1,0 +1,17 @@
+{
+  "ticket_id": "release",
+  "title": "Sort stable releases numerically",
+  "description": "Return the newest stable X.Y.Z string or None. Skip prereleases (hyphen suffix). Do not reorder input.",
+  "allowed_paths": [
+    "release.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

@@ -1,0 +1,4 @@
+import query as app
+
+assert app.group('x=a+b&x=c') == {'x': ['a b', 'c']}
+assert app.group('') == {}

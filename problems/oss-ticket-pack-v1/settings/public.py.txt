@@ -1,0 +1,4 @@
+import settings as app
+
+assert app.load('[env]\nrate=5%') == {'rate': '5%'}
+assert app.load('[env]') == {}

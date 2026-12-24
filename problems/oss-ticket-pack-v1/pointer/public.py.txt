@@ -1,0 +1,4 @@
+import pointer as app
+
+assert app.resolve({'/': 3}, '/~1') == 3
+assert app.resolve({}, '') == {}

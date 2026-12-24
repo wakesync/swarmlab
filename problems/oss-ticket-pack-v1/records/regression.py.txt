@@ -1,0 +1,3 @@
+import records as app
+
+assert app.read(['"a,b",c']) == [['a,b', 'c']]

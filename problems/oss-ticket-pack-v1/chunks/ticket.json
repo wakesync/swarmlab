@@ -1,0 +1,17 @@
+{
+  "ticket_id": "chunks",
+  "title": "Flush partial batches",
+  "description": "Yield lists from a one-shot iterable in positive size batches. Include a nonempty remainder. Keep consumption lazy.",
+  "allowed_paths": [
+    "chunks.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

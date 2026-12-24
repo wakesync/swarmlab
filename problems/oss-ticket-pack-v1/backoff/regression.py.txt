@@ -1,0 +1,3 @@
+import backoff as app
+
+assert app.delay(2, 1, 5, 2) == 5

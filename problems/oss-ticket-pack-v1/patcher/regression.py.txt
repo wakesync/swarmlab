@@ -1,0 +1,5 @@
+import patcher as app
+
+doc = {'a': {'b': 1}}
+app.replace(doc, [('a','b',2)])
+assert doc['a']['b'] == 1
