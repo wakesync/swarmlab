@@ -5300,7 +5300,8 @@ def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "mode", ["indexer", "proved", "manifest", "missing", "malformed", "excluded"]
+    "mode",
+    ["indexer", "proved", "manifest", "missing", "malformed", "excluded", "legacy", "conflict"],
 )
 def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
     from swarmlab.harness.reference_bench import bench_guidance
@@ -5312,7 +5313,9 @@ def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
         + ("" if mode in ("manifest", "missing") else guidance)
         + "\n\nTask"
     )
-    if mode in ("manifest", "excluded"):
+    if mode == "legacy":
+        steps[0]["input_summary"] = "Tools: use those provided.\n\nTask"
+    if mode in ("manifest", "excluded", "conflict"):
         steps[0]["tools"] = [{"function": {"name": "bench" if mode == "manifest" else "bash"}}]
     args = {"reps": "2" if mode == "malformed" else 2}
     steps[1]["output_summary"] = json.dumps(
@@ -5328,11 +5331,15 @@ def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
             "rights_class": "internal",
         },
     )
+    if mode == "legacy":
+        row["tools"] = 3
+    if mode == "conflict":
+        row["tool_manifest"] = ["bench"]
     path = tmp_path / "in.jsonl"
     path.write_text(json.dumps(row) + "\n")
     out = tmp_path / "out"
     report = build_corpus(path, out, BridgeConfig(val_ratio=0.0))
-    if mode in ("malformed", "missing", "excluded"):
+    if mode in ("malformed", "missing", "excluded", "conflict"):
         assert report.sft_train_count == 0
         return
     assert report.sft_train_count == 1
@@ -5343,3 +5350,45 @@ def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
         "internal",
     )
     assert json.loads((out / "manifest.json").read_text())["counts"]["by_model"] == {"actual": 1}
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["served_model", "provider_model", "rights_class", "provenance", "tools", "tool_manifest"],
+)
+def test_metadata_conflicts(tmp_path: Path, key: str) -> None:
+    tools = key in ("tools", "tool_manifest")
+    row = _make_trace_dict(
+        witness_meta={"security_acceptance": True, key: ["bash"] if tools else "first"}
+    )
+    path = tmp_path / "in.jsonl"
+    bad_values: list[object] = [["bench"]] if tools else ["second", 3, [], " "]
+    for bad in bad_values:
+        row[key] = bad
+        path.write_text(json.dumps(row))
+        with pytest.raises(ValueError, match=key):
+            build_corpus(path, tmp_path / "out", BridgeConfig(strict=True))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("served", ["  ", "[REDACTED]", "model-[REDACTED:credential]"])
+def test_duplicate_provenance(tmp_path: Path, reverse: bool, served: str) -> None:
+    first = _make_trace_dict(
+        witness_meta={"security_acceptance": True, "rights_class": "restricted"}
+    )
+    first["rights_class"] = None
+    other = _make_trace_dict()
+    other.update(provider_model=" actual ", served_model=served)
+    rows = [other, first] if reverse else [first, other]
+    path = tmp_path / "in.jsonl"
+    out = tmp_path / "out"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    build_corpus(path, out, BridgeConfig(val_ratio=0, strict=True))
+    meta = json.loads((out / "sft_train.jsonl").read_text())["metadata"]
+    assert "served_model" not in meta
+    assert meta["rights_class"] == "restricted"
+    assert json.loads((out / "manifest.json").read_text())["counts"]["by_model"] == {"actual": 1}
+    other["rights_class"] = "public"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    with pytest.raises(ValueError, match="contradictory rights_class"):
+        build_corpus(path, tmp_path / "bad", BridgeConfig())

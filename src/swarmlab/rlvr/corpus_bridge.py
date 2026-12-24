@@ -670,6 +670,32 @@ def _infer_direction_and_ratio(
     return explicit_direction, None, True
 
 
+_PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
+
+
+def _merge_metadata(
+    meta: dict[str, object], other: dict[str, object], keys: tuple[str, ...]
+) -> None:
+    for key in keys:
+        selected: object = None
+        for value in (meta.pop(key, None), other.get(key)):
+            if value is None:
+                continue
+            if key in _PROVENANCE_KEYS:
+                if not isinstance(value, str):
+                    raise ValueError(f"invalid {key}")
+                value = value.strip()
+                if not value:
+                    if key == "served_model" and meta.get("provider_model"):
+                        continue
+                    raise ValueError(f"invalid {key}")
+            if selected is not None and selected != value:
+                raise ValueError(f"contradictory {key}")
+            selected = value
+        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
+            meta[key] = selected
+
+
 def _parse_and_validate_record(
     raw_obj: object,
     *,
@@ -870,16 +896,9 @@ def _parse_and_validate_record(
     witness_meta = _as_dict(cleaned_meta_obj)
     if witness_meta is None:
         raise ValueError("redacted witness_meta is not a JSON object")
-    for key in (
-        "tools",
-        "tool_manifest",
-        "served_model",
-        "provider_model",
-        "rights_class",
-        "provenance",
-    ):
-        if key in obj:
-            witness_meta[key] = _defensive_redact_obj(obj[key], extra_secrets)
+    keys = (*_PROVENANCE_KEYS, "tools", "tool_manifest")
+    top = {key: _defensive_redact_obj(obj[key], extra_secrets) for key in keys if key in obj}
+    _merge_metadata(witness_meta, top, keys)
     witness_meta["security_acceptance"] = security_acceptance
 
     raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
@@ -1016,9 +1035,12 @@ class _Drop(ValueError):
 
 def _tools(system: str, steps: _Chat, meta: dict[str, object]) -> tuple[_Chat, bool]:
     # Only recover names. Never trust supplied parameter schemas over the harness.
-    for source in (steps[0], meta):
-        manifest = source.get("tool_manifest", source.get("tools"))
-        if manifest is None:
+    declared: set[str] | None = None
+    for source, key in (
+        (source, key) for source in (steps[0], meta) for key in ("tool_manifest", "tools")
+    ):
+        manifest = source.get(key)
+        if manifest is None or (key == "tools" and type(manifest) is int):
             continue
         items = _as_list((_as_dict(manifest) or {}).get("tools", manifest))
         if items is None:
@@ -1034,21 +1056,25 @@ def _tools(system: str, steps: _Chat, meta: dict[str, object]) -> tuple[_Chat, b
             if not isinstance(name, str) or not name:
                 raise ValueError("invalid tool name")
             names.add(name)
+        if declared is not None and declared != names:
+            raise ValueError("contradictory tool manifest")
+        declared = names
+    if declared is not None:
         return openai_tool_schemas(
-            include_board_read="read_board" in names, bench="bench" in names
+            include_board_read="read_board" in declared, bench="bench" in declared
         ), False
 
     inventory = re.search(r"(?m)^[ \t]*Tools:[ \t]*(.+)$", system)
-    if inventory:
-        names = set(re.findall(r"\b(\w+)\s*\(", inventory[1]))
-    else:
+    names = set(re.findall(r"\b(\w+)\s*\(", inventory[1])) if inventory else set()
+    fallback = not names
+    if fallback:
         names = {str(step.get("tool")) for step in steps}
     names.update(
         re.findall(r"(?m)^[ \t]*(?:Additional tool:|Use)[ \t]+(bench|read_board)[ \t]*\(", system)
     )
     return openai_tool_schemas(
         include_board_read="read_board" in names, bench="bench" in names
-    ), inventory is None
+    ), fallback
 
 
 def _validate_call(tools: _Chat, name: str, args: dict[str, object]) -> None:
@@ -1559,6 +1585,9 @@ def _normalize_substantive_patch(patch_diff: str) -> str | None:
 
 def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _ParsedTrace:
     """Return ``kept`` carrying the lineage of both copies, independent of input order."""
+    merged = kept.witness_meta.copy()
+    _merge_metadata(merged, duplicate.witness_meta, _PROVENANCE_KEYS)
+    kept = replace(kept, witness_meta=merged)
     if not duplicate.has_lineage:
         return kept
     parents = {p for p in (kept.parent_attempt_id, duplicate.parent_attempt_id) if p is not None}
@@ -1981,7 +2010,7 @@ def build_corpus(
                 "model_id": trace.model_id,
                 **{
                     key: value
-                    for key in ("served_model", "provider_model", "rights_class", "provenance")
+                    for key in _PROVENANCE_KEYS
                     if isinstance(value := trace.witness_meta.get(key), str) and value.strip()
                 },
             },
