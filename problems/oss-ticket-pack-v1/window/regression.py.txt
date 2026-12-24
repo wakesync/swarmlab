@@ -1,0 +1,4 @@
+import window as app
+
+from collections import deque
+assert app.admit(deque([0]), 5, 5, 1)

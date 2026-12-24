@@ -1,0 +1,3 @@
+def latest(tags):
+    stable = (tag for tag in tags if '-' not in tag)
+    return max(stable, default=None)

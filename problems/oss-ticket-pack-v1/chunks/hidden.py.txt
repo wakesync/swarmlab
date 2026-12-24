@@ -1,0 +1,8 @@
+import chunks as app
+
+for size in range(2, 8):
+    source = iter(range(size + 2))
+    batches = app.batch(source, size)
+    assert next(batches) == list(range(size))
+    assert next(source) == size
+    assert list(batches) == [[size + 1]]

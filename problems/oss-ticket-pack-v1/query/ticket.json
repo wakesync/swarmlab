@@ -1,0 +1,17 @@
+{
+  "ticket_id": "query",
+  "title": "Keep empty query fields",
+  "description": "Group decoded form values in encounter order, including bare keys and explicit empty values. Ignore empty separators.",
+  "allowed_paths": [
+    "query.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

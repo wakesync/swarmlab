@@ -1,0 +1,17 @@
+{
+  "ticket_id": "settings",
+  "title": "Preserve option casing",
+  "description": "Read INI [env] as a case-sensitive mapping. Preserve literal percent signs and treat differently cased keys as distinct.",
+  "allowed_paths": [
+    "settings.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

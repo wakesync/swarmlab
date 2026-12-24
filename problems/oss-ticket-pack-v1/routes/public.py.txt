@@ -1,0 +1,4 @@
+import routes as app
+
+assert app.parts('//a/b/') == ['a','b']
+assert app.parts('/a%20b') == ['a b']

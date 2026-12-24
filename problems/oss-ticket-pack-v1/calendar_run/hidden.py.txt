@@ -1,0 +1,7 @@
+import calendar_run as app
+
+from datetime import datetime as dt, timedelta
+for hour in range(24):
+    now = dt(2024,2,28,hour)
+    assert app.upcoming(now, hour) == now + timedelta(days=1)
+    assert app.upcoming(now-timedelta(microseconds=1), hour) == now

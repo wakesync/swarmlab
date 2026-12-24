@@ -1,0 +1,4 @@
+import query as app
+
+for key in ('a', 'region', 'page'):
+    assert app.group(f'{key}&{key}=%2B&&{key}=') == {key: ['', '+', '']}

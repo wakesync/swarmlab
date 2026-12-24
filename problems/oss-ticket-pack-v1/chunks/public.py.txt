@@ -1,0 +1,4 @@
+import chunks as app
+
+assert list(app.batch([], 2)) == []
+assert list(app.batch(range(4), 2)) == [[0,1],[2,3]]

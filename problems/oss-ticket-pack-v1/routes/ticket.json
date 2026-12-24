@@ -1,0 +1,17 @@
+{
+  "ticket_id": "routes",
+  "title": "Keep encoded slashes inside segments",
+  "description": "Split an HTTP path on literal slash, dropping empty segments. Percent-decode each segment exactly once, preserving plus.",
+  "allowed_paths": [
+    "routes.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

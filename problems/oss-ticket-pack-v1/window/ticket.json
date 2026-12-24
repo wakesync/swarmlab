@@ -1,0 +1,17 @@
+{
+  "ticket_id": "window",
+  "title": "Expire quota at the exact boundary",
+  "description": "Given a deque of accepted timestamps and monotone clock, count only events in (now-width, now]. Append only accepted events.",
+  "allowed_paths": [
+    "window.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "held_out",
+  "never_train": true
+}

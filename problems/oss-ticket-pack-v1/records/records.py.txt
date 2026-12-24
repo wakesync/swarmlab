@@ -1,0 +1,2 @@
+def read(lines, delimiter=','):
+    return [line.rstrip('\r\n').split(delimiter) for line in lines]

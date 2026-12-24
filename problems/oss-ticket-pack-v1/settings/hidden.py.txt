@@ -1,0 +1,4 @@
+import settings as app
+
+for key in ('Token', 'Region', 'Host'):
+    assert app.load(f'[env]\n{key}=5%\n{key.lower()}=b') == {key: '5%', key.lower(): 'b'}

@@ -1,0 +1,17 @@
+{
+  "ticket_id": "ledger",
+  "title": "Make migration replay safe",
+  "description": "Add a non-null integer retries column defaulting to zero on jobs. Replaying the migration must preserve rows and counters.",
+  "allowed_paths": [
+    "ledger.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "held_out",
+  "never_train": true
+}

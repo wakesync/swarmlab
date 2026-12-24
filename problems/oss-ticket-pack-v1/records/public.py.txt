@@ -1,0 +1,4 @@
+import records as app
+
+assert app.read(['a,b,\n']) == [['a', 'b', '']]
+assert app.read([]) == []

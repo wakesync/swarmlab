@@ -1,0 +1,4 @@
+import routes as app
+
+for token in ('%2f', '%2F'):
+    assert app.parts(f'/+/{token}/%252F//') == ['+', '/', '%2F']

@@ -1,0 +1,7 @@
+def batch(items, size):
+    pending = []
+    for item in items:
+        pending.append(item)
+        if len(pending) == size:
+            yield pending
+            pending = []

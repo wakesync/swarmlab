@@ -1,0 +1,17 @@
+{
+  "ticket_id": "pointer",
+  "title": "Decode JSON Pointer tokens once",
+  "description": "Resolve RFC 6901 pointers over nested objects. Empty pointer selects root. Decode ~1 and ~0 without recursively interpreting escaped tildes.",
+  "allowed_paths": [
+    "pointer.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "held_out",
+  "never_train": true
+}

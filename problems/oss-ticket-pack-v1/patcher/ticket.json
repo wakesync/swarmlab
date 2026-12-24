@@ -1,0 +1,17 @@
+{
+  "ticket_id": "patcher",
+  "title": "Isolate nested replacements",
+  "description": "Apply (parent, key, value) replacements to a copy. Missing keys raise KeyError. Never mutate input, even on partial failure.",
+  "allowed_paths": [
+    "patcher.py"
+  ],
+  "frozen_paths": [
+    "ticket.json",
+    "public.py",
+    "regression.py",
+    "hidden.py"
+  ],
+  "test_cmd": "python3 -B public.py && python3 -B regression.py",
+  "split": "train",
+  "never_train": false
+}

@@ -1,0 +1,10 @@
+import patcher as app
+
+for name in ('meta', 'user'):
+    doc = {name: {'id': 7}}
+    try:
+        app.replace(doc, [(name,'id',9), (name,'missing',1)])
+    except KeyError:
+        assert doc == {name: {'id': 7}}
+    else:
+        raise AssertionError

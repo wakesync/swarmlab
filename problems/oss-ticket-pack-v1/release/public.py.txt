@@ -1,0 +1,4 @@
+import release as app
+
+assert app.latest([]) is None
+assert app.latest(['2.0.0-rc', '1.0.0']) == '1.0.0'

@@ -1,0 +1,5 @@
+from urllib.parse import parse_qs
+
+
+def group(raw):
+    return parse_qs(raw)
