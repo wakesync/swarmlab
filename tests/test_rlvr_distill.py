@@ -30,11 +30,30 @@ def example(name: str) -> d.Row:
         if name in ("sft_train", "openfrontier", "unverified")
         else name,
         "problem_id": name,
+        "attempt_id": name,
+        "episode_id": name,
+        "request_id": f"swr-{name}",
         "witness_verified": name != "unverified",
         "witness_passed": name != "unverified",
         "token_count": 32,
         "messages": messages,
     }
+
+
+def router_event(row: d.Row, request: str, **extra: object) -> d.Row:
+    keys = ("served_model", "provider_model", "rights_class", "attempt_id", "episode_id")
+    return {
+        "http": 200,
+        "request_id": request,
+        "provider_model_verified": True,
+        **{k: row[k] for k in keys},
+        **extra,
+    }
+
+
+def write_events(path: Path, rows: list[d.Row]) -> Path:
+    path.write_text("\n".join(json.dumps(router_event(r, r["request_id"])) for r in rows))
+    return path
 
 
 def test_rights() -> None:
@@ -73,14 +92,17 @@ def test_leakage(key: str) -> None:
 def corpus(tmp_path: Path) -> Path:
     source = tmp_path / "input"
     source.mkdir()
-    for name in ("sft_train", "unverified", "openfrontier", "held_out_repo", "held_out_harness"):
+    names = ("sft_train", "unverified", "openfrontier", "held_out_repo", "held_out_harness")
+    for name in names:
         (source / f"{name}.jsonl").write_text(json.dumps(example(name)) + "\n")
+    write_events(tmp_path / "events.jsonl", [example(name) for name in names])
     return source
 
 
 def test_manifest(corpus: Path, tmp_path: Path) -> None:
-    first = d.build_ablation(corpus, tmp_path / "a", "qwen", 7)
-    assert first == d.build_ablation(corpus, tmp_path / "b", "qwen", 7)
+    events = tmp_path / "events.jsonl"
+    first = d.build_ablation(corpus, events, tmp_path / "a", "qwen", 7)
+    assert first == d.build_ablation(corpus, events, tmp_path / "b", "qwen", 7)
     assert first["training_budget"] == 32
     assert {p.stem: len(d.read_rows(p)) for p in (tmp_path / "a").glob("arm_*.jsonl")} == dict(
         arm_base=0, arm_openfrontier=1, arm_swarmlab_verified=1, arm_unverified_matched=1
@@ -88,7 +110,7 @@ def test_manifest(corpus: Path, tmp_path: Path) -> None:
     path = corpus / "unverified.jsonl"
     path.write_text(json.dumps(dict(example("unverified"), token_count=33)))
     with pytest.raises(ValueError, match="unmatched"):
-        d.build_ablation(corpus, tmp_path / "bad", "qwen")
+        d.build_ablation(corpus, events, tmp_path / "bad", "qwen")
 
 
 def test_secret_guard(corpus: Path, tmp_path: Path) -> None:
@@ -96,7 +118,7 @@ def test_secret_guard(corpus: Path, tmp_path: Path) -> None:
     row["messages"][0]["content"] = "sk" + "-" + "x" * 32
     (corpus / "sft_train.jsonl").write_text(json.dumps(row))
     with pytest.raises(ValueError, match="secret"):
-        d.build_ablation(corpus, tmp_path / "blocked", "qwen")
+        d.build_ablation(corpus, tmp_path / "events.jsonl", tmp_path / "blocked", "qwen")
     assert not (tmp_path / "blocked").exists()
 
 
@@ -148,7 +170,7 @@ def test_cli(
     script = Path(__file__).resolve().parents[1] / "scripts/run_distill_ablation.py"
     args = [sys.executable, "-B", str(script), command, str(corpus), "--out", str(out)]
     if command == "build-ablation":
-        args.extend(["--student", "qwen"])
+        args.extend(["--student", "qwen", "--events", str(tmp_path / "events.jsonl")])
     report = json.loads(subprocess.check_output(args, text=True))
     assert report == json.loads((out / filename).read_text())
     assert report[key] == expected
@@ -185,7 +207,7 @@ def test_closed(model: str, tmp_path: Path) -> None:
         == "red"
     )
     with pytest.raises(ValueError, match="student"):
-        d.build_ablation(tmp_path, tmp_path, model)
+        d.build_ablation(tmp_path, tmp_path, tmp_path, model)
 
 
 @pytest.mark.parametrize(
@@ -238,6 +260,7 @@ def test_bridge(tmp_path: Path) -> None:
             served_model=model,
             provider_model=model,
             rights_class="open_weight_oss",
+            http=200,
         )
         rows.append(dict(messages=example(str(i))["messages"], metadata=meta))
     (source / "sft_train.jsonl").write_text("\n".join(map(json.dumps, rows)))
@@ -342,7 +365,7 @@ def test_patches() -> None:
 def test_invalid_arm(corpus: Path, tmp_path: Path, key: str, value: object) -> None:
     (corpus / "sft_train.jsonl").write_text(json.dumps({**example("sft_train"), key: value}))
     with pytest.raises(ValueError):
-        d.build_ablation(corpus, tmp_path / "out", "qwen")
+        d.build_ablation(corpus, tmp_path / "events.jsonl", tmp_path / "out", "qwen")
 
 
 @pytest.mark.parametrize(
@@ -372,7 +395,7 @@ def test_unknown_checkpoint(model: str, tmp_path: Path) -> None:
         == "amber"
     )
     with pytest.raises(ValueError, match="student"):
-        d.build_ablation(tmp_path, tmp_path, model)
+        d.build_ablation(tmp_path, tmp_path, tmp_path, model)
 
 
 def test_message_model() -> None:
@@ -406,7 +429,7 @@ def test_arm_overlap(corpus: Path, tmp_path: Path, left: str, right: str) -> Non
     row = dict(example(right), messages=example(left)["messages"])
     (corpus / f"{right}.jsonl").write_text(json.dumps(row))
     with pytest.raises(ValueError, match="overlapping arm content"):
-        d.build_ablation(corpus, tmp_path / "out", "qwen")
+        d.build_ablation(corpus, tmp_path / "events.jsonl", tmp_path / "out", "qwen")
 
 
 CPU_LEDGER = "cpu-perf-regression-v1:ledger"
@@ -433,17 +456,6 @@ def pack_row(name: str, problem: str, **extra: object) -> d.Row:
     return {**row, **extra}
 
 
-def router_event(row: d.Row, request: str, **extra: object) -> d.Row:
-    keys = ("served_model", "provider_model", "rights_class", "attempt_id", "episode_id")
-    return {
-        "http": 200,
-        "request_id": request,
-        "provider_model_verified": True,
-        **{k: row[k] for k in keys},
-        **extra,
-    }
-
-
 def pack_corpus() -> dict[str, d.Row]:
     return {
         "sft_train": pack_row("sft_train", CPU_LEDGER, harness_id="sweep"),
@@ -467,23 +479,36 @@ def attested(rows: dict[str, d.Row]) -> dict[str, d.Row]:
     return dict(zip(rows, enriched, strict=True))
 
 
+def build(path: Path, rows: dict[str, d.Row]) -> d.Row:
+    """Build from ``rows`` against the events of the unmodified pack corpus."""
+    path.mkdir(exist_ok=True)
+    events = write_events(path / "events.jsonl", [*pack_corpus().values()])
+    return d.build_ablation(write_corpus(path / "in", rows), events, path / "out", "qwen")
+
+
+def refused(path: Path, rows: dict[str, d.Row]) -> set[tuple[str, str, str]]:
+    with pytest.raises(d.AblationInputError) as error:
+        build(path, rows)
+    assert not (path / "out").exists()
+    return {
+        (p["file"].removesuffix(".jsonl"), p["field"], p["reason"]) for p in error.value.problems
+    }
+
+
 def test_router_events_to_ablation(tmp_path: Path) -> None:
     rows = pack_corpus()
     source = write_corpus(tmp_path / "raw", rows)
+    events = write_events(tmp_path / "events.jsonl", [*rows.values()])
     with pytest.raises(d.AblationInputError) as error:
-        d.build_ablation(source, tmp_path / "early", "qwen")
+        d.build_ablation(source, events, tmp_path / "early", "qwen")
     assert {(p["file"], p["field"]) for p in error.value.problems} == {
         (f"{name}.jsonl", "provider_model_verified") for name in rows
     }
-    events = tmp_path / "events.jsonl"
-    events.write_text(
-        "\n".join(json.dumps(router_event(r, r["request_id"])) for r in rows.values())
-    )
     report = d.enrich_corpus(source, events, tmp_path / "enriched")
     assert (report["attested"], report["unattested"], report["attestation_gaps"]) == (5, 0, {})
     audit = d.filter_distillation_corpus(tmp_path / "enriched", tmp_path / "audited")
     assert audit["counts"] == dict(green=5, amber=0, red=0)
-    manifest = d.build_ablation(tmp_path / "audited", tmp_path / "built", "qwen")
+    manifest = d.build_ablation(tmp_path / "audited", events, tmp_path / "built", "qwen")
     assert manifest["training_budget"] == 32
     trained = d.read_rows(tmp_path / "built/arm_swarmlab_verified.jsonl")
     held_out = d.read_rows(tmp_path / "built/held_out_repo.jsonl")
@@ -498,7 +523,9 @@ def test_witness_attestation_is_strict(tmp_path: Path, value: object) -> None:
     del rows["sft_train"]["harness_id"]
     source = write_corpus(tmp_path / "in", rows)
     out = tmp_path / "out"
+    events = write_events(tmp_path / "events.jsonl", [*pack_corpus().values()])
     args = [sys.executable, "-B", str(script), "build-ablation", str(source)]
+    args += ["--events", str(events)]
     run = subprocess.run(
         [*args, "--student", "qwen", "--out", str(out)], capture_output=True, text=True
     )
@@ -514,6 +541,10 @@ def test_witness_attestation_is_strict(tmp_path: Path, value: object) -> None:
     ("event", "gap"),
     [
         (dict(http=502), "no router event"),
+        (dict(http=None), "router event without HTTP status"),
+        (dict(http="200"), "router event without HTTP status"),
+        (dict(http=True), "router event without HTTP status"),
+        (dict(attempt_id=None, episode_id=None), "router event without attempt_id or episode_id"),
         (dict(request_id="swr-other", attempt_id="z", episode_id="z"), "no router event"),
         (dict(request_id="swr-other"), "request without router event"),
         (dict(attempt_id="other"), "contradictory attempt_id"),
@@ -595,6 +626,10 @@ def test_canonical_problem_id() -> None:
         dict(pack_id="p", problem_id="q:x"),
         dict(pack_id="p", pack="q", task_id="x"),
         dict(pack_id="p", problem_id="p:x", task_id="y"),
+        dict(problem_id="other:x", task_id="ledger"),
+        dict(problem_id="ledger", task_id="other:x"),
+        dict(problem_id="p:x", task_id="q:x"),
+        dict(problem_id="x", task_id="ledger"),
         dict(problem_id="p:"),
         dict(problem_id=":x"),
         dict(problem_id=3),
@@ -606,11 +641,10 @@ def test_canonical_problem_id() -> None:
 
 def build_convergent(path: Path, extra: d.Row) -> d.Row:
     """Build with one answer in two arms, applying ``extra`` to the verified row."""
-    path.mkdir()
     rows = attested(pack_corpus())
     messages = [{**rows["openfrontier"]["messages"][0], "reasoning_content": "another way"}]
     rows["sft_train"].update({"messages": messages, **extra})
-    return d.build_ablation(write_corpus(path / "in", rows), path / "out", "qwen")
+    return build(path, rows)
 
 
 def test_convergent_answers(tmp_path: Path) -> None:
@@ -622,20 +656,24 @@ def test_convergent_answers(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="overlapping arm content"):
         build_convergent(tmp_path / "copied", dict(messages=copied))
     # Without router request IDs nothing shows the two were separate generations.
-    with pytest.raises(ValueError, match="overlapping arm content"):
+    with pytest.raises(d.AblationInputError, match="request_ids: missing"):
         build_convergent(tmp_path / "anonymous", dict(request_id=None, request_ids=None))
 
 
 @pytest.mark.parametrize(
-    "extra",
+    ("extra", "reason"),
     [
-        dict(root_attempt_id="openfrontier"),
-        dict(episode_id="openfrontier"),
-        dict(request_id="swr-openfrontier", request_ids=["swr-openfrontier"]),
+        (dict(root_attempt_id="openfrontier"), "overlapping arm lineage: root_attempt_id"),
+        (dict(parent_attempt_id="openfrontier"), "overlapping arm lineage: parent_attempt_id"),
+        (dict(episode_id="openfrontier"), "contradictory episode_id"),
+        (
+            dict(request_id="swr-openfrontier", request_ids=["swr-openfrontier"]),
+            "request_id reused by another row",
+        ),
     ],
 )
-def test_arm_lineage_overlap(tmp_path: Path, extra: d.Row) -> None:
-    with pytest.raises(ValueError, match=f"overlapping arm lineage: {next(iter(extra))}"):
+def test_arm_lineage_overlap(tmp_path: Path, extra: d.Row, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
         build_convergent(tmp_path / "x", extra)
 
 
@@ -646,11 +684,160 @@ def test_stripped_reasoning_is_a_copy(tmp_path: Path) -> None:
         {k: v for k, v in message.items() if k != "reasoning_content"}
     ]
     with pytest.raises(ValueError, match="overlapping arm content"):
-        d.build_ablation(write_corpus(tmp_path / "in", rows), tmp_path / "out", "qwen")
+        build(tmp_path, rows)
 
 
 def test_teacher_token_counts_are_refused(tmp_path: Path) -> None:
     rows = attested(pack_corpus())
     rows["unverified"]["token_count_method"] = "teacher_usage"
     with pytest.raises(d.AblationInputError, match="token_count_method"):
-        d.build_ablation(write_corpus(tmp_path / "in", rows), tmp_path / "out", "qwen")
+        build(tmp_path, rows)
+
+
+def test_build_does_not_trust_the_verified_flag(tmp_path: Path) -> None:
+    build(tmp_path / "ok", attested(pack_corpus()))
+    for name in pack_corpus():
+        rows = attested(pack_corpus())
+        rows[name].update(request_id="absent", request_ids=["absent"])
+        assert rows[name]["provider_model_verified"] is True
+        assert refused(tmp_path / name, rows) == {
+            (name, "router_events", "request without router event")
+        }
+    rows = attested(pack_corpus())
+    for row in rows.values():
+        row.update(served_model="qwen4", provider_model="qwen4")
+    assert ("held_out_repo", "router_events", "mismatched served_model") in refused(
+        tmp_path / "model", rows
+    )
+
+
+@pytest.mark.parametrize(
+    "stripped", [("attempt_id",), ("episode_id",), ("attempt_id", "episode_id")]
+)
+def test_stripped_lineage_cannot_hide_swapped_requests(
+    tmp_path: Path, stripped: tuple[str, ...]
+) -> None:
+    events = [router_event(r, r["request_id"]) for r in pack_corpus().values()]
+    rows = attested(pack_corpus())
+    left, right = rows["sft_train"], rows["unverified"]
+    for key in ("request_id", "request_ids"):
+        left[key], right[key] = right[key], left[key]
+    for row in (left, right):
+        for key in stripped:
+            del row[key]
+    enriched = d.enrich_provenance_from_router_events([*rows.values()], events)
+    assert [r["provider_model_verified"] for r in enriched] == [False, True, False, True, True]
+    found = refused(tmp_path / "x", rows)
+    for name in ("sft_train", "unverified"):
+        for key in stripped:
+            assert (name, "router_events", f"missing {key} recorded by router") in found
+
+
+def test_requests_belong_to_one_row(tmp_path: Path) -> None:
+    row = pack_row("x", CPU_LEDGER)
+    events = tmp_path / "events.jsonl"
+    events.write_text(json.dumps(router_event(row, "swr-x")))
+    # Same attempt and events, so only the reuse itself is wrong. It spans two files.
+    source = write_corpus(tmp_path / "raw", {"a": row, "b": dict(row, root_attempt_id="other")})
+    report = d.enrich_corpus(source, events, tmp_path / "out")
+    assert (report["attested"], report["attestation_gaps"]) == (
+        0,
+        {"request_id reused by another row": 2},
+    )
+
+
+def test_prompt_edits_do_not_hide_a_copy(tmp_path: Path) -> None:
+    original = pack_corpus()["openfrontier"]["messages"][0]
+    user: d.Row = dict(role="user", content="extra")
+    turn: d.Row = dict(role="assistant", content="extra", reasoning_content="extra")
+    parts = [dict(type="text", text=original["content"])]
+    copies: list[list[d.Row]] = [
+        [user, original],
+        [dict(role="system", content="extra"), user, original, user],
+        [user, {**original, "content": f" {original['content'].upper()}\n"}],
+        [user, {**original, "content": parts}],
+    ]
+    for i, messages in enumerate(copies):
+        with pytest.raises(ValueError, match="overlapping arm content"):
+            build_convergent(tmp_path / str(i), dict(messages=messages))
+    # A separate generation is still kept when its prompt differs.
+    other = [user, {**original, "reasoning_content": "another way"}]
+    assert build_convergent(tmp_path / "ok", dict(messages=other))["convergent_answer_rows"] == 1
+    # Extra assistant turns do not hide a copy either.
+    for i, messages in enumerate(([turn, original], [original, turn])):
+        extra = dict(messages=messages, request_ids=["swr-sft_train", "swr-second"])
+        rows = attested(pack_corpus())
+        rows["sft_train"].update(extra)
+        path = tmp_path / f"turn{i}"
+        path.mkdir()
+        trusted = [router_event(r, r["request_id"]) for r in rows.values()]
+        trusted.append(router_event(rows["sft_train"], "swr-second"))
+        events = path / "events.jsonl"
+        events.write_text("\n".join(map(json.dumps, trusted)))
+        with pytest.raises(ValueError, match="overlapping arm content"):
+            d.build_ablation(write_corpus(path / "in", rows), events, path / "out", "qwen")
+
+
+def test_tool_only_copies_are_refused(tmp_path: Path) -> None:
+    def call(name: str, number: str) -> list[d.Row]:
+        calls = [dict(id=number, function=dict(name=name))]
+        return [dict(role="assistant", content=None, reasoning_content="go", tool_calls=calls)]
+
+    rows = attested(pack_corpus())
+    rows["openfrontier"]["messages"] = call("read", "1")
+    rows["sft_train"]["messages"] = call("write", "1")
+    assert build(tmp_path / "ok", rows)["convergent_answer_rows"] == 0
+    rows["sft_train"]["messages"] = call("read", "2")
+    with pytest.raises(ValueError, match="overlapping arm content"):
+        build(tmp_path / "copy", rows)
+
+
+def test_conflicting_problem_ids_cannot_hide_a_held_out_task(tmp_path: Path) -> None:
+    train = dict(example("train"), problem_id="other:x", task_id="ledger")
+    held_out = dict(example("repo"), problem_id="ledger")
+    with pytest.raises(ValueError, match="conflicting problem_id and task_id"):
+        d.validate_splits([train], [held_out], [])
+    rows = attested(pack_corpus())
+    for key in ("pack_id", "task_id"):
+        del rows["held_out_repo"][key]
+    del rows["sft_train"]["pack_id"]
+    rows["held_out_repo"]["problem_id"] = "ledger"
+    rows["sft_train"].update(problem_id="other:x", task_id="ledger")
+    assert refused(tmp_path / "x", rows) == {
+        ("sft_train", "problem_id", "conflicting problem_id and task_id")
+    }
+
+
+def test_missing_http_status_is_not_success(tmp_path: Path) -> None:
+    raw = pack_corpus()
+    trusted = [router_event(r, r["request_id"]) for r in raw.values()]
+    del trusted[0]["http"]
+    enriched = d.enrich_provenance_from_router_events([*raw.values()], trusted)
+    assert [r["provider_model_verified"] for r in enriched] == [False, True, True, True, True]
+    events = tmp_path / "events.jsonl"
+    events.write_text("\n".join(map(json.dumps, trusted)))
+    source = write_corpus(tmp_path / "in", attested(raw))
+    with pytest.raises(d.AblationInputError, match="router event without HTTP status"):
+        d.build_ablation(source, events, tmp_path / "out", "qwen")
+
+
+@pytest.mark.parametrize(
+    "messages", [None, [], "text", ["text"], [{"role": "user", "content": "x"}]]
+)
+def test_bad_messages_do_not_hide_other_gaps(tmp_path: Path, messages: object) -> None:
+    rows = attested(pack_corpus())
+    row = rows["sft_train"]
+    row.update(messages=messages, witness_verified=None, provider_model_verified=False)
+    row.update(request_id="absent", request_ids=["absent"], token_count=0)
+    del row["harness_id"]
+    found = {(field, reason) for _, field, reason in refused(tmp_path / "x", rows)}
+    assert {field for field, _ in found} == {
+        "messages",
+        "harness_id",
+        "provider_model_verified",
+        "reasoning_content",
+        "router_events",
+        "token_count",
+        "witness_verified",
+    }
+    assert ("router_events", "request without router event") in found

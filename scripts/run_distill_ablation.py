@@ -22,13 +22,13 @@ def main() -> None:
         cmd = commands.add_parser(name)
         cmd.add_argument("source", type=Path)
         cmd.add_argument("--out", required=True, type=Path)
-        if name == "enrich-provenance":
+        if name in ("enrich-provenance", "build-ablation"):
             cmd.add_argument(
                 "--events",
                 "--attestations",
                 required=True,
                 type=Path,
-                help="Independently trusted router JSONL; output still requires audit-corpus",
+                help="Independently trusted router JSONL. build-ablation checks every row against it again",
             )
         if name == "build-ablation":
             cmd.add_argument(
@@ -40,7 +40,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "build-ablation":
-            report = build_ablation(args.source, args.out, args.student, args.seed)
+            report = build_ablation(args.source, args.events, args.out, args.student, args.seed)
         elif args.command == "enrich-provenance":
             report = enrich_corpus(args.source, args.events, args.out)
         elif args.command == "audit-corpus":
