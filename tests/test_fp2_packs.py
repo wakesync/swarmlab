@@ -365,7 +365,9 @@ def test_contract_real_fixtures_and_mutations(pid: str) -> None:
 @pytest.mark.usefixtures("direct_checks")
 def test_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, case: str) -> None:
     data = real_output_data(pid)
-    if pid not in (FP2_FAST, FP2_INDEX):
+    if pid in (FP2_FAST, FP2_INDEX):
+        data["bench_reps"] = 5
+    else:
         data[FP2_PACKS[pid].verifier.metric_key] = 1.0
     if case == "extra":
         data["other"] = 1

@@ -48,6 +48,10 @@ from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_P
 from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
 from swarmlab.contracts.fp2 import fp2_screen_command_allowed
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.models import (
+    witness_envelope_signing_payload,
+    witness_receipt_signing_payload,
+)
 from swarmlab.core.hibernation import EventSink, SessionCapabilities, ThinkPhase
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
@@ -85,6 +89,7 @@ from swarmlab.sandbox.storage_hygiene import (
 )
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
+from .ed25519 import Ed25519KeyPair, generate_keypair, keypair_from_seed
 from .hibernation import (
     GuestAdapter,
     GuestReadiness,
@@ -366,9 +371,92 @@ def resolve_build_sha(
     return _probe_git_dir_head(probe_dir)
 
 
-# swarm-guest-init hands the checkout to this guest user. ready() checks id -u
-# before the pool returns the VM; this is unrelated to the host jailer UID.
-_VSOCK_GUEST_UID = 1000
+_WITNESS_KEY_FILE_ENV = "SWARMLAB_WITNESS_KEY_FILE"
+_WITNESS_KEY_MAX_BYTES = 256
+
+
+def _load_witness_keypair(
+    keypair: Ed25519KeyPair | None,
+    key_path: Path | None,
+) -> Ed25519KeyPair:
+    """Return a configured Witness Ed25519 keypair or generate an ephemeral per-daemon key."""
+    if keypair is not None and key_path is not None:
+        raise ValueError("specify either witness_keypair or witness_key_path, not both")
+    if keypair is not None:
+        return keypair
+    if key_path is None:
+        return generate_keypair()
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(key_path, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open witness key file {key_path}: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"witness key file must be a regular file: {key_path}")
+        if st.st_mode & 0o077:
+            raise ValueError(f"witness key file must have mode 0600: {key_path}")
+        if st.st_size > _WITNESS_KEY_MAX_BYTES:
+            raise ValueError(f"witness key file exceeds {_WITNESS_KEY_MAX_BYTES} bytes: {key_path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_WITNESS_KEY_MAX_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) == 32:
+        return keypair_from_seed(raw)
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"witness key file must be a 32-byte seed or 64-hex text: {key_path}"
+        ) from exc
+    if not _HEX64_RE.fullmatch(text.lower()):
+        raise ValueError(f"witness key file must contain a 64-hex Ed25519 seed: {key_path}")
+    return keypair_from_seed(bytes.fromhex(text))
+
+
+def _extract_signed_metric(
+    stdout: str,
+    *,
+    exit_code: int,
+    timed_out: bool,
+    metric_key: str | None,
+    parse_mode: Literal["json_stdout", "exit_code"] | None,
+) -> float | None:
+    if timed_out:
+        return None
+    if exit_code != 0:
+        return 0.0 if parse_mode == "exit_code" else None
+    if parse_mode == "exit_code":
+        return 1.0
+    if metric_key is None:
+        return None
+    try:
+
+        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out = dict(pairs)
+            if len(out) != len(pairs):
+                raise ValueError("duplicate JSON key")
+            return out
+
+        parsed: object = json.loads(stdout, object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    val = cast(dict[str, object], parsed).get(metric_key)
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return None
+    try:
+        fval = float(val)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval):
+        return None
+    return 0.0 if fval == 0.0 else fval
 
 
 class _Drive(BaseModel):
@@ -470,6 +558,12 @@ class _Verify(_Repo):
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
     timeout_s: int = Field(default=120, ge=1, le=1800)
+    request_nonce: str | None = Field(
+        default=None, min_length=16, max_length=128, pattern=r"^[0-9a-zA-Z_-]+$"
+    )
+    problem_id: str | None = Field(default=None, min_length=1, max_length=256)
+    metric_key: str | None = Field(default=None, min_length=1, max_length=256)
+    parse_mode: Literal["json_stdout", "exit_code"] | None = None
 
 
 def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
@@ -962,6 +1056,9 @@ class ClusterWorkerDaemon:
         enable_pmu: bool = False,
         hibernation_config: HibernationConfig | None = None,
         hibernation_deps: HibernationDeps | None = None,
+        node: str | None = None,
+        witness_keypair: Ed25519KeyPair | None = None,
+        witness_key_path: Path | None = None,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
@@ -1016,9 +1113,10 @@ class ClusterWorkerDaemon:
         self.urls = frozenset(allowed_repo_urls)
         self.patch_paths = patch_paths
         self.frozen_paths = frozen_paths
-        self.node = socket.gethostname()
+        self.node = node.strip() if node is not None and node.strip() else socket.gethostname()
         # Per-process identity so clients can prove two URLs are distinct daemons.
         self.daemon_id = uuid.uuid4().hex
+        self._witness_keypair = _load_witness_keypair(witness_keypair, witness_key_path)
         self.build_sha: str | None = (
             _validate_build_sha(build_sha) if build_sha is not None else resolve_build_sha()
         )
@@ -2315,16 +2413,29 @@ class ClusterWorkerDaemon:
                     and receipt.stderr == f"{failure}\n"
                 ):
                     raise _HTTPError(500, "legacy verify setup failed")
+                patch_sha256 = hashlib.sha256(req.patch.encode("utf-8")).hexdigest()
+                verify_cmd_sha256 = hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest()
+                security_acceptance = bool(backend.security_acceptance)
                 return {
                     "node": self.node,
                     "daemon_id": self.daemon_id,
                     "environment_digest": environment_digest,
                     "base_sha": sha,
                     **binding,
-                    "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
-                    "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
+                    "patch_sha256": patch_sha256,
+                    "verify_cmd_sha256": verify_cmd_sha256,
                     "runner_receipt": receipt.model_dump(),
-                    "security_acceptance": backend.security_acceptance,
+                    "security_acceptance": security_acceptance,
+                    **self._sign_verify_reply(
+                        req,
+                        receipt=receipt,
+                        environment_digest=environment_digest,
+                        base_sha=sha,
+                        mirror_tree_sha256=binding.get("mirror_tree_sha256"),
+                        patch_sha256=patch_sha256,
+                        verify_cmd_sha256=verify_cmd_sha256,
+                        security_acceptance=security_acceptance,
+                    ),
                 }
         finally:
             self._release_gpu(gpu, fault)
@@ -2460,6 +2571,11 @@ class ClusterWorkerDaemon:
                 collector.telemetry, vm_wall_ms=vm_wall_ms, verdict_passed=exit_code == 0
             )
             telemetry = collector.telemetry.model_copy(update={"anomalies": tags})
+            measured_guest_uid = (
+                result.guest_uid if result is not None else getattr(vm, "guest_uid", None)
+            )
+            if type(measured_guest_uid) is not int:
+                raise _HTTPError(502, "missing measured guest_uid")
             try:
                 receipt = RunReceipt(
                     host_telemetry=telemetry,
@@ -2473,7 +2589,7 @@ class ClusterWorkerDaemon:
                     timed_out=timed_out,
                     network_mode="none",  # _vm_isolation rejects any configured NIC
                     rootfs_read_only=root_read_only,
-                    guest_uid=_VSOCK_GUEST_UID,
+                    guest_uid=measured_guest_uid,
                     network_interfaces=nic_count,
                     firecracker_rc=fc_rc,
                 )
@@ -2482,17 +2598,30 @@ class ClusterWorkerDaemon:
             environment_digest = canonical_sha256(
                 ["jailed-verify-v1", artifact_digest, req.vcpus, req.mem_mib, req.work_mib]
             )
+            patch_sha256 = hashlib.sha256(req.patch.encode("utf-8")).hexdigest()
+            verify_cmd_sha256 = hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest()
+            security_acceptance = bool(vm.jailed and vm.teardown_clean)
             return {
                 "node": self.node,
                 "daemon_id": self.daemon_id,
                 "environment_digest": environment_digest,
                 "base_sha": base_sha,
                 **binding,
-                "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
-                "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
+                "patch_sha256": patch_sha256,
+                "verify_cmd_sha256": verify_cmd_sha256,
                 "runner_receipt": receipt.model_dump(),
                 "host_telemetry": telemetry.model_dump(),
-                "security_acceptance": bool(vm.jailed and vm.teardown_clean),
+                "security_acceptance": security_acceptance,
+                **self._sign_verify_reply(
+                    req,
+                    receipt=receipt,
+                    environment_digest=environment_digest,
+                    base_sha=base_sha,
+                    mirror_tree_sha256=binding.get("mirror_tree_sha256"),
+                    patch_sha256=patch_sha256,
+                    verify_cmd_sha256=verify_cmd_sha256,
+                    security_acceptance=security_acceptance,
+                ),
             }
         finally:
             if req_mem or req_disk:
@@ -2509,6 +2638,79 @@ class ClusterWorkerDaemon:
                         or (vm is None and cpu in self.pool.take_swept_pins(frozenset({cpu}))),
                         timeout=attempted and timed_out,
                     )
+
+    def _sign_verify_reply(
+        self,
+        req: _Verify,
+        *,
+        receipt: RunReceipt,
+        environment_digest: str,
+        base_sha: str | None,
+        mirror_tree_sha256: str | None,
+        patch_sha256: str,
+        verify_cmd_sha256: str,
+        security_acceptance: bool,
+    ) -> dict[str, object]:
+        """Sign the verify envelope and receipt payload when a request nonce is supplied."""
+        if req.request_nonce is None:
+            return {}
+        stdout_sha256 = hashlib.sha256(receipt.stdout.encode("utf-8")).hexdigest()
+        stderr_sha256 = hashlib.sha256(receipt.stderr.encode("utf-8")).hexdigest()
+        signed_metric = _extract_signed_metric(
+            receipt.stdout,
+            exit_code=receipt.exit_code,
+            timed_out=receipt.timed_out,
+            metric_key=req.metric_key,
+            parse_mode=req.parse_mode,
+        )
+        receipt_payload = witness_receipt_signing_payload(
+            daemon_id=self.daemon_id,
+            run_id=receipt.run_id,
+            request_nonce=req.request_nonce,
+            base_sha=base_sha,
+            patch_sha256=patch_sha256,
+            command_sha256=verify_cmd_sha256,
+            environment_digest=environment_digest,
+            stdout_sha256=stdout_sha256,
+            stderr_sha256=stderr_sha256,
+            security_acceptance=security_acceptance,
+            problem_id=req.problem_id,
+            metric_value=signed_metric,
+        )
+        envelope_payload = witness_envelope_signing_payload(
+            node=self.node,
+            daemon_id=self.daemon_id,
+            run_id=receipt.run_id,
+            request_nonce=req.request_nonce,
+            base_sha=base_sha,
+            patch_sha256=patch_sha256,
+            verify_cmd_sha256=verify_cmd_sha256,
+            environment_digest=environment_digest,
+            stdout_sha256=stdout_sha256,
+            stderr_sha256=stderr_sha256,
+            exit_code=receipt.exit_code,
+            timed_out=receipt.timed_out,
+            network_mode=receipt.network_mode,
+            rootfs_read_only=receipt.rootfs_read_only,
+            guest_uid=receipt.guest_uid,
+            network_interfaces=receipt.network_interfaces,
+            firecracker_rc=receipt.firecracker_rc,
+            security_acceptance=security_acceptance,
+            mirror_tree_sha256=mirror_tree_sha256,
+            problem_id=req.problem_id,
+            metric_value=signed_metric,
+        )
+        out: dict[str, object] = {
+            "request_nonce": req.request_nonce,
+            "signer_pubkey_hex": self._witness_keypair.public_key_hex,
+            "signature_hex": self._witness_keypair.sign(receipt_payload).hex(),
+            "envelope_signature_hex": self._witness_keypair.sign(envelope_payload).hex(),
+        }
+        if req.problem_id is not None:
+            out["problem_id"] = req.problem_id
+        if signed_metric is not None:
+            out["signed_metric_value"] = signed_metric
+        return out
 
     @staticmethod
     def _jailed_setup(vm: FirecrackerInteractiveSession, setup: str, timeout_s: int) -> int:
@@ -2804,6 +3006,7 @@ class ClusterWorkerDaemon:
             "ok": True,
             "node": self.node,
             "daemon_id": self.daemon_id,
+            "witness_pubkey_hex": self._witness_keypair.public_key_hex,
             "build_sha": self.build_sha,
             "vcpus": os.cpu_count() or 1,
             "ram_free_mib": ram_free_mib,
@@ -3139,6 +3342,13 @@ def main(argv: list[str] | None = None) -> int:
         "unjailed one-shot runner.",
     )
     parser.add_argument(
+        "--witness-key-file",
+        type=Path,
+        default=None,
+        help="Path to a 32-byte or 64-hex Ed25519 seed file for signing Witness verify replies "
+        f"(defaults to ${_WITNESS_KEY_FILE_ENV} or an ephemeral per-daemon keypair).",
+    )
+    parser.add_argument(
         "--enable-pmu",
         action="store_true",
         help="Sample PMU counters with perf_event_open during jailed verifies. Off by default so "
@@ -3271,6 +3481,15 @@ def main(argv: list[str] | None = None) -> int:
         verify_slots=args.verify_slots,
         enable_pmu=bool(args.enable_pmu),
         hibernation_config=HibernationConfig() if args.enable_hibernation else None,
+        witness_key_path=(
+            args.witness_key_file
+            if args.witness_key_file is not None
+            else (
+                Path(os.environ[_WITNESS_KEY_FILE_ENV])
+                if os.environ.get(_WITNESS_KEY_FILE_ENV)
+                else None
+            )
+        ),
     )
     stopped = threading.Event()
 

@@ -278,6 +278,7 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> Iterator[Cluster]:
                 patch_paths=("value.txt", "notes/**"),
                 frozen_paths=("check.py",),
                 runner_supports_work_mib=True,
+                node=f"n{i}",
             )
             daemon.start()
             cl.daemons.append(daemon)

@@ -342,7 +342,7 @@ class Vsock(socketserver.StreamRequestHandler):
             self.wfile.write(b'{"exit_code":0')
             return
         out = ('a.txt\\0' if '--name-only' in cmd else 'diff text') if 'git diff' in cmd else cmd
-        res = dict(exit_code=0, stdout=out, stderr='', elapsed_ms=1.5)
+        res = dict(exit_code=0, stdout=out, stderr='', elapsed_ms=1.5, guest_uid=1000)
         self.wfile.write(json.dumps(res).encode() + b'\\n')
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass

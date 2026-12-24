@@ -115,6 +115,133 @@ FP2_INDEX_FLOAT_KEYS: frozenset[str] = frozenset(
         "compile_circuit_wall_s",
     )
 )
+FP2_OPTIONAL_SAMPLE_KEYS: frozenset[str] = frozenset(
+    (
+        "verify_wall_samples_s",
+        "verify_warmup_samples_s",
+    )
+)
+_FP2_MAX_STDOUT_BYTES = 16384
+_FP2_MAX_WARMUP_SAMPLES = 64
+
+
+def _extract_cli_nonneg_int_flag(
+    command: Sequence[str] | str,
+    flag: str,
+    *,
+    min_value: int,
+) -> tuple[bool, int | None]:
+    """Parse ``flag`` (``--reps N`` / ``--reps=N``) from ``command``.
+
+    Returns ``(ok, value)`` where ``ok=False`` indicates malformed syntax,
+    a missing/non-integer value, out-of-range value, or duplicate flag.
+    """
+    if isinstance(command, str):
+        try:
+            argv = tuple(shlex.split(command))
+        except ValueError:
+            return False, None
+    else:
+        argv = tuple(command)
+    found: int | None = None
+    idx = 0
+    prefix = flag + "="
+    while idx < len(argv):
+        token = argv[idx]
+        raw_val: str | None = None
+        if token == flag:
+            if idx + 1 >= len(argv):
+                return False, None
+            raw_val = argv[idx + 1]
+            idx += 2
+        elif token.startswith(prefix):
+            raw_val = token[len(prefix) :]
+            idx += 1
+        else:
+            idx += 1
+            continue
+        if not raw_val.isdigit():
+            return False, None
+        parsed = int(raw_val)
+        if parsed < min_value:
+            return False, None
+        if found is not None:
+            return False, None
+        found = parsed
+    return True, found
+
+
+def fp2_expected_reps(command: Sequence[str] | str) -> int | None:
+    """Return the requested ``--reps`` integer from *command*, or ``None`` if absent.
+
+    Raises ``ValueError`` if ``--reps`` is malformed, non-positive, or duplicated.
+    """
+    ok, value = _extract_cli_nonneg_int_flag(command, "--reps", min_value=1)
+    if not ok:
+        raise ValueError("malformed or duplicate --reps argument in FP2 command")
+    return value
+
+
+def fp2_expected_warmup(command: Sequence[str] | str) -> int | None:
+    """Return the requested ``--warmup`` integer from *command*, or ``None`` if absent.
+
+    Raises ``ValueError`` if ``--warmup`` is malformed, negative, or duplicated.
+    """
+    ok, value = _extract_cli_nonneg_int_flag(command, "--warmup", min_value=0)
+    if not ok:
+        raise ValueError("malformed or duplicate --warmup argument in FP2 command")
+    return value
+
+
+def _parse_positive_float_list(raw: object) -> tuple[float, ...] | None:
+    if not isinstance(raw, list):
+        return None
+    items = cast(list[object], raw)
+    out: list[float] = []
+    for item in items:
+        if type(item) is not float or not math.isfinite(item) or item <= 0.0:
+            return None
+        out.append(item)
+    return tuple(out)
+
+
+def _samples_median(samples: tuple[float, ...]) -> float:
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def fp2_extract_timing_samples(
+    stdout: str,
+) -> tuple[tuple[float, ...] | None, tuple[float, ...] | None]:
+    """Extract ordered ``(verify_wall_samples_s, verify_warmup_samples_s)`` from JSON stdout.
+
+    Preserves execution order (unsorted). Returns ``(None, None)`` if absent or invalid.
+    """
+    try:
+        if len(stdout) > _FP2_MAX_STDOUT_BYTES:
+            return None, None
+        raw: object = json.loads(stdout, object_pairs_hook=_unique_pairs)
+        if not isinstance(raw, dict):
+            return None, None
+        obj = cast(dict[str, object], raw)
+    except (ValueError, RecursionError, OverflowError):
+        return None, None
+    timing = (
+        _parse_positive_float_list(obj["verify_wall_samples_s"])
+        if "verify_wall_samples_s" in obj
+        else None
+    )
+    warmup = (
+        _parse_positive_float_list(obj["verify_warmup_samples_s"])
+        if "verify_warmup_samples_s" in obj
+        else None
+    )
+    if timing is not None and len(timing) < 1:
+        timing = None
+    return timing, warmup
 
 
 BASE_SHA = "9ceee97713fe8b4602481994976cd52176591d5b"
@@ -162,11 +289,18 @@ def fp2_rejection_reason(problem: str) -> str:
     return "invalid FP2 result or adversarial false accept"
 
 
-def fp2_invalid_output(problem: str, stdout: str) -> bool:
+def fp2_invalid_output(
+    problem: str,
+    stdout: str,
+    *,
+    command: Sequence[str] | str | None = None,
+    expected_reps: int | None = None,
+    expected_warmup: int | None = None,
+) -> bool:
     if problem not in (FP2_FAST, FP2_INDEX):
         return problem in FP2_IDS  # fp2_pack_harness_uncertified
     try:
-        if len(stdout) > 4096 or len(stdout.splitlines()) != 1:
+        if len(stdout) > _FP2_MAX_STDOUT_BYTES or len(stdout.splitlines()) != 1:
             return True
         raw: object = json.loads(stdout, object_pairs_hook=_unique_pairs)
         if not isinstance(raw, dict):
@@ -177,7 +311,8 @@ def fp2_invalid_output(problem: str, stdout: str) -> bool:
         float_keys = FP2_COMMON_FLOAT_KEYS | (
             FP2_FAST_FLOAT_KEYS if problem == FP2_FAST else FP2_INDEX_FLOAT_KEYS
         )
-        if obj.keys() != int_keys | float_keys:
+        required_keys = int_keys | float_keys
+        if not (required_keys <= obj.keys() <= required_keys | FP2_OPTIONAL_SAMPLE_KEYS):
             return True
         ints: dict[str, int] = {}
         for key in int_keys:
@@ -205,10 +340,58 @@ def fp2_invalid_output(problem: str, stdout: str) -> bool:
             or ints["peak_rss_kib"] < 1
         ):
             return True
+        # P2-7: verify bench_reps matches requested --reps from the command.
+        cmd_reps: int | None = None
+        cmd_warmup: int | None = None
+        if command is not None:
+            cmd_reps = fp2_expected_reps(command)
+            cmd_warmup = fp2_expected_warmup(command)
+        if expected_reps is not None:
+            if type(expected_reps) is not int or expected_reps < 1:
+                return True
+            if cmd_reps is not None and cmd_reps != expected_reps:
+                return True
+            req_reps: int | None = expected_reps
+        else:
+            req_reps = cmd_reps
+        if req_reps is not None and ints["bench_reps"] != req_reps:
+            return True
+        if expected_warmup is not None:
+            if type(expected_warmup) is not int or expected_warmup < 0:
+                return True
+            if cmd_warmup is not None and cmd_warmup != expected_warmup:
+                return True
+            req_warmup: int | None = expected_warmup
+        else:
+            req_warmup = cmd_warmup
         if not (
             floats["verify_wall_min_s"] <= floats["verify_wall_s"] <= floats["verify_wall_max_s"]
         ):
             return True
+        # P2-8: validate optional ordered raw timing and warmup samples when present.
+        if "verify_wall_samples_s" in obj:
+            samples = _parse_positive_float_list(obj["verify_wall_samples_s"])
+            if samples is None or len(samples) != ints["bench_reps"]:
+                return True
+            if not (
+                math.isclose(floats["verify_wall_min_s"], min(samples), rel_tol=1e-9, abs_tol=1e-12)
+                and math.isclose(
+                    floats["verify_wall_max_s"], max(samples), rel_tol=1e-9, abs_tol=1e-12
+                )
+                and math.isclose(
+                    floats["verify_wall_s"],
+                    _samples_median(samples),
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                )
+            ):
+                return True
+        if "verify_warmup_samples_s" in obj:
+            warmups = _parse_positive_float_list(obj["verify_warmup_samples_s"])
+            if warmups is None or len(warmups) > _FP2_MAX_WARMUP_SAMPLES:
+                return True
+            if req_warmup is not None and len(warmups) != req_warmup:
+                return True
         if problem == FP2_FAST:
             if (
                 ints["same_simd_ok"] != 1

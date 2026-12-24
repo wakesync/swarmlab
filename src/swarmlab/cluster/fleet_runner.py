@@ -46,7 +46,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -643,6 +643,7 @@ class NodePool:
         client_factory: Callable[[str], RemoteWorkerClient] | None = None,
         witness_host: str | None = None,
         witness_hosts: tuple[str, ...] = (),
+        allow_same_host_witness: bool = False,
     ) -> None:
         if not urls:
             raise ValueError("at least one worker URL is required")
@@ -663,6 +664,9 @@ class NodePool:
         self.external_witness_admission = False
         self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
         self.witness_host = ",".join(self.witness_hosts) or None
+        self.allow_same_host_witness = allow_same_host_witness
+        if self.witness_hosts and self.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
         self._cond = threading.Condition(self._lock)
 
     @property
@@ -847,6 +851,7 @@ class NodePool:
     def _jailed_pair_locked(self) -> bool:
         # Dedicated lanes are reserved lazily. Check capability, not current capacity,
         # before paying for research; a busy lane can still serve the eventual replay.
+        # Jailed/promotable pairs always require host-level separation (P2-4).
         nodes = [n for n in self._nodes if n.healthy and n.alias_of is None]
         return any(
             w.health is not None
@@ -855,7 +860,15 @@ class NodePool:
                 self.witness_host is None
                 or (w.node_name or "").strip().lower() in self.witness_hosts
             )
-            and any(n.daemon_id != w.daemon_id and self._work_host(n) for n in nodes)
+            and any(
+                n.daemon_id != w.daemon_id
+                and self._work_host(n)
+                and (
+                    self.witness_host is not None
+                    or (n.node_name or "").strip().lower() != (w.node_name or "").strip().lower()
+                )
+                for n in nodes
+            )
             for w in nodes
         )
 
@@ -864,6 +877,7 @@ class NodePool:
         *,
         timeout_s: float,
         allow_same_node_witness: bool,
+        allow_same_host_witness: bool | None = None,
         require_jailed: bool = False,
         stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
@@ -872,6 +886,7 @@ class NodePool:
             return self.acquire_pair(
                 timeout_s=timeout_s,
                 allow_same_node_witness=allow_same_node_witness,
+                allow_same_host_witness=allow_same_host_witness,
                 require_jailed=require_jailed,
                 stopped=stopped,
             )
@@ -1011,6 +1026,7 @@ class NodePool:
         *,
         timeout_s: float,
         allow_same_node_witness: bool = False,
+        allow_same_host_witness: bool | None = None,
         require_jailed: bool = False,
         stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
@@ -1021,7 +1037,11 @@ class NodePool:
                 (n for n in self._nodes if self._work_ready(n)), key=lambda n: (n.load(), n.url)
             )
             for work in available:
-                witnesses = self._witness_candidates_locked(work, require_jailed)
+                witnesses = self._witness_candidates_locked(
+                    work,
+                    require_jailed,
+                    allow_same_host_witness=allow_same_host_witness,
+                )
                 if witnesses:
                     return work, min(witnesses, key=self._witness_rank)
             if (
@@ -1039,7 +1059,11 @@ class NodePool:
         return nodes[0], nodes[1] if len(nodes) == 2 else None
 
     def _witness_candidates_locked(
-        self, work: NodeState, require_jailed: bool = False
+        self,
+        work: NodeState,
+        require_jailed: bool = False,
+        *,
+        allow_same_host_witness: bool | None = None,
     ) -> list[NodeState]:
         work_daemon = work.daemon_id
         if work_daemon is None:
@@ -1060,8 +1084,20 @@ class NodePool:
                 return []
             ready = set(self.witness_hosts) - self._busy_hosts_locked()
             return [n for n in candidates if (n.node_name or "").strip().lower() in ready]
-        distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
-        return distinct_hosts or candidates
+        work_host = (work.node_name or "").strip().lower()
+        distinct_hosts = [n for n in candidates if (n.node_name or "").strip().lower() != work_host]
+        if distinct_hosts:
+            return distinct_hosts
+        # P2-4: never silently fall back to another daemon on the same machine.
+        # Fail closed for promotable/jailed runs or unless explicitly opted in.
+        same_host_ok = (
+            self.allow_same_host_witness
+            if allow_same_host_witness is None
+            else allow_same_host_witness
+        )
+        if require_jailed or not same_host_ok:
+            return []
+        return candidates
 
     @staticmethod
     def _witness_rank(node: NodeState) -> tuple[float, tuple[float, int], str]:
@@ -1073,20 +1109,26 @@ class NodePool:
         *,
         timeout_s: float = 30.0,
         require_jailed: bool = False,
+        allow_same_host_witness: bool | None = None,
         stopped: Callable[[], bool] = lambda: False,
         excluded: frozenset[str] = frozenset(),
     ) -> NodeState | None:
         """Reserve capacity on a healthy daemon independent of ``work``.
 
-        The Witness must report a different ``daemon_id`` than the work node,
-        and a different host name whenever any such host is available. Returns
+        The Witness must report a different ``daemon_id`` AND a different host
+        name than the work node (unless ``allow_same_host_witness=True`` on a
+        non-jailed/non-promotable run with no dedicated witness host). Returns
         None (fail closed) when no independent daemon has capacity in time.
         """
 
         def choose() -> tuple[NodeState, ...]:
             candidates = [
                 n
-                for n in self._witness_candidates_locked(work, require_jailed)
+                for n in self._witness_candidates_locked(
+                    work,
+                    require_jailed,
+                    allow_same_host_witness=allow_same_host_witness,
+                )
                 if n.url not in excluded
             ]
             return (min(candidates, key=self._witness_rank),) if candidates else ()
@@ -1174,7 +1216,11 @@ class FleetConfig:
     worker_token: str | None = field(default=None, repr=False)
     worker_timeout_s: float = 30.0
     allow_same_node_witness: bool = False
+    allow_same_host_witness: bool = False
     witness_host: str | None = None
+    trusted_witness_pubkeys: tuple[str, ...] | Mapping[str, str] | None = None
+    # Pinned keys always imply this. The CLI also sets it for verified_oracle runs.
+    require_signed_witness: bool = False
     evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR
     journal_dir: Path | None = None
     require_worker_token: bool = True
@@ -1273,8 +1319,28 @@ class FleetConfig:
             )
         if self.witness_hosts and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self.witness_hosts and self.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
+        if self.allow_same_host_witness and self.evidence_floor >= EvidenceLevel.VERIFIED_ORACLE:
+            raise ValueError(
+                "allow_same_host_witness cannot be combined with verified_oracle evidence_floor"
+            )
         if self.witness_screen is not None and self.allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if self.witness_screen is not None and self.allow_same_host_witness:
+            raise ValueError("witness_screen conflicts with allow_same_host_witness")
+        if self.trusted_witness_pubkeys is not None:
+            keys = (
+                list(self.trusted_witness_pubkeys.values())
+                if isinstance(self.trusted_witness_pubkeys, Mapping)
+                else list(self.trusted_witness_pubkeys)
+            )
+            if not keys or any(
+                not re.fullmatch(r"^[0-9a-f]{64}$", k.strip().lower()) for k in keys
+            ):
+                raise ValueError(
+                    "trusted_witness_pubkeys must contain non-empty 64-hex Ed25519 public keys"
+                )
         if self.referee_hook is not None and self.referee_hook_factory is not None:
             raise ValueError("referee_hook and referee_hook_factory are mutually exclusive")
         if self.witness_screen is not None:
@@ -1543,9 +1609,12 @@ class FleetRunner:
             token=config.worker_token,
             timeout_s=config.worker_timeout_s,
             witness_hosts=config.witness_hosts,
+            allow_same_host_witness=config.allow_same_host_witness,
         )
         if self._pool.witness_host is not None and config.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self._pool.witness_host is not None and config.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
         if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
         self._budget = BudgetMeter(config.max_budget_usd)
@@ -1721,6 +1790,8 @@ class FleetRunner:
                     entry.attempt_id,
                     config.evidence_floor,
                     config.min_witness_replicates,
+                    trusted_witness_pubkeys=config.trusted_witness_pubkeys,
+                    require_signed=config.require_signed_witness,
                     timeout=STARTUP_LOCK_TIMEOUT_S,
                 )
                 if verified is None:
@@ -1850,6 +1921,8 @@ class FleetRunner:
                 self._config.evidence_floor,
                 self._policy,
                 baseline_metric=self._config.limits.baseline_metric,
+                trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
+                require_signed=self._config.require_signed_witness,
                 timeout=timeout,
             )
             best = None
@@ -2269,6 +2342,7 @@ class FleetRunner:
             pair = self._pool.acquire_research(
                 timeout_s=self._config.acquire_timeout_s,
                 allow_same_node_witness=self._config.allow_same_node_witness,
+                allow_same_host_witness=self._config.allow_same_host_witness,
                 require_jailed=strict,
             )
         except BaseException:
@@ -2544,6 +2618,9 @@ class FleetRunner:
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon
+                    reservation.pubkey_hex = (
+                        witness.health.witness_pubkey_hex if witness.health is not None else None
+                    )
                 raw_client = witness.client if witness is not None else node.client
                 if self._witness_admission is not None:
                     target = witness if witness is not None else node
@@ -2681,6 +2758,9 @@ class FleetRunner:
                     tool_mode=self._config.tool_mode,
                     on_event=on_event,
                     allow_same_node_witness=self._config.allow_same_node_witness,
+                    allow_same_host_witness=self._config.allow_same_host_witness,
+                    trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
+                    require_signed_witness=self._config.require_signed_witness,
                     journal_path=(
                         journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
                     ),
@@ -3597,6 +3677,8 @@ class FleetRunner:
                     candidate_entry.attempt_id,
                     cfg.evidence_floor,
                     cfg.min_witness_replicates,
+                    trusted_witness_pubkeys=cfg.trusted_witness_pubkeys,
+                    require_signed=cfg.require_signed_witness,
                 )
                 if verified is None:
                     unusable.add(candidate_entry.attempt_id)
@@ -4289,9 +4371,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Single-node debugging only: receipts are capped at LIMITED, never accepted.",
     )
     parser.add_argument(
+        "--allow-same-host-witness",
+        action="store_true",
+        help="Single-host multi-daemon debugging only: caps receipts to non-promotable LIMITED "
+        "and records same_host_witness_fallback=true.",
+    )
+    parser.add_argument(
         "--witness-host",
         action="append",
         help="Reserve self-reported hostnames for replay (repeatable or comma-separated).",
+    )
+    parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        help="Pin a trusted Witness Ed25519 public key (64-hex or HOST=64HEX; repeatable).",
     )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
@@ -4543,6 +4637,36 @@ def _load_profile_summary(args: argparse.Namespace) -> str:
         raise ValueError(f"--profile-summary-file must be valid UTF-8: {summary_file}") from exc
 
 
+def _parse_trusted_witness_pubkeys(
+    entries: Sequence[str],
+) -> dict[str, str] | tuple[str, ...] | None:
+    if not entries:
+        return None
+    mapped: dict[str, str] = {}
+    plain: list[str] = []
+    for raw in entries:
+        item = raw.strip()
+        if not item:
+            raise ValueError("empty --witness-pubkey entry")
+        if "=" in item:
+            host, key = item.split("=", 1)
+            host_norm = host.strip().lower()
+            key_norm = key.strip().lower()
+            if not host_norm or not re.fullmatch(r"^[0-9a-f]{64}$", key_norm):
+                raise ValueError(f"invalid --witness-pubkey entry {raw!r}; expected HOST=64HEX")
+            if host_norm in mapped:
+                raise ValueError(f"duplicate --witness-pubkey host {host_norm!r}")
+            mapped[host_norm] = key_norm
+        else:
+            key_norm = item.lower()
+            if not re.fullmatch(r"^[0-9a-f]{64}$", key_norm):
+                raise ValueError(f"invalid --witness-pubkey {raw!r}; expected 64-hex Ed25519 key")
+            plain.append(key_norm)
+    if mapped and plain:
+        raise ValueError("cannot mix bare 64-hex and HOST=64HEX entries in --witness-pubkey")
+    return mapped if mapped else tuple(dict.fromkeys(plain))
+
+
 def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy | None:
     raw_cmd = cast(str | None, getattr(args, "witness_screen_cmd", None))
     timeout_s = int(getattr(args, "witness_screen_timeout_s", 300))
@@ -4781,7 +4905,15 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         ),
         worker_token=os.environ.get(token_env) or None,
         allow_same_node_witness=bool(args.allow_same_node_witness),
+        allow_same_host_witness=bool(getattr(args, "allow_same_host_witness", False)),
         witness_host=",".join(args.witness_host) if args.witness_host else None,
+        trusted_witness_pubkeys=_parse_trusted_witness_pubkeys(
+            cast(Sequence[str], getattr(args, "witness_pubkey", ()))
+        ),
+        require_signed_witness=(
+            floor_name is not None
+            and EVIDENCE_FLOOR_CHOICES[floor_name] >= EvidenceLevel.VERIFIED_ORACLE
+        ),
         async_witness=args.async_witness,
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,

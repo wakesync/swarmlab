@@ -359,7 +359,7 @@ def test_jailed_verify_unclean_teardown_is_not_accepted(jailed_env: Any) -> None
     ],
 )
 def test_guest_timeout(jailed_env: Any, rc: int, ms: int, timeout: bool) -> None:
-    reply = CommandResult(exit_code=rc, elapsed_ms=float(ms), stdout="", stderr="")
+    reply = CommandResult(exit_code=rc, elapsed_ms=float(ms), stdout="", stderr="", guest_uid=1000)
     d, _, bare, sha = jailed_env(guest_reply=reply)
     code, body = _verify(d, bare, sha, timeout_s=5)
     assert code == 200, body
@@ -400,7 +400,9 @@ def test_fast_setup_exhausts_one_second(jailed_env: Any) -> None:
 
 
 def test_guest_timeout_after_setup(jailed_env: Any) -> None:
-    reply = CommandResult(exit_code=124, elapsed_ms=3999.0, stdout="", stderr="timeout")
+    reply = CommandResult(
+        exit_code=124, elapsed_ms=3999.0, stdout="", stderr="timeout", guest_uid=1000
+    )
     d, spy, bare, sha = jailed_env(verify_reply=reply)
     code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=5)
     assert code == 200, body
@@ -1503,9 +1505,12 @@ def test_witness_probe_grace(monkeypatch: pytest.MonkeyPatch, offline: str) -> N
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        (b'{"exit_code":124,"stdout":"","stderr":"timeout","elapsed_ms":5000}\n', 124),
-        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":4999}\n', 124),
-        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":10}\n', -9),
+        (
+            b'{"exit_code":124,"stdout":"","stderr":"timeout","elapsed_ms":5000,"guest_uid":1000}\n',
+            124,
+        ),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":4999,"guest_uid":1000}\n', 124),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":10,"guest_uid":1000}\n', -9),
     ],
 )
 def test_raw_vsock_agent_reply(
