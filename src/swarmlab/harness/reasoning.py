@@ -3,11 +3,16 @@
 from collections.abc import Mapping, Sequence
 from typing import cast
 
+from swarmlab.contracts._scrub_multiline import (
+    scrub_pem_blocks,
+    scrub_provider_and_auth_tokens,
+    scrub_url_credentials,
+)
 from swarmlab.contracts._telemetry_text import (
     has_credential_marker,
     scrub_after_harness_email_filter,
 )
-from swarmlab.harness._secret_guard import REDACTED, detect_in_object
+from swarmlab.harness._secret_guard import REDACTED, detect_credential, detect_in_object
 from swarmlab.harness.scrub import scrub_text
 
 
@@ -19,19 +24,25 @@ def safe_reasoning(value: object, secrets: Sequence[str] = ()) -> str | None:
     if not value.strip():
         return None
     try:
-        # Check the original and both ways a provider may split a token.
+        if detect_in_object(value, secrets):
+            return REDACTED
+        clean, _ = scrub_text(value)
+        clean, _ = scrub_after_harness_email_filter(clean)
+        if has_credential_marker(clean) or detect_in_object(clean, secrets):
+            return REDACTED
+
+        # Joining blocks can recover split tokens but also invent assignments.
         lines = value.splitlines()
-        clean = value
-        variants = (value, "".join(lines), "".join(line.strip() for line in lines))
-        for candidate in dict.fromkeys(variants):
-            if detect_in_object(candidate, secrets):
-                return REDACTED
-            filtered, _ = scrub_text(candidate)
-            filtered, _ = scrub_after_harness_email_filter(filtered)
-            if has_credential_marker(filtered) or detect_in_object(filtered, secrets):
-                return REDACTED
-            if candidate == value:
-                clean = filtered
+        if len(lines) > 1:
+            variants = ("".join(lines), "".join(line.strip() for line in lines))
+            for candidate in dict.fromkeys(variants):
+                if (
+                    detect_credential(candidate, secrets, tokens_only=True)
+                    or scrub_provider_and_auth_tokens(candidate)[1]
+                    or scrub_pem_blocks(candidate)[1]
+                    or scrub_url_credentials(candidate)[1]
+                ):
+                    return REDACTED
         # Omit oversized optional metadata rather than training on clipped text.
         return clean if len(clean.encode("utf-8")) <= 32 * 1024 else None
     except (ValueError, RecursionError):

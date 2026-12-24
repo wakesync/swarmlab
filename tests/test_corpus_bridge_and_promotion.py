@@ -5303,6 +5303,12 @@ def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> N
     ("note", "tamper", "reason"),
     [
         ("compare results", False, None),
+        ("def f(token: str):\n    return token", False, None),
+        ("class A:\n    token: str\n    count: int", False, None),
+        ("token = tokens[i]\ni += 1", False, None),
+        ("secret = None\nif secret is None:\n    return", False, None),
+        ("h\n    f_" + "Q" * 24, False, "redacted_target"),
+        ("private fi\nxture", False, "redacted_target"),
         ("git@github.com:wakesync/swarmlab.git", False, None),
         (
             "/home/" + "shad0w/projects/swarmlab/src/foo.py user@example.com 127.0.0.1:8080",

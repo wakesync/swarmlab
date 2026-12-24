@@ -1597,7 +1597,9 @@ def _matches_extra(text: str, extras: tuple[str, ...]) -> bool:
     return any(secret in stripped for secret in extras)
 
 
-def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | None:
+def detect_credential(
+    text: str, extra_secrets: Sequence[str] = (), *, tokens_only: bool = False
+) -> str | None:
     """Return a fixed static reason label if ``text`` contains a credential, else ``None``.
 
     Never returns matched text or secret values. Uses the exact same normalizer
@@ -1639,6 +1641,10 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
     # backslash in a password into a line break, so check the original text as well.
     if _has_url_credential(view) or (view != text and _has_url_credential(text)):
         return "url_userinfo"
+
+    if tokens_only:
+        # Reassembled fragments have no reliable assignment or command syntax.
+        return None
 
     # CLI credential flags, fish `set -x` and csh `setenv` exports.
     if _has_cli_credential(view) or _has_shell_export_secret(view):
