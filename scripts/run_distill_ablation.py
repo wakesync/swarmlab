@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.rlvr.distill import (
+    AblationInputError,
     build_ablation,
     build_triage_dataset,
     enrich_corpus,
@@ -21,13 +22,13 @@ def main() -> None:
         cmd = commands.add_parser(name)
         cmd.add_argument("source", type=Path)
         cmd.add_argument("--out", required=True, type=Path)
-        if name == "enrich-provenance":
+        if name in ("enrich-provenance", "build-ablation"):
             cmd.add_argument(
                 "--events",
                 "--attestations",
                 required=True,
                 type=Path,
-                help="Independently trusted router JSONL; output still requires audit-corpus",
+                help="Independently trusted router JSONL. build-ablation checks every row against it again",
             )
         if name == "build-ablation":
             cmd.add_argument(
@@ -39,13 +40,17 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "build-ablation":
-            report = build_ablation(args.source, args.out, args.student, args.seed)
+            report = build_ablation(args.source, args.events, args.out, args.student, args.seed)
         elif args.command == "enrich-provenance":
             report = enrich_corpus(args.source, args.events, args.out)
         elif args.command == "audit-corpus":
             report = filter_distillation_corpus(args.source, args.out)
         else:
             report = build_triage_dataset(args.source, args.out)
+    except AblationInputError as exc:
+        # One JSON object on stderr, so callers can act on every problem at once.
+        print(json.dumps(dict(error=str(exc), problems=exc.problems)), file=sys.stderr)
+        raise SystemExit(2) from exc
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, sort_keys=True))

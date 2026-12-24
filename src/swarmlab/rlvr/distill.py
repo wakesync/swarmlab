@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
@@ -92,6 +93,40 @@ def _fields(row: Row) -> Row:
     return {**meta, **row}
 
 
+def _key(value: object) -> str:
+    return str(value).strip().casefold()
+
+
+def canonical_problem_id(row: Row) -> str | None:
+    """Return ``pack:task`` when the row names its pack, else the bare ID.
+
+    Packs reuse short task names, so ``ledger`` alone does not name one task.
+    Every identifier present must name the same task, so none can hide another.
+    A prefix on either ID names the pack when no pack field does.
+    """
+    data = _fields(row)
+    for key in ("pack_id", "pack", "problem_id", "task_id"):
+        if data.get(key) is not None and (
+            not _concrete(data[key]) or not all(p.strip() for p in data[key].split(":", 1))
+        ):
+            raise ValueError(f"invalid {key}")
+    packs = {_key(data[k]) for k in ("pack_id", "pack") if data.get(k) is not None}
+    names = [_key(data[k]) for k in ("problem_id", "task_id") if data.get(k) is not None]
+    if len(packs) > 1:
+        raise ValueError("conflicting pack_id")
+    if not names:
+        return None
+    prefixes = {name.partition(":")[0].strip() for name in names if ":" in name}
+    if packs and prefixes - packs:
+        raise ValueError("conflicting pack_id and problem_id")
+    tasks = {name.partition(":")[2].strip() if ":" in name else name for name in names}
+    if len(prefixes) > 1 or len(tasks) > 1:
+        raise ValueError("conflicting problem_id and task_id")
+    pack = next(iter(packs | prefixes), None)
+    task = tasks.pop()
+    return f"{pack}:{task}" if pack else task
+
+
 def classify_data_rights(row: Row) -> DataRightsLane:
     parts: list[Row] = [row, _metadata(row)]
     for part in parts:
@@ -132,58 +167,170 @@ _IDS = ("attempt_id", "request_id", "episode_id")
 _VERIFIED = "provider_model_verified"
 
 
+def _request_ids(data: Row) -> list[str]:
+    """Return every router request the row names, or raise if the list is unusable."""
+    single = data.get("request_id")
+    listed: object = data.get("request_ids")
+    if listed is None:
+        return [str(single)] if _concrete(single) else []
+    if not isinstance(listed, list) or not listed:
+        raise ValueError("invalid request_ids")
+    ids = cast(list[object], listed)
+    if not all(map(_concrete, ids)) or len(set(ids)) != len(ids):
+        raise ValueError("invalid request_ids")
+    if single is not None and single not in ids:
+        raise ValueError("request_id missing from request_ids")
+    return cast(list[str], ids)
+
+
+def _request_claims(rows: list[Row]) -> Counter[str]:
+    """Count the rows naming each request. Unusable rows are reported elsewhere."""
+    claims: Counter[str] = Counter()
+    for row in rows:
+        try:
+            claims.update(_request_ids(_fields(row)))
+        except ValueError:
+            continue
+    return claims
+
+
+_EventIndex = dict[tuple[str, str], list[Row]]
+
+
+def _index_events(events: list[Row]) -> _EventIndex:
+    index: _EventIndex = {}
+    for event in events:
+        evidence = _fields(event)
+        # A failed upstream call contributed no text, so it attests nothing. An event with
+        # no integer status stays indexed, so that it blocks the rows it names.
+        status = evidence.get("http")
+        if type(status) is int and status != 200:
+            continue
+        for key in _IDS:
+            if _concrete(evidence.get(key)):
+                index.setdefault((key, evidence[key]), []).append(evidence)
+    return index
+
+
+def _attestation_gaps(row: Row, index: _EventIndex, claims: Counter[str]) -> list[str]:
+    """Name every reason the trusted events do not attest this row.
+
+    ``claims`` counts the rows of the whole corpus that name each request.
+    """
+    data = _fields(row)
+    try:
+        requests = _request_ids(data)
+    except ValueError as exc:
+        return [str(exc)]
+    listed = data.get("request_ids") is not None
+    by_request = [index.get(("request_id", r), []) for r in requests]
+    by_attempt = [
+        event
+        for key in ("attempt_id", "episode_id")
+        if _concrete(data.get(key))
+        for event in index.get((key, data[key]), [])
+    ]
+    matches = [event for events in by_request for event in events] + by_attempt
+    gaps: set[str] = set()
+    if any(claims[r] > 1 for r in requests):
+        gaps.add("request_id reused by another row")
+    if not matches:
+        return sorted(gaps | {"no router event"})
+    if not all(by_request):
+        gaps.add("request without router event")
+    try:
+        turns = len(_assistants(data))
+    except ValueError as exc:
+        gaps.add(str(exc))
+        turns = 0
+    if (requests or not by_attempt) and len(requests) < turns:
+        gaps.add("assistant turn without request_id")
+    for event in matches:
+        if type(event.get("http")) is not int:
+            gaps.add("router event without HTTP status")
+        owners = [k for k in ("attempt_id", "episode_id") if event.get(k) is not None]
+        if not owners:
+            gaps.add("router event without attempt_id or episode_id")
+        for key in owners:
+            if data.get(key) is None:
+                gaps.add(f"missing {key} recorded by router")
+            elif data[key] != event[key]:
+                gaps.add(f"contradictory {key}")
+        if (
+            not listed
+            and "request_id" in data
+            and "request_id" in event
+            and data["request_id"] != event["request_id"]
+        ):
+            gaps.add("contradictory request_id")
+        if event.get(_VERIFIED, True) is not True:
+            gaps.add("router could not verify provider_model")
+        if classify_data_rights(event) == DataRightsLane.RED:
+            gaps.add("closed frontier event")
+        for key in ("served_model", "provider_model", "rights_class"):
+            if not _concrete(data.get(key)) or data[key] != event.get(key):
+                gaps.add(f"mismatched {key}")
+    return sorted(gaps)
+
+
+def _enrich(
+    rows: list[Row], index: _EventIndex, claims: Counter[str]
+) -> tuple[list[Row], Counter[str]]:
+    result: list[Row] = []
+    outcomes: Counter[str] = Counter()
+    for row in rows:
+        gaps = _attestation_gaps(row, index, claims)
+        outcomes.update(gaps or ["attested"])
+        enriched = row.copy()
+        enriched.pop(_VERIFIED, None)
+        if "metadata" in row:
+            enriched["metadata"] = {**_metadata(row), _VERIFIED: not gaps}
+        else:
+            enriched[_VERIFIED] = not gaps
+        result.append(enriched)
+    return result, outcomes
+
+
 def enrich_provenance_from_router_events(
     rows: list[Row], router_events_or_attestations: list[Row]
 ) -> list[Row]:
     """Recompute verification from independently trusted JSONL, never from corpus flags.
 
-    Require a shared ID, no contradictory shared identifiers and exact checkpoint
-    and rights strings. Ambiguous evidence fails closed.
+    Require a shared ID and exact checkpoint and rights strings. Each event must have
+    an integer ``http`` status and name its attempt or episode, and the row must carry
+    every such identifier unchanged. Ambiguous evidence fails closed.
+
+    Every request the row names needs a successful event and belongs to that row alone.
+    A row that names requests needs at least one per assistant turn. Other events of the
+    same attempt, such as a reply lost to a client timeout, must name the same checkpoint
+    and rights.
     """
-    index: dict[tuple[str, str], list[Row]] = {}
-    for event in router_events_or_attestations:
-        evidence = _fields(event)
-        for key in _IDS:
-            if _concrete(evidence.get(key)):
-                index.setdefault((key, evidence[key]), []).append(evidence)
-    result: list[Row] = []
-    for row in rows:
-        data = _fields(row)
-        matches = [
-            event
-            for key in _IDS
-            if _concrete(data.get(key))
-            for event in index.get((key, data[key]), [])
-        ]
-        verified = bool(matches) and all(
-            event.get(_VERIFIED, True) is True
-            and classify_data_rights(event) != DataRightsLane.RED
-            and all(data[k] == event[k] for k in _IDS if k in data and k in event)
-            and all(
-                _concrete(data.get(k)) and data[k] == event.get(k)
-                for k in ("served_model", "provider_model", "rights_class")
-            )
-            for event in matches
-        )
-        enriched = row.copy()
-        enriched.pop(_VERIFIED, None)
-        if "metadata" in row:
-            enriched["metadata"] = {**_metadata(row), _VERIFIED: verified}
-        else:
-            enriched[_VERIFIED] = verified
-        result.append(enriched)
-    return result
+    return _enrich(rows, _index_events(router_events_or_attestations), _request_claims(rows))[0]
 
 
 def enrich_corpus(source: Path, events: Path, out: Path) -> Row:
-    trusted = read_rows(events)
-    splits = {
-        path.name: enrich_provenance_from_router_events(read_rows(path), trusted)
-        for path in sorted(_safe(source).glob("*.jsonl"))
-    }
+    """Publish enriched splits. The report counts attested rows and each gap found."""
+    index = _index_events(read_rows(events))
+    inputs = {path.name: read_rows(path) for path in sorted(_safe(source).glob("*.jsonl"))}
+    claims = _request_claims([row for rows in inputs.values() for row in rows])
+    splits: dict[str, list[Row]] = {}
+    outcomes: Counter[str] = Counter()
+    for name, rows in inputs.items():
+        splits[name], found = _enrich(rows, index, claims)
+        outcomes.update(found)
     if not splits:
         raise ValueError("no JSONL inputs")
-    return _publish(out, splits, {}, "enrichment.json")
+    attested = outcomes.pop("attested", 0)
+    return _publish(
+        out,
+        splits,
+        dict(
+            attested=attested,
+            unattested=sum(map(len, splits.values())) - attested,
+            attestation_gaps=dict(outcomes),
+        ),
+        "enrichment.json",
+    )
 
 
 def _safe(path: Path) -> Path:
@@ -244,6 +391,54 @@ def _reasoning(m: Row) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
+def _fold(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _answer(m: Row) -> str:
+    """Return the normalized answer text, whether stored as a string or text parts."""
+    content: object = m.get("content")
+    if isinstance(content, list):
+        parts = [cast(Row, p).get("text") for p in cast(list[object], content) if type(p) is dict]
+        content = " ".join(p for p in parts if isinstance(p, str))
+    return _fold(content) if isinstance(content, str) else ""
+
+
+def _tool_calls(m: Row) -> list[object]:
+    """Return normalized non-empty tool calls with a concrete call name."""
+    found: object = m.get("tool_calls")
+    if not isinstance(found, list) or not found:
+        return []
+    calls: list[object] = []
+    for call in cast(list[object], found):
+        # Call IDs differ between copies of one call.
+        if not isinstance(call, dict):
+            continue
+        raw = cast(Row, call)
+        if "function" in raw:
+            fn = raw.get("function")
+            if not isinstance(fn, dict) or not _concrete(cast(Row, fn).get("name")):
+                continue
+        elif not _concrete(raw.get("name")):
+            continue
+        calls.append({k: v for k, v in raw.items() if k != "id"})
+    return calls
+
+
+def _has_assistant_output(m: Row) -> bool:
+    return bool(_answer(m) or _tool_calls(m))
+
+
+def _answers(turns: list[Row]) -> set[str]:
+    """Fingerprint each answer, ignoring prompts. Tool-only rows use their calls."""
+    if texts := {_answer(m) for m in turns} - {""}:
+        return {_hash(text) for text in texts}
+    calls = [call for m in turns for call in _tool_calls(m)]
+    if not calls:
+        raise ValueError("empty assistant turn")
+    return {_hash(_json(["tool_calls", calls]))}
+
+
 def filter_distillation_corpus(source: Path, out: Path) -> Row:
     """Audit all input turns, preserving source splits for public_distill."""
     counts = {lane.value: 0 for lane in DataRightsLane}
@@ -291,31 +486,51 @@ def _content_hash(row: Row) -> str:
     return _hash(_json([m.get("content") for m in cast(list[Row], messages)]))
 
 
+_LINEAGE = ("root_attempt_id", "attempt_id", "parent_attempt_id", "episode_id")
+
+
 def validate_splits(
     train: list[Row], held_out_repo: list[Row], held_out_harness: list[Row]
 ) -> None:
+    """Fail if any identity crosses splits.
+
+    Problems are compared as ``pack:task``, ignoring the pack's ``-vN`` suffix, so two
+    packs may reuse a task name. A bare ID matches that task in every pack because its
+    pack is unknown. All other identifiers, including ``problem_family``, are compared
+    as written and are never scoped by pack.
+    """
     owners: dict[tuple[str, str], int] = {}
+    problems: dict[str, dict[str | None, set[int]]] = {}
     for i, rows in enumerate((train, held_out_repo, held_out_harness)):
         for row in rows:
             data = _fields(row)
             for key in ("problem_family", "repo_id", "root_attempt_id", "harness_id"):
                 if not _concrete(data.get(key)):
                     raise ValueError(f"missing {key}")
-            lineage = ("root_attempt_id", "attempt_id", "parent_attempt_id")
+            if problem := canonical_problem_id(row):
+                head, sep, tail = problem.partition(":")
+                pack = re.sub(r"-v\d+$", "", head) if sep else None
+                claims = problems.setdefault(tail if sep else head, {})
+                for other, splits in claims.items():
+                    if (other == pack or other is None or pack is None) and splits - {i}:
+                        raise ValueError("problem_id leakage")
+                claims.setdefault(pack, set()).add(i)
+            for request in _request_ids(data):
+                if owners.setdefault(("request", request), i) != i:
+                    raise ValueError("request_id leakage")
             for key in (
                 "problem_family",
                 "repo_id",
                 "harness_id",
-                *lineage,
+                *_LINEAGE,
                 "split_key",
                 "record_id",
-                "problem_id",
             ):
                 if data.get(key) is None:
                     continue
                 if not _concrete(data[key]):
                     raise ValueError(f"invalid {key}")
-                value = data[key].strip().casefold()
+                value = _key(data[key])
                 if key == "repo_id":
                     value = (
                         re.sub(
@@ -328,74 +543,198 @@ def validate_splits(
                     )
                     if not value:
                         raise ValueError("invalid repo_id")
-                namespace = "attempt" if key in lineage else key
+                namespace = "attempt" if key in _LINEAGE else key
                 if owners.setdefault((namespace, value), i) != i:
                     raise ValueError(f"{key} leakage")
             if owners.setdefault(("content", _content_hash(data)), i) != i:
                 raise ValueError("message content leakage")
 
 
-def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
-    """Require enriched, pre-matched SFT files with exact student token_count values."""
-    if not _open_identity(student):
-        raise ValueError("invalid student")
-    splits: dict[str, list[Row]] = {"arm_base.jsonl": []}
-    train: list[Row] = []
-    budgets: set[tuple[int, int]] = set()
-    content_arms: dict[str, str] = {}
-    families: set[str] | None = None
-    for arm, file in [
-        ("openfrontier", "openfrontier"),
-        ("swarmlab_verified", "sft_train"),
-        ("unverified_matched", "unverified"),
-    ]:
-        rows = read_rows(source / f"{file}.jsonl")
-        arm_families: set[str] = set()
-        tokens = 0
+class AblationInputError(ValueError):
+    """Every unusable input. ``problems`` holds file, 1-based row, field and reason."""
+
+    def __init__(self, problems: list[Row]) -> None:
+        self.problems = problems
+        shown = "; ".join("{file}:{row} {field}: {reason}".format(**p) for p in problems[:20])
+        more = f"; and {len(problems) - 20} more" if len(problems) > 20 else ""
+        super().__init__(f"{len(problems)} invalid ablation inputs: {shown}{more}")
+
+
+def _rights_gaps(row: Row) -> list[tuple[str, str]]:
+    lane = classify_data_rights(row)
+    if lane == DataRightsLane.GREEN:
+        return []
+    if lane == DataRightsLane.RED:
+        return [("rights_class", "closed frontier provenance")]
+    data = _fields(row)
+    gaps: list[tuple[str, str]] = []
+    if data.get("rights_class") != "open_weight_oss":
+        gaps.append(("rights_class", "expected open_weight_oss"))
+    if data.get(_VERIFIED) is not True:
+        gaps.append((_VERIFIED, "no router attestation, run enrich-provenance"))
+    served, provider = (_open_identity(data.get(k)) for k in ("served_model", "provider_model"))
+    if served is None:
+        gaps.append(("served_model", "missing or not a known open checkpoint"))
+    if provider is None or (served is not None and served != provider):
+        gaps.append(("provider_model", "missing, unknown or different from served_model"))
+    return gaps
+
+
+def _row_gaps(
+    row: Row, arm: str | None, index: _EventIndex, claims: Counter[str]
+) -> list[tuple[str, str]]:
+    """List missing fields and attestations. ``arm`` is None for held-out rows.
+
+    The row's own ``provider_model_verified`` is necessary but never sufficient: the
+    trusted events are checked again here.
+    """
+    try:
+        data = _fields(row)
+        gaps = _rights_gaps(row)
+    except ValueError as exc:
+        return [("row", str(exc))]
+    gaps += [("router_events", gap) for gap in _attestation_gaps(row, index, claims)]
+    turns: list[Row] = []
+    try:
+        _content_hash(data)
+        turns = _assistants(data)
+        if not turns:
+            gaps.append(("messages", "no assistant turn"))
+        elif any(not _has_assistant_output(m) for m in turns):
+            gaps.append(("messages", "empty assistant turn"))
+    except ValueError as exc:
+        gaps.append(("messages", str(exc)))
+    for key in ("problem_family", "repo_id", "root_attempt_id", "harness_id"):
+        if not _concrete(data.get(key)):
+            gaps.append((key, "missing"))
+    for key, read in (("problem_id", canonical_problem_id), ("request_ids", _request_ids)):
+        try:
+            if not read(data):
+                gaps.append((key, "missing"))
+        except ValueError as exc:
+            gaps.append((key, str(exc)))
+    if arm is None:
+        return gaps
+    count = data.get("token_count")
+    if type(count) is not int or count <= 0:
+        gaps.append(("token_count", "missing or not a positive integer"))
+    if data.get("token_count_method", "student_tokenizer") != "student_tokenizer":
+        gaps.append(("token_count_method", "expected student_tokenizer"))
+    if arm == "swarmlab_verified":
+        if data.get("witness_verified") is not True:
+            gaps.append(("witness_verified", "expected true from the Witness"))
+        if not any(map(_reasoning, turns)):
+            gaps.append(("reasoning_content", "missing"))
+    if arm == "unverified_matched" and data.get("witness_verified") is not False:
+        gaps.append(("witness_verified", "expected explicit false"))
+    return gaps
+
+
+def _check_arm_overlap(arms: dict[str, list[Row]]) -> int:
+    """Refuse a sample that reaches two arms. Return the number of convergent rows.
+
+    Two arms never share an attempt, episode or router request. Rows collide when any
+    assistant answer is the same, ignoring case and whitespace. Prompts are not compared,
+    so editing one cannot hide a copy. Colliding rows must be separate generations:
+
+    1. both name router request IDs, which the first rule makes disjoint;
+    2. every assistant turn in both rows has reasoning;
+    3. both have the same number of assistant turns;
+    4. they have no reasoning in common, ignoring case and whitespace.
+
+    So a copied trace, a copy with its reasoning removed, and a copy without request
+    IDs are all refused. Independent solutions of a task with one obvious fix are
+    kept, and the manifest counts them.
+    """
+    owners: dict[tuple[str, str], str] = {}
+    traces: dict[str, list[tuple[str, bool, list[str]]]] = {}
+    convergent = 0
+    for arm, rows in arms.items():
         for row in rows:
             data = _fields(row)
-            digest = _content_hash(row)
-            if content_arms.setdefault(digest, arm) != arm:
-                raise ValueError("overlapping arm content")
-            arm_families.add(str(data.get("problem_family")).strip().casefold())
-            if (
-                classify_data_rights(row) != DataRightsLane.GREEN
-                or not row.get("messages")
-                or not _assistants(row)
-            ):
-                raise ValueError("expected GREEN SFT")
-            if arm == "swarmlab_verified" and (
-                data.get("witness_verified") is not True
-                or not any(map(_reasoning, _assistants(row)))
-            ):
-                raise ValueError("expected Witness verified CoT")
-            if arm == "unverified_matched" and data.get("witness_verified") is not False:
-                raise ValueError("expected unverified")
-            n = data.get("token_count")
-            if type(n) is not int or n <= 0:
-                raise ValueError("invalid token_count")
-            tokens += n
-        if families is not None and arm_families != families:
-            raise ValueError("unmatched problem families")
-        families = arm_families
-        budgets.add((len(rows), tokens))
-        train.extend(rows)
+            requests = _request_ids(data)
+            ids = [("attempt", k, _key(data[k])) for k in _LINEAGE if data.get(k) is not None]
+            ids += [("request", "request_id", r) for r in requests]
+            for namespace, name, value in ids:
+                if owners.setdefault((namespace, value), arm) != arm:
+                    raise ValueError(f"overlapping arm lineage: {name}")
+            turns = _assistants(data)
+            thoughts = [_fold(_reasoning(m)) for m in turns]
+            separable = bool(requests) and all(thoughts)
+            answers = _answers(turns)
+            others = [p for a in answers for p in traces.get(a, []) if p[0] != arm]
+            for _, peer_separable, peer_thoughts in others:
+                if (
+                    not separable
+                    or not peer_separable
+                    or len(thoughts) != len(peer_thoughts)
+                    or not set(thoughts).isdisjoint(peer_thoughts)
+                ):
+                    raise ValueError("overlapping arm content")
+            convergent += bool(others)
+            for answer in answers:
+                traces.setdefault(answer, []).append((arm, separable, thoughts))
+    return convergent
+
+
+_ARM_FILES = {
+    "openfrontier": "openfrontier.jsonl",
+    "swarmlab_verified": "sft_train.jsonl",
+    "unverified_matched": "unverified.jsonl",
+}
+
+
+def build_ablation(source: Path, events: Path, out: Path, student: str, seed: int = 0) -> Row:
+    """Require enriched, pre-matched SFT files with exact student token_count values.
+
+    ``events`` is the trusted router JSONL. Every row is attested against it again.
+    All row problems are reported together in one ``AblationInputError``. See
+    ``validate_splits`` for the leakage rule and ``_check_arm_overlap`` for arms.
+    """
+    if not _open_identity(student):
+        raise ValueError("invalid student")
+    index = _index_events(read_rows(events))
+    inputs: dict[str, list[Row]] = {}
+    problems: list[Row] = []
+    roles: list[tuple[str, str | None]] = [(file, arm) for arm, file in _ARM_FILES.items()]
+    roles += [("held_out_repo.jsonl", None), ("held_out_harness.jsonl", None)]
+    for file, _ in roles:
+        path = _safe(source / file)
+        inputs[file] = read_rows(path) if path.is_file() else []
+        if not inputs[file]:
+            problems.append(dict(file=file, row=0, field="file", reason="missing or empty"))
+    claims = _request_claims([row for rows in inputs.values() for row in rows])
+    for file, arm in roles:
+        for number, row in enumerate(inputs[file], 1):
+            problems.extend(
+                dict(file=file, row=number, field=field, reason=reason)
+                for field, reason in _row_gaps(row, arm, index, claims)
+            )
+    if problems:
+        raise AblationInputError(problems)
+    arms = {arm: inputs[file] for arm, file in _ARM_FILES.items()}
+    convergent = _check_arm_overlap(arms)
+    families = [{_key(_fields(r)["problem_family"]) for r in rows} for rows in arms.values()]
+    if any(found != families[0] for found in families):
+        raise ValueError("unmatched problem families")
+    budgets = {(len(rows), sum(_fields(r)["token_count"] for r in rows)) for rows in arms.values()}
+    if len(budgets) != 1:
+        raise ValueError("unmatched budgets")
+    repo, harness = inputs["held_out_repo.jsonl"], inputs["held_out_harness.jsonl"]
+    validate_splits([row for rows in arms.values() for row in rows], repo, harness)
+    splits: dict[str, list[Row]] = {"arm_base.jsonl": []}
+    for arm, rows in arms.items():
         splits[f"arm_{arm}.jsonl"] = sorted(rows, key=lambda r: _hash(_json([seed, r])))
-    if len(budgets) != 1 or not train:
-        raise ValueError("unmatched or empty budgets")
-    repo, harness = (read_rows(source / f"held_out_{kind}.jsonl") for kind in ("repo", "harness"))
-    if (
-        not repo
-        or not harness
-        or any(classify_data_rights(r) != DataRightsLane.GREEN for r in repo + harness)
-    ):
-        raise ValueError("expected GREEN holdouts")
-    validate_splits(train, repo, harness)
     splits.update({"held_out_repo.jsonl": repo, "held_out_harness.jsonl": harness})
     return _publish(
         out,
         splits,
-        dict(randomization=seed, student=student, training_budget=budgets.pop()[1]),
+        dict(
+            randomization=seed,
+            student=student,
+            training_budget=budgets.pop()[1],
+            convergent_answer_rows=convergent,
+        ),
         "manifest.json",
     )
 
@@ -403,7 +742,8 @@ def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
 def triage_example(row: Row) -> Row:
     data = _fields(row)
     label = data.get("witness_passed")
-    if type(label) is not bool or not _concrete(data.get("problem_id")):
+    problem_id = canonical_problem_id(row)
+    if type(label) is not bool or problem_id is None:
         raise ValueError("missing Witness label or problem")
     messages = _assistants(row)
     chars = sum(len(_reasoning(m)) for m in messages)
@@ -425,7 +765,7 @@ def triage_example(row: Row) -> Row:
         reasoning_chars=chars,
         tool_calls=sum(len(m.get("tool_calls") or []) for m in messages),
         local_screen_passed=data.get("local_screen_passed"),
-        problem_id=data["problem_id"],
+        problem_id=problem_id,
         turns=len(messages),
     )
     return dict(features=features, label=int(label))
