@@ -6,6 +6,7 @@ import difflib
 import os
 import runpy
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -698,8 +699,54 @@ def test_fresh_timing_seeds_recorded_and_replayable(tmp_path: Path) -> None:
         assert bad.verdict == "fail" and not bad.seeds
 
 
-def _live_bench_pids() -> set[int]:
+def _proc_ppid(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat[rparen + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def _is_descendant(pid: int, ancestor_pid: int) -> bool:
+    seen: set[int] = set()
+    cur = pid
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        ppid = _proc_ppid(cur)
+        if ppid is None:
+            return False
+        if ppid == ancestor_pid:
+            return True
+        cur = ppid
+    return False
+
+
+def _cwd_within(entry: Path, root: Path) -> bool:
+    try:
+        raw_cwd = os.readlink(entry / "cwd")
+    except OSError:
+        return False
+    if raw_cwd.endswith(" (deleted)"):
+        raw_cwd = raw_cwd[: -len(" (deleted)")]
+    try:
+        return Path(raw_cwd).is_relative_to(root)
+    except ValueError:
+        return False
+
+
+def _live_bench_pids(bench_tmp: Path | None = None) -> set[int]:
     bench_str = str(PACK / "bench.py")
+    self_pid = os.getpid()
+    resolved_tmp = bench_tmp.resolve() if bench_tmp is not None else None
     pids: set[int] = set()
     proc_root = Path("/proc")
     if not proc_root.is_dir():
@@ -708,46 +755,62 @@ def _live_bench_pids() -> set[int]:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        if pid == os.getpid():
+        if pid == self_pid:
             continue
         try:
             cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
         except OSError:
             continue
-        if bench_str in cmdline:
+        if bench_str not in cmdline:
+            continue
+        if _is_descendant(pid, self_pid) or (
+            resolved_tmp is not None and _cwd_within(entry, resolved_tmp)
+        ):
             pids.add(pid)
     return pids
 
 
-def test_timeout_kills_process_tree_without_orphans(tmp_path: Path) -> None:
+def test_timeout_kills_process_tree_without_orphans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench_tmp = tmp_path / "bench_tmp"
+    bench_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(bench_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
     root = materialize_task("inversion_rank", tmp_path / "hang")
     hang_code = "def solve(*args):\n    while True:\n        pass\n"
-    before = _live_bench_pids()
-    start = time.monotonic()
-    # timeout_s=0.6 < leg_timeout_s=1.0 so the outer verify_candidate timeout fires while --leg is running.
-    res = verify_candidate(root, hang_code, reps=1, timeout_s=0.6)
-    elapsed = time.monotonic() - start
-    assert res.verdict == "fail"
-    assert not res.improved
-    assert res.error
-    assert elapsed < 5.0
+    before = _live_bench_pids(bench_tmp)
+    try:
+        start = time.monotonic()
+        # timeout_s=0.6 < leg_timeout_s=1.0 so the outer verify_candidate timeout fires while --leg is running.
+        res = verify_candidate(root, hang_code, reps=1, timeout_s=0.6)
+        elapsed = time.monotonic() - start
+        assert res.verdict == "fail"
+        assert not res.improved
+        assert res.error
+        assert elapsed < 5.0
 
-    # Allow brief kernel reap settle, then assert zero orphan bench.py / --leg processes remain.
-    deadline = time.monotonic() + 1.0
-    leaked = _live_bench_pids() - before
-    while leaked and time.monotonic() < deadline:
-        time.sleep(0.05)
-        leaked = _live_bench_pids() - before
-    assert not leaked, f"orphan bench processes survived timeout: {leaked}"
+        # Allow brief kernel reap settle, then assert zero orphan bench.py / --leg processes remain.
+        deadline = time.monotonic() + 1.0
+        leaked = _live_bench_pids(bench_tmp) - before
+        while leaked and time.monotonic() < deadline:
+            time.sleep(0.05)
+            leaked = _live_bench_pids(bench_tmp) - before
+        assert not leaked, f"orphan bench processes survived timeout: {leaked}"
 
-    # Also verify per-leg deadline inside bench.py kills the --leg child cleanly.
-    bench = runpy.run_path(str(PACK / "bench.py"))
-    with pytest.raises(TimeoutError, match="leg timeout"):
-        bench["measure"](hang_code, ((1, 2, 3),), leg_timeout_s=0.4)
-    leaked_leg = _live_bench_pids() - before
-    assert not leaked_leg, f"orphan --leg processes survived per-leg timeout: {leaked_leg}"
+        # Also verify per-leg deadline inside bench.py kills the --leg child cleanly.
+        bench = runpy.run_path(str(PACK / "bench.py"))
+        with pytest.raises(TimeoutError, match="leg timeout"):
+            bench["measure"](hang_code, ((1, 2, 3),), leg_timeout_s=0.4)
+        leaked_leg = _live_bench_pids(bench_tmp) - before
+        assert not leaked_leg, f"orphan --leg processes survived per-leg timeout: {leaked_leg}"
 
-    # Memory bomb is blocked cleanly by RLIMIT_AS.
-    mem_bomb = "def solve(*args):\n    return [0] * (300 * 1024 * 1024)\n"
-    res_mem = verify_candidate(root, mem_bomb, reps=1, timeout_s=5.0)
-    assert res_mem.verdict == "fail" and not res_mem.improved
+        # Memory bomb is blocked cleanly by RLIMIT_AS.
+        mem_bomb = "def solve(*args):\n    return [0] * (300 * 1024 * 1024)\n"
+        res_mem = verify_candidate(root, mem_bomb, reps=1, timeout_s=5.0)
+        assert res_mem.verdict == "fail" and not res_mem.improved
+    finally:
+        for child in bench_tmp.rglob("*"):
+            if child.is_dir():
+                child.chmod(0o700)
