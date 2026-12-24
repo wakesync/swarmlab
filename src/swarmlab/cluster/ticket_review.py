@@ -136,16 +136,24 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
     """
 
     def _parse_completion(
-        self, obj: dict[str, object], latency_ms: int, reserved: float = 0.0
+        self,
+        obj: dict[str, object],
+        latency_ms: int,
+        reserved: float = 0.0,
+        headers: Sequence[tuple[str, str]] = (),
     ) -> ChatCompletion:
         requested, served = self.model_info.model_name, obj.get("model")
         if not isinstance(served, str) or not served.strip():
             raise LLMClientError("route did not identify the served model")
         if not same_lineage(requested, served):
-            raise LLMClientError(
-                f"asked for {requested!r} but the route served {safe_scrub(served)[:100]!r}"
-            )
-        return super()._parse_completion(obj, latency_ms, reserved)
+            raise LLMClientError("route served a different model lineage")
+        completion = super()._parse_completion(obj, latency_ms, reserved, headers)
+        concrete = (completion.served_model, completion.provider_model)
+        if (completion.rights_class and not any(concrete)) or any(
+            name and not same_lineage(requested, name) for name in concrete
+        ):
+            raise LLMClientError("route could not confirm the served model lineage")
+        return completion
 
 
 def required_approvals(writer_model: str, risk: TicketRisk) -> int:

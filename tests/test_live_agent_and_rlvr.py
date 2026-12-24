@@ -378,6 +378,7 @@ class FakeLLM:
     script: list[dict[str, Any]]
     cost: float | None = 0.001
     secret: str = "test-key-value-123456"
+    router_headers: tuple[tuple[str, str], ...] = ()
     requests: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     status: int = 200
     httpd: ThreadingHTTPServer | None = None
@@ -417,11 +418,14 @@ class FakeLLM:
                     data = json.dumps(
                         {
                             "model": body["model"],
+                            **({"swarmlab_meta": message["meta"]} if "meta" in message else {}),
                             "choices": [{"message": message, "finish_reason": "tool_calls"}],
                             "usage": usage,
                         }
                     ).encode()
                     self.send_response(200)
+                    for name, value in owner.router_headers:
+                        self.send_header(name, value)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -5015,3 +5019,144 @@ def test_reasoning_recorded_not_replayed(
     assert "reasoning_content" not in messages[6]
     assert "reasoning_content" not in json.dumps(server.requests)
     assert "inspect the inputs" not in json.dumps(server.requests)
+
+
+_OPEN_ROUTE = {
+    "served_model": "oss/model",
+    "provider_model": "vendor/model:free",
+    "rights_class": "open_weight_oss",
+}
+_QUARANTINED = {"rights_class": "closed_frontier_quarantined"}
+
+
+@pytest.mark.parametrize(
+    ("meta", "headers", "expected"),
+    [
+        ({}, (), {}),
+        (_OPEN_ROUTE, (), _OPEN_ROUTE),
+        (
+            {},
+            tuple(("x-Swarmlab-" + k.replace("_", "-"), v) for k, v in _OPEN_ROUTE.items()),
+            _OPEN_ROUTE,
+        ),
+        (_OPEN_ROUTE, (("X-SwarmLab-Rights-Class", "closed_frontier_quarantined"),), _QUARANTINED),
+        (_OPEN_ROUTE, (("X-SwarmLab-Served-Model", "other"),), _QUARANTINED),
+        ({"served_model": "test-key-value-123456"}, (), _QUARANTINED),
+        ({"provider_model": "hf_" + "z" * 24}, (), _QUARANTINED),
+        ({"served_model": "bad\nmodel"}, (), _QUARANTINED),
+        ({"served_model": 123}, (), _QUARANTINED),
+    ],
+)
+def test_router_provenance(
+    meta: dict[str, object], headers: tuple[tuple[str, str], ...], expected: dict[str, str]
+) -> None:
+    server = FakeLLM(
+        [{"content": "ok", **({"meta": meta} if meta else {})}], router_headers=headers
+    ).start()
+    try:
+        client = OpenAICompatibleLLMClient.local_gateway(
+            "alias", base_url=server.url, api_key=server.secret
+        )
+        completion = client.complete([{"role": "user", "content": "hello"}])
+        assert completion.provenance() == expected
+        assert server.secret not in repr(completion)
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        _OPEN_ROUTE,
+        {"served_model": "closed", **_QUARANTINED},
+        {},
+        dict(_OPEN_ROUTE, served_model="other"),
+    ],
+)
+def test_router_provenance_episode(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], last: dict[str, str]
+) -> None:
+    script = _good_script()
+    for message in script[:-1]:
+        message["meta"] = _OPEN_ROUTE
+    if last:
+        script[-1]["meta"] = last
+    server = FakeLLM(script).start()
+    try:
+        result = LiveMicroVMAgent(
+            problem=problem,
+            llm=OpenAICompatibleLLMClient.local_gateway("alias", base_url=server.url),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path / "ledger",
+            limits=AgentLimits(max_turns=8, per_run_budget_usd=1.0),
+        ).run()
+    finally:
+        server.stop()
+    assert result.attempt and result.transcript_path
+    expected = _OPEN_ROUTE if last == _OPEN_ROUTE else _QUARANTINED
+    assert result.provenance == expected
+    transcript = json.loads(result.transcript_path.read_text())
+    assert transcript["transcript"]["turn_provenance"][-1] == last
+    for source in (result.attempt.metadata, transcript):
+        assert {k: source[k] for k in _OPEN_ROUTE if k in source} == expected
+
+
+def test_router_provenance_fleet_events(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RoutedChat(ScriptedChat):
+        def complete(self, *args: Any, **kwargs: Any) -> ChatCompletion:
+            return dataclasses.replace(super().complete(*args, **kwargs), **_OPEN_ROUTE)
+
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda _: RoutedChat(7),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            max_budget_usd=5.0,
+            run_id="router-test",
+            worker_token=WORKER_TOKEN,
+        )
+    )
+    events: dict[str, dict[str, object]] = {}
+
+    def observe(kind: str, payload: dict[str, object], **identity: str | None) -> None:
+        events[kind] = payload
+
+    monkeypatch.setattr(runner, "_emit", observe)
+    assert runner.run().passed == 1
+    for kind in ("oracle.verdict", "leg.completed"):
+        assert {key: events[kind][key] for key in _OPEN_ROUTE} == _OPEN_ROUTE
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected"),
+    [
+        (dict(_OPEN_ROUTE, provider_model_verified=False), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model_verified=1), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model="unknown"), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, served_model="UNKNOWN"), "unverified_quarantined"),
+        ({"rights_class": "open_weight_oss"}, "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, served_model="claude-opus-5-6"), "closed_frontier_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model="gpt-6.3-astra"), "closed_frontier_quarantined"),
+        (
+            dict(
+                _OPEN_ROUTE,
+                served_model="gpt-oss-120b",
+                provider_model="openai/gpt-oss-120b",
+                provider_model_verified=True,
+            ),
+            "open_weight_oss",
+        ),
+        (dict(_OPEN_ROUTE, rights_class="public_domain"), "unverified_quarantined"),
+    ],
+)
+def test_router_rights_validation(meta: dict[str, object], expected: str) -> None:
+    from swarmlab.harness.live_agent import _router_fields
+
+    assert _router_fields(meta, (), ())["rights_class"] == expected
