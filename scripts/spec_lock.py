@@ -147,6 +147,17 @@ def _verify_yukon_consensus_fast_pack(pack_dir: Path, lock_path: Path) -> None:
     verifier(pack_dir, lock_path)
 
 
+def _verify_algo_opt_pack(pack_dir: Path, lock_path: Path) -> None:
+    try:
+        mod = importlib.import_module("swarmlab.adapters.algo_opt_pack")
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"algo-opt-pack-v1 lock present at {lock_path}, but adapter module is missing"
+        ) from exc
+    verifier = cast(Callable[[Path, Path], None], mod.verify_pack_lock)
+    verifier(pack_dir, lock_path)
+
+
 def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
     try:
         raw = lock_path.read_bytes()
@@ -193,6 +204,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
             )
             for name in ("flashprove", *FP2_PACKS)
         },
+        "algo-opt-pack-v1": _verify_algo_opt_pack,
         "cpu-perf-regression-v1": _verify_cpu_pack,
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
@@ -210,6 +222,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
 
 
 PINNED_PACK_NAMES: tuple[str, ...] = (
+    "algo-opt-pack-v1",
     "cpu-perf-regression-v1",
     "dafny-repair-mini",
     "flashprove",
