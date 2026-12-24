@@ -252,12 +252,19 @@ def check_recipe(root: Path) -> list[str]:
         problems.append(f"Dockerfile: missing expected output image /out/{IMAGE}")
 
     flat = re.sub(r"\\\n\s*", " ", dockerfile)
+
+    if not re.search(
+        r"^\s*RUN\s+--network=none\s+[^\n#]*\bformal-selfcheck\s+--allow-host\s*$",
+        flat,
+        re.MULTILINE,
+    ):
+        problems.append("Dockerfile: missing offline formal-selfcheck RUN --network=none")
     for line in flat.splitlines():
         if re.match(r"^\s*add\s", line, re.IGNORECASE) and not re.search(
             r"\s--checksum=sha256:[0-9a-f]{64}\s", line
         ):
             problems.append("Dockerfile: ADD without a sha256 checksum")
-        if re.search(r"\b(?:curl|wget)\b", line):
+        if re.search(r"\b(?:curl|wget|git\s+clone|urllib|requests\.get)\b", line, re.I):
             problems.append("Dockerfile: unchecked download")
         if "pip install" in line and "--require-hashes" not in line:
             problems.append("Dockerfile: pip install without --require-hashes")
@@ -707,12 +714,58 @@ def pinned_archives(plan: Mapping[str, object]) -> dict[str, str]:
     }
 
 
+def _verify_host(data: Mapping[str, object], lock_path: Path | None) -> list[str]:
+    fields = {
+        "dafny": {"binary_sha256": "dafny", "version_output": ""},
+        "z3": {"binary_sha256": "z3", "version_output": ""},
+        "lean4": {
+            "lean_binary_sha256": "lean",
+            "lake_binary_sha256": "lake",
+            "version_output": "",
+            "lake_version_output": "",
+        },
+    }
+    host = data.get("host_toolchains")
+    if not isinstance(host, dict) or set(cast(dict[str, object], host)) != set(fields):
+        return ["invalid host_toolchains"]
+    digests: dict[str, object] = {}
+    for tool, keys in fields.items():
+        entry = cast(dict[str, object], host)[tool]
+        if not isinstance(entry, dict) or set(cast(dict[str, object], entry)) != set(keys):
+            return [f"invalid host_toolchains.{tool}"]
+        for field, name in keys.items():
+            value = cast(dict[str, object], entry)[field]
+            if not isinstance(value, str) or not value.strip():
+                return [f"invalid host_toolchains.{tool}.{field}"]
+            if name:
+                digests[name] = value
+    if data.get("schema") == SCHEMA:
+        staged = data.get("staged_archives")
+        if not isinstance(staged, dict) or set(cast(dict[str, object], staged)) != {
+            "dafny.tar",
+            "lean4.tar",
+            "z3.tar",
+        }:
+            return ["invalid staged_archives"]
+        digests.update(cast(dict[str, object], staged))
+    try:
+        trusted = _load_json_object(lock_path, "host SHA lock") if lock_path else digests
+    except FormalRootfsError as exc:
+        return [str(exc)]
+    return [
+        f"invalid or mismatched host SHA-256: {name}"
+        for name, sha in digests.items()
+        if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha) or trusted.get(name) != sha
+    ]
+
+
 def verify_manifest_data(
     root: Path,
     manifest_data: Mapping[str, object],
     *,
     artifacts_dir: Path | None = None,
     require_artifacts: bool = False,
+    host_sha256_lock: Path | None = None,
 ) -> list[str]:
     """Fail-closed verification of a manifest or plan JSON against pinned repo state."""
     problems = check_recipe(root)
@@ -727,18 +780,22 @@ def verify_manifest_data(
         problems.append("unknown source_mode")
     if manifest_data.get("guest_selfcheck") != expected_plan["guest_selfcheck"]:
         problems.append("guest_selfcheck mismatch")
-    if (
-        schema == PLAN_SCHEMA
-        and manifest_data.get("source_mode") == "fetch-pinned"
-        and manifest_data != expected_plan
-    ):
-        problems.append("unexpected plan contents")
+    keys = set(expected_plan)
+    if manifest_data.get("source_mode") == "source-from-host":
+        keys.add("host_toolchains")
+        problems.extend(_verify_host(manifest_data, host_sha256_lock))
+    elif host_sha256_lock is not None:
+        problems.append("host SHA lock requires source-from-host")
     if schema == SCHEMA:
-        require_artifacts = True
+        keys.update(("artifacts", "staged_archives"))
         if manifest_data.get("source_mode") == "fetch-pinned" and manifest_data.get(
             "staged_archives"
         ) != pinned_archives(expected_plan):
             problems.append("staged archive SHA-256 mismatch")
+    if set(manifest_data) != keys:
+        problems.append("unexpected or missing manifest keys")
+    if require_artifacts and artifacts_dir is None:
+        problems.append("artifact verification requires artifacts_dir")
     if schema not in (SCHEMA, PLAN_SCHEMA):
         problems.append(f"unexpected manifest schema: {schema!r}")
     if manifest_data.get("image_name") != IMAGE:
@@ -770,12 +827,16 @@ def verify_manifest_data(
             problems.append("manifest missing artifacts mapping")
             return problems
         artifacts = cast(dict[str, object], artifacts_obj)
+        if set(artifacts) != {IMAGE, PACKAGES}:
+            problems.append("unexpected artifact entries")
         for name in (IMAGE, PACKAGES):
             entry_obj = artifacts.get(name)
             if not isinstance(entry_obj, dict):
                 problems.append(f"manifest missing artifact entry: {name}")
                 continue
             entry = cast(dict[str, object], entry_obj)
+            if set(entry) != {"sha256", "size_bytes"}:
+                problems.append(f"unexpected artifact fields: {name}")
             sha = entry.get("sha256")
             size = entry.get("size_bytes")
             if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
@@ -796,27 +857,31 @@ def verify_manifest_data(
 
         if artifacts_dir is not None:
             sums_path = artifacts_dir / "SHA256SUMS"
-            if sums_path.is_file():
-                for line in sums_path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    parts = line.split("  ", 1)
-                    if len(parts) != 2:
-                        problems.append(f"malformed SHA256SUMS line: {line!r}")
-                        continue
-                    expected_sum, filename = parts
-                    if filename not in (IMAGE, PACKAGES, "manifest.json"):
-                        problems.append("unknown SHA256SUMS filename")
-                        continue
-                    target = artifacts_dir / filename
-                    if target.is_file() and not target.is_symlink():
-                        actual_sum = sha256_file(target)
-                        if actual_sum != expected_sum:
-                            problems.append(
-                                f"SHA256SUMS mismatch for {filename}: {actual_sum} != {expected_sum}"
-                            )
-                    elif require_artifacts:
-                        problems.append(f"SHA256SUMS references missing file: {filename}")
+            if not sums_path.is_file() or sums_path.is_symlink():
+                return [*problems, "missing SHA256SUMS"]
+            try:
+                lines = sums_path.read_text(encoding="utf-8").splitlines()
+                published = artifacts_dir / "manifest.json"
+                if (
+                    published.is_symlink()
+                    or not published.is_file()
+                    or _load_json_object(published, "manifest") != manifest_data
+                ):
+                    problems.append("published manifest mismatch")
+                names = {IMAGE, PACKAGES, "manifest.json"}
+                expected = {
+                    f"{sha256_file(path)}  {name}"
+                    for name in names
+                    if (path := artifacts_dir / name).is_file() and not path.is_symlink()
+                }
+                if (
+                    len(lines) != len(names)
+                    or set(lines) != expected
+                    or len(expected) != len(names)
+                ):
+                    problems.append("SHA256SUMS mismatch or malformed entries")
+            except (OSError, UnicodeError, FormalRootfsError) as exc:
+                problems.append(f"cannot verify SHA256SUMS: {exc}")
 
     return problems
 
@@ -1045,6 +1110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data,
             artifacts_dir=manifest_path.parent,
             require_artifacts=bool(args.check_artifacts),
+            host_sha256_lock=args.host_sha256_lock,
         )
         if problems:
             sys.stderr.write("\n".join(problems) + "\n")

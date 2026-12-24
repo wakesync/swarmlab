@@ -163,6 +163,20 @@ def test_formal_recipe_rejects_unpinned_mutations(
     assert any(expected_error in problem for problem in problems), problems
 
 
+@pytest.mark.parametrize("mutation", ["git clone", "urllib", "requests.get", "missing", "network"])
+def test_recipe_offline(recipe: Path, mutation: str) -> None:
+    path = recipe / "scripts/formal_rootfs/Dockerfile"
+    text = path.read_text()
+    if mutation == "missing":
+        text = text.replace("formal-selfcheck --allow-host", "true")
+    elif mutation == "network":
+        text = text.replace("RUN --network=none setpriv", "RUN setpriv")
+    else:
+        text += f"\nRUN {mutation}\n"
+    path.write_text(text)
+    assert check_recipe(recipe)
+
+
 def test_dry_run_and_plan_json_cli_emit_locked_manifest(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -220,6 +234,28 @@ def test_verify_manifest_accepts_valid_and_rejects_tampering(
     assert verify_manifest_data(ROOT, manifest, artifacts_dir=art_dir, require_artifacts=True) == []
     assert builder_main(["--verify-manifest", str(manifest_path), "--check-artifacts"]) == 0
     capsys.readouterr()
+
+    extras: list[dict[str, Any]] = [
+        {"unknown": 1},
+        {"host_toolchains": {}},
+        {"artifacts": {**manifest["artifacts"], "extra": {}}},
+    ]
+    for extra in extras:
+        assert verify_manifest_data(ROOT, {**manifest, **extra})
+    checksum = art_dir / "SHA256SUMS"
+    checksum.unlink()
+    for bad in (
+        None,
+        "",
+        sums.splitlines()[0],
+        sums + sums,
+        sums.replace("  ", " "),
+        "x" + sums[1:],
+    ):
+        if bad is not None:
+            checksum.write_text(bad)
+        assert verify_manifest_data(ROOT, manifest, artifacts_dir=art_dir, require_artifacts=True)
+    checksum.write_text(sums)
 
     # 3. Tampered toolchain SHA in manifest fails closed
     tampered_sha = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -351,6 +387,40 @@ def test_source_from_host_validates_versions_sha_lock_and_packaging(tmp_path: Pa
     digests_a = package_host_toolchains(resolved, staged_a, source_date_epoch=1797552000)
     digests_b = package_host_toolchains(resolved, staged_b, source_date_epoch=1797552000)
     assert digests_a == digests_b
+    image = tmp_path / "swarmlab-formal-rootfs-v1.ext4"
+    packages = tmp_path / "debian-packages.txt"
+    image.write_bytes(b"image")
+    packages.write_bytes(b"packages")
+    manifest = build_manifest(
+        ROOT,
+        image,
+        packages,
+        source_mode="source-from-host",
+        host_resolved=resolved,
+        staged_digests=digests_a,
+    )
+    assert not verify_manifest_data(ROOT, manifest)
+    for key in ("host_toolchains", "staged_archives"):
+        assert verify_manifest_data(ROOT, {k: v for k, v in manifest.items() if k != key})
+        assert verify_manifest_data(ROOT, {**manifest, key: {"z3.tar": "garbage"}})
+    assert verify_manifest_data(
+        ROOT, {**manifest, "staged_archives": {**digests_a, "z3.tar": "garbage"}}
+    )
+    published = tmp_path / "manifest.json"
+    published.write_text(json.dumps(manifest))
+    (tmp_path / "SHA256SUMS").write_text(
+        "".join(
+            f"{_sha256_bytes(path.read_bytes())}  {path.name}\n"
+            for path in (image, packages, published)
+        )
+    )
+    args = ["--verify-manifest", str(published), "--host-sha256-lock", str(host_lock_path)]
+    trusted = {**host_lock, **digests_a}
+    host_lock_path.write_text(json.dumps(trusted))
+    assert builder_main(args) == 0
+    for name in ("lean", "z3.tar"):
+        host_lock_path.write_text(json.dumps({**trusted, name: "0" * 64}))
+        assert builder_main(args) == 1
 
     # SHA-256 mismatch in host lock fails closed
     bad_lock_path = tmp_path / "bad-host-sha.json"
@@ -413,6 +483,7 @@ def test_guest_selfcheck_verifies_versions_and_offline_proofs(
         ("dafny", "--version"): subprocess.CompletedProcess(
             ["dafny", "--version"], 0, "4.11.0+fcb2042d\n", ""
         ),
+        ("z3", "-in"): subprocess.CompletedProcess(["z3", "-in"], 0, "sat\n", ""),
         ("z3", "--version"): subprocess.CompletedProcess(
             ["z3", "--version"], 0, "Z3 version 4.12.6 - 64 bit\n", ""
         ),
@@ -451,6 +522,7 @@ def test_guest_selfcheck_verifies_versions_and_offline_proofs(
         "python >=3.12",
         "dafny --version",
         "z3 --version",
+        "z3 check-sat",
         "lean --version (v4.14.0)",
         "lake --version (v4.14.0)",
         "dafny offline proof",

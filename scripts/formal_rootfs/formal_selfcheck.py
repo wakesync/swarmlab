@@ -111,13 +111,15 @@ def _run_tool(
     *,
     cwd: Path | None = None,
     timeout: float = 120.0,
+    payload: str | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
         cwd=cwd,
         env=_offline_env(env),
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if payload is None else None,
+        input=payload,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -137,6 +139,19 @@ def check_z3_version(env: dict[str, str] | None = None) -> CheckOutcome:
     text = (done.stdout + "\n" + done.stderr).strip()
     ok = done.returncode == 0 and text.startswith(EXPECTED_Z3_SUBSTRING + " -")
     return CheckOutcome("z3 --version", ok, text[:240])
+
+
+# Dafny 4.11.0 uses its bundled Z3, covered by the pinned Dafny archive SHA-256.
+# Standalone Z3 is pinned separately and must solve independently.
+def check_z3_sat(env: dict[str, str] | None = None) -> CheckOutcome:
+    done = _run_tool(
+        ("z3", "-in"), timeout=30, env=env, payload="(set-logic QF_LIA)\n(check-sat)\n"
+    )
+    return CheckOutcome(
+        "z3 check-sat",
+        done.returncode == 0 and done.stdout.strip() == "sat",
+        (done.stdout + done.stderr)[:240],
+    )
 
 
 def check_lean_version(env: dict[str, str] | None = None) -> CheckOutcome:
@@ -226,6 +241,7 @@ def run_checks(
         [
             lambda: check_dafny_version(env),
             lambda: check_z3_version(env),
+            lambda: check_z3_sat(env),
             lambda: check_lean_version(env),
             lambda: check_lake_version(env),
             lambda: check_dafny_offline_proof(env),
