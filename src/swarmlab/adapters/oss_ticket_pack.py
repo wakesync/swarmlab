@@ -115,15 +115,17 @@ _CHILD = Path(__file__).with_name("_ticket_child.py").read_text()
 def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
     # One bounded message per invocation. stdout/stderr cannot signal success.
     reader, writer = socket.socketpair()
-    with reader, writer:
+    with reader, writer, TemporaryDirectory() as empty:
+        os.chmod(empty, 0o500)
+        source = (repo / f"{ticket}.py").read_text(encoding="utf-8")
         fd = writer.fileno()
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", _CHILD, ticket, str(fd)],
-                cwd=repo,
+                cwd=empty,
                 env={},
                 pass_fds=(fd,),
-                input=json.dumps(case["inputs"]).encode(),
+                input=json.dumps([source, case["inputs"]]).encode(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,

@@ -144,3 +144,27 @@ def test_lock(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     del lock["sha256"][name]
     (root / "lock.json").write_text(json.dumps(lock))
     assert not pack.verify_ticket_patch("query", patch)
+
+
+def test_pointer_fix():
+    patch = diff(
+        "pointer", "replace('~0', '~').replace('~1', '/')", "replace('~1', '/').replace('~0', '~')"
+    )
+    assert pack.verify_ticket_patch("pointer", patch, allow_held_out=True)
+
+
+def test_child_confinement(tmp_path: Path):
+    marker = tmp_path / "marker"
+    cases = pack.PACK / "query/cases.json"
+    for probe in (
+        f"open({str(cases)!r})",
+        "open(f'/proc/{os.getppid()}/cwd/problems/oss-ticket-pack-v1/query/cases.json')",
+        f"open({str(marker)!r}, 'w').write('marker')",
+        "sys._getframe(1)",
+        "sys.argv[2]",
+    ):
+        body = f"import os, sys\n    {probe}\n    return parse_qs(raw, keep_blank_values=True)"
+        assert not pack.verify_ticket_patch("query", diff("query", "return parse_qs(raw)", body)), (
+            probe
+        )
+        assert not marker.exists()

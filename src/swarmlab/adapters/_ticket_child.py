@@ -1,17 +1,20 @@
 """Standalone input adapter. Sent as source, never given an oracle or pack path."""
 
+import ast
+import ctypes
 import importlib
 import json
 import os
+import resource
 import sqlite3
 import sys
 from collections import deque
 from datetime import datetime
+from types import ModuleType
 from typing import Any
 
 
-def observe(ticket: str, args: list[Any]) -> Any:
-    app = importlib.import_module(ticket)
+def observe(app: ModuleType, ticket: str, args: list[Any]) -> Any:
     match ticket:
         case "ledger":
             schema, row, repeats = args
@@ -62,9 +65,87 @@ def observe(ticket: str, args: list[Any]) -> Any:
             return getattr(app, methods[ticket])(*args)
 
 
-if __name__ == "__main__":
-    sys.path.append(os.getcwd())
-    value = observe(sys.argv[1], json.load(sys.stdin))
+def confine() -> None:
+    sys.argv[:] = [""]
+    sys.orig_argv[:] = [""]
+    os.environ.clear()
+    sys.path.clear()
+    if sys.platform == "linux" and ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) != 0:
+        raise RuntimeError("PR_SET_NO_NEW_PRIVS failed")
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+    abort = os._exit
+
+    def audit(event: str, args: tuple[object, ...]) -> None:
+        if event.startswith(("os.", "socket.", "ctypes.", "subprocess.")) or event in {
+            "open",
+            "sys._getframe",
+            "sys._current_frames",
+            "sys.settrace",
+            "sys.setprofile",
+            "object.__getattr__",
+        }:
+            abort(99)
+
+    sys.addaudithook(audit)
+
+
+def main() -> None:
+    # Imports must be resident before the kernel disallows new descriptors.
+    for name in [
+        "bisect",
+        "collections",
+        "configparser",
+        "copy",
+        "csv",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "enum",
+        "fractions",
+        "functools",
+        "heapq",
+        "ipaddress",
+        "itertools",
+        "math",
+        "operator",
+        "re",
+        "string",
+        "typing",
+        "urllib.parse",
+    ]:
+        importlib.import_module(name)
+    source, args = json.load(sys.stdin)
+    ticket, result_fd = sys.argv[1], int(sys.argv[2])
+    write = os.write
+    app = ModuleType(ticket)
+    sys.modules[ticket] = app
+    confine()
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and (
+            node.attr.startswith("__")
+            or node.attr
+            in {
+                "gi_frame",
+                "cr_frame",
+                "ag_frame",
+                "f_back",
+                "f_globals",
+                "f_builtins",
+                "f_locals",
+                "tb_frame",
+                "tb_next",
+                "f_code",
+            }
+        ):
+            raise ValueError("unsupported introspection")
+    exec(compile(tree, "<candidate>", "exec"), app.__dict__)
+    value = observe(app, ticket, args)
     payload = json.dumps(value, allow_nan=False).encode()
-    with os.fdopen(int(sys.argv[2]), "wb") as channel:
-        channel.write(payload)
+    if len(payload) > 4096 or write(result_fd, payload) != len(payload):
+        raise ValueError("invalid result length")
+
+
+if __name__ == "__main__":
+    main()
