@@ -23,7 +23,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
     compute_receipt_id,
 )
-from swarmlab.contracts.ledger_db import load_niche, transaction
+from swarmlab.contracts.ledger_db import load_niche, load_stops, transaction
 from swarmlab.core.map_elites import NicheArchive, NicheConfig, NicheEntry, describe_unified_diff
 from swarmlab.core.relay import Policy
 from swarmlab.harness import live_agent as live
@@ -120,6 +120,7 @@ def _make_outcome(
     status: Any = "submitted",
     deterministic_receipt_ids: bool = False,
     environment_digest: str | None = None,
+    lost: live.LostQuorum | None = None,
 ) -> live.LiveRunOutcome:
     """Publish one batch. Passing a runner also commits its niche update."""
     runner = target if isinstance(target, fleet.FleetRunner) else None
@@ -136,7 +137,7 @@ def _make_outcome(
         model=ModelInfo(family="t", model_name="t"),
         hypothesis=f"optimize {path} to {score}",
         diff=live.DiffResult(diff_text, (path,) if diff_text.strip() else (), problem.base_sha),
-        metadata={},
+        metadata={"run_status": status},
         parent_attempt_id=parent,
     )
     sample_scores = scores if scores is not None else [score] * max(1, replicates)
@@ -153,6 +154,8 @@ def _make_outcome(
             updates["environment_digest"] = environment_digest
         draft = _receipt(problem, attempt.attempt_id, verdict).model_copy(update=updates)
         receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
+    # Passed only when set, because some tests patch in their own ``lost``.
+    stop: dict[str, Any] = {} if lost is None else {"lost": lost}
     recorded = live.record_live_attempt(
         cfg.ledger_root,
         problem,
@@ -165,6 +168,7 @@ def _make_outcome(
         evidence_floor=cfg.evidence_floor,
         policy=Policy(cfg.min_delta, cfg.noise_floor_ratio, cfg.min_witness_replicates),
         niche_update=runner._niche_update(attempt, status) if runner else None,
+        **stop,
     )
     candidate = live.measured_candidate(problem, attempt, receipts, cfg.evidence_floor)
     return live.LiveRunOutcome(
@@ -645,10 +649,105 @@ def test_zero_trust_insertion_gate(tmp_path: Path, change: dict[str, Any]) -> No
     result = _make_outcome(runner, **change)
     assert runner._report_niche(cfg.tasks[0].problem, result) is None
     assert not _stored_archive(cfg).entries
-    # Positive control: the same gate admits a clean result. It needs its own patch,
-    # because some of the rejected batches above already judged theirs.
-    _make_outcome(runner, score=5.0)
+    # Positive control: the same gate admits a clean result for the same patch.
+    _make_outcome(runner)
     assert list(_stored_archive(cfg).entries) == ["a.rs"]
+
+
+@pytest.mark.parametrize("status", ["llm_error", "worker_error"])
+def test_a_clean_retry_after_a_failed_run_gets_one_try_at_the_niche(
+    tmp_path: Path, status: str
+) -> None:
+    cfg = _make_config(tmp_path, min_witness_replicates=3, baseline_metric=1.0)
+    runner = fleet.FleetRunner(cfg)
+    failed = _make_outcome(runner, scores=[4.0, 4.1, 4.2], status=status)
+    assert failed.niche_commit is None and not _stored_archive(cfg).entries
+
+    def frontier() -> Any:
+        return live.guarded_frontier(
+            cfg.ledger_root, cfg.tasks[0].problem, cfg.evidence_floor, Policy(quorum=3)
+        )
+
+    before = frontier()
+    retry = _make_outcome(runner, scores=[5.0, 5.1, 5.2])
+    assert retry.attempt is not None
+    assert _stored_archive(cfg).entries["a.rs"].attempt_id == retry.attempt.attempt_id
+    # The frontier still counts the patch once, and the niche try is now used up.
+    after = frontier()
+    assert (after[0], after[1], after[3]) == (before[0], before[1], before[3])
+    again = _make_outcome(runner, scores=[9.0, 9.1, 9.2])
+    assert again.niche_commit is None
+    assert _stored_archive(cfg).entries["a.rs"].metric == 5.1
+
+
+@pytest.mark.parametrize("status", ["submitted", "llm_error"])
+@pytest.mark.parametrize("failed_first", [False, True])
+def test_a_recorded_stop_blocks_the_niche_whatever_the_run_status(
+    tmp_path: Path, status: str, failed_first: bool
+) -> None:
+    cfg = _make_config(tmp_path, min_witness_replicates=4, baseline_metric=1.0)
+    runner = fleet.FleetRunner(cfg)
+    if failed_first:
+        # Judged for the frontier only, so the stop below is about the niche alone.
+        _make_outcome(runner, scores=[0.5] * 4, status="llm_error")
+    lost = live.LostQuorum(live.NicheReference(1.0, "a.rs", allow_equal=True))
+    _make_outcome(runner, scores=[2.0, 0.5, 0.5], status=status, lost=lost)
+    with transaction(cfg.ledger_root) as db:
+        assert len(load_stops(db)) == 1
+    clean = _make_outcome(runner, scores=[5.0, 5.1, 5.2, 5.3])
+    assert clean.candidate is not None and clean.candidate.witness_replicates == 4
+    assert clean.niche_commit is None and not _stored_archive(cfg).entries
+
+
+def test_the_agent_measures_a_full_quorum_again_after_an_llm_error(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, min_witness_replicates=3, baseline_metric=1.0)
+    problem = cfg.tasks[0].problem
+    runner = fleet.FleetRunner(cfg)
+    session = live.SessionInfo(
+        session_id="sess-1",
+        node="work-node",
+        daemon_id="work-daemon-1",
+        guest_cid=10,
+        boot_ms=10.0,
+        restored_from_snapshot=False,
+    )
+
+    def submit(status: Any, daemon: str) -> live.LiveRunOutcome:
+        witness = _FakeAttestedWitness(
+            daemon_id=daemon,
+            node="witness-node",
+            screen_scores=[],
+            verify_scores=[4.0, 4.1, 4.2],
+        )
+        agent = live.LiveMicroVMAgent(
+            problem=problem,
+            llm=NoteChat(1, []),
+            worker=cast(live.RemoteWorkerClient, witness),
+            witness=cast(live.RemoteWorkerClient, witness),
+            gate=_PassGate(),
+            source=live.RepoSource.from_problem(problem),
+            ledger_root=cfg.ledger_root,
+            evidence_floor=cfg.evidence_floor,
+            policy=Policy(quorum=3),
+            niche_reference=runner._niche_reference_for_patch,
+            niche_update=runner._niche_update,
+        )
+        outcome = live.LiveRunOutcome(status, 1, 0.02, 10, 5)
+        diff = live.DiffResult(
+            "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-1\n+4\n", ("a.rs",), problem.base_sha
+        )
+        agent._submit(diff, session, "task prompt", [], [], outcome)
+        return outcome
+
+    failed = submit("llm_error", "witness-1")
+    assert (failed.promoted, failed.replicates) == (True, 3)
+    assert not _stored_archive(cfg).entries
+    retry = submit("submitted", "witness-2")
+    assert (retry.promoted, retry.replicates) == (False, 3)
+    assert retry.attempt is not None
+    assert _stored_archive(cfg).entries["a.rs"].attempt_id == retry.attempt.attempt_id
+    # Now the patch has had its try, so one replicate is enough to see a duplicate.
+    assert submit("submitted", "witness-3").replicates == 1
 
 
 def test_substantive_diff_boundaries_and_batch_verification(tmp_path: Path) -> None:

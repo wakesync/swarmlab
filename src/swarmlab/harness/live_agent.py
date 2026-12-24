@@ -4114,12 +4114,40 @@ def guarded_frontier(
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
+    replay = _replay_ledger(
+        root, problem, floor, policy, baseline_metric, timeout=timeout, check=check
+    )
+    return replay.seed, replay.delta, replay.batches, replay.seen
+
+
+def _replay_ledger(
+    root: Path,
+    problem: ProblemSpec,
+    floor: EvidenceLevel,
+    policy: relay.Policy,
+    baseline_metric: float | None,
+    *,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
+) -> _FrontierReplay:
     ensure_ledger(root, timeout=timeout, check=check)
     replay = _FrontierReplay(problem, floor, policy, baseline_metric)
     with transaction(root, timeout=timeout, check=check) as db:
         raw = _raw_batches(db, problem)
     replay.extend(raw)
-    return replay.seed, replay.delta, replay.batches, replay.seen
+    return replay
+
+
+# Runs that ended any other way publish evidence but may not enter the niche archive.
+NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
+
+
+def settles_niche(metadata: Mapping[str, str]) -> bool:
+    """Whether a full quorum of this attempt was also its patch's one try at a niche.
+
+    An attempt that does not name its status counts as settled.
+    """
+    return metadata.get("run_status", "submitted") in NICHE_ELIGIBLE_STATUSES
 
 
 class _FrontierReplay:
@@ -4142,7 +4170,11 @@ class _FrontierReplay:
         self.delta = 0.0
         self.seq = 0
         self.batches: list[list[str]] = []
+        # Patches that had their one try at the frontier.
         self.seen: set[str] = set()
+        # The subset that also had its one try at a niche. A stop settles both, but a
+        # full quorum from a run that could not enter a niche settles only the frontier.
+        self.niche_seen: set[str] = set()
 
     def extend(self, raw: Sequence[_RawBatch]) -> None:
         direction = self.problem.verifier.direction
@@ -4150,7 +4182,7 @@ class _FrontierReplay:
             a, samples = item.decode(self.problem)
             self.seq = item.seq
             self.batches.append([r.receipt_id for r in samples])
-            if not a or a.patch_diff in self.seen:
+            if not a or a.patch_diff in self.niche_seen:
                 continue
             candidate = measured_candidate(self.problem, a, samples, self.floor)
             if not candidate:
@@ -4160,6 +4192,11 @@ class _FrontierReplay:
                 # other partial batch was interrupted, so its patch may be retried.
                 if item.stop is not None and self._stopped(item.stop, candidate, samples):
                     self.seen.add(a.patch_diff)
+                    self.niche_seen.add(a.patch_diff)
+                continue
+            if settles_niche(a.metadata):
+                self.niche_seen.add(a.patch_diff)
+            if a.patch_diff in self.seen:
                 continue
             self.seen.add(a.patch_diff)
             if self.policy.accepts(candidate, self.score, direction.value == "minimize"):
@@ -4182,8 +4219,8 @@ class _FrontierReplay:
             return False
         try:
             niche = None if stop["niche"] is None else NicheReference(**stop["niche"])
-            supported = stop["frontier_reference"] == self.score and _lost(
-                self.problem, candidate, samples, self.policy, self.score, niche
+            supported = stop["frontier_reference"] == self.score and self.lost(
+                candidate, samples, niche
             )
         except (KeyError, TypeError) as exc:
             raise LedgerIntegrityError("malformed quorum stop record") from exc
@@ -4191,25 +4228,23 @@ class _FrontierReplay:
             raise LedgerIntegrityError("quorum stop record is not supported by its receipts")
         return True
 
-
-def _lost(
-    problem: ProblemSpec,
-    candidate: relay.SeedCandidate,
-    samples: Sequence[VerificationReceipt],
-    policy: relay.Policy,
-    reference: float | None,
-    niche: NicheReference | None,
-) -> bool:
-    bars = [(reference, False)]
-    if niche is not None:
-        bars.append((niche.reference, niche.allow_equal))
-    return relay.quorum_lost(
-        candidate,
-        [r.metric_value for r in samples if r.metric_value is not None],
-        bars,
-        policy,
-        minimize=problem.verifier.direction.value == "minimize",
-    )
+    def lost(
+        self,
+        candidate: relay.SeedCandidate,
+        samples: Sequence[VerificationReceipt],
+        niche: NicheReference | None,
+    ) -> bool:
+        """Whether the batch can no longer win anything its patch may still win."""
+        bars = [] if candidate.patch_diff in self.seen else [(self.score, False)]
+        if niche is not None:
+            bars.append((niche.reference, niche.allow_equal))
+        return relay.quorum_lost(
+            candidate,
+            [r.metric_value for r in samples if r.metric_value is not None],
+            bars,
+            self.policy,
+            minimize=self.problem.verifier.direction.value == "minimize",
+        )
 
 
 DEFAULT_POLICY = relay.Policy()
@@ -4217,7 +4252,7 @@ _COMMIT_RETRY_S = 0.25
 _LOOKUP_GRACE_S = 5.0
 # Runs inside the publication transaction, and again on every retry. The result of
 # the committed try is returned as ``RecordedAttempt.niche_commit``. The candidate is
-# None when nothing was measured or the patch was already judged.
+# None when nothing was measured or the patch already had its try at a niche.
 type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
 
 
@@ -4369,8 +4404,8 @@ def record_live_attempt(
                 lost is not None
                 and candidate is not None
                 and len(samples) < policy.quorum
-                and attempt.patch_diff not in replay.seen
-                and _lost(problem, candidate, samples, policy, reference, lost.niche)
+                and attempt.patch_diff not in replay.niche_seen
+                and replay.lost(candidate, samples, lost.niche)
             ):
                 content = {
                     **_stop_binding(problem, attempt.attempt_id, receipt_ids),
@@ -4380,8 +4415,9 @@ def record_live_attempt(
                 }
                 save_stop(db, seq, _encode_stop(content))
             if niche_update is not None:
-                # A judged patch stays judged: a racing duplicate is not a second draw.
-                niche_commit = niche_update(db, None if duplicate else candidate)
+                # One try per patch: a racing duplicate is not a second draw.
+                settled = attempt.patch_diff in replay.niche_seen
+                niche_commit = niche_update(db, None if settled else candidate)
         return decision
 
     uncertain = False
@@ -6324,16 +6360,16 @@ class LiveMicroVMAgent:
         first = measured_candidate(problem, attempt, [receipt], self._evidence_floor)
         if first and self._policy.quorum > 1:
             # A finished replicate is in hand, so wait as long as a publication would.
-            seed, _, _, seen = guarded_frontier(
+            replay = _replay_ledger(
                 self._ledger_root,
                 problem,
                 self._evidence_floor,
                 self._policy,
-                baseline_metric=effective_baseline,
+                effective_baseline,
                 timeout=PUBLICATION_LOCK_TIMEOUT_S,
                 check=check_cancelled,
             )
-            reference = seed.metric if seed else effective_baseline
+            seen, reference = replay.seen, replay.score
             minimize = problem.verifier.direction.value == "minimize"
             single_policy = relay.Policy(self._policy.min_delta, self._policy.noise_floor_ratio)
             should_escalate = attempt.patch_diff not in seen and single_policy.accepts(
@@ -6341,7 +6377,7 @@ class LiveMicroVMAgent:
             )
             if (
                 not should_escalate
-                and attempt.patch_diff not in seen
+                and attempt.patch_diff not in replay.niche_seen
                 and self._niche_reference is not None
             ):
                 niche_target = self._niche_reference(attempt.patch_diff)

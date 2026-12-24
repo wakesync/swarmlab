@@ -86,6 +86,10 @@ batches. It is not a signature: someone who can write the database can forge a r
 Only a stop record makes an under-quorum batch final, and only under the same rules.
 If two attempts with the same patch are verified at once, the first judged batch wins. The
 later one is stored as a duplicate and can neither promote nor enter the niche archive.
+There is one exception. A run that ended in `llm_error` or `worker_error` may publish a full
+quorum but may not enter the archive. Its patch is judged for the frontier only, so a later
+clean run can still enter a niche with a quorum of its own. A stop is final for both,
+whatever the status of its run.
 Every other partial batch was interrupted, so its patch can be measured again.
 
 The first stop also raises the ledger schema from 1 to 2. Older code refuses schema 2

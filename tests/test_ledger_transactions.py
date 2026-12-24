@@ -784,7 +784,7 @@ def test_lock_timeout_at_each_stage_is_typed_backpressure(
     else:
         runner = make()
         make = lambda: runner  # noqa: E731
-        monkeypatch.setattr(live, "guarded_frontier", busy)
+        monkeypatch.setattr(live, "_replay_ledger", busy)
     summary, reason = _run_main(make, monkeypatch, capsys)
     assert isinstance(reason, portfolio_cli._Backpressure)
     assert summary["infra_error_reason"] == "snapshot_lock_timeout"

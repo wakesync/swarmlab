@@ -135,6 +135,7 @@ from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
+    NICHE_ELIGIBLE_STATUSES,
     AgentLimits,
     BoardKindFilter,
     BoardReader,
@@ -228,7 +229,6 @@ def _bounded_telemetry_insert(
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
-_NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
 _FLEET_ARCHIVE_VERSION = 1
 _MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 _FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
@@ -3118,12 +3118,12 @@ class FleetRunner:
 
         ``candidate`` was measured from the same receipts that are being committed,
         so its verdict, security, evidence floor and base are already enforced. It is
-        None for a patch that an earlier batch already judged.
+        None for a patch that was stopped or already had its try at a niche.
         """
         quorum = self._config.min_witness_replicates
         descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)
         eligible = (
-            status in _NICHE_ELIGIBLE_STATUSES
+            status in NICHE_ELIGIBLE_STATUSES
             and bool(descriptor.touched_paths)
             and is_substantive_unified_diff(attempt.patch_diff)
         )

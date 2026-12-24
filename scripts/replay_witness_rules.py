@@ -46,6 +46,7 @@ from swarmlab.harness.live_agent import (
     _stop_binding,  # pyright: ignore[reportPrivateUsage]
     _stop_rules,  # pyright: ignore[reportPrivateUsage]
     normalized_patch,
+    settles_niche,
 )
 
 Json = dict[str, Any]
@@ -62,6 +63,8 @@ class State:
     score: float | None
     archive: NicheArchive
     seen: frozenset[str]
+    # Patches in ``seen`` that also had their one try at a niche.
+    niche_seen: frozenset[str]
 
     def niche(self, patch: str) -> list[Bar]:
         target = niche_reference(self.archive, patch)
@@ -145,7 +148,7 @@ def _quorum_starts(
     """Whether the first replicate earns the rest of the quorum, per possible state."""
     single = relay.Policy(policy.min_delta, policy.noise_floor_ratio)
     return [
-        candidate.patch_diff not in state.seen
+        candidate.patch_diff not in state.niche_seen
         and any(
             relay.quorum_reachable(
                 candidate, [first], reference, single, minimize=minimize, allow_equal=allow_equal
@@ -228,7 +231,9 @@ def load(run: Path) -> Hill:
     latest = [math.inf] * (len(published) + 1)
     for i in range(len(published) - 1, -1, -1):
         latest[i] = min(latest[i + 1], verdicts.get(published[i][1], math.inf))
-    states = [State((-math.inf, -math.inf), final.baseline_metric, archive, frozenset())]
+    states = [
+        State((-math.inf, -math.inf), final.baseline_metric, archive, frozenset(), frozenset())
+    ]
     clock = -math.inf
     for i, (seq, aid, ids, decision) in enumerate(published):
         if not ids:
@@ -332,7 +337,10 @@ def load(run: Path) -> Hill:
             )
             batch.niche_insert = result.accepted
         score = candidate.metric if batch.promoted else now.score
-        states.append(State(committed, score, archive, now.seen | {patch}))
+        niche_seen = now.niche_seen
+        if seq in stops or settles_niche(records["attempts"][aid]["metadata"]):
+            niche_seen |= {patch}
+        states.append(State(committed, score, archive, now.seen | {patch}, niche_seen))
     if {e.attempt_id for e in archive.entries.values()} != {
         e.attempt_id for e in final.entries.values()
     }:
