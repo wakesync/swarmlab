@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
 import sqlite3
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
+from statistics import median
 from typing import cast
 
 import pytest
@@ -39,6 +44,28 @@ from swarmlab.rlvr.trace_harvester import (
     redact_secrets,
 )
 from swarmlab.telemetry import EventKind, TelemetryStore
+
+
+def _cpu_pair(scan: Callable[[str], object], small: str, large: str) -> tuple[float, float]:
+    """Median CPU seconds over three interleaved runs of ``scan`` on each input.
+
+    Cyclic GC is paused because a full collection walks every object the test process
+    holds. That cost depends on which tests ran earlier, not on the size of the input.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        scan(small)  # Warm caches.
+        times: tuple[list[float], list[float]] = ([], [])
+        for _ in range(3):
+            for text, bucket in zip((small, large), times, strict=True):
+                start = time.process_time()
+                scan(text)
+                bucket.append(time.process_time() - start)
+        return median(times[0]), median(times[1])
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _sha256(text: str) -> str:
@@ -2523,8 +2550,6 @@ def test_r6_secrets_file_no_path_leak_utf8_and_min_len(tmp_path: Path) -> None:
 
 def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     """Blocker 6: repeated assignments and long URLs run in linear O(N) time without stalls."""
-    import time
-
     from swarmlab.rlvr._secret_guard import detect_credential
 
     # Exact R5 Blocker 6 reproducers that previously stalled ~49s at 64 KiB.
@@ -2543,22 +2568,14 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     # Linear ratio check: 4x input length must stay well below quadratic 16x growth.
     small = "token = a.b, " * 2_000
     large = "token = a.b, " * 8_000
-    t_s0 = time.process_time()
-    _ = detect_credential(small)
-    _ = redact_secrets(small)
-    dt_small = max(time.process_time() - t_s0, 1e-4)
-    t_l0 = time.process_time()
-    _ = detect_credential(large)
-    _ = redact_secrets(large)
-    dt_large = time.process_time() - t_l0
-    assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
+    dt_small, dt_large = _cpu_pair(
+        lambda text: (detect_credential(text), redact_secrets(text)), small, large
+    )
+    assert dt_large < 0.25 and dt_large < 10.0 * dt_small
 
 
 def test_r7_linear_scaling_cli_flags() -> None:
     """R7 Blocker 2: _has_cli_credential scales linearly on all 64 KiB adversarial CLI inputs."""
-    import time
-    from collections.abc import Callable
-
     from swarmlab.rlvr._secret_guard import detect_credential
 
     builders: tuple[tuple[str, Callable[[int], str], bool], ...] = (
@@ -2587,18 +2604,11 @@ def test_r7_linear_scaling_cli_flags() -> None:
         small = fn(k_small)
         large = fn(k_large)
 
-        # Warm each path before comparing CPU times, excluding runner preemption.
-        detect_credential(small)
-        redact_secrets(small)
-        t_s0 = time.process_time()
-        _ = detect_credential(small)
-        _ = redact_secrets(small)
-        dt_small = time.process_time() - t_s0
-
-        t_l0 = time.process_time()
+        dt_small, dt_large = _cpu_pair(
+            lambda text: (detect_credential(text), redact_secrets(text)), small, large
+        )
         det = detect_credential(large)
         red = redact_secrets(large)
-        dt_large = time.process_time() - t_l0
 
         if expect_detect:
             assert det == "cli_flag", f"{name}: expected cli_flag, got {det!r}"
@@ -2612,6 +2622,38 @@ def test_r7_linear_scaling_cli_flags() -> None:
         )
 
     assert time.process_time() - t_all < 3.0
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["curl -u ; ", "curl -u \n", "curl --user ; ", "mysql -p ; ", "redis-cli -a ; "],
+)
+def test_empty_cli_flags_scale_linearly_to_256_kib(unit: str) -> None:
+    """Empty credential flags never return early, so every segment is scanned."""
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    texts = [unit * (kib * 1024 // len(unit)) for kib in (16, 64, 256)]
+    for small, large in pairwise(texts):
+        for scan in (detect_credential, redact_secrets):
+            dt_small, dt_large = _cpu_pair(scan, small, large)
+            assert dt_large < 10.0 * dt_small, (
+                f"{unit!r}: non-linear scaling dt_small={dt_small:.4f}s dt_large={dt_large:.4f}s"
+            )
+    assert detect_credential(texts[-1]) is None
+    # A real credential after 256 KiB of empty flags is still found and redacted.
+    leaky = texts[-1] + "\ncurl -u alice:hunter2hunter2 https://example.com"
+    assert detect_credential(leaky) == "cli_flag"
+    assert redact_secrets(leaky) == "[REDACTED]"
+
+
+def test_cpu_pair_still_exposes_quadratic_growth() -> None:
+    """The noise filtering must not hide a scan that really is quadratic."""
+
+    def quadratic(text: str) -> int:
+        return sum(text.count("b", i) for i in range(len(text)))
+
+    dt_small, dt_large = _cpu_pair(quadratic, "a" * 4_000, "a" * 16_000)
+    assert dt_large > 10.0 * dt_small
 
 
 def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: Path) -> None:
