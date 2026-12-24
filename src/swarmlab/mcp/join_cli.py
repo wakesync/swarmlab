@@ -49,6 +49,7 @@ from pydantic import ValidationError
 from swarmlab.cluster.ed25519 import verify as ed25519_verify
 from swarmlab.contracts import (
     CanonicalizationError,
+    EvidenceLevel,
     SandboxKind,
     Verdict,
     VerificationReceipt,
@@ -86,16 +87,36 @@ _BOARD_SNAPSHOT_VERSION = "arena-snapshot-v1"
 _BOARD_SNAPSHOT_DOMAIN = b"swarmlab:arena-snapshot:v1"
 _BOARD_MAX_ENTRIES = 512
 _BOARD_MAX_SNAPSHOT_TIME = 253402300799
+_BOARD_MAX_STRING_LEN = 4096
 _BOARD_PACK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$", re.ASCII)
 _BOARD_CONTRIBUTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,31}$", re.ASCII)
 _BOARD_PROBLEM_SEGMENT = r"[a-z0-9](?:[a-z0-9_-]|\.[a-z0-9])*"
 _BOARD_PROBLEM_ID_RE = re.compile(
     rf"^{_BOARD_PROBLEM_SEGMENT}(?::{_BOARD_PROBLEM_SEGMENT})*$", re.ASCII
 )
+_BOARD_RESTRICTED_MARKERS: tuple[str, ...] = (
+    "gym",
+    "heldout",
+    "holdout",
+    "nevertrain",
+    "quarantin",
+    "closedmodelnongym",
+    "closedfrontierquarantined",
+    "evalonly",
+    "donottrain",
+)
+_BOARD_RESTRICTED_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))(?i:"
+    + "|".join(r"[^a-z0-9]*".join(word) for word in _BOARD_RESTRICTED_MARKERS)
+    + ")"
+)
 _BOARD_SNAPSHOT_ALLOWED_KEYS = frozenset({"version", "snapshot_time", "entries", "signature_hex"})
 _BOARD_ENTRY_ALLOWED_KEYS = frozenset(
     {"track", "pack_id", "pack_sha256", "lock_sha256", "direction", "contributor", "receipt"}
 )
+_EVIDENCE_LEVEL_BY_NAME: Mapping[str, EvidenceLevel] = {
+    level.name.lower(): level for level in EvidenceLevel
+}
 
 # Exact FlashProve Witness metric keys exempted ONLY directly under receipt.metrics
 # with finite numeric (non-bool) values.
@@ -170,55 +191,78 @@ _FORBIDDEN_JOINED_MARKERS = (
     "quarantin",
 )
 
-# Known held-out task identifiers across SwarmLab's in-repo benchmark packs.
-# Refused fail-closed even without --public-manifest.
+# Known held-out task identifiers across SwarmLab's in-repo benchmark packs,
+# scoped by pack_id so pack-qualified public/train tasks (such as
+# ``cpu-perf-regression-v1:ledger``) are admitted while bare unqualified IDs and
+# held-out pack tasks (such as ``oss-ticket-pack-v1:ledger``) fail closed even
+# without --public-manifest.
+KNOWN_REPO_HELD_OUT_BY_PACK: Mapping[str, frozenset[str]] = {
+    "dafny-repair-mini": frozenset(
+        {
+            "dafny-repair-13-fib-iter",
+            "dafny-repair-14-gcd-euclid",
+            "dafny-repair-15-pow2",
+            "dafny-repair-16-reverse-seq",
+            "dafny-repair-17-all-nonneg",
+            "dafny-repair-18-index-of-min",
+            "dafny-repair-19-bounded-inc",
+            "dafny-repair-20-prefix-sum",
+        }
+    ),
+    "lean4-proof-mini": frozenset(
+        {
+            "lean4-proof-08-list-reverse-involutive",
+            "lean4-proof-09-nat-succ-add",
+            "lean4-proof-10-tree-mirror-size",
+        }
+    ),
+    "kernel_bench": frozenset(
+        {
+            "scaled-dot-attn-tile",
+            "group-query-attn-score",
+            "int8-rowwise-dequant-matmul",
+        }
+    ),
+    "cpu-perf-regression-v1": frozenset(
+        {
+            "nearest",
+            "percentile",
+            "dedup",
+            "intervals",
+        }
+    ),
+    "oss-ticket-pack-v1": frozenset(
+        {
+            "pointer",
+            "ledger",
+            "calendar_run",
+            "window",
+        }
+    ),
+    "algo-opt-pack-v1": frozenset(
+        {
+            "longest_lis",
+            "mst_weight",
+            "dag_longest",
+            "range_rmq",
+            "edit_band",
+            "convex_hull_area",
+            "max_subarray_k",
+            "bipartite_match",
+            "fenwick_dynamic",
+            "bloom_join",
+            "prime_sieve_range",
+            "subseq_match",
+            "range_distinct",
+            "dijkstra_batch",
+            "skyline_contour",
+            "xor_max_pair",
+        }
+    ),
+}
+
 KNOWN_REPO_HELD_OUT_PROBLEM_IDS: frozenset[str] = frozenset(
-    {
-        # problems/dafny-repair-mini (8 held_out tasks)
-        "dafny-repair-13-fib-iter",
-        "dafny-repair-14-gcd-euclid",
-        "dafny-repair-15-pow2",
-        "dafny-repair-16-reverse-seq",
-        "dafny-repair-17-all-nonneg",
-        "dafny-repair-18-index-of-min",
-        "dafny-repair-19-bounded-inc",
-        "dafny-repair-20-prefix-sum",
-        # problems/lean4-proof-mini (3 held_out tasks)
-        "lean4-proof-08-list-reverse-involutive",
-        "lean4-proof-09-nat-succ-add",
-        "lean4-proof-10-tree-mirror-size",
-        # kernel_bench (3 held_out tasks)
-        "scaled-dot-attn-tile",
-        "group-query-attn-score",
-        "int8-rowwise-dequant-matmul",
-        # problems/cpu-perf-regression-v1 (4 held_out tasks)
-        "nearest",
-        "percentile",
-        "dedup",
-        "intervals",
-        # problems/oss-ticket-pack-v1 (4 held_out tasks)
-        "pointer",
-        "ledger",
-        "calendar_run",
-        "window",
-        # problems/algo-opt-pack-v1 (16 held_out tasks)
-        "longest_lis",
-        "mst_weight",
-        "dag_longest",
-        "range_rmq",
-        "edit_band",
-        "convex_hull_area",
-        "max_subarray_k",
-        "bipartite_match",
-        "fenwick_dynamic",
-        "bloom_join",
-        "prime_sieve_range",
-        "subseq_match",
-        "range_distinct",
-        "dijkstra_batch",
-        "skyline_contour",
-        "xor_max_pair",
-    }
+    pid for tids in KNOWN_REPO_HELD_OUT_BY_PACK.values() for pid in tids
 )
 
 
@@ -229,6 +273,10 @@ def _normalize_problem_id_key(problem_id: str) -> str:
 _NORMALIZED_REPO_HELD_OUT_IDS: frozenset[str] = frozenset(
     _normalize_problem_id_key(pid) for pid in KNOWN_REPO_HELD_OUT_PROBLEM_IDS
 )
+_NORMALIZED_REPO_HELD_OUT_BY_PACK: dict[str, frozenset[str]] = {
+    _normalize_problem_id_key(pack_id): frozenset(_normalize_problem_id_key(pid) for pid in tids)
+    for pack_id, tids in KNOWN_REPO_HELD_OUT_BY_PACK.items()
+}
 
 # Exact partition of VerificationReceipt fields by Witness Ed25519 signature scope
 # (see swarmlab.contracts.models.witness_receipt_signing_payload).
@@ -325,6 +373,7 @@ class ArenaStatus:
     snapshot_sha256: str | None = None
     pack_sha256: str | None = None
     signature_verified: bool | None = None
+    min_evidence_level: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
@@ -336,6 +385,8 @@ class ArenaStatus:
         }
         if self.direction is not None:
             out["direction"] = self.direction
+        if self.min_evidence_level is not None:
+            out["min_evidence_level"] = self.min_evidence_level
         if self.pack_id is not None:
             out["pack_id"] = self.pack_id
         if self.pack_sha256 is not None:
@@ -924,6 +975,9 @@ def _normalize_token(text: str) -> str:
 
 
 def _is_forbidden_label(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text)
+    if _BOARD_RESTRICTED_RE.search(normalized) is not None:
+        return True
     tokens = _split_tokens(text)
     if not tokens:
         return False
@@ -934,12 +988,66 @@ def _is_forbidden_label(text: str) -> bool:
     return any(marker in joined for marker in _FORBIDDEN_JOINED_MARKERS)
 
 
-def _is_known_repo_held_out(problem_id: str) -> bool:
+def _assert_board_entry_firewall(
+    value: object,
+    *,
+    context: str,
+    path: tuple[str, ...] = (),
+) -> None:
+    """Apply arena_board_verifier's exact NFKC + _RESTRICTED screen over a board entry."""
+    if len(path) > _MAX_FIREWALL_DEPTH:
+        raise FirewallViolationError(f"{context}: nesting depth exceeds firewall limit")
+    if isinstance(value, str):
+        if len(value) > _BOARD_MAX_STRING_LEN:
+            raise FirewallViolationError(f"{context}: string exceeds board firewall limit")
+        if _BOARD_RESTRICTED_RE.search(unicodedata.normalize("NFKC", value)) is not None:
+            raise FirewallViolationError(f"{context}: refusing restricted marker in {value!r}")
+        return
+    if isinstance(value, Mapping):
+        mapping = cast("Mapping[object, object]", value)
+        empty_pool = path == ("receipt", "metrics") and all(
+            k in mapping and type(mapping[k]) in (int, float) and mapping[k] == 0
+            for k in _ALLOWED_RECEIPT_METRICS_KEYS
+        )
+        for raw_key, child in mapping.items():
+            if not isinstance(raw_key, str):
+                raise FirewallViolationError(f"{context}: non-string JSON key refused")
+            next_path = (*path, raw_key)
+            if not (empty_pool and raw_key in _ALLOWED_RECEIPT_METRICS_KEYS):
+                _assert_board_entry_firewall(
+                    raw_key, context=f"{context}.{raw_key}", path=next_path
+                )
+            _assert_board_entry_firewall(child, context=f"{context}.{raw_key}", path=next_path)
+        return
+    if isinstance(value, list | tuple):
+        seq = cast("list[object] | tuple[object, ...]", value)
+        for idx, child in enumerate(seq):
+            _assert_board_entry_firewall(child, context=f"{context}[{idx}]", path=(*path, "[]"))
+
+
+def _is_known_repo_held_out(problem_id: str, *, pack_id: str | None = None) -> bool:
     cleaned = unicodedata.normalize("NFKC", problem_id).strip().lower()
     if cleaned in KNOWN_REPO_HELD_OUT_PROBLEM_IDS:
         return True
     if _normalize_problem_id_key(cleaned) in _NORMALIZED_REPO_HELD_OUT_IDS:
         return True
+    if ":" in cleaned and "/" not in cleaned:
+        parts = cleaned.split(":")
+        if len(parts) == 2:
+            prefix_key = _normalize_problem_id_key(parts[0])
+            task_key = _normalize_problem_id_key(parts[1])
+            if prefix_key in _NORMALIZED_REPO_HELD_OUT_BY_PACK:
+                if pack_id is not None:
+                    declared_pack_key = _normalize_problem_id_key(pack_id)
+                    if declared_pack_key != prefix_key:
+                        if (
+                            declared_pack_key in _NORMALIZED_REPO_HELD_OUT_BY_PACK
+                            and task_key in _NORMALIZED_REPO_HELD_OUT_BY_PACK[declared_pack_key]
+                        ):
+                            return True
+                        if task_key in _NORMALIZED_REPO_HELD_OUT_IDS:
+                            return True
+                return task_key in _NORMALIZED_REPO_HELD_OUT_BY_PACK[prefix_key]
     for sep in (":", "/"):
         if sep in cleaned:
             tail = cleaned.rsplit(sep, 1)[-1]
@@ -1366,10 +1474,11 @@ def _assert_allowed_problem_id(
     *,
     manifest: PublicArenaManifest | None,
     context: str,
+    pack_id: str | None = None,
 ) -> None:
     if _is_forbidden_label(problem_id):
         raise FirewallViolationError(f"{context}: refusing restricted problem_id {problem_id!r}")
-    if _is_known_repo_held_out(problem_id):
+    if _is_known_repo_held_out(problem_id, pack_id=pack_id):
         raise FirewallViolationError(
             f"{context}: refusing known repo held-out problem_id {problem_id!r}"
         )
@@ -1443,6 +1552,44 @@ class _VerifiedBoardEntry:
     receipt_id: str
 
 
+def _parse_evidence_level(value: object) -> EvidenceLevel:
+    """Parse an EvidenceLevel name or integer code fail-closed."""
+    if type(value) is EvidenceLevel:
+        return value
+    if isinstance(value, bool):
+        raise JoinCliError(
+            "invalid --min-evidence-level: expected one of "
+            "untested, exploratory, limited, replicated, verified_oracle"
+        )
+    if isinstance(value, int):
+        try:
+            return EvidenceLevel(value)
+        except ValueError:
+            raise JoinCliError(
+                f"invalid --min-evidence-level {value!r}: expected 0..4 or one of "
+                "untested, exploratory, limited, replicated, verified_oracle"
+            ) from None
+    if isinstance(value, str):
+        if _has_forbidden_control_char(value):
+            raise JoinCliError("--min-evidence-level contains forbidden control characters")
+        cleaned = value.strip().lower()
+        if cleaned in _EVIDENCE_LEVEL_BY_NAME:
+            return _EVIDENCE_LEVEL_BY_NAME[cleaned]
+        if _ASCII_DIGITS_RE.fullmatch(cleaned) and len(cleaned) <= 2:
+            try:
+                return EvidenceLevel(int(cleaned))
+            except ValueError:
+                pass
+        raise JoinCliError(
+            f"invalid --min-evidence-level {value!r}: expected one of "
+            "untested, exploratory, limited, replicated, verified_oracle"
+        )
+    raise JoinCliError(
+        "invalid --min-evidence-level: expected one of "
+        "untested, exploratory, limited, replicated, verified_oracle"
+    )
+
+
 def _load_signed_board_status(
     obj: Mapping[str, object],
     *,
@@ -1451,6 +1598,7 @@ def _load_signed_board_status(
     board_pubkey_hex: str | None,
     witness_pubkey_hex: str | None,
     pinned_problem: str | None,
+    min_evidence_level: EvidenceLevel = EvidenceLevel.VERIFIED_ORACLE,
 ) -> ArenaStatus:
     """Validate and cryptographically verify an arena-snapshot-v1 board snapshot fail-closed."""
     for raw_key in obj:
@@ -1514,6 +1662,8 @@ def _load_signed_board_status(
         for required_key in _BOARD_ENTRY_ALLOWED_KEYS:
             if required_key not in entry_map:
                 raise JoinCliError(f"{ctx}: missing required field {required_key!r}")
+
+        _assert_board_entry_firewall(entry_map, context=ctx)
 
         if entry_map["track"] != "open_arena":
             raise FirewallViolationError(f"{ctx}: refusing non-public track {entry_map['track']!r}")
@@ -1580,7 +1730,9 @@ def _load_signed_board_status(
         ) as exc:
             raise JoinCliError(f"{ctx}.receipt: invalid VerificationReceipt: {exc}") from None
 
-        _assert_allowed_problem_id(receipt.problem_id, manifest=manifest, context=ctx)
+        _assert_allowed_problem_id(
+            receipt.problem_id, manifest=manifest, context=ctx, pack_id=raw_pack_id
+        )
         if len(receipt.problem_id) > 128 or not _BOARD_PROBLEM_ID_RE.fullmatch(receipt.problem_id):
             raise JoinCliError(f"{ctx}.receipt.problem_id has invalid format")
 
@@ -1593,6 +1745,12 @@ def _load_signed_board_status(
             or receipt.verified_at > captured_at
         ):
             raise JoinCliError(f"{ctx}: ineligible VerificationReceipt for public Arena board")
+
+        if receipt.evidence_level < min_evidence_level:
+            raise JoinCliError(
+                f"{ctx}: receipt evidence_level {receipt.evidence_level.name.lower()!r} "
+                f"is below required minimum {min_evidence_level.name.lower()!r}"
+            )
 
         verification = _verify_receipt_model(
             receipt,
@@ -1658,13 +1816,29 @@ def _load_signed_board_status(
         raise JoinCliError("Arena board snapshot Ed25519 signature verification failed")
     snapshot_sha256 = hashlib.sha256(message).hexdigest()
 
+    # Enforce per-(pack_id, problem_id) metadata consistency across the entire
+    # board BEFORE applying --problem-pin filtering (matching verify_board).
+    hill_metadata: dict[
+        tuple[str, str],
+        tuple[str, str, Literal["minimize", "maximize"]],
+    ] = {}
+    for entry in verified_entries:
+        hill_key = (entry.pack_id, entry.problem_id)
+        entry_meta = (entry.pack_sha256, entry.lock_sha256, entry.direction)
+        existing_meta = hill_metadata.get(hill_key)
+        if existing_meta is None:
+            hill_metadata[hill_key] = entry_meta
+        elif existing_meta != entry_meta:
+            raise JoinCliError(
+                f"conflicting pack metadata across entries for ({entry.pack_id!r}, {entry.problem_id!r})"
+            )
+
     if pinned_problem is not None:
         selected = [entry for entry in verified_entries if entry.problem_id == pinned_problem]
         if not selected:
             raise JoinCliError(f"no snapshot entries match --problem-pin {pinned_problem!r}")
     else:
-        distinct_hills = {(entry.pack_id, entry.problem_id) for entry in verified_entries}
-        if len(distinct_hills) != 1:
+        if len(hill_metadata) != 1:
             raise JoinCliError(
                 "signed arena-snapshot-v1 contains multiple problems; specify --problem-pin"
             )
@@ -1714,6 +1888,7 @@ def _load_signed_board_status(
         snapshot_sha256=snapshot_sha256,
         pack_sha256=first.pack_sha256,
         signature_verified=True,
+        min_evidence_level=min_evidence_level.name.lower(),
     )
 
 
@@ -1725,12 +1900,16 @@ def load_arena_status(
     board_pubkey_hex: str | None = None,
     witness_pubkey_hex: str | None = None,
     problem_pin: str | None = None,
+    min_evidence_level: EvidenceLevel | int | str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = MAX_PAYLOAD_BYTES,
 ) -> ArenaStatus:
     """Load and validate an Arena status document from a local snapshot or read-only URL."""
     if witness_pubkey_hex is not None and board_pubkey_hex is None:
         raise JoinCliError("--witness-pubkey requires --board-pubkey or --board-pubkey-file")
+    parsed_min_evidence = (
+        _parse_evidence_level(min_evidence_level) if min_evidence_level is not None else None
+    )
     pinned_problem = (
         _require_nonempty_printable(problem_pin, "problem_pin") if problem_pin is not None else None
     )
@@ -1754,10 +1933,19 @@ def load_arena_status(
             board_pubkey_hex=board_pubkey_hex,
             witness_pubkey_hex=witness_pubkey_hex,
             pinned_problem=pinned_problem,
+            min_evidence_level=(
+                parsed_min_evidence
+                if parsed_min_evidence is not None
+                else EvidenceLevel.VERIFIED_ORACLE
+            ),
         )
 
     if board_pubkey_hex is not None:
         raise JoinCliError("status payload is unsigned legacy format; cannot verify --board-pubkey")
+    if parsed_min_evidence is not None:
+        raise JoinCliError(
+            "status payload is unsigned legacy format; cannot enforce --min-evidence-level"
+        )
     assert_public_arena_record(
         obj,
         context="status",
@@ -2387,6 +2575,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional expected problem_id pin (required for multi-problem arena-snapshot-v1 boards)",
     )
     status_parser.add_argument(
+        "--min-evidence-level",
+        default=None,
+        help=(
+            "Minimum EvidenceLevel required on signed arena-snapshot-v1 receipts "
+            "(untested, exploratory, limited, replicated, verified_oracle; "
+            "default: verified_oracle)"
+        ),
+    )
+    status_parser.add_argument(
         "--public-manifest",
         type=Path,
         default=None,
@@ -2468,6 +2665,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             board_pubkey_hex=board_key_hex,
             witness_pubkey_hex=witness_key_hex,
             problem_pin=args.problem_pin,
+            min_evidence_level=args.min_evidence_level,
             timeout=args.timeout,
         )
     except JoinCliError as exc:
@@ -2495,6 +2693,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 lines.append(f"snapshot_time: {status.snapshot_time}")
             if status.snapshot_sha256 is not None:
                 lines.append(f"snapshot_sha256: {status.snapshot_sha256}")
+            if status.min_evidence_level is not None:
+                lines.append(f"min_evidence_level: {status.min_evidence_level}")
             if status.signature_verified is not None:
                 lines.append(
                     f"signature_verified: {'true' if status.signature_verified else 'false'}"

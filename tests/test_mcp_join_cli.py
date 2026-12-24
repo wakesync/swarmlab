@@ -7,6 +7,7 @@ import importlib.util
 import json
 import threading
 import time
+import unicodedata
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +40,7 @@ from swarmlab.contracts.models import (
     witness_receipt_signing_payload,
 )
 from swarmlab.mcp import join_cli
+from swarmlab.telemetry import arena_board_verifier
 from swarmlab.telemetry.arena_board_verifier import Pin, verify_board
 from witness_signing import sign_receipt
 
@@ -2791,8 +2793,17 @@ def _make_board_entry(
     security_acceptance: bool = True,
     sandbox_kind: SandboxKind = SandboxKind.OPENSWARM_FIRECRACKER,
     allow_unsandboxed_reason: str | None = None,
+    evidence_level: EvidenceLevel | None = None,
+    pack_sha256: str | None = None,
+    lock_sha256: str | None = None,
 ) -> dict[str, Any]:
-    pack_sha, lock_sha = _pack_digests(pack_id)
+    default_pack_sha, default_lock_sha = (
+        _pack_digests(pack_id)
+        if (REPO_ROOT / "problems" / pack_id / "lock.json").exists()
+        else ("a" * 64, "c" * 64)
+    )
+    pack_sha = pack_sha256 or default_pack_sha
+    lock_sha = lock_sha256 or default_lock_sha
     base_sha = "b" * 40
     resolved_patch = patch_diff or f"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new-{index}\n"
     patch_sha = hashlib.sha256(resolved_patch.encode("utf-8")).hexdigest()
@@ -2819,7 +2830,20 @@ def _make_board_entry(
     attempt = attempt_draft.model_copy(update={"attempt_id": compute_attempt_id(attempt_draft)})
     resolved_metrics = dict(metrics) if metrics is not None else {"speedup": metric_value}
 
-    include_hostile = verdict is Verdict.PASS and security_acceptance
+    resolved_evidence = (
+        evidence_level
+        if evidence_level is not None
+        else (
+            EvidenceLevel.VERIFIED_ORACLE
+            if verdict is Verdict.PASS and security_acceptance
+            else EvidenceLevel.UNTESTED
+        )
+    )
+    include_hostile = (
+        verdict is Verdict.PASS
+        and security_acceptance
+        and resolved_evidence > EvidenceLevel.LIMITED
+    )
     hostile_cmd_sha = hashlib.sha256(b"false").hexdigest()
     hostile_set = hostile_set_digest([hostile_cmd_sha]) if include_hostile else None
     outcome = signed_outcome_for(verdict)
@@ -2883,9 +2907,7 @@ def _make_board_entry(
         verdict=verdict,
         metric_value=metric_value,
         metrics=resolved_metrics,
-        evidence_level=(
-            EvidenceLevel.VERIFIED_ORACLE if include_hostile else EvidenceLevel.UNTESTED
-        ),
+        evidence_level=resolved_evidence,
         sandbox_kind=sandbox_kind,
         security_acceptance=security_acceptance,
         allow_unsandboxed_reason=allow_unsandboxed_reason,
@@ -3051,6 +3073,7 @@ def test_status_signed_board_snapshot_interop_colon_packs_and_verifier_agreement
     assert data["snapshot_version"] == "arena-snapshot-v1"
     assert data["snapshot_time"] == _BOARD_SNAPSHOT_TIME
     assert data["snapshot_sha256"] == expected_sha
+    assert data["min_evidence_level"] == "verified_oracle"
     assert data["signature_verified"] is True
     assert data["source_kind"] == "snapshot"
 
@@ -3074,6 +3097,7 @@ def test_status_signed_board_snapshot_interop_colon_packs_and_verifier_agreement
     assert "snapshot_version: arena-snapshot-v1" in out_txt.out
     assert f"snapshot_time: {_BOARD_SNAPSHOT_TIME}" in out_txt.out
     assert f"snapshot_sha256: {expected_sha}" in out_txt.out
+    assert "min_evidence_level: verified_oracle" in out_txt.out
     assert "signature_verified: true" in out_txt.out
 
 
@@ -3592,8 +3616,588 @@ def test_status_signed_board_snapshot_over_loopback_http_url(
         assert data["hill_id"] == "algo-opt-pack-v1:suffix_match"
         assert data["active_frontier_score"] == 6.125
         assert data["snapshot_sha256"] == expected_sha
+        assert data["min_evidence_level"] == "verified_oracle"
         assert data["signature_verified"] is True
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# PR #257 R2 closures: firewall parity, evidence floor, pack-scoped held-out
+# IDs, and whole-board metadata consistency before --problem-pin
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_restricted_marker_lockstep_parity_with_arena_board_verifier() -> None:
+    """Lockstep parity between join_cli and arena_board_verifier restricted markers."""
+    assert join_cli._BOARD_RESTRICTED_MARKERS == arena_board_verifier._MARKERS
+    assert join_cli._BOARD_RESTRICTED_RE.pattern == arena_board_verifier._RESTRICTED.pattern
+    assert join_cli._BOARD_RESTRICTED_RE.flags == arena_board_verifier._RESTRICTED.flags
+    assert frozenset(arena_board_verifier._COUNTERS) == join_cli._ALLOWED_RECEIPT_METRICS_KEYS
+
+    corpus = (
+        "gymnasium",
+        "heldouts",
+        "closed-model-nongym",
+        "gyms",
+        "g-y-m",
+        "heldoutset",
+        "holdouts",
+        "nevertrained",
+        "evalonlyset",
+        "donottrainset",
+        "closedmodelnongym",
+        "h-eldout",
+        "Closed_Frontier_Quarantined",
+        "myGym",
+        "myHeldOut",
+        "myHoldout",
+        "myNeverTrain",
+        "myClosedModelNonGym",
+        "\uff47\uff59\uff4d\uff4e\uff41\uff53\uff49\uff55\uff4d",
+        "\uff48\uff45\uff4c\uff44\uff4f\uff55\uff54\uff53",
+        "openaigym",
+        "cpu-perf-regression-v1:ledger",
+        "algo-opt-pack-v1:suffix_match",
+        "oss-ticket-pack-v1:query",
+        "Player-1",
+    )
+    for sample in corpus:
+        normalized = unicodedata.normalize("NFKC", sample)
+        assert bool(join_cli._BOARD_RESTRICTED_RE.search(normalized)) is bool(
+            arena_board_verifier._RESTRICTED.search(normalized)
+        ), f"restricted regex diverged on {sample!r}"
+
+
+def test_r2_p1_signed_board_refuses_restricted_markers_prefixes_punctuated_and_metrics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Signed boards refuse every restricted prefix/punctuated marker and non-exempt metric."""
+    restricted_samples = (
+        "gymnasium",
+        "heldouts",
+        "closed-model-nongym",
+        "gyms",
+        "g-y-m",
+        "heldoutset",
+        "holdouts",
+        "nevertrained",
+        "evalonlyset",
+        "donottrainset",
+        "closedmodelnongym",
+        "h-eldout",
+    )
+    for idx, marker in enumerate(restricted_samples, 1):
+        # 1. Restricted contributor handle on validly signed board.
+        e_contrib = _make_board_entry(index=idx, contributor=marker)
+        p_contrib, _ = _sign_board_snapshot(e_contrib)
+        cpath = tmp_path / f"marker_contrib_{idx}.json"
+        cpath.write_bytes(canonical_json_bytes(p_contrib))
+        rc_c = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(cpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data_c = json.loads(capsys.readouterr().out)
+        assert rc_c == 1, f"expected refusal for restricted contributor {marker!r}"
+        assert data_c["ok"] is False
+        assert "restricted" in data_c["error"].lower()
+
+        # 2. Restricted marker inside Witness-signed receipt.run_id.
+        e_run = _make_board_entry(index=100 + idx, run_id=f"run-{marker}")
+        p_run, _ = _sign_board_snapshot(e_run)
+        rpath = tmp_path / f"marker_run_{idx}.json"
+        rpath.write_bytes(canonical_json_bytes(p_run))
+        rc_r = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(rpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data_r = json.loads(capsys.readouterr().out)
+        assert rc_r == 1, f"expected refusal for restricted receipt.run_id {marker!r}"
+        assert data_r["ok"] is False
+        assert "restricted" in data_r["error"].lower()
+
+        # 3. Restricted marker inside pack_id.
+        e_pack = _make_board_entry(index=200 + idx, pack_id=marker)
+        p_pack, _ = _sign_board_snapshot(e_pack)
+        ppath = tmp_path / f"marker_pack_{idx}.json"
+        ppath.write_bytes(canonical_json_bytes(p_pack))
+        rc_p = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(ppath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data_p = json.loads(capsys.readouterr().out)
+        assert rc_p == 1, f"expected refusal for restricted pack_id {marker!r}"
+        assert data_p["ok"] is False
+        assert "restricted" in data_p["error"].lower()
+
+    # 4. Restricted metric {"heldouts": 7.0} refused alone and alongside zero counters.
+    for tag, bad_metrics in (
+        ("heldouts_only", {"heldouts": 7.0}),
+        ("heldouts_with_zero_pair", {"heldout_used": 0, "heldout_pool_size": 0, "heldouts": 7.0}),
+    ):
+        e_metric = _make_board_entry(index=300, metrics=bad_metrics)
+        p_metric, _ = _sign_board_snapshot(e_metric)
+        fpath = tmp_path / f"metric_{tag}.json"
+        fpath.write_bytes(canonical_json_bytes(p_metric))
+        rc_f = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(fpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data_f = json.loads(capsys.readouterr().out)
+        assert rc_f == 1, f"expected refusal for metric case {tag}"
+        assert data_f["ok"] is False
+        assert "restricted" in data_f["error"].lower()
+
+    # 5. Zero-counter exemption applies strictly to ("receipt", "metrics"), never metadata.
+    e_meta_zero = _make_board_entry(index=301)
+    e_meta_zero["receipt"]["metadata"] = {"heldout_used": 0, "heldout_pool_size": 0}
+    p_meta_zero, _ = _sign_board_snapshot(e_meta_zero)
+    mz_path = tmp_path / "metadata_zero_counters.json"
+    mz_path.write_bytes(canonical_json_bytes(p_meta_zero))
+    rc_mz = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(mz_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    mz_data = json.loads(capsys.readouterr().out)
+    assert rc_mz == 1
+    assert mz_data["ok"] is False
+    assert "restricted" in mz_data["error"].lower()
+
+
+def test_r2_p2_1_signed_board_evidence_level_floor_and_cli_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Signed boards enforce VERIFIED_ORACLE by default and honor --min-evidence-level."""
+    e_untested = _make_board_entry(
+        index=1,
+        pack_id="algo-opt-pack-v1",
+        problem_id="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=4.5,
+        evidence_level=EvidenceLevel.UNTESTED,
+    )
+    p_untested, expected_sha = _sign_board_snapshot(e_untested)
+    untested_path = tmp_path / "untested_board.json"
+    untested_path.write_bytes(canonical_json_bytes(p_untested))
+
+    # 1. Default floor (verified_oracle) refuses UNTESTED signed receipts.
+    rc_default = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(untested_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    default_data = json.loads(capsys.readouterr().out)
+    assert rc_default == 1
+    assert default_data["ok"] is False
+    assert "evidence_level" in default_data["error"]
+
+    # 2. Explicit --min-evidence-level untested admits UNTESTED and reports floor.
+    rc_opt_in = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(untested_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--min-evidence-level",
+            "untested",
+            "--json",
+        ]
+    )
+    opt_in_data = json.loads(capsys.readouterr().out)
+    assert rc_opt_in == 0
+    assert opt_in_data["ok"] is True
+    assert opt_in_data["active_frontier_score"] == 4.5
+    assert opt_in_data["min_evidence_level"] == "untested"
+    assert opt_in_data["snapshot_sha256"] == expected_sha
+    assert opt_in_data["signature_verified"] is True
+
+    # Human text mode also prints min_evidence_level.
+    rc_txt = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(untested_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--min-evidence-level",
+            "untested",
+        ]
+    )
+    txt_out = capsys.readouterr()
+    assert rc_txt == 0
+    assert "min_evidence_level: untested" in txt_out.out
+
+    # 3. Whole-board enforcement: UNTESTED on an UNSELECTED problem refuses the whole board.
+    e_oracle = _make_board_entry(
+        index=2,
+        pack_id="algo-opt-pack-v1",
+        problem_id="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=5.0,
+        evidence_level=EvidenceLevel.VERIFIED_ORACLE,
+    )
+    e_unselected_untested = _make_board_entry(
+        index=3,
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:postings",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=2.0,
+        evidence_level=EvidenceLevel.UNTESTED,
+    )
+    p_mixed, _ = _sign_board_snapshot(e_oracle, e_unselected_untested)
+    mixed_path = tmp_path / "mixed_evidence_board.json"
+    mixed_path.write_bytes(canonical_json_bytes(p_mixed))
+
+    rc_mixed_default = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(mixed_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            "algo-opt-pack-v1:suffix_match",
+            "--json",
+        ]
+    )
+    assert rc_mixed_default == 1
+    assert "evidence_level" in json.loads(capsys.readouterr().out)["error"]
+
+    rc_mixed_untested = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(mixed_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            "algo-opt-pack-v1:suffix_match",
+            "--min-evidence-level",
+            "untested",
+            "--json",
+        ]
+    )
+    mixed_ok = json.loads(capsys.readouterr().out)
+    assert rc_mixed_untested == 0
+    assert mixed_ok["ok"] is True
+    assert mixed_ok["min_evidence_level"] == "untested"
+
+    # 4. Invalid --min-evidence-level values fail closed cleanly.
+    for bad_level in ("bogus", "99", "-1", "", "\x1b[31muntested"):
+        rc_bad = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(untested_path),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--min-evidence-level",
+                bad_level,
+                "--json",
+            ]
+        )
+        bad_out = capsys.readouterr().out
+        assert rc_bad == 1, f"expected refusal for invalid --min-evidence-level {bad_level!r}"
+        assert "\x1b" not in bad_out
+        assert json.loads(bad_out)["ok"] is False
+
+    # 5. --min-evidence-level on unsigned legacy status fails closed.
+    legacy_snap = tmp_path / "legacy_for_floor.json"
+    legacy_snap.write_text(json.dumps(_status_payload()), encoding="utf-8")
+    rc_legacy = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(legacy_snap),
+            "--min-evidence-level",
+            "verified_oracle",
+            "--json",
+        ]
+    )
+    assert rc_legacy == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_r2_p2_2_pack_scoped_held_out_ids_and_three_pack_manifest_sweep(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pack-scoped held-out blocking admits cpu-perf-regression-v1:ledger and blocks held-outs."""
+    # 1. cpu-perf-regression-v1:ledger is a real public/train task and must be admitted.
+    e_cpu_ledger = _make_board_entry(
+        index=1,
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:ledger",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=2.75,
+    )
+    p_cpu_ledger, expected_sha = _sign_board_snapshot(e_cpu_ledger)
+    raw_cpu_ledger = canonical_json_bytes(p_cpu_ledger)
+
+    pack_sha, lock_sha = _pack_digests("cpu-perf-regression-v1")
+    pin = Pin(
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:ledger",
+        pack_sha256=pack_sha,
+        lock_sha256=lock_sha,
+        direction=MetricDirection.MAXIMIZE,
+    )
+    verified = json.loads(
+        verify_board(
+            raw_cpu_ledger,
+            trusted_keys=(WITNESS_KEY.public_key,),
+            pins=(pin,),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+        )
+    )
+    assert verified["snapshot_sha256"] == expected_sha
+
+    cpu_snap = tmp_path / "cpu_ledger_board.json"
+    cpu_snap.write_bytes(raw_cpu_ledger)
+    rc_cpu = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(cpu_snap),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    cpu_data = json.loads(capsys.readouterr().out)
+    assert rc_cpu == 0
+    assert cpu_data["ok"] is True
+    assert cpu_data["hill_id"] == "cpu-perf-regression-v1:ledger"
+    assert cpu_data["snapshot_sha256"] == expected_sha
+
+    # 2. oss-ticket-pack-v1:ledger, bare ledger, unknown-pack:ledger, and pack-mismatch fail closed.
+    for tag, pack_id, bad_pid in (
+        ("oss_ledger", "oss-ticket-pack-v1", "oss-ticket-pack-v1:ledger"),
+        ("bare_ledger_under_cpu", "cpu-perf-regression-v1", "ledger"),
+        ("unknown_pack_ledger", "cpu-perf-regression-v1", "unknown-pack:ledger"),
+        ("mismatched_oss_pack_cpu_pid", "oss-ticket-pack-v1", "cpu-perf-regression-v1:ledger"),
+    ):
+        e_bad = _make_board_entry(
+            index=10,
+            pack_id=pack_id,
+            problem_id=bad_pid,
+            direction=MetricDirection.MAXIMIZE,
+            metric_value=2.0,
+        )
+        p_bad, _ = _sign_board_snapshot(e_bad)
+        bpath = tmp_path / f"bad_{tag}.json"
+        bpath.write_bytes(canonical_json_bytes(p_bad))
+        rc_b = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(bpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        assert rc_b == 1, f"expected held-out refusal for {tag}"
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Bare unqualified ledger also fails closed on legacy status and public manifests.
+    assert join_cli._is_known_repo_held_out("ledger") is True
+    assert join_cli._is_known_repo_held_out("oss-ticket-pack-v1:ledger") is True
+    assert join_cli._is_known_repo_held_out("cpu-perf-regression-v1:ledger") is False
+
+    # 3. Full sweep across ALL real public/train vs held-out tasks in the 3 colon packs.
+    train_ids: list[tuple[str, str]] = []
+    held_out_ids: list[tuple[str, str]] = []
+
+    for pack_id in ("algo-opt-pack-v1", "cpu-perf-regression-v1"):
+        manifest_obj = json.loads(
+            (REPO_ROOT / "problems" / pack_id / "manifest.json").read_text(encoding="utf-8")
+        )
+        for task in manifest_obj["tasks"]:
+            canonical = f"{pack_id}:{task['task_id']}"
+            if task["split"] == "held_out" or task.get("never_train") is True:
+                held_out_ids.append((pack_id, canonical))
+            else:
+                train_ids.append((pack_id, canonical))
+
+    oss_dir = REPO_ROOT / "problems" / "oss-ticket-pack-v1"
+    for ticket_file in sorted(oss_dir.glob("*/ticket.json")):
+        ticket_obj = json.loads(ticket_file.read_text(encoding="utf-8"))
+        canonical = f"oss-ticket-pack-v1:{ticket_obj['ticket_id']}"
+        if ticket_obj["split"] == "held_out" or ticket_obj.get("never_train") is True:
+            held_out_ids.append(("oss-ticket-pack-v1", canonical))
+        else:
+            train_ids.append(("oss-ticket-pack-v1", canonical))
+
+    # Sanity check counts from the real repo manifests.
+    assert len(train_ids) == 32
+    assert len(held_out_ids) == 24
+
+    for pack_id, canonical in train_ids:
+        assert not join_cli._is_forbidden_label(canonical), (
+            f"public/train task falsely blocked by forbidden label: {canonical}"
+        )
+        assert not join_cli._is_known_repo_held_out(canonical, pack_id=pack_id), (
+            f"public/train task falsely blocked as held-out: {canonical}"
+        )
+        join_cli._assert_allowed_problem_id(
+            canonical, manifest=None, context="sweep", pack_id=pack_id
+        )
+
+    for pack_id, canonical in held_out_ids:
+        assert join_cli._is_known_repo_held_out(canonical, pack_id=pack_id), (
+            f"held-out task missed by pack-scoped check: {canonical}"
+        )
+        with pytest.raises(join_cli.FirewallViolationError):
+            join_cli._assert_allowed_problem_id(
+                canonical, manifest=None, context="sweep", pack_id=pack_id
+            )
+
+
+def test_r2_p2_3_signed_board_whole_board_metadata_consistency_before_problem_pin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Conflicting metadata on an UNSELECTED problem refuses the entire signed board."""
+    e_selected = _make_board_entry(
+        index=1,
+        pack_id="algo-opt-pack-v1",
+        problem_id="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=5.25,
+    )
+    e_unselected_base = _make_board_entry(
+        index=2,
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:postings",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=2.75,
+    )
+    cpu_pack_sha, cpu_lock_sha = _pack_digests("cpu-perf-regression-v1")
+    alt_sha = "f" * 64
+    assert alt_sha not in (cpu_pack_sha, cpu_lock_sha)
+
+    conflict_cases = (
+        (
+            "direction",
+            _make_board_entry(
+                index=3,
+                pack_id="cpu-perf-regression-v1",
+                problem_id="cpu-perf-regression-v1:postings",
+                direction=MetricDirection.MINIMIZE,
+                contributor="Player-2",
+                metric_value=1.5,
+            ),
+        ),
+        (
+            "pack_sha256",
+            _make_board_entry(
+                index=4,
+                pack_id="cpu-perf-regression-v1",
+                problem_id="cpu-perf-regression-v1:postings",
+                direction=MetricDirection.MAXIMIZE,
+                contributor="Player-2",
+                metric_value=1.5,
+                pack_sha256=alt_sha,
+            ),
+        ),
+        (
+            "lock_sha256",
+            _make_board_entry(
+                index=5,
+                pack_id="cpu-perf-regression-v1",
+                problem_id="cpu-perf-regression-v1:postings",
+                direction=MetricDirection.MAXIMIZE,
+                contributor="Player-2",
+                metric_value=1.5,
+                lock_sha256=alt_sha,
+            ),
+        ),
+    )
+
+    algo_pack_sha, algo_lock_sha = _pack_digests("algo-opt-pack-v1")
+    pins = (
+        Pin(
+            pack_id="algo-opt-pack-v1",
+            problem_id="algo-opt-pack-v1:suffix_match",
+            pack_sha256=algo_pack_sha,
+            lock_sha256=algo_lock_sha,
+            direction=MetricDirection.MAXIMIZE,
+        ),
+        Pin(
+            pack_id="cpu-perf-regression-v1",
+            problem_id="cpu-perf-regression-v1:postings",
+            pack_sha256=cpu_pack_sha,
+            lock_sha256=cpu_lock_sha,
+            direction=MetricDirection.MAXIMIZE,
+        ),
+    )
+
+    for label, e_conflict in conflict_cases:
+        payload, _ = _sign_board_snapshot(e_selected, e_unselected_base, e_conflict)
+        raw = canonical_json_bytes(payload)
+
+        # verify_board refuses the board.
+        with pytest.raises(arena_board_verifier.Refused):
+            verify_board(
+                raw,
+                trusted_keys=(WITNESS_KEY.public_key,),
+                pins=pins,
+                evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            )
+
+        # join_cli status MUST ALSO refuse even when --problem-pin selects the clean problem.
+        cpath = tmp_path / f"conflict_unselected_{label}.json"
+        cpath.write_bytes(raw)
+        rc = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(cpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--problem-pin",
+                "algo-opt-pack-v1:suffix_match",
+                "--json",
+            ]
+        )
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1, f"expected refusal for unselected conflict {label}"
+        assert data["ok"] is False
+        assert "conflicting pack metadata" in data["error"]
