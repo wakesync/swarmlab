@@ -133,6 +133,7 @@ from swarmlab.contracts.models import (
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
 )
+from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.contracts.witness_output import observe_verifier_output, parse_stdout_metrics
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
@@ -1990,68 +1991,20 @@ _ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
 _QUARANTINE = "closed_frontier_quarantined"
 
 
-_CLOSED_MODEL = re.compile(
-    r"claude|anthropic/|gpt-(?!oss)|gpt[45_]|o[1345]|openai/(?!gpt-oss)|gemini|google/|"
-    r"grok|x-?ai/|sonnet|opus|haiku|fable|astra|codex-mini|text-davinci",
-    re.IGNORECASE,
-)
-_ESCALATION_CLOSED_RE = re.compile(
-    r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|"
-    r"(?<!olm)o[1-9]|openai|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
-    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock|"
-    r"(?<![a-z0-9])(?:max|plus|turbo|closed|proprietary|enterprise|commercial|api|ultra)(?![a-z0-9])",
-    re.IGNORECASE,
-)
-_ESCALATION_OPEN_RE = re.compile(
-    r"gpt-oss-\d+b|qwen|qwen(?:2\.5|3|3\.5|3\.6|4)"
-    r"(?:-(?:coder|math|vl|instruct|thinking|a\d+b|\d+(?:\.\d+)?b|fp8|awq|abliterated|preview))*|"
-    r"deepseek-(?:r1|v[34](?:\.\d+)?|coder)(?:-(?:flash|lite|distill|zero|instruct|abliterated|\d+b))*|"
-    r"llama-(?:3(?:\.\d)?|4)(?:-(?:maverick|scout|instruct|chat|\d+b))*|"
-    r"glm-[45](?:\.\d+)?(?:-(?:air|flash|abliterated|\d+b))*|"
-    r"kimi-k[23](?:\.\d+)?(?:-(?:instruct|thinking|abliterated))?|"
-    r"gemma-[23](?:-\d+b(?:-it)?)?|phi-[34](?:-(?:mini|medium|small|reasoning))?|"
-    r"olmo-[23](?:-\d+b)?|starcoder2-\d+b|devstral(?:-\d+b)?|mixtral-8x(?:7|22)b|"
-    r"mistral-7b(?:-instruct)?(?:-v0\.[123])?",
-    re.ASCII,
-)
-_ESCALATION_HOST_PREFIX = re.compile(r"^(?:together|fireworks|vllm|sglang|ollama|local)/")
-_ESCALATION_ORG_PREFIX = re.compile(
-    r"^(?:(?:qwen|meta-llama|deepseek-ai|deepseek|zai-org|moonshotai|mistralai|allenai|"
-    r"bigcode|microsoft)/|openai/(?=gpt-oss-)|google/(?=gemma-))"
-)
-
-
 def escalation_rights_lane(model_name: str) -> Literal["open", "closed", "unknown"]:
     """Classify a model identifier for fail-closed escalation rights-lane checks."""
-    normalized = _ESCALATION_ORG_PREFIX.sub(
-        "", _ESCALATION_HOST_PREFIX.sub("", model_name.strip().lower())
-    )
-    if not normalized:
-        return "unknown"
-    if _ESCALATION_CLOSED_RE.search(normalized):
+    if is_closed_model(model_name):
         return "closed"
-    stem = re.sub(r"[:@][a-z0-9._-]+$", "", normalized)
-    if _ESCALATION_OPEN_RE.fullmatch(stem):
-        return "open"
-    return "unknown"
+    return "open" if open_identity(model_name) is not None else "unknown"
 
 
 def _is_verified_open_turn(turn: Mapping[str, str]) -> bool:
-    """True only when a turn's provenance proves a verified open-weight model."""
-    if turn.get("rights_class") != "open_weight_oss":
-        return False
-    served = turn.get("served_model", "")
-    provider = turn.get("provider_model", "")
-    if not served or not provider:
-        return False
-    for value in (served, provider):
-        if (
-            not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", value)
-            or value.lower().startswith("sk-")
-            or _CLOSED_MODEL.search(value) is not None
-        ):
-            return False
-    return escalation_rights_lane(served) == "open" and escalation_rights_lane(provider) == "open"
+    """Require both provenance fields to identify the same open checkpoint."""
+    return (
+        turn.get("rights_class") == "open_weight_oss"
+        and (served := open_identity(turn.get("served_model"))) is not None
+        and served == open_identity(turn.get("provider_model"))
+    )
 
 
 def validate_escalation_rights_lane(primary_model: str, escalation_model: str) -> None:
@@ -2092,7 +2045,7 @@ def _router_fields(
     rights = result.get("rights_class")
     if rights == "open_weight_oss":
         models = (result.get("served_model", ""), result.get("provider_model", ""))
-        if any(_CLOSED_MODEL.search(model) for model in models):
+        if any(is_closed_model(model) for model in models):
             result["rights_class"] = _QUARANTINE
         elif fields.get("provider_model_verified", True) is not True or any(
             model.lower() in ("", "unknown") for model in models

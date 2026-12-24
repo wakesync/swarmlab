@@ -7,7 +7,129 @@ import pytest
 
 from swarmlab.contracts.hashing import compute_receipt_id, sha256_text
 from swarmlab.contracts.models import VerificationReceipt
+from swarmlab.contracts.open_weight import open_identity
+from swarmlab.harness import live_agent
 from swarmlab.rlvr import distill as d
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        *(
+            (name, True)
+            for name in (
+                "Qwen/Qwen3-235B-A22B-Instruct-2507",
+                "Qwen/Qwen2.5-7B-Instruct",
+                "qwen/qwen3-coder:free",
+                "qwen/qwen4-35b:Q4_K_M",
+                "deepseek/deepseek-chat-v3.1",
+                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                "deepseek/deepseek-v4.1-flash",
+                "zai-org/GLM-5.3-FP8",
+                "THUDM/glm-4-9b-chat",
+                "z-ai/glm-5",
+                "openai/gpt-oss-120b",
+                "meta-llama/Llama-3.3-70B-Instruct",
+                "moonshotai/Kimi-K2-Instruct",
+            )
+        ),
+        *(
+            (name, False)
+            for name in (
+                "claude-qwen3",
+                "opus-5",
+                "sonnet-5",
+                "haiku-5",
+                "fable-5",
+                "gpt-4o",
+                "gpt-5",
+                "gpt-6-llama",
+                "o1",
+                "o3-mini",
+                "o4",
+                "gemini-4",
+                "grok-4",
+                "openai/gpt-6-qwen",
+                "openai/gpt-6-astra-qwen",
+                "mystery-custom-model",
+                "evil/qwen3-235b",
+                "vendor/model:free",
+                "oss/model",
+                "qwen/llama-4",
+                "qwen3:claude",
+                "qwen3-mystery:free",
+                "glm-5:unknown",
+                "",
+                " ",
+                " qwen3",
+                "qwen3\n",
+                "qwen3\x00",
+                "qwen\t3",
+            )
+        ),
+    ],
+)
+def test_live_and_distill_open_checkpoint_parity(model: str, expected: bool) -> None:
+    for other in (model, "llama-3"):
+        turn = dict(rights_class="open_weight_oss", served_model=model, provider_model=other)
+        row = dict(turn, provider_model_verified=True)
+        green = d.classify_data_rights(row) == d.DataRightsLane.GREEN
+        assert live_agent._is_verified_open_turn(turn) == green == (expected and other == model)
+
+
+@pytest.mark.parametrize(
+    "model", ["google/gemma-3-27b-it", "qwen/qwen3-max", "mistral-large", "agy/neon", "gpt6"]
+)
+def test_router_fields_shared_policy(model: str) -> None:
+    turn = dict(rights_class="open_weight_oss", served_model=model, provider_model=model)
+    fields = live_agent._router_fields(turn, [], [])
+    if model == "google/gemma-3-27b-it":
+        assert fields == turn
+        assert live_agent._is_verified_open_turn(fields)
+    else:
+        assert fields["rights_class"] == "closed_frontier_quarantined"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "together/zai-org/glm-5:unknown",
+        "fireworks/qwen/qwen3:custom-unverified",
+        "together/qwen3-235b:mystery",
+    ],
+)
+def test_cloud_rejects_opaque_tags(model: str) -> None:
+    assert open_identity(model) is None
+
+
+@pytest.mark.parametrize(
+    ("served", "provider"),
+    [
+        ("ollama/qwen3:8b", "ollama/qwen3:235b"),
+        ("ollama/llama-3.3:70b", "ollama/llama-3.3:8b"),
+        ("local/qwen3:8b", "local/qwen3:235b"),
+        ("local/qwen3:custom-finetune", "qwen/qwen3"),
+    ],
+)
+def test_local_checkpoint_mismatch(served: str, provider: str) -> None:
+    assert open_identity(served) != open_identity(provider)
+    turn = dict(rights_class="open_weight_oss", served_model=served, provider_model=provider)
+    assert not live_agent._is_verified_open_turn(turn)
+    assert (
+        d.classify_data_rights(dict(turn, provider_model_verified=True)) != d.DataRightsLane.GREEN
+    )
+
+
+def test_live_and_distill_ignore_only_routing_and_quantization_labels() -> None:
+    turn = dict(
+        rights_class="open_weight_oss",
+        served_model="glm-5.3",
+        provider_model="zai-org/GLM-5.3-FP8:free",
+    )
+    assert live_agent._is_verified_open_turn(turn)
+    assert (
+        d.classify_data_rights(dict(turn, provider_model_verified=True)) == d.DataRightsLane.GREEN
+    )
 
 
 def example(name: str) -> d.Row:
@@ -246,7 +368,7 @@ def test_provenance() -> None:
         d.classify_data_rights(
             dict(row, served_model="vllm/Qwen4@abc", provider_model="local/qwen4:tag")
         )
-        == "green"
+        == "amber"
     )
 
 

@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from swarmlab.contracts.ledger import receipt_id_matches_content
 from swarmlab.contracts.models import SandboxKind, Verdict, VerificationReceipt
+from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.harness._secret_guard import detect_in_object
 
 Row = dict[str, Any]
@@ -21,47 +22,6 @@ class DataRightsLane(StrEnum):
     GREEN = "green"
     AMBER = "amber"
     RED = "red"
-
-
-_CLOSED = re.compile(
-    r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|(?<!olm)o[1-9]|"
-    r"openai|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
-    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock|"
-    r"(?<![a-z0-9])(?:max|plus|turbo|closed|proprietary|enterprise|commercial|api|ultra)(?![a-z0-9])",
-    re.I,
-)
-_OPEN = re.compile(
-    r"gpt-oss-\d+b|qwen|qwen(?:2\.5|3|3\.5|3\.6|4)"
-    r"(?:-(?:coder|math|vl|instruct|thinking|a\d+b|\d+(?:\.\d+)?b|fp8|awq|abliterated|preview))*|"
-    r"deepseek-(?:r1|v[34](?:\.\d+)?|coder)(?:-(?:flash|lite|distill|zero|instruct|abliterated|\d+b))*|"
-    r"llama-(?:3(?:\.\d)?|4)(?:-(?:maverick|scout|instruct|chat|\d+b))*|"
-    r"glm-[45](?:\.\d+)?(?:-(?:air|flash|abliterated|\d+b))*|"
-    r"kimi-k[23](?:\.\d+)?(?:-(?:instruct|thinking|abliterated))?|"
-    r"gemma-[23](?:-\d+b(?:-it)?)?|phi-[34](?:-(?:mini|medium|small|reasoning))?|"
-    r"olmo-[23](?:-\d+b)?|starcoder2-\d+b|devstral(?:-\d+b)?|mixtral-8x(?:7|22)b|"
-    r"mistral-7b(?:-instruct)?(?:-v0\.[123])?",
-    re.ASCII,
-)
-_PREFIX = re.compile(r"^(?:together|fireworks|vllm|sglang|ollama|local)/")
-_ORG = re.compile(
-    r"^(?:(?:qwen|meta-llama|deepseek-ai|zai-org|moonshotai|mistralai|allenai|bigcode|microsoft)/"
-    r"|openai/(?=gpt-oss-)|google/(?=gemma-))"
-)
-
-
-def _normalize(value: object) -> str:
-    return _ORG.sub("", _PREFIX.sub("", str(value).strip().lower()))
-
-
-def _open_identity(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    model = _normalize(value)
-    if _CLOSED.search(model):
-        return None
-    # Deployment tags are not checkpoint names.
-    model = re.sub(r"[:@][a-z0-9._-]+$", "", model)
-    return model if _OPEN.fullmatch(model) else None
 
 
 def _concrete(x: object) -> bool:
@@ -135,12 +95,12 @@ def classify_data_rights(row: Row) -> DataRightsLane:
     for part in parts:
         messages = part.get("messages")
         if isinstance(messages, list) and any(
-            isinstance(msg, dict) and _CLOSED.search(_normalize(cast(Row, msg).get("model", "")))
+            isinstance(msg, dict) and is_closed_model(cast(Row, msg).get("model", ""))
             for msg in cast(list[object], messages)
         ):
             return DataRightsLane.RED
         if part.get("rights_class") == "closed_frontier_quarantined" or any(
-            _CLOSED.search(_normalize(part.get(k, "")))
+            is_closed_model(part.get(k, ""))
             for k in (
                 "served_model",
                 "provider_model",
@@ -159,8 +119,8 @@ def classify_data_rights(row: Row) -> DataRightsLane:
     if (
         data.get("rights_class") == "open_weight_oss"
         and data.get("provider_model_verified") is True
-        and (served := _open_identity(data.get("served_model"))) is not None
-        and served == _open_identity(data.get("provider_model"))
+        and (served := open_identity(data.get("served_model"))) is not None
+        and served == open_identity(data.get("provider_model"))
     ):
         return DataRightsLane.GREEN
     return DataRightsLane.AMBER
@@ -723,7 +683,7 @@ def _rights_gaps(row: Row) -> list[tuple[str, str]]:
         gaps.append(("rights_class", "expected open_weight_oss"))
     if data.get(_VERIFIED) is not True:
         gaps.append((_VERIFIED, "no router attestation, run enrich-provenance"))
-    served, provider = (_open_identity(data.get(k)) for k in ("served_model", "provider_model"))
+    served, provider = (open_identity(data.get(k)) for k in ("served_model", "provider_model"))
     if served is None:
         gaps.append(("served_model", "missing or not a known open checkpoint"))
     if provider is None or (served is not None and served != provider):
@@ -844,7 +804,7 @@ def build_ablation(
     All row problems are reported together in one ``AblationInputError``. See
     ``validate_splits`` for the leakage rule and ``_check_arm_overlap`` for arms.
     """
-    if not _open_identity(student):
+    if not open_identity(student):
         raise ValueError("invalid student")
     index = _index_events(read_rows(events))
     inputs: dict[str, list[Row]] = {}
