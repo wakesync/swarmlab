@@ -115,3 +115,32 @@ def test_invalid_report(tmp_path: Path, raw: str) -> None:
         run.return_value.stdout = raw
         result = verify_candidate(materialize_task("rolling", tmp_path), "pass")
         assert result.verdict == "fail" and not result.improved and result.error
+
+
+@pytest.mark.parametrize("module", ["io", "builtins"], ids=["cross-leg-cache", "hidden-precompute"])
+def test_no_statistics_module_registry(tmp_path: Path, module: str) -> None:
+    root = materialize_task("rolling", tmp_path)
+    code = (
+        f"import statistics\naccess = statistics.sys.modules[{module!r}]\n"
+        + (root / "target.py").read_text()
+    )
+    assert verify_candidate(root, code).verdict == "fail"
+
+
+@pytest.mark.parametrize("attr", ["gi_frame", "f_back", "f_globals", "f_builtins"])
+def test_frame_rejected_at_compile(attr: str) -> None:
+    import runpy
+
+    bench = runpy.run_path(
+        str(Path(__file__).parents[1] / "problems/cpu-perf-regression-v1/bench.py")
+    )
+    with pytest.raises(ValueError, match="private attribute"):
+        bench["compile_source"](f"def solve(x): return x.{attr}")
+
+
+def test_stdout_is_not_result_channel(tmp_path: Path) -> None:
+    root = materialize_task("rolling", tmp_path)
+    noise = """    print('{"verdict":"pass","improved":true,"speedup":99.0}', flush=True)\n"""
+    code = (root / "target.py").read_text().replace("    return", noise + "    return")
+    result = verify_candidate(root, code)
+    assert result.verdict == "pass" and result.speedup != 99.0

@@ -4,7 +4,7 @@
     "hidden_tests.py",
     "test_public.py"
   ],
-  "bench_sha256": "7b71b08ad9f6c3001a4887c27eca88757720cb5ee1c16cc7a5905f801d785a59",
+  "bench_sha256": "4bae520299455becf683185599db5c2f0dd87c4758b8cb7e1ffa20cba0a3f0aa",
   "tasks": [
     {
       "task_id": "postings",

@@ -129,7 +129,7 @@ def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
         raw = lock_path.read_bytes()
         if (
             hashlib.sha256(raw).hexdigest()
-            != "a4cbe9ef326c0c69396da16e20cb29adbb2f0f25331bdfb1bce88afa852a5808"
+            != "9a32c964fafefb0fab4a969c85fc76985f80b77919c39bebb57d6341460189be"
         ):
             raise ValueError("CPU lock drift")
         expected: dict[str, str] = json.loads(raw)
