@@ -44,6 +44,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -60,8 +62,11 @@ DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 14_640.0
 MAX_SUBPROCESS_TIMEOUT_SECONDS = 86_400.0
 DEFAULT_BAKED_REPO = Path("/srv/commit-benchmark")
 DEFAULT_STAGE_ROOT = Path("/srv/commit-benchmark-stage")
-FORBIDDEN_STAGE_PREFIXES = (Path("/tmp"), Path("/var/tmp"), Path("/home"))
+FORBIDDEN_STAGE_PREFIXES = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"), Path("/home"))
 MAX_INTERP_DEPTH = 64
+_SPECULATIVE_JOIN_OVERLAP_CHARS = 512
+_SPECULATIVE_MIN_BUDGET = 1_000_000
+_SPECULATIVE_BUDGET_FACTOR = 8
 
 ALLOWED_CHILD_ENV_KEYS = frozenset(
     {
@@ -215,6 +220,10 @@ class VerificationError(ValueError):
     """Fail-closed validation error."""
 
 
+class _SpeculativeBudgetError(VerificationError):
+    """Raised when speculative ambiguous-string scanning exceeds its linear budget."""
+
+
 class _TerminatedBySignal(BaseException):
     """Raised on SIGTERM so cleanup runs and child process groups are terminated."""
 
@@ -283,51 +292,168 @@ def _read_regular_file(path: Path, *, root: Path, label: str, max_bytes: int) ->
 
 
 def _is_lean_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch in ("_", "'")
+    return ch.isalnum() or ch in ("_", "'", "?")
 
 
-def _lex_lean(source: str, *, strip_strings: bool) -> str:
+def _append_join_overlap(
+    out: list[str],
+    target: tuple[list[str], int],
+    spend: Callable[[int], None],
+) -> None:
+    """Append a bounded already-lexed tail when a speculative branch rejoins a visited offset."""
+    owner_out, owner_idx = target
+    non_ws = 0
+    for chunk in owner_out[owner_idx:]:
+        if non_ws >= _SPECULATIVE_JOIN_OVERLAP_CHARS:
+            break
+        if not chunk:
+            continue
+        if chunk.isspace():
+            spend(1)
+            out.append("\n" if "\n" in chunk else " ")
+            continue
+        taken_chars = len(chunk)
+        for idx, ch in enumerate(chunk):
+            if not ch.isspace():
+                non_ws += 1
+                if non_ws >= _SPECULATIVE_JOIN_OVERLAP_CHARS:
+                    taken_chars = idx + 1
+                    break
+        piece = chunk[:taken_chars]
+        spend(max(1, len(piece)))
+        out.append(piece)
+
+
+def _lex_lean_core(
+    source: str,
+    *,
+    strip_strings: bool,
+    interpolate_plain_strings: bool = False,
+    record_brace_strings: list[int] | None = None,
+    record_known_interps: list[int] | None = None,
+    visited_top: dict[int, tuple[list[str], int]] | None = None,
+    budget: list[int] | None = None,
+    start_pos: int = 0,
+    single_interp_quote_pos: int | None = None,
+    partial_out: list[str] | None = None,
+) -> tuple[list[str], int]:
     """Lex Lean 4 comments, char literals, strings, raw strings, and interpolated strings.
 
     When ``strip_strings=True``, comments, character literals, and string literal
     text are blanked (preserving newlines), while expressions inside ``{...}``
-    interpolations of ``s!"..."`` / ``m!"..."`` are recursively lexed and kept
-    so cheats inside interpolations are always scanned.
+    interpolations of ``s!"..."`` / ``m!"..."`` / ``f!"..."`` (and, in
+    speculative mode, plain or macro-prefixed strings containing ``{``) are
+    recursively lexed and kept so cheats inside interpolations are always scanned.
     """
     n = len(source)
 
-    def lex_segment(pos: int, *, stop_on_close_brace: bool, depth: int) -> tuple[str, int]:
+    def spend(delta: int) -> None:
+        if budget is not None and delta > 0:
+            budget[0] -= delta
+            if budget[0] < 0:
+                raise _SpeculativeBudgetError("excessive Lean string interpolation backtracking")
+
+    def lex_interp_body(pos: int, *, depth: int) -> tuple[list[str], int]:
+        parts: list[str] = []
+        closed = False
+        chunk_newlines = 0
+        while pos < n:
+            ic = source[pos]
+            if ic == "\\":
+                if pos + 1 >= n:
+                    raise VerificationError("unterminated Lean interpolated string literal")
+                if not strip_strings:
+                    parts.append(source[pos : pos + 2])
+                elif source[pos + 1] == "\n":
+                    chunk_newlines += 1
+                pos += 2
+                spend(2)
+            elif ic == '"':
+                if strip_strings:
+                    parts.append("\n" * chunk_newlines if chunk_newlines else " ")
+                else:
+                    parts.append('"')
+                pos += 1
+                spend(1)
+                closed = True
+                break
+            elif ic == "{":
+                if strip_strings:
+                    parts.append("\n" * chunk_newlines if chunk_newlines else " ")
+                    chunk_newlines = 0
+                    parts.append(" ")
+                else:
+                    parts.append("{")
+                spend(1)
+                inner_out, pos = lex_segment(pos + 1, stop_on_close_brace=True, depth=depth + 1)
+                parts.extend(inner_out)
+                parts.append(" " if strip_strings else "}")
+            else:
+                if ic == "\n":
+                    chunk_newlines += 1
+                if not strip_strings:
+                    parts.append(ic)
+                pos += 1
+                spend(1)
+        if not closed:
+            raise VerificationError("unterminated Lean interpolated string literal")
+        return parts, pos
+
+    def lex_segment(
+        pos: int,
+        *,
+        stop_on_close_brace: bool,
+        depth: int,
+        out_buf: list[str] | None = None,
+    ) -> tuple[list[str], int]:
         if depth > MAX_INTERP_DEPTH:
             raise VerificationError("excessive Lean string interpolation nesting")
-        out: list[str] = []
+        out: list[str] = out_buf if out_buf is not None else []
         brace_depth = 1 if stop_on_close_brace else 0
         interest_re = _LEX_INTEREST_BRACE_RE if stop_on_close_brace else _LEX_INTEREST_RE
         while pos < n:
+            if not stop_on_close_brace and visited_top is not None:
+                if pos in visited_top:
+                    _append_join_overlap(out, visited_top[pos], spend)
+                    return out, pos
+                visited_top[pos] = (out, len(out))
             match = interest_re.search(source, pos)
             if match is None:
+                spend(n - pos)
                 out.append(source[pos:])
                 pos = n
                 break
             if match.start() > pos:
+                spend(match.start() - pos)
                 out.append(source[pos : match.start()])
                 pos = match.start()
+                if not stop_on_close_brace and visited_top is not None:
+                    if pos in visited_top:
+                        _append_join_overlap(out, visited_top[pos], spend)
+                        return out, pos
+                    visited_top[pos] = (out, len(out))
 
             ch = source[pos]
             if stop_on_close_brace and ch == "{":
                 brace_depth += 1
+                if brace_depth > MAX_INTERP_DEPTH:
+                    raise VerificationError("excessive Lean string interpolation nesting")
                 out.append("{")
                 pos += 1
+                spend(1)
                 continue
             if stop_on_close_brace and ch == "}":
                 brace_depth -= 1
+                spend(1)
                 if brace_depth == 0:
-                    return "".join(out), pos + 1
+                    return out, pos + 1
                 out.append("}")
                 pos += 1
                 continue
 
             # Nested block comment /- ... -/
             if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
+                cstart = pos
                 cdepth = 1
                 # Only the outer doc opener consumes a third character.
                 pos += 3 if source.startswith(("/--", "/-!"), pos) else 2
@@ -343,6 +469,7 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                         if source[pos] == "\n":
                             newlines += 1
                         pos += 1
+                spend(pos - cstart)
                 if cdepth != 0:
                     raise VerificationError("unclosed Lean block comment")
                 out.append("\n" * newlines if newlines else " ")
@@ -354,8 +481,10 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
 
             # Line comment -- ...
             if ch == "-" and pos + 1 < n and source[pos + 1] == "-":
+                cstart = pos
                 nl = source.find("\n", pos + 2)
                 pos = n if nl == -1 else nl
+                spend(pos - cstart)
                 out.append(" ")
                 continue
 
@@ -369,99 +498,61 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                     delim = '"' + "#" * hashes
                     close = source.find(delim, j + 1)
                     if close == -1:
+                        spend(n - pos)
                         raise VerificationError("unterminated Lean raw string literal")
                     end = close + len(delim)
+                    spend(end - pos)
                     raw = source[pos:end]
                     out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
                     pos = end
                     continue
 
-            # Known interpolated string literal s! or m!"...{expr}..."
+            # Known interpolated string literal s!, m!, or f!"...{expr}..."
             if (
                 ch == "!"
                 and pos + 1 < n
                 and source[pos + 1] == '"'
                 and pos > 0
-                and source[pos - 1] in ("s", "m")
+                and source[pos - 1] in ("s", "m", "f")
                 and (
                     pos == 1 or not (_is_lean_ident_char(source[pos - 2]) or source[pos - 2] == ".")
                 )
             ):
+                quote_pos = pos + 1
+                before_braces = len(record_brace_strings) if record_brace_strings is not None else 0
                 if not strip_strings:
                     out.append('!"')
-                pos += 2
-                closed = False
-                chunk_newlines = 0
-                while pos < n:
-                    ic = source[pos]
-                    if ic == "\\":
-                        if pos + 1 >= n:
-                            raise VerificationError("unterminated Lean interpolated string literal")
-                        if not strip_strings:
-                            out.append(source[pos : pos + 2])
-                        elif source[pos + 1] == "\n":
-                            chunk_newlines += 1
-                        pos += 2
-                    elif ic == '"':
-                        if strip_strings:
-                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
-                        else:
-                            out.append('"')
-                        pos += 1
-                        closed = True
-                        break
-                    elif ic == "{":
-                        if strip_strings:
-                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
-                            chunk_newlines = 0
-                            out.append(" ")
-                        else:
-                            out.append("{")
-                        inner, pos = lex_segment(pos + 1, stop_on_close_brace=True, depth=depth + 1)
-                        out.append(inner)
-                        out.append(" " if strip_strings else "}")
-                    else:
-                        if ic == "\n":
-                            chunk_newlines += 1
-                        if not strip_strings:
-                            out.append(ic)
-                        pos += 1
-                if not closed:
-                    raise VerificationError("unterminated Lean interpolated string literal")
+                spend(2)
+                parts, pos = lex_interp_body(pos + 2, depth=depth)
+                out.extend(parts)
+                if (
+                    record_known_interps is not None
+                    and record_brace_strings is not None
+                    and len(record_brace_strings) > before_braces
+                ):
+                    record_known_interps.append(quote_pos)
                 continue
 
-            # Regular double-quoted string literal "..."
+            # Regular double-quoted string literal "..." (or unknown ident!"...")
             if ch == '"':
+                if interpolate_plain_strings and strip_strings:
+                    spend(1)
+                    parts, pos = lex_interp_body(pos + 1, depth=depth)
+                    out.extend(parts)
+                    continue
                 start = pos
-                # Unknown ident! macros can take a plain string (panic!) or
-                # interpolate. Never consume past the plain closing quote.
-                custom = (
-                    strip_strings
-                    and pos >= 2
-                    and source[pos - 1] == "!"
-                    and _is_lean_ident_char(source[pos - 2])
-                )
-                braces = 0
-                opening = pos
+                has_unescaped_brace = False
                 pos += 1
                 closed = False
                 while pos < n:
                     sc = source[pos]
                     if sc == "\\":
                         if pos + 1 >= n:
+                            spend(n - start)
                             raise VerificationError("unterminated Lean string literal")
                         pos += 2
-                    elif custom and sc == "{":
-                        if not braces:
-                            opening = pos
-                        braces += 1
-                        pos += 1
-                    elif custom and sc == "}" and braces:
-                        braces -= 1
-                        if not braces:
-                            # Also check balanced expressions in the literal.
-                            inner = source[opening + 1 : pos]
-                            out.append(" " + _lex_lean(inner, strip_strings=True) + " ")
+                    elif sc == "{":
+                        has_unescaped_brace = True
                         pos += 1
                     elif sc == '"':
                         pos += 1
@@ -469,8 +560,11 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                         break
                     else:
                         pos += 1
+                spend(pos - start)
                 if not closed:
                     raise VerificationError("unterminated Lean string literal")
+                if has_unescaped_brace and record_brace_strings is not None:
+                    record_brace_strings.append(start)
                 raw = source[start:pos]
                 out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
                 continue
@@ -479,29 +573,55 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
             if ch == "'" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
                 cm = _LEAN_CHAR_LIT_RE.match(source, pos)
                 if cm is not None:
+                    spend(cm.end() - pos)
                     out.append(" " if strip_strings else cm.group(0))
                     pos = cm.end()
                     continue
 
+            spend(1)
             out.append(ch)
             pos += 1
 
         if stop_on_close_brace:
             raise VerificationError("unclosed Lean string interpolation")
-        return "".join(out), pos
+        return out, pos
 
-    result, _ = lex_segment(0, stop_on_close_brace=False, depth=0)
-    return result
+    if single_interp_quote_pos is not None:
+        spend(1)
+        return lex_interp_body(single_interp_quote_pos + 1, depth=0)
+    return lex_segment(start_pos, stop_on_close_brace=False, depth=0, out_buf=partial_out)
 
 
 def strip_lean_comments_and_strings(source: str) -> str:
     """Strip nested Lean block comments, line comments, char literals, and string text."""
-    return _lex_lean(source, strip_strings=True)
+    out, _ = _lex_lean_core(source, strip_strings=True)
+    return "".join(out)
 
 
 def _strip_lean_comments_only(source: str) -> str:
     """Strip Lean comments while preserving string/char tokens (for header/import checks)."""
-    return _lex_lean(source, strip_strings=False)
+    out, _ = _lex_lean_core(source, strip_strings=False)
+    return "".join(out)
+
+
+def _check_stripped_lean_code(code: str, *, label: str) -> None:
+    if "«" in code or "»" in code:
+        raise VerificationError(f"{label}: escaped guillemet identifiers forbidden")
+    bad_opt = BANNED_SET_OPTION_RE.search(code)
+    if bad_opt is not None:
+        raise VerificationError(f"{label}: disallowed option {bad_opt.group(0)}")
+    bad_decide = BANNED_DECIDE_NATIVE_RE.search(code)
+    if bad_decide is not None:
+        raise VerificationError(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
+    if BANNED_AXIOMS_DECL_RE.search(code) is not None:
+        raise VerificationError(f"{label}: forbidden Lean cheat token 'axioms'")
+    bad_init = BANNED_INITIALIZE_DECL_RE.search(code)
+    if bad_init is not None:
+        tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
+        raise VerificationError(f"{label}: forbidden Lean cheat token '{tok}'")
+    bad_tok = BANNED_LEAN_TOKEN_RE.search(code)
+    if bad_tok is not None:
+        raise VerificationError(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
 
 
 def scan_lean_source(source: str, *, local_modules: set[str], label: str) -> None:
@@ -533,24 +653,96 @@ def scan_lean_source(source: str, *, local_modules: set[str], label: str) -> Non
             continue
         break
 
-    code = strip_lean_comments_and_strings(source)
-    if "«" in code or "»" in code:
-        raise VerificationError(f"{label}: escaped guillemet identifiers forbidden")
-    bad_opt = BANNED_SET_OPTION_RE.search(code)
-    if bad_opt is not None:
-        raise VerificationError(f"{label}: disallowed option {bad_opt.group(0)}")
-    bad_decide = BANNED_DECIDE_NATIVE_RE.search(code)
-    if bad_decide is not None:
-        raise VerificationError(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
-    if BANNED_AXIOMS_DECL_RE.search(code) is not None:
-        raise VerificationError(f"{label}: forbidden Lean cheat token 'axioms'")
-    bad_init = BANNED_INITIALIZE_DECL_RE.search(code)
-    if bad_init is not None:
-        tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
-        raise VerificationError(f"{label}: forbidden Lean cheat token '{tok}'")
-    bad_tok = BANNED_LEAN_TOKEN_RE.search(code)
-    if bad_tok is not None:
-        raise VerificationError(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
+    brace_starts: list[int] = []
+    known_starts: list[int] = []
+    visited_top: dict[int, tuple[list[str], int]] = {}
+    pass1_out, _ = _lex_lean_core(
+        source,
+        strip_strings=True,
+        record_brace_strings=brace_starts,
+        record_known_interps=known_starts,
+        visited_top=visited_top,
+    )
+    _check_stripped_lean_code("".join(pass1_out), label=label)
+    if not brace_starts:
+        return
+
+    # Plain or unknown-macro strings containing unescaped `{` (such as
+    # `throwError "{"/-"}"` or custom `ident!"..."` interpolators) are also
+    # scanned under their interpolated-string reading with a bounded linear budget.
+    budget = [max(len(source) * _SPECULATIVE_BUDGET_FACTOR, _SPECULATIVE_MIN_BUDGET)]
+    seen_brace: set[int] = set(brace_starts)
+    seen_known: set[int] = set(known_starts)
+    queue: deque[tuple[int, bool]] = deque()
+    for qpos in known_starts:
+        queue.append((qpos, True))
+    for qpos in brace_starts:
+        queue.append((qpos, False))
+
+    def _enqueue(new_braces: list[int], new_known: list[int]) -> None:
+        for kpos in new_known:
+            if kpos not in seen_known:
+                seen_known.add(kpos)
+                queue.append((kpos, True))
+        for bpos in new_braces:
+            if bpos not in seen_brace:
+                seen_brace.add(bpos)
+                queue.append((bpos, False))
+
+    def _try_speculative_interp(qpos: int, *, inner_interp_plain: bool) -> tuple[bool, bool]:
+        inner_braces: list[int] = []
+        inner_known: list[int] = []
+        try:
+            parts, after_pos = _lex_lean_core(
+                source,
+                strip_strings=True,
+                interpolate_plain_strings=inner_interp_plain,
+                record_brace_strings=inner_braces,
+                record_known_interps=inner_known,
+                budget=budget,
+                single_interp_quote_pos=qpos,
+            )
+        except _SpeculativeBudgetError:
+            raise
+        except VerificationError:
+            _enqueue(inner_braces, inner_known)
+            return False, bool(inner_braces)
+        _enqueue(inner_braces, inner_known)
+        _check_stripped_lean_code("".join(parts), label=label)
+
+        cont_braces: list[int] = []
+        cont_known: list[int] = []
+        cont_out: list[str] = []
+        if after_pos > 0 and source[after_pos - 1] != "\n":
+            cont_out.append("_ ")
+        try:
+            _lex_lean_core(
+                source,
+                strip_strings=True,
+                interpolate_plain_strings=False,
+                record_brace_strings=cont_braces,
+                record_known_interps=cont_known,
+                visited_top=visited_top,
+                budget=budget,
+                start_pos=after_pos,
+                partial_out=cont_out,
+            )
+        except _SpeculativeBudgetError:
+            raise
+        except VerificationError:
+            pass
+        _enqueue(cont_braces, cont_known)
+        _check_stripped_lean_code("".join(cont_out), label=label)
+        return True, bool(inner_braces)
+
+    while queue:
+        qpos, force_inner_interp = queue.popleft()
+        if force_inner_interp:
+            _try_speculative_interp(qpos, inner_interp_plain=True)
+        else:
+            closed, saw_inner_braces = _try_speculative_interp(qpos, inner_interp_plain=False)
+            if not closed or saw_inner_braces:
+                _try_speculative_interp(qpos, inner_interp_plain=True)
 
 
 def check_contract_parameters(repo: Path, *, min_security_bits: int) -> tuple[int, int]:
@@ -968,7 +1160,7 @@ def _rmtree_force(path: Path) -> None:
 
 
 def _is_under_forbidden_stage_prefix(path: Path) -> bool:
-    """Return True if path resolves under /tmp, /var/tmp, or /home."""
+    """Return True if path resolves under /tmp, /var/tmp, /dev/shm, or /home."""
     resolved = path.resolve()
     for prefix in FORBIDDEN_STAGE_PREFIXES:
         candidates = {prefix}
@@ -986,13 +1178,13 @@ def _validate_stage_parent(
     allow_tmp_stage: bool,
     baked_repo: Path | None = None,
 ) -> Path:
-    """Enforce that staging directory resolves outside /tmp, /var/tmp, and /home."""
+    """Enforce that staging directory resolves outside /tmp, /var/tmp, /dev/shm, and /home."""
     resolved = stage_parent.resolve()
     if not allow_tmp_stage and _is_under_forbidden_stage_prefix(resolved):
         raise VerificationError(
-            f"--stage-root {resolved} must be outside /tmp, /var/tmp, and /home "
-            "(upstream verify.py runs with PrivateTmp=yes); pass --allow-tmp-stage "
-            "only for local dev unit tests"
+            f"--stage-root {resolved} must be outside /tmp, /var/tmp, /dev/shm, and /home "
+            "(upstream verify.py runs with PrivateTmp=yes and TemporaryFileSystem=/dev/shm); "
+            "pass --allow-tmp-stage only for local dev unit tests"
         )
     if baked_repo is not None:
         baked_resolved = baked_repo.resolve()
@@ -1186,14 +1378,15 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_STAGE_ROOT,
         help=(
             "Parent directory for writable overlay staging copies (must resolve outside "
-            "/tmp, /var/tmp, and /home because upstream verify.py uses PrivateTmp=yes)"
+            "/tmp, /var/tmp, /dev/shm, and /home because upstream verify.py uses "
+            "PrivateTmp=yes and TemporaryFileSystem=/dev/shm)"
         ),
     )
     parser.add_argument(
         "--allow-tmp-stage",
         action="store_true",
         help=(
-            "Allow --stage-root under /tmp, /var/tmp, or /home "
+            "Allow --stage-root under /tmp, /var/tmp, /dev/shm, or /home "
             "(strictly for local unit tests on dev hosts where /srv is not writable)"
         ),
     )

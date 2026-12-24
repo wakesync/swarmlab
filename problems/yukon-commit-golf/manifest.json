@@ -204,5 +204,5 @@
   "upstream_challenge": "eigenlabs/commit-golf",
   "upstream_repo_url": "https://github.com/Layr-Labs/commit.golf",
   "verifier_wrapper": "verify_wrapper.py",
-  "verifier_wrapper_sha256": "58f6c98a1a868206645a62fc2ad089e25f63bf88a921380446978ae03562dbb5"
+  "verifier_wrapper_sha256": "bdac4c81efb9af7c4ff61ae5f86780f23524cd8c38177f857b8c2c176d373a5a"
 }

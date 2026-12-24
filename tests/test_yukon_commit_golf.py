@@ -1022,14 +1022,64 @@ print(json.dumps(report))
         ('def s : String := r###"a"#b"##c"###\naxiom cheat : False\n', "axiom"),
         ('def a := r"\\"\naxiom cheat : False\ndef b := r"\\" -- "\n', "axiom"),
         ('def s : String := r#"unterminated\n', "unterminated"),
-        # Interpolated strings scan inside {...} expressions including nested braces.
+        # Identifier ending in '?' followed by r"\" is NOT a raw string literal.
+        (
+            'def a := x?r"\\"\n/- "\naxiom cheat : False\ntheorem t : False := cheat\n-- -/\n',
+            "axiom",
+        ),
+        ('def a := x?r"\\"\n', "unterminated"),
+        # Interpolated strings (s!, m!, f!) scan inside {...} expressions including inner quotes.
         ('def msg : String := s!"{(sorry : Nat)}"\n', "sorry"),
         ('def msg : String := m!"val = { { a := (sorry : Nat) }.a }"\n', "sorry"),
         ('def msg : String := f!"{(sorry : Nat)}"\n', "sorry"),
+        (
+            'def a : Std.Format := f!"{"/-"}"\naxiom cheat : False\ntheorem t : False := cheat\n-- -/\n',
+            "axiom",
+        ),
+        ('def a : Std.Format := f!"{"x" ++ (sorry : String)}"\n', "sorry"),
         ('def msg : String := s!"nested { s!"{(by admit : Nat)}" }"\n', "admit"),
         ('def msg : String := s!"unclosed { 1\n', "unclosed"),
+        # Unprefixed interpolated strings (e.g. throwError/logInfo) and custom ident! macros
+        # cannot hide cheats via inner quotes, decoys, chaining, or nesting.
+        (
+            'import Lean\nopen Lean in\ndef g : MetaM Unit := throwError "{"/-"}"\n'
+            "axiom cheat : False\ntheorem t : False := cheat\n-- -/\n",
+            "axiom",
+        ),
+        ('def g : MetaM Unit := throwError "{"x" ++ (sorry : String)}"\n', "sorry"),
+        (
+            'def decoy1 : String := "{"\ndef g : MetaM Unit := throwError "{"/-"}"\n'
+            'axiom cheat : False\ntheorem t : False := cheat\n-- -/\ndef decoy2 : String := "}"\n',
+            "axiom",
+        ),
+        (
+            'def g : MetaM Unit := throwError "{"/-"}"\n'
+            'axiom cheat : False\ntheorem t : False := cheat\n-- -/\ndef trailing : String := "{"\n',
+            "axiom",
+        ),
+        (
+            'def g1 : MetaM Unit := throwError "{"/-"}"\n'
+            'def g2 : MetaM Unit := throwError "{"/-"}"\n'
+            "axiom cheat : False\n-- -/\n-- -/\n",
+            "axiom",
+        ),
+        (
+            'def g : String := s!"{ (throwError "{"/-"}" : Unit) }"\n'
+            'axiom cheat : False\n-- -/ }"\n',
+            "axiom",
+        ),
+        (
+            'def g : MetaM Unit := throwError "{"/-"}"\n'
+            "set_option\n-- -/\ndebug.skipKernelTC true\n",
+            "skipKernelTC",
+        ),
+        ('def a := foo!"{"/-"}"\naxiom cheat : False\n-- -/\n', "axiom"),
+        ('def a := foo!"{"x" ++ (sorry : String)}"\n', "sorry"),
         # Non-interpolated ident!"{" does not swallow following lines; custom interpolators scan {...}.
-        ('def a := panic!"{"\naxiom cheat : False\ndef b := "}"\n', "axiom"),
+        (
+            'def a := panic!"{"\naxiom cheat : False\ntheorem t : False := cheat\ndef b : String := "}"\n',
+            "axiom",
+        ),
         ('def a := foo!"{(sorry : Nat)}"\n', "sorry"),
         ('def a := foo!"{ { a := (sorry : String) }.a }"\n', "sorry"),
         # Doc comments /-- and /-! consume 3 chars so /--/ does not close itself.
@@ -1083,11 +1133,15 @@ def test_lean_lexer_and_extended_denylist_parity(bad_lean: str, expected_fragmen
             'def raw0 : String := r"\\"\n'
             'def raw1 : String := r#"x"y"#\n'
             'def raw2 : String := r##"/- not comment"##\n'
+            'def identQ : String := x?r"\\\\"\n'
         ),
-        # Non-interpolated macro string panic!"{" alone must not false-positive.
+        # Non-interpolated macro string panic!"{" and plain strings with '{' exposing no cheats pass.
         'def failMsg : Nat := panic!"{"\ndef okAfterPanic : Nat := 1\n',
         'def lone := panic!"{"',
-        'def a := panic!"{"\ndef b := "sorry"\ndef c := "}"',
+        'def a := panic!"{"\ndef b := "hello"\ndef c := "}"',
+        'def a := "{"\ndef b := "hello"\ndef c := "}"\n',
+        'def a := "{"\ndef b := "sorry"\n',
+        'def fOk : Std.Format := f!"val={1 + 2} {"ok"}"\n',
         # Valid doc comments including /--/ ... -/, /---/, and /-!/ ... -/.
         "/--/ doc -/\n/---/\n/-!/ moddoc -/\ndef okDoc : Nat := 1\n",
         # Real upstream baseline patterns: #eval do (Tests.lean) and elab "#audit_c4" (C4ProofSize.lean).
@@ -1353,6 +1407,7 @@ time.sleep(60)
     [
         "/tmp/yukon-stage-test",
         "/var/tmp/yukon-stage-test",
+        "/dev/shm/x",
         "/home/yukon-stage-test",
     ],
 )
@@ -1360,12 +1415,12 @@ def test_stage_root_rejects_tmp_and_home_without_opt_in(
     tmp_path: Path,
     forbidden_stage_root: str,
 ) -> None:
-    """P1-2: --stage-root under /tmp, /var/tmp, or /home fails closed without --allow-tmp-stage."""
+    """P1-2/P3: --stage-root under /tmp, /var/tmp, /dev/shm, or /home fails closed without opt-in."""
     repo, _ = _make_synthetic_repo(tmp_path / "stage_reject")
     proc = _run_wrapper(repo, "--score-only", "--stage-root", forbidden_stage_root)
     assert proc.returncode == 1
     assert proc.stdout == ""
-    assert "must be outside /tmp, /var/tmp, and /home" in proc.stderr
+    assert "must be outside /tmp, /var/tmp, /dev/shm, and /home" in proc.stderr
 
 
 def test_stage_root_rejects_inside_baked_repo_and_cleans_up_on_sigterm(tmp_path: Path) -> None:

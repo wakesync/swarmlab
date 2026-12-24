@@ -22,7 +22,7 @@ This checklist builds a deterministic, network-disabled read-only ext4 rootfs im
 ## 2. Offline Bake Steps (Run on Builder Host with Controlled Egress)
 
 1. Provision base Ubuntu 26.04 rootfs with `git`, `curl`, `ca-certificates`, `python3` (>= 3.12), `gcc`, `make`, `zstd`, `systemd` (>= 257), and Go (>= 1.24, removable after building `landrun`).
-2. Create the unprivileged judge user under `/srv/golf` and the writable overlay staging parent `/srv/commit-benchmark-stage` (must be outside `/tmp`, `/var/tmp`, and `/home` because upstream `verifier/verify.py` enforces `PrivateTmp=yes` and `ProtectSystem=strict`, and needs enough free disk space for a full staging copy of `/srv/commit-benchmark` including `.lake`):
+2. Create the unprivileged judge user under `/srv/golf` and the writable overlay staging parent `/srv/commit-benchmark-stage` (must be outside `/tmp`, `/var/tmp`, `/dev/shm`, and `/home` because upstream `verifier/verify.py` enforces `PrivateTmp=yes`, `TemporaryFileSystem=/dev/shm`, and `ProtectSystem=strict`, and needs enough free disk space for a full staging copy of `/srv/commit-benchmark` including `.lake`):
    ```bash
    useradd --create-home --home-dir /srv/golf --shell /bin/bash golf
    install -d -o golf -g golf /srv/commit-benchmark /srv/commit-benchmark-stage
