@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
+import re
 import secrets
 import stat
 from collections.abc import Callable, Mapping, Sequence
@@ -43,9 +45,13 @@ __all__ = [
     "FORBIDDEN_NEVER_TRAIN_KEYS",
     "FRONTIER_PACK_IDS",
     "HARNESS_SCHEMA_VERSION",
+    "IDENTIFIER_PATTERN",
     "MANIFEST_KIND",
+    "MAX_JSON_DEPTH",
     "MAX_JSON_FILE_BYTES",
+    "MAX_JSON_INT",
     "MAX_PACK_FILE_BYTES",
+    "MIN_JSON_INT",
     "RUN_KIND",
     "SCORECARD_KIND",
     "AnytimePoint",
@@ -86,6 +92,7 @@ __all__ = [
     "refuse_symlinks_in_path",
     "render_scorecard_markdown",
     "run_verified_frontier_eval",
+    "sanitize_display_text",
     "summarize_frontier_runs",
     "verify_frontier_pack",
     "verify_frontier_packs",
@@ -105,10 +112,19 @@ SCORECARD_KIND: Literal["swarmlab.frontier_eval_scorecard.v1"] = (
     "swarmlab.frontier_eval_scorecard.v1"
 )
 
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+_IDENTIFIER_RE = re.compile(IDENTIFIER_PATTERN)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
 MAX_JSON_FILE_BYTES = 16 * 1024 * 1024
 MAX_PACK_FILE_BYTES = 2 * 1024 * 1024
+MAX_JSON_DEPTH = 64
+MAX_JSON_INT = (1 << 63) - 1
+MIN_JSON_INT = -(1 << 63)
 _BUDGET_EPS = 1e-12
 _TIE_EPS = 1e-12
+_REPLAY_REL_TOL = 1e-9
+_REPLAY_ABS_TOL = 1e-12
 
 FORBIDDEN_NEVER_TRAIN_KEYS: frozenset[str] = frozenset(
     {
@@ -203,6 +219,53 @@ def read_regular_file_nofollow(
         os.close(fd)
 
 
+def sanitize_display_text(text: str) -> str:
+    """Strip ANSI escape sequences and neutralize control characters for safe CLI/Markdown output."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    out: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _md_code(text: str) -> str:
+    """Render sanitized inline code text that cannot break Markdown spans or table cells."""
+    safe = sanitize_display_text(text).replace("`", "'").replace("|", "/")
+    return f"`{safe}`"
+
+
+def _validate_identifier(value: str, *, label: str) -> str:
+    if type(value) is not str or not _IDENTIFIER_RE.fullmatch(value):
+        safe = sanitize_display_text(repr(value))
+        raise FrontierEvalError(f"invalid {label} {safe}: must match {IDENTIFIER_PATTERN}")
+    return value
+
+
+def _canonicalize_track_or_task(pack_id: str, track_or_task: str) -> str:
+    if pack_id == algo_opt_pack.PACK_ID:
+        try:
+            canonical = algo_opt_pack.canonical_task_id(track_or_task)
+        except ValueError as exc:
+            safe = sanitize_display_text(repr(track_or_task))
+            raise PackVerificationError(f"invalid algo-opt-pack-v1 task_id {safe}: {exc}") from exc
+        if not _IDENTIFIER_RE.fullmatch(canonical):
+            safe = sanitize_display_text(repr(canonical))
+            raise PackVerificationError(f"invalid canonical algo-opt-pack-v1 task_id {safe}")
+        return canonical
+    return track_or_task
+
+
+def _canonical_budget_key(pack_id: str, track_or_task: str) -> str:
+    canonical = _canonicalize_track_or_task(pack_id, track_or_task)
+    if pack_id == algo_opt_pack.PACK_ID:
+        return canonical
+    return f"{pack_id}:{canonical}"
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -214,8 +277,44 @@ def _reject_json_constant(token: str) -> NoReturn:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _parse_strict_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float overflow rejected: {token}")
+    return val
+
+
+def _parse_strict_int(token: str) -> int:
+    if len(token) > 25:
+        raise ValueError("JSON integer exceeds 64-bit bounds")
+    val = int(token)
+    if val < MIN_JSON_INT or val > MAX_JSON_INT:
+        raise ValueError(f"JSON integer out of 64-bit bounds: {token}")
+    return val
+
+
+def _check_json_depth_iterative(obj: object, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[object, int]] = [(obj, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+            for val in cast(dict[object, object], current).values():
+                if isinstance(val, (dict, list)):
+                    stack.append((cast(object, val), next_depth))
+        elif isinstance(current, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+            for item in cast(list[object], current):
+                if isinstance(item, (dict, list)):
+                    stack.append((cast(object, item), next_depth))
+
+
 def parse_strict_json(raw: bytes | str, *, label: str = "JSON") -> object:
-    """Parse UTF-8 JSON rejecting duplicate keys, NaN, and Infinity."""
+    """Parse UTF-8 JSON rejecting duplicate keys, NaN/Inf, float overflow, huge ints, and deep nesting."""
     if isinstance(raw, bytes):
         try:
             text = raw.decode("utf-8")
@@ -224,15 +323,19 @@ def parse_strict_json(raw: bytes | str, *, label: str = "JSON") -> object:
     else:
         text = raw
     try:
-        return cast(
+        parsed = cast(
             object,
             json.loads(
                 text,
                 object_pairs_hook=_no_duplicate_keys,
                 parse_constant=_reject_json_constant,
+                parse_float=_parse_strict_float,
+                parse_int=_parse_strict_int,
             ),
         )
-    except (ValueError, RecursionError) as exc:
+        _check_json_depth_iterative(parsed, max_depth=MAX_JSON_DEPTH)
+        return parsed
+    except (ValueError, RecursionError, OverflowError) as exc:
         raise FrontierEvalError(f"{label}: malformed strict JSON: {exc}") from exc
 
 
@@ -305,7 +408,7 @@ def atomic_write_json(path: Path, payload: object, *, mode: int = 0o644) -> None
     """Serialize strict JSON (no NaN/Inf, sorted keys) and atomically write to disk."""
     try:
         rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise FrontierEvalError(f"cannot serialize strict JSON for {path}: {exc}") from exc
     atomic_write_text(path, rendered, mode=mode)
 
@@ -358,10 +461,10 @@ def is_strict_improvement(
 class PackTrackInfo(_StrictFrozenModel):
     """Verified metadata for one track or task inside a frontier pack."""
 
-    pack_id: str = Field(min_length=1)
-    track_or_task: str = Field(min_length=1)
+    pack_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
+    track_or_task: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     direction: MetricDirection
-    metric_key: str = Field(min_length=1)
+    metric_key: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     baseline_metric: float | None = None
     split: EvalSplit = "eval"
     never_train: bool = False
@@ -383,14 +486,14 @@ class PackTrackInfo(_StrictFrozenModel):
 class VerifiedPackRecord(_StrictFrozenModel):
     """Fail-closed lock and manifest verification summary for one frontier pack."""
 
-    pack_id: str = Field(min_length=1)
+    pack_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     verified: Literal[True] = True
     pack_dir_rel: str = Field(min_length=1)
     lock_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     wrapper_or_bench_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     pinned_base_sha: str | None = None
-    default_track: str = Field(min_length=1)
+    default_track: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     directions: dict[str, MetricDirection]
     splits: tuple[EvalSplit, ...]
     task_counts: dict[str, int]
@@ -400,10 +503,10 @@ class VerifiedPackRecord(_StrictFrozenModel):
 class PackTarget(_StrictFrozenModel):
     """One verified evaluation unit (pack + track/task + direction + split)."""
 
-    pack_id: str = Field(min_length=1)
-    track_or_task: str = Field(min_length=1)
+    pack_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
+    track_or_task: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     direction: MetricDirection
-    metric_key: str = Field(min_length=1)
+    metric_key: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     baseline_metric: float | None = None
     split: EvalSplit = "eval"
     never_train: bool = False
@@ -412,6 +515,12 @@ class PackTarget(_StrictFrozenModel):
     def _check_target_invariants(self) -> PackTarget:
         if self.pack_id not in FRONTIER_PACK_IDS:
             raise ValueError(f"unknown frontier pack_id: {self.pack_id}")
+        if self.pack_id == algo_opt_pack.PACK_ID:
+            canonical = algo_opt_pack.canonical_task_id(self.track_or_task)
+            if not _IDENTIFIER_RE.fullmatch(canonical):
+                raise ValueError("canonical algo-opt-pack-v1 task_id invalid")
+            if canonical != self.track_or_task:
+                object.__setattr__(self, "track_or_task", canonical)
         if self.baseline_metric is not None and (
             not math.isfinite(self.baseline_metric) or self.baseline_metric <= 0.0
         ):
@@ -425,6 +534,26 @@ class PackTarget(_StrictFrozenModel):
         if self.pack_id != algo_opt_pack.PACK_ID and self.split != "eval":
             raise ValueError(f"{self.pack_id} target must use split='eval'")
         return self
+
+
+def _compute_registry_sha256(
+    pack_ids: Sequence[str],
+    verified_packs: Mapping[str, VerifiedPackRecord],
+) -> str:
+    return canonical_sha256(
+        [
+            "swarmlab:frontier-pack-registry:v1",
+            list(pack_ids),
+            {
+                pid: {
+                    "lock_sha256": verified_packs[pid].lock_sha256,
+                    "manifest_sha256": verified_packs[pid].manifest_sha256,
+                    "wrapper_or_bench_sha256": verified_packs[pid].wrapper_or_bench_sha256,
+                }
+                for pid in sorted(pack_ids)
+            },
+        ]
+    )
 
 
 class FrontierPackRegistry(_StrictFrozenModel):
@@ -441,6 +570,36 @@ class FrontierPackRegistry(_StrictFrozenModel):
         if record is None:
             raise PackVerificationError(f"pack not verified in registry: {pack_id}")
         return record
+
+    def subset_registry_sha256(self, pack_ids: Sequence[str]) -> str:
+        """Compute deterministic registry SHA-256 for an ordered subset of verified packs."""
+        selected = tuple(pack_ids)
+        if not selected or len(set(selected)) != len(selected):
+            raise PackVerificationError("subset pack_ids must be non-empty and unique")
+        for pid in selected:
+            self.get_pack(pid)
+        return _compute_registry_sha256(selected, self.packs)
+
+    def matches_registry_sha256(
+        self,
+        digest: str,
+        required_pack_ids: Sequence[str],
+    ) -> bool:
+        """Return True iff ``digest`` matches this registry or a verified subset covering ``required_pack_ids``."""
+        req_set = set(required_pack_ids)
+        if not req_set or not req_set.issubset(self.packs.keys()):
+            return False
+        if digest == self.registry_sha256:
+            return True
+        ordered_req = tuple(pid for pid in self.pack_ids if pid in req_set)
+        if digest == _compute_registry_sha256(ordered_req, self.packs):
+            return True
+        all_pids = self.pack_ids
+        for size in range(len(req_set), len(all_pids) + 1):
+            for perm in itertools.permutations(all_pids, size):
+                if req_set.issubset(perm) and digest == _compute_registry_sha256(perm, self.packs):
+                    return True
+        return False
 
     def algo_opt_split_map(self) -> dict[str, tuple[EvalSplit, bool]]:
         """Map bare and canonical algo-opt-pack-v1 task IDs to ``(split, never_train)``."""
@@ -496,12 +655,12 @@ class FrontierPackRegistry(_StrictFrozenModel):
                 if not explicit:
                     raise FrontierEvalError(f"empty track list for pack {pid}")
                 chosen_infos: list[PackTrackInfo] = []
+                seen_in_pack: set[str] = set()
                 for raw_name in explicit:
-                    key = (
-                        algo_opt_pack.canonical_task_id(raw_name)
-                        if pid == algo_opt_pack.PACK_ID
-                        else raw_name
-                    )
+                    key = _canonicalize_track_or_task(pid, raw_name)
+                    if key in seen_in_pack:
+                        raise FrontierEvalError(f"duplicate track/task {key!r} for {pid}")
+                    seen_in_pack.add(key)
                     info = by_name.get(key)
                     if info is None:
                         raise PackVerificationError(f"unknown track/task {raw_name!r} for {pid}")
@@ -862,20 +1021,7 @@ def verify_frontier_packs(
     for pid in selected:
         verified_packs[pid] = verify_frontier_pack(pid, root)
 
-    registry_sha256 = canonical_sha256(
-        [
-            "swarmlab:frontier-pack-registry:v1",
-            list(selected),
-            {
-                pid: {
-                    "lock_sha256": rec.lock_sha256,
-                    "manifest_sha256": rec.manifest_sha256,
-                    "wrapper_or_bench_sha256": rec.wrapper_or_bench_sha256,
-                }
-                for pid, rec in sorted(verified_packs.items())
-            },
-        ]
-    )
+    registry_sha256 = _compute_registry_sha256(selected, verified_packs)
     return FrontierPackRegistry(
         pack_ids=selected,
         packs=verified_packs,
@@ -899,7 +1045,7 @@ class BudgetSpec(_StrictFrozenModel):
 class ArmSpec(_StrictFrozenModel):
     """Identifier and metadata for one evaluated solver arm (e.g., arm X vs arm Y)."""
 
-    arm_id: str = Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    arm_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     label: str = Field(min_length=1)
     metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
 
@@ -975,15 +1121,32 @@ class AnytimePoint(_StrictFrozenModel):
     failure_reason: str | None = None
     evidence_level: str = Field(default="offline_callback", min_length=1)
 
+    @model_validator(mode="after")
+    def _validate_point(self) -> AnytimePoint:
+        if self.verified:
+            if (
+                self.metric_value is None
+                or not math.isfinite(self.metric_value)
+                or self.metric_value <= 0.0
+            ):
+                raise ValueError("verified AnytimePoint requires finite metric_value > 0")
+        elif self.metric_value is not None and not math.isfinite(self.metric_value):
+            raise ValueError("AnytimePoint metric_value must be finite when provided")
+        if self.best_verified_metric is not None and (
+            not math.isfinite(self.best_verified_metric) or self.best_verified_metric <= 0.0
+        ):
+            raise ValueError("AnytimePoint best_verified_metric must be finite and > 0")
+        return self
+
 
 class TargetArmResult(_StrictFrozenModel):
     """Evaluation summary and anytime trajectory for one ``(arm, target)`` pair."""
 
-    arm_id: str = Field(min_length=1)
-    pack_id: str = Field(min_length=1)
-    track_or_task: str = Field(min_length=1)
+    arm_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
+    pack_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
+    track_or_task: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     direction: MetricDirection
-    metric_key: str = Field(min_length=1)
+    metric_key: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     split: EvalSplit
     never_train: bool
     budget: BudgetSpec
@@ -996,6 +1159,8 @@ class TargetArmResult(_StrictFrozenModel):
     improvement_count: int = Field(ge=0)
     total_cost_usd: float = Field(ge=0.0)
     total_wall_seconds: float = Field(ge=0.0)
+    rejected_cost_usd: float = Field(default=0.0, ge=0.0)
+    rejected_wall_seconds: float = Field(default=0.0, ge=0.0)
     cumulative_log_improvement: float = Field(ge=0.0)
     cost_per_verified_improvement: float | None = None
     cost_per_unit_log_improvement: float | None = None
@@ -1009,6 +1174,24 @@ class TargetArmResult(_StrictFrozenModel):
     def _validate_split_flags(self) -> TargetArmResult:
         if self.pack_id not in FRONTIER_PACK_IDS:
             raise ValueError(f"unknown frontier pack_id: {self.pack_id}")
+        if self.pack_id == algo_opt_pack.PACK_ID:
+            canonical = algo_opt_pack.canonical_task_id(self.track_or_task)
+            if not _IDENTIFIER_RE.fullmatch(canonical):
+                raise ValueError("canonical algo-opt-pack-v1 task_id invalid")
+            if canonical != self.track_or_task:
+                object.__setattr__(self, "track_or_task", canonical)
+        if self.baseline_metric is not None and (
+            not math.isfinite(self.baseline_metric) or self.baseline_metric <= 0.0
+        ):
+            raise ValueError("baseline_metric must be finite and > 0 when provided")
+        if self.effective_baseline is not None and (
+            not math.isfinite(self.effective_baseline) or self.effective_baseline <= 0.0
+        ):
+            raise ValueError("effective_baseline must be finite and > 0 when provided")
+        if self.best_verified_metric is not None and (
+            not math.isfinite(self.best_verified_metric) or self.best_verified_metric <= 0.0
+        ):
+            raise ValueError("best_verified_metric must be finite and > 0 when provided")
         if self.split == "held_out" and not self.never_train:
             raise ValueError("held_out result must set never_train=True")
         if self.split == "train" and self.never_train:
@@ -1025,7 +1208,7 @@ class FrontierEvalRun(_StrictFrozenModel):
 
     kind: Literal["swarmlab.frontier_eval_run.v1"] = RUN_KIND
     schema_version: Literal[1] = HARNESS_SCHEMA_VERSION
-    run_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     arms: tuple[ArmSpec, ...]
     targets: tuple[PackTarget, ...]
@@ -1039,13 +1222,32 @@ def _resolve_target_budget(
 ) -> BudgetSpec:
     if isinstance(budgets, BudgetSpec):
         return budgets
-    qualified = f"{target.pack_id}:{target.track_or_task}"
+    canonical_track = _canonicalize_track_or_task(target.pack_id, target.track_or_task)
+    if target.pack_id == algo_opt_pack.PACK_ID:
+        bare = algo_opt_pack.parse_task_id(canonical_track)
+        double_prefixed = f"{target.pack_id}:{canonical_track}"
+        matched: list[BudgetSpec] = []
+        for candidate_key in (canonical_track, double_prefixed, bare):
+            if candidate_key in budgets:
+                matched.append(budgets[candidate_key])
+        if matched:
+            first = matched[0]
+            if any(b != first for b in matched[1:]):
+                raise BudgetConfigurationError(f"conflicting alias budgets for {canonical_track}")
+            return first
+        if target.pack_id in budgets:
+            return budgets[target.pack_id]
+        raise BudgetConfigurationError(
+            f"missing matched budget for pack={target.pack_id} target={canonical_track}"
+        )
+
+    qualified = f"{target.pack_id}:{canonical_track}"
     if qualified in budgets:
         return budgets[qualified]
     if target.pack_id in budgets:
         return budgets[target.pack_id]
     raise BudgetConfigurationError(
-        f"missing matched budget for pack={target.pack_id} target={target.track_or_task}"
+        f"missing matched budget for pack={target.pack_id} target={canonical_track}"
     )
 
 
@@ -1057,11 +1259,7 @@ def _validate_target_against_registry(
 ) -> None:
     record = registry.get_pack(target.pack_id)
     by_name = {info.track_or_task: info for info in record.tracks}
-    lookup = (
-        algo_opt_pack.canonical_task_id(target.track_or_task)
-        if target.pack_id == algo_opt_pack.PACK_ID
-        else target.track_or_task
-    )
+    lookup = _canonicalize_track_or_task(target.pack_id, target.track_or_task)
     info = by_name.get(lookup)
     if info is None:
         raise PackVerificationError(
@@ -1069,17 +1267,27 @@ def _validate_target_against_registry(
         )
     if target.direction is not info.direction:
         raise PackVerificationError(
-            f"direction mismatch for {target.pack_id}:{target.track_or_task}: "
+            f"direction mismatch for {target.pack_id}:{info.track_or_task}: "
             f"got {target.direction.value}, expected {info.direction.value}"
+        )
+    if target.metric_key != info.metric_key:
+        raise PackVerificationError(
+            f"metric_key mismatch for {target.pack_id}:{info.track_or_task}: "
+            f"got {target.metric_key!r}, expected {info.metric_key!r}"
+        )
+    if target.baseline_metric != info.baseline_metric:
+        raise PackVerificationError(
+            f"baseline_metric mismatch for {target.pack_id}:{info.track_or_task}: "
+            f"got {target.baseline_metric!r}, expected {info.baseline_metric!r}"
         )
     if target.split != info.split or target.never_train is not info.never_train:
         raise SplitIsolationError(
-            f"split/never_train mismatch for {target.pack_id}:{target.track_or_task}: "
+            f"split/never_train mismatch for {target.pack_id}:{info.track_or_task}: "
             f"got ({target.split}, {target.never_train}), expected ({info.split}, {info.never_train})"
         )
     if (info.split == "held_out" or info.never_train) and not allow_held_out:
         raise SplitIsolationError(
-            f"held_out target {target.track_or_task} requires allow_held_out=True"
+            f"held_out target {info.track_or_task} requires allow_held_out=True"
         )
 
 
@@ -1098,6 +1306,8 @@ def _evaluate_single_arm_target(
 
     total_cost = 0.0
     total_wall = 0.0
+    rejected_cost = 0.0
+    rejected_wall = 0.0
     attempts_executed = 0
     attempts_rejected_budget = 0
     verified_attempts = 0
@@ -1133,13 +1343,18 @@ def _evaluate_single_arm_target(
             stop_reason = "solver_stopped"
             break
 
-        # Reject proposals that already exceed remaining budget before invoking verifier.
+        # Reject proposals that already exceed remaining budget before invoking verifier,
+        # while still recording actual rejected spend so it cannot flatter efficiency metrics.
         if total_cost + proposal.cost_usd > budget.max_cost_usd + _BUDGET_EPS:
             attempts_rejected_budget += 1
+            rejected_cost += proposal.cost_usd
+            rejected_wall += proposal.wall_seconds
             stop_reason = "max_cost_usd"
             break
         if total_wall + proposal.wall_seconds > budget.max_wall_seconds + _BUDGET_EPS:
             attempts_rejected_budget += 1
+            rejected_cost += proposal.cost_usd
+            rejected_wall += proposal.wall_seconds
             stop_reason = "max_wall_seconds"
             break
 
@@ -1147,13 +1362,18 @@ def _evaluate_single_arm_target(
         attempt_cost = proposal.cost_usd + outcome.verifier_cost_usd
         attempt_wall = proposal.wall_seconds + outcome.verifier_wall_seconds
 
-        # Enforce hard matched-budget caps fail-closed: over-budget outcomes never advance frontier.
+        # Enforce hard matched-budget caps fail-closed: over-budget outcomes never advance frontier,
+        # but their spend and wall time are recorded separately and counted in efficiency ratios.
         if total_cost + attempt_cost > budget.max_cost_usd + _BUDGET_EPS:
             attempts_rejected_budget += 1
+            rejected_cost += attempt_cost
+            rejected_wall += attempt_wall
             stop_reason = "max_cost_usd"
             break
         if total_wall + attempt_wall > budget.max_wall_seconds + _BUDGET_EPS:
             attempts_rejected_budget += 1
+            rejected_cost += attempt_cost
+            rejected_wall += attempt_wall
             stop_reason = "max_wall_seconds"
             break
 
@@ -1216,8 +1436,9 @@ def _evaluate_single_arm_target(
             stop_reason = "max_wall_seconds"
             break
 
-    cost_per_imp = (total_cost / improvement_count) if improvement_count > 0 else None
-    cost_per_log = (total_cost / cumulative_log) if cumulative_log > 0.0 else None
+    actual_total_cost = total_cost + rejected_cost
+    cost_per_imp = (actual_total_cost / improvement_count) if improvement_count > 0 else None
+    cost_per_log = (actual_total_cost / cumulative_log) if cumulative_log > 0.0 else None
 
     return TargetArmResult(
         arm_id=arm.arm_id,
@@ -1237,6 +1458,8 @@ def _evaluate_single_arm_target(
         improvement_count=improvement_count,
         total_cost_usd=total_cost,
         total_wall_seconds=total_wall,
+        rejected_cost_usd=rejected_cost,
+        rejected_wall_seconds=rejected_wall,
         cumulative_log_improvement=cumulative_log,
         cost_per_verified_improvement=cost_per_imp,
         cost_per_unit_log_improvement=cost_per_log,
@@ -1260,6 +1483,7 @@ def evaluate_frontier_arms(
     allow_held_out: bool = False,
 ) -> FrontierEvalRun:
     """Evaluate one or more arms under identical verified budgets across frontier packs."""
+    _validate_identifier(run_id, label="run_id")
     if type(allow_held_out) is not bool:
         raise SplitIsolationError("allow_held_out must be bool")
     if not arms:
@@ -1270,20 +1494,34 @@ def evaluate_frontier_arms(
     if not targets:
         raise FrontierEvalError("at least one PackTarget is required")
 
+    canonical_targets: list[PackTarget] = []
     seen_targets: set[tuple[str, str]] = set()
     resolved_budgets: dict[str, BudgetSpec] = {}
     for target in targets:
-        key = (target.pack_id, target.track_or_task)
+        canonical_track = _canonicalize_track_or_task(target.pack_id, target.track_or_task)
+        canonical_target = (
+            target
+            if target.track_or_task == canonical_track
+            else target.model_copy(update={"track_or_task": canonical_track})
+        )
+        key = (canonical_target.pack_id, canonical_target.track_or_task)
         if key in seen_targets:
-            raise FrontierEvalError(f"duplicate target: {target.pack_id}:{target.track_or_task}")
+            raise FrontierEvalError(
+                f"duplicate target: {canonical_target.pack_id}:{canonical_target.track_or_task}"
+            )
         seen_targets.add(key)
-        _validate_target_against_registry(target, registry, allow_held_out=allow_held_out)
-        budget = _resolve_target_budget(target, budgets)
-        resolved_budgets[f"{target.pack_id}:{target.track_or_task}"] = budget
+        _validate_target_against_registry(canonical_target, registry, allow_held_out=allow_held_out)
+        budget = _resolve_target_budget(canonical_target, budgets)
+        resolved_budgets[
+            _canonical_budget_key(canonical_target.pack_id, canonical_target.track_or_task)
+        ] = budget
+        canonical_targets.append(canonical_target)
 
     results: list[TargetArmResult] = []
-    for target in targets:
-        target_budget = resolved_budgets[f"{target.pack_id}:{target.track_or_task}"]
+    for target in canonical_targets:
+        target_budget = resolved_budgets[
+            _canonical_budget_key(target.pack_id, target.track_or_task)
+        ]
         for arm in arms:
             results.append(
                 _evaluate_single_arm_target(
@@ -1300,7 +1538,7 @@ def evaluate_frontier_arms(
         run_id=run_id,
         registry_sha256=registry.registry_sha256,
         arms=tuple(arms),
-        targets=tuple(targets),
+        targets=tuple(canonical_targets),
         budgets=resolved_budgets,
         results=tuple(results),
     )
@@ -1352,6 +1590,17 @@ def run_verified_frontier_eval(
 # ---------------------------------------------------------------------------
 
 
+def _expand_held_out_ids(raw_ids: frozenset[str]) -> frozenset[str]:
+    expanded: set[str] = set()
+    for item in raw_ids:
+        expanded.add(item)
+        with contextlib.suppress(ValueError):
+            bare = algo_opt_pack.parse_task_id(item)
+            expanded.add(bare)
+            expanded.add(algo_opt_pack.canonical_task_id(bare))
+    return frozenset(expanded)
+
+
 def assert_no_never_train_payloads(
     obj: object,
     *,
@@ -1359,124 +1608,478 @@ def assert_no_never_train_payloads(
     in_never_train_scope: bool = False,
 ) -> None:
     """Fail closed if any ``never_train`` / ``held_out`` object carries raw payload fields."""
-    if isinstance(obj, Mapping):
-        mapping = cast(Mapping[str, object], obj)
-        split_val = mapping.get("split")
-        never_train_val = mapping.get("never_train")
-        track_val = mapping.get("track_or_task") or mapping.get("task_id")
-        is_held_out_task = isinstance(track_val, str) and track_val in held_out_task_ids
-        if is_held_out_task and (split_val == "train" or never_train_val is False):
-            raise SplitIsolationError(
-                f"held_out task {track_val!r} mislabeled as train or never_train=False"
-            )
-        scoped = (
-            in_never_train_scope
-            or split_val == "held_out"
-            or never_train_val is True
-            or is_held_out_task
-        )
-        if scoped:
-            leaked = sorted(k for k in mapping if k in FORBIDDEN_NEVER_TRAIN_KEYS)
-            if leaked:
+    normalized_held_out = _expand_held_out_ids(held_out_task_ids)
+    stack: list[tuple[object, bool, int]] = [(obj, in_never_train_scope, 0)]
+    while stack:
+        current, scoped_in, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise FrontierEvalError(f"object nesting depth exceeds {MAX_JSON_DEPTH}")
+        if isinstance(current, Mapping):
+            mapping = cast(Mapping[str, object], current)
+            split_val = mapping.get("split")
+            never_train_val = mapping.get("never_train")
+            track_val = mapping.get("track_or_task") or mapping.get("task_id")
+            is_held_out_task = False
+            if isinstance(track_val, str):
+                is_held_out_task = track_val in normalized_held_out
+                if not is_held_out_task:
+                    with contextlib.suppress(ValueError):
+                        bare = algo_opt_pack.parse_task_id(track_val)
+                        is_held_out_task = (
+                            bare in normalized_held_out
+                            or algo_opt_pack.canonical_task_id(bare) in normalized_held_out
+                        )
+            if is_held_out_task and (split_val == "train" or never_train_val is False):
                 raise SplitIsolationError(
-                    f"forbidden never_train payload field(s) present: {', '.join(leaked)}"
+                    f"held_out task {sanitize_display_text(repr(track_val))} "
+                    "mislabeled as train or never_train=False"
                 )
-        for value in mapping.values():
-            assert_no_never_train_payloads(
-                value,
-                held_out_task_ids=held_out_task_ids,
-                in_never_train_scope=scoped,
+            scoped = (
+                scoped_in or split_val == "held_out" or never_train_val is True or is_held_out_task
             )
-    elif isinstance(obj, (list, tuple)):
-        for item in cast(Sequence[object], obj):
-            assert_no_never_train_payloads(
-                item,
-                held_out_task_ids=held_out_task_ids,
-                in_never_train_scope=in_never_train_scope,
-            )
+            if scoped:
+                leaked = sorted(k for k in mapping if k in FORBIDDEN_NEVER_TRAIN_KEYS)
+                if leaked:
+                    raise SplitIsolationError(
+                        f"forbidden never_train payload field(s) present: {', '.join(leaked)}"
+                    )
+            for value in mapping.values():
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((cast(object, value), scoped, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in cast(Sequence[object], current):
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((cast(object, item), scoped_in, depth + 1))
 
 
 def export_train_records(
     runs: FrontierEvalRun | Sequence[FrontierEvalRun],
     *,
-    held_out_task_ids: frozenset[str] = frozenset(),
+    registry: FrontierPackRegistry | None = None,
+    held_out_task_ids: frozenset[str] | None = None,
 ) -> tuple[TargetArmResult, ...]:
-    """Return strictly ``train`` (``never_train=False``) results with zero held_out leakage."""
+    """Return strictly ``train`` (``never_train=False``) results with zero held_out leakage.
+
+    Fail-closed: requires an authoritative ``registry`` (containing ``algo-opt-pack-v1``)
+    or a non-empty ``held_out_task_ids`` set whenever ``algo-opt-pack-v1`` or ``train``
+    records are present, preventing relabeled held-out tasks from exporting as train.
+    """
     run_list = (runs,) if isinstance(runs, FrontierEvalRun) else tuple(runs)
+    split_map = registry.algo_opt_split_map() if registry is not None else {}
+    effective_held_out_set: set[str] = set()
+    if registry is not None:
+        effective_held_out_set.update(registry.held_out_task_ids())
+    if held_out_task_ids is not None:
+        effective_held_out_set.update(_expand_held_out_ids(held_out_task_ids))
+    effective_held_out = frozenset(effective_held_out_set)
+
     exported: list[TargetArmResult] = []
     for run in run_list:
         for res in run.results:
-            is_known_held_out = res.track_or_task in held_out_task_ids
+            if (res.pack_id == algo_opt_pack.PACK_ID or res.split == "train") and (
+                not effective_held_out
+            ):
+                raise SplitIsolationError(
+                    "export_train_records requires an authoritative registry or non-empty "
+                    "held_out_task_ids for algo-opt-pack-v1 / train records"
+                )
+            canonical_track = _canonicalize_track_or_task(res.pack_id, res.track_or_task)
+            if res.pack_id == algo_opt_pack.PACK_ID and split_map:
+                expected = split_map.get(canonical_track)
+                if expected is None:
+                    raise SplitIsolationError(
+                        f"unknown algo-opt-pack-v1 result in train export: {canonical_track}"
+                    )
+                if (res.split, res.never_train) != expected:
+                    raise SplitIsolationError(
+                        f"algo-opt-pack-v1 task {canonical_track} split/never_train tampered "
+                        f"in train export: got ({res.split}, {res.never_train}), expected {expected}"
+                    )
+
+            is_known_held_out = canonical_track in effective_held_out
             if res.pack_id == algo_opt_pack.PACK_ID:
-                bare = algo_opt_pack.parse_task_id(res.track_or_task)
-                is_known_held_out = is_known_held_out or bare in held_out_task_ids
+                bare = algo_opt_pack.parse_task_id(canonical_track)
+                is_known_held_out = is_known_held_out or bare in effective_held_out
             if is_known_held_out:
                 if res.split == "train" or not res.never_train:
                     raise SplitIsolationError(
-                        f"held_out task {res.track_or_task} mislabeled in train export"
+                        f"held_out task {canonical_track} mislabeled in train export"
                     )
                 continue
             if res.split == "train":
                 if res.never_train:
                     raise SplitIsolationError(
-                        f"train result {res.track_or_task} unexpectedly flagged never_train=True"
+                        f"train result {canonical_track} unexpectedly flagged never_train=True"
                     )
                 exported.append(res)
     return tuple(exported)
 
 
-def _validate_run_splits(
+def _float_close(a: float, b: float) -> bool:
+    return math.isclose(a, b, rel_tol=_REPLAY_REL_TOL, abs_tol=_REPLAY_ABS_TOL)
+
+
+def _opt_float_close(a: float | None, b: float | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return _float_close(a, b)
+
+
+def _verify_result_integrity(res: TargetArmResult) -> None:
+    """Replay trajectory fail-closed, verifying every aggregate and budget cap."""
+    label = f"arm={res.arm_id} target={res.pack_id}:{res.track_or_task}"
+    if res.attempts_executed != len(res.anytime_trajectory):
+        raise FrontierEvalError(
+            f"{label}: attempts_executed ({res.attempts_executed}) != "
+            f"trajectory length ({len(res.anytime_trajectory)})"
+        )
+    if res.attempts_executed > res.budget.max_attempts:
+        raise BudgetConfigurationError(
+            f"{label}: attempts_executed ({res.attempts_executed}) exceeds "
+            f"max_attempts ({res.budget.max_attempts})"
+        )
+    if res.attempts_rejected_budget == 0 and (
+        res.rejected_cost_usd > _BUDGET_EPS or res.rejected_wall_seconds > _BUDGET_EPS
+    ):
+        raise FrontierEvalError(
+            f"{label}: non-zero rejected spend/wall with attempts_rejected_budget=0"
+        )
+    if res.attempts_rejected_budget > 0 and res.stop_reason not in (
+        "max_cost_usd",
+        "max_wall_seconds",
+    ):
+        raise FrontierEvalError(
+            f"{label}: attempts_rejected_budget={res.attempts_rejected_budget} "
+            f"requires budget stop_reason, got {res.stop_reason!r}"
+        )
+
+    effective_baseline: float | None = res.baseline_metric
+    current_best: float | None = res.baseline_metric
+    best_verified: float | None = None
+    cum_cost = 0.0
+    cum_wall = 0.0
+    verified_attempts = 0
+    improvement_count = 0
+    cum_log = 0.0
+    calls_to_first: int | None = None
+    time_to_first: float | None = None
+    cost_to_first: float | None = None
+
+    for idx, pt in enumerate(res.anytime_trajectory, start=1):
+        if pt.attempt_index != idx:
+            raise FrontierEvalError(
+                f"{label}: trajectory attempt_index drift at position {idx}: got {pt.attempt_index}"
+            )
+        cum_cost += pt.attempt_cost_usd
+        cum_wall += pt.attempt_wall_seconds
+        if cum_cost > res.budget.max_cost_usd + _BUDGET_EPS:
+            raise BudgetConfigurationError(
+                f"{label}: cumulative cost ({cum_cost}) exceeds max_cost_usd "
+                f"({res.budget.max_cost_usd}) at attempt {idx}"
+            )
+        if cum_wall > res.budget.max_wall_seconds + _BUDGET_EPS:
+            raise BudgetConfigurationError(
+                f"{label}: cumulative wall ({cum_wall}) exceeds max_wall_seconds "
+                f"({res.budget.max_wall_seconds}) at attempt {idx}"
+            )
+        if not _float_close(pt.cumulative_cost_usd, cum_cost):
+            raise FrontierEvalError(
+                f"{label}: trajectory cumulative_cost_usd mismatch at attempt {idx}"
+            )
+        if not _float_close(pt.cumulative_wall_seconds, cum_wall):
+            raise FrontierEvalError(
+                f"{label}: trajectory cumulative_wall_seconds mismatch at attempt {idx}"
+            )
+
+        is_improved = False
+        inc_log = 0.0
+        if pt.verified:
+            if (
+                pt.metric_value is None
+                or not math.isfinite(pt.metric_value)
+                or pt.metric_value <= 0.0
+            ):
+                raise FrontierEvalError(
+                    f"{label}: verified attempt {idx} missing positive finite metric_value"
+                )
+            verified_attempts += 1
+            val = pt.metric_value
+            if best_verified is None or is_strict_improvement(res.direction, best_verified, val):
+                best_verified = val
+            if current_best is None:
+                effective_baseline = val
+                current_best = val
+            elif is_strict_improvement(res.direction, current_best, val):
+                inc_log = log_improvement(res.direction, current_best, val)
+                current_best = val
+                is_improved = True
+                improvement_count += 1
+                cum_log += inc_log
+                if calls_to_first is None:
+                    calls_to_first = idx
+                    time_to_first = cum_wall
+                    cost_to_first = cum_cost
+
+        if not _opt_float_close(pt.best_verified_metric, best_verified):
+            raise FrontierEvalError(
+                f"{label}: trajectory best_verified_metric mismatch at attempt {idx}"
+            )
+        if pt.is_improvement is not is_improved:
+            raise FrontierEvalError(f"{label}: trajectory is_improvement mismatch at attempt {idx}")
+        if not _float_close(pt.incremental_log_improvement, inc_log):
+            raise FrontierEvalError(
+                f"{label}: trajectory incremental_log_improvement mismatch at attempt {idx}"
+            )
+        if not _float_close(pt.cumulative_log_improvement, cum_log):
+            raise FrontierEvalError(
+                f"{label}: trajectory cumulative_log_improvement mismatch at attempt {idx}"
+            )
+
+    if res.total_cost_usd > res.budget.max_cost_usd + _BUDGET_EPS:
+        raise BudgetConfigurationError(
+            f"{label}: total_cost_usd ({res.total_cost_usd}) exceeds "
+            f"max_cost_usd ({res.budget.max_cost_usd})"
+        )
+    if res.total_wall_seconds > res.budget.max_wall_seconds + _BUDGET_EPS:
+        raise BudgetConfigurationError(
+            f"{label}: total_wall_seconds ({res.total_wall_seconds}) exceeds "
+            f"max_wall_seconds ({res.budget.max_wall_seconds})"
+        )
+    if res.verified_attempts != verified_attempts:
+        raise FrontierEvalError(
+            f"{label}: verified_attempts ({res.verified_attempts}) != replayed ({verified_attempts})"
+        )
+    if res.improvement_count != improvement_count:
+        raise FrontierEvalError(
+            f"{label}: improvement_count ({res.improvement_count}) != replayed ({improvement_count})"
+        )
+    if not _opt_float_close(res.effective_baseline, effective_baseline):
+        raise FrontierEvalError(
+            f"{label}: effective_baseline ({res.effective_baseline}) != replayed ({effective_baseline})"
+        )
+    if not _opt_float_close(res.best_verified_metric, best_verified):
+        raise FrontierEvalError(
+            f"{label}: best_verified_metric ({res.best_verified_metric}) != replayed ({best_verified})"
+        )
+    if not _float_close(res.cumulative_log_improvement, cum_log):
+        raise FrontierEvalError(
+            f"{label}: cumulative_log_improvement ({res.cumulative_log_improvement}) != replayed ({cum_log})"
+        )
+    if not _float_close(res.total_cost_usd, cum_cost):
+        raise FrontierEvalError(
+            f"{label}: total_cost_usd ({res.total_cost_usd}) != replayed ({cum_cost})"
+        )
+    if not _float_close(res.total_wall_seconds, cum_wall):
+        raise FrontierEvalError(
+            f"{label}: total_wall_seconds ({res.total_wall_seconds}) != replayed ({cum_wall})"
+        )
+    if res.calls_to_first_improvement != calls_to_first:
+        raise FrontierEvalError(
+            f"{label}: calls_to_first_improvement ({res.calls_to_first_improvement}) != "
+            f"replayed ({calls_to_first})"
+        )
+    if not _opt_float_close(res.time_to_first_improvement_seconds, time_to_first):
+        raise FrontierEvalError(
+            f"{label}: time_to_first_improvement_seconds ({res.time_to_first_improvement_seconds}) "
+            f"!= replayed ({time_to_first})"
+        )
+    if not _opt_float_close(res.cost_to_first_improvement_usd, cost_to_first):
+        raise FrontierEvalError(
+            f"{label}: cost_to_first_improvement_usd ({res.cost_to_first_improvement_usd}) "
+            f"!= replayed ({cost_to_first})"
+        )
+
+    actual_total_cost = cum_cost + res.rejected_cost_usd
+    expected_cost_per_imp = (
+        (actual_total_cost / improvement_count) if improvement_count > 0 else None
+    )
+    expected_cost_per_log = (actual_total_cost / cum_log) if cum_log > 0.0 else None
+    if not _opt_float_close(res.cost_per_verified_improvement, expected_cost_per_imp):
+        raise FrontierEvalError(
+            f"{label}: cost_per_verified_improvement ({res.cost_per_verified_improvement}) "
+            f"!= replayed ({expected_cost_per_imp})"
+        )
+    if not _opt_float_close(res.cost_per_unit_log_improvement, expected_cost_per_log):
+        raise FrontierEvalError(
+            f"{label}: cost_per_unit_log_improvement ({res.cost_per_unit_log_improvement}) "
+            f"!= replayed ({expected_cost_per_log})"
+        )
+
+
+def _normalize_run_budget_key(raw_key: str) -> str:
+    prefix = f"{algo_opt_pack.PACK_ID}:"
+    if raw_key.startswith(prefix):
+        rest = raw_key[len(prefix) :]
+        if rest.startswith(prefix):
+            return algo_opt_pack.canonical_task_id(rest)
+        return algo_opt_pack.canonical_task_id(raw_key)
+    return raw_key
+
+
+def _validate_run_integrity(
     run: FrontierEvalRun,
-    algo_opt_split_map: Mapping[str, tuple[EvalSplit, bool]] | None,
+    *,
+    registry: FrontierPackRegistry | None,
+    held_out_task_ids: frozenset[str] = frozenset(),
 ) -> None:
-    if not algo_opt_split_map:
-        return
+    """Validate declared metadata, registry digest, all packs' targets, budgets, and replayed trajectories."""
+    _validate_identifier(run.run_id, label="run_id")
+    if not run.arms:
+        raise FrontierEvalError(f"run {run.run_id}: declared arms cannot be empty")
+    if not run.targets:
+        raise FrontierEvalError(f"run {run.run_id}: declared targets cannot be empty")
+    if not run.budgets:
+        raise BudgetConfigurationError(f"run {run.run_id}: declared budgets cannot be empty")
+    if not run.results:
+        raise FrontierEvalError(f"run {run.run_id}: results cannot be empty")
+
+    declared_arm_ids = [arm.arm_id for arm in run.arms]
+    if len(set(declared_arm_ids)) != len(declared_arm_ids):
+        raise FrontierEvalError(f"run {run.run_id}: duplicate declared arm_id")
+    declared_arm_set = set(declared_arm_ids)
+
+    declared_targets: dict[tuple[str, str], PackTarget] = {}
+    expected_budget_keys: set[str] = set()
+    run_pack_ids: set[str] = set()
     for target in run.targets:
-        if target.pack_id == algo_opt_pack.PACK_ID:
-            expected = algo_opt_split_map.get(target.track_or_task)
-            if expected is None:
-                raise SplitIsolationError(
-                    f"unknown algo-opt-pack-v1 target: {target.track_or_task}"
-                )
-            if (target.split, target.never_train) != expected:
-                raise SplitIsolationError(
-                    f"target {target.track_or_task} split/never_train tampered: "
-                    f"got ({target.split}, {target.never_train}), expected {expected}"
-                )
+        canonical_track = _canonicalize_track_or_task(target.pack_id, target.track_or_task)
+        tkey = (target.pack_id, canonical_track)
+        if tkey in declared_targets:
+            raise FrontierEvalError(
+                f"run {run.run_id}: duplicate declared target {target.pack_id}:{canonical_track}"
+            )
+        declared_targets[tkey] = target
+        expected_budget_keys.add(_canonical_budget_key(target.pack_id, canonical_track))
+        run_pack_ids.add(target.pack_id)
+
+    normalized_budgets: dict[str, BudgetSpec] = {}
+    for raw_bkey, bspec in run.budgets.items():
+        try:
+            norm_bkey = _normalize_run_budget_key(raw_bkey)
+        except ValueError as exc:
+            raise BudgetConfigurationError(
+                f"run {run.run_id}: invalid budget key {raw_bkey!r}: {exc}"
+            ) from exc
+        if norm_bkey in normalized_budgets and normalized_budgets[norm_bkey] != bspec:
+            raise BudgetConfigurationError(
+                f"run {run.run_id}: conflicting duplicate budget alias for {norm_bkey!r}"
+            )
+        normalized_budgets[norm_bkey] = bspec
+
+    if set(normalized_budgets.keys()) != expected_budget_keys:
+        raise BudgetConfigurationError(
+            f"run {run.run_id}: declared budgets keys do not match declared targets"
+        )
+
+    seen_result_pairs: set[tuple[str, str, str]] = set()
     for res in run.results:
-        if res.pack_id == algo_opt_pack.PACK_ID:
-            expected = algo_opt_split_map.get(res.track_or_task)
-            if expected is None:
-                raise SplitIsolationError(f"unknown algo-opt-pack-v1 result: {res.track_or_task}")
-            if (res.split, res.never_train) != expected:
-                raise SplitIsolationError(
-                    f"result {res.track_or_task} split/never_train tampered: "
-                    f"got ({res.split}, {res.never_train}), expected {expected}"
-                )
+        if res.arm_id not in declared_arm_set:
+            raise FrontierEvalError(
+                f"run {run.run_id}: result references undeclared arm_id {res.arm_id!r}"
+            )
+        canonical_track = _canonicalize_track_or_task(res.pack_id, res.track_or_task)
+        tkey = (res.pack_id, canonical_track)
+        declared_target = declared_targets.get(tkey)
+        if declared_target is None:
+            raise FrontierEvalError(
+                f"run {run.run_id}: result references undeclared target "
+                f"{res.pack_id}:{canonical_track}"
+            )
+        pair_key = (res.arm_id, res.pack_id, canonical_track)
+        if pair_key in seen_result_pairs:
+            raise FrontierEvalError(
+                f"run {run.run_id}: duplicate result for arm={res.arm_id} "
+                f"target={res.pack_id}:{canonical_track}"
+            )
+        seen_result_pairs.add(pair_key)
+        run_pack_ids.add(res.pack_id)
+
+        if res.direction is not declared_target.direction:
+            raise PackVerificationError(
+                f"run {run.run_id}: result direction mismatch on {res.pack_id}:{canonical_track}"
+            )
+        if res.metric_key != declared_target.metric_key:
+            raise PackVerificationError(
+                f"run {run.run_id}: result metric_key mismatch on {res.pack_id}:{canonical_track}"
+            )
+        if res.baseline_metric != declared_target.baseline_metric:
+            raise PackVerificationError(
+                f"run {run.run_id}: result baseline_metric mismatch on "
+                f"{res.pack_id}:{canonical_track}"
+            )
+        if res.split != declared_target.split or res.never_train is not declared_target.never_train:
+            raise SplitIsolationError(
+                f"run {run.run_id}: result split/never_train mismatch on "
+                f"{res.pack_id}:{canonical_track}"
+            )
+        bkey = _canonical_budget_key(res.pack_id, canonical_track)
+        if res.budget != normalized_budgets[bkey]:
+            raise BudgetConfigurationError(
+                f"run {run.run_id}: result budget mismatch with declared budget on {bkey}"
+            )
+        _verify_result_integrity(res)
+
+    expected_pairs = {
+        (arm_id, pack_id, track)
+        for arm_id in declared_arm_set
+        for (pack_id, track) in declared_targets
+    }
+    if seen_result_pairs != expected_pairs:
+        raise FrontierEvalError(
+            f"run {run.run_id}: results do not match declared arms x targets matrix"
+        )
+
+    if registry is not None:
+        if not registry.matches_registry_sha256(run.registry_sha256, sorted(run_pack_ids)):
+            raise PackVerificationError(
+                f"run {run.run_id}: registry_sha256 {run.registry_sha256} does not match "
+                "authoritative pack registry"
+            )
+        for target in run.targets:
+            _validate_target_against_registry(target, registry, allow_held_out=True)
+    elif algo_opt_pack.PACK_ID in run_pack_ids:
+        expanded_held_out = _expand_held_out_ids(held_out_task_ids)
+        if not expanded_held_out:
+            raise SplitIsolationError(
+                f"run {run.run_id}: algo-opt-pack-v1 validation requires an authoritative "
+                "registry or non-empty held_out_task_ids"
+            )
+        for target in run.targets:
+            if target.pack_id == algo_opt_pack.PACK_ID:
+                canonical_track = _canonicalize_track_or_task(target.pack_id, target.track_or_task)
+                bare = algo_opt_pack.parse_task_id(canonical_track)
+                if (canonical_track in expanded_held_out or bare in expanded_held_out) and (
+                    target.split == "train" or not target.never_train
+                ):
+                    raise SplitIsolationError(
+                        f"run {run.run_id}: held_out task {canonical_track} mislabeled as train"
+                    )
 
 
 def _validate_run_object(
     obj: Mapping[str, object],
     *,
     label: str,
+    registry: FrontierPackRegistry | None,
     held_out_task_ids: frozenset[str],
-    algo_opt_split_map: Mapping[str, tuple[EvalSplit, bool]] | None,
 ) -> FrontierEvalRun:
     assert_no_never_train_payloads(obj, held_out_task_ids=held_out_task_ids)
     try:
         raw_json = json.dumps(obj, allow_nan=False)
         run = FrontierEvalRun.model_validate_json(raw_json)
-    except (ValidationError, TypeError, ValueError) as exc:
+    except (ValidationError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise FrontierEvalError(f"{label}: invalid FrontierEvalRun: {exc}") from exc
-    _validate_run_splits(run, algo_opt_split_map)
+    _validate_run_integrity(run, registry=registry, held_out_task_ids=held_out_task_ids)
     return run
 
 
 def _parse_run_file(
     path: Path,
     *,
+    registry: FrontierPackRegistry | None,
     held_out_task_ids: frozenset[str],
-    algo_opt_split_map: Mapping[str, tuple[EvalSplit, bool]] | None,
 ) -> list[FrontierEvalRun]:
     raw = read_regular_file_nofollow(path, max_bytes=MAX_JSON_FILE_BYTES, label=str(path))
     parsed_runs: list[FrontierEvalRun] = []
@@ -1495,8 +2098,8 @@ def _parse_run_file(
                 _validate_run_object(
                     obj,
                     label=f"{path}:{lineno}",
+                    registry=registry,
                     held_out_task_ids=held_out_task_ids,
-                    algo_opt_split_map=algo_opt_split_map,
                 )
             )
         if not parsed_runs:
@@ -1509,8 +2112,8 @@ def _parse_run_file(
             _validate_run_object(
                 cast(dict[str, object], parsed),
                 label=str(path),
+                registry=registry,
                 held_out_task_ids=held_out_task_ids,
-                algo_opt_split_map=algo_opt_split_map,
             )
         ]
     if isinstance(parsed, list):
@@ -1524,8 +2127,8 @@ def _parse_run_file(
                 _validate_run_object(
                     cast(dict[str, object], item),
                     label=f"{path}[{idx}]",
+                    registry=registry,
                     held_out_task_ids=held_out_task_ids,
-                    algo_opt_split_map=algo_opt_split_map,
                 )
             )
         return parsed_runs
@@ -1536,14 +2139,17 @@ def load_eval_runs(
     path: Path,
     *,
     registry: FrontierPackRegistry | None = None,
+    held_out_task_ids: frozenset[str] | None = None,
 ) -> tuple[FrontierEvalRun, ...]:
     """Load one or more ``FrontierEvalRun`` logs from a file or directory fail-closed."""
     refuse_symlinks_in_path(path)
     refuse_symlinks_in_path(path.absolute())
-    held_out_ids: frozenset[str] = (
-        registry.held_out_task_ids() if registry is not None else frozenset()
-    )
-    split_map = registry.algo_opt_split_map() if registry is not None else None
+    held_out_set: set[str] = set()
+    if registry is not None:
+        held_out_set.update(registry.held_out_task_ids())
+    if held_out_task_ids is not None:
+        held_out_set.update(_expand_held_out_ids(held_out_task_ids))
+    held_out_ids = frozenset(held_out_set)
 
     if path.is_dir():
         files: list[Path] = []
@@ -1561,8 +2167,8 @@ def load_eval_runs(
             loaded.extend(
                 _parse_run_file(
                     file_path,
+                    registry=registry,
                     held_out_task_ids=held_out_ids,
-                    algo_opt_split_map=split_map,
                 )
             )
         return tuple(loaded)
@@ -1570,8 +2176,8 @@ def load_eval_runs(
     return tuple(
         _parse_run_file(
             path,
+            registry=registry,
             held_out_task_ids=held_out_ids,
-            algo_opt_split_map=split_map,
         )
     )
 
@@ -1584,7 +2190,7 @@ def load_eval_runs(
 class ArmAggregateMetrics(_StrictFrozenModel):
     """Aggregate frontier metrics for one arm over a set of targets in one split."""
 
-    arm_id: str = Field(min_length=1)
+    arm_id: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     targets_evaluated: int = Field(ge=0)
     targets_improved: int = Field(ge=0)
     total_attempts: int = Field(ge=0)
@@ -1592,6 +2198,8 @@ class ArmAggregateMetrics(_StrictFrozenModel):
     total_improvements: int = Field(ge=0)
     total_cost_usd: float = Field(ge=0.0)
     total_wall_seconds: float = Field(ge=0.0)
+    rejected_cost_usd: float = Field(default=0.0, ge=0.0)
+    rejected_wall_seconds: float = Field(default=0.0, ge=0.0)
     total_log_improvement: float = Field(ge=0.0)
     mean_log_improvement: float = Field(ge=0.0)
     cost_per_verified_improvement: float | None = None
@@ -1603,8 +2211,8 @@ class ArmAggregateMetrics(_StrictFrozenModel):
 class PairwiseArmComparison(_StrictFrozenModel):
     """Head-to-head comparison between arm A and arm B on shared matched-budget targets."""
 
-    arm_a: str = Field(min_length=1)
-    arm_b: str = Field(min_length=1)
+    arm_a: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
+    arm_b: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
     shared_targets: int = Field(ge=0)
     arm_a_wins: int = Field(ge=0)
     arm_b_wins: int = Field(ge=0)
@@ -1612,7 +2220,7 @@ class PairwiseArmComparison(_StrictFrozenModel):
     delta_total_log_improvement: float
     delta_total_cost_usd: float
     delta_mean_calls_to_first_improvement: float | None = None
-    winner: str = Field(min_length=1)
+    winner: str = Field(min_length=1, pattern=IDENTIFIER_PATTERN)
 
 
 class SplitScorecard(_StrictFrozenModel):
@@ -1625,6 +2233,14 @@ class SplitScorecard(_StrictFrozenModel):
     arm_summaries: dict[str, ArmAggregateMetrics]
     per_pack: dict[str, dict[str, ArmAggregateMetrics]]
     pairwise_comparisons: tuple[PairwiseArmComparison, ...]
+
+    @model_validator(mode="after")
+    def _validate_identifiers(self) -> SplitScorecard:
+        for pid in self.pack_ids:
+            _validate_identifier(pid, label="pack_id")
+        for aid in self.arms:
+            _validate_identifier(aid, label="arm_id")
+        return self
 
 
 class ComparisonScorecard(_StrictFrozenModel):
@@ -1639,8 +2255,23 @@ class ComparisonScorecard(_StrictFrozenModel):
     by_split: dict[EvalSplit, SplitScorecard]
     scorecard_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @model_validator(mode="after")
+    def _validate_identifiers(self) -> ComparisonScorecard:
+        for rid in self.run_ids:
+            _validate_identifier(rid, label="run_id")
+        for pid in self.pack_ids:
+            _validate_identifier(pid, label="pack_id")
+        for aid in self.arms:
+            _validate_identifier(aid, label="arm_id")
+        return self
 
-def _aggregate_arm_results(arm_id: str, items: Sequence[TargetArmResult]) -> ArmAggregateMetrics:
+
+def _aggregate_arm_results(
+    arm_id: str,
+    items: Sequence[TargetArmResult],
+    *,
+    comparable_log_by_key: Mapping[tuple[str, str, str], float] | None = None,
+) -> ArmAggregateMetrics:
     targets_evaluated = len(items)
     targets_improved = sum(1 for r in items if r.improvement_count > 0)
     total_attempts = sum(r.attempts_executed for r in items)
@@ -1648,11 +2279,19 @@ def _aggregate_arm_results(arm_id: str, items: Sequence[TargetArmResult]) -> Arm
     total_improvements = sum(r.improvement_count for r in items)
     total_cost = sum(r.total_cost_usd for r in items)
     total_wall = sum(r.total_wall_seconds for r in items)
-    total_log = sum(r.cumulative_log_improvement for r in items)
+    rejected_cost = sum(r.rejected_cost_usd for r in items)
+    rejected_wall = sum(r.rejected_wall_seconds for r in items)
+    if comparable_log_by_key is not None:
+        total_log = sum(
+            comparable_log_by_key[(r.arm_id, r.pack_id, r.track_or_task)] for r in items
+        )
+    else:
+        total_log = sum(r.cumulative_log_improvement for r in items)
     mean_log = (total_log / targets_evaluated) if targets_evaluated > 0 else 0.0
 
-    cost_per_imp = (total_cost / total_improvements) if total_improvements > 0 else None
-    cost_per_log = (total_cost / total_log) if total_log > 0.0 else None
+    actual_total_cost = total_cost + rejected_cost
+    cost_per_imp = (actual_total_cost / total_improvements) if total_improvements > 0 else None
+    cost_per_log = (actual_total_cost / total_log) if total_log > 0.0 else None
 
     first_calls = [
         r.calls_to_first_improvement for r in items if r.calls_to_first_improvement is not None
@@ -1674,6 +2313,8 @@ def _aggregate_arm_results(arm_id: str, items: Sequence[TargetArmResult]) -> Arm
         total_improvements=total_improvements,
         total_cost_usd=total_cost,
         total_wall_seconds=total_wall,
+        rejected_cost_usd=rejected_cost,
+        rejected_wall_seconds=rejected_wall,
         total_log_improvement=total_log,
         mean_log_improvement=mean_log,
         cost_per_verified_improvement=cost_per_imp,
@@ -1695,7 +2336,6 @@ def summarize_frontier_runs(
     if not runs:
         raise FrontierEvalError("cannot summarize empty runs sequence")
 
-    split_map = registry.algo_opt_split_map() if registry is not None else None
     registries = {run.registry_sha256 for run in runs}
     if require_same_registry and len(registries) != 1:
         raise PackVerificationError(f"mismatched registry_sha256 across runs: {sorted(registries)}")
@@ -1703,10 +2343,14 @@ def summarize_frontier_runs(
 
     seen_keys: set[tuple[str, str, str, EvalSplit]] = set()
     budget_by_target: dict[tuple[str, str, EvalSplit], BudgetSpec] = {}
+    meta_by_target: dict[tuple[str, str, EvalSplit], tuple[MetricDirection, str, float | None]] = {}
     results_by_split: dict[EvalSplit, list[TargetArmResult]] = {}
+    all_arm_targets: dict[str, set[tuple[str, str, EvalSplit]]] = {}
 
     for run in runs:
-        _validate_run_splits(run, split_map)
+        _validate_run_integrity(run, registry=registry)
+        for arm in run.arms:
+            all_arm_targets.setdefault(arm.arm_id, set())
         for res in run.results:
             if res.split == "held_out" and not res.never_train:
                 raise SplitIsolationError(
@@ -1714,27 +2358,72 @@ def summarize_frontier_runs(
                 )
             if res.split == "train" and res.never_train:
                 raise SplitIsolationError(f"train result {res.track_or_task} flagged never_train")
-            dedup_key = (res.arm_id, res.pack_id, res.track_or_task, res.split)
+            canonical_track = _canonicalize_track_or_task(res.pack_id, res.track_or_task)
+            canonical_res = (
+                res
+                if res.track_or_task == canonical_track
+                else res.model_copy(update={"track_or_task": canonical_track})
+            )
+            dedup_key = (
+                canonical_res.arm_id,
+                canonical_res.pack_id,
+                canonical_res.track_or_task,
+                canonical_res.split,
+            )
             if dedup_key in seen_keys:
                 raise FrontierEvalError(
-                    f"duplicate result for arm={res.arm_id} target={res.pack_id}:{res.track_or_task}"
+                    f"duplicate result for arm={canonical_res.arm_id} "
+                    f"target={canonical_res.pack_id}:{canonical_res.track_or_task}"
                 )
             seen_keys.add(dedup_key)
 
-            target_key = (res.pack_id, res.track_or_task, res.split)
-            prior_budget = budget_by_target.get(target_key)
-            if prior_budget is None:
-                budget_by_target[target_key] = res.budget
-            elif require_matched_budget and prior_budget != res.budget:
-                raise BudgetConfigurationError(
-                    f"unmatched budget on {res.pack_id}:{res.track_or_task}: "
-                    f"{prior_budget} != {res.budget}"
+            target_key = (
+                canonical_res.pack_id,
+                canonical_res.track_or_task,
+                canonical_res.split,
+            )
+            prior_meta = meta_by_target.get(target_key)
+            current_meta = (
+                canonical_res.direction,
+                canonical_res.metric_key,
+                canonical_res.baseline_metric,
+            )
+            if prior_meta is None:
+                meta_by_target[target_key] = current_meta
+            elif prior_meta != current_meta:
+                raise PackVerificationError(
+                    f"inconsistent target metadata across runs for "
+                    f"{canonical_res.pack_id}:{canonical_res.track_or_task}: "
+                    f"{prior_meta} != {current_meta}"
                 )
 
-            results_by_split.setdefault(res.split, []).append(res)
+            prior_budget = budget_by_target.get(target_key)
+            if prior_budget is None:
+                budget_by_target[target_key] = canonical_res.budget
+            elif require_matched_budget and prior_budget != canonical_res.budget:
+                raise BudgetConfigurationError(
+                    f"unmatched budget on {canonical_res.pack_id}:{canonical_res.track_or_task}: "
+                    f"{prior_budget} != {canonical_res.budget}"
+                )
+
+            all_arm_targets.setdefault(canonical_res.arm_id, set()).add(target_key)
+            results_by_split.setdefault(canonical_res.split, []).append(canonical_res)
 
     if not results_by_split:
         raise FrontierEvalError("runs contain no evaluation results")
+
+    # Compare target sets across ALL arms BEFORE partitioning by split so arms missing
+    # an entire split are caught fail-closed under strict matched-target evaluation.
+    if require_matched_targets and len(all_arm_targets) > 1:
+        sorted_all_arms = sorted(all_arm_targets)
+        reference_arm = sorted_all_arms[0]
+        expected_targets = all_arm_targets[reference_arm]
+        for other_arm in sorted_all_arms[1:]:
+            if all_arm_targets[other_arm] != expected_targets:
+                raise BudgetConfigurationError(
+                    f"unmatched target sets across splits between "
+                    f"{reference_arm!r} and {other_arm!r}"
+                )
 
     all_pack_ids: set[str] = set()
     all_arms: set[str] = set()
@@ -1755,28 +2444,60 @@ def summarize_frontier_runs(
         by_arm_target: dict[str, dict[tuple[str, str], TargetArmResult]] = {
             arm: {} for arm in split_arms
         }
+        by_target: dict[tuple[str, str], list[TargetArmResult]] = {}
         for res in split_results:
+            tkey = (res.pack_id, res.track_or_task)
             by_arm[res.arm_id].append(res)
-            by_arm_target[res.arm_id][(res.pack_id, res.track_or_task)] = res
+            by_arm_target[res.arm_id][tkey] = res
+            by_target.setdefault(tkey, []).append(res)
 
-        if require_matched_targets and len(split_arms) > 1:
-            reference_arm = split_arms[0]
-            expected_targets = set(by_arm_target[reference_arm].keys())
-            for other_arm in split_arms[1:]:
-                other_targets = set(by_arm_target[other_arm].keys())
-                if other_targets != expected_targets:
-                    raise BudgetConfigurationError(
-                        f"unmatched target sets in split={split!r} between "
-                        f"{reference_arm!r} and {other_arm!r}"
+        # Compute common-anchor comparable log improvement for targets with baseline_metric=None
+        # so an arm with a worse first verified score can never outrank a strictly better best score.
+        comparable_log_by_key: dict[tuple[str, str, str], float] = {}
+        for tkey, t_results in by_target.items():
+            sample = t_results[0]
+            if sample.baseline_metric is None:
+                anchor_candidates: list[float] = []
+                for tr in t_results:
+                    if tr.effective_baseline is not None:
+                        anchor_candidates.append(tr.effective_baseline)
+                    if tr.best_verified_metric is not None:
+                        anchor_candidates.append(tr.best_verified_metric)
+                common_anchor: float | None = None
+                if anchor_candidates:
+                    common_anchor = (
+                        max(anchor_candidates)
+                        if sample.direction is MetricDirection.MINIMIZE
+                        else min(anchor_candidates)
+                    )
+                for tr in t_results:
+                    if common_anchor is not None and tr.best_verified_metric is not None:
+                        comparable_log_by_key[(tr.arm_id, tkey[0], tkey[1])] = log_improvement(
+                            tr.direction, common_anchor, tr.best_verified_metric
+                        )
+                    else:
+                        comparable_log_by_key[(tr.arm_id, tkey[0], tkey[1])] = 0.0
+            else:
+                for tr in t_results:
+                    comparable_log_by_key[(tr.arm_id, tkey[0], tkey[1])] = (
+                        tr.cumulative_log_improvement
                     )
 
-        arm_summaries = {arm: _aggregate_arm_results(arm, by_arm[arm]) for arm in split_arms}
+        arm_summaries = {
+            arm: _aggregate_arm_results(
+                arm,
+                by_arm[arm],
+                comparable_log_by_key=comparable_log_by_key,
+            )
+            for arm in split_arms
+        }
         per_pack: dict[str, dict[str, ArmAggregateMetrics]] = {}
         for pid in split_packs:
             per_pack[pid] = {
                 arm: _aggregate_arm_results(
                     arm,
                     [r for r in by_arm[arm] if r.pack_id == pid],
+                    comparable_log_by_key=comparable_log_by_key,
                 )
                 for arm in split_arms
                 if any(r.pack_id == pid for r in by_arm[arm])
@@ -1789,32 +2510,75 @@ def summarize_frontier_runs(
                 a_wins = 0
                 b_wins = 0
                 ties = 0
+                delta_log = 0.0
                 for tkey in shared:
-                    log_a = by_arm_target[arm_a][tkey].cumulative_log_improvement
-                    log_b = by_arm_target[arm_b][tkey].cumulative_log_improvement
-                    if log_a > log_b + _TIE_EPS:
-                        a_wins += 1
-                    elif log_b > log_a + _TIE_EPS:
-                        b_wins += 1
+                    res_a = by_arm_target[arm_a][tkey]
+                    res_b = by_arm_target[arm_b][tkey]
+                    if res_a.baseline_metric is None:
+                        best_a = res_a.best_verified_metric
+                        best_b = res_b.best_verified_metric
+                        if best_a is not None and best_b is not None:
+                            pair_delta = (
+                                (math.log(best_b) - math.log(best_a))
+                                if res_a.direction is MetricDirection.MINIMIZE
+                                else (math.log(best_a) - math.log(best_b))
+                            )
+                            delta_log += pair_delta
+                            if pair_delta > _TIE_EPS:
+                                a_wins += 1
+                            elif pair_delta < -_TIE_EPS:
+                                b_wins += 1
+                            else:
+                                ties += 1
+                        elif best_a is not None:
+                            a_wins += 1
+                            delta_log += comparable_log_by_key[(arm_a, tkey[0], tkey[1])]
+                        elif best_b is not None:
+                            b_wins += 1
+                            delta_log -= comparable_log_by_key[(arm_b, tkey[0], tkey[1])]
+                        else:
+                            ties += 1
                     else:
-                        ties += 1
-                sum_a = arm_summaries[arm_a]
-                sum_b = arm_summaries[arm_b]
-                delta_log = sum_a.total_log_improvement - sum_b.total_log_improvement
-                delta_cost = sum_a.total_cost_usd - sum_b.total_cost_usd
-                if (
-                    sum_a.mean_calls_to_first_improvement is not None
-                    and sum_b.mean_calls_to_first_improvement is not None
-                ):
-                    delta_calls: float | None = (
-                        sum_a.mean_calls_to_first_improvement
-                        - sum_b.mean_calls_to_first_improvement
+                        pair_delta = (
+                            res_a.cumulative_log_improvement - res_b.cumulative_log_improvement
+                        )
+                        delta_log += pair_delta
+                        if pair_delta > _TIE_EPS:
+                            a_wins += 1
+                        elif pair_delta < -_TIE_EPS:
+                            b_wins += 1
+                        else:
+                            ties += 1
+
+                shared_a = [by_arm_target[arm_a][tkey] for tkey in shared]
+                shared_b = [by_arm_target[arm_b][tkey] for tkey in shared]
+                delta_cost = sum(r.total_cost_usd + r.rejected_cost_usd for r in shared_a) - sum(
+                    r.total_cost_usd + r.rejected_cost_usd for r in shared_b
+                )
+                calls_a = [
+                    r.calls_to_first_improvement
+                    for r in shared_a
+                    if r.calls_to_first_improvement is not None
+                ]
+                calls_b = [
+                    r.calls_to_first_improvement
+                    for r in shared_b
+                    if r.calls_to_first_improvement is not None
+                ]
+                if calls_a and calls_b:
+                    delta_calls: float | None = (sum(calls_a) / len(calls_a)) - (
+                        sum(calls_b) / len(calls_b)
                     )
                 else:
                     delta_calls = None
+
                 if delta_log > _TIE_EPS:
                     winner = arm_a
                 elif delta_log < -_TIE_EPS:
+                    winner = arm_b
+                elif a_wins > b_wins:
+                    winner = arm_a
+                elif b_wins > a_wins:
                     winner = arm_b
                 else:
                     winner = "tie"
@@ -1878,11 +2642,11 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
     lines: list[str] = [
         "# Phase 2 External Frontier Evaluation Scorecard",
         "",
-        f"- **Registry SHA-256:** `{scorecard.registry_sha256}`",
-        f"- **Scorecard SHA-256:** `{scorecard.scorecard_sha256}`",
-        f"- **Runs:** {', '.join(f'`{rid}`' for rid in scorecard.run_ids)}",
-        f"- **Packs:** {', '.join(f'`{pid}`' for pid in scorecard.pack_ids)}",
-        f"- **Arms:** {', '.join(f'`{aid}`' for aid in scorecard.arms)}",
+        f"- **Registry SHA-256:** {_md_code(scorecard.registry_sha256)}",
+        f"- **Scorecard SHA-256:** {_md_code(scorecard.scorecard_sha256)}",
+        f"- **Runs:** {', '.join(_md_code(rid) for rid in scorecard.run_ids)}",
+        f"- **Packs:** {', '.join(_md_code(pid) for pid in scorecard.pack_ids)}",
+        f"- **Arms:** {', '.join(_md_code(aid) for aid in scorecard.arms)}",
         "",
     ]
 
@@ -1890,7 +2654,7 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
         section = scorecard.by_split.get(split_name)
         if section is None:
             continue
-        title = f"## Split: `{section.split}`"
+        title = f"## Split: {_md_code(section.split)}"
         if section.never_train:
             title += " (NEVER_TRAIN - Evaluation Only)"
         lines.append(title)
@@ -1904,17 +2668,18 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
 
         lines.extend(
             [
-                "| Arm | Targets | Improved | Attempts | Verified | Total Log Imp | Mean Log Imp | Cost USD | Cost/Imp | Mean Calls to 1st Imp |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Arm | Targets | Improved | Attempts | Verified | Total Log Imp | Mean Log Imp | Cost USD | Rej Cost USD | Cost/Imp | Mean Calls to 1st Imp |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for arm_id in section.arms:
             m = section.arm_summaries[arm_id]
             lines.append(
-                f"| `{arm_id}` | {m.targets_evaluated} | {m.targets_improved} | "
+                f"| {_md_code(arm_id)} | {m.targets_evaluated} | {m.targets_improved} | "
                 f"{m.total_attempts} | {m.verified_attempts} | "
                 f"{m.total_log_improvement:.6f} | {m.mean_log_improvement:.6f} | "
-                f"${m.total_cost_usd:.4f} | {_fmt_opt_float(m.cost_per_verified_improvement, 4)} | "
+                f"${m.total_cost_usd:.4f} | ${m.rejected_cost_usd:.4f} | "
+                f"{_fmt_opt_float(m.cost_per_verified_improvement, 4)} | "
                 f"{_fmt_opt_float(m.mean_calls_to_first_improvement, 2)} |"
             )
         lines.append("")
@@ -1923,8 +2688,8 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
         lines.append("")
         lines.extend(
             [
-                "| Pack | Arm | Targets | Improved | Total Log Imp | Cost USD | Mean Calls to 1st Imp |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+                "| Pack | Arm | Targets | Improved | Total Log Imp | Cost USD | Rej Cost USD | Mean Calls to 1st Imp |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for pid in section.pack_ids:
@@ -1932,8 +2697,9 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
             for arm_id in sorted(pack_arms):
                 m = pack_arms[arm_id]
                 lines.append(
-                    f"| `{pid}` | `{arm_id}` | {m.targets_evaluated} | {m.targets_improved} | "
-                    f"{m.total_log_improvement:.6f} | ${m.total_cost_usd:.4f} | "
+                    f"| {_md_code(pid)} | {_md_code(arm_id)} | {m.targets_evaluated} | "
+                    f"{m.targets_improved} | {m.total_log_improvement:.6f} | "
+                    f"${m.total_cost_usd:.4f} | ${m.rejected_cost_usd:.4f} | "
                     f"{_fmt_opt_float(m.mean_calls_to_first_improvement, 2)} |"
                 )
         lines.append("")
@@ -1949,10 +2715,11 @@ def render_scorecard_markdown(scorecard: ComparisonScorecard) -> str:
             )
             for cmp_row in section.pairwise_comparisons:
                 lines.append(
-                    f"| `{cmp_row.arm_a}` | `{cmp_row.arm_b}` | {cmp_row.shared_targets} | "
+                    f"| {_md_code(cmp_row.arm_a)} | {_md_code(cmp_row.arm_b)} | "
+                    f"{cmp_row.shared_targets} | "
                     f"{cmp_row.arm_a_wins} | {cmp_row.arm_b_wins} | {cmp_row.ties} | "
                     f"{cmp_row.delta_total_log_improvement:+.6f} | "
-                    f"{cmp_row.delta_total_cost_usd:+.4f} | `{cmp_row.winner}` |"
+                    f"{cmp_row.delta_total_cost_usd:+.4f} | {_md_code(cmp_row.winner)} |"
                 )
             lines.append("")
 

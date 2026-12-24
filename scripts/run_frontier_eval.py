@@ -35,6 +35,7 @@ from swarmlab.adapters.frontier_eval_harness import (  # noqa: E402
     atomic_write_text,
     load_eval_runs,
     render_scorecard_markdown,
+    sanitize_display_text,
     summarize_frontier_runs,
     verify_frontier_packs,
 )
@@ -87,14 +88,16 @@ def _make_spec_lock_checker(
 def _format_verify_human(registry: FrontierPackRegistry) -> str:
     lines = [
         f"PASS frontier-pack verification ({len(registry.pack_ids)} packs)",
-        f"registry_sha256: {registry.registry_sha256}",
+        f"registry_sha256: {sanitize_display_text(registry.registry_sha256)}",
     ]
     for pack_id in registry.pack_ids:
         rec = registry.packs[pack_id]
-        splits = ",".join(rec.splits)
-        counts = ", ".join(f"{k}={v}" for k, v in sorted(rec.task_counts.items()))
+        splits = ",".join(sanitize_display_text(s) for s in rec.splits)
+        counts = ", ".join(
+            f"{sanitize_display_text(k)}={v}" for k, v in sorted(rec.task_counts.items())
+        )
         lines.append(
-            f"  - {pack_id}: lock={rec.lock_sha256[:16]} "
+            f"  - {sanitize_display_text(pack_id)}: lock={rec.lock_sha256[:16]} "
             f"manifest={rec.manifest_sha256[:16]} "
             f"verifier={rec.wrapper_or_bench_sha256[:16]} "
             f"splits=[{splits}] ({counts})"
@@ -113,8 +116,8 @@ def _cmd_verify_packs(args: argparse.Namespace) -> int:
             pack_ids=FRONTIER_PACK_IDS,
             spec_lock_checker=checker,
         )
-    except (FrontierEvalError, ValueError, OSError) as exc:
-        print(f"error: verify-packs failed: {exc}", file=sys.stderr)
+    except (FrontierEvalError, ValueError, OSError, RecursionError, OverflowError) as exc:
+        print(f"error: verify-packs failed: {sanitize_display_text(str(exc))}", file=sys.stderr)
         return 1
 
     if as_json:
@@ -149,11 +152,15 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
                 pack_ids=FRONTIER_PACK_IDS,
                 spec_lock_checker=_make_spec_lock_checker(require_all_repo_packs=False),
             )
-        elif (ROOT / "problems" / "algo-opt-pack-v1").is_dir():
-            registry = verify_frontier_packs(
-                ROOT,
-                pack_ids=("algo-opt-pack-v1",),
+        elif (ROOT / "problems").is_dir():
+            available = tuple(
+                pid for pid in FRONTIER_PACK_IDS if (ROOT / "problems" / pid).is_dir()
             )
+            if available:
+                registry = verify_frontier_packs(
+                    ROOT,
+                    pack_ids=available,
+                )
 
         runs = load_eval_runs(runs_path, registry=registry)
         scorecard = summarize_frontier_runs(
@@ -179,8 +186,8 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
                 )
             else:
                 print(render_scorecard_markdown(scorecard), end="")
-    except (FrontierEvalError, ValueError, OSError) as exc:
-        print(f"error: summarize failed: {exc}", file=sys.stderr)
+    except (FrontierEvalError, ValueError, OSError, RecursionError, OverflowError) as exc:
+        print(f"error: summarize failed: {sanitize_display_text(str(exc))}", file=sys.stderr)
         return 1
     return 0
 

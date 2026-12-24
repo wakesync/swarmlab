@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 import pytest
+from pydantic import ValidationError
 
 from swarmlab.adapters import (
     algo_opt_pack,
@@ -22,16 +23,24 @@ from swarmlab.adapters import (
 )
 from swarmlab.adapters.frontier_eval_harness import (
     FRONTIER_PACK_IDS,
+    MAX_JSON_DEPTH,
+    MAX_JSON_INT,
+    MIN_JSON_INT,
+    ArmAggregateMetrics,
     ArmSpec,
     AttemptContext,
     BudgetConfigurationError,
     BudgetSpec,
     CandidateProposal,
+    ComparisonScorecard,
     FrontierEvalError,
     FrontierEvalRun,
     PackTarget,
     PackVerificationError,
+    PairwiseArmComparison,
     SplitIsolationError,
+    SplitScorecard,
+    TargetArmResult,
     VerificationOutcome,
     assert_no_never_train_payloads,
     atomic_write_json,
@@ -43,6 +52,7 @@ from swarmlab.adapters.frontier_eval_harness import (
     parse_strict_json,
     render_scorecard_markdown,
     run_verified_frontier_eval,
+    sanitize_display_text,
     summarize_frontier_runs,
     verify_frontier_packs,
 )
@@ -901,3 +911,761 @@ def test_cli_verify_packs_and_summarize_end_to_end(
     sym_out.symlink_to(real_out)
     assert cli.main(["summarize", "--runs", str(run_file), "--out-json", str(sym_out)]) == 1
     assert real_out.read_text(encoding="utf-8") == "{}\n"
+
+
+# ---------------------------------------------------------------------------
+# 6. R1 Regression Tests (P1-1 through P2-4)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_consensus_fast_baseline_none_no_ranking_inversion() -> None:
+    registry = verify_frontier_packs(ROOT)
+    target = registry.build_targets(pack_ids=(yukon_consensus_fast.PACK_ID,))[0]
+    assert target.baseline_metric is None
+    budget = BudgetSpec(max_attempts=2, max_cost_usd=2.0, max_wall_seconds=60.0)
+    arms = (
+        ArmSpec(arm_id="arm-a", label="Strong Single-Shot Arm"),
+        ArmSpec(arm_id="arm-b", label="Weak Two-Step Arm"),
+    )
+    # arm-a achieves 100 ns immediately (self-anchored cumulative_log_improvement=0.0);
+    # arm-b starts at 1000 ns and improves to 500 ns (self-anchored log=ln(2)=0.693).
+    # arm-a is 5x better and MUST win both head-to-head and aggregate ranking.
+    scores: dict[str, list[float]] = {
+        "arm-a": [100.0],
+        "arm-b": [1000.0, 500.0],
+    }
+
+    def solver(ctx: AttemptContext) -> CandidateProposal | None:
+        arm_scores = scores[ctx.arm.arm_id]
+        if ctx.attempt_index > len(arm_scores):
+            return None
+        return CandidateProposal(
+            candidate_id=f"{ctx.arm.arm_id}-{ctx.attempt_index}",
+            cost_usd=0.1,
+            wall_seconds=5.0,
+        )
+
+    def verifier(ctx: AttemptContext, _p: CandidateProposal) -> VerificationOutcome:
+        return VerificationOutcome(
+            verified=True,
+            metric_value=scores[ctx.arm.arm_id][ctx.attempt_index - 1],
+        )
+
+    run = evaluate_frontier_arms(
+        registry=registry,
+        arms=arms,
+        targets=(target,),
+        budgets=budget,
+        solver=solver,
+        verifier=verifier,
+        run_id="p1-1-ranking-check",
+    )
+    scorecard = summarize_frontier_runs([run], registry=registry)
+    eval_sc = scorecard.by_split["eval"]
+    cmp_row = eval_sc.pairwise_comparisons[0]
+    assert cmp_row.arm_a == "arm-a"
+    assert cmp_row.arm_b == "arm-b"
+    assert cmp_row.arm_a_wins == 1
+    assert cmp_row.arm_b_wins == 0
+    assert cmp_row.ties == 0
+    assert cmp_row.winner == "arm-a"
+    assert math.isclose(cmp_row.delta_total_log_improvement, math.log(5.0), rel_tol=1e-12)
+    assert (
+        eval_sc.arm_summaries["arm-a"].total_log_improvement
+        > eval_sc.arm_summaries["arm-b"].total_log_improvement
+    )
+    assert math.isclose(
+        eval_sc.arm_summaries["arm-a"].total_log_improvement
+        - eval_sc.arm_summaries["arm-b"].total_log_improvement,
+        math.log(5.0),
+        rel_tol=1e-12,
+    )
+
+    # Also verify verified single-shot [100] beats an arm with zero verified attempts.
+    run_vs_fail = evaluate_frontier_arms(
+        registry=registry,
+        arms=arms,
+        targets=(target,),
+        budgets=budget,
+        solver=lambda ctx: (
+            CandidateProposal(candidate_id=f"{ctx.arm.arm_id}-{ctx.attempt_index}", cost_usd=0.1)
+            if ctx.attempt_index == 1
+            else None
+        ),
+        verifier=lambda ctx, _p: (
+            VerificationOutcome(verified=True, metric_value=100.0)
+            if ctx.arm.arm_id == "arm-a"
+            else VerificationOutcome(verified=False, failure_reason="compile_error")
+        ),
+        run_id="p1-1-vs-fail",
+    )
+    sc_fail = summarize_frontier_runs([run_vs_fail], registry=registry)
+    assert sc_fail.by_split["eval"].pairwise_comparisons[0].winner == "arm-a"
+    assert sc_fail.by_split["eval"].pairwise_comparisons[0].arm_a_wins == 1
+
+
+def test_p1_2_summarize_recomputes_aggregates_enforces_caps_and_verifies_registry(
+    tmp_path: Path,
+) -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-check", label="Integrity Arm")
+    budget = BudgetSpec(max_attempts=2, max_cost_usd=1.0, max_wall_seconds=20.0)
+    _, valid_run = run_verified_frontier_eval(
+        ROOT,
+        arms=(arm,),
+        budgets=budget,
+        pack_ids=(yukon_proximity_prize.PACK_ID,),
+        tracks={yukon_proximity_prize.PACK_ID: ("binary-irs-reduction-threshold-lower",)},
+        run_id="p1-2-base",
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"c{ctx.attempt_index}",
+            cost_usd=0.25,
+            wall_seconds=4.0,
+        ),
+        verifier=lambda ctx, _p: VerificationOutcome(
+            verified=True,
+            metric_value=60.0 if ctx.attempt_index == 1 else 70.0,
+        ),
+    )
+
+    # Legitimate single-pack subset registry_sha256 validates cleanly against full 4-pack registry.
+    sc_ok = summarize_frontier_runs([valid_run], registry=registry)
+    assert sc_ok.arms == ("arm-check",)
+
+    base_dict = valid_run.model_dump(mode="json")
+
+    # 1. Every fabricated aggregate field must fail closed on load AND summarize.
+    fabricated_mutations: list[tuple[str, object]] = [
+        ("attempts_executed", 1),
+        ("verified_attempts", 1),
+        ("improvement_count", 1),
+        ("best_verified_metric", 120.0),
+        ("cumulative_log_improvement", 9.99),
+        ("total_cost_usd", 0.01),
+        ("total_wall_seconds", 0.5),
+        ("calls_to_first_improvement", 2),
+        ("time_to_first_improvement_seconds", 99.0),
+        ("cost_to_first_improvement_usd", 0.01),
+        ("cost_per_verified_improvement", 0.001),
+        ("cost_per_unit_log_improvement", 0.001),
+    ]
+    for field_name, fake_val in fabricated_mutations:
+        tampered = json.loads(json.dumps(base_dict))
+        tampered["results"][0][field_name] = fake_val
+        bad_file = tmp_path / f"fab_{field_name}.json"
+        atomic_write_json(bad_file, tampered)
+        with pytest.raises(FrontierEvalError):
+            load_eval_runs(bad_file, registry=registry)
+        tampered_run = FrontierEvalRun.model_validate_json(json.dumps(tampered))
+        with pytest.raises(FrontierEvalError):
+            summarize_frontier_runs([tampered_run], registry=registry)
+
+    # 2. Budget cap violations fail closed (cost, wall, attempts).
+    over_budget_cases = [
+        {"max_attempts": 1, "max_cost_usd": 1.0, "max_wall_seconds": 20.0},
+        {"max_attempts": 2, "max_cost_usd": 0.3, "max_wall_seconds": 20.0},
+        {"max_attempts": 2, "max_cost_usd": 1.0, "max_wall_seconds": 5.0},
+    ]
+    for idx, tight_budget in enumerate(over_budget_cases):
+        tampered = json.loads(json.dumps(base_dict))
+        tampered["budgets"][
+            f"{yukon_proximity_prize.PACK_ID}:binary-irs-reduction-threshold-lower"
+        ] = tight_budget
+        tampered["results"][0]["budget"] = tight_budget
+        tampered_run = FrontierEvalRun.model_validate_json(json.dumps(tampered))
+        with pytest.raises(BudgetConfigurationError):
+            summarize_frontier_runs([tampered_run], registry=registry)
+        bad_file = tmp_path / f"over_cap_{idx}.json"
+        atomic_write_json(bad_file, tampered)
+        with pytest.raises(BudgetConfigurationError):
+            load_eval_runs(bad_file, registry=registry)
+
+    # 3. Empty declared arms / targets / budgets rejected fail-closed.
+    for empty_key in ("arms", "targets", "budgets"):
+        tampered = json.loads(json.dumps(base_dict))
+        tampered[empty_key] = {} if empty_key == "budgets" else []
+        tampered_run = FrontierEvalRun.model_validate_json(json.dumps(tampered))
+        with pytest.raises(FrontierEvalError):
+            summarize_frontier_runs([tampered_run], registry=registry)
+
+    # 4. Non-algo-opt pack target tampering (unknown track on yukon-proximity-prize) rejected.
+    tampered_track = json.loads(json.dumps(base_dict))
+    tampered_track["targets"][0]["track_or_task"] = "nonexistent-track"
+    tampered_track["results"][0]["track_or_task"] = "nonexistent-track"
+    tampered_track["budgets"] = {
+        f"{yukon_proximity_prize.PACK_ID}:nonexistent-track": budget.model_dump()
+    }
+    with pytest.raises(PackVerificationError):
+        summarize_frontier_runs(
+            [FrontierEvalRun.model_validate_json(json.dumps(tampered_track))],
+            registry=registry,
+        )
+
+    # 5. Forged registry_sha256 rejected against authoritative --root registry.
+    tampered_digest = json.loads(json.dumps(base_dict))
+    tampered_digest["registry_sha256"] = "0" * 64
+    bad_digest_file = tmp_path / "forged_digest.json"
+    atomic_write_json(bad_digest_file, tampered_digest)
+    with pytest.raises(PackVerificationError):
+        load_eval_runs(bad_digest_file, registry=registry)
+    cli = _cli()
+    assert cli.main(["summarize", "--runs", str(bad_digest_file), "--root", str(ROOT)]) == 1
+
+
+def test_p1_3_forged_baseline_metric_and_metric_key_rejected() -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-a", label="Arm A")
+    budget = BudgetSpec(max_attempts=1, max_cost_usd=1.0, max_wall_seconds=10.0)
+
+    # Forged (lowered/inflated) baseline_metric on proximity-prize rejected.
+    forged_baseline = PackTarget(
+        pack_id=yukon_proximity_prize.PACK_ID,
+        track_or_task="binary-irs-reduction-threshold-lower",
+        direction=MetricDirection.MAXIMIZE,
+        metric_key="score",
+        baseline_metric=1.0,  # authoritative baseline is 53.0
+        split="eval",
+        never_train=False,
+    )
+    with pytest.raises(PackVerificationError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(arm,),
+            targets=(forged_baseline,),
+            budgets=budget,
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+        )
+
+    # Forged non-None baseline_metric on yukon-consensus-fast rejected.
+    forged_cf_baseline = PackTarget(
+        pack_id=yukon_consensus_fast.PACK_ID,
+        track_or_task="full",
+        direction=MetricDirection.MINIMIZE,
+        metric_key="latency_ns",
+        baseline_metric=999_999_999.0,  # authoritative baseline is None
+        split="eval",
+        never_train=False,
+    )
+    with pytest.raises(PackVerificationError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(arm,),
+            targets=(forged_cf_baseline,),
+            budgets=budget,
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+        )
+
+    # Bogus metric_key rejected.
+    forged_metric_key = PackTarget(
+        pack_id=yukon_commit_golf.PACK_ID,
+        track_or_task=yukon_commit_golf.DEFAULT_TRACK,
+        direction=MetricDirection.MINIMIZE,
+        metric_key="bogus_key",
+        baseline_metric=float(yukon_commit_golf.get_track().baseline_product_score),
+        split="eval",
+        never_train=False,
+    )
+    with pytest.raises(PackVerificationError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(arm,),
+            targets=(forged_metric_key,),
+            budgets=budget,
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+        )
+
+
+def test_p1_4_identifier_validation_and_markdown_terminal_escape_defense(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    injected = "evil\n\n## INJECTED\n\x1b[2J"
+    registry = verify_frontier_packs(ROOT)
+    target = registry.build_targets(pack_ids=(yukon_consensus_fast.PACK_ID,))[0]
+    budget = BudgetSpec(max_attempts=1, max_cost_usd=1.0, max_wall_seconds=10.0)
+    good_arm = ArmSpec(arm_id="arm-safe", label="Safe Arm")
+
+    # Strict identifier regex blocks injection at every model boundary.
+    with pytest.raises(ValidationError):
+        ArmSpec(arm_id=injected, label="Bad")
+    with pytest.raises(ValidationError):
+        PackTarget(
+            pack_id=yukon_consensus_fast.PACK_ID,
+            track_or_task=injected,
+            direction=MetricDirection.MINIMIZE,
+            metric_key="latency_ns",
+            split="eval",
+            never_train=False,
+        )
+    with pytest.raises(FrontierEvalError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(good_arm,),
+            targets=(target,),
+            budgets=budget,
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+            run_id=injected,
+        )
+
+    # CLI summarize rejects injected run_id / arm_id in JSON file AND sanitizes stderr output.
+    _, good_run = run_verified_frontier_eval(
+        ROOT,
+        arms=(good_arm,),
+        budgets=budget,
+        pack_ids=(yukon_consensus_fast.PACK_ID,),
+        run_id="safe-run",
+        solver=lambda _ctx: None,
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+    )
+    bad_json = good_run.model_dump(mode="json")
+    bad_json["run_id"] = injected
+    bad_file = tmp_path / "injected_run.json"
+    atomic_write_json(bad_file, bad_json)
+    cli = _cli()
+    assert cli.main(["summarize", "--runs", str(bad_file), "--root", str(ROOT)]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert "\n## INJECTED" not in err
+
+    # Defense-in-depth: Markdown renderer & sanitize_display_text neutralize escape payloads
+    # even on an unvalidated model_construct scorecard.
+    assert "\x1b" not in sanitize_display_text(injected)
+    assert "\n" not in sanitize_display_text(injected)
+    unvalidated_metrics = ArmAggregateMetrics.model_construct(
+        arm_id=injected,
+        targets_evaluated=1,
+        targets_improved=0,
+        total_attempts=1,
+        verified_attempts=1,
+        total_improvements=0,
+        total_cost_usd=0.1,
+        total_wall_seconds=1.0,
+        rejected_cost_usd=0.0,
+        rejected_wall_seconds=0.0,
+        total_log_improvement=0.0,
+        mean_log_improvement=0.0,
+    )
+    unvalidated_split = SplitScorecard.model_construct(
+        split="eval",
+        never_train=False,
+        pack_ids=(injected,),
+        arms=(injected,),
+        arm_summaries={injected: unvalidated_metrics},
+        per_pack={injected: {injected: unvalidated_metrics}},
+        pairwise_comparisons=(
+            PairwiseArmComparison.model_construct(
+                arm_a=injected,
+                arm_b="arm-safe",
+                shared_targets=1,
+                arm_a_wins=0,
+                arm_b_wins=0,
+                ties=1,
+                delta_total_log_improvement=0.0,
+                delta_total_cost_usd=0.0,
+                winner=injected,
+            ),
+        ),
+    )
+    unvalidated_sc = ComparisonScorecard.model_construct(
+        registry_sha256="a" * 64,
+        run_ids=(injected,),
+        pack_ids=(injected,),
+        arms=(injected,),
+        by_split={"eval": unvalidated_split},
+        scorecard_sha256="b" * 64,
+    )
+    rendered = render_scorecard_markdown(unvalidated_sc)
+    assert "\x1b" not in rendered
+    assert "\x1b[2J" not in rendered
+    assert not any(line.startswith("## INJECTED") for line in rendered.splitlines())
+
+
+def test_p1_5_export_train_records_and_load_fail_closed_without_registry(tmp_path: Path) -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-a", label="Arm A")
+    budget = BudgetSpec(max_attempts=1, max_cost_usd=1.0, max_wall_seconds=10.0)
+    _, held_out_run = run_verified_frontier_eval(
+        ROOT,
+        arms=(arm,),
+        budgets=budget,
+        pack_ids=(algo_opt_pack.PACK_ID,),
+        tracks={algo_opt_pack.PACK_ID: ("longest_lis",)},
+        algo_opt_split="held_out",
+        allow_held_out=True,
+        run_id="p1-5-held-out",
+        solver=lambda ctx: CandidateProposal(candidate_id=f"c{ctx.attempt_index}", cost_usd=0.05),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=2.0),
+    )
+
+    # Relabel longest_lis (a held_out task) as train / never_train=False.
+    relabeled_dict = held_out_run.model_dump(mode="json")
+    relabeled_dict["targets"][0]["split"] = "train"
+    relabeled_dict["targets"][0]["never_train"] = False
+    relabeled_dict["results"][0]["split"] = "train"
+    relabeled_dict["results"][0]["never_train"] = False
+    relabeled_run = FrontierEvalRun.model_validate_json(json.dumps(relabeled_dict))
+
+    # Fail-closed: calling export_train_records without registry or held_out_task_ids MUST fail.
+    with pytest.raises(SplitIsolationError):
+        export_train_records(relabeled_run)
+    with pytest.raises(SplitIsolationError):
+        export_train_records(relabeled_run, held_out_task_ids=frozenset())
+    with pytest.raises(SplitIsolationError):
+        export_train_records(relabeled_run, registry=registry)
+
+    # Fail-closed: load_eval_runs without registry on an algo-opt-pack-v1 file MUST fail.
+    relabeled_file = tmp_path / "relabeled_longest_lis.json"
+    atomic_write_json(relabeled_file, relabeled_dict)
+    with pytest.raises(SplitIsolationError):
+        load_eval_runs(relabeled_file)
+
+    # Even a legitimate train run requires an authoritative registry or held_out_task_ids.
+    _, train_run = run_verified_frontier_eval(
+        ROOT,
+        arms=(arm,),
+        budgets=budget,
+        pack_ids=(algo_opt_pack.PACK_ID,),
+        tracks={algo_opt_pack.PACK_ID: ("suffix_match",)},
+        algo_opt_split="train",
+        run_id="p1-5-train",
+        solver=lambda ctx: CandidateProposal(candidate_id=f"t{ctx.attempt_index}", cost_usd=0.05),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=2.0),
+    )
+    with pytest.raises(SplitIsolationError):
+        export_train_records(train_run)
+    exported = export_train_records([train_run, held_out_run], registry=registry)
+    assert len(exported) == 1
+    assert exported[0].track_or_task == "algo-opt-pack-v1:suffix_match"
+
+
+def test_p2_1_strict_json_float_overflow_int_bounds_and_recursion_error(tmp_path: Path) -> None:
+    # Float overflow (1e999 / -1e999) rejected fail-closed.
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json('{"score": 1e999}')
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json('{"score": -1e999}')
+
+    # 64-bit integer bounds enforced; huge digit strings rejected without crashing.
+    assert parse_strict_json(f'{{"max": {MAX_JSON_INT}, "min": {MIN_JSON_INT}}}') == {
+        "max": MAX_JSON_INT,
+        "min": MIN_JSON_INT,
+    }
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json(f'{{"too_big": {MAX_JSON_INT + 1}}}')
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json(f'{{"too_small": {MIN_JSON_INT - 1}}}')
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json('{"huge": ' + "9" * 5000 + "}")
+
+    # Depth exceeding MAX_JSON_DEPTH and extreme RecursionError depth both normalize to FrontierEvalError.
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json("[" * (MAX_JSON_DEPTH + 5) + "]" * (MAX_JSON_DEPTH + 5))
+    with pytest.raises(FrontierEvalError):
+        parse_strict_json("[" * 2500 + "]" * 2500)
+
+    # CLI exits cleanly with code 1 and zero Python tracebacks on overflow & deep recursion inputs.
+    for name, payload in (
+        ("overflow.json", '{"score": 1e999}\n'),
+        ("deep.json", "[" * 2500 + "]" * 2500 + "\n"),
+    ):
+        bad_file = tmp_path / name
+        bad_file.write_text(payload, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "scripts" / "run_frontier_eval.py"),
+                "summarize",
+                "--runs",
+                str(bad_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "Traceback" not in proc.stderr
+        assert "summarize failed" in proc.stderr
+
+
+def test_p2_2_over_budget_rejected_spend_recorded_and_counted_in_efficiency() -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm = ArmSpec(arm_id="arm-spend", label="Spend Arm")
+    target = registry.build_targets(
+        pack_ids=(yukon_proximity_prize.PACK_ID,),
+        tracks={yukon_proximity_prize.PACK_ID: ("binary-irs-reduction-threshold-lower",)},
+    )[0]
+    budget = BudgetSpec(max_attempts=4, max_cost_usd=0.5, max_wall_seconds=100.0)
+
+    # Attempt 1: solver 0.20 + verifier 0.00 = 0.20 (accepted, metric 106.0 -> log(2.0)).
+    # Attempt 2: solver 0.20 + verifier 0.30 = 0.50 -> 0.20 + 0.50 = 0.70 > 0.50 (rejected!).
+    run = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=budget,
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"c{ctx.attempt_index}",
+            cost_usd=0.20,
+            wall_seconds=3.0,
+        ),
+        verifier=lambda ctx, _p: VerificationOutcome(
+            verified=True,
+            metric_value=106.0 if ctx.attempt_index == 1 else 120.0,
+            verifier_cost_usd=0.30 if ctx.attempt_index == 2 else 0.0,
+            verifier_wall_seconds=7.0 if ctx.attempt_index == 2 else 0.0,
+        ),
+        run_id="p2-2-rejected-spend",
+    )
+    res = run.results[0]
+    assert res.attempts_executed == 1
+    assert res.attempts_rejected_budget == 1
+    assert math.isclose(res.total_cost_usd, 0.20, rel_tol=1e-12)
+    assert math.isclose(res.total_wall_seconds, 3.0, rel_tol=1e-12)
+    assert math.isclose(res.rejected_cost_usd, 0.50, rel_tol=1e-12)
+    assert math.isclose(res.rejected_wall_seconds, 10.0, rel_tol=1e-12)
+
+    # Actual spend = 0.20 + 0.50 = 0.70 MUST be reflected in efficiency ratios.
+    expected_log = math.log(106.0 / 53.0)
+    assert res.cost_per_verified_improvement is not None
+    assert math.isclose(res.cost_per_verified_improvement, 0.70, rel_tol=1e-12)
+    assert res.cost_per_unit_log_improvement is not None
+    assert math.isclose(res.cost_per_unit_log_improvement, 0.70 / expected_log, rel_tol=1e-12)
+
+    scorecard = summarize_frontier_runs([run], registry=registry)
+    summary = scorecard.by_split["eval"].arm_summaries["arm-spend"]
+    assert math.isclose(summary.total_cost_usd, 0.20, rel_tol=1e-12)
+    assert math.isclose(summary.rejected_cost_usd, 0.50, rel_tol=1e-12)
+    assert math.isclose(summary.rejected_wall_seconds, 10.0, rel_tol=1e-12)
+    assert summary.cost_per_verified_improvement is not None
+    assert math.isclose(summary.cost_per_verified_improvement, 0.70, rel_tol=1e-12)
+    assert summary.cost_per_unit_log_improvement is not None
+    assert math.isclose(summary.cost_per_unit_log_improvement, 0.70 / expected_log, rel_tol=1e-12)
+
+    # Pre-verifier rejection also records proposal cost & wall time.
+    run_pre = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm,),
+        targets=(target,),
+        budgets=BudgetSpec(max_attempts=4, max_cost_usd=0.5, max_wall_seconds=100.0),
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"p{ctx.attempt_index}",
+            cost_usd=0.20 if ctx.attempt_index == 1 else 0.40,
+            wall_seconds=2.0 if ctx.attempt_index == 1 else 6.0,
+        ),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=106.0),
+        run_id="p2-2-pre-verifier-reject",
+    )
+    res_pre = run_pre.results[0]
+    assert math.isclose(res_pre.rejected_cost_usd, 0.40, rel_tol=1e-12)
+    assert math.isclose(res_pre.rejected_wall_seconds, 6.0, rel_tol=1e-12)
+    assert res_pre.cost_per_verified_improvement is not None
+    assert math.isclose(res_pre.cost_per_verified_improvement, 0.60, rel_tol=1e-12)
+
+
+def test_p2_3_canonicalize_algo_opt_task_aliases(tmp_path: Path) -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm_a = ArmSpec(arm_id="arm-a", label="Arm A")
+    arm_b = ArmSpec(arm_id="arm-b", label="Arm B")
+    budget = BudgetSpec(max_attempts=1, max_cost_usd=1.0, max_wall_seconds=10.0)
+
+    # Duplicate alias in build_targets rejected fail-closed.
+    with pytest.raises(FrontierEvalError):
+        registry.build_targets(
+            pack_ids=(algo_opt_pack.PACK_ID,),
+            tracks={algo_opt_pack.PACK_ID: ("suffix_match", "algo-opt-pack-v1:suffix_match")},
+        )
+
+    # PackTarget canonicalizes bare alias to algo-opt-pack-v1:suffix_match.
+    bare_target = PackTarget(
+        pack_id=algo_opt_pack.PACK_ID,
+        track_or_task="suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_key="speedup",
+        baseline_metric=1.0,
+        split="train",
+        never_train=False,
+    )
+    canon_target = PackTarget(
+        pack_id=algo_opt_pack.PACK_ID,
+        track_or_task="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_key="speedup",
+        baseline_metric=1.0,
+        split="train",
+        never_train=False,
+    )
+    assert bare_target.track_or_task == "algo-opt-pack-v1:suffix_match"
+
+    # Duplicate alias in evaluate_frontier_arms rejected fail-closed.
+    with pytest.raises(FrontierEvalError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(arm_a,),
+            targets=(bare_target, canon_target),
+            budgets=budget,
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+        )
+
+    # Conflicting budgets under bare vs canonical alias rejected fail-closed.
+    with pytest.raises(BudgetConfigurationError):
+        evaluate_frontier_arms(
+            registry=registry,
+            arms=(arm_a,),
+            targets=(bare_target,),
+            budgets={
+                "suffix_match": budget,
+                "algo-opt-pack-v1:suffix_match": BudgetSpec(
+                    max_attempts=3, max_cost_usd=1.0, max_wall_seconds=10.0
+                ),
+            },
+            solver=lambda _ctx: None,
+            verifier=lambda _ctx, _p: VerificationOutcome(verified=False),
+        )
+
+    # Bare alias budget key resolves cleanly and stores canonical budget key.
+    run_a = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_a,),
+        targets=(bare_target,),
+        budgets={"suffix_match": budget},
+        solver=lambda ctx: CandidateProposal(candidate_id=f"a{ctx.attempt_index}", cost_usd=0.1),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=4.0),
+        run_id="p2-3-run-a",
+    )
+    assert "algo-opt-pack-v1:suffix_match" in run_a.budgets
+    assert run_a.results[0].track_or_task == "algo-opt-pack-v1:suffix_match"
+
+    run_b = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_b,),
+        targets=(canon_target,),
+        budgets={"algo-opt-pack-v1:suffix_match": budget},
+        solver=lambda ctx: CandidateProposal(candidate_id=f"b{ctx.attempt_index}", cost_usd=0.1),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=2.0),
+        run_id="p2-3-run-b",
+    )
+
+    # Even if an external JSON log uses bare "suffix_match", loading canonicalizes and groups properly.
+    raw_a = run_a.model_dump(mode="json")
+    raw_a["targets"][0]["track_or_task"] = "suffix_match"
+    raw_a["results"][0]["track_or_task"] = "suffix_match"
+    file_a = tmp_path / "bare_a.json"
+    file_b = tmp_path / "canon_b.json"
+    atomic_write_json(file_a, raw_a)
+    atomic_write_json(file_b, run_b.model_dump(mode="json"))
+
+    loaded = load_eval_runs(tmp_path, registry=registry)
+    assert len(loaded) == 2
+    sc = summarize_frontier_runs(loaded, registry=registry)
+    cmp_row = sc.by_split["train"].pairwise_comparisons[0]
+    assert cmp_row.shared_targets == 1
+    assert cmp_row.winner == "arm-a"
+
+    # Same arm appearing under bare alias in one file and canonical in another is rejected as duplicate.
+    raw_a_dup = run_a.model_dump(mode="json")
+    raw_a_dup["run_id"] = "p2-3-run-a-dup"
+    dup_run = FrontierEvalRun.model_validate_json(json.dumps(raw_a_dup))
+    loaded_a = load_eval_runs(file_a, registry=registry)[0]
+    with pytest.raises(FrontierEvalError):
+        summarize_frontier_runs([loaded_a, dup_run], registry=registry)
+
+
+def test_p2_4_matched_target_absent_arm_and_pairwise_shared_only_deltas() -> None:
+    registry = verify_frontier_packs(ROOT)
+    arm_a = ArmSpec(arm_id="arm-a", label="Arm A")
+    arm_b = ArmSpec(arm_id="arm-b", label="Arm B")
+    budget = BudgetSpec(max_attempts=1, max_cost_usd=1.0, max_wall_seconds=10.0)
+
+    eval_targets = registry.build_targets(
+        pack_ids=(yukon_proximity_prize.PACK_ID,),
+        tracks={
+            yukon_proximity_prize.PACK_ID: (
+                "binary-irs-reduction-threshold-lower",
+                "binary-irs-reduction-threshold-upper",
+            )
+        },
+    )
+    t_lower, t_upper = eval_targets
+    train_target = registry.build_targets(
+        pack_ids=(algo_opt_pack.PACK_ID,),
+        tracks={algo_opt_pack.PACK_ID: ("suffix_match",)},
+        algo_opt_split="train",
+    )[0]
+
+    # Part 1: arm-a evaluated on eval + train; arm-b evaluated ONLY on eval (absent from train).
+    # Default strict matched-targets MUST catch the missing split fail-closed!
+    run_eval_both = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_a, arm_b),
+        targets=(t_lower,),
+        budgets=budget,
+        solver=lambda ctx: CandidateProposal(candidate_id=f"{ctx.arm.arm_id}-e", cost_usd=0.1),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=60.0),
+        run_id="p2-4-eval-both",
+    )
+    run_train_only_a = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_a,),
+        targets=(train_target,),
+        budgets=budget,
+        solver=lambda ctx: CandidateProposal(candidate_id=f"{ctx.arm.arm_id}-t", cost_usd=0.1),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=3.0),
+        run_id="p2-4-train-a",
+    )
+    with pytest.raises(BudgetConfigurationError):
+        summarize_frontier_runs([run_eval_both, run_train_only_a], registry=registry)
+
+    # Part 2: Under require_matched_targets=False (--allow-unmatched-targets), pairwise deltas
+    # and winner MUST be computed strictly over shared targets!
+    # On shared target t_lower (baseline 53.0, MAXIMIZE):
+    #   arm-a scores 60.0 (cost 0.10), arm-b scores 106.0 (cost 0.20) -> arm-b wins t_lower!
+    # On unshared target t_upper (baseline 128.0, MINIMIZE):
+    #   arm-a alone scores 16.0 (huge log(8.0) gain, cost 0.50).
+    run_a_two = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_a,),
+        targets=(t_lower, t_upper),
+        budgets=budget,
+        solver=lambda ctx: CandidateProposal(
+            candidate_id=f"a-{ctx.target.track_or_task}",
+            cost_usd=0.10 if ctx.target.track_or_task == t_lower.track_or_task else 0.50,
+        ),
+        verifier=lambda ctx, _p: VerificationOutcome(
+            verified=True,
+            metric_value=60.0 if ctx.target.track_or_task == t_lower.track_or_task else 16.0,
+        ),
+        run_id="p2-4-arm-a-two",
+    )
+    run_b_one = evaluate_frontier_arms(
+        registry=registry,
+        arms=(arm_b,),
+        targets=(t_lower,),
+        budgets=budget,
+        solver=lambda _ctx: CandidateProposal(candidate_id="b-lower", cost_usd=0.20),
+        verifier=lambda _ctx, _p: VerificationOutcome(verified=True, metric_value=106.0),
+        run_id="p2-4-arm-b-one",
+    )
+    sc_unmatched = summarize_frontier_runs(
+        [run_a_two, run_b_one],
+        registry=registry,
+        require_matched_targets=False,
+    )
+    cmp_row = sc_unmatched.by_split["eval"].pairwise_comparisons[0]
+    assert cmp_row.shared_targets == 1
+    assert cmp_row.arm_a_wins == 0
+    assert cmp_row.arm_b_wins == 1
+    assert cmp_row.ties == 0
+    expected_shared_delta_log = math.log(60.0 / 53.0) - math.log(106.0 / 53.0)
+    assert math.isclose(
+        cmp_row.delta_total_log_improvement, expected_shared_delta_log, rel_tol=1e-12
+    )
+    assert math.isclose(cmp_row.delta_total_cost_usd, 0.10 - 0.20, rel_tol=1e-12)
+    assert cmp_row.winner == "arm-b"
+    # Verify TargetArmResult type import stays exercised cleanly.
+    assert isinstance(run_a_two.results[0], TargetArmResult)
