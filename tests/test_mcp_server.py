@@ -46,7 +46,13 @@ from swarmlab.mcp.prescreen import commit_hash, screen_patch
 from swarmlab.mcp.receipts import KEY_FILE, McpReceipt, log_improvement, verify_receipt
 from swarmlab.mcp.server import MAX_MESSAGE_BYTES, McpHttpServer, McpSession
 from swarmlab.mcp.service import DATABASE_FILE, BountyService
-from swarmlab.mcp.witness import SAMPLE_BOUNTIES, WitnessBackend, sample_witness
+from swarmlab.mcp.witness import (
+    SAMPLE_BOUNTIES,
+    SAMPLE_CHECKERS,
+    DataOnlyWitness,
+    WitnessBackend,
+    sample_witness,
+)
 
 GOLOMB = SAMPLE_BOUNTIES[0]
 SIDON = SAMPLE_BOUNTIES[1]
@@ -778,9 +784,9 @@ def test_recover_running_and_fence(tmp_path: Path, clock: Clock) -> None:
     old = svc.store.find(submission_id=sub.submission_id)
     assert old is not None
     clock.now += 2
-    restarted = make_service(tmp_path, clock)
-    restarted.store.reclaim(clock())
-    assert restarted.store.start(sub, "new", clock(), 1)
+    restarted = make_service(tmp_path, clock, limits=Limits(max_witness_attempts=4))
+    restarted.expire(dispatch=False)
+    assert restarted.store.start(restarted.store.queued()[0], "new", clock(), 1)
 
     def forbidden(best: float, eligible: bool) -> McpReceipt:
         pytest.fail("stale worker signed a result")
@@ -930,3 +936,84 @@ def test_restart_after_process_death(tmp_path: Path, clock: Clock) -> None:
     restarted = make_service(tmp_path, clock)
     assert restarted.recover() == 1
     assert restarted.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def test_pending_before_later_reveal(service: BountyService, clock: Clock) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    clock.now += 5
+    bob = submit(service, ruler_patch(RULER_55), "bob")
+    assert bob["status"] == "pending"
+    clock.now += 5
+    lease = claim(service, "carol")
+    patch = ruler_patch(RULER_70)
+    commit(service, lease, patch, "carol")
+    clock.now += 55
+    later = obj(reveal(service, lease, patch, "carol")["receipt"])
+    earlier = obj(
+        service.get_receipt(GetReceiptArgs(submission_id=str(bob["submission_id"])))["receipt"]
+    )
+    assert (earlier["baseline_metric"], earlier["marginal_delta"]) == (80, 25)
+    assert (later["baseline_metric"], later["marginal_delta"]) == (55, 0)
+
+
+def test_same_pid_restart_and_crash_cap(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline)
+    submit(svc, ruler_patch(RULER_55))
+    sub = svc.store.queued()[0]
+    assert svc.store.start(sub, f"{os.getpid()}:gone", clock(), 1800)
+    peer = make_service(tmp_path, clock)
+    peer.expire(dispatch=False)
+    retry = peer.store.queued()[0]
+    assert retry.witness_attempts == 2
+    assert peer.store.start(retry, f"{os.getpid()}:gone2", clock(), 1800)
+    assert peer.recover() == peer.recover() == 0
+    result = peer.get_receipt(GetReceiptArgs(submission_id=sub.submission_id))
+    assert result["status"] == "rejected" and result["signature_valid"]
+    assert obj(result["receipt"])["verdict"] == "error"
+
+
+def test_stale_peer_heartbeat(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline)
+    submit(svc, ruler_patch(RULER_55))
+    sub = svc.store.queued()[0]
+    assert svc.store.start(sub, "remote", clock(), 1800)
+    clock.now += 100
+    svc.store.heartbeat(sub.lease_id, "remote", clock())
+    clock.now += 100
+    peer = make_service(tmp_path, clock)
+    assert peer.recover() == 0
+    clock.now += 21
+    assert peer.recover() == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local PID liveness check")
+@pytest.mark.parametrize("action", ["claim", "submit", "receipt"])
+def test_live_peer_reclaims(tmp_path: Path, clock: Clock, action: str) -> None:
+    peer = make_service(tmp_path, clock)
+    prior = submit(peer, ruler_patch(RULER_70), "bob")
+    lease = claim(peer, "carol")
+    patch = ruler_patch(RULER_70)
+    child = multiprocessing.get_context("spawn").Process(target=crash_mid_witness, args=(tmp_path,))
+    child.start()
+    child.join(10)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 42
+    if action == "claim":
+        claim(peer)
+    elif action == "submit":
+        commit(peer, lease, patch, "carol")
+        reveal(peer, lease, patch, "carol")
+    else:
+        peer.get_receipt(GetReceiptArgs(submission_id=str(prior["submission_id"])))
+    peer.close()
+    assert peer.store.current_best()[GOLOMB.bounty_id] == 55
+
+
+def test_data_only_custom_timeout(tmp_path: Path) -> None:
+    spec = GOLOMB.model_copy(update={"verification_seconds": 60})
+    svc = BountyService(
+        tmp_path, [spec], DataOnlyWitness([spec], SAMPLE_CHECKERS), principal="alice"
+    )
+    assert submit(svc, ruler_patch(RULER_55))["status"] == "verified"

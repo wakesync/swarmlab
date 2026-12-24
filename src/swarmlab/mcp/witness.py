@@ -134,7 +134,10 @@ class DataOnlyWitness:
         metric: float | None = None
         failure: str | None = None
         guard = screen_patch(attempt.patch_diff, problem, Limits().max_patch_bytes)
-        if problem != bounty.problem or attempt.base_sha != problem.base_sha:
+        if (
+            problem not in (bounty.problem, bounty.verification_problem)
+            or attempt.base_sha != problem.base_sha
+        ):
             verdict, failure = Verdict.ERROR, "attempt does not match the pinned bounty"
         elif not guard.ok:
             verdict, failure = Verdict.REJECTED_HOSTILE, guard.reason

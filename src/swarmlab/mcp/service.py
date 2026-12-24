@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from pydantic import ValidationError
 
@@ -88,6 +88,11 @@ def iso_utc(epoch: float) -> str:
 
 
 class BountyService:
+    # Shared by all service instances in this process. Serialize registration
+    # with reclamation so a snapshot cannot miss a newly started worker.
+    _workers_lock = threading.Lock()
+    _active_workers: ClassVar[set[str]] = set()
+
     def __init__(
         self,
         state_dir: Path,
@@ -125,10 +130,30 @@ class BountyService:
     def public_key_hex(self) -> str:
         return self._key.public_key_hex
 
+    def _schedule(self, submission: Submission) -> None:
+        # Retries must not multiply executor entries or bypass backoff.
+        with self._schedule_lock:
+            if submission.submission_id not in self._scheduled:
+                self._pool.submit(self._process, submission)
+                self._scheduled.add(submission.submission_id)
+
+    def expire(self, *, dispatch: bool = True) -> None:
+        now = self._clock()
+        self.store.expire(now)
+        with self._workers_lock:
+            reclaimed = self.store.reclaim(
+                now, active_worker_ids=self._active_workers, bounties=self._bounties
+            )
+        for sub in reclaimed:
+            if sub.witness_attempts >= self._limits.max_witness_attempts:
+                self._finalize(sub, "queued", Verdict.ERROR, None, "Witness crash limit reached")
+            elif dispatch:
+                self._schedule(sub)
+        self._settle()
+
     def recover(self) -> int:
         """Finish submissions that were queued when an earlier process stopped."""
-        self.store.expire(self._clock())
-        self.store.reclaim(self._clock())
+        self.expire(dispatch=False)
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
         for submission in pending:
             self._run_witness(submission)
@@ -144,8 +169,7 @@ class BountyService:
             raise McpError("deposit_required", f"the deposit ledger refused this {action}")
 
     def list_bounties(self, args: ListBountiesArgs) -> dict[str, object]:
-        self.store.expire(self._clock())
-        self._settle()
+        self.expire()
         best = self.store.current_best()
         return {
             "receipt_public_key_hex": self.public_key_hex,
@@ -183,6 +207,7 @@ class BountyService:
             state="leased",
             expires_at=now + self._limits.lease_seconds,
         )
+        self.expire()
         self.store.claim(lease, now, self._limits)
         return {
             "lease_id": lease.lease_id,
@@ -213,7 +238,7 @@ class BountyService:
     def submit_patch(self, args: SubmitPatchArgs, *, background: bool = False) -> dict[str, object]:
         if self.principal is not None and self.principal != args.contributor_id:
             raise McpError("unauthorized", "contributor not registered for this service")
-        self.store.expire(self._clock())
+        self.expire()
         # Check ownership first, so a stranger cannot use up someone else's quota here.
         lease = self.store.require_lease(args.lease_id, args.contributor_id, self._clock())
         if lease.state in ("leased", "committed"):
@@ -237,32 +262,27 @@ class BountyService:
                 submission = self._finalize(
                     submission, "revealed", Verdict.REJECTED_HOSTILE, None, screen.reason
                 )
+                self._settle()
                 return self._status(submission)
             attempt = self._attempt(submission, bounty, patch)
             self.store.enqueue(submission, attempt.model_dump_json(), self._limits, self._clock())
             submission = self._reload(submission)
         if submission.state == "queued":
             if background:
-                # Retries must not multiply executor entries or bypass backoff.
-                with self._schedule_lock:
-                    if submission.submission_id not in self._scheduled:
-                        self._pool.submit(self._process, submission)
-                        self._scheduled.add(submission.submission_id)
+                self._schedule(submission)
             else:
                 submission = self._run_witness(submission)
         return self._status(submission)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
-        self.store.expire(self._clock())
-        self._settle()
+        self.expire()
         found = self.store.find(submission_id=args.submission_id, receipt_id=args.receipt_id)
         if found is None:
             raise McpError("not_found", "no such submission or receipt")
         return self._status(found)
 
     def leaderboard(self, args: LeaderboardArgs) -> dict[str, object]:
-        self.store.expire(self._clock())
-        self._settle()
+        self.expire()
         if args.track == "open_arena":
             return {
                 "track": "open_arena",
@@ -334,6 +354,19 @@ class BountyService:
     def _run_witness(self, submission: Submission) -> Submission:
         """Verify a queued submission. If the Witness crashes it stays queued for a retry."""
         worker = f"{os.getpid()}:{secrets.token_hex(16)}"
+        if submission.witness_attempts >= self._limits.max_witness_attempts:
+            return self._finalize(
+                submission, "queued", Verdict.ERROR, None, "Witness crash limit reached"
+            )
+        with self._workers_lock:
+            self._active_workers.add(worker)
+        try:
+            return self._run_registered(submission, worker)
+        finally:
+            with self._workers_lock:
+                self._active_workers.discard(worker)
+
+    def _run_registered(self, submission: Submission, worker: str) -> Submission:
         spec = self._bounties[submission.bounty_id]
         ttl = spec.verification_seconds
         if not self.store.start(submission, worker, self._clock(), ttl):
@@ -376,13 +409,7 @@ class BountyService:
     def _verify(self, submission: Submission, bounty: BountySpec, deadline: float) -> Submission:
         assert submission.attempt_json is not None
         attempt = Attempt.model_validate_json(submission.attempt_json)
-        problem = bounty.problem.model_copy(
-            update={
-                "verifier": bounty.problem.verifier.model_copy(
-                    update={"timeout_seconds": bounty.verification_seconds}
-                )
-            }
-        )
+        problem = bounty.verification_problem
         samples: list[VerificationReceipt] = []
         for _ in range(bounty.min_replicates if bounty.timed else 1):
             # Only the pool worker may mutate the ledger. A backend ignoring its

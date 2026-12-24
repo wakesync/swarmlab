@@ -82,6 +82,16 @@ class BountySpec(BaseModel):
         return self
 
     @property
+    def verification_problem(self) -> ProblemSpec:
+        return self.problem.model_copy(
+            update={
+                "verifier": self.problem.verifier.model_copy(
+                    update={"timeout_seconds": self.verification_seconds}
+                )
+            }
+        )
+
+    @property
     def bounty_id(self) -> str:
         return self.problem.problem_id
 

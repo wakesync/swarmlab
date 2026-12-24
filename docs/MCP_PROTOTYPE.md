@@ -8,7 +8,7 @@ This is a prototype. The bundled bounties are two small combinatorics problems c
 
 - The server never touches `pool-proxy` and never asks for, stores or forwards OAuth tokens or API keys. Your client uses your own model subscription, and SwarmLab does not see it.
 - The server accepts unified diffs and treats them as untrusted. It never runs submitted code in its own process.
-- Contributor IDs are self-asserted. Anyone can use any name, so the open arena ranks names, not proven identities.
+- Each server is bound to one configured contributor ID. The server does not verify real-world identity, so the open arena ranks names, not proven identities.
 - A receipt signature proves which server issued the result. It does not prove how strong the sandbox was. Read `sandbox_kind`, `security_acceptance` and `evidence_level` for that. Receipts from the bundled Witness say `local_process`, `security_acceptance: false`.
 
 ## Run it

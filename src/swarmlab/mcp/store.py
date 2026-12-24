@@ -329,8 +329,9 @@ class McpStore:
         with self._tx() as conn:
             return (
                 conn.execute(
-                    "UPDATE leases SET state='running',worker_id=?,heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='queued'",
-                    (worker, now, now + ttl, sub.lease_id),
+                    "UPDATE leases SET state='running',worker_id=?,heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='queued'"
+                    " AND (SELECT witness_attempts FROM submissions WHERE lease_id=leases.lease_id)=?",
+                    (worker, now, now + ttl, sub.lease_id, sub.witness_attempts),
                 ).rowcount
                 == 1
             )
@@ -398,7 +399,7 @@ class McpStore:
                 blocked = (
                     evidence is not None
                     and conn.execute(
-                        "SELECT 1 FROM commitments c JOIN leases l USING(lease_id) LEFT JOIN submissions s USING(lease_id) WHERE l.bounty_id=? AND c.rowid < (SELECT rowid FROM commitments WHERE lease_id=?) AND l.state IN ('committed','revealed','queued','running','pending') AND (s.patch_sha256 IS NULL OR s.patch_sha256=?) LIMIT 1",
+                        "SELECT 1 FROM commitments c JOIN leases l USING(lease_id) LEFT JOIN submissions s USING(lease_id) WHERE l.bounty_id=? AND c.rowid < (SELECT rowid FROM commitments WHERE lease_id=?) AND l.state IN ('committed','revealed','queued','running','pending') AND (l.state='pending' OR s.patch_sha256 IS NULL OR s.patch_sha256=?) LIMIT 1",
                         (spec.bounty_id, submission.lease_id, submission.patch_sha256),
                     ).fetchone()
                 )
@@ -459,15 +460,22 @@ class McpStore:
             row = conn.execute(_SUBMISSION_SQL + column + " = ?", (value,)).fetchone()
         return None if row is None else _submission(row)
 
-    def reclaim(self, now: float) -> None:
-        """SQLite workers share one host. Recover dead PIDs even before timeout."""
+    def reclaim(
+        self, now: float, *, active_worker_ids: set[str], bounties: dict[str, BountySpec]
+    ) -> list[Submission]:
+        """Fence orphaned workers and charge each crash exactly once."""
+        reclaimed: list[Submission] = []
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT lease_id,worker_id,expires_at FROM leases WHERE state='running'"
+                "SELECT lease_id,worker_id,expires_at,heartbeat_at,bounty_id FROM leases WHERE state='running'"
             ).fetchall()
-            for lease, token, deadline in rows:
-                if deadline > now:
-                    pid, sep, _ = (token or "").partition(":")
+            for lease, token, deadline, beat, bounty_id in rows:
+                if bounty_id not in bounties or token in active_worker_ids:
+                    continue
+                pid, sep, _ = (token or "").partition(":")
+                ttl = bounties[bounty_id].verification_seconds
+                fresh = beat is not None and now - beat < min(ttl, 120)
+                if deadline > now and fresh and pid != str(os.getpid()):
                     if not sep or not pid.isdecimal() or os.name != "posix":
                         continue
                     try:
@@ -482,6 +490,14 @@ class McpStore:
                     "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL WHERE lease_id=?",
                     (lease,),
                 )
+                conn.execute(
+                    "UPDATE submissions SET witness_attempts=witness_attempts+1 WHERE lease_id=?",
+                    (lease,),
+                )
+                reclaimed.append(
+                    _submission(conn.execute(_SUBMISSION_SQL + "s.lease_id=?", (lease,)).fetchone())
+                )
+        return reclaimed
 
     def settled(self, sub: Submission) -> bool:
         with self._tx() as conn:
