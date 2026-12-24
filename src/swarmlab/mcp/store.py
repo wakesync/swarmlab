@@ -1,0 +1,414 @@
+"""SQLite WAL state: leases, commitments, submissions, receipts and leaderboards.
+
+A lease moves ``leased -> committed -> revealed -> queued -> verified|rejected``, or
+to ``expired`` from leased, committed or queued. Every move is a compare-and-swap inside a
+``BEGIN IMMEDIATE`` transaction, so servers sharing one database cannot double-credit.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import sqlite3
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
+from pathlib import Path
+
+from swarmlab.contracts import Verdict, canonical_json, canonical_sha256, is_strict_improvement
+from swarmlab.mcp.models import BountySpec, Limits, McpError
+from swarmlab.mcp.receipts import McpReceipt, load_receipt
+
+SCHEMA_VERSION = 1
+_HOUR = 3600.0
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS bounties (bounty_id TEXT PRIMARY KEY, spec_sha256 TEXT NOT NULL,"
+    " spec_json TEXT NOT NULL, current_best REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS leases (lease_id TEXT PRIMARY KEY,"
+    " bounty_id TEXT NOT NULL REFERENCES bounties(bounty_id), contributor_id TEXT NOT NULL,"
+    " state TEXT NOT NULL CHECK (state IN ('leased','committed','revealed','queued','verified',"
+    "'rejected','expired')), created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS leases_by_state ON leases(state, expires_at)",
+    "CREATE TABLE IF NOT EXISTS commitments (lease_id TEXT PRIMARY KEY REFERENCES leases(lease_id),"
+    " commit_hash TEXT NOT NULL UNIQUE, committed_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS submissions (submission_id TEXT PRIMARY KEY,"
+    " lease_id TEXT NOT NULL UNIQUE REFERENCES leases(lease_id), patch_sha256 TEXT NOT NULL,"
+    " revealed_at REAL NOT NULL, attempt_json TEXT, witness_attempts INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS receipts (receipt_id TEXT PRIMARY KEY,"
+    " submission_id TEXT NOT NULL UNIQUE REFERENCES submissions(submission_id),"
+    " receipt_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS open_arena (receipt_id TEXT PRIMARY KEY"
+    " REFERENCES receipts(receipt_id), contributor_id TEXT NOT NULL, log_score REAL NOT NULL,"
+    " security_accepted INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS attested_evals (record_id TEXT PRIMARY KEY,"
+    " record_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS quota_events (contributor_id TEXT NOT NULL, kind TEXT NOT NULL,"
+    " at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS quota_by_key ON quota_events(contributor_id, kind, at)",
+)
+_WRITE_ACTIONS = frozenset(
+    {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE}
+)
+_SUBMISSION_SQL = (
+    "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
+    " s.witness_attempts, l.bounty_id, l.contributor_id, l.state, c.commit_hash,"
+    " r.receipt_json FROM submissions s JOIN leases l USING (lease_id)"
+    " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id) WHERE "
+)
+
+
+def _authorize(
+    action: int, arg1: str | None, arg2: str | None, database: str | None, trigger: str | None
+) -> int:
+    """Deny every server connection write access to the attested table."""
+    del database, trigger
+    if action in _WRITE_ACTIONS and arg1 == "attested_evals":
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "attested_evals":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+@dataclass(frozen=True)
+class Lease:
+    lease_id: str
+    bounty_id: str
+    contributor_id: str
+    state: str
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class Submission:
+    submission_id: str
+    lease_id: str
+    bounty_id: str
+    contributor_id: str
+    state: str
+    commit_hash: str
+    patch_sha256: str
+    revealed_at: float
+    attempt_json: str | None
+    witness_attempts: int
+    receipt: McpReceipt | None
+
+
+@dataclass(frozen=True)
+class ArenaRow:
+    contributor_id: str
+    log_improvement_score: float
+    frontier_advances: int
+    verified_passes: int
+    security_accepted_advances: int
+
+
+def _submission(row: sqlite3.Row) -> Submission:
+    raw = row["receipt_json"]
+    return Submission(
+        submission_id=str(row["submission_id"]),
+        lease_id=str(row["lease_id"]),
+        bounty_id=str(row["bounty_id"]),
+        contributor_id=str(row["contributor_id"]),
+        state=str(row["state"]),
+        commit_hash=str(row["commit_hash"]),
+        patch_sha256=str(row["patch_sha256"]),
+        revealed_at=float(row["revealed_at"]),
+        attempt_json=None if row["attempt_json"] is None else str(row["attempt_json"]),
+        witness_attempts=int(row["witness_attempts"]),
+        receipt=None if raw is None else load_receipt(str(raw)),
+    )
+
+
+def _cas(conn: sqlite3.Connection, lease_id: str, old: str, new: str) -> bool:
+    cur = conn.execute(
+        "UPDATE leases SET state = ? WHERE lease_id = ? AND state = ?", (new, lease_id, old)
+    )
+    return cur.rowcount == 1
+
+
+class McpStore:
+    """One short-lived connection per operation, so it is safe to share across threads."""
+
+    def __init__(self, path: Path, receipt_public_key_hex: str) -> None:
+        self.path = path
+        self.receipt_public_key_hex = receipt_public_key_hex
+        with contextlib.closing(sqlite3.connect(path, timeout=5.0)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+        with self._tx(guarded=False) as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version not in (0, SCHEMA_VERSION):
+                raise ValueError(f"unsupported MCP state schema version {version}")
+            for statement in _SCHEMA:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('receipt_public_key', ?)",
+                (receipt_public_key_hex,),
+            )
+            stored = conn.execute(
+                "SELECT value FROM meta WHERE key = 'receipt_public_key'"
+            ).fetchone()
+            if str(stored[0]) != receipt_public_key_hex:
+                raise ValueError("receipt key does not match the one bound to this database")
+
+    @contextlib.contextmanager
+    def _tx(self, *, guarded: bool = True) -> Generator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            if guarded:
+                conn.set_authorizer(_authorize)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def add_bounty(self, spec: BountySpec) -> None:
+        """Register a bounty. A stored bounty can never change underneath its scores."""
+        digest = canonical_sha256(spec)
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO bounties VALUES (?, ?, ?, ?)",
+                (spec.bounty_id, digest, canonical_json(spec), spec.baseline),
+            )
+            row = conn.execute(
+                "SELECT spec_sha256 FROM bounties WHERE bounty_id = ?", (spec.bounty_id,)
+            ).fetchone()
+            if str(row[0]) != digest:
+                raise ValueError(f"bounty {spec.bounty_id!r} differs from the stored one")
+
+    def current_best(self) -> dict[str, float]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT bounty_id, current_best FROM bounties").fetchall()
+        return {str(row[0]): float(row[1]) for row in rows}
+
+    def charge_quota(self, contributor_id: str, kind: str, limit: int, now: float) -> None:
+        """Count one call against an hourly limit, whether or not the call later succeeds."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM quota_events WHERE at <= ?", (now - _HOUR,))
+            used = conn.execute(
+                "SELECT COUNT(*) FROM quota_events WHERE contributor_id = ? AND kind = ?",
+                (contributor_id, kind),
+            ).fetchone()[0]
+            if int(used) >= limit:
+                raise McpError("rate_limited", f"hourly {kind} limit reached")
+            conn.execute("INSERT INTO quota_events VALUES (?, ?, ?)", (contributor_id, kind, now))
+
+    def claim(self, lease: Lease, now: float, limits: Limits) -> None:
+        with self._tx() as conn:
+            self._expire(conn, now)
+            active = (
+                "SELECT COUNT(*) FROM leases WHERE expires_at > ?"
+                " AND state IN ('leased','committed','revealed','queued')"
+            )
+            own = conn.execute(active + " AND contributor_id = ?", (now, lease.contributor_id))
+            if int(own.fetchone()[0]) >= limits.active_leases_per_contributor:
+                raise McpError("lease_limit", "too many active leases for this contributor")
+            if int(conn.execute(active, (now,)).fetchone()[0]) >= limits.active_leases_total:
+                raise McpError("server_busy", "too many active leases on this server")
+            conn.execute(
+                "INSERT INTO leases VALUES (?, ?, ?, 'leased', ?, ?)",
+                (lease.lease_id, lease.bounty_id, lease.contributor_id, now, lease.expires_at),
+            )
+
+    @staticmethod
+    def _expire(conn: sqlite3.Connection, now: float) -> None:
+        conn.execute(
+            "UPDATE leases SET state = 'expired' WHERE state IN ('leased','committed','queued')"
+            " AND expires_at <= ?",
+            (now,),
+        )
+
+    @staticmethod
+    def _owned_lease(
+        conn: sqlite3.Connection, lease_id: str, contributor_id: str, now: float
+    ) -> Lease:
+        row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+        # One message for both cases: do not confirm that someone else's lease exists.
+        if row is None or str(row["contributor_id"]) != contributor_id:
+            raise McpError("unknown_lease", "no such lease for this contributor")
+        state = str(row["state"])
+        expires_at = float(row["expires_at"])
+        if state == "expired" or (state in ("leased", "committed") and expires_at <= now):
+            raise McpError("lease_expired", "the lease has expired")
+        return Lease(lease_id, str(row["bounty_id"]), contributor_id, state, expires_at)
+
+    def require_lease(self, lease_id: str, contributor_id: str, now: float) -> None:
+        with self._tx() as conn:
+            self._owned_lease(conn, lease_id, contributor_id, now)
+
+    def commit(self, lease_id: str, contributor_id: str, commit_hash: str, now: float) -> bool:
+        """Record a commitment. Returns False when this exact call was already recorded."""
+        with self._tx() as conn:
+            lease = self._owned_lease(conn, lease_id, contributor_id, now)
+            if lease.state == "committed":
+                row = conn.execute(
+                    "SELECT commit_hash FROM commitments WHERE lease_id = ?", (lease_id,)
+                ).fetchone()
+                if hmac.compare_digest(str(row[0]), commit_hash):
+                    return False
+            if lease.state != "leased":
+                raise McpError("already_committed", "this lease already has a commitment")
+            try:
+                conn.execute(
+                    "INSERT INTO commitments VALUES (?, ?, ?)", (lease_id, commit_hash, now)
+                )
+            except sqlite3.IntegrityError as exc:
+                raise McpError("commitment_reused", "this commitment was already used") from exc
+            _cas(conn, lease_id, "leased", "committed")
+            return True
+
+    def reveal(
+        self,
+        lease_id: str,
+        contributor_id: str,
+        commit_hash: str,
+        patch_sha256: str,
+        submission_id: str,
+        now: float,
+    ) -> Submission:
+        """Open the commitment. A retry of the same reveal returns the same submission."""
+        with self._tx() as conn:
+            lease = self._owned_lease(conn, lease_id, contributor_id, now)
+            row = conn.execute(
+                "SELECT commit_hash FROM commitments WHERE lease_id = ?", (lease_id,)
+            ).fetchone()
+            if row is None:
+                raise McpError("not_committed", "commit the patch hash before submitting it")
+            if not hmac.compare_digest(str(row[0]), commit_hash):
+                raise McpError("commitment_mismatch", "patch and nonce do not match the commitment")
+            if lease.state == "committed":
+                conn.execute(
+                    "INSERT INTO submissions (submission_id, lease_id, patch_sha256, revealed_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (submission_id, lease_id, patch_sha256, now),
+                )
+                _cas(conn, lease_id, "committed", "revealed")
+            found = conn.execute(_SUBMISSION_SQL + "s.lease_id = ?", (lease_id,)).fetchone()
+            return _submission(found)
+
+    def expire(self, now: float) -> None:
+        with self._tx() as conn:
+            self._expire(conn, now)
+
+    def enqueue(
+        self, submission: Submission, attempt_json: str, limits: Limits, now: float
+    ) -> None:
+        """Move a screened submission into the Witness queue. A lost race is a no-op."""
+        with self._tx() as conn:
+            self._expire(conn, now)
+            queued = conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'queued'").fetchone()
+            if int(queued[0]) >= limits.max_queued:
+                raise McpError("queue_full", "the Witness queue is full; send this call again")
+            if _cas(conn, submission.lease_id, "revealed", "queued"):
+                conn.execute(
+                    "UPDATE leases SET expires_at = ? WHERE lease_id = ?",
+                    (now + limits.queued_ttl_seconds, submission.lease_id),
+                )
+                conn.execute(
+                    "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
+                    (attempt_json, submission.submission_id),
+                )
+
+    def note_witness_failure(self, submission_id: str) -> int:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE submissions SET witness_attempts = witness_attempts + 1"
+                " WHERE submission_id = ?",
+                (submission_id,),
+            )
+            row = conn.execute(
+                "SELECT witness_attempts FROM submissions WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            return int(row[0])
+
+    def finalize(
+        self,
+        submission: Submission,
+        old_state: str,
+        spec: BountySpec,
+        build: Callable[[float], McpReceipt],
+    ) -> Submission:
+        """Score against the frontier and store the receipt, in one transaction.
+
+        ``build`` receives the current best metric and returns the signed receipt. If
+        another process finished first, its result is returned unchanged.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT b.current_best, l.state FROM bounties b JOIN leases l USING (bounty_id)"
+                " WHERE l.lease_id = ?",
+                (submission.lease_id,),
+            ).fetchone()
+            if str(row["state"]) == old_state:
+                best = float(row["current_best"])
+                receipt = build(best)
+                passed = receipt.verdict is Verdict.PASS
+                conn.execute(
+                    "INSERT INTO receipts VALUES (?, ?, ?)",
+                    (receipt.receipt_id, submission.submission_id, receipt.model_dump_json()),
+                )
+                if passed:
+                    metric = receipt.candidate_metric
+                    assert metric is not None
+                    conn.execute(
+                        "INSERT INTO open_arena VALUES (?, ?, ?, ?)",
+                        (
+                            receipt.receipt_id,
+                            receipt.contributor_id,
+                            receipt.log_improvement_score,
+                            int(receipt.security_acceptance),
+                        ),
+                    )
+                    if is_strict_improvement(spec.direction, best, metric):
+                        conn.execute(
+                            "UPDATE bounties SET current_best = ? WHERE bounty_id = ?",
+                            (metric, spec.bounty_id),
+                        )
+                _cas(conn, submission.lease_id, old_state, "verified" if passed else "rejected")
+            found = conn.execute(
+                _SUBMISSION_SQL + "s.submission_id = ?", (submission.submission_id,)
+            ).fetchone()
+            return _submission(found)
+
+    def find(
+        self, *, submission_id: str | None = None, receipt_id: str | None = None
+    ) -> Submission | None:
+        column, value = (
+            ("s.submission_id", submission_id)
+            if submission_id is not None
+            else ("r.receipt_id", receipt_id)
+        )
+        with self._tx() as conn:
+            row = conn.execute(_SUBMISSION_SQL + column + " = ?", (value,)).fetchone()
+        return None if row is None else _submission(row)
+
+    def queued(self) -> list[Submission]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                _SUBMISSION_SQL + "l.state = 'queued' ORDER BY s.revealed_at, s.submission_id"
+            ).fetchall()
+        return [_submission(row) for row in rows]
+
+    def open_arena(self, limit: int) -> list[ArenaRow]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT contributor_id, SUM(log_score) AS score, SUM(log_score > 0) AS advances,"
+                " COUNT(*) AS passes, SUM(log_score > 0 AND security_accepted) AS secure"
+                " FROM open_arena GROUP BY contributor_id"
+                " ORDER BY score DESC, contributor_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [ArenaRow(str(r[0]), float(r[1]), int(r[2]), int(r[3]), int(r[4])) for r in rows]
+
+    def attested_json(self) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT record_json FROM attested_evals").fetchall()
+        return [str(row[0]) for row in rows]

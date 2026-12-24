@@ -52,6 +52,16 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
         {"swarmlab.core", "swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}
     ),
     "rsi": frozenset({"swarmlab.contracts", "swarmlab.core"}),
+    # User-facing MCP prototype: reuses the patch guard, credential detector and
+    # Ed25519 primitives. Nothing below Layer 3 may import it.
+    "mcp": frozenset(
+        {
+            "swarmlab.contracts",
+            "swarmlab.sandbox",
+            "swarmlab.harness",
+            "swarmlab.cluster",
+        }
+    ),
     # Layer 3: thin CLI and the package root.
     "cli": frozenset(
         {

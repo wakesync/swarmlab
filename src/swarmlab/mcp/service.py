@@ -1,0 +1,384 @@
+"""Bounty service behind the six MCP tools. Knows nothing about JSON-RPC."""
+
+from __future__ import annotations
+
+import math
+import secrets
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+
+from pydantic import ValidationError
+
+from swarmlab.contracts import (
+    Attempt,
+    EvidenceLevel,
+    ModelInfo,
+    Verdict,
+    VerificationReceipt,
+    compute_attempt_id,
+    compute_marginal_delta,
+    compute_receipt_id,
+    max_evidence_level,
+)
+from swarmlab.harness._secret_guard import detect_credential
+from swarmlab.mcp.attested import AttestedEval, attested_ok
+from swarmlab.mcp.models import (
+    BountySpec,
+    ClaimLeaseArgs,
+    CommitPatchArgs,
+    GetReceiptArgs,
+    LeaderboardArgs,
+    Limits,
+    ListBountiesArgs,
+    McpError,
+    SubmitPatchArgs,
+)
+from swarmlab.mcp.prescreen import canonical_patch, commit_hash, patch_sha256, screen_patch
+from swarmlab.mcp.receipts import (
+    McpReceipt,
+    load_or_create_key,
+    log_improvement,
+    seal_receipt,
+    verify_receipt,
+)
+from swarmlab.mcp.store import Lease, McpStore, Submission
+from swarmlab.mcp.witness import WitnessBackend
+
+DATABASE_FILE = "mcp.sqlite3"
+SCORING_RULE = (
+    "Natural log of the improvement over the current best: log(old/new) when minimizing, "
+    "log(new/old) when maximizing. Splitting an improvement does not raise its total. "
+    "Results that do not beat the current best score 0."
+)
+COMMIT_RULE = (
+    "commit_hash = lowercase hex sha256(patch + '|' + nonce + '|' + lease_id + '|' + "
+    "contributor_id). Encode as UTF-8, use LF line endings and end the patch with a newline. "
+    "Use a fresh random nonce of 32 to 128 characters from A-Z a-z 0-9 _ -."
+)
+
+
+class DepositLedger(Protocol):
+    """Anti-Sybil hook, asked before each lease and each submission.
+
+    Contributor IDs are self-asserted, so per-ID quotas alone do not stop someone who
+    makes up many IDs. A public deployment needs a real implementation of this.
+    """
+
+    def refusal(self, contributor_id: str, action: str) -> str | None:
+        """Return a reason to refuse, or None to allow."""
+        ...
+
+
+class NoDeposit:
+    def refusal(self, contributor_id: str, action: str) -> str | None:
+        del contributor_id, action
+        return None
+
+
+def iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, UTC).isoformat().replace("+00:00", "Z")
+
+
+class BountyService:
+    def __init__(
+        self,
+        state_dir: Path,
+        bounties: Sequence[BountySpec],
+        witness: WitnessBackend,
+        *,
+        limits: Limits | None = None,
+        deposits: DepositLedger | None = None,
+        attested_runner_keys: Iterable[str] = (),
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._key = load_or_create_key(state_dir)
+        self.store = McpStore(state_dir / DATABASE_FILE, self._key.public_key_hex)
+        self._bounties = {b.bounty_id: b for b in bounties}
+        for bounty in bounties:
+            self.store.add_bounty(bounty)
+        self._witness = witness
+        self._limits = limits or Limits()
+        self._deposits = deposits or NoDeposit()
+        # A key this server can sign with must never vouch for attested evals.
+        self._runner_keys = frozenset(attested_runner_keys) - {self._key.public_key_hex}
+        self._clock = clock
+
+    @property
+    def public_key_hex(self) -> str:
+        return self._key.public_key_hex
+
+    def recover(self) -> int:
+        """Finish submissions that were queued when an earlier process stopped."""
+        self.store.expire(self._clock())
+        pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
+        for submission in pending:
+            self._run_witness(submission)
+        return len(pending)
+
+    def _allow(self, contributor_id: str, action: str, hourly: int) -> None:
+        # The ID is published on the leaderboard, so it must not carry a credential.
+        if detect_credential(contributor_id):
+            raise McpError("invalid_contributor", "contributor_id looks like a credential")
+        self.store.charge_quota(contributor_id, action, hourly, self._clock())
+        if self._deposits.refusal(contributor_id, action) is not None:
+            raise McpError("deposit_required", f"the deposit ledger refused this {action}")
+
+    def list_bounties(self, args: ListBountiesArgs) -> dict[str, object]:
+        best = self.store.current_best()
+        return {
+            "receipt_public_key_hex": self.public_key_hex,
+            "bounties": [
+                {
+                    "bounty_id": b.bounty_id,
+                    "title": b.problem.title,
+                    "description": b.problem.description,
+                    "domain": b.domain,
+                    "direction": "min" if b.direction.value == "minimize" else "max",
+                    "metric": b.problem.verifier.metric_key,
+                    "baseline": b.baseline,
+                    "current_best": best[b.bounty_id],
+                    "allowed_paths": list(b.problem.allowed_paths),
+                    "frozen_paths": list(b.problem.frozen_paths),
+                    "scoring": SCORING_RULE,
+                }
+                for b in self._bounties.values()
+                if args.domain is None or args.domain == b.domain
+            ],
+        }
+
+    def claim_lease(self, args: ClaimLeaseArgs) -> dict[str, object]:
+        bounty = self._bounties.get(args.bounty_id)
+        if bounty is None:
+            raise McpError("unknown_bounty", "no such bounty")
+        self._allow(args.contributor_id, "claim", self._limits.claims_per_hour)
+        now = self._clock()
+        lease = Lease(
+            lease_id=f"lease_{secrets.token_hex(24)}",
+            bounty_id=bounty.bounty_id,
+            contributor_id=args.contributor_id,
+            state="leased",
+            expires_at=now + self._limits.lease_seconds,
+        )
+        self.store.claim(lease, now, self._limits)
+        return {
+            "lease_id": lease.lease_id,
+            "bounty_id": bounty.bounty_id,
+            "expires_at": iso_utc(lease.expires_at),
+            "base_sha": bounty.problem.base_sha,
+            "base_files": dict(bounty.base_files),
+            "allowed_paths": list(bounty.problem.allowed_paths),
+            "frozen_paths": list(bounty.problem.frozen_paths),
+            "max_patch_bytes": self._limits.max_patch_bytes,
+            "local_check_cmd": bounty.local_check_cmd,
+            "commit_instructions": COMMIT_RULE,
+            "note": "Keep lease_id private until you have submitted: it authorizes the submission.",
+        }
+
+    def commit_patch(self, args: CommitPatchArgs) -> dict[str, object]:
+        recorded = self.store.commit(
+            args.lease_id, args.contributor_id, args.commit_hash, self._clock()
+        )
+        return {"lease_id": args.lease_id, "status": "committed", "newly_recorded": recorded}
+
+    def submit_patch(self, args: SubmitPatchArgs) -> dict[str, object]:
+        self.store.expire(self._clock())
+        # Check ownership first, so a stranger cannot use up someone else's quota here.
+        self.store.require_lease(args.lease_id, args.contributor_id, self._clock())
+        self._allow(args.contributor_id, "submission", self._limits.submissions_per_hour)
+        patch = canonical_patch(args.patch_diff)
+        submission = self.store.reveal(
+            args.lease_id,
+            args.contributor_id,
+            commit_hash(patch, args.nonce, args.lease_id, args.contributor_id),
+            patch_sha256(patch),
+            f"sub_{secrets.token_hex(24)}",
+            self._clock(),
+        )
+        bounty = self._bounties.get(submission.bounty_id)
+        if bounty is None:
+            raise McpError("unknown_bounty", "this server no longer offers the bounty")
+        if submission.state == "revealed":
+            screen = screen_patch(patch, bounty.problem, self._limits.max_patch_bytes)
+            if not screen.ok:
+                # The patch text is not stored: it may contain someone's credential.
+                submission = self._finalize(
+                    submission, "revealed", Verdict.REJECTED_HOSTILE, None, screen.reason
+                )
+                return self._status(submission)
+            attempt = self._attempt(submission, bounty, patch)
+            self.store.enqueue(submission, attempt.model_dump_json(), self._limits, self._clock())
+            submission = self._reload(submission)
+        if submission.state == "queued":
+            submission = self._run_witness(submission)
+        return self._status(submission)
+
+    def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
+        self.store.expire(self._clock())
+        found = self.store.find(submission_id=args.submission_id, receipt_id=args.receipt_id)
+        if found is None:
+            raise McpError("not_found", "no such submission or receipt")
+        return self._status(found)
+
+    def leaderboard(self, args: LeaderboardArgs) -> dict[str, object]:
+        if args.track == "open_arena":
+            return {
+                "track": "open_arena",
+                "ranks": "contributors, by verified frontier improvement",
+                "rows": [asdict(row) for row in self.store.open_arena(args.limit)],
+            }
+        records: list[AttestedEval] = []
+        for raw in self.store.attested_json() if self._runner_keys else ():
+            try:
+                record = AttestedEval.model_validate_json(raw)
+            except ValidationError:
+                continue
+            # Checked again on every read, so a row edited in the database is dropped.
+            if attested_ok(record, self._runner_keys):
+                records.append(record)
+        records.sort(key=lambda r: (-r.log_improvement_score, r.model_id, r.record_id))
+        return {
+            "track": "attested_evals",
+            "ranks": "models, from evals signed by a SwarmLab runner; MCP submissions never count",
+            "rows": [record.model_dump(mode="json") for record in records[: args.limit]],
+        }
+
+    def _reload(self, submission: Submission) -> Submission:
+        found = self.store.find(submission_id=submission.submission_id)
+        assert found is not None
+        return found
+
+    def _status(self, submission: Submission) -> dict[str, object]:
+        receipt = submission.receipt
+        return {
+            "submission_id": submission.submission_id,
+            "status": submission.state,
+            "receipt": None if receipt is None else receipt.model_dump(mode="json"),
+            "signature_valid": receipt is not None and verify_receipt(receipt, self.public_key_hex),
+            "receipt_public_key_hex": self.public_key_hex,
+        }
+
+    @staticmethod
+    def _attempt(submission: Submission, bounty: BountySpec, patch: str) -> Attempt:
+        draft = Attempt(
+            attempt_id="0" * 64,
+            problem_id=bounty.bounty_id,
+            base_sha=bounty.problem.base_sha,
+            contributor_id=submission.contributor_id,
+            # An MCP client can claim to be any model, so nothing is recorded as fact.
+            model=ModelInfo(family="unattested", model_name="unattested"),
+            hypothesis="MCP submission",
+            patch_diff=patch,
+            created_at=datetime.fromtimestamp(submission.revealed_at, UTC),
+            metadata={"submission_id": submission.submission_id},
+        )
+        return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
+
+    def _run_witness(self, submission: Submission) -> Submission:
+        """Verify a queued submission. If the Witness crashes it stays queued for a retry."""
+        assert submission.attempt_json is not None
+        attempt = Attempt.model_validate_json(submission.attempt_json)
+        bounty = self._bounties[submission.bounty_id]
+        try:
+            witnessed = self._witness(bounty.problem, attempt)
+        except Exception:
+            tries = self.store.note_witness_failure(submission.submission_id)
+            if tries < self._limits.max_witness_attempts:
+                return self._reload(submission)
+            return self._finalize(
+                submission, "queued", Verdict.ERROR, None, "the Witness failed repeatedly"
+            )
+        try:
+            witnessed = VerificationReceipt.model_validate(witnessed.model_dump(), strict=True)
+        except ValidationError:
+            return self._finalize(
+                submission, "queued", Verdict.ERROR, None, "invalid Witness receipt"
+            )
+        problem = self._witness_problem(witnessed, attempt, bounty)
+        if problem is not None:
+            return self._finalize(submission, "queued", Verdict.ERROR, None, problem)
+        return self._finalize(
+            submission, "queued", witnessed.verdict, witnessed, witnessed.failure_reason
+        )
+
+    @staticmethod
+    def _witness_problem(
+        witnessed: VerificationReceipt, attempt: Attempt, bounty: BountySpec
+    ) -> str | None:
+        """Why a Witness receipt cannot be trusted for this attempt, or None."""
+        metric = witnessed.metric_value
+        # Check this first: a non-finite number cannot be hashed.
+        if not all(math.isfinite(v) for v in (metric or 0.0, *witnessed.metrics.values())):
+            return "the Witness metric cannot be scored"
+        if (
+            witnessed.attempt_id != attempt.attempt_id
+            or witnessed.problem_id != bounty.bounty_id
+            or witnessed.replayed_from_base_sha != bounty.problem.base_sha
+            or witnessed.receipt_id != compute_receipt_id(witnessed)
+        ):
+            return "the Witness receipt does not match this submission"
+        if witnessed.evidence_level > max_evidence_level(
+            witnessed.verdict, witnessed.sandbox_kind, witnessed.security_acceptance
+        ):
+            return "the Witness receipt claims too much evidence"
+        if witnessed.verdict is Verdict.PASS and (metric is None or metric <= 0.0):
+            return "the Witness metric cannot be scored"
+        return None
+
+    def _finalize(
+        self,
+        submission: Submission,
+        old_state: str,
+        verdict: Verdict,
+        witnessed: VerificationReceipt | None,
+        reason: str | None,
+    ) -> Submission:
+        bounty = self._bounties[submission.bounty_id]
+        verified_at = iso_utc(self._clock())
+
+        def build(best: float) -> McpReceipt:
+            metric = witnessed.metric_value if witnessed is not None else None
+            scored = metric is not None and verdict is Verdict.PASS
+            return seal_receipt(
+                McpReceipt(
+                    track="open_arena",
+                    receipt_version=1,
+                    receipt_id="0" * 64,
+                    submission_id=submission.submission_id,
+                    bounty_id=submission.bounty_id,
+                    lease_id=submission.lease_id,
+                    contributor_id=submission.contributor_id,
+                    commit_hash=submission.commit_hash,
+                    patch_sha256=submission.patch_sha256,
+                    verdict=verdict,
+                    baseline_metric=best,
+                    candidate_metric=metric,
+                    marginal_delta=(
+                        compute_marginal_delta(bounty.direction, best, metric)
+                        if scored and metric is not None
+                        else 0.0
+                    ),
+                    log_improvement_score=(
+                        log_improvement(bounty.direction, best, metric)
+                        if scored and metric is not None
+                        else 0.0
+                    ),
+                    witness_receipt_id=None if witnessed is None else witnessed.receipt_id,
+                    sandbox_kind=None if witnessed is None else witnessed.sandbox_kind,
+                    security_acceptance=witnessed is not None and witnessed.security_acceptance,
+                    evidence_level=(
+                        EvidenceLevel.UNTESTED if witnessed is None else witnessed.evidence_level
+                    ),
+                    failure_reason=reason,
+                    verified_at_utc=verified_at,
+                    public_key_hex="0" * 64,
+                    signature_b64="",
+                ),
+                self._key,
+            )
+
+        return self.store.finalize(submission, old_state, bounty, build)
