@@ -404,19 +404,34 @@ def _answer(m: Row) -> str:
     return _fold(content) if isinstance(content, str) else ""
 
 
+def _tool_calls(m: Row) -> list[object]:
+    """Return normalized non-empty tool calls on an assistant turn."""
+    found: object = m.get("tool_calls")
+    if not isinstance(found, list) or not found:
+        return []
+    calls: list[object] = []
+    for call in cast(list[object], found):
+        # Call IDs differ between copies of one call.
+        if isinstance(call, dict):
+            normalized = {k: v for k, v in cast(Row, call).items() if k != "id"}
+            if normalized:
+                calls.append(normalized)
+        elif _concrete(call):
+            calls.append(call)
+    return calls
+
+
+def _has_assistant_output(m: Row) -> bool:
+    return bool(_answer(m) or _tool_calls(m))
+
+
 def _answers(turns: list[Row]) -> set[str]:
     """Fingerprint each answer, ignoring prompts. Tool-only rows use their calls."""
     if texts := {_answer(m) for m in turns} - {""}:
         return {_hash(text) for text in texts}
-    calls: list[object] = []
-    for m in turns:
-        found: object = m.get("tool_calls") or []
-        for call in cast(list[object], found) if isinstance(found, list) else [found]:
-            # Call IDs differ between copies of one call.
-            if isinstance(call, dict):
-                calls.append({k: v for k, v in cast(Row, call).items() if k != "id"})
-            else:
-                calls.append(call)
+    calls = [call for m in turns for call in _tool_calls(m)]
+    if not calls:
+        raise ValueError("empty assistant turn")
     return {_hash(_json(["tool_calls", calls]))}
 
 
@@ -581,6 +596,8 @@ def _row_gaps(
         turns = _assistants(data)
         if not turns:
             gaps.append(("messages", "no assistant turn"))
+        elif any(not _has_assistant_output(m) for m in turns):
+            gaps.append(("messages", "empty assistant turn"))
     except ValueError as exc:
         gaps.append(("messages", str(exc)))
     for key in ("problem_family", "repo_id", "root_attempt_id", "harness_id"):

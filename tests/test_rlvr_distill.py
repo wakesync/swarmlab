@@ -841,3 +841,26 @@ def test_bad_messages_do_not_hide_other_gaps(tmp_path: Path, messages: object) -
         "witness_verified",
     }
     assert ("router_events", "request without router event") in found
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        dict(role="assistant", content="   ", reasoning_content="r"),
+        dict(role="assistant", content="", reasoning_content="r"),
+        dict(role="assistant", content=None, reasoning_content="r"),
+        dict(role="assistant", content="", reasoning_content="r", tool_calls=[]),
+        dict(role="assistant", content="", reasoning_content="r", tool_calls=[{"id": "only"}]),
+    ],
+)
+def test_empty_assistant_turns_are_refused(tmp_path: Path, turn: d.Row) -> None:
+    for arm in ("openfrontier", "sft_train"):
+        rows = attested(pack_corpus())
+        rows[arm]["messages"] = [dict(turn)]
+        assert refused(tmp_path / arm, rows) == {(arm, "messages", "empty assistant turn")}
+    rows2 = attested(pack_corpus())
+    rows2["sft_train"]["messages"] = [
+        dict(role="assistant", content="ok", reasoning_content="r"),
+        dict(turn),
+    ]
+    assert ("sft_train", "messages", "empty assistant turn") in refused(tmp_path / "multi", rows2)
