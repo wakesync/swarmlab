@@ -1,6 +1,0 @@
-import pointer as app
-
-for prefix in ('x', '', '~'):
-    key = prefix + '~1/~'
-    encoded = key.replace('~','~0').replace('/','~1')
-    assert app.resolve({'': {key: 42}}, '//' + encoded) == 42

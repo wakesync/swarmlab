@@ -1,8 +1,0 @@
-import window as app
-
-from collections import deque
-for width in (2, 7, 19):
-    q = deque([1, 1, 2])
-    assert app.admit(q, width+1, width, 2)
-    assert not app.admit(q, width+1, width, 2)
-    assert list(q) == [2, width+1]

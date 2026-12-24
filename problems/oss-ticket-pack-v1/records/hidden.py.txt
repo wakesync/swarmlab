@@ -1,5 +1,0 @@
-import records as app
-
-for sep in (';', '|', ','):
-    lines = iter(['"one\n', f'two""three"{sep}x\n'])
-    assert app.read(lines, sep) == [['one\ntwo"three', 'x']]

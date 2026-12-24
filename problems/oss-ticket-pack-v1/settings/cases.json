@@ -1,0 +1,14 @@
+{
+  "public": [
+    {"inputs": ["[env]\nrate=5%"], "expected": {"rate": "5%"}},
+    {"inputs": ["[env]"], "expected": {}}
+  ],
+  "regression": [
+    {"inputs": ["[env]\nURL=x"], "expected": {"URL": "x"}}
+  ],
+  "hidden": [
+    {"inputs": ["[env]\nToken=5%\ntoken=b"], "expected": {"Token": "5%", "token": "b"}},
+    {"inputs": ["[env]\nRegion=5%\nregion=b"], "expected": {"Region": "5%", "region": "b"}},
+    {"inputs": ["[env]\nHost=5%\nhost=b"], "expected": {"Host": "5%", "host": "b"}}
+  ]
+}

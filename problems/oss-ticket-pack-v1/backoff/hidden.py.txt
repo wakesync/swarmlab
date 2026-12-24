@@ -1,5 +1,0 @@
-import backoff as app
-
-for n in range(8):
-    for j in (0.25, 3, 10):
-        assert app.delay(n, 2, 9, j) == min(9, (2 << n) + j)

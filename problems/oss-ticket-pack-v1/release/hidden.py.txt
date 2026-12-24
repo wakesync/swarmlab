@@ -1,6 +1,0 @@
-import release as app
-
-for i in (10, 11, 100):
-    for a, b in [('9.8.7', f'{i}.0.0'), ('2.1.9', f'2.1.{i}')]:
-        tags = [b, a, '999.0.0-beta']
-        assert app.latest(tags) == b and tags[0] == b

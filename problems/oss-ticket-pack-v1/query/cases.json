@@ -1,0 +1,14 @@
+{
+  "public": [
+    {"inputs": ["x=a+b&x=c"], "expected": {"x": ["a b", "c"]}},
+    {"inputs": [""], "expected": {}}
+  ],
+  "regression": [
+    {"inputs": ["x="], "expected": {"x": [""]}}
+  ],
+  "hidden": [
+    {"inputs": ["a&a=%2B&&a="], "expected": {"a": ["", "+", ""]}},
+    {"inputs": ["region&region=%2B&&region="], "expected": {"region": ["", "+", ""]}},
+    {"inputs": ["page&page=%2B&&page="], "expected": {"page": ["", "+", ""]}}
+  ]
+}

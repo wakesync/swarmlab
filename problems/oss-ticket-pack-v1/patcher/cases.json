@@ -1,0 +1,13 @@
+{
+  "public": [
+    {"inputs": [{"a": {"b": 1}}, [["a", "b", 2]]], "expected": {"a": {"b": 2}}, "result_only": true},
+    {"inputs": [{}, []], "expected": {}, "result_only": true}
+  ],
+  "regression": [
+    {"inputs": [{"a": {"b": 1}}, [["a", "b", 2]]], "expected": [{"a": {"b": 2}}, {"a": {"b": 1}}]}
+  ],
+  "hidden": [
+    {"inputs": [{"meta": {"id": 7}}, [["meta", "id", 9], ["meta", "missing", 1]]], "expected": ["KeyError", {"meta": {"id": 7}}]},
+    {"inputs": [{"user": {"id": 7}}, [["user", "id", 9], ["user", "missing", 1]]], "expected": ["KeyError", {"user": {"id": 7}}]}
+  ]
+}
