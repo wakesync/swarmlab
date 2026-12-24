@@ -14,7 +14,7 @@ def example(name: str) -> d.Row:
         {
             "role": "assistant",
             "reasoning_content": "plan",
-            "content": "answer",
+            "content": name,
             "tool_calls": tool_calls,
         }
     ]
@@ -26,7 +26,9 @@ def example(name: str) -> d.Row:
         "repo_id": name,
         "harness_id": name,
         "root_attempt_id": name,
-        "problem_family": name,
+        "problem_family": "matched"
+        if name in ("sft_train", "openfrontier", "unverified")
+        else name,
         "problem_id": name,
         "witness_verified": name != "unverified",
         "witness_passed": name != "unverified",
@@ -150,3 +152,184 @@ def test_cli(
     report = json.loads(subprocess.check_output(args, text=True))
     assert report == json.loads((out / filename).read_text())
     assert report[key] == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt6",
+        "gpt3.5-turbo",
+        "chatgpt",
+        "o6",
+        "neon",
+        "agy/neon",
+        "davinci-002",
+        "mistral-large-latest",
+        "command-r-plus",
+        "amazon.nova-pro",
+        "claude-3",
+        "qwen-claude",
+    ],
+)
+def test_closed(model: str, tmp_path: Path) -> None:
+    assert (
+        d.classify_data_rights(dict(example("x"), served_model=model, provider_model=model))
+        == "red"
+    )
+    with pytest.raises(ValueError, match="student"):
+        d.build_ablation(tmp_path, tmp_path, model)
+
+
+@pytest.mark.parametrize(
+    "model", ["gpt-oss-120b", "openai/gpt-oss-120b", "qwen3.6", "deepseek-r1", "llama-4-maverick"]
+)
+def test_open(model: str) -> None:
+    assert (
+        d.classify_data_rights(dict(example("x"), served_model=model, provider_model=model))
+        == "green"
+    )
+
+
+def test_provenance() -> None:
+    row = example("x")
+    for key in (
+        "provenance",
+        "provider",
+        "teacher_model",
+        "source_model",
+        "base_model",
+        "model_id",
+    ):
+        assert d.classify_data_rights({**row, key: "neon"}) == "red"
+        assert d.classify_data_rights(dict(row, metadata={key: "claude"})) == "red"
+    assert (
+        d.classify_data_rights(dict(row, served_model="qwen4", provider_model="llama-4")) == "amber"
+    )
+    assert (
+        d.classify_data_rights(dict(row, served_model="other", provider_model="other")) == "amber"
+    )
+    assert (
+        d.classify_data_rights(
+            dict(row, served_model="vllm/Qwen4@abc", provider_model="local/qwen4:tag")
+        )
+        == "green"
+    )
+
+
+def test_bridge(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    events = tmp_path / "events.jsonl"
+    rows: list[d.Row] = []
+    for i, model in enumerate(("qwen4", "qwen4", "claude")):
+        meta = dict(
+            attempt_id=str(i),
+            model_id=model,
+            served_model=model,
+            provider_model=model,
+            rights_class="open_weight_oss",
+        )
+        rows.append(dict(messages=example(str(i))["messages"], metadata=meta))
+    (source / "sft_train.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    events.write_text("\n".join(json.dumps(r["metadata"]) for r in rows[::2]))
+
+    def run(command: str, src: Path, out: str, *args: str) -> d.Row:
+        script = Path(__file__).resolve().parents[1] / "scripts/run_distill_ablation.py"
+        return json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script),
+                    command,
+                    str(src),
+                    "--out",
+                    str(tmp_path / out),
+                    *args,
+                ],
+                text=True,
+            )
+        )
+
+    assert run("audit-corpus", source, "before")["counts"] == dict(amber=2, green=0, red=1)
+    run("enrich-provenance", source, "enriched", "--events", str(events))
+    assert run("audit-corpus", tmp_path / "enriched", "after")["counts"] == dict(
+        amber=1, green=1, red=1
+    )
+    for key in ("attempt_id", "served_model", "provider_model", "rights_class"):
+        event = {**rows[0]["metadata"], key: "other"}
+        assert (
+            d.classify_data_rights(d.enrich_provenance_from_router_events(rows, [event])[0])
+            == "amber"
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("repo_id", "Org/Repo.git"),
+        ("repo_id", "https://github.com/ORG/repo.git/"),
+        ("parent_attempt_id", "attempt"),
+        ("split_key", "split"),
+        ("attempt_id", "attempt"),
+        ("record_id", "record"),
+        ("problem_id", "train"),
+        ("messages", example("train")["messages"]),
+    ],
+)
+def test_split_ids(key: str, value: object) -> None:
+    train = dict(
+        example("train"),
+        repo_id="org/repo",
+        attempt_id="attempt",
+        record_id="record",
+        split_key="split",
+    )
+    repo = {**example("repo"), key: value}
+    with pytest.raises(ValueError, match="leakage"):
+        d.validate_splits([train], [repo], [])
+
+
+def test_fnr() -> None:
+    kept: d.Row = dict(candidate_id="kept", discarded=False, witness_passed=True)
+
+    def discard(selected: bool) -> d.Row:
+        cid = next(
+            str(i) for i in range(100) if d.should_audit_discard(str(i), 0.25, 7) == selected
+        )
+        return dict(candidate_id=cid, discarded=True)
+
+    report = d.evaluate_triage([kept, discard(False)], 0.25, 7, total_positives=1)
+    assert all(report[k] is None for k in ("fnr", "ht_fnr", "ratio_fnr"))
+    audited = dict(discard(True), witness_passed=True, pin_seconds=1)
+    for n in (-1, True, 1):
+        with pytest.raises(ValueError, match="total_positives"):
+            d.evaluate_triage([kept, audited], 0.25, 7, total_positives=n)
+    assert d.evaluate_triage([audited], 0.25, 7, total_positives=1)["fnr"] == 4
+
+
+def test_patches() -> None:
+    row = example("x")
+    for key in ("patch_diff", "diff"):
+        for extra in ({key: "+line"}, {"metadata": {key: "+line"}}):
+            assert d.triage_example({**row, **extra})["features"]["diff_lines"] == 1
+        with pytest.raises(ValueError):
+            d.triage_example({**row, key: 42})
+    for meta in (None, ["bad"]):
+        with pytest.raises(ValueError):
+            d.classify_data_rights(dict(row, metadata=meta))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("messages", example("openfrontier")["messages"]),
+        ("problem_family", "other"),
+        ("token_count", True),
+        ("token_count", 0),
+    ],
+)
+def test_invalid_arm(corpus: Path, tmp_path: Path, key: str, value: object) -> None:
+    (corpus / "sft_train.jsonl").write_text(json.dumps({**example("sft_train"), key: value}))
+    with pytest.raises(ValueError):
+        d.build_ablation(corpus, tmp_path / "out", "qwen")

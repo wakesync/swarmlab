@@ -20,11 +20,22 @@ class DataRightsLane(StrEnum):
 
 
 _CLOSED = re.compile(
-    r"claude|anthropic/|gpt-(?!oss(?:[-./:]|$))|gpt[45_]|o[1345]|"
-    r"openai/(?!gpt-oss(?:[-./:]|$))|gemini|google/|grok|x-?ai/|sonnet|opus|haiku|"
-    r"fable|astra|codex-mini|text-davinci",
+    r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|(?<!olm)o[1-9]|"
+    r"openai(?!/gpt-oss(?:[-.:@]|$))|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
+    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock",
     re.I,
 )
+_OPEN = re.compile(
+    r"(?:qwen|llama|deepseek|gpt-oss|glm|kimi|minimax|gemma|phi|olmo|starcoder|codestral|mistral-7b|mixtral|devstral)(?:[0-9._-][a-z0-9._-]*)?"
+)
+_PREFIX = re.compile(r"^(?:openai|together|fireworks|vllm|sglang|ollama|local)/")
+
+
+def _open_identity(value: object) -> str | None:
+    if not isinstance(value, str) or _CLOSED.search(value):
+        return None
+    model = re.split("[:@]", _PREFIX.sub("", value.strip().lower()), maxsplit=1)[0]
+    return model if _OPEN.fullmatch(model) else None
 
 
 def _concrete(x: object) -> bool:
@@ -45,29 +56,104 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _metadata(row: Row) -> Row:
+    meta: object = row.get("metadata", {})
+    if not isinstance(meta, dict):
+        raise ValueError("metadata must be an object")
+    return cast(Row, meta)
+
+
 def _fields(row: Row) -> Row:
-    meta: Row = row.get("metadata", {})
+    meta = _metadata(row)
     if any(k in row and _json(row[k]) != _json(v) for k, v in meta.items()):
         raise ValueError("conflicting metadata")
     return {**meta, **row}
 
 
 def classify_data_rights(row: Row) -> DataRightsLane:
-    parts: list[Row] = [row, row.get("metadata", {})]
+    parts: list[Row] = [row, _metadata(row)]
     for part in parts:
         if part.get("rights_class") == "closed_frontier_quarantined" or any(
             _CLOSED.search(str(part.get(k, "")))
-            for k in ("served_model", "provider_model", "model_id")
+            for k in (
+                "served_model",
+                "provider_model",
+                "model_id",
+                "provider",
+                "provenance",
+                "teacher_model",
+                "source_model",
+                "base_model",
+            )
         ):
             return DataRightsLane.RED
     data = _fields(row)
     if (
         data.get("rights_class") == "open_weight_oss"
         and data.get("provider_model_verified") is True
-        and all(_concrete(data.get(k)) for k in ("served_model", "provider_model"))
+        and (served := _open_identity(data.get("served_model"))) is not None
+        and served == _open_identity(data.get("provider_model"))
     ):
         return DataRightsLane.GREEN
     return DataRightsLane.AMBER
+
+
+_IDS = ("attempt_id", "request_id", "episode_id")
+_VERIFIED = "provider_model_verified"
+
+
+def enrich_provenance_from_router_events(
+    rows: list[Row], router_events_or_attestations: list[Row]
+) -> list[Row]:
+    """Recompute verification from independently trusted JSONL, never from corpus flags.
+
+    Require a shared ID, no contradictory shared identifiers and exact checkpoint
+    and rights strings. Ambiguous evidence fails closed.
+    """
+    index: dict[tuple[str, str], list[Row]] = {}
+    for event in router_events_or_attestations:
+        evidence = _fields(event)
+        for key in _IDS:
+            if _concrete(evidence.get(key)):
+                index.setdefault((key, evidence[key]), []).append(evidence)
+    result: list[Row] = []
+    for row in rows:
+        data = _fields(row)
+        matches = [
+            event
+            for key in _IDS
+            if _concrete(data.get(key))
+            for event in index.get((key, data[key]), [])
+        ]
+        verified = bool(matches) and all(
+            event.get(_VERIFIED, True) is True
+            and classify_data_rights(event) != DataRightsLane.RED
+            and all(data[k] == event[k] for k in _IDS if k in data and k in event)
+            and all(
+                _concrete(data.get(k)) and data[k] == event.get(k)
+                for k in ("served_model", "provider_model", "rights_class")
+            )
+            for event in matches
+        )
+        enriched = row.copy()
+        enriched.pop(_VERIFIED, None)
+        if "metadata" in row:
+            enriched["metadata"] = {**_metadata(row), _VERIFIED: verified}
+        else:
+            enriched[_VERIFIED] = verified
+        result.append(enriched)
+    return result
+
+
+def enrich_corpus(source: Path, events: Path, out: Path) -> Row:
+    trusted = read_rows(events)
+    splits = {
+        path.name: enrich_provenance_from_router_events(read_rows(path), trusted)
+        for path in sorted(_safe(source).glob("*.jsonl"))
+    }
+    if not splits:
+        raise ValueError("no JSONL inputs")
+    return _publish(out, splits, {}, "enrichment.json")
 
 
 def _safe(path: Path) -> Path:
@@ -117,6 +203,8 @@ def _assistants(row: Row) -> list[Row]:
     for key in ("messages", "prompt", "chosen", "rejected"):
         messages: Any = row.get(key, [])
         if isinstance(messages, list):
+            if not all(isinstance(m, dict) for m in cast(list[object], messages)):
+                raise ValueError("expected message objects")
             result.extend(m for m in cast(list[Row], messages) if m.get("role") == "assistant")
     return result
 
@@ -162,6 +250,17 @@ def filter_distillation_corpus(source: Path, out: Path) -> Row:
     )
 
 
+def _content_hash(row: Row) -> str:
+    messages: object = row.get("messages")
+    if (
+        not isinstance(messages, list)
+        or not messages
+        or not all(isinstance(m, dict) for m in cast(list[object], messages))
+    ):
+        raise ValueError("expected messages")
+    return _hash(_json([m.get("content") for m in cast(list[Row], messages)]))
+
+
 def validate_splits(
     train: list[Row], held_out_repo: list[Row], held_out_harness: list[Row]
 ) -> None:
@@ -172,27 +271,59 @@ def validate_splits(
             for key in ("problem_family", "repo_id", "root_attempt_id", "harness_id"):
                 if not _concrete(data.get(key)):
                     raise ValueError(f"missing {key}")
-                group = 1 if key == "harness_id" and i == 0 else i
-                if owners.setdefault((key, data[key].strip().casefold()), group) != group:
+            lineage = ("root_attempt_id", "attempt_id", "parent_attempt_id")
+            for key in (
+                "problem_family",
+                "repo_id",
+                "harness_id",
+                *lineage,
+                "split_key",
+                "record_id",
+                "problem_id",
+            ):
+                if data.get(key) is None:
+                    continue
+                if not _concrete(data[key]):
+                    raise ValueError(f"invalid {key}")
+                value = data[key].strip().casefold()
+                if key == "repo_id":
+                    value = (
+                        value.removeprefix("https://github.com/").rstrip("/").removesuffix(".git")
+                    )
+                    if not value:
+                        raise ValueError("invalid repo_id")
+                namespace = "attempt" if key in lineage else key
+                if owners.setdefault((namespace, value), i) != i:
                     raise ValueError(f"{key} leakage")
+            if owners.setdefault(("content", _content_hash(data)), i) != i:
+                raise ValueError("message content leakage")
 
 
 def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
     """Require enriched, pre-matched SFT files with exact student token_count values."""
-    if not _concrete(student) or _CLOSED.search(student):
+    if not _open_identity(student):
         raise ValueError("invalid student")
     splits: dict[str, list[Row]] = {"arm_base.jsonl": []}
     train: list[Row] = []
     budgets: set[tuple[int, int]] = set()
+    frontier: set[str] = set()
+    families: set[str] | None = None
     for arm, file in [
         ("openfrontier", "openfrontier"),
         ("swarmlab_verified", "sft_train"),
         ("unverified_matched", "unverified"),
     ]:
         rows = read_rows(source / f"{file}.jsonl")
+        arm_families: set[str] = set()
         tokens = 0
         for row in rows:
             data = _fields(row)
+            digest = _content_hash(row)
+            if arm == "openfrontier":
+                frontier.add(digest)
+            elif arm == "swarmlab_verified" and digest in frontier:
+                raise ValueError("overlapping arm content")
+            arm_families.add(str(data.get("problem_family")).strip().casefold())
             if (
                 classify_data_rights(row) != DataRightsLane.GREEN
                 or not row.get("messages")
@@ -210,6 +341,9 @@ def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
             if type(n) is not int or n <= 0:
                 raise ValueError("invalid token_count")
             tokens += n
+        if families is not None and arm_families != families:
+            raise ValueError("unmatched problem families")
+        families = arm_families
         budgets.add((len(rows), tokens))
         train.extend(rows)
         splits[f"arm_{arm}.jsonl"] = sorted(rows, key=lambda r: _hash(_json([seed, r])))
@@ -239,7 +373,14 @@ def triage_example(row: Row) -> Row:
         raise ValueError("missing Witness label or problem")
     messages = _assistants(row)
     chars = sum(len(_reasoning(m)) for m in messages)
-    lines: list[str] = data.get("diff", "").splitlines()
+    patches: list[str] = []
+    for key in ("diff", "patch_diff"):
+        patch = data.get(key, "")
+        if not isinstance(patch, str):
+            raise ValueError(f"invalid {key}")
+        if patch and patch not in patches:
+            patches.append(patch)
+    lines = "\n".join(patches).splitlines()
     features = dict(
         diff_lines=sum(
             line.startswith(("+", "-")) and not line.startswith(("+++ ", "--- ")) for line in lines
@@ -290,7 +431,7 @@ def evaluate_triage(
     if not 0 < audit_rate <= 1:
         raise ValueError("positive audit rate required")
     seen: set[str] = set()
-    kept = audits = 0
+    kept = audits = observed = discarded = 0
     missed = saved = 0.0
     for r in rows:
         cid = r["candidate_id"]
@@ -298,6 +439,8 @@ def evaluate_triage(
         if cid in seen or type(r.get("discarded")) is not bool:
             raise ValueError("invalid decision")
         seen.add(cid)
+        discarded += r["discarded"]
+        observed += r.get("witness_passed") is True
         if r["discarded"] and not selected:
             continue
         if type(r.get("witness_passed")) is not bool:
@@ -311,11 +454,19 @@ def evaluate_triage(
             raise ValueError("invalid cost")
         missed += r["witness_passed"] / audit_rate
         saved += seconds * (1 / audit_rate - 1)
-    denominator = total_positives if total_positives is not None else kept + missed
+    if total_positives is not None and (
+        type(total_positives) is not int or total_positives < observed
+    ):
+        raise ValueError("invalid total_positives")
+    evidence = not discarded or audits > 0
+    ht = missed / total_positives if evidence and total_positives else None
+    ratio = missed / (kept + missed) if evidence and kept + missed else None
     return dict(
         audits=audits,
         estimated_false_negatives=missed,
-        fnr=missed / denominator if denominator else None,
+        fnr=ratio if total_positives is None else ht,
+        ht_fnr=ht,
+        ratio_fnr=ratio,
         fnr_method="ratio" if total_positives is None else "ht",
         pin_seconds_saved=saved,
     )
