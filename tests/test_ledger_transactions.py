@@ -25,6 +25,7 @@ from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.cluster.portfolio_daemon import PortfolioSupervisor
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.contracts import (
+    EvidenceLevel,
     LedgerIntegrityError,
     LedgerStore,
     MetricDirection,
@@ -248,14 +249,19 @@ def test_busy_commit_is_retried_and_still_cancellable(tmp_path: Path, cancel: bo
 
 
 def test_publication_id_is_idempotent_and_repeats_stay_distinct(tmp_path: Path) -> None:
-    cfg = _make_config(tmp_path)
-    template = _make_outcome(_make_config(tmp_path / "other"), "a.rs", 7.0)
+    # Signed receipts carry a single-use nonce, so this uses an unsigned LIMITED run.
+    cfg = _make_config(tmp_path, evidence_floor=EvidenceLevel.LIMITED)
+    template = _make_outcome(
+        _make_config(tmp_path / "other", evidence_floor=EvidenceLevel.LIMITED), "a.rs", 7.0
+    )
     first = republish(cfg, template, publication_id="p1")
     again = republish(cfg, template, publication_id="p1")
     assert (first.promoted, again.promoted) == (True, True) and len(batches(cfg)) == 1
     repeat = republish(cfg, template)
     assert not repeat.promoted and len(batches(cfg)) == 2
-    changed = _make_outcome(_make_config(tmp_path / "other"), "b.rs", 8.0)
+    changed = _make_outcome(
+        _make_config(tmp_path / "other", evidence_floor=EvidenceLevel.LIMITED), "b.rs", 8.0
+    )
     with pytest.raises(LedgerIntegrityError, match="different content"):
         republish(cfg, changed, publication_id="p1")
 

@@ -1261,7 +1261,13 @@ def test_disabled_worker_keeps_the_existing_contract(make_rig: MakeRig) -> None:
         "restored_from_snapshot",
     }
     sid = created.body["session_id"]
-    assert set(rig.exec(sid, "one").body) == {"exit_code", "stdout", "stderr", "elapsed_ms"}
+    assert set(rig.exec(sid, "one").body) == {
+        "exit_code",
+        "stdout",
+        "stderr",
+        "elapsed_ms",
+        "guest_uid",
+    }
     assert rig.call("POST", f"/v1/sessions/{sid}/think", {}).status == 404
     health = rig.call("GET", "/v1/health").body
     assert "hibernation_v1" not in health
