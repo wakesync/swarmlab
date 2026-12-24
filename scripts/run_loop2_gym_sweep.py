@@ -12,7 +12,8 @@ Output under ``--out-dir``:
 
 - ``corpus/attempts.jsonl``: rows for swarmlab.rlvr.distill
 - ``rejected.jsonl``: answers without a usable diff or reasoning, kept as evidence
-- ``journal.jsonl``: every reserved and settled call, used to resume and to enforce the caps
+- ``journal.jsonl``: every reserved and settled call and the hash of every stored row, used to
+  resume and to enforce the caps
 - ``manifest.json``: run identity and totals
 
 Run the same command again to resume. The caps cover the whole output directory, not one
@@ -618,12 +619,11 @@ class Lane:
             raise ValueError(f"duplicate episode in {self.root}")
         return set(ids)
 
-    def add(self, row: Row, reason: str | None) -> None:
-        if reason is None:
+    def add(self, row: Row, outcome: str) -> None:
+        if outcome == "attempt":
             self.attempts_hash.update(_append(self.attempts_path, row))
             self.attempts.append(row)
         else:
-            row["rejection_reason"] = reason
             _append(self.rejected_path, row)
             self.rejected.append(row)
 
@@ -792,26 +792,38 @@ class Sweep:
                 self.lock.wait()
             return None
 
-    def _settle(self, call: Call, cost: int, outcome: str, row: Row | None = None) -> None:
+    def _store(self, call: Call, split: Split, row: Row, outcome: str) -> None:
+        """Journal the row's hash, then store the row, so a crash never leaves an unhashed row."""
+        sha256 = digest(canonical(row))
+        with self.lock:
+            _append(
+                self.journal,
+                dict(event="commit", call=call.number, outcome=outcome, row_sha256=sha256),
+            )
+            self.lanes[split].add(row, outcome)
+
+    def _settle(self, call: Call, cost: int, outcome: str) -> None:
         entry: Row = dict(event="settle", call=call.number, nano_usd=cost, outcome=outcome)
-        if row is not None:
-            entry["row_sha256"] = digest(canonical(row))
         with self.lock:
             self.held -= call.reserved
             self.spent += cost
             self.lock.notify_all()
             _append(self.journal, entry)
 
-    def _read_journal(self) -> tuple[dict[int, Row], dict[int, Row]]:
-        """Return reservations and settlements by call number, or refuse the whole journal."""
+    def _read_journal(self) -> tuple[dict[int, Row], dict[int, Row], dict[int, Row]]:
+        """Return reservations, commits and settlements by call number, or refuse the journal."""
         reserved: dict[int, Row] = {}
+        committed: dict[int, Row] = {}
         settled: dict[int, Row] = {}
         attempt_ids: set[str] = set()
         for entry in _load(self.journal)[0]:
             event, call, amount = (entry.get(key) for key in ("event", "call", "nano_usd"))
-            if event not in ("reserve", "settle"):
+            outcome = entry.get("outcome")
+            if event not in ("reserve", "commit", "settle"):
                 raise ValueError("corrupt journal: unknown event")
-            if type(call) is not int or call < 0 or type(amount) is not int or amount < 0:
+            if type(call) is not int or call < 0:
+                raise ValueError("corrupt journal: invalid call or amount")
+            if event != "commit" and (type(amount) is not int or amount < 0):
                 raise ValueError("corrupt journal: invalid call or amount")
             if event == "reserve":
                 root, attempt = entry.get("root_attempt_id"), entry.get("attempt_id")
@@ -821,17 +833,36 @@ class Sweep:
                     raise ValueError("corrupt journal: duplicate reservation")
                 reserved[call] = entry
                 attempt_ids.add(attempt)
+            elif event == "commit":
+                sha256 = entry.get("row_sha256")
+                if call not in reserved:
+                    raise ValueError("corrupt journal: commit without reservation")
+                if call in committed:
+                    raise ValueError("corrupt journal: duplicate commit")
+                if call in settled:
+                    raise ValueError("corrupt journal: commit after settlement")
+                if outcome not in ("attempt", "rejected"):
+                    raise ValueError("corrupt journal: invalid commit")
+                if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                    raise ValueError("corrupt journal: invalid commit")
+                committed[call] = entry
             elif call not in reserved:
                 raise ValueError("corrupt journal: settlement without reservation")
             elif call in settled:
                 raise ValueError("corrupt journal: duplicate settlement")
+            elif not isinstance(outcome, str):
+                raise ValueError("corrupt journal: invalid settlement")
             else:
+                # Only a stored row settles as one of these, and always under its commit's outcome.
+                stored = outcome if outcome in ("attempt", "rejected") else None
+                if committed.get(call, {}).get("outcome") != stored:
+                    raise ValueError("corrupt journal: settlement does not match its commit")
                 settled[call] = entry
-        return reserved, settled
+        return reserved, committed, settled
 
     def _restore(self) -> set[str]:
         """Rebuild spend and progress. A call that never settled counts at its full reservation."""
-        reserved, settled = self._read_journal()
+        reserved, committed, settled = self._read_journal()
         by_attempt = {cast(str, entry["attempt_id"]): entry for entry in reserved.values()}
         done: set[str] = set()
         stored: set[int] = set()
@@ -850,12 +881,11 @@ class Sweep:
                     split,
                 ):
                     raise ValueError("journal does not cover every stored row")
-                # The call has no settlement if the process died right after storing the row.
-                end = settled.get(start["call"])
-                if end is not None and (end.get("outcome"), end.get("row_sha256")) != (
-                    outcome,
-                    digest(canonical(row)),
-                ):
+                # Settled or not, a stored row must match the hash journaled before it.
+                commit = committed.get(start["call"])
+                if commit is None:
+                    raise ValueError("stored row has no hash in the journal")
+                if (commit["outcome"], commit["row_sha256"]) != (outcome, digest(canonical(row))):
                     raise ValueError("stored row does not match the journal")
                 stored.add(start["call"])
         for call, end in settled.items():
@@ -916,9 +946,12 @@ class Sweep:
             self._settle(call, cost, "refused: row is not GREEN")
             self.halt("refused reply: row is not GREEN")
             return True
-        with self.lock:
-            self.lanes[episode.task.split].add(row, reason)
-        self._settle(call, cost, "attempt" if reason is None else "rejected", row)
+        outcome = "attempt"
+        if reason is not None:
+            outcome = "rejected"
+            row["rejection_reason"] = reason
+        self._store(call, episode.task.split, row, outcome)
+        self._settle(call, cost, outcome)
         return True
 
     def _run(self, episode: Episode) -> None:

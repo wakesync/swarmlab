@@ -607,6 +607,16 @@ def test_malformed_router_url_is_refused_before_any_write(
         ("missing event", "unknown event"),
         ("duplicate reserve", "duplicate reservation"),
         ("reused attempt", "duplicate reservation"),
+        ("duplicate commit", "duplicate commit"),
+        ("orphan commit", "commit without reservation"),
+        ("late commit", "commit after settlement"),
+        ("no commit", "does not match its commit"),
+        ("other outcome", "does not match its commit"),
+        ("failed after commit", "does not match its commit"),
+        ("no outcome", "invalid settlement"),
+        ("commit without hash", "invalid commit"),
+        ("commit with a bad hash", "invalid commit"),
+        ("commit with a bad outcome", "invalid commit"),
     ],
 )
 def test_resume_refuses_a_corrupt_journal(
@@ -614,16 +624,27 @@ def test_resume_refuses_a_corrupt_journal(
 ) -> None:
     assert s.main(_args(tmp_path, episodes="1"), Router()) == 0
     journal, manifest = tmp_path / "journal.jsonl", (tmp_path / "manifest.json").read_bytes()
-    reserve, settle = d.read_rows(journal)
-    extra = {
-        "duplicate settle": settle,
-        "orphan settle": {**settle, "call": 7},
-        "unknown event": {**settle, "event": "refund"},
-        "missing event": {k: v for k, v in settle.items() if k != "event"},
-        "duplicate reserve": reserve,
-        "reused attempt": {**reserve, "call": 7},
+    good = reserve, commit, settle = d.read_rows(journal)
+    assert [row["event"] for row in good] == ["reserve", "commit", "settle"]
+    entries = {
+        "duplicate settle": [*good, settle],
+        "orphan settle": [*good, {**settle, "call": 7}],
+        "unknown event": [*good, {**settle, "event": "refund"}],
+        "missing event": [*good, {k: v for k, v in settle.items() if k != "event"}],
+        "duplicate reserve": [*good, reserve],
+        "reused attempt": [*good, {**reserve, "call": 7}],
+        "duplicate commit": [reserve, commit, commit, settle],
+        "orphan commit": [commit, reserve, settle],
+        "late commit": [reserve, {**settle, "outcome": "HTTP 503"}, commit],
+        "no commit": [reserve, settle],
+        "other outcome": [reserve, commit, {**settle, "outcome": "rejected"}],
+        "failed after commit": [reserve, commit, {**settle, "outcome": "HTTP 503"}],
+        "no outcome": [reserve, commit, {k: v for k, v in settle.items() if k != "outcome"}],
+        "commit without hash": [reserve, {**commit, "row_sha256": None}, settle],
+        "commit with a bad hash": [reserve, {**commit, "row_sha256": "0" * 63}, settle],
+        "commit with a bad outcome": [reserve, {**commit, "outcome": "HTTP 503"}, settle],
     }[fault]
-    _write_rows(journal, [reserve, settle, extra])
+    _write_rows(journal, entries)
     assert reason in _refused(_args(tmp_path), capsys)
     assert (tmp_path / "manifest.json").read_bytes() == manifest
 
@@ -763,6 +784,102 @@ def test_resume_accepts_rows_newer_than_the_manifest_unless_edited(
     assert path.read_bytes() == good
     assert _manifest(tmp_path)["attempts"] == 2
     assert _manifest(tmp_path)["attempts_sha256"] == hashlib.sha256(good).hexdigest()
+
+
+def _crashed(out: Path, rejected: bool, *, events: int, stored: bool) -> Path:
+    """Leave ``out`` as a kill during the first episode would. Return the file for its row."""
+    running: list[bytes] = []
+
+    def edit(number: int, reply: Row, headers: dict[str, str]) -> None:
+        running.append((out / "manifest.json").read_bytes())
+        if rejected:
+            _reject_all(number, reply, headers)
+
+    assert s.main(_args(out, episodes="1"), Router(edit)) == 0
+    (out / "manifest.json").write_bytes(running[0])
+    assert _manifest(out)["attempts"] == 0
+    journal = out / "journal.jsonl"
+    _write_rows(journal, d.read_rows(journal)[:events])
+    path = out / ("rejected.jsonl" if rejected else "corpus/attempts.jsonl")
+    if not stored:
+        path.unlink()
+    return path
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_row_hash_is_journaled_before_the_row_is_stored(
+    rejected: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    append = s._append
+    seen: list[tuple[str, bool]] = []
+
+    def spy(path: Path, row: Row) -> bytes:
+        if path.name != "journal.jsonl":
+            last = d.read_rows(tmp_path / "journal.jsonl")[-1]
+            seen.append((last["event"], last["row_sha256"] == s.digest(s.canonical(row))))
+        return append(path, row)
+
+    monkeypatch.setattr(s, "_append", spy)
+    router = Router(_reject_all if rejected else None)
+    assert s.main(_args(tmp_path, "--concurrency", "1", episodes="2"), router) == 0
+    assert seen == [("commit", True)] * 2
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.parametrize("edited", [False, True])
+def test_resume_refuses_a_stored_row_without_a_journaled_hash(
+    rejected: bool, edited: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _crashed(tmp_path, rejected, events=1, stored=True)
+    if edited:
+        path.write_bytes(path.read_bytes().replace(b"plan 1", b"plan X"))
+    before = path.read_bytes(), (tmp_path / "manifest.json").read_bytes()
+    assert "no hash in the journal" in _refused(_args(tmp_path, episodes="1"), capsys)
+    assert (path.read_bytes(), (tmp_path / "manifest.json").read_bytes()) == before
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_crash_between_row_and_settlement_recovers_only_the_committed_row(
+    rejected: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _crashed(tmp_path, rejected, events=2, stored=True)
+    argv, good = _args(tmp_path, episodes="1"), path.read_bytes()
+    manifest = (tmp_path / "manifest.json").read_bytes()
+    edited = good.replace(b"plan 1", b"plan X")
+    assert edited != good
+    path.write_bytes(edited)
+    assert "does not match the journal" in _refused(argv, capsys)
+    assert (tmp_path / "manifest.json").read_bytes() == manifest
+    path.write_bytes(good)
+    for _ in range(2):
+        router = Router()
+        assert s.main(argv, router) == 0
+        assert not router.requests
+        assert path.read_bytes() == good
+        assert _manifest(tmp_path)["rejected" if rejected else "attempts"] == 1
+        # Without a settlement the call still counts at its full reservation.
+        assert _manifest(tmp_path)["run_spent_usd"] > 0.03
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_crash_between_commit_and_row_retries_the_episode(rejected: bool, tmp_path: Path) -> None:
+    _crashed(tmp_path, rejected, events=2, stored=False)
+    argv = _args(tmp_path, episodes="1")
+    router = Router()
+    assert s.main(argv, router) == 0
+    assert len(router.requests) == len(_rows(tmp_path)) == 1
+    journal = d.read_rows(tmp_path / "journal.jsonl")
+    assert [(row["event"], row["call"]) for row in journal] == [
+        ("reserve", 0),
+        ("commit", 0),
+        ("reserve", 1),
+        ("commit", 1),
+        ("settle", 1),
+    ]
+    assert _manifest(tmp_path)["run_spent_usd"] > 0.03
+    again = Router()
+    assert s.main(argv, again) == 0
+    assert not again.requests
 
 
 def test_attempted_now_counts_calls_of_this_invocation(
