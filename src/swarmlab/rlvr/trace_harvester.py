@@ -67,6 +67,7 @@ from typing import Final, Literal, cast
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.core.relay import witnessed_median
+from swarmlab.harness.reasoning import safe_reasoning
 from swarmlab.rlvr._secret_guard import (
     REDACTED as _REDACTED,
 )
@@ -1029,6 +1030,10 @@ def _verify_transcript(
                 )
                 or {}
             )
+            if steps[i].get("reasoning_content", action.get("reasoning_content")) != turn.get(
+                "reasoning_content"
+            ):
+                raise ValueError
             # Native tool-only turns serialize absent assistant text as null or "".
             expected, actual = action.get("content"), turn.get("content")
             if expected != actual and not (expected in (None, "") and actual in (None, "")):
@@ -1130,6 +1135,8 @@ def _load_trajectory_steps(
                     "exit_code": _as_int(step.get("exit_code")),
                     "duration_ms": _as_int(step.get("duration_ms")),
                 }
+                if tool_name == "llm.turn" and step.get("reasoning_content"):
+                    normalized["reasoning_content"] = step["reasoning_content"]
                 bucket.append(normalized)
             segment = bucket[start:]
             raw_traj_rid = obj.get("receipt_id")
@@ -1913,6 +1920,11 @@ def _build_tool_trace(
                 redacted_entries.append(cleaned_dict)
             continue
 
+        if "reasoning_content" in entry:
+            entry = dict(entry)
+            reasoning = safe_reasoning(entry.pop("reasoning_content"), effective_extras)
+            if reasoning:
+                entry["reasoning_content"] = reasoning
         # Decode the JSON envelope before applying regexes to its string leaves.
         field = "output_summary" if entry.get("tool") == "llm.turn" else "input_summary"
         raw = entry.get(field)
@@ -1925,8 +1937,20 @@ def _build_tool_trace(
         ):
             try:
                 decoded: object = json.loads(raw, object_pairs_hook=_unique_fields)
+                action = _as_dict(decoded)
+                if (
+                    action is not None
+                    and entry.get("tool") == "llm.turn"
+                    and "reasoning_content" in action
+                ):
+                    action = dict(action)
+                    reasoning = safe_reasoning(action.pop("reasoning_content"), effective_extras)
+                    if reasoning:
+                        action["reasoning_content"] = reasoning
                 safe = _redact_obj(
-                    decoded, effective_extras, max_str_chars=config.max_trace_field_chars
+                    action if action is not None else decoded,
+                    effective_extras,
+                    max_str_chars=config.max_trace_field_chars,
                 )
                 encoded = json.dumps(safe, ensure_ascii=False) if safe != decoded else raw
                 encoded.encode("utf-8")

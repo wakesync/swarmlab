@@ -88,6 +88,7 @@ from typing import Final, Literal, cast
 
 from swarmlab.contracts import MetricDirection, Verdict
 from swarmlab.harness.live_agent import openai_tool_schemas
+from swarmlab.harness.reasoning import request_messages, safe_reasoning
 from swarmlab.harness.scrub import scrub_pii
 from swarmlab.rlvr._secret_guard import (
     REDACTED as _REDACTED,
@@ -1153,7 +1154,21 @@ def _build_sft_messages(
         if not calls:
             raise ValueError("missing calls")
         functions: _Chat = []
-        messages.append({"role": "assistant", "content": content, "tool_calls": functions})
+        assistant: dict[str, object] = {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": functions,
+        }
+        if "reasoning_content" in step and "reasoning_content" in action:
+            raise ValueError("ambiguous reasoning")
+        reasoning = safe_reasoning(
+            step.get("reasoning_content", action.get("reasoning_content")), extra_secrets
+        )
+        if reasoning:
+            if _target_is_tainted(reasoning, extra_secrets):
+                raise _Drop("redacted_target")
+            assistant["reasoning_content"] = _complete_text(reasoning)
+        messages.append(assistant)
         i += 1
         for item in calls:
             call = _as_dict(item) or {}
@@ -1629,7 +1644,9 @@ def _compute_split_keys_by_attempt(
                 chat = chats.get(trace.record_id)
                 if chat is not None:
                     chat_digest = hashlib.sha256(
-                        json.dumps(chat, sort_keys=True, allow_nan=False).encode("utf-8")
+                        json.dumps(request_messages(chat), sort_keys=True, allow_nan=False).encode(
+                            "utf-8"
+                        )
                     ).hexdigest()
                     chat_node = ("chat", chat_digest)
                     parent.setdefault(chat_node, chat_node)
@@ -2029,18 +2046,22 @@ def build_corpus(
             # TRL conversational DPO: compare the first divergent decision under
             # identical history. Never optimize likelihood of environment output.
             win, loss = chats[chosen.record_id], chats[rejected.record_id]
-            idx = next((i for i, (a, b) in enumerate(zip(win, loss, strict=False)) if a != b), None)
+            # Trace metadata is never part of the policy's decision context.
+            left, right = request_messages(win), request_messages(loss)
+            idx = next(
+                (i for i, (a, b) in enumerate(zip(left, right, strict=False)) if a != b), None
+            )
             if idx is None or win[idx]["role"] != "assistant" or loss[idx]["role"] != "assistant":
                 no_decision += 1
                 continue
             # Distinct rollouts can collapse to the same decision. Keep only
             # the highest-ranked occurrence, including across splits.
-            decision = json.dumps([win[:idx], win[idx], loss[idx]], sort_keys=True)
+            decision = json.dumps([left[:idx], left[idx], right[idx]], sort_keys=True)
             if decision in seen_decisions:
                 duplicate_decisions += 1
                 continue
             dpo_row: dict[str, object] = {
-                "prompt": win[:idx],
+                "prompt": left[:idx],
                 "chosen": [win[idx]],
                 "rejected": [loss[idx]],
                 "problem_id": problem_id,

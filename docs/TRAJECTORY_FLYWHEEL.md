@@ -16,7 +16,7 @@ Each rollout is one `TrajectoryRecord` (see [src/swarmlab/contracts/models.py](.
 | `attempt_id`, `problem_id`, `base_sha` | Links to the `Attempt` and the pinned checkout it targets. |
 | `prompt_sha256` | Hash of the scrubbed prompt. Groups rollouts that share a prompt. |
 | `model` | `ModelInfo`: `family`, `model_name`, `inference_mode` (`api`, `local_gpu`, `external_cli`, `human`, `unknown`). |
-| `steps` | Ordered `ToolStep` entries: `step_index` (non-negative integer position in the rollout), `tool_name`, `input_summary`, `output_summary`, `exit_code`, `duration_ms`. |
+| `steps` | Ordered `ToolStep` entries: `step_index` (non-negative integer position in the rollout), `tool_name`, `input_summary`, `output_summary`, `exit_code`, `duration_ms`, optional `reasoning_content` on `llm.turn`. |
 | `patch_diff` | The submitted patch. |
 | `verdict` | Witness `Verdict`: `pass`, `fail`, `error`, `timeout`, `rejected_hostile`. |
 | `metric_value` | Witness-measured metric, if any. |
@@ -118,3 +118,10 @@ A trained policy plugs back into the harness through the provider-agnostic `Mode
 ## Contributing to the Flywheel
 
 Open engineering work on this pipeline is tracked in [board/tasks/004-grpo-export-pipeline.yaml](../board/tasks/004-grpo-export-pipeline.yaml).
+
+
+### Provider-returned reasoning
+
+When a provider returns readable reasoning or a summary, the live harness stores it on the assistant transcript message and matching `llm.turn` step, separate from visible content and bounded tool summaries. It never requests or decodes opaque reasoning. Missing or blank text adds no serialized key and leaves v1 IDs unchanged. Present text participates in the trajectory hash after telemetry and credential scrubbing. Full releases can include this text; summary-only releases omit it.
+
+The harvester checks transcript agreement. The corpus bridge rejects tainted or clipped targets and retains clean `reasoning_content` on SFT and divergent DPO assistants. It excludes this metadata from outbound messages, decision context and split comparisons. Patch preference exports optionally include `chosen_reasoning` and `rejected_reasoning` arrays keyed by step index. RLVR trajectory rows contain the steps; `rlvr_tasks.jsonl` remains prompt-only. Existing size gates still apply. Use a training template that explicitly handles the optional field.

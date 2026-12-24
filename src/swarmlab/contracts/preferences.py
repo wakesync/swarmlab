@@ -51,6 +51,16 @@ def preference_lines(
                 "chosen_trajectory_id": winner.trajectory_id,
                 "rejected_trajectory_id": loser.trajectory_id,
             }
+            for side, record in (("chosen", winner), ("rejected", loser)):
+                turns = [
+                    {"step_index": step.step_index, "reasoning_content": step.reasoning_content}
+                    for step in record.steps
+                    if step.tool_name == "llm.turn"
+                    and step.reasoning_content
+                    and "[REDACTED" not in step.reasoning_content
+                ]
+                if turns:
+                    pair_payload[f"{side}_reasoning"] = turns
             sort_key = (
                 problem_id,
                 base_sha,
