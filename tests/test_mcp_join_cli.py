@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ import pytest
 from swarmlab.cluster import ed25519
 from swarmlab.contracts import (
     Attempt,
+    CanonicalizationError,
     EvidenceLevel,
     MetricDirection,
     ModelInfo,
@@ -28,6 +30,7 @@ from swarmlab.contracts import (
     compute_attempt_id,
     compute_receipt_id,
 )
+from swarmlab.contracts.models import signed_outcome_for, witness_receipt_signing_payload
 from swarmlab.mcp import join_cli
 from witness_signing import sign_receipt
 
@@ -35,7 +38,9 @@ WITNESS_KEY = ed25519.keypair_from_seed(b"\x11" * 32)
 OTHER_KEY = ed25519.keypair_from_seed(b"\x22" * 32)
 PATCH_TEXT = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
 PATCH_SHA256 = hashlib.sha256(PATCH_TEXT.encode("utf-8")).hexdigest()
+COMMAND_SHA256 = hashlib.sha256(b"python3 verify.py").hexdigest()
 LOCK_SHA256 = "a" * 64
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _make_problem(problem_id: str = "arena-hill-alpha") -> ProblemSpec:
@@ -83,6 +88,8 @@ def _make_signed_receipt(
     metric_value: float | None = 0.925,
     hostile: tuple[str, ...] = ("false",),
     signed: bool = True,
+    nonce: str = "c" * 32,
+    run_id: str = "run-join-cli-1",
 ) -> VerificationReceipt:
     problem = _make_problem(problem_id)
     attempt = _make_attempt(problem)
@@ -117,10 +124,74 @@ def _make_signed_receipt(
         problem,
         attempt,
         key=key,
-        nonce="c" * 32,
-        run_id="run-join-cli-1",
+        nonce=nonce,
+        run_id=run_id,
         hostile=hostile,
     )
+
+
+def _make_raw_signed_receipt(
+    *,
+    problem_id: str,
+    attempt_id: str = "a" * 64,
+    key: ed25519.Ed25519KeyPair = WITNESS_KEY,
+    metric_value: float = 0.925,
+) -> VerificationReceipt:
+    """Build a cryptographically signed receipt even for adversarial problem_id/attempt_id."""
+    daemon_id = "witness-test-daemon"
+    run_id = "run-raw-1"
+    nonce = "d" * 32
+    base_sha = "b" * 40
+    env_digest = "e" * 64
+    stdout_sha = "1" * 64
+    stderr_sha = "2" * 64
+    metrics = {"score": metric_value}
+    outcome = signed_outcome_for(Verdict.PASS)
+    assert outcome is not None
+    payload = witness_receipt_signing_payload(
+        daemon_id=daemon_id,
+        run_id=run_id,
+        request_nonce=nonce,
+        base_sha=base_sha,
+        patch_sha256=PATCH_SHA256,
+        command_sha256=COMMAND_SHA256,
+        environment_digest=env_digest,
+        stdout_sha256=stdout_sha,
+        stderr_sha256=stderr_sha,
+        security_acceptance=True,
+        witness_outcome=outcome,
+        problem_id=problem_id,
+        metric_value=metric_value,
+        metrics=metrics,
+    )
+    sig_hex = key.sign(payload).hex()
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt_id,
+        problem_id=problem_id,
+        verdict=Verdict.PASS,
+        metric_value=metric_value,
+        metrics=metrics,
+        evidence_level=EvidenceLevel.LIMITED,
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=True,
+        allow_unsandboxed_reason=None,
+        stdout_sha256=stdout_sha,
+        stderr_sha256=stderr_sha,
+        duration_seconds=1.25,
+        environment_digest=env_digest,
+        replayed_from_base_sha=base_sha,
+        verified_at=datetime(2026, 12, 24, 12, 5, tzinfo=UTC),
+        failure_reason=None,
+        patch_sha256=PATCH_SHA256,
+        command_sha256=COMMAND_SHA256,
+        daemon_id=daemon_id,
+        run_id=run_id,
+        request_nonce=nonce,
+        signature_hex=sig_hex,
+        signer_pubkey_hex=key.public_key_hex,
+    )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
 
 
 def _write_receipt_json(path: Path, payload: dict[str, Any]) -> Path:
@@ -142,7 +213,23 @@ def _status_payload(**overrides: object) -> dict[str, object]:
     return base
 
 
-def _compact_receipt_row(
+def _public_receipt_row(
+    receipt: VerificationReceipt | None = None,
+    *,
+    marker: dict[str, object] | None = None,
+    **overrides: object,
+) -> dict[str, object]:
+    rec = receipt if receipt is not None else _make_signed_receipt()
+    row: dict[str, object] = json.loads(rec.model_dump_json())
+    if marker is None:
+        row["visibility"] = "public"
+    else:
+        row.update(marker)
+    row.update(overrides)
+    return row
+
+
+def _compact_forged_row(
     receipt_id: str = "r" * 64,
     problem_id: str = "arena-hill-alpha",
     metric_value: float = 0.925,
@@ -155,10 +242,10 @@ def _compact_receipt_row(
         "verdict": "pass",
         "metric_value": metric_value,
         "security_acceptance": True,
-        "sandbox_kind": "openswarm_firecracker",
         "patch_sha256": PATCH_SHA256,
         "signer_pubkey_hex": WITNESS_KEY.public_key_hex,
         "verified_at": "2026-12-24T12:05:00+00:00",
+        "visibility": "public",
     }
     base.update(overrides)
     return base
@@ -173,33 +260,36 @@ class _StubServerHandle:
 @pytest.fixture()
 def stub_arena_server() -> Iterator[_StubServerHandle]:
     requests_seen: list[str] = []
-    valid_receipt = _make_signed_receipt()
-    valid_receipt_dict = json.loads(valid_receipt.model_dump_json())
+    alpha_receipt = _make_signed_receipt(problem_id="arena-hill-alpha", metric_value=0.925)
+    beta_receipt = _make_signed_receipt(
+        problem_id="arena-hill-beta",
+        metric_value=0.8,
+        nonce="e" * 32,
+        run_id="run-join-cli-2",
+    )
+    alpha_dict: dict[str, Any] = json.loads(alpha_receipt.model_dump_json())
+    beta_dict: dict[str, Any] = json.loads(beta_receipt.model_dump_json())
 
     status_bytes = json.dumps(_status_payload()).encode("utf-8")
     receipts_json_bytes = json.dumps(
         {
             "visibility": "public",
-            "receipts": [
-                valid_receipt_dict,
-                _compact_receipt_row(
-                    receipt_id="f" * 64, problem_id="arena-hill-beta", metric_value=0.8
-                ),
-            ],
+            "receipts": [alpha_dict, beta_dict],
         }
     ).encode("utf-8")
     receipts_jsonl_bytes = (
-        json.dumps(valid_receipt_dict)
+        json.dumps(_public_receipt_row(alpha_receipt))
         + "\n"
-        + json.dumps(_compact_receipt_row(receipt_id="9" * 64, metric_value=0.95))
+        + json.dumps(_public_receipt_row(beta_receipt, marker={"public": True}))
         + "\n"
     ).encode("utf-8")
     poisoned_receipts_bytes = json.dumps(
         {
+            "visibility": "public",
             "receipts": [
-                _compact_receipt_row(receipt_id="d" * 64),
-                _compact_receipt_row(receipt_id="e" * 64, held_out=True),
-            ]
+                alpha_dict,
+                {**beta_dict, "held_out": True},
+            ],
         }
     ).encode("utf-8")
 
@@ -262,6 +352,57 @@ def stub_arena_server() -> Iterator[_StubServerHandle]:
                     except OSError:
                         return
                     sent += len(oversized_chunk)
+            elif self.path == "/truncated":
+                # Declares more bytes than actually sent, even though the prefix is valid JSON.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(status_bytes) + 64))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(status_bytes)
+                self.wfile.flush()
+            elif self.path == "/bad-content-length":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "-10")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(status_bytes)
+            elif self.path == "/duplicate-content-length":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(status_bytes)))
+                self.send_header("Content-Length", str(len(status_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(status_bytes)
+            elif self.path == "/slow-drip-body":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(status_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                # Drip 1 byte every 35ms (~5+ seconds total), keeping socket active.
+                for byte in status_bytes:
+                    try:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.035)
+            elif self.path == "/slow-drip-headers":
+                raw_header = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n"
+                    b"X-Pad: " + (b"a" * 80) + b"\r\n\r\n"
+                )
+                for byte in raw_header:
+                    try:
+                        self.connection.sendall(bytes([byte]))
+                    except OSError:
+                        return
+                    time.sleep(0.035)
             elif self.path == "/server-error":
                 self._send(500, b'{"error":"internal"}')
             else:
@@ -278,11 +419,11 @@ def stub_arena_server() -> Iterator[_StubServerHandle]:
 
 
 # ---------------------------------------------------------------------------
-# verify-receipt: cryptographic + content-ID + isolation + pin verification
+# verify-receipt: cryptographic + content-ID + isolation + pin + signed scope
 # ---------------------------------------------------------------------------
 
 
-def test_verify_receipt_valid_signed_passes_text_and_json(
+def test_verify_receipt_valid_signed_passes_text_and_json_with_signed_scope(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     receipt = _make_signed_receipt()
@@ -309,6 +450,10 @@ def test_verify_receipt_valid_signed_passes_text_and_json(
     assert out.err == ""
     assert f"PASS receipt_id={receipt.receipt_id}" in out.out
     assert f"signer={WITNESS_KEY.public_key_hex}" in out.out
+    assert "signed_fields:" in out.out
+    assert "unsigned_fields" in out.out
+    assert "attempt_id" in out.out
+    assert "verified_at" in out.out
 
     rc_json = join_cli.main(
         [
@@ -334,6 +479,19 @@ def test_verify_receipt_valid_signed_passes_text_and_json(
     assert data["security_acceptance"] is True
     assert data["errors"] == []
     assert all(data["checks"].values())
+    # P2-5: explicit signed_fields / unsigned_fields partition
+    assert "problem_id" in data["signed_fields"]
+    assert "metric_value" in data["signed_fields"]
+    assert "patch_sha256" in data["signed_fields"]
+    assert "security_acceptance" in data["signed_fields"]
+    assert "attempt_id" in data["unsigned_fields"]
+    assert "verified_at" in data["unsigned_fields"]
+    assert "attempt_id" not in data["signed_fields"]
+    assert "verified_at" not in data["signed_fields"]
+    signed_set = set(join_cli.WITNESS_SIGNED_RECEIPT_FIELDS)
+    unsigned_set = set(join_cli.WITNESS_UNSIGNED_RECEIPT_FIELDS)
+    assert signed_set.isdisjoint(unsigned_set)
+    assert signed_set | unsigned_set == set(VerificationReceipt.model_fields.keys())
 
 
 def test_verify_receipt_rejects_tampered_metric_with_and_without_rehashed_id(
@@ -618,7 +776,7 @@ def test_verify_receipt_rejects_problem_id_and_patch_pin_mismatch_and_duplicate_
 
 
 # ---------------------------------------------------------------------------
-# status subcommand: local snapshot + loopback HTTP + firewall + JSON mode
+# status subcommand: local snapshot + loopback HTTP + fail-closed allowlist firewall
 # ---------------------------------------------------------------------------
 
 
@@ -668,55 +826,115 @@ def test_status_from_loopback_http_ignores_proxy_env_vars(
     assert stub_arena_server.requests_seen == ["/status"]
 
 
-def test_status_refuses_held_out_or_quarantined_payload(
+def test_status_requires_explicit_public_marker_and_rejects_unknown_keys(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    snap = tmp_path / "heldout_status.json"
-    snap.write_text(json.dumps(_status_payload(split="held_out")), encoding="utf-8")
-
-    rc = join_cli.main(["status", "--snapshot", str(snap), "--json"])
+    # Missing any public marker must be REFUSED fail-closed (P1-2).
+    unmarked = _status_payload()
+    unmarked.pop("visibility")
+    snap_unmarked = tmp_path / "unmarked_status.json"
+    snap_unmarked.write_text(json.dumps(unmarked), encoding="utf-8")
+    rc = join_cli.main(["status", "--snapshot", str(snap_unmarked), "--json"])
     data = json.loads(capsys.readouterr().out)
     assert rc == 1
     assert data["ok"] is False
-    assert "non-public split" in data["error"]
+    assert "public" in data["error"].lower()
+
+    # Unknown camelCase / alternate keys must be REFUSED fail-closed even when visibility="public".
+    for bad_extra in (
+        {"neverTrain": True},
+        {"forkQuarantined": True},
+        {"held_out_repo": "repo-x"},
+        {"split_name": "held_out"},
+        {"evaluation_split": "held_out"},
+        {"unknown_extra_field": "benign"},
+        {"split": "held_out"},
+        {"hill_id": "gym_eval"},
+        {"hill_id": "gym-eval"},
+        {"hill_id": "swarmlab-gym-x"},
+        {"hill_id": "swarmlabGymEval"},
+        {"hill_id": "dafny-repair-13-fib-iter"},
+        {"tags": ["open_arena", "swarmlab-gym-x"]},
+        {"tags": [["gym_eval"]]},
+    ):
+        snap = tmp_path / "bad_status.json"
+        snap.write_text(json.dumps(_status_payload(**bad_extra)), encoding="utf-8")
+        rc_bad = join_cli.main(["status", "--snapshot", str(snap), "--json"])
+        bad_data = json.loads(capsys.readouterr().out)
+        assert rc_bad == 1, f"expected refusal for {bad_extra!r}"
+        assert bad_data["ok"] is False
 
 
 # ---------------------------------------------------------------------------
-# receipts subcommand & strict Gym / held-out / quarantine firewall
+# receipts subcommand: P1-1 cryptographic enforcement + P1-2 allowlist firewall
 # ---------------------------------------------------------------------------
 
 
-def test_receipts_from_jsonl_and_http_with_filters_and_json_mode(
+def test_receipts_requires_pinned_public_key_flag(tmp_path: Path) -> None:
+    signed = _make_signed_receipt()
+    snap = tmp_path / "receipts.json"
+    snap.write_text(
+        json.dumps({"visibility": "public", "receipts": [json.loads(signed.model_dump_json())]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        join_cli.main(["receipts", "--snapshot", str(snap), "--json"])
+    assert exc_info.value.code == 2
+
+
+def test_receipts_from_jsonl_and_http_with_pinned_key_filters_and_json_mode(
     tmp_path: Path,
     stub_arena_server: _StubServerHandle,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    signed = _make_signed_receipt()
+    alpha = _make_signed_receipt(problem_id="arena-hill-alpha", metric_value=0.925)
+    beta = _make_signed_receipt(
+        problem_id="arena-hill-beta",
+        metric_value=0.8,
+        nonce="e" * 32,
+        run_id="run-join-cli-2",
+    )
+    key_path = tmp_path / "witness.pub"
+    key_path.write_text(WITNESS_KEY.public_key_hex + "\n", encoding="utf-8")
+
     jsonl_path = tmp_path / "receipts.jsonl"
     jsonl_path.write_text(
-        signed.model_dump_json()
+        json.dumps(_public_receipt_row(alpha, marker={"visibility": "public"}))
         + "\n"
-        + json.dumps(
-            _compact_receipt_row(
-                receipt_id="f" * 64, problem_id="arena-hill-beta", metric_value=0.8
-            )
-        )
+        + json.dumps({"public": True, "receipt": json.loads(beta.model_dump_json())})
         + "\n",
         encoding="utf-8",
     )
 
     rc = join_cli.main(
-        ["receipts", "--snapshot", str(jsonl_path), "--problem-id", "arena-hill-alpha", "--json"]
+        [
+            "receipts",
+            "--snapshot",
+            str(jsonl_path),
+            "--public-key-file",
+            str(key_path),
+            "--problem-id",
+            "arena-hill-alpha",
+            "--json",
+        ]
     )
     data = json.loads(capsys.readouterr().out)
     assert rc == 0
     assert data["ok"] is True
     assert data["count"] == 1
     assert data["total_verified"] == 1
-    assert data["receipts"][0]["receipt_id"] == signed.receipt_id
+    assert data["receipts"][0]["receipt_id"] == alpha.receipt_id
 
     rc_http = join_cli.main(
-        ["receipts", "--url", f"{stub_arena_server.base_url}/receipts", "--limit", "1"]
+        [
+            "receipts",
+            "--url",
+            f"{stub_arena_server.base_url}/receipts",
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--limit",
+            "1",
+        ]
     )
     out_http = capsys.readouterr()
     assert rc_http == 0
@@ -726,11 +944,122 @@ def test_receipts_from_jsonl_and_http_with_filters_and_json_mode(
     assert "arena-hill-alpha" in lines[0]
 
     rc_jsonl_http = join_cli.main(
-        ["receipts", "--url", f"{stub_arena_server.base_url}/receipts.jsonl", "--json"]
+        [
+            "receipts",
+            "--url",
+            f"{stub_arena_server.base_url}/receipts.jsonl",
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
     )
     data_jsonl = json.loads(capsys.readouterr().out)
     assert rc_jsonl_http == 0
     assert data_jsonl["count"] == 2
+    assert data_jsonl["total_verified"] == 2
+
+    # Explicitly public empty envelope returns 0 verified receipts cleanly.
+    empty_env = tmp_path / "empty_public.json"
+    empty_env.write_text(json.dumps({"visibility": "public", "receipts": []}), encoding="utf-8")
+    rc_empty = join_cli.main(
+        [
+            "receipts",
+            "--snapshot",
+            str(empty_env),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+        ]
+    )
+    assert rc_empty == 0
+    assert "no verified Arena receipts found" in capsys.readouterr().out
+
+
+def test_receipts_fails_closed_on_forged_unsigned_tampered_wrong_key_compact_and_downgraded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-1 regression: every forged, unsigned, tampered, compact, or stripped row fails closed."""
+    valid = _make_signed_receipt(problem_id="arena-hill-alpha")
+    valid_dict: dict[str, Any] = json.loads(valid.model_dump_json())
+
+    # 1. Unsigned full receipt
+    unsigned = _make_signed_receipt(problem_id="arena-hill-beta", signed=False)
+    unsigned_dict: dict[str, Any] = json.loads(unsigned.model_dump_json())
+
+    # 2. Zero-signature receipt (with recomputed content receipt_id)
+    zero_sig = valid.model_copy(update={"signature_hex": "0" * 128})
+    zero_sig = zero_sig.model_copy(update={"receipt_id": compute_receipt_id(zero_sig)})
+    zero_sig_dict: dict[str, Any] = json.loads(zero_sig.model_dump_json())
+
+    # 3. Rehashed-tampered receipt (metric altered + receipt_id recomputed)
+    rehashed = valid.model_copy(update={"metric_value": 999.0, "metrics": {"score": 999.0}})
+    rehashed = rehashed.model_copy(update={"receipt_id": compute_receipt_id(rehashed)})
+    rehashed_dict: dict[str, Any] = json.loads(rehashed.model_dump_json())
+
+    # 4. Signed by wrong/untrusted key
+    wrong_key = _make_signed_receipt(problem_id="arena-hill-beta", key=OTHER_KEY)
+    wrong_key_dict: dict[str, Any] = json.loads(wrong_key.model_dump_json())
+
+    # 5. Invented compact summary row
+    compact_dict = _compact_forged_row(receipt_id="f" * 64, problem_id="arena-hill-beta")
+
+    # 6. Stripped-field downgrade row (full receipt missing stdout_sha256 & sandbox_kind)
+    stripped_dict = dict(valid_dict)
+    stripped_dict.pop("stdout_sha256")
+    stripped_dict.pop("sandbox_kind")
+
+    # 7. Unsandboxed Firecracker override
+    unsandboxed = _make_signed_receipt(
+        problem_id="arena-hill-beta", allow_unsandboxed_reason="dev override"
+    )
+    unsandboxed_dict: dict[str, Any] = json.loads(unsandboxed.model_dump_json())
+
+    # 8. Local process receipt (security_acceptance=False)
+    local_rec = _make_signed_receipt(
+        problem_id="arena-hill-beta",
+        security_acceptance=False,
+        sandbox_kind=SandboxKind.LOCAL_PROCESS,
+        allow_unsandboxed_reason="local",
+        hostile=(),
+    )
+    local_dict: dict[str, Any] = json.loads(local_rec.model_dump_json())
+
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
+        ("unsigned", unsigned_dict),
+        ("zero_sig", zero_sig_dict),
+        ("rehashed_tampered", rehashed_dict),
+        ("wrong_key", wrong_key_dict),
+        ("invented_compact", compact_dict),
+        ("stripped_downgrade", stripped_dict),
+        ("unsandboxed_override", unsandboxed_dict),
+        ("local_process", local_dict),
+    ]
+
+    for label, bad_row in bad_cases:
+        snap = tmp_path / f"bad_{label}.json"
+        snap.write_text(
+            json.dumps({"visibility": "public", "receipts": [valid_dict, bad_row]}),
+            encoding="utf-8",
+        )
+        # Even filtering to arena-hill-alpha and --limit 1 must still FAIL CLOSED!
+        rc = join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(snap),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--problem-id",
+                "arena-hill-alpha",
+                "--limit",
+                "1",
+                "--json",
+            ]
+        )
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1, f"{label} should have failed closed"
+        assert data["ok"] is False
+        assert "receipts" not in data
+        assert "total_verified" not in data
 
 
 @pytest.mark.parametrize(
@@ -738,6 +1067,11 @@ def test_receipts_from_jsonl_and_http_with_filters_and_json_mode(
     [
         {"held_out": True},
         {"never_train": True},
+        {"neverTrain": True},
+        {"forkQuarantined": True},
+        {"held_out_repo": "repo-1"},
+        {"split_name": "held_out"},
+        {"evaluation_split": "held_out"},
         {"split": "held_out"},
         {"split": "held_out_repo"},
         {"split": "held_out_harness"},
@@ -754,18 +1088,23 @@ def test_receipts_from_jsonl_and_http_with_filters_and_json_mode(
         {"tags": ["open_arena", "held_out"]},
         {"tags": ["never_train"]},
         {"tags": ["quarantined"]},
+        {"tags": ["gym_eval"]},
+        {"tags": ["gym-eval"]},
+        {"tags": ["swarmlab-gym-x"]},
         {"metadata": {"never_train": True}},
         {"metadata": {"split": "held_out"}},
-        {"problem_id": "gym:private-bench"},
+        {"extra_unlisted_field": "x"},
     ],
 )
-def test_receipts_refuses_held_out_gym_non_public_and_quarantined_rows_fail_closed(
+def test_receipts_refuses_held_out_gym_unknown_and_quarantined_rows_fail_closed(
     tmp_path: Path,
     poison_fields: dict[str, object],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    good_row = _compact_receipt_row(receipt_id="1" * 64, problem_id="arena-hill-alpha")
-    poison_row = _compact_receipt_row(receipt_id="2" * 64, problem_id="arena-hill-other")
+    good_row = _public_receipt_row(_make_signed_receipt(problem_id="arena-hill-alpha"))
+    poison_row = _public_receipt_row(
+        _make_signed_receipt(problem_id="arena-hill-other", nonce="f" * 32, run_id="run-2")
+    )
     poison_row.update(poison_fields)
     snap = tmp_path / "mixed.jsonl"
     snap.write_text(
@@ -773,12 +1112,13 @@ def test_receipts_refuses_held_out_gym_non_public_and_quarantined_rows_fail_clos
         encoding="utf-8",
     )
 
-    # Even when filtering to the clean problem_id and --limit 1, the firewall must fail closed!
     rc = join_cli.main(
         [
             "receipts",
             "--snapshot",
             str(snap),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
             "--problem-id",
             "arena-hill-alpha",
             "--limit",
@@ -786,36 +1126,588 @@ def test_receipts_refuses_held_out_gym_non_public_and_quarantined_rows_fail_clos
             "--json",
         ]
     )
-    out = capsys.readouterr()
-    data = json.loads(out.out)
+    data = json.loads(capsys.readouterr().out)
     assert rc == 1
     assert data["ok"] is False
     assert "receipts" not in data
 
 
-def test_receipts_refuses_poisoned_remote_endpoint_and_unaccepted_rows(
-    tmp_path: Path,
+def test_receipts_refuses_missing_public_marker_gym_variants_and_nested_lists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-2 regression: missing public marker, gym token variants, and nested lists fail closed."""
+    valid = _make_signed_receipt()
+    valid_dict: dict[str, Any] = json.loads(valid.model_dump_json())
+
+    # 1. Envelope missing explicit public marker
+    unmarked_env = tmp_path / "unmarked_env.json"
+    unmarked_env.write_text(json.dumps({"receipts": [valid_dict]}), encoding="utf-8")
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(unmarked_env),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 2. JSON array / JSONL row missing explicit public marker
+    unmarked_arr = tmp_path / "unmarked_arr.json"
+    unmarked_arr.write_text(json.dumps([valid_dict]), encoding="utf-8")
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(unmarked_arr),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 3. Gym token variants in problem_id even when validly signed by pinned Witness key
+    for gym_pid in ("gym_eval", "gym-eval", "swarmlab-gym-x", "swarmlabGymEval", "gym:private"):
+        gym_rec = _make_raw_signed_receipt(problem_id=gym_pid)
+        gym_snap = tmp_path / "gym_rec.json"
+        gym_snap.write_text(
+            json.dumps(
+                {"visibility": "public", "receipts": [json.loads(gym_rec.model_dump_json())]}
+            ),
+            encoding="utf-8",
+        )
+        rc = join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(gym_snap),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        res = json.loads(capsys.readouterr().out)
+        assert rc == 1, f"expected refusal for gym problem_id={gym_pid!r}"
+        assert res["ok"] is False
+
+    # 4. Known repo held-out problem IDs refused even without --public-manifest
+    for held_out_pid in (
+        "dafny-repair-13-fib-iter",
+        "lean4-proof-08-list-reverse-involutive",
+        "scaled-dot-attn-tile",
+        "nearest",
+        "pointer",
+    ):
+        ho_rec = _make_raw_signed_receipt(problem_id=held_out_pid)
+        ho_snap = tmp_path / "ho_rec.json"
+        ho_snap.write_text(
+            json.dumps(
+                {"visibility": "public", "receipts": [json.loads(ho_rec.model_dump_json())]}
+            ),
+            encoding="utf-8",
+        )
+        rc = join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(ho_snap),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        res = json.loads(capsys.readouterr().out)
+        assert rc == 1, f"expected refusal for repo held-out problem_id={held_out_pid!r}"
+        assert res["ok"] is False
+        assert "held-out" in res["error"].lower()
+
+    # 5. Recursive container walker catches lists-inside-lists and strings in lists directly
+    for nested_bad in (
+        {"visibility": "public", "nested": [["gym_eval"]]},
+        {"visibility": "public", "nested": [[["swarmlab-gym-x"]]]},
+        {"visibility": "public", "nested": ["neverTrain"]},
+        {"visibility": "public", "nested": [{"forkQuarantined": False}]},
+        {"visibility": "public", "nested": [{"public": False}]},
+    ):
+        with pytest.raises(join_cli.FirewallViolationError):
+            join_cli.assert_public_arena_record(nested_bad)
+
+
+def test_public_manifest_allowlists_public_and_blocks_unlisted_or_held_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-2 regression: --public-manifest allowlisting on status, receipts, and verify-receipt."""
+    manifest_path = tmp_path / "public_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "public": True,
+                "public_problem_ids": ["arena-hill-alpha"],
+                "held_out_problem_ids": ["arena-secret-hold"],
+                "pack_lock_sha256": LOCK_SHA256,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    alpha = _make_signed_receipt(problem_id="arena-hill-alpha")
+    beta = _make_signed_receipt(problem_id="arena-hill-beta", nonce="f" * 32, run_id="run-beta")
+
+    # Allowed status passes; unlisted hill_id fails; mismatched pack_lock_sha256 fails.
+    ok_status = tmp_path / "ok_status.json"
+    ok_status.write_text(json.dumps(_status_payload()), encoding="utf-8")
+    assert (
+        join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(ok_status),
+                "--public-manifest",
+                str(manifest_path),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    unlisted_status = tmp_path / "unlisted_status.json"
+    unlisted_status.write_text(
+        json.dumps(_status_payload(hill_id="arena-hill-beta")), encoding="utf-8"
+    )
+    assert (
+        join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(unlisted_status),
+                "--public-manifest",
+                str(manifest_path),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert "not allowlisted" in json.loads(capsys.readouterr().out)["error"]
+
+    wrong_lock_status = tmp_path / "wrong_lock.json"
+    wrong_lock_status.write_text(
+        json.dumps(_status_payload(pack_lock_sha256="b" * 64)), encoding="utf-8"
+    )
+    assert (
+        join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(wrong_lock_status),
+                "--public-manifest",
+                str(manifest_path),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert "pack_lock_sha256" in json.loads(capsys.readouterr().out)["error"]
+
+    # Receipts: allowlisted passes, unlisted fails closed.
+    ok_rec_snap = tmp_path / "ok_recs.json"
+    ok_rec_snap.write_text(
+        json.dumps({"visibility": "public", "receipts": [json.loads(alpha.model_dump_json())]}),
+        encoding="utf-8",
+    )
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(ok_rec_snap),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--public-manifest",
+                str(manifest_path),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["count"] == 1
+
+    unlisted_rec_snap = tmp_path / "unlisted_recs.json"
+    unlisted_rec_snap.write_text(
+        json.dumps({"visibility": "public", "receipts": [json.loads(beta.model_dump_json())]}),
+        encoding="utf-8",
+    )
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(unlisted_rec_snap),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--public-manifest",
+                str(manifest_path),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # verify-receipt with real repo manifests:
+    # 1) cpu-perf-regression-v1/manifest.json refuses held-out task 'nearest'
+    cpu_manifest = REPO_ROOT / "problems" / "cpu-perf-regression-v1" / "manifest.json"
+    nearest_rec = _make_raw_signed_receipt(problem_id="nearest")
+    nearest_path = tmp_path / "nearest.json"
+    nearest_path.write_text(nearest_rec.model_dump_json() + "\n", encoding="utf-8")
+    assert (
+        join_cli.main(
+            [
+                "verify-receipt",
+                "--receipt",
+                str(nearest_path),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--public-manifest",
+                str(cpu_manifest),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    nearest_res = json.loads(capsys.readouterr().out)
+    assert nearest_res["verified"] is False
+    assert nearest_res["checks"]["public_manifest"] is False
+
+    # 2) yukon-proximity-prize/manifest.json allows its track problem_id and rejects unlisted
+    yukon_manifest = REPO_ROOT / "problems" / "yukon-proximity-prize" / "manifest.json"
+    yukon_rec = _make_signed_receipt(
+        problem_id="yukon-proximity-prize-irs-reduction-threshold-lower"
+    )
+    yukon_path = tmp_path / "yukon.json"
+    yukon_path.write_text(yukon_rec.model_dump_json() + "\n", encoding="utf-8")
+    assert (
+        join_cli.main(
+            [
+                "verify-receipt",
+                "--receipt",
+                str(yukon_path),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--public-manifest",
+                str(yukon_manifest),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+
+    # Symlink manifest refused
+    link_manifest = tmp_path / "manifest_link.json"
+    link_manifest.symlink_to(manifest_path)
+    assert (
+        join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(ok_status),
+                "--public-manifest",
+                str(link_manifest),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert "symlink" in json.loads(capsys.readouterr().out)["error"].lower()
+
+
+def test_receipts_refuses_poisoned_remote_endpoint(
     stub_arena_server: _StubServerHandle,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     rc_remote = join_cli.main(
-        ["receipts", "--url", f"{stub_arena_server.base_url}/receipts-poisoned", "--json"]
+        [
+            "receipts",
+            "--url",
+            f"{stub_arena_server.base_url}/receipts-poisoned",
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
     )
     assert rc_remote == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
-    unaccepted = tmp_path / "unaccepted.json"
-    unaccepted.write_text(
-        json.dumps([_compact_receipt_row(security_acceptance=False)]),
+
+# ---------------------------------------------------------------------------
+# P2-1: JSON error contract (huge ints, 1e999, CanonicalizationError, non-ASCII pins)
+# ---------------------------------------------------------------------------
+
+
+def test_json_error_contract_handles_huge_ints_1e999_canonicalization_and_non_ascii(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    huge_int_literal = "9" * 401
+
+    # 1. Huge 401-digit integer in status active_frontier_score -> clean JSON error, no OverflowError
+    huge_status = tmp_path / "huge_status.json"
+    huge_status.write_text(
+        '{"visibility":"public","hill_id":"arena-hill-alpha",'
+        f'"pack_lock_sha256":"{LOCK_SHA256}",'
+        f'"active_frontier_score":{huge_int_literal},"verified_receipt_count":1}}\n',
         encoding="utf-8",
     )
-    rc_local = join_cli.main(["receipts", "--snapshot", str(unaccepted), "--json"])
-    assert rc_local == 1
+    rc_hs = join_cli.main(["status", "--snapshot", str(huge_status), "--json"])
+    hs_data = json.loads(capsys.readouterr().out)
+    assert rc_hs == 1
+    assert hs_data["ok"] is False
+    assert "overflow" in hs_data["error"].lower() or "finite" in hs_data["error"].lower()
+
+    # 2. 1e999 in status -> clean JSON error, no uncaught exception
+    inf_status = tmp_path / "inf_status.json"
+    inf_status.write_text(
+        '{"visibility":"public","hill_id":"arena-hill-alpha",'
+        f'"pack_lock_sha256":"{LOCK_SHA256}",'
+        '"active_frontier_score":1e999,"verified_receipt_count":1}\n',
+        encoding="utf-8",
+    )
+    rc_is = join_cli.main(["status", "--snapshot", str(inf_status), "--json"])
+    is_data = json.loads(capsys.readouterr().out)
+    assert rc_is == 1
+    assert is_data["ok"] is False
+    assert "non-finite" in is_data["error"].lower()
+
+    # 3. 401-digit integer and 1e999 in verify-receipt and receipts
+    base_rec = _make_signed_receipt()
+    base_json = base_rec.model_dump_json()
+    huge_rec_text = base_json.replace('"metric_value":0.925', f'"metric_value":{huge_int_literal}')
+    huge_rec_path = tmp_path / "huge_rec.json"
+    huge_rec_path.write_text(huge_rec_text + "\n", encoding="utf-8")
+
+    rc_vr_huge = join_cli.main(
+        [
+            "verify-receipt",
+            "--receipt",
+            str(huge_rec_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    vr_huge = json.loads(capsys.readouterr().out)
+    assert rc_vr_huge == 1
+    assert vr_huge["verified"] is False
+    assert vr_huge["errors"]
+
+    huge_recs_path = tmp_path / "huge_recs.json"
+    huge_recs_path.write_text(
+        '{"visibility":"public","receipts":[' + huge_rec_text + "]}\n", encoding="utf-8"
+    )
+    rc_rs_huge = join_cli.main(
+        [
+            "receipts",
+            "--snapshot",
+            str(huge_recs_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_rs_huge == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    inf_rec_text = base_json.replace('"metric_value":0.925', '"metric_value":1e999')
+    inf_rec_path = tmp_path / "inf_rec.json"
+    inf_rec_path.write_text(inf_rec_text + "\n", encoding="utf-8")
+    rc_vr_inf = join_cli.main(
+        [
+            "verify-receipt",
+            "--receipt",
+            str(inf_rec_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    vr_inf = json.loads(capsys.readouterr().out)
+    assert rc_vr_inf == 1
+    assert vr_inf["verified"] is False
+    assert any("non-finite" in err.lower() for err in vr_inf["errors"])
+
+    inf_recs_path = tmp_path / "inf_recs.json"
+    inf_recs_path.write_text(
+        '{"visibility":"public","receipts":[' + inf_rec_text + "]}\n", encoding="utf-8"
+    )
+    rc_rs_inf = join_cli.main(
+        [
+            "receipts",
+            "--snapshot",
+            str(inf_recs_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_rs_inf == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 4. CanonicalizationError normalized cleanly in verify-receipt and receipts
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(base_json + "\n", encoding="utf-8")
+    valid_env = tmp_path / "valid_env.json"
+    valid_env.write_text(
+        '{"visibility":"public","receipts":[' + base_json + "]}\n", encoding="utf-8"
+    )
+
+    def _boom_canon(_receipt: VerificationReceipt) -> bool:
+        raise CanonicalizationError("synthetic canonicalization failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(join_cli, "receipt_id_matches_content", _boom_canon)
+        rc_ce1 = join_cli.main(
+            [
+                "verify-receipt",
+                "--receipt",
+                str(valid_path),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        ce1 = json.loads(capsys.readouterr().out)
+        assert rc_ce1 == 1
+        assert ce1["verified"] is False
+        assert any("canonicalization" in err.lower() for err in ce1["errors"])
+
+        rc_ce2 = join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(valid_env),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        ce2 = json.loads(capsys.readouterr().out)
+        assert rc_ce2 == 1
+        assert ce2["ok"] is False
+        assert "canonicalization" in ce2["error"].lower()
+
+    # 5. Non-ASCII --problem-id and --patch-sha256 never raise TypeError in hmac.compare_digest
+    rc_nonascii = join_cli.main(
+        [
+            "verify-receipt",
+            "--receipt",
+            str(valid_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--problem-id",
+            "arena-café-αβγ",
+            "--json",
+        ]
+    )
+    na_data = json.loads(capsys.readouterr().out)
+    assert rc_nonascii == 1
+    assert na_data["verified"] is False
+    assert na_data["checks"]["problem_id_pin"] is False
+
+    rc_nonascii_patch = join_cli.main(
+        [
+            "verify-receipt",
+            "--receipt",
+            str(valid_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--patch-sha256",
+            "café" * 16,
+            "--json",
+        ]
+    )
+    nap_data = json.loads(capsys.readouterr().out)
+    assert rc_nonascii_patch == 1
+    assert nap_data["verified"] is False
 
 
 # ---------------------------------------------------------------------------
-# Security controls: symlinks, unsafe URLs, redirects, oversized responses
+# P2-4: terminal / row injection prevention on displayed fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "evil_problem_id",
+    [
+        "arena-hill\x1b[31m-evil",
+        "arena-hill\nforged\trow",
+        "arena-hill\rfake",
+        "arena-hill\tcolumn",
+        "arena-hill-trailing\n",
+        "arena-hill\x9b31m",
+    ],
+)
+def test_terminal_and_row_injection_refused_in_receipts_and_verify_receipt(
+    tmp_path: Path,
+    evil_problem_id: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P2-4 regression: control chars / ANSI escapes / newlines refused before human output."""
+    evil_rec = _make_raw_signed_receipt(problem_id=evil_problem_id)
+    rec_path = tmp_path / "evil_rec.json"
+    rec_path.write_text(evil_rec.model_dump_json() + "\n", encoding="utf-8")
+
+    # 1. receipts subcommand (human table mode) must fail closed and emit zero table rows
+    env_path = tmp_path / "evil_env.json"
+    env_path.write_text(
+        json.dumps({"visibility": "public", "receipts": [json.loads(evil_rec.model_dump_json())]}),
+        encoding="utf-8",
+    )
+    rc_list = join_cli.main(
+        [
+            "receipts",
+            "--snapshot",
+            str(env_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+        ]
+    )
+    list_out = capsys.readouterr()
+    assert rc_list == 1
+    assert list_out.out == ""
+    assert "control characters" in list_out.err.lower()
+    assert "\x1b" not in list_out.err
+
+    # 2. verify-receipt subcommand must fail closed and never emit PASS or raw ANSI escapes
+    rc_verify = join_cli.main(
+        [
+            "verify-receipt",
+            "--receipt",
+            str(rec_path),
+            "--public-key",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    v_data = json.loads(capsys.readouterr().out)
+    assert rc_verify == 1
+    assert v_data["verified"] is False
+    assert v_data["checks"]["printable_fields"] is False
+    assert v_data["problem_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# Security controls: symlinks, unsafe URLs, redirects, oversized, P2-2 truncated, P2-3 deadline
 # ---------------------------------------------------------------------------
 
 
@@ -826,9 +1718,12 @@ def test_symlink_refusal_across_all_subcommands(
     real_dir.mkdir()
     real_status = real_dir / "status.json"
     real_status.write_text(json.dumps(_status_payload()), encoding="utf-8")
-    real_receipts = real_dir / "receipts.json"
-    real_receipts.write_text(json.dumps([_compact_receipt_row()]), encoding="utf-8")
     signed = _make_signed_receipt()
+    real_receipts = real_dir / "receipts.json"
+    real_receipts.write_text(
+        json.dumps({"visibility": "public", "receipts": [json.loads(signed.model_dump_json())]}),
+        encoding="utf-8",
+    )
     real_receipt = real_dir / "receipt.json"
     real_receipt.write_text(signed.model_dump_json(), encoding="utf-8")
     real_key = real_dir / "witness.pub"
@@ -854,7 +1749,32 @@ def test_symlink_refusal_across_all_subcommands(
     assert join_cli.main(["status", "--snapshot", str(link_dir / "status.json")]) == 1
     assert "symlink" in capsys.readouterr().err.lower()
 
-    assert join_cli.main(["receipts", "--snapshot", str(link_receipts)]) == 1
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(link_receipts),
+                "--public-key",
+                WITNESS_KEY.public_key_hex,
+            ]
+        )
+        == 1
+    )
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    assert (
+        join_cli.main(
+            [
+                "receipts",
+                "--snapshot",
+                str(real_receipts),
+                "--public-key-file",
+                str(link_key),
+            ]
+        )
+        == 1
+    )
     assert "symlink" in capsys.readouterr().err.lower()
 
     assert (
@@ -951,7 +1871,7 @@ def test_http_refuses_redirects_without_following(
     assert stub_arena_server.requests_seen == [path]
 
 
-def test_http_refuses_oversized_responses_and_error_statuses(
+def test_http_refuses_oversized_truncated_and_bad_content_length_responses(
     stub_arena_server: _StubServerHandle, capsys: pytest.CaptureFixture[str]
 ) -> None:
     rc_hdr = join_cli.main(
@@ -970,6 +1890,28 @@ def test_http_refuses_oversized_responses_and_error_statuses(
     assert data_stream["ok"] is False
     assert "maximum allowed size" in data_stream["error"]
 
+    # P2-2: truncated body vs declared Content-Length fails closed even when prefix is valid JSON
+    rc_trunc = join_cli.main(
+        ["status", "--url", f"{stub_arena_server.base_url}/truncated", "--json"]
+    )
+    data_trunc = json.loads(capsys.readouterr().out)
+    assert rc_trunc == 1
+    assert data_trunc["ok"] is False
+    assert "truncated" in data_trunc["error"].lower()
+
+    # Negative / duplicate Content-Length headers fail closed
+    rc_bad_cl = join_cli.main(
+        ["status", "--url", f"{stub_arena_server.base_url}/bad-content-length", "--json"]
+    )
+    assert rc_bad_cl == 1
+    assert "content-length" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    rc_dup_cl = join_cli.main(
+        ["status", "--url", f"{stub_arena_server.base_url}/duplicate-content-length", "--json"]
+    )
+    assert rc_dup_cl == 1
+    assert "content-length" in json.loads(capsys.readouterr().out)["error"].lower()
+
     rc_err = join_cli.main(
         ["status", "--url", f"{stub_arena_server.base_url}/server-error", "--json"]
     )
@@ -977,6 +1919,32 @@ def test_http_refuses_oversized_responses_and_error_statuses(
     assert rc_err == 1
     assert data_err["ok"] is False
     assert "500" in data_err["error"]
+
+
+@pytest.mark.parametrize("path", ["/slow-drip-body", "/slow-drip-headers"])
+def test_http_enforces_end_to_end_monotonic_timeout_against_slow_drip(
+    stub_arena_server: _StubServerHandle,
+    path: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P2-3 regression: slow-drip headers or body cannot stretch --timeout."""
+    start = time.monotonic()
+    rc = join_cli.main(
+        [
+            "status",
+            "--url",
+            f"{stub_arena_server.base_url}{path}",
+            "--timeout",
+            "0.25",
+            "--json",
+        ]
+    )
+    elapsed = time.monotonic() - start
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert data["ok"] is False
+    assert "timed out" in data["error"].lower() or "deadline" in data["error"].lower()
+    assert elapsed < 1.2, f"slow-drip stretched timeout: elapsed={elapsed:.3f}s"
 
 
 def test_local_file_oversized_refused(tmp_path: Path) -> None:
@@ -994,7 +1962,7 @@ def test_local_file_oversized_refused(tmp_path: Path) -> None:
 def test_scripts_swarmlab_join_delegates_to_join_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "swarmlab_join.py"
+    script_path = REPO_ROOT / "scripts" / "swarmlab_join.py"
     spec = importlib.util.spec_from_file_location("swarmlab_join_script", script_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
