@@ -805,6 +805,9 @@ class RLVREnvServer:
             if env.witness is not None:
                 env.witness_binding.host = env.witness.reserved_host
                 env.witness_binding.daemon_id = env.witness.reserved_daemon
+                env.witness_binding.pubkey_hex = self._pool.pinned_witness_pubkey(
+                    env.witness.reserved_daemon
+                )
             return (env.witness or env.node).client
 
         receipt, trace = verify_with_remote_witness(
@@ -816,6 +819,8 @@ class RLVREnvServer:
             source=env.task.source,
             session_daemon_id=env.daemon_id,
             session_base_sha=diff.base_sha,
+            session_host=env.node.node_name,
+            allow_same_host_witness=self._pool.allow_same_host_witness,
             shape=self._shape,
             allow_same_node_witness=self._allow_same_node_witness,
         )

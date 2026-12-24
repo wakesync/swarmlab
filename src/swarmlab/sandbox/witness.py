@@ -15,6 +15,7 @@ from swarmlab.contracts.fp2 import (
     FP2_IDS,
     FP2_INDEX,
     fp2_bound,
+    fp2_extract_timing_samples,
     fp2_invalid_output,
     fp2_rejection_reason,
 )
@@ -349,7 +350,7 @@ def verify_attempt(
                 failure = "verifier exited nonzero"
                 metric = 0.0 if spec.parse_mode == "exit_code" else None
             else:
-                if fp2_invalid_output(problem.problem_id, output.stdout):
+                if fp2_invalid_output(problem.problem_id, output.stdout, command=spec.command):
                     raise _Vacuous(fp2_rejection_reason(problem.problem_id))
                 metrics = (
                     {spec.metric_key: 1.0}
@@ -396,7 +397,12 @@ def verify_attempt(
         and backend.security_acceptance
         and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
     )
+    timing_samples_s: tuple[float, ...] | None = None
+    warmup_samples_s: tuple[float, ...] | None = None
+    if output is not None and verdict is Verdict.PASS and problem.problem_id in FP2_IDS:
+        timing_samples_s, warmup_samples_s = fp2_extract_timing_samples(output.stdout)
     receipt = VerificationReceipt(
+        patch_sha256=_sha(attempt.patch_diff),
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=problem.problem_id,
@@ -422,6 +428,8 @@ def verify_attempt(
         replayed_from_base_sha=problem.base_sha,
         verified_at=datetime.now(UTC),
         failure_reason=failure,
+        timing_samples_s=timing_samples_s,
+        warmup_samples_s=warmup_samples_s,
     )
     return receipt.model_copy(update={"receipt_id": compute_receipt_id(receipt)})
 

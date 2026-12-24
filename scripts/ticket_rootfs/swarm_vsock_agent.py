@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import signal
 import socket
 import struct
@@ -65,10 +66,61 @@ def reap(drop: tuple[str, ...], env: dict[str, str]) -> None:
         )
 
 
+def _measure_process_uid(pid: int) -> int | None:
+    """Measure the verifier process UID from ``/proc/<pid>/status`` before reaping.
+
+    Requires uniform real, effective, saved, and filesystem UIDs so partial
+    privilege drops or setuid escalations never pass as an unprivileged UID.
+    """
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:]
+            if len(parts) < 4:
+                return None
+            try:
+                uids = [int(part) for part in parts[:4]]
+            except ValueError:
+                return None
+            if len(set(uids)) != 1:
+                return None
+            return uids[0]
+    return None
+
+
+def _wait_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``proc`` to exit without reaping its zombie."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if callable(pidfd_open):
+        try:
+            pidfd = cast(int, pidfd_open(proc.pid))
+        except OSError:
+            pidfd = -1
+        if pidfd >= 0:
+            try:
+                ready, _, _ = select.select([pidfd], [], [], timeout)
+                return bool(ready)
+            finally:
+                os.close(pidfd)
+    deadline = time.monotonic() + timeout
+    while True:
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        if info is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
+
+
 def run_command(
     cmd: str, cwd: str, timeout: float, env: dict[str, str], drop: tuple[str, ...] = DROP
 ) -> dict[str, object]:
     start = time.monotonic()
+    guest_uid: int | None = None
     # Files, not pipes: a surviving background child cannot block the reply.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(
@@ -80,11 +132,17 @@ def run_command(
             stderr=err,
             start_new_session=True,
         )
-        try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        if _wait_unreaped(proc, timeout):
+            guest_uid = _measure_process_uid(proc.pid)
+            code = proc.wait()
+        else:
+            guest_uid = _measure_process_uid(proc.pid)
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            if guest_uid is None:
+                guest_uid = _measure_process_uid(proc.pid)
             proc.wait()
             reap(drop, env)
             code = 124
@@ -100,6 +158,7 @@ def run_command(
         "stdout": stdout,
         "stderr": stderr,
         "elapsed_ms": round((time.monotonic() - start) * 1000, 2),
+        "guest_uid": guest_uid,
     }
 
 

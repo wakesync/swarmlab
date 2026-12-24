@@ -29,6 +29,7 @@ from swarmlab.adapters.flashprove import (
     verify_problem_lock,
 )
 from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
+from swarmlab.adapters.yukon_proximity_prize import verify_yukon_proximity_prize_pack
 from swarmlab.contracts import ProblemSpec
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -140,6 +141,23 @@ def _verify_yukon_commit_golf_pack(pack_dir: Path, lock_path: Path, *, problems_
     verifier(pack_dir, lock_path)
 
 
+def _verify_yukon_consensus_fast_pack(pack_dir: Path, lock_path: Path) -> None:
+    mod = importlib.import_module("swarmlab.adapters.yukon_consensus_fast")
+    verifier = cast(Callable[[Path, Path], None], mod.verify_yukon_consensus_fast_pack)
+    verifier(pack_dir, lock_path)
+
+
+def _verify_algo_opt_pack(pack_dir: Path, lock_path: Path) -> None:
+    try:
+        mod = importlib.import_module("swarmlab.adapters.algo_opt_pack")
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"algo-opt-pack-v1 lock present at {lock_path}, but adapter module is missing"
+        ) from exc
+    verifier = cast(Callable[[Path, Path], None], mod.verify_pack_lock)
+    verifier(pack_dir, lock_path)
+
+
 def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
     try:
         raw = lock_path.read_bytes()
@@ -186,6 +204,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
             )
             for name in ("flashprove", *FP2_PACKS)
         },
+        "algo-opt-pack-v1": _verify_algo_opt_pack,
         "cpu-perf-regression-v1": _verify_cpu_pack,
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
@@ -194,19 +213,24 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "yukon-proximity-prize": verify_yukon_proximity_prize_pack,
         "yukon-commit-golf": lambda pdir, lpath: _verify_yukon_commit_golf_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "yukon-consensus-fast": _verify_yukon_consensus_fast_pack,
     }
 
 
 PINNED_PACK_NAMES: tuple[str, ...] = (
+    "algo-opt-pack-v1",
     "cpu-perf-regression-v1",
     "dafny-repair-mini",
     "flashprove",
     "lean4-proof-mini",
     "oss-ticket-pack-v1",
     "yukon-commit-golf",
+    "yukon-consensus-fast",
+    "yukon-proximity-prize",
     *FP2_PACKS,
 )
 
