@@ -5,8 +5,10 @@ no access to parent memory, pack mounts or credentials, and resource limits.
 Only individual call inputs cross that boundary, never expected values."""
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -119,13 +121,14 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         os.chmod(empty, 0o500)
         source = (repo / f"{ticket}.py").read_text(encoding="utf-8")
         fd = writer.fileno()
+        nonce = secrets.token_hex(16)
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", _CHILD, ticket, str(fd)],
                 cwd=empty,
                 env={},
                 pass_fds=(fd,),
-                input=json.dumps([source, case["inputs"]]).encode(),
+                input=json.dumps([source, case["inputs"], nonce]).encode(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -142,9 +145,20 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         if not payload or len(payload) > 4096:
             return False
         try:
-            actual: object = json.loads(payload)
+            envelope: object = json.loads(payload)
         except (UnicodeDecodeError, ValueError, RecursionError):
             return False
+        if not isinstance(envelope, dict):
+            return False
+        env_map = cast(dict[str, object], envelope)
+        got_nonce = env_map.get("nonce")
+        if (
+            set(env_map) != {"nonce", "value"}
+            or not isinstance(got_nonce, str)
+            or not hmac.compare_digest(got_nonce, nonce)
+        ):
+            return False
+        actual: object = env_map["value"]
         if case.get("result_only"):
             if not isinstance(actual, list):
                 return False

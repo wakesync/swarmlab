@@ -281,6 +281,8 @@ def _compile_candidate(source: str, allowed_modules: frozenset[str]) -> Any:
             node.attr.startswith("__") or node.attr in FRAME_ATTRIBUTES
         ):
             raise ValueError("unsupported introspection")
+        if isinstance(node, ast.Match):
+            raise ValueError("unsupported match statement")
         if isinstance(node, ast.MatchClass) and any(
             attr.startswith("_") or attr in FRAME_ATTRIBUTES for attr in node.kwd_attrs
         ):
@@ -396,10 +398,11 @@ def _make_blocked_import() -> Any:
     return ns["_deny"]
 
 
-def _make_json_encoder() -> Any:
+def _make_json_encoder(nonce: str) -> Any:
     # Self-contained serializer independent of json.JSONEncoder module globals.
     encode_str = json.encoder.encode_basestring
     isfinite = importlib.import_module("math").isfinite
+    nonce_json = encode_str(nonce)
     code = compile(
         "def _enc(value):\n"
         "    if value is None:\n"
@@ -425,13 +428,16 @@ def _make_json_encoder() -> Any:
         "                raise TypeError('dict keys must be str')\n"
         "            items.append(encode_str(k) + ': ' + _enc(v))\n"
         "        return '{' + ', '.join(items) + '}'\n"
-        "    raise TypeError('unsupported json type')\n",
+        "    raise TypeError('unsupported json type')\n"
+        "def _wrap(value):\n"
+        "    return '{\"nonce\": ' + nonce_json + ', \"value\": ' + _enc(value) + '}'\n",
         "<json_encoder>",
         "exec",
     )
     ns: dict[str, object] = {
         "encode_str": encode_str,
         "isfinite": isfinite,
+        "nonce_json": nonce_json,
         "type": type,
         "int": int,
         "float": float,
@@ -444,7 +450,7 @@ def _make_json_encoder() -> Any:
         "TypeError": TypeError,
     }
     FunctionType(code, ns)()
-    return ns["_enc"]
+    return ns["_wrap"]
 
 
 def _make_observe() -> Any:
@@ -475,12 +481,14 @@ def main() -> None:
         **{name: getattr(builtins, name) for name in SAFE_BUILTIN_NAMES},
         "__import__": restricted_import,
     }
-    source, args = json.load(sys.stdin)
+    source, args, nonce = json.load(sys.stdin)
+    sys.stdin.close()
     ticket, result_fd = sys.argv[1], int(sys.argv[2])
     code = _compile_candidate(source, allowed_modules)
     # Bind isolated grading helpers locally before confinement and clearing host modules.
     observe_fn = _make_observe()
-    encode_fn = _make_json_encoder()
+    encode_fn = _make_json_encoder(nonce)
+    del nonce
     write_fn = os.write
     func_type = FunctionType
     len_fn = len

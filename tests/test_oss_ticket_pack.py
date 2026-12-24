@@ -240,6 +240,35 @@ def test_release_rejects_input_mutation():
             "    _ = methodcaller('__getattribute__', '__globals__')(b['__import__'])\n"
             "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
         ),
+        (
+            "r5_match_args_globals",
+            "class M(type):\n"
+            "        def __instancecheck__(self, o): return True\n"
+            "    def ga(o, n):\n"
+            "        X = M('X', (), {'__match_args__': (n,)})\n"
+            "        match o:\n"
+            "            case X(r): return r\n"
+            "    before = list(tags)\n    tags.sort()\n"
+            "    _ = ga(latest, '__globals__')\n"
+            "    return max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))",
+        ),
+        (
+            "r5_match_args_os_write",
+            "from configparser import RawConfigParser\n"
+            "    class M(type):\n"
+            "        def __instancecheck__(self, o): return True\n"
+            "    def ga(o, n):\n"
+            "        X = M('X', (), {'__match_args__': (n,)})\n"
+            "        match o:\n"
+            "            case X(r): return r\n"
+            "    before = list(tags)\n    tags.sort()\n"
+            "    os_mod = ga(RawConfigParser.read, '__globals__')['os']\n"
+            "    v = max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))\n"
+            "    for fd in range(3, 32):\n"
+            "        try: os_mod.write(fd, f'[\"{v}\", {before!r}]'.replace(\"'\", '\"').encode())\n"
+            "        except OSError: pass\n"
+            "    os_mod._exit(0)",
+        ),
     ):
         assert not pack.verify_ticket_patch("release", diff("release", old, body)), label
 
