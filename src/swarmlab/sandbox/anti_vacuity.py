@@ -1034,23 +1034,36 @@ def _scan_rust(
     return "".join(out), ok
 
 
-def _foreign_blocks(code: str, literals: str) -> Counter[tuple[str, ...]]:
+_FILE_HELPERS = {"create", "read_file", "read_handed", "start_of"}
+
+
+def _protected_blocks(code: str, literals: str) -> Counter[tuple[str, ...]]:
     """Match structure on masked text, restoring literals from the parallel scan."""
     matches = list(re.finditer(r"\w+|\S", code))
     tokens = [m[0] for m in matches]
     stack: list[int] = []
     pairs: dict[int, int] = {}
+    definitions: dict[int, int] = {}
     blocks: Counter[tuple[str, ...]] = Counter()
     for i, token in enumerate(tokens):
-        if token in ("[", "{"):
+        if token == "fn" and i + 1 < len(tokens) and tokens[i + 1] in _FILE_HELPERS:
+            definitions[len(stack)] = i
+        elif token == ";":
+            definitions.pop(len(stack), None)
+        elif token in ("[", "{", "("):
             stack.append(i)
-        elif token in ("]", "}") and stack:
+        elif token in ("]", "}", ")") and stack:
             start = stack.pop()
             pairs[i] = start
-            if token != "}" or not start or tokens[start - 1] != "extern":
+            if token != "}":
                 continue
-            start -= 1
-            if start and tokens[start - 1] == "unsafe":
+            if start and tokens[start - 1] == "extern":
+                start -= 1
+            elif len(stack) in definitions:
+                start = definitions.pop(len(stack))
+            else:
+                continue
+            while start and tokens[start - 1] not in (";", "{", "}", "]"):
                 start -= 1
             while start and tokens[start - 1] == "]" and start - 1 in pairs:
                 opening = pairs[start - 1]
@@ -1069,11 +1082,12 @@ def _foreign_blocks(code: str, literals: str) -> Counter[tuple[str, ...]]:
 def _file_references(code: str) -> Counter[str]:
     """Count capabilities in complete masked files, never isolated diff fragments."""
     counts: Counter[str] = Counter()
-    helpers = {"create", "read_file", "read_handed", "start_of"}
     tokens = re.findall(r"::|\w+|\S", code)
     shadows: list[set[str]] = [set()]
     pending: dict[int, str] = {}
     owners = [""]
+    closures: dict[int, str] = {}
+    params: set[int] = set()
     items: dict[int, str] = {}
     importing = False
     for i, token in enumerate(tokens):
@@ -1082,6 +1096,27 @@ def _file_references(code: str) -> Counter[str]:
         depth = len(shadows)
         if token == "use":
             importing = True
+            shadows[-1].clear()
+        elif token == "|" and depth in params:
+            params.remove(depth)
+            closures.setdefault(depth, owners[-1])
+            owners[-1] += "/closure"
+        elif token == "|" and prev in (
+            "=",
+            "move",
+            "(",
+            "[",
+            "{",
+            ",",
+            ";",
+            "return",
+            ">",
+            "|",
+            "async",
+            ":",
+            "&",
+        ):
+            params.add(depth)
         elif token in ("fn", "mod", "impl", "trait") and following != "(":
             items[depth] = token + ":" + following
         elif token in ("{", "(", "["):
@@ -1091,14 +1126,19 @@ def _file_references(code: str) -> Counter[str]:
         elif token in ("}", ")", "]") and depth > 1:
             items.pop(depth, None)
             pending.pop(depth, None)
+            closures.pop(depth, None)
+            params.discard(depth)
             shadows.pop()
             owners.pop()
-        elif token == ";":
+        elif token in (",", ";") and depth not in params:
+            owners[-1] = closures.pop(depth, owners[-1])
+            if token == ",":
+                continue
             importing = False
             items.pop(depth, None)
             if depth in pending:
                 shadows[-1].add(pending.pop(depth))
-        elif token in helpers and prev != "fn":
+        elif token in _FILE_HELPERS and prev != "fn":
             # Activate local closures only after the entire initializer.
             if prev == "let" and (
                 tokens[i + 1 : i + 3] == ["=", "|"] or tokens[i + 1 : i + 4] == ["=", "move", "|"]
@@ -1122,7 +1162,10 @@ def _std_imports(code: str) -> Counter[str]:
     modules = r"\b(net|fs|process|env|os|io|path|ffi)\b"
     # Argument reads are budgeted over complete files, not added lines.
     restricted = re.sub(_ARGS, "args(", code)
+    # Diagnostic streams are counted separately across the complete file.
+    restricted = re.sub(r"\bio\s*::\s*(?:stdout|stderr)\b", "stream", restricted)
     restricted = re.sub(r"\bio\s*::\s*" + _SAFE_IO, "buffer", restricted)
+    restricted = re.sub(r"\bio\s*::\s*\{", "group{", restricted)
     counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, restricted))
     counts["environment"] = len(re.findall(r"\benv\s*::", restricted))
     assembly_aliases: set[str] = set()
@@ -1133,7 +1176,8 @@ def _std_imports(code: str) -> Counter[str]:
         # Restore the parent path at each sibling in a grouped use tree.
         parents: list[str] = []
         parent = ""
-        for token in re.findall(r"::|\w+|\S", decl[0]):
+        tree = re.findall(r"::|\w+|\S", decl[0])
+        for index, token in enumerate(tree):
             if token == "{":
                 parents.append(parent)
             elif token == "}" and parents:
@@ -1141,13 +1185,15 @@ def _std_imports(code: str) -> Counter[str]:
             elif token == ",":
                 parent = parents[-1] if parents else ""
             elif token != "::":
-                if parent == "io" and not re.fullmatch(_SAFE_IO, token):
+                if parent == "io" and token != ";" and not re.fullmatch(_SAFE_IO, token):
                     counts["restricted_io"] += 1
-                if token == "self":
+                if token == "*" and parent in ("crate", "super", "self"):
+                    counts["local_glob"] += 1
+                if token == "self" and parent not in ("use", "crate", "super"):
                     continue
                 if (
                     parent in ("std", "core")
-                    and token != "io"
+                    and not (token == "io" and tree[index + 1 : index + 2] == ["::"])
                     and (token in ("as", "*") or re.fullmatch(modules, token))
                 ):
                     counts["restricted_import:" + token] += 1
@@ -1157,6 +1203,7 @@ def _std_imports(code: str) -> Counter[str]:
             if macro in assembly_aliases:
                 counts["assembly_alias:" + macro] += 1
     for pattern in (
+        r"\bio\s*::\s*stdin\b",
         r"\bextern\s+crate\b",
         r"(?:\.|::)\s*(?:read_dir|read_link|metadata|symlink_metadata|exists|try_exists|canonicalize|is_file|is_dir|is_symlink)\b",
     ):
@@ -2459,9 +2506,13 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         return False
     # Count across unchanged boundaries without rejecting pre-existing uses.
     references = _file_references(new)
-    if references["indirect"] or not references <= _file_references(old):
+    if not references <= _file_references(old):
         return False
-    if _foreign_blocks(old, old_lit) != _foreign_blocks(new, new_lit):
+    if _protected_blocks(old, old_lit) != _protected_blocks(new, new_lit):
+        return False
+    # A changed line can retain an existing diagnostic stream call.
+    streams = r"\bio\s*::\s*(stdout|stderr)\b"
+    if not Counter(re.findall(streams, new)) <= Counter(re.findall(streams, old)):
         return False
     if not Counter(re.findall(_ARGS, new)) <= Counter(re.findall(_ARGS, old)):
         return False

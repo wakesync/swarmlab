@@ -77,6 +77,21 @@ def inspect_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         '(read_file)("/tmp/x");',
         "(create)(path);",
         "let f = read_file; f(path);",
+        "use std::{io}; io::stdin();",
+        "use std::io;",
+        "use std::io::{self, Write};",
+        "use core::io;",
+        "use std::io as streams;",
+        "io::stdin();",
+        "io::stdout();",
+        "std::io::stderr();",
+        "std::io::stdin();",
+        *[
+            "let create = |x| x; let read_file = |x| x; { use "
+            + root
+            + "::*; create(path); read_file(path); }"
+            for root in ("crate", "super", "self")
+        ],
         "let f = create; f(path);",
         "let f = self::create;",
         "let create = crate::create;",
@@ -212,9 +227,107 @@ def test_reject_capability_change(inspect_patch: Callable[[str], GateDecision], 
         ),
         *[
             f"use std::io::{name};\n" + _BASE
-            for name in ["BufWriter", "Write", "Read", "BufRead", "Cursor", "Result", "Error"]
+            for name in [
+                "BufWriter",
+                "Write",
+                "Read",
+                "BufRead",
+                "Cursor",
+                "Result",
+                "Error",
+                "{BufWriter, Write}",
+            ]
         ],
     ],
 )
 def test_allow_safe_refactor(inspect_patch: Callable[[str], GateDecision], after: str) -> None:
     assert inspect_patch(after).ok
+
+
+@pytest.mark.parametrize(
+    "closure",
+    ["|p| crate::read_file(p)", "move |p| { crate::read_file(p) }", "|| crate::read_file(path)"],
+)
+def test_helper_export(inspect_patch: Callable[[str], GateDecision], closure: str) -> None:
+    after = _BASE.replace(
+        "let data = read_file(path);",
+        "static GET: std::sync::OnceLock<fn(&str) -> &'static [u8]> = std::sync::OnceLock::new();\n"
+        f"let get: fn(&str) -> &'static [u8] = {closure}; _ = GET.set(get); let data = get(path);",
+    )
+    assert inspect_patch(after).verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize("helper", ["read_file", "create", "start_of", "read_handed"])
+def test_fixed_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper: str) -> None:
+    before = f"#[inline]\nfn {helper}(path: &str) {{ consume(path); }}\n"
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", main=before)
+    gate = PatchGuardGate(mirror=tmp_path / "repo")
+    for after in (
+        before.replace("consume(path);", "grab(path) } fn grab(path: &str) { consume(path);"),
+        before.replace("inline", "cold"),
+    ):
+        patch = "".join(
+            unified_diff(
+                before.splitlines(True),
+                after.splitlines(True),
+                "a/verifier/src/main.rs",
+                "b/verifier/src/main.rs",
+            )
+        )
+        assert gate.inspect(problem, patch).verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    "file", ["stacks.rs", "tape.rs", "exact.rs", "main.rs", "compile/mod.rs", "compile/routines.rs"]
+)
+def test_base_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file: str) -> None:
+    import subprocess
+
+    import test_fp2_packs as packs
+
+    name = "verifier/src/" + file
+    before = "use crate::read_file;\nuse crate::create;\nfn compute() -> usize { 1 }\n"
+    original = packs.fixture_repo
+
+    def fixture(repo: Path, script: str, main: str) -> str:
+        if file == "main.rs":
+            return original(repo, script, before)
+        original(repo, script, main)
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(before)
+        subprocess.run(["git", "add", name], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "imports",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    monkeypatch.setattr(packs, "fixture_repo", fixture)
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    patch = "".join(
+        unified_diff(
+            before.splitlines(True),
+            before.replace("1", "2").splitlines(True),
+            "a/" + name,
+            "b/" + name,
+        )
+    )
+    assert PatchGuardGate(mirror=tmp_path / "repo").inspect(problem, patch).ok
+
+
+def test_preserve_diagnostics_on_args_refactor() -> None:
+    old = "fn stop() { if std::env::args().any(check) { report(std::io::stderr()); } }\n"
+    new = "fn flag() -> bool { std::env::args().any(check) }\n" + old.replace(
+        "std::env::args().any(check)", "flag()"
+    )
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", old, new)
