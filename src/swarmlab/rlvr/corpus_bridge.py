@@ -672,6 +672,32 @@ def _infer_direction_and_ratio(
     return explicit_direction, None, True
 
 
+_PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
+
+
+def _merge_metadata(
+    meta: dict[str, object], other: dict[str, object], keys: tuple[str, ...]
+) -> None:
+    for key in keys:
+        selected: object = None
+        for value in (meta.pop(key, None), other.get(key)):
+            if value is None:
+                continue
+            if key in _PROVENANCE_KEYS:
+                if not isinstance(value, str):
+                    raise ValueError(f"invalid {key}")
+                value = value.strip()
+                if not value:
+                    if key == "served_model" and meta.get("provider_model"):
+                        continue
+                    raise ValueError(f"invalid {key}")
+            if selected is not None and selected != value:
+                raise ValueError(f"contradictory {key}")
+            selected = value
+        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
+            meta[key] = selected
+
+
 def _parse_and_validate_record(
     raw_obj: object,
     *,
@@ -876,6 +902,9 @@ def _parse_and_validate_record(
     witness_meta = _as_dict(cleaned_meta_obj)
     if witness_meta is None:
         raise ValueError("redacted witness_meta is not a JSON object")
+    keys = (*_PROVENANCE_KEYS, "tools", "tool_manifest")
+    top = {key: _defensive_redact_obj(obj[key], extra_secrets) for key in keys if key in obj}
+    _merge_metadata(witness_meta, top, keys)
     witness_meta["security_acceptance"] = security_acceptance
 
     raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
@@ -1010,15 +1039,48 @@ class _Drop(ValueError):
     pass
 
 
-def _tools(system: str, steps: _Chat) -> tuple[_Chat, bool]:
-    # Older/custom prompts omit the inventory. Use the base set plus observed
-    # optional tools only, and report this fallback separately.
-    inventory = next((line for line in system.splitlines() if line.startswith("Tools: bash(")), "")
-    observed = [s.get("tool") for s in steps] if not inventory else []
+def _tools(system: str, steps: _Chat, meta: dict[str, object]) -> tuple[_Chat, bool]:
+    # Only recover names. Never trust supplied parameter schemas over the harness.
+    declared: set[str] | None = None
+    for source, key in (
+        (source, key) for source in (steps[0], meta) for key in ("tool_manifest", "tools")
+    ):
+        manifest = source.get(key)
+        if manifest is None or (key == "tools" and type(manifest) is int):
+            continue
+        items = _as_list((_as_dict(manifest) or {}).get("tools", manifest))
+        if items is None:
+            raise ValueError("invalid tool manifest")
+        names: set[str] = set()
+        for item in items:
+            spec = _as_dict(item) or {}
+            name = (
+                item
+                if isinstance(item, str)
+                else (_as_dict(spec.get("function")) or spec).get("name")
+            )
+            if not isinstance(name, str) or not name:
+                raise ValueError("invalid tool name")
+            names.add(name)
+        if declared is not None and declared != names:
+            raise ValueError("contradictory tool manifest")
+        declared = names
+    if declared is not None:
+        return openai_tool_schemas(
+            include_board_read="read_board" in declared, bench="bench" in declared
+        ), False
+
+    inventory = re.search(r"(?m)^[ \t]*Tools:[ \t]*(.+)$", system)
+    names = set(re.findall(r"\b(\w+)\s*\(", inventory[1])) if inventory else set()
+    fallback = not names
+    if fallback:
+        names = {str(step.get("tool")) for step in steps}
+    names.update(
+        re.findall(r"(?m)^[ \t]*(?:Additional tool:|Use)[ \t]+(bench|read_board)[ \t]*\(", system)
+    )
     return openai_tool_schemas(
-        include_board_read="read_board(" in inventory or "read_board" in observed,
-        bench="\nAdditional tool: bench(" in system or "bench" in observed,
-    ), not inventory
+        include_board_read="read_board" in names, bench="bench" in names
+    ), fallback
 
 
 def _validate_call(tools: _Chat, name: str, args: dict[str, object]) -> None:
@@ -1137,7 +1199,7 @@ def _build_sft_messages(
     task = _complete_text(red_task, verified=prompt_verified)
     if not system.strip() or not task.strip():
         raise ValueError("empty prompt")
-    tools, fallback = _tools(system, steps)
+    tools, fallback = _tools(system, steps, trace.witness_meta)
     messages: _Chat = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     i = 1
     while i < len(steps):
@@ -1543,6 +1605,9 @@ def _normalize_substantive_patch(patch_diff: str) -> str | None:
 
 def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _ParsedTrace:
     """Return ``kept`` carrying the lineage of both copies, independent of input order."""
+    merged = kept.witness_meta.copy()
+    _merge_metadata(merged, duplicate.witness_meta, _PROVENANCE_KEYS)
+    kept = replace(kept, witness_meta=merged)
     if not duplicate.has_lineage:
         return kept
     parents = {p for p in (kept.parent_attempt_id, duplicate.parent_attempt_id) if p is not None}
@@ -1965,6 +2030,11 @@ def build_corpus(
                 "evidence_level": trace.evidence_level,
                 "replicates": trace.replicates,
                 "model_id": trace.model_id,
+                **{
+                    key: value
+                    for key in _PROVENANCE_KEYS
+                    if isinstance(value := trace.witness_meta.get(key), str) and value.strip()
+                },
             },
         }
         split_name = _trace_split(trace)
@@ -1981,7 +2051,14 @@ def build_corpus(
             sft_train_rows.append(sft_row)
             exported_train_families.add(split_key)
             _bump_problem(trace.problem_id, "sft_train")
-        model_key = trace.model_id or "unknown"
+        concrete = trace.witness_meta.get("served_model") or trace.witness_meta.get(
+            "provider_model"
+        )
+        model_key = (
+            concrete
+            if isinstance(concrete, str) and concrete.strip()
+            else trace.model_id or "unknown"
+        )
         counts_by_model[model_key] = counts_by_model.get(model_key, 0) + 1
 
     dpo_train_rows: list[dict[str, object]] = []
