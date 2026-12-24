@@ -617,3 +617,29 @@ def test_fifo(tmp_path: Path) -> None:
     assert t.extract_dead_ends(path).warnings
     with pytest.raises(OSError):
         t._read(path)
+
+
+def test_joined_line_netrc_fallback(tmp_path: Path) -> None:
+    log = tmp_path / "log"
+    _write(
+        log,
+        [
+            {
+                "status": "failed",
+                "reason": "user login failed",
+                "patch_summary": "password reset flow",
+            }
+        ],
+    )
+    hotspots = tmp_path / "hotspots.json"
+    hotspots.write_text(
+        json.dumps([{"pct": 35.0, "symbol": "user login handler", "file": "password reset.py"}]),
+        encoding="utf-8",
+    )
+    brief = t.build_turn0_brief(
+        t.Turn0BriefConfig(tmp_path, journal=log, hotspots=hotspots)
+    ).markdown
+    assert "1x Do not repeat: `user login failed`" in brief
+    assert "password reset flow" not in brief
+    assert "35% `user login handler`" in brief
+    assert "password reset.py" not in brief

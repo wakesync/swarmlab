@@ -103,6 +103,15 @@ def _clean(text: str) -> str:
         return "[REDACTED]"
 
 
+def _safe_line(prefix: str, detail: str = "", fallback: str = "[REDACTED]") -> str:
+    joined = f"{prefix} {detail}".rstrip() if detail else prefix
+    if detect_credential(joined) is None:
+        return joined
+    if detail and detect_credential(prefix) is None:
+        return prefix
+    return _checked(fallback)
+
+
 def _span(clean: str, limit: int | None = None) -> str:
     if limit and len(clean) > limit:
         end = limit - 3
@@ -517,7 +526,11 @@ def extract_dead_ends(
         )
     ranked = sorted(counts, key=lambda c: (-counts[c], c))[: max(0, top_n)]
     lines = tuple(
-        _checked(f"{counts[c]}x Do not repeat: {_span(c, 200)} {examples.get(c, '')}".rstrip())
+        _safe_line(
+            f"{counts[c]}x Do not repeat: {_span(c, 200)}",
+            examples.get(c, ""),
+            fallback=f"{counts[c]}x Do not repeat: `[REDACTED]`",
+        )
         for c in ranked
     )
     return DeadEnds(lines, tuple(warnings))
@@ -558,13 +571,16 @@ def summarize_hotspots(source: Sequence[Record] | str, *, top_k: int = 8) -> tup
             or not symbol.strip()
         ):
             continue
-        label = _span(_clean(symbol), 100)
-        if isinstance(file, str) and file:
-            label += " " + _span(_clean(file), 100)
-        rows.append((float(pct), label))
+        sym_span = _span(_clean(symbol), 100)
+        file_span = _span(_clean(file), 100) if isinstance(file, str) and file else ""
+        line = _safe_line(
+            f"{float(pct):g}% {sym_span}",
+            file_span,
+            fallback=f"{float(pct):g}% `[REDACTED]`",
+        )
+        rows.append((float(pct), line))
     return tuple(
-        _checked(f"{pct:g}% {label}")
-        for pct, label in sorted(rows, key=lambda p: (-p[0], p[1]))[: max(0, top_k)]
+        _checked(line) for _, line in sorted(rows, key=lambda p: (-p[0], p[1]))[: max(0, top_k)]
     )
 
 
