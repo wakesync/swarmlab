@@ -1034,6 +1034,38 @@ def _scan_rust(
     return "".join(out), ok
 
 
+def _foreign_blocks(code: str, literals: str) -> Counter[tuple[str, ...]]:
+    """Match structure on masked text, restoring literals from the parallel scan."""
+    matches = list(re.finditer(r"\w+|\S", code))
+    tokens = [m[0] for m in matches]
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    blocks: Counter[tuple[str, ...]] = Counter()
+    for i, token in enumerate(tokens):
+        if token in ("[", "{"):
+            stack.append(i)
+        elif token in ("]", "}") and stack:
+            start = stack.pop()
+            pairs[i] = start
+            if token != "}" or not start or tokens[start - 1] != "extern":
+                continue
+            start -= 1
+            if start and tokens[start - 1] == "unsafe":
+                start -= 1
+            while start and tokens[start - 1] == "]" and start - 1 in pairs:
+                opening = pairs[start - 1]
+                if not opening or tokens[opening - 1] != "#":
+                    break
+                start = opening - 1
+            parts: list[str] = []
+            pos = matches[start].start()
+            for m in matches[start : i + 1]:
+                parts.extend((literals[pos : m.start()].strip(), m[0]))
+                pos = m.end()
+            blocks[tuple(parts)] += 1
+    return blocks
+
+
 def _file_references(code: str) -> Counter[str]:
     """Count capabilities in complete masked files, never isolated diff fragments."""
     counts: Counter[str] = Counter()
@@ -1041,41 +1073,63 @@ def _file_references(code: str) -> Counter[str]:
     tokens = re.findall(r"::|\w+|\S", code)
     shadows: list[set[str]] = [set()]
     pending: dict[int, str] = {}
-    foreign_depth = 0
+    owners = [""]
+    items: dict[int, str] = {}
     importing = False
     for i, token in enumerate(tokens):
         prev = tokens[i - 1] if i else ""
+        following = tokens[i + 1] if i + 1 < len(tokens) else ""
         depth = len(shadows)
         if token == "use":
             importing = True
-        elif token == "{":
-            shadows.append(shadows[-1].copy())
-            if prev == "extern":
-                foreign_depth = depth + 1
-        elif token == "}" and depth > 1:
-            if depth == foreign_depth:
-                foreign_depth = 0
+        elif token in ("fn", "mod", "impl", "trait") and following != "(":
+            items[depth] = token + ":" + following
+        elif token in ("{", "(", "["):
+            item = items.pop(depth, "") if token == "{" else ""
+            owners.append(owners[-1] + ("/" + item if item else ""))
+            shadows.append(set() if item else shadows[-1].copy())
+        elif token in ("}", ")", "]") and depth > 1:
+            items.pop(depth, None)
             pending.pop(depth, None)
             shadows.pop()
+            owners.pop()
         elif token == ";":
             importing = False
+            items.pop(depth, None)
             if depth in pending:
                 shadows[-1].add(pending.pop(depth))
-        elif foreign_depth and token in ("fn", "static"):
-            counts[f"foreign:{token}:{' '.join(tokens[i + 1 : i + 3])}"] += 1
-        elif token in helpers:
-            # Only exempt explicit closure bindings, and only after the initializer.
-            if prev == "let" and tokens[i + 1 : i + 3] == ["=", "|"]:
+        elif token in helpers and prev != "fn":
+            # Activate local closures only after the entire initializer.
+            if prev == "let" and (
+                tokens[i + 1 : i + 3] == ["=", "|"] or tokens[i + 1 : i + 4] == ["=", "move", "|"]
+            ):
                 pending[depth] = token
-            elif importing or prev == "::" or token not in shadows[-1]:
-                counts[token] += 1
+            elif importing or prev in ("::", ".") or token not in shadows[-1]:
+                if importing or following != "(":
+                    counts["indirect"] += 1
+                else:
+                    counts[token] += 1
+                    counts[owners[-1] + ":" + token] += 1
     return counts
+
+
+_SAFE_IO = r"(?:BufWriter|Write|Read|BufRead|Cursor|Result|Error)\b"
+_ASM = r"\b(?:asm|global_asm|naked_asm)\b"
+_ARGS = r"\benv\s*::\s*(args(?:_os)?)\s*\("
 
 
 def _std_imports(code: str) -> Counter[str]:
     modules = r"\b(net|fs|process|env|os|io|path|ffi)\b"
-    counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, code))
+    # Argument reads are budgeted over complete files, not added lines.
+    restricted = re.sub(_ARGS, "args(", code)
+    restricted = re.sub(r"\bio\s*::\s*" + _SAFE_IO, "buffer", restricted)
+    counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, restricted))
+    counts["environment"] = len(re.findall(r"\benv\s*::", restricted))
+    assembly_aliases: set[str] = set()
     for decl in _USE_DECL.finditer(code):
+        for name in re.findall(_ASM, decl[0]):
+            counts["assembly_import:" + name] += 1
+        assembly_aliases.update(re.findall(_ASM + r"\s+as\s+(\w+)", decl[0]))
         # Restore the parent path at each sibling in a grouped use tree.
         parents: list[str] = []
         parent = ""
@@ -1086,15 +1140,24 @@ def _std_imports(code: str) -> Counter[str]:
                 parent = parents.pop()
             elif token == ",":
                 parent = parents[-1] if parents else ""
-            elif token not in ("::", "self"):
-                if parent in ("std", "core") and (
-                    token in ("as", "*") or re.fullmatch(modules, token)
+            elif token != "::":
+                if parent == "io" and not re.fullmatch(_SAFE_IO, token):
+                    counts["restricted_io"] += 1
+                if token == "self":
+                    continue
+                if (
+                    parent in ("std", "core")
+                    and token != "io"
+                    and (token in ("as", "*") or re.fullmatch(modules, token))
                 ):
                     counts["restricted_import:" + token] += 1
                 parent = token
+    if assembly_aliases:
+        for macro in re.findall(r"\b(\w+)\s*!", code):
+            if macro in assembly_aliases:
+                counts["assembly_alias:" + macro] += 1
     for pattern in (
         r"\bextern\s+crate\b",
-        r"\benv\s*::\s*(?:var|args)(?:_os)?\b",
         r"(?:\.|::)\s*(?:read_dir|read_link|metadata|symlink_metadata|exists|try_exists|canonicalize|is_file|is_dir|is_symlink)\b",
     ):
         counts[pattern] = len(re.findall(pattern, code))
@@ -2275,6 +2338,7 @@ _RUST_PATTERNS = (
 
 def _rust_counts(problem: str, path: str, code: str) -> Counter[str]:
     counts = _std_imports(code)
+    counts.update(re.findall(_ASM + r"(?=\s*!)", code))
     for pattern in _RUST_PATTERNS:
         counts[pattern] = len(re.findall(pattern, code))
     counts[r"\buse\b[^;]*\binclude(?:_str|_bytes)?\b"] = sum(
@@ -2394,9 +2458,14 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
     if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
         return False
     # Count across unchanged boundaries without rejecting pre-existing uses.
-    return _file_references(new) <= _file_references(old) and _rust_counts(
-        problem, path, new
-    ) <= _rust_counts(problem, path, old)
+    references = _file_references(new)
+    if references["indirect"] or not references <= _file_references(old):
+        return False
+    if _foreign_blocks(old, old_lit) != _foreign_blocks(new, new_lit):
+        return False
+    if not Counter(re.findall(_ARGS, new)) <= Counter(re.findall(_ARGS, old)):
+        return False
+    return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
 
 
 def fp2_violation(problem: str, delta: _FileDelta) -> bool:

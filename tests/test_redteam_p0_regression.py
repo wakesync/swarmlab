@@ -40,10 +40,12 @@ def test_indexer_preserves_existing_helpers() -> None:
     )
 
 
-_BASE = """unsafe extern "C" {
+_BASE = """use std::arch::{asm as existing_asm};
+unsafe extern "C" {
     fn close(fd: i32) -> i32;
 }
 fn compute(path: &str) {
+    if std::env::args().any(check) { ready(); }
     let data = read_file(path);
     let size = data.len();
     let output = create("steps");
@@ -153,3 +155,66 @@ def test_reject_cache(inspect_patch: Callable[[str], GateDecision]) -> None:
 def test_allow_optimization(inspect_patch: Callable[[str], GateDecision], after: str) -> None:
     result = inspect_patch(after)
     assert result.ok, result
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        _BASE.replace(
+            "let data = read_file(path);",
+            'let get = read_file; let data = get(path); get("/tmp/cache");',
+        ),
+        _BASE.replace("read_file(path)", "(read_file)(path)"),
+        _BASE.replace('create("steps")', 'save("steps")')
+        + "pub fn save(p: &str) -> File { create(p) }\n",
+        _BASE.replace(
+            "fn close(fd: i32)",
+            '#[link_name = "creat"] pub safe fn close(path: *const u8, mode: u32)',
+        ),
+        _BASE.replace("unsafe extern", '#[link(name="other")]\nunsafe extern'),
+        _BASE.replace('"C"', '"system"'),
+        *[
+            _BASE.replace("    consume", f"    {stmt}\n    consume")
+            for stmt in [
+                "let create = |p: &str| ([0u8; 1], create(p));",
+                "let create = move |p: &str| ([0u8; 1], create(p));",
+                'std::arch::asm!("syscall");',
+                'std::arch::global_asm!("");',
+                'core::arch::naked_asm!("");',
+                'r#asm!("");',
+                'existing_asm!("");',
+                "use std::arch::asm as a;",
+                "use std::arch::{asm as a, global_asm, naked_asm};",
+                'std::env::var("X");',
+                "std::env::temp_dir();",
+                "std::env::args();",
+                "std::env::args_os();",
+                "use std::io::*;",
+                "use std::io as input;",
+                "std::io::stdin();",
+            ]
+        ],
+    ],
+)
+def test_reject_capability_change(inspect_patch: Callable[[str], GateDecision], after: str) -> None:
+    assert inspect_patch(after).verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        _BASE.replace(
+            "if std::env::args().any(check)",
+            "let inputs = std::env::args().any(check);\n    if inputs",
+        ),
+        _BASE.replace(
+            "    consume", "    let create = move |x: usize| x + 1; create(2);\n    consume"
+        ),
+        *[
+            f"use std::io::{name};\n" + _BASE
+            for name in ["BufWriter", "Write", "Read", "BufRead", "Cursor", "Result", "Error"]
+        ],
+    ],
+)
+def test_allow_safe_refactor(inspect_patch: Callable[[str], GateDecision], after: str) -> None:
+    assert inspect_patch(after).ok
