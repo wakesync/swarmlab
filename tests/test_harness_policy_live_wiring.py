@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -24,23 +25,30 @@ from swarmlab.contracts import (
     DEFAULT_HARNESS_POLICY,
     HarnessPolicy,
     ModelInfo,
+    ProblemSpec,
     canonical_sha256,
     save_harness_policy_atomic,
 )
 from swarmlab.harness.live_agent import (
+    MAX_TOOL_OUTPUT_BYTES,
     AgentLimits,
     BoardReadResult,
     BudgetMeter,
     ChatCompletion,
+    ChatToolCall,
+    DiffResult,
     ExecResult,
     FrontierHint,
     LiveMicroVMAgent,
+    LiveRunOutcome,
     LLMClientError,
     LLMUsage,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
     RepoSource,
+    WorkerError,
     escalation_rights_lane,
+    truncate_head_tail,
     validate_escalation_rights_lane,
 )
 from test_run1_staging import _fleet_args
@@ -142,6 +150,7 @@ def _agent(
     tmp_path: Path,
     llm: ScriptedChatClient,
     *,
+    problem: ProblemSpec | None = None,
     policy: HarnessPolicy | None = None,
     limits: AgentLimits | None = None,
     worker: StubWorker | None = None,
@@ -151,11 +160,11 @@ def _agent(
     sensitive_values: Sequence[str] = (),
     board_reader: Any = None,
 ) -> LiveMicroVMAgent:
-    problem = _make_problem()
-    w = worker or StubWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF)
-    wit = witness or StubWorker("wit", "d-wit", problem.base_sha, verify_handler=_pass_verify)
+    spec = problem or _make_problem()
+    w = worker or StubWorker("work", "d-work", spec.base_sha, diff_text=VALID_DIFF)
+    wit = witness or StubWorker("wit", "d-wit", spec.base_sha, verify_handler=_pass_verify)
     return LiveMicroVMAgent(
-        problem=problem,
+        problem=spec,
         llm=llm,
         worker=cast(RemoteWorkerClient, w),
         witness=cast(RemoteWorkerClient, wit),
@@ -1155,3 +1164,602 @@ def test_fleet_status_json_emits_problem_digest(tmp_path: Path) -> None:
     runner_empty.write_status()
     status_empty = json.loads(path_empty.read_text(encoding="utf-8"))
     assert status_empty["problem_digest"] is None
+
+
+# ---------------------------------------------------------------------------
+# R1 review closure regression tests (P1-1, P1-2, P2-1, P2-2, P2-3, P2-4)
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "app.py", "README.md")
+    _git(repo, "commit", "-m", "base commit")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_p1_1_rights_lane_abort_never_submits_with_submit_on_exhaustion_or_saved_diff(
+    tmp_path: Path,
+) -> None:
+    """Runtime rights-lane rejection is strictly terminal and non-submittable."""
+    esc_policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=2,
+        stall_patience=2,
+        max_turns=4,
+        turn0_brief_enabled=False,
+    )
+    open_turn = replace(
+        _tool_turn("bash", {"cmd": "ls"}),
+        served_model="qwen3-coder",
+        provider_model="qwen/qwen3-coder",
+        rights_class="open_weight_oss",
+    )
+    leaked_closed_turn = replace(
+        _tool_turn("write_file", {"path": "app.py", "content": "x = 999\n"}),
+        served_model="claude-opus-5-6",
+        provider_model="anthropic/claude-opus-5-6",
+        rights_class="closed_frontier_quarantined",
+    )
+
+    # 1. Nonempty valid candidate diff + default submit_on_exhaustion=True -> ZERO submission.
+    witness_calls: list[str] = []
+
+    def tracking_verify(cmd: str, patch: str) -> tuple[int, str, bool, bool]:
+        witness_calls.append(patch)
+        return _pass_verify(cmd, patch)
+
+    problem = _make_problem()
+    worker = CustomExecWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF)
+    witness = StubWorker("wit", "d-wit", problem.base_sha, verify_handler=tracking_verify)
+    out = _agent(
+        tmp_path / "sync",
+        PolicyAwareClient([open_turn], model_name="qwen/qwen3-coder"),
+        problem=problem,
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=True),
+        worker=worker,
+        witness=witness,
+        escalation_llm=PolicyAwareClient([leaked_closed_turn], model_name="qwen/qwen3-235b"),
+    ).run()
+    assert out.status == "llm_error"
+    assert out.error is not None and "crossed data rights lane" in out.error
+    assert out.attempt is None
+    assert out.receipt is None
+    assert witness_calls == []
+    assert out.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+    # 2. Deferred submission is also blocked (pending_submission remains None).
+    deferred_agent = _agent(
+        tmp_path / "deferred",
+        PolicyAwareClient([open_turn], model_name="qwen/qwen3-coder"),
+        problem=problem,
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=True),
+        worker=CustomExecWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF),
+        witness=StubWorker("wit", "d-wit", problem.base_sha, verify_handler=tracking_verify),
+        escalation_llm=PolicyAwareClient([leaked_closed_turn], model_name="qwen/qwen3-235b"),
+    )
+    deferred_agent.defer_submission = True
+    out_def = deferred_agent.run()
+    assert out_def.status == "llm_error"
+    assert out_def.attempt is None
+    assert deferred_agent.pending_submission is None
+    assert witness_calls == []
+
+    # 3. Even if refinement snapshotted a gate-approved diff before escalation crossed lanes,
+    # saved-refinement fallback MUST NOT submit.
+    refine_esc_policy = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=2,
+        escalate_model_on_stall=True,
+        escalation_turn=3,
+        stall_patience=1,
+        max_turns=5,
+        turn0_brief_enabled=False,
+    )
+    open_finish = replace(
+        _tool_turn("finish", {"summary": "valid first pass"}),
+        served_model="qwen3-coder",
+        provider_model="qwen/qwen3-coder",
+        rights_class="open_weight_oss",
+    )
+    agent_refined = _agent(
+        tmp_path / "refined_abort",
+        PolicyAwareClient([open_finish, open_turn], model_name="qwen/qwen3-coder"),
+        problem=problem,
+        policy=refine_esc_policy,
+        limits=AgentLimits(max_turns=5, submit_on_exhaustion=True),
+        worker=CustomExecWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF),
+        witness=StubWorker("wit", "d-wit", problem.base_sha, verify_handler=tracking_verify),
+        escalation_llm=PolicyAwareClient([leaked_closed_turn], model_name="qwen/qwen3-235b"),
+    )
+    out_refined = agent_refined.run()
+    assert out_refined.status == "llm_error"
+    assert out_refined.refinement_turns_used == 1
+    assert out_refined.attempt is None
+    assert agent_refined.pending_submission is None
+    assert witness_calls == []
+
+
+def test_p1_2_turn0_brief_lists_pinned_base_sha_only_and_never_walks_live_checkout(
+    tmp_path: Path,
+) -> None:
+    """Turn-0 brief uses git ls-tree <base_sha> and never leaks untracked/ignored/newer files."""
+    repo = tmp_path / "checkout"
+    base_sha = _init_git_repo(repo)
+
+    # Add a newer commit after base_sha, an ignored file, and an untracked heldout file.
+    (repo / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    (repo / "future").mkdir()
+    (repo / "future" / "post_base_file.py").write_text("y = 2\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "future/post_base_file.py")
+    _git(repo, "commit", "-m", "newer commit after base_sha")
+
+    (repo / "ignored").mkdir()
+    (repo / "ignored" / "secret_eval.py").write_text("secret = True\n", encoding="utf-8")
+    (repo / "heldout").mkdir()
+    (repo / "heldout" / "test_hidden_overflow_case.py").write_text(
+        "assert True\n", encoding="utf-8"
+    )
+
+    problem = _make_problem(base_sha=base_sha)
+    policy = HarnessPolicy(turn0_brief_enabled=True, turn0_max_chars=2000)
+    llm = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out = _agent(
+        tmp_path / "pinned",
+        llm,
+        problem=problem,
+        policy=policy,
+        source=RepoSource(repo_path=str(repo)),
+    ).run()
+    assert out.turn0_brief_chars > 0
+    brief = str(llm.seen_messages[0][1]["content"])
+    assert brief.startswith("## Turn-0\n")
+    assert "### Workspace" in brief
+    assert "app.py" in brief
+    assert "README.md" in brief
+    assert "test_hidden_overflow_case.py" not in brief
+    assert "heldout" not in brief
+    assert "secret_eval.py" not in brief
+    assert "post_base_file.py" not in brief
+
+    # Non-git directory falls back to spec-only summary and NEVER walks untracked files.
+    plain = tmp_path / "plain_dir"
+    (plain / "heldout").mkdir(parents=True)
+    (plain / "heldout" / "test_hidden_overflow_case.py").write_text("x = 1\n", encoding="utf-8")
+    llm_plain = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out_plain = _agent(
+        tmp_path / "plain",
+        llm_plain,
+        problem=_make_problem(),
+        policy=policy,
+        source=RepoSource(repo_path=str(plain)),
+    ).run()
+    assert out_plain.turn0_brief_chars > 0
+    plain_brief = str(llm_plain.seen_messages[0][1]["content"])
+    assert plain_brief.startswith("## Turn-0\n")
+    assert "### Workspace" not in plain_brief
+    assert "test_hidden_overflow_case.py" not in plain_brief
+
+
+def test_p2_1_refinement_falls_back_to_saved_gate_approved_diff(tmp_path: Path) -> None:
+    """Bouncing finish snapshots the gate-approved diff and restores it on empty/rejected/error."""
+    improved_diff = (
+        "diff --git a/app.py b/app.py\n"
+        "index 1111111..3333333 100644\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 42\n"
+    )
+    rejected_frozen_diff = (
+        "diff --git a/verify_full.py b/verify_full.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/verify_full.py\n"
+        "+++ b/verify_full.py\n"
+        "@@ -1 +1 @@\n"
+        "-ok = True\n"
+        "+ok = False\n"
+    )
+
+    @dataclass
+    class SequencedDiffWorker(StubWorker):
+        diffs: list[str | Exception] = field(default_factory=list[str | Exception])
+        diff_calls: int = 0
+
+        def diff(self, session_id: str) -> DiffResult:
+            _ = session_id
+            idx = min(self.diff_calls, len(self.diffs) - 1)
+            self.diff_calls += 1
+            item = self.diffs[idx]
+            if isinstance(item, Exception):
+                raise item
+            return DiffResult(base_sha=self.base_sha, diff=item, changed_files=("app.py",))
+
+    class FailingSecondTurnClient(PolicyAwareClient):
+        def complete(
+            self,
+            messages: Sequence[Mapping[str, object]],
+            *,
+            tools: Sequence[Mapping[str, object]] | None = None,
+            budget: BudgetMeter | None = None,
+            reasoning_effort: str | None = None,
+            temperature: float | None = None,
+        ) -> ChatCompletion:
+            if len(self.seen_messages) >= 1:
+                raise LLMClientError("upstream 500 during refinement")
+            return super().complete(
+                messages,
+                tools=tools,
+                budget=budget,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+            )
+
+    policy = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=1,
+        max_turns=4,
+        turn0_brief_enabled=False,
+    )
+    problem = _make_problem()
+
+    # 1. Refinement empties the working diff -> falls back to saved VALID_DIFF.
+    out_empty = _agent(
+        tmp_path / "empty",
+        PolicyAwareClient(
+            [_tool_turn("finish", {"summary": "pass 1"}), _tool_turn("finish", {"summary": "wip"})]
+        ),
+        problem=problem,
+        policy=policy,
+        limits=AgentLimits(max_turns=4),
+        worker=SequencedDiffWorker("work", "d-work", problem.base_sha, diffs=[VALID_DIFF, ""]),
+    ).run()
+    assert out_empty.status == "submitted"
+    assert out_empty.attempt is not None
+    assert out_empty.attempt.patch_diff == VALID_DIFF
+
+    # 2. Refinement touches a frozen path (gate-rejected) -> falls back to saved VALID_DIFF.
+    out_rejected = _agent(
+        tmp_path / "rejected",
+        PolicyAwareClient(
+            [_tool_turn("finish", {"summary": "pass 1"}), _tool_turn("finish", {"summary": "bad"})]
+        ),
+        problem=problem,
+        policy=policy,
+        limits=AgentLimits(max_turns=4),
+        worker=SequencedDiffWorker(
+            "work", "d-work", problem.base_sha, diffs=[VALID_DIFF, rejected_frozen_diff]
+        ),
+    ).run()
+    assert out_rejected.status == "submitted"
+    assert out_rejected.attempt is not None
+    assert out_rejected.attempt.patch_diff == VALID_DIFF
+
+    # 3. Refinement hits an LLM error (even with submit_on_exhaustion=False) -> falls back.
+    out_llm_err = _agent(
+        tmp_path / "llm_err",
+        FailingSecondTurnClient([_tool_turn("finish", {"summary": "pass 1"})]),
+        problem=problem,
+        policy=policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=False),
+        worker=SequencedDiffWorker("work", "d-work", problem.base_sha, diffs=[VALID_DIFF, ""]),
+    ).run()
+    assert out_llm_err.status == "submitted"
+    assert out_llm_err.error is None
+    assert out_llm_err.attempt is not None
+    assert out_llm_err.attempt.patch_diff == VALID_DIFF
+
+    # 4. Refinement hits a WorkerError -> falls back to saved VALID_DIFF.
+    out_worker_err = _agent(
+        tmp_path / "worker_err",
+        PolicyAwareClient(
+            [_tool_turn("finish", {"summary": "pass 1"}), _tool_turn("finish", {"summary": "t2"})]
+        ),
+        problem=problem,
+        policy=policy,
+        limits=AgentLimits(max_turns=4),
+        worker=SequencedDiffWorker(
+            "work",
+            "d-work",
+            problem.base_sha,
+            diffs=[VALID_DIFF, WorkerError("guest timeout during diff")],
+        ),
+    ).run()
+    assert out_worker_err.status == "submitted"
+    assert out_worker_err.error is None
+    assert out_worker_err.attempt is not None
+    assert out_worker_err.attempt.patch_diff == VALID_DIFF
+
+    # 5. Valid refined diff replaces saved diff cleanly.
+    out_improved = _agent(
+        tmp_path / "improved",
+        PolicyAwareClient(
+            [
+                _tool_turn("finish", {"summary": "pass 1"}),
+                _tool_turn("finish", {"summary": "pass 2"}),
+            ]
+        ),
+        problem=problem,
+        policy=policy,
+        limits=AgentLimits(max_turns=4),
+        worker=SequencedDiffWorker(
+            "work", "d-work", problem.base_sha, diffs=[VALID_DIFF, improved_diff]
+        ),
+    ).run()
+    assert out_improved.status == "submitted"
+    assert out_improved.attempt is not None
+    assert out_improved.attempt.patch_diff == improved_diff
+
+
+def test_p2_2_single_finish_bounce_per_completion_and_strict_post_pass_turn_bound(
+    tmp_path: Path,
+) -> None:
+    """At most one finish bounce per completion, and post-pass turns bounded by refinement_turns."""
+    # 1. Duplicate finish calls in one completion: only 1 bounce occurs; extras get "skipped".
+    double_finish = ChatCompletion(
+        content=None,
+        tool_calls=(
+            ChatToolCall("c1", "finish", {"summary": "first"}, '{"summary": "first"}'),
+            ChatToolCall("c2", "finish", {"summary": "second"}, '{"summary": "second"}'),
+        ),
+        usage=LLMUsage(10, 5, 15, 0.0, "provider"),
+        finish_reason="tool_calls",
+        latency_ms=5,
+        model="stub",
+    )
+    policy_single = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=1,
+        max_turns=6,
+        turn0_brief_enabled=False,
+    )
+    llm_dup = PolicyAwareClient([double_finish, _tool_turn("finish", {"summary": "refined"})])
+    out_dup = _agent(
+        tmp_path / "dup",
+        llm_dup,
+        policy=policy_single,
+        limits=AgentLimits(max_turns=6),
+    ).run()
+    assert out_dup.status == "submitted"
+    assert out_dup.turns == 2
+    assert out_dup.refinement_turns_used == 1
+    tool_msgs = [str(m["content"]) for m in out_dup.messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 3
+    assert "post-pass refinement (1/1" in tool_msgs[0]
+    assert tool_msgs[1].lower().startswith("skipped:")
+    assert "submitted for Witness verification" in tool_msgs[2]
+
+    # 2. Strict post-pass turn bound: valid finish on turn 2 with refinement_turns=1 and
+    # max_turns=10 allows at most 1 subsequent refinement turn (turn 3), NOT 8 extra turns.
+    policy_bound = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=1,
+        max_turns=10,
+        turn0_brief_enabled=False,
+    )
+    llm_bound = PolicyAwareClient(
+        [
+            _tool_turn("write_file", {"path": "app.py", "content": "x = 2\n"}),  # turn 1
+            _tool_turn("finish", {"summary": "first pass"}),  # turn 2 -> bounced, deadline=turn 3
+            _tool_turn("bash", {"cmd": "echo refine"}),  # turn 3 -> sole refinement turn
+            _tool_turn("bash", {"cmd": "echo should_not_run"}),  # turn 4 -> MUST NOT RUN
+            _tool_turn("bash", {"cmd": "echo should_not_run_2"}),
+        ]
+    )
+    out_bound = _agent(
+        tmp_path / "bound",
+        llm_bound,
+        policy=policy_bound,
+        limits=AgentLimits(max_turns=10),
+    ).run()
+    assert out_bound.status == "submitted"
+    assert out_bound.turns == 3
+    assert len(llm_bound.seen_messages) == 3
+    assert out_bound.refinement_turns_used == 1
+    assert out_bound.attempt is not None
+
+    # 3. With refinement_turns=2 and first pass on turn 2, a bash on turn 3 and finish on turn 4
+    # must submit immediately on turn 4 without bouncing past the deadline.
+    policy_bound2 = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=2,
+        max_turns=10,
+        turn0_brief_enabled=False,
+    )
+    llm_bound2 = PolicyAwareClient(
+        [
+            _tool_turn("write_file", {"path": "app.py", "content": "x = 2\n"}),  # turn 1
+            _tool_turn("finish", {"summary": "first pass"}),  # turn 2 -> bounced, deadline=turn 4
+            _tool_turn("bash", {"cmd": "echo refine"}),  # turn 3
+            _tool_turn("finish", {"summary": "final"}),  # turn 4 -> at deadline, submits!
+            _tool_turn("bash", {"cmd": "echo should_not_run"}),
+        ]
+    )
+    out_bound2 = _agent(
+        tmp_path / "bound2",
+        llm_bound2,
+        policy=policy_bound2,
+        limits=AgentLimits(max_turns=10),
+    ).run()
+    assert out_bound2.status == "submitted"
+    assert out_bound2.turns == 4
+    assert len(llm_bound2.seen_messages) == 4
+    assert out_bound2.refinement_turns_used == 1
+
+
+def test_p2_3_tool_output_bytes_aligned_with_harness_policy_65536(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every schema-valid HarnessPolicy(tool_output_bytes=65536) applies cleanly at runtime."""
+    assert MAX_TOOL_OUTPUT_BYTES == 65_536
+    policy = HarnessPolicy(tool_output_bytes=65_536, turn0_brief_enabled=False)
+    limits = AgentLimits(harness_profile="v2", tool_output_bytes=policy.tool_output_bytes)
+    assert limits.tool_output_bytes == 65_536
+    clipped = truncate_head_tail("A" * 70_000, 65_536)
+    assert len(clipped.encode("utf-8")) <= 65_536
+    with pytest.raises(ValueError, match="tool output budget"):
+        AgentLimits(tool_output_bytes=65_537)
+
+    # Runs cleanly in LiveMicroVMAgent without rejection.
+    llm = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out = _agent(tmp_path / "run", llm, policy=policy, limits=limits).run()
+    assert out.status == "submitted"
+
+    # Fleet CLI preserves the full 65_536 byte cap without clamping to 64_000.
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
+    policy_path = tmp_path / "policy_65536.json"
+    save_harness_policy_atomic(policy_path, policy)
+    cfg = config_from_args(
+        build_parser().parse_args(_fleet_args(tmp_path, "--harness-policy", str(policy_path)))
+    )
+    assert cfg.limits.tool_output_bytes == 65_536
+
+
+def test_p2_4_open_to_open_escalation_preserves_provenance_and_quarantines_unverified(
+    tmp_path: Path,
+) -> None:
+    """Mixed verified open-weight turns keep open_weight_oss; any closed/unverified quarantines."""
+    esc_policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=2,
+        stall_patience=2,
+        max_turns=4,
+        turn0_brief_enabled=False,
+    )
+    open_primary_turn = replace(
+        _tool_turn("bash", {"cmd": "ls"}),
+        served_model="qwen3-coder",
+        provider_model="qwen/qwen3-coder",
+        rights_class="open_weight_oss",
+    )
+    open_escalated_turn = replace(
+        _tool_turn("finish", {"summary": "escalated open fix"}),
+        served_model="qwen3-235b",
+        provider_model="qwen/qwen3-235b",
+        rights_class="open_weight_oss",
+    )
+    out_open = _agent(
+        tmp_path / "open_to_open",
+        PolicyAwareClient([open_primary_turn], model_name="qwen/qwen3-coder"),
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4),
+        escalation_llm=PolicyAwareClient([open_escalated_turn], model_name="qwen/qwen3-235b"),
+    ).run()
+    assert out_open.status == "submitted"
+    assert out_open.escalated is True
+    assert out_open.provenance == {
+        "rights_class": "open_weight_oss",
+        "served_model": "qwen3-235b",
+        "provider_model": "qwen/qwen3-235b",
+        "served_models": "qwen3-coder,qwen3-235b",
+        "provider_models": "qwen/qwen3-coder,qwen/qwen3-235b",
+    }
+    assert out_open.attempt is not None
+    assert out_open.attempt.metadata["rights_class"] == "open_weight_oss"
+    assert out_open.attempt.metadata["served_models"] == "qwen3-coder,qwen3-235b"
+    assert out_open.attempt.metadata["provider_models"] == "qwen/qwen3-coder,qwen/qwen3-235b"
+    assert out_open.transcript_path is not None
+    transcript = json.loads(out_open.transcript_path.read_text(encoding="utf-8"))
+    assert transcript["rights_class"] == "open_weight_oss"
+    assert len(transcript["transcript"]["turn_provenance"]) == 2
+
+    # Open-to-unverified escalation still aborts and quarantines cleanly.
+    unverified_turn = replace(
+        _tool_turn("finish", {"summary": "unverified"}),
+        served_model="qwen3-235b",
+        provider_model="unknown",
+        rights_class="open_weight_oss",
+    )
+    out_unverified = _agent(
+        tmp_path / "open_to_unverified",
+        PolicyAwareClient([open_primary_turn], model_name="qwen/qwen3-coder"),
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=True),
+        escalation_llm=PolicyAwareClient([unverified_turn], model_name="qwen/qwen3-235b"),
+    ).run()
+    assert out_unverified.status == "llm_error"
+    assert out_unverified.attempt is None
+    assert out_unverified.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+    # Open-to-unknown model name also fails closed to quarantine.
+    unknown_model_turn = replace(
+        _tool_turn("finish", {"summary": "mystery"}),
+        served_model="mystery-custom-model",
+        provider_model="mystery-custom-model",
+        rights_class="open_weight_oss",
+    )
+    out_unknown = _agent(
+        tmp_path / "open_to_unknown",
+        PolicyAwareClient([open_primary_turn], model_name="qwen/qwen3-coder"),
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=True),
+        escalation_llm=PolicyAwareClient([unknown_model_turn], model_name="qwen/qwen3-235b"),
+    ).run()
+    assert out_unknown.status == "llm_error"
+    assert out_unknown.attempt is None
+    assert out_unknown.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+    # Direct provenance aggregation check across mixed turn_provenance variants.
+    open_a = {
+        "served_model": "qwen3-coder",
+        "provider_model": "qwen/qwen3-coder",
+        "rights_class": "open_weight_oss",
+    }
+    open_b = {
+        "served_model": "qwen3-235b",
+        "provider_model": "qwen/qwen3-235b",
+        "rights_class": "open_weight_oss",
+    }
+    for bad_turn in (
+        {
+            "served_model": "claude-opus-5-6",
+            "provider_model": "anthropic/claude-opus-5-6",
+            "rights_class": "closed_frontier_quarantined",
+        },
+        {
+            "served_model": "qwen3-235b",
+            "provider_model": "qwen/qwen3-235b",
+            "rights_class": "unverified_quarantined",
+        },
+        {"served_model": "other", "provider_model": "other", "rights_class": "open_weight_oss"},
+        {},
+    ):
+        mixed = LiveRunOutcome(
+            status="submitted",
+            turns=2,
+            cost_usd=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            turn_provenance=[open_a, bad_turn],
+        )
+        assert mixed.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+    clean_mixed = LiveRunOutcome(
+        status="submitted",
+        turns=2,
+        cost_usd=0.0,
+        prompt_tokens=0,
+        completion_tokens=0,
+        turn_provenance=[open_a, open_b],
+    )
+    assert clean_mixed.provenance["rights_class"] == "open_weight_oss"
+    assert clean_mixed.provenance["served_models"] == "qwen3-coder,qwen3-235b"
+    assert clean_mixed.provenance["provider_models"] == "qwen/qwen3-coder,qwen/qwen3-235b"

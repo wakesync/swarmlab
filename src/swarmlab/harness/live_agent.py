@@ -53,6 +53,7 @@ import secrets
 import shlex
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -135,7 +136,7 @@ from swarmlab.contracts.models import (
 from swarmlab.contracts.witness_output import observe_verifier_output, parse_stdout_metrics
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
-from swarmlab.harness._secret_guard import redact_secrets
+from swarmlab.harness._secret_guard import redact_secrets, refuse_symlinks_in_path
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
 from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.reasoning import parse_message, request_messages, safe_reasoning
@@ -147,7 +148,6 @@ from swarmlab.harness.reference_bench import (
 )
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
-from swarmlab.harness.turn0_brief import Turn0BriefConfig, build_turn0_brief, render_turn0_markdown
 
 __all__ = [
     "BOARD_TOOL_NAME",
@@ -255,7 +255,7 @@ MAX_BOARD_READS_PER_EPISODE = 8
 MAX_BOARD_READ_CHARS = 3500
 MAX_BOARD_READ_BYTES = 4096
 MIN_TOOL_OUTPUT_BYTES = 256
-MAX_TOOL_OUTPUT_BYTES = 64_000
+MAX_TOOL_OUTPUT_BYTES = 65_536
 MAX_POLICY_TEMPERATURE = 1.2
 MIN_TURN0_MAX_CHARS = 256
 MAX_TURN0_MAX_CHARS = 12_000
@@ -2034,6 +2034,24 @@ def escalation_rights_lane(model_name: str) -> Literal["open", "closed", "unknow
     if _ESCALATION_OPEN_RE.fullmatch(stem):
         return "open"
     return "unknown"
+
+
+def _is_verified_open_turn(turn: Mapping[str, str]) -> bool:
+    """True only when a turn's provenance proves a verified open-weight model."""
+    if turn.get("rights_class") != "open_weight_oss":
+        return False
+    served = turn.get("served_model", "")
+    provider = turn.get("provider_model", "")
+    if not served or not provider:
+        return False
+    for value in (served, provider):
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", value)
+            or value.lower().startswith("sk-")
+            or _CLOSED_MODEL.search(value) is not None
+        ):
+            return False
+    return escalation_rights_lane(served) == "open" and escalation_rights_lane(provider) == "open"
 
 
 def validate_escalation_rights_lane(primary_model: str, escalation_model: str) -> None:
@@ -5872,9 +5890,24 @@ class LiveRunOutcome:
         if not self.turn_provenance:
             return {}
         first = self.turn_provenance[0]
-        if any(turn != first for turn in self.turn_provenance):
-            return {"rights_class": _QUARANTINE}
-        return dict(first)
+        if all(turn == first for turn in self.turn_provenance):
+            return dict(first)
+        if all(_is_verified_open_turn(turn) for turn in self.turn_provenance):
+            last = self.turn_provenance[-1]
+            served_models = list(
+                dict.fromkeys(turn["served_model"] for turn in self.turn_provenance)
+            )
+            provider_models = list(
+                dict.fromkeys(turn["provider_model"] for turn in self.turn_provenance)
+            )
+            return {
+                "rights_class": "open_weight_oss",
+                "served_model": last["served_model"],
+                "provider_model": last["provider_model"],
+                "served_models": ",".join(served_models),
+                "provider_models": ",".join(provider_models),
+            }
+        return {"rights_class": _QUARANTINE}
 
     @property
     def verdict(self) -> Verdict | None:
@@ -6016,13 +6049,85 @@ _BOTTLENECK_SIGNAL_RE = re.compile(
 )
 
 
-def _is_local_working_tree(path: Path) -> bool:
-    if path.is_symlink() or not path.is_dir():
-        return False
-    # Bare git mirrors contain HEAD and objects/ without a .git directory.
-    return not (
-        (path / "HEAD").is_file() and (path / "objects").is_dir() and not (path / ".git").exists()
+def _list_pinned_tree_files(
+    repo_path: Path,
+    base_sha: str,
+    *,
+    editable_paths: tuple[str, ...],
+    frozen_paths: tuple[str, ...],
+    max_files: int = 160,
+    max_depth: int = 5,
+) -> tuple[tuple[str, ...], bool] | None:
+    """List files strictly from the pinned ``base_sha`` git tree; never walk the live checkout."""
+    if not _SHA_RE.fullmatch(base_sha):
+        return None
+    try:
+        refuse_symlinks_in_path(repo_path)
+    except ValueError:
+        return None
+    if not repo_path.is_dir():
+        return None
+    is_git_repo = (repo_path / ".git").exists() or (
+        (repo_path / "HEAD").is_file() and (repo_path / "objects").is_dir()
     )
+    if not is_git_repo:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "ls-tree", "-r", "-z", "--name-only", base_sha],
+            capture_output=True,
+            check=False,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CEILING_DIRECTORIES": str(repo_path.parent),
+            },
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout
+    truncated = False
+    max_raw_bytes = 4 * 1024 * 1024
+    if len(raw) > max_raw_bytes:
+        raw = raw[:max_raw_bytes]
+        cut = raw.rfind(b"\x00")
+        raw = raw[:cut] if cut >= 0 else b""
+        truncated = True
+    candidates: list[tuple[int, str]] = []
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        name = entry.decode("utf-8", "replace")
+        parts = name.split("/")
+        if name.startswith("/") or any(part in ("", ".", "..", ".git") for part in parts):
+            continue
+        depth = len(parts) - 1
+        if depth > max_depth:
+            truncated = True
+            continue
+        candidates.append((depth, name))
+    candidates.sort()
+    if len(candidates) > max_files:
+        truncated = True
+    files: list[str] = []
+    for _, name in candidates[:max_files]:
+        label = ""
+        if _matches_scope(name, frozen_paths):
+            label = "Frozen: "
+        elif (
+            len(name) <= 4094
+            and _SAFE_PATH_RE.fullmatch(name) is not None
+            and ".git" not in name.casefold().split("/")
+            and _matches_scope(name, editable_paths)
+        ):
+            label = "Editable: "
+        safe_name = sanitize_untrusted_hint(name, 180).replace("`", "'")
+        files.append(f"{label}`{safe_name}`")
+    return tuple(files), truncated
 
 
 def _truncate_chars(text: str, max_chars: int) -> str:
@@ -6209,6 +6314,9 @@ class LiveMicroVMAgent:
         self._on_seed_committed = on_seed_committed
         self._niche_update = niche_update
         self._futility_stop = futility_stop
+        self._saved_refined_diff: DiffResult | None = None
+        self._saved_refined_reason: str | None = None
+        self._refinement_deadline_turn: int | None = None
 
     @property
     def budget(self) -> BudgetMeter:
@@ -6423,8 +6531,13 @@ class LiveMicroVMAgent:
         active_llm = self._llm
         affinity = session_affinity_key(self._problem.problem_id, session.session_id)
         complete = _make_turn_complete(active_llm, affinity=affinity, harness_policy=harness_policy)
+        self.pending_submission = None
+        self._saved_refined_diff = None
+        self._saved_refined_reason = None
+        self._refinement_deadline_turn = None
         diff: DiffResult | None = None
         finished = False
+        rights_lane_aborted = False
         turns_without_edit = 0
         has_clean_edit = False
         stall_streak = 0
@@ -6452,6 +6565,11 @@ class LiveMicroVMAgent:
                 ResourceMeter(10**9, int(self._budget.cap_usd * 1e6), 86400) if limits.v2 else None
             )
             for turn in range(limits.max_turns):
+                if (
+                    self._refinement_deadline_turn is not None
+                    and turn > self._refinement_deadline_turn
+                ):
+                    break
                 outcome.turns = turn + 1
                 if (
                     harness_policy is not None
@@ -6543,11 +6661,17 @@ class LiveMicroVMAgent:
                 )
                 if not escalated and turn_prov.get("rights_class") == "open_weight_oss":
                     primary_open_weight_observed = True
-                if (
-                    escalated
-                    and primary_open_weight_observed
-                    and turn_prov.get("rights_class") != "open_weight_oss"
+                if escalated and (
+                    (primary_open_weight_observed and not _is_verified_open_turn(turn_prov))
+                    or (
+                        bool(turn_prov)
+                        and escalation_rights_lane(self._llm.model_info.model_name) == "open"
+                        and not _is_verified_open_turn(turn_prov)
+                    )
                 ):
+                    rights_lane_aborted = True
+                    self._saved_refined_diff = None
+                    self._saved_refined_reason = None
                     outcome.status = "llm_error"
                     outcome.error = "escalation model crossed data rights lane"
                     break
@@ -6639,10 +6763,15 @@ class LiveMicroVMAgent:
                             or stall_streak >= harness_policy.stall_patience
                         )
                     )
+                    effective_last_turn = (
+                        self._refinement_deadline_turn
+                        if self._refinement_deadline_turn is not None
+                        else limits.max_turns - 1
+                    )
                     if (
                         stall_streak >= harness_policy.stall_patience
                         and stall_streak % harness_policy.stall_patience == 0
-                        and turn + 1 < limits.max_turns
+                        and turn < effective_last_turn
                     ):
                         if not turn_failed:
                             failed_or_stalled_turns += 1
@@ -6659,10 +6788,11 @@ class LiveMicroVMAgent:
                                 }
                             )
                             outcome.stall_nudges += 1
-            try:
-                diff = self._worker.diff(session.session_id)
-            except WorkerError as exc:
-                outcome.status, outcome.error = "worker_error", str(exc)
+            if not rights_lane_aborted:
+                try:
+                    diff = self._worker.diff(session.session_id)
+                except WorkerError as exc:
+                    outcome.status, outcome.error = "worker_error", str(exc)
         except WorkerError as exc:
             outcome.status, outcome.error = "worker_error", str(exc)
         finally:
@@ -6676,6 +6806,38 @@ class LiveMicroVMAgent:
                 self._worker.delete_session(session.session_id)
             self._emit("vm.session", {"phase": "deleted", "node": session.node})
 
+        saved_diff = self._saved_refined_diff
+        saved_reason = self._saved_refined_reason
+        self._saved_refined_diff = None
+        self._saved_refined_reason = None
+        self._refinement_deadline_turn = None
+
+        if rights_lane_aborted:
+            return outcome
+
+        if saved_diff is not None:
+            use_saved = (
+                diff is None
+                or outcome.status in ("worker_error", "llm_error", "budget_exhausted")
+                or diff.base_sha != self._problem.base_sha
+                or not diff.diff.strip()
+                or bool(seed and diff.diff == seed)
+                or find_sensitive_content(diff.diff, self._sensitive_values) is not None
+            )
+            if not use_saved and diff is not None:
+                try:
+                    use_saved = not self._gate.inspect(self._problem, diff.diff).ok
+                except (ReplayDeferred, CancelledError):
+                    raise
+                except Exception:
+                    use_saved = True
+            if use_saved:
+                diff = saved_diff
+                if not outcome.submitted_reason and saved_reason:
+                    outcome.submitted_reason = saved_reason
+                outcome.status = "submitted"
+                outcome.error = None
+
         if diff is None or outcome.status == "worker_error":
             return outcome
         if seed and diff.diff == seed:
@@ -6687,7 +6849,7 @@ class LiveMicroVMAgent:
             return outcome
         if outcome.status in ("budget_exhausted", "llm_error") and not limits.submit_on_exhaustion:
             return outcome
-        if finished or outcome.referee_stopped:
+        if finished or outcome.referee_stopped or saved_diff is not None:
             outcome.status = "submitted"
 
         def submit() -> None:
@@ -6820,22 +6982,6 @@ class LiveMicroVMAgent:
 
     def _build_live_turn0_brief(self, hint: FrontierHint | None, *, max_chars: int) -> str:
         """Build a bounded, secret-scrubbed Turn-0 brief for live microVM rollouts."""
-        if self._source.repo_path:
-            workspace = Path(self._source.repo_path)
-            if _is_local_working_tree(workspace):
-                with contextlib.suppress(ValueError, OSError):
-                    brief = render_turn0_markdown(
-                        build_turn0_brief(
-                            Turn0BriefConfig(
-                                workspace=workspace,
-                                editable_paths=self._problem.allowed_paths,
-                                frozen_paths=self._problem.frozen_paths,
-                                max_chars=max_chars,
-                            )
-                        )
-                    )
-                    return self._scrub_turn0_brief(brief, max_chars)
-
         effective_baseline = self._effective_baseline_metric()
         baseline_display = effective_baseline if effective_baseline is not None else "unmeasured"
         lines = [
@@ -6858,6 +7004,20 @@ class LiveMicroVMAgent:
                 lines.append(format_host_telemetry_brief(hint.best_host_telemetry, label="Best"))
         if self._limits.profile_summary:
             lines.append("Profile: " + sanitize_untrusted_hint(self._limits.profile_summary, 600))
+        if self._source.repo_path:
+            tree = _list_pinned_tree_files(
+                Path(self._source.repo_path),
+                self._problem.base_sha,
+                editable_paths=self._problem.allowed_paths,
+                frozen_paths=self._problem.frozen_paths,
+            )
+            if tree is not None:
+                files, truncated = tree
+                if truncated:
+                    lines.append("Workspace listing truncated.")
+                if files:
+                    lines.append("### Workspace")
+                    lines.extend(f"- {item}" for item in files)
         return self._scrub_turn0_brief("\n".join(lines), max_chars)
 
     def _shape_tool_feedback(
@@ -6976,6 +7136,10 @@ class LiveMicroVMAgent:
             or policy.refinement_turns <= 0
             or outcome.refinement_turns_used >= policy.refinement_turns
             or turn + 1 >= self._limits.max_turns
+            or (
+                self._refinement_deadline_turn is not None
+                and turn >= self._refinement_deadline_turn
+            )
         ):
             return result, False
         if self._budget.overrun_usd > 0.0 or (
@@ -6990,6 +7154,8 @@ class LiveMicroVMAgent:
                 return result, False
             if not diff.diff.strip() or diff.diff == self._seed_patch:
                 return result, False
+            if find_sensitive_content(diff.diff, self._sensitive_values) is not None:
+                return result, False
             decision = self._gate.inspect(self._problem, diff.diff)
             if not decision.ok:
                 return result, False
@@ -6997,9 +7163,17 @@ class LiveMicroVMAgent:
             raise
         except Exception:
             return result, False
+        self._saved_refined_diff = diff
+        self._saved_refined_reason = result.summary
+        if self._refinement_deadline_turn is None:
+            self._refinement_deadline_turn = min(
+                self._limits.max_turns - 1, turn + policy.refinement_turns
+            )
         outcome.refinement_turns_used += 1
-        remaining_refinements = policy.refinement_turns - outcome.refinement_turns_used
-        remaining_turns = self._limits.max_turns - (turn + 1)
+        remaining_turns = max(0, self._refinement_deadline_turn - turn)
+        remaining_refinements = min(
+            policy.refinement_turns - outcome.refinement_turns_used, remaining_turns
+        )
         return (
             ToolResult(
                 result.name,
@@ -7090,10 +7264,23 @@ class LiveMicroVMAgent:
         edited = False
         turn_failed = False
         refined = False
+        finish_bounced = False
         observations: list[str] = []
         for index, call in enumerate(calls):
             call_id = f"t{turn}-{index}-{_SAFE_ID_RE.sub('-', call.call_id)[:64]}"
-            if call.name == BOARD_TOOL_NAME:
+            skipped_finish = False
+            if finish_bounced and call.name == "finish":
+                skipped_finish = True
+                result = ToolResult(
+                    "finish",
+                    True,
+                    "skipped: finish was already bounced in this turn; complete refinement "
+                    "before calling finish again.",
+                    0,
+                    0,
+                    finished=False,
+                )
+            elif call.name == BOARD_TOOL_NAME:
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )
@@ -7124,14 +7311,18 @@ class LiveMicroVMAgent:
                 result = toolbox.execute(call.name, call.arguments, call_id=call_id, turn=turn)
                 if result.finished:
                     result = self._precheck_finish(result, toolbox.session_id, outcome, turn)
+                    if not result.finished:
+                        finish_bounced = True
                 if result.finished:
                     result, did_refine = self._maybe_refine_finish(
                         result, toolbox.session_id, outcome, turn
                     )
                     if did_refine:
                         refined = True
+                        finish_bounced = True
             if (
-                self._harness_policy is not None
+                not skipped_finish
+                and self._harness_policy is not None
                 and self._harness_policy.feedback_style != "raw"
                 and call.name != BOARD_TOOL_NAME
             ):
