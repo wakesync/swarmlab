@@ -29,6 +29,7 @@ from swarmlab.adapters.flashprove import (
     verify_problem_lock,
 )
 from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
+from swarmlab.adapters.yukon_proximity_prize import verify_yukon_proximity_prize_pack
 from swarmlab.contracts import ProblemSpec
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -200,6 +201,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "yukon-proximity-prize": verify_yukon_proximity_prize_pack,
         "yukon-commit-golf": lambda pdir, lpath: _verify_yukon_commit_golf_pack(
             pdir, lpath, problems_root=problems_root
         ),
@@ -215,6 +217,7 @@ PINNED_PACK_NAMES: tuple[str, ...] = (
     "oss-ticket-pack-v1",
     "yukon-commit-golf",
     "yukon-consensus-fast",
+    "yukon-proximity-prize",
     *FP2_PACKS,
 )
 
