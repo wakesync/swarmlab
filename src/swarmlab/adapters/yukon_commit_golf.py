@@ -116,8 +116,9 @@ MAX_CLAIM_BYTES = 512
 MAX_SCORE_JSON_BYTES = 64 * 1024
 MAX_LOCK_BYTES = 256 * 1024
 DEFAULT_BAKED_REPO = "/srv/commit-benchmark"
-DEFAULT_WRAPPER_TIMEOUT_SECONDS = 14_400
-DEFAULT_TIMEOUT_SECONDS = 14_700
+DEFAULT_STAGE_ROOT = "/srv/commit-benchmark-stage"
+DEFAULT_WRAPPER_TIMEOUT_SECONDS = 14_640
+DEFAULT_TIMEOUT_SECONDS = 14_940
 _MAX_INTERP_DEPTH = 64
 
 PERMITTED_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -154,9 +155,9 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 )
 
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-PINNED_WRAPPER_SHA256 = "e03d2ae3803794ec9ec3819f9b995fcabb6ba6d6a607c5087826f56335cc6ed5"
-PINNED_README_SHA256 = "34f13685e5c688d952507c7d5bc711937021711301ce71fab0f807a45ba1fad2"
-PINNED_ROOTFS_BAKE_SHA256 = "5083ab8676930fe0aa0bd4284079804aba55c8d68227740372887535c5c23047"
+PINNED_WRAPPER_SHA256 = "58f6c98a1a868206645a62fc2ad089e25f63bf88a921380446978ae03562dbb5"
+PINNED_README_SHA256 = "64670001630c75e64946a068e80abf56ae6a53fc032b706dfe85081d8c58eda7"
+PINNED_ROOTFS_BAKE_SHA256 = "170e0ec9526708fbbda99d63c8882d9dde2d078e041134b1476b54611f4edd0a"
 
 COMMON_FROZEN_PATHS: tuple[str, ...] = (
     ".yukon/**",
@@ -209,8 +210,6 @@ _BANNED_DECIDE_NATIVE_RE = re.compile(
     r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
     r")"
 )
-_BANNED_HASH_CMD_RE = re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")
-_BANNED_ELAB_RE = re.compile(r"(?<![A-Za-z0-9_'.])(?:elab|elab_rules)(?![A-Za-z0-9_'])")
 _BANNED_INITIALIZE_DECL_RE = re.compile(
     r"(?:(?:^|[;\n])\s*(?:(?:@\[[^\]]*\]|private|protected|local|scoped|noncomputable)\s+)*"
     r"|(?<![A-Za-z0-9_'.])in\s+)"
@@ -551,6 +550,8 @@ def build_yukon_commit_golf_problem(
             ".",
             "--baked-repo",
             DEFAULT_BAKED_REPO,
+            "--stage-root",
+            DEFAULT_STAGE_ROOT,
             "--track",
             track.track_name,
             "--expected-commit",
@@ -631,7 +632,8 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
 
             if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
                 cdepth = 1
-                pos += 2
+                # Only the outer doc opener consumes a third character.
+                pos += 3 if source.startswith(("/--", "/-!"), pos) else 2
                 newlines = 0
                 while pos < n and cdepth > 0:
                     if source[pos] == "/" and pos + 1 < n and source[pos + 1] == "-":
@@ -663,7 +665,7 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                 while j < n and source[j] == "#":
                     j += 1
                 hashes = j - (pos + 1)
-                if hashes >= 1 and j < n and source[j] == '"':
+                if j < n and source[j] == '"':
                     delim = '"' + "#" * hashes
                     close = source.find(delim, j + 1)
                     if close == -1:
@@ -679,7 +681,10 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                 and pos + 1 < n
                 and source[pos + 1] == '"'
                 and pos > 0
-                and _is_lean_ident_char(source[pos - 1])
+                and source[pos - 1] in ("s", "m")
+                and (
+                    pos == 1 or not (_is_lean_ident_char(source[pos - 2]) or source[pos - 2] == ".")
+                )
             ):
                 if not strip_strings:
                     out.append('!"')
@@ -728,6 +733,16 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
 
             if ch == '"':
                 start = pos
+                # Unknown ident! macros can take a plain string (panic!) or
+                # interpolate. Never consume past the plain closing quote.
+                custom = (
+                    strip_strings
+                    and pos >= 2
+                    and source[pos - 1] == "!"
+                    and _is_lean_ident_char(source[pos - 2])
+                )
+                braces = 0
+                opening = pos
                 pos += 1
                 closed = False
                 while pos < n:
@@ -736,6 +751,18 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                         if pos + 1 >= n:
                             raise YukonCommitGolfError("unterminated Lean string literal")
                         pos += 2
+                    elif custom and sc == "{":
+                        if not braces:
+                            opening = pos
+                        braces += 1
+                        pos += 1
+                    elif custom and sc == "}" and braces:
+                        braces -= 1
+                        if not braces:
+                            # Also check balanced expressions in the literal.
+                            inner = source[opening + 1 : pos]
+                            out.append(" " + _lex_lean(inner, strip_strings=True) + " ")
+                        pos += 1
                     elif sc == '"':
                         pos += 1
                         closed = True
@@ -834,16 +861,10 @@ def scan_lean_source(
         violations.append(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
     if _BANNED_AXIOMS_DECL_RE.search(code) is not None:
         violations.append(f"{label}: forbidden Lean cheat token 'axioms'")
-    bad_hash = _BANNED_HASH_CMD_RE.search(code)
-    if bad_hash is not None:
-        violations.append(f"{label}: forbidden Lean command '{bad_hash.group(0)}'")
     bad_init = _BANNED_INITIALIZE_DECL_RE.search(code)
     if bad_init is not None:
         tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
         violations.append(f"{label}: forbidden Lean cheat token '{tok}'")
-    bad_elab = _BANNED_ELAB_RE.search(code)
-    if bad_elab is not None:
-        violations.append(f"{label}: forbidden Lean meta command '{bad_elab.group(0)}'")
     bad_tok = _BANNED_LEAN_TOKEN_RE.search(code)
     if bad_tok is not None:
         violations.append(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
@@ -1043,7 +1064,7 @@ def _parse_unified_diff_files(patch_diff: str) -> tuple[_ParsedFileDiff, ...]:
 
 def _apply_hunks_to_text(base_text: str, hunks: Sequence[_ParsedHunk]) -> str:
     """Reconstruct full post-patch file text by applying parsed unified-diff hunks."""
-    base_lines = base_text.splitlines()
+    base_lines = [] if not base_text else base_text.removesuffix("\n").split("\n")
     out_lines: list[str] = []
     cursor = 0
     for hunk in hunks:

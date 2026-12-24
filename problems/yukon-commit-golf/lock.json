@@ -1,25 +1,25 @@
 {
-  "default_spec_sha256": "a63c027e495edd9ab49975bd381c9a772fd6215a421e685db9d9cb7780d58380",
+  "default_spec_sha256": "5d92fe8f5b7690fe931d86365c608b1037ca1e24ee016d7b835f302c79fe0ec4",
   "default_track": "commit-golf-64-32-pareto",
   "file_sha256": {
-    "README.md": "34f13685e5c688d952507c7d5bc711937021711301ce71fab0f807a45ba1fad2",
-    "ROOTFS_BAKE.md": "5083ab8676930fe0aa0bd4284079804aba55c8d68227740372887535c5c23047",
-    "manifest.json": "bf53af94825d5ad824888de41c4d6f1c85aa8710a9b2048b2b12c37bf45ef6fc",
-    "verify_wrapper.py": "e03d2ae3803794ec9ec3819f9b995fcabb6ba6d6a607c5087826f56335cc6ed5"
+    "README.md": "64670001630c75e64946a068e80abf56ae6a53fc032b706dfe85081d8c58eda7",
+    "ROOTFS_BAKE.md": "170e0ec9526708fbbda99d63c8882d9dde2d078e041134b1476b54611f4edd0a",
+    "manifest.json": "777be034a368cc6a17ae4d7a120e22da9794013daa19d10e02bc627f5a365097",
+    "verify_wrapper.py": "58f6c98a1a868206645a62fc2ad089e25f63bf88a921380446978ae03562dbb5"
   },
   "kind": "swarmlab.yukon_commit_golf_lock.v1",
   "lean_toolchain": "leanprover/lean4:v4.35.0",
-  "manifest_sha256": "da0cca037559eeea168315fb3002e596d64cf1a84607d2ac816b4defd3cc41ba",
+  "manifest_sha256": "e4e6f6eddd660cb91c0dad5c1df3e15e14bcbae95b588a0f56d888eaf644fd51",
   "pack_id": "yukon-commit-golf",
   "pack_version": 1,
   "pinned_base_sha": "2cd59c35e476e9280d63cc929d7e83a7658b3592",
   "track_spec_digests": {
-    "commit-golf-64-32-pareto": "a63c027e495edd9ab49975bd381c9a772fd6215a421e685db9d9cb7780d58380",
-    "commit-golf-64-32-product": "0e3db59e59ab67d0a5c092fee844ba91aabadf267304c7df5358e0d9d7710bde",
-    "commit-golf-96-32-pareto": "18fbcddcedd5052c4483709907930b11c94d077a724c25cbdeb90ef998fb94da",
-    "commit-golf-96-32-product": "a20197ced272189e73986399a68b24fdcc25b5f5c8cde2a1cbfad8a24f929696",
-    "pareto": "258256b1f17d7a150d2c51ce1559c64753511252659978e2923289b2f0e247f9",
-    "product": "e39f4866a6ceb84fdd5c3d0b66b24c7b4abc5993e3107eb6ae9a650bf29efa73"
+    "commit-golf-64-32-pareto": "5d92fe8f5b7690fe931d86365c608b1037ca1e24ee016d7b835f302c79fe0ec4",
+    "commit-golf-64-32-product": "fce3ffe435b2ea8519cf24429feec6a144ab4c4f7e955481acfd91df4f519d53",
+    "commit-golf-96-32-pareto": "335e7905fe1bae94d5b316122eba3d2920b810f555ec4bb5df63fbd4a48a8482",
+    "commit-golf-96-32-product": "cc26e1da46a90ea7ae250d55af88e167040bf7e0ba521273e7b2ae874d276ff1",
+    "pareto": "afc0c4cf9b3c654583b9466502b510f825b0eed71b03b6beb530fc73653e3600",
+    "product": "d0f029b97b055eddca65ffd3add0abe6cc5c7276d2584fa0010020c24b7ed78f"
   },
   "upstream_challenge": "eigenlabs/commit-golf",
   "upstream_repo_url": "https://github.com/Layr-Labs/commit.golf"

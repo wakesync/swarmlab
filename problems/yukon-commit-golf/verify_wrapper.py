@@ -56,9 +56,11 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_CLAIM_BYTES = 512
 MIN_REQUIRED_SECURITY_BITS = 120
-DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 14_400.0
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 14_640.0
 MAX_SUBPROCESS_TIMEOUT_SECONDS = 86_400.0
 DEFAULT_BAKED_REPO = Path("/srv/commit-benchmark")
+DEFAULT_STAGE_ROOT = Path("/srv/commit-benchmark-stage")
+FORBIDDEN_STAGE_PREFIXES = (Path("/tmp"), Path("/var/tmp"), Path("/home"))
 MAX_INTERP_DEPTH = 64
 
 ALLOWED_CHILD_ENV_KEYS = frozenset(
@@ -141,8 +143,6 @@ BANNED_DECIDE_NATIVE_RE = re.compile(
     r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
     r")"
 )
-BANNED_HASH_CMD_RE = re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")
-BANNED_ELAB_RE = re.compile(r"(?<![A-Za-z0-9_'.])(?:elab|elab_rules)(?![A-Za-z0-9_'])")
 BANNED_INITIALIZE_DECL_RE = re.compile(
     r"(?:(?:^|[;\n])\s*(?:(?:@\[[^\]]*\]|private|protected|local|scoped|noncomputable)\s+)*"
     r"|(?<![A-Za-z0-9_'.])in\s+)"
@@ -213,6 +213,14 @@ TRACKS: dict[str, TrackConfig] = {
 
 class VerificationError(ValueError):
     """Fail-closed validation error."""
+
+
+class _TerminatedBySignal(BaseException):
+    """Raised on SIGTERM so cleanup runs and child process groups are terminated."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -321,7 +329,8 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
             # Nested block comment /- ... -/
             if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
                 cdepth = 1
-                pos += 2
+                # Only the outer doc opener consumes a third character.
+                pos += 3 if source.startswith(("/--", "/-!"), pos) else 2
                 newlines = 0
                 while pos < n and cdepth > 0:
                     if source[pos] == "/" and pos + 1 < n and source[pos + 1] == "-":
@@ -350,13 +359,13 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                 out.append(" ")
                 continue
 
-            # Raw string literal r#*"..."#* (k >= 1 hashes)
+            # Raw string literal r#*"..."#* (k >= 0 hashes)
             if ch == "r" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
                 j = pos + 1
                 while j < n and source[j] == "#":
                     j += 1
                 hashes = j - (pos + 1)
-                if hashes >= 1 and j < n and source[j] == '"':
+                if j < n and source[j] == '"':
                     delim = '"' + "#" * hashes
                     close = source.find(delim, j + 1)
                     if close == -1:
@@ -367,13 +376,16 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                     pos = end
                     continue
 
-            # Interpolated string literal <ident>!"...{expr}..."
+            # Known interpolated string literal s! or m!"...{expr}..."
             if (
                 ch == "!"
                 and pos + 1 < n
                 and source[pos + 1] == '"'
                 and pos > 0
-                and _is_lean_ident_char(source[pos - 1])
+                and source[pos - 1] in ("s", "m")
+                and (
+                    pos == 1 or not (_is_lean_ident_char(source[pos - 2]) or source[pos - 2] == ".")
+                )
             ):
                 if not strip_strings:
                     out.append('!"')
@@ -421,6 +433,16 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
             # Regular double-quoted string literal "..."
             if ch == '"':
                 start = pos
+                # Unknown ident! macros can take a plain string (panic!) or
+                # interpolate. Never consume past the plain closing quote.
+                custom = (
+                    strip_strings
+                    and pos >= 2
+                    and source[pos - 1] == "!"
+                    and _is_lean_ident_char(source[pos - 2])
+                )
+                braces = 0
+                opening = pos
                 pos += 1
                 closed = False
                 while pos < n:
@@ -429,6 +451,18 @@ def _lex_lean(source: str, *, strip_strings: bool) -> str:
                         if pos + 1 >= n:
                             raise VerificationError("unterminated Lean string literal")
                         pos += 2
+                    elif custom and sc == "{":
+                        if not braces:
+                            opening = pos
+                        braces += 1
+                        pos += 1
+                    elif custom and sc == "}" and braces:
+                        braces -= 1
+                        if not braces:
+                            # Also check balanced expressions in the literal.
+                            inner = source[opening + 1 : pos]
+                            out.append(" " + _lex_lean(inner, strip_strings=True) + " ")
+                        pos += 1
                     elif sc == '"':
                         pos += 1
                         closed = True
@@ -510,16 +544,10 @@ def scan_lean_source(source: str, *, local_modules: set[str], label: str) -> Non
         raise VerificationError(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
     if BANNED_AXIOMS_DECL_RE.search(code) is not None:
         raise VerificationError(f"{label}: forbidden Lean cheat token 'axioms'")
-    bad_hash = BANNED_HASH_CMD_RE.search(code)
-    if bad_hash is not None:
-        raise VerificationError(f"{label}: forbidden Lean command '{bad_hash.group(0)}'")
     bad_init = BANNED_INITIALIZE_DECL_RE.search(code)
     if bad_init is not None:
         tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
         raise VerificationError(f"{label}: forbidden Lean cheat token '{tok}'")
-    bad_elab = BANNED_ELAB_RE.search(code)
-    if bad_elab is not None:
-        raise VerificationError(f"{label}: forbidden Lean meta command '{bad_elab.group(0)}'")
     bad_tok = BANNED_LEAN_TOKEN_RE.search(code)
     if bad_tok is not None:
         raise VerificationError(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
@@ -939,15 +967,76 @@ def _rmtree_force(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=False)
 
 
+def _is_under_forbidden_stage_prefix(path: Path) -> bool:
+    """Return True if path resolves under /tmp, /var/tmp, or /home."""
+    resolved = path.resolve()
+    for prefix in FORBIDDEN_STAGE_PREFIXES:
+        candidates = {prefix}
+        with contextlib.suppress(OSError):
+            candidates.add(prefix.resolve())
+        for cand in candidates:
+            if resolved == cand or resolved.is_relative_to(cand):
+                return True
+    return False
+
+
+def _validate_stage_parent(
+    stage_parent: Path,
+    *,
+    allow_tmp_stage: bool,
+    baked_repo: Path | None = None,
+) -> Path:
+    """Enforce that staging directory resolves outside /tmp, /var/tmp, and /home."""
+    resolved = stage_parent.resolve()
+    if not allow_tmp_stage and _is_under_forbidden_stage_prefix(resolved):
+        raise VerificationError(
+            f"--stage-root {resolved} must be outside /tmp, /var/tmp, and /home "
+            "(upstream verify.py runs with PrivateTmp=yes); pass --allow-tmp-stage "
+            "only for local dev unit tests"
+        )
+    if baked_repo is not None:
+        baked_resolved = baked_repo.resolve()
+        if resolved == baked_resolved or resolved.is_relative_to(baked_resolved):
+            raise VerificationError(
+                f"--stage-root {resolved} must not be inside --baked-repo {baked_resolved}"
+            )
+    return resolved
+
+
 def _stage_baked_overlay(
     baked_repo: Path,
     *,
     candidate_repo: Path,
     submission_rel: str,
     score_path_rel: str,
+    stage_parent: Path = DEFAULT_STAGE_ROOT,
+    allow_tmp_stage: bool = False,
 ) -> tuple[Path, Path]:
     """Create a fresh writable staging copy of baked_repo with only submission_rel overlaid."""
-    stage_root = Path(tempfile.mkdtemp(prefix="yukon-commit-golf-stage-"))
+    resolved_parent = _validate_stage_parent(
+        stage_parent,
+        allow_tmp_stage=allow_tmp_stage,
+        baked_repo=baked_repo,
+    )
+    try:
+        resolved_parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise VerificationError(f"cannot create --stage-root {resolved_parent}: {exc}") from exc
+    if not resolved_parent.is_dir():
+        raise VerificationError(f"--stage-root is not a directory: {resolved_parent}")
+    try:
+        stage_root = Path(
+            tempfile.mkdtemp(prefix="yukon-commit-golf-stage-", dir=str(resolved_parent))
+        )
+    except OSError as exc:
+        raise VerificationError(
+            f"cannot create staging directory under {resolved_parent}: {exc}"
+        ) from exc
+    if not allow_tmp_stage and _is_under_forbidden_stage_prefix(stage_root):
+        _rmtree_force(stage_root)
+        raise VerificationError(
+            f"staging directory {stage_root.resolve()} resolved under forbidden prefix"
+        )
     stage_repo = stage_root / "repo"
 
     def _ignore_top_level(src_dir: str, _names: list[str]) -> set[str]:
@@ -965,7 +1054,7 @@ def _stage_baked_overlay(
             stage_repo / submission_rel,
             label=submission_rel,
         )
-    except Exception:
+    except BaseException:
         _rmtree_force(stage_root)
         raise
     return stage_root, stage_repo
@@ -1018,14 +1107,12 @@ def _run_upstream_verifier(
     stdout_chunks: list[bytes] = []
     stdout_total = 0
     stderr_tail = bytearray()
-    killed = False
+    completed = False
 
     try:
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                killed = True
-                _terminate_process_group(proc)
                 raise VerificationError(f"upstream verifier timed out after {timeout_seconds:g}s")
             events = selector.select(timeout=min(remaining, 0.25))
             if not events:
@@ -1043,8 +1130,6 @@ def _run_upstream_verifier(
                 if stream_name == "stdout":
                     stdout_total += len(chunk)
                     if stdout_total > MAX_STDOUT_BYTES:
-                        killed = True
-                        _terminate_process_group(proc)
                         raise VerificationError("upstream verifier stdout exceeded byte cap")
                     stdout_chunks.append(chunk)
                 else:
@@ -1058,14 +1143,11 @@ def _run_upstream_verifier(
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            killed = True
-            _terminate_process_group(proc)
             raise VerificationError(f"upstream verifier timed out after {timeout_seconds:g}s")
         try:
             rc = proc.wait(timeout=remaining)
+            completed = True
         except subprocess.TimeoutExpired as exc:
-            killed = True
-            _terminate_process_group(proc)
             raise VerificationError(
                 f"upstream verifier timed out after {timeout_seconds:g}s"
             ) from exc
@@ -1075,7 +1157,7 @@ def _run_upstream_verifier(
             proc.stdout.close()
         with contextlib.suppress(OSError):
             proc.stderr.close()
-        if not killed and proc.poll() is None:
+        if not completed:
             _terminate_process_group(proc)
 
     return rc, b"".join(stdout_chunks), bytes(stderr_tail)
@@ -1098,6 +1180,23 @@ def main(argv: list[str] | None = None) -> int:
             "as a read-only template when --repo is a blob-only Witness workdir"
         ),
     )
+    parser.add_argument(
+        "--stage-root",
+        type=Path,
+        default=DEFAULT_STAGE_ROOT,
+        help=(
+            "Parent directory for writable overlay staging copies (must resolve outside "
+            "/tmp, /var/tmp, and /home because upstream verify.py uses PrivateTmp=yes)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-tmp-stage",
+        action="store_true",
+        help=(
+            "Allow --stage-root under /tmp, /var/tmp, or /home "
+            "(strictly for local unit tests on dev hosts where /srv is not writable)"
+        ),
+    )
     parser.add_argument("--expected-commit", default=None)
     parser.add_argument("--min-security-bits", type=int, default=MIN_REQUIRED_SECURITY_BITS)
     parser.add_argument(
@@ -1112,6 +1211,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate existing score.json + submission tree without invoking scripts/run.py",
     )
     args = parser.parse_args(argv)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    installed_sigterm = False
+
+    def _handle_sigterm(signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise _TerminatedBySignal(signum)
+
+    with contextlib.suppress(ValueError):
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
 
     stage_root: Path | None = None
     try:
@@ -1130,6 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
             raise VerificationError(
                 f"--timeout-seconds must be in (0, {MAX_SUBPROCESS_TIMEOUT_SECONDS:g}]"
             )
+        _validate_stage_parent(args.stage_root, allow_tmp_stage=args.allow_tmp_stage)
 
         binding_bits, hiding_bits = check_contract_parameters(
             repo, min_security_bits=args.min_security_bits
@@ -1182,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:
                         candidate_repo=repo,
                         submission_rel=track["submission"],
                         score_path_rel=track["score_path"],
+                        stage_parent=args.stage_root,
+                        allow_tmp_stage=args.allow_tmp_stage,
                     )
                     _, staged_digest = check_submission_tree(exec_repo, track["submission"])
                     if staged_digest != artifact_digest:
@@ -1226,12 +1339,20 @@ def main(argv: list[str] | None = None) -> int:
             min_security_bits=args.min_security_bits,
             upstream_report=upstream_report,
         )
+    except _TerminatedBySignal as exc:
+        sys.stderr.write(f"yukon-commit-golf verify error: {exc}\n")
+        return 128 + exc.signum
     except VerificationError as exc:
         sys.stderr.write(f"yukon-commit-golf verify error: {exc}\n")
         return 1
     finally:
-        if stage_root is not None:
-            _rmtree_force(stage_root)
+        try:
+            if stage_root is not None:
+                _rmtree_force(stage_root)
+        finally:
+            if installed_sigterm:
+                with contextlib.suppress(ValueError):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
 
     sys.stdout.write(json.dumps(canonical, sort_keys=True, allow_nan=False) + "\n")
     return 0

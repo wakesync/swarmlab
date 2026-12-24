@@ -22,10 +22,10 @@ This checklist builds a deterministic, network-disabled read-only ext4 rootfs im
 ## 2. Offline Bake Steps (Run on Builder Host with Controlled Egress)
 
 1. Provision base Ubuntu 26.04 rootfs with `git`, `curl`, `ca-certificates`, `python3` (>= 3.12), `gcc`, `make`, `zstd`, `systemd` (>= 257), and Go (>= 1.24, removable after building `landrun`).
-2. Create the unprivileged judge user under `/srv/golf`:
+2. Create the unprivileged judge user under `/srv/golf` and the writable overlay staging parent `/srv/commit-benchmark-stage` (must be outside `/tmp`, `/var/tmp`, and `/home` because upstream `verifier/verify.py` enforces `PrivateTmp=yes` and `ProtectSystem=strict`, and needs enough free disk space for a full staging copy of `/srv/commit-benchmark` including `.lake`):
    ```bash
    useradd --create-home --home-dir /srv/golf --shell /bin/bash golf
-   install -d -o golf -g golf /srv/commit-benchmark
+   install -d -o golf -g golf /srv/commit-benchmark /srv/commit-benchmark-stage
    ```
 3. Clone `Layr-Labs/commit.golf` into `/srv/commit-benchmark` and check out the exact pinned SHA:
    ```bash
@@ -40,7 +40,7 @@ This checklist builds a deterministic, network-disabled read-only ext4 rootfs im
      bash -lc 'cd /srv/commit-benchmark && bash scripts/setup.sh'
    ```
 6. Strip bake-only credentials, shell history, Go caches, and temporary `.work/` directories; keep `/srv/golf/.elan`, `/srv/commit-benchmark/.lake`, and `/srv/commit-benchmark/verifier/.tools` intact.
-7. Seal into a read-only ext4 image (`commit-golf-v1.ext4`) and record its SHA-256 alongside `problems/yukon-commit-golf/lock.json`.
+7. Seal into a read-only ext4 image (`commit-golf-v1.ext4`) and record its SHA-256 alongside `problems/yukon-commit-golf/lock.json`. At Firecracker guest boot, mount a writable volume (with enough disk space for a full `.lake` copy) at `/srv/commit-benchmark-stage` owned by `golf:golf`.
 
 ## 3. Offline Preflight & Determinism Verification Checklist
 
@@ -56,14 +56,15 @@ Run inside a Firecracker guest booted from `commit-golf-v1.ext4` with NO network
     --track commit-golf-64-32-pareto \
     --expected-commit 2cd59c35e476e9280d63cc929d7e83a7658b3592
   ```
-  and in Witness blob-workdir overlay mode (where `.` has no `.git`, `.lake`, or `verifier/.tools`, overlaying only `submission-commit-golf-64-32-pareto` onto a fresh writable staging copy of `/srv/commit-benchmark` without mutating it):
+  and in Witness blob-workdir overlay mode (where `.` has no `.git`, `.lake`, or `verifier/.tools`, overlaying only `submission-commit-golf-64-32-pareto` onto a fresh writable staging copy under `/srv/commit-benchmark-stage` without mutating `/srv/commit-benchmark`):
   ```bash
   python3 -I -B /srv/swarmlab-verifier/verify_wrapper.py \
     --repo . \
     --baked-repo /srv/commit-benchmark \
+    --stage-root /srv/commit-benchmark-stage \
     --track commit-golf-64-32-pareto \
     --expected-commit 2cd59c35e476e9280d63cc929d7e83a7658b3592 \
-    --timeout-seconds 14400
+    --timeout-seconds 14640
   ```
   emits a single JSON line with `"ok": true`, `"direction": "minimize"`, `"score": 405449900236800.0`, `"prover_cycles": 3959471682`, `"proof_bytes": 102400`, `"binding_security_bits": 120`, `"hiding_security_bits": 120`.
 - [ ] Second replicate produces bit-for-bit identical canonical JSON (`min_witness_replicates=1` or `2` parity check).

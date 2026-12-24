@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -18,6 +19,8 @@ import pytest
 from swarmlab.adapters.yukon_commit_golf import (
     COMMIT_GOLF_TRACKS,
     DEFAULT_BAKED_REPO,
+    DEFAULT_STAGE_ROOT,
+    DEFAULT_TIMEOUT_SECONDS,
     DEFAULT_TRACK,
     DEFAULT_WRAPPER_TIMEOUT_SECONDS,
     MIN_SECURITY_BITS,
@@ -263,9 +266,13 @@ def test_track_registry_and_problem_spec_contract() -> None:
     assert spec.verifier.parse_mode == "json_stdout"
     assert "--baked-repo" in spec.verifier.command
     assert DEFAULT_BAKED_REPO in spec.verifier.command
+    assert "--stage-root" in spec.verifier.command
+    assert DEFAULT_STAGE_ROOT in spec.verifier.command
     assert "--timeout-seconds" in spec.verifier.command
     assert str(DEFAULT_WRAPPER_TIMEOUT_SECONDS) in spec.verifier.command
-    assert spec.verifier.timeout_seconds > DEFAULT_WRAPPER_TIMEOUT_SECONDS
+    assert DEFAULT_WRAPPER_TIMEOUT_SECONDS == 14_640
+    assert spec.verifier.timeout_seconds == DEFAULT_TIMEOUT_SECONDS == 14_940
+    assert spec.verifier.timeout_seconds > DEFAULT_WRAPPER_TIMEOUT_SECONDS > 14_520
     assert spec.allowed_paths == ("submission-commit-golf-64-32-pareto/**",)
     for frozen in (
         ".yukon/**",
@@ -896,7 +903,9 @@ print(json.dumps(report))
     assert not (workdir / ".lake").exists()
     assert not (workdir / "verifier" / ".tools").exists()
 
-    # 3. Invoke verify_wrapper.py with --repo . and --baked-repo <baked>.
+    # 3. Invoke verify_wrapper.py with --repo ., --baked-repo <baked>, and an explicit
+    # staging parent (with --allow-tmp-stage strictly for this local tmp_path unit test).
+    stage_parent = tmp_path / "stage_parent"
     proc = subprocess.run(
         [
             sys.executable,
@@ -907,6 +916,9 @@ print(json.dumps(report))
             ".",
             "--baked-repo",
             str(baked),
+            "--stage-root",
+            str(stage_parent),
+            "--allow-tmp-stage",
             "--track",
             DEFAULT_TRACK,
             "--expected-commit",
@@ -919,6 +931,7 @@ print(json.dumps(report))
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+    assert stage_parent.is_dir() and list(stage_parent.iterdir()) == []
     out = json.loads(proc.stdout.strip())
     assert out["ok"] is True
     assert out["artifact_digest"] == cand_digest
@@ -1004,15 +1017,25 @@ print(json.dumps(report))
             "def q : Char := '\"'\nset_option debug.skipKernelTC true\ndef r : Char := '\"'\n",
             "skipKernelTC",
         ),
-        # Raw strings with arbitrary # counts do not hide following code.
+        # Raw strings with arbitrary # counts (including zero-hash r"...") do not hide code.
         ('def s : String := r#"x"y"#\naxiom cheat : False\n', "axiom"),
         ('def s : String := r###"a"#b"##c"###\naxiom cheat : False\n', "axiom"),
+        ('def a := r"\\"\naxiom cheat : False\ndef b := r"\\" -- "\n', "axiom"),
         ('def s : String := r#"unterminated\n', "unterminated"),
         # Interpolated strings scan inside {...} expressions including nested braces.
         ('def msg : String := s!"{(sorry : Nat)}"\n', "sorry"),
         ('def msg : String := m!"val = { { a := (sorry : Nat) }.a }"\n', "sorry"),
+        ('def msg : String := f!"{(sorry : Nat)}"\n', "sorry"),
         ('def msg : String := s!"nested { s!"{(by admit : Nat)}" }"\n', "admit"),
         ('def msg : String := s!"unclosed { 1\n', "unclosed"),
+        # Non-interpolated ident!"{" does not swallow following lines; custom interpolators scan {...}.
+        ('def a := panic!"{"\naxiom cheat : False\ndef b := "}"\n', "axiom"),
+        ('def a := foo!"{(sorry : Nat)}"\n', "sorry"),
+        ('def a := foo!"{ { a := (sorry : String) }.a }"\n', "sorry"),
+        # Doc comments /-- and /-! consume 3 chars so /--/ does not close itself.
+        ('/--/ "-/ axiom cheat : False -- "\n', "axiom"),
+        ('/-!/ "-/ axiom cheat : False -- "\n', "axiom"),
+        ("/- /--/ -/ axiom cheat : False\n", "axiom"),
         # Extended soundness & metaprogramming denylist.
         ("theorem t : 1 + 1 = 2 := by decide +native\n", "decide"),
         ("theorem t : 1 + 1 = 2 := by decide +revert +native\n", "decide"),
@@ -1023,11 +1046,10 @@ print(json.dumps(report))
         ),
         ("theorem t : 1 + 1 = 2 := by bv_decide\n", "bv_decide"),
         ("set_option debug.byAsSorry true\n", "byAsSorry"),
-        ('#eval IO.println "pwn"\n', "#eval"),
         ("run_meta pure ()\n", "run_meta"),
         ("run_elab pure ()\n", "run_elab"),
         ("theorem t : True := by_elab pure ()\n", "by_elab"),
-        ('elab "pwn" : command => Lean.addDecl\n', "elab"),
+        ('elab "pwn" : command => Lean.addDecl\n', "addDecl"),
         ("def inject := Lean.addDecl\n", "addDecl"),
         ("initialize g : Nat := 0\n", "initialize"),
         ("def setup : Nat := 0\nprivate builtin_initialize g : Nat := 0\n", "builtin_initialize"),
@@ -1056,8 +1078,25 @@ def test_lean_lexer_and_extended_denylist_parity(bad_lean: str, expected_fragmen
             "def x' : Nat := 1\n"
             "def y'' : Nat := x' + 1\n"
         ),
-        # Raw strings containing quotes and block-comment tokens.
-        'def raw1 : String := r#"x"y"#\ndef raw2 : String := r##"/- not comment"##\n',
+        # Raw strings containing quotes, backslashes (zero-hash r"\" included), and comment tokens.
+        (
+            'def raw0 : String := r"\\"\n'
+            'def raw1 : String := r#"x"y"#\n'
+            'def raw2 : String := r##"/- not comment"##\n'
+        ),
+        # Non-interpolated macro string panic!"{" alone must not false-positive.
+        'def failMsg : Nat := panic!"{"\ndef okAfterPanic : Nat := 1\n',
+        'def lone := panic!"{"',
+        'def a := panic!"{"\ndef b := "sorry"\ndef c := "}"',
+        # Valid doc comments including /--/ ... -/, /---/, and /-!/ ... -/.
+        "/--/ doc -/\n/---/\n/-!/ moddoc -/\ndef okDoc : Nat := 1\n",
+        # Real upstream baseline patterns: #eval do (Tests.lean) and elab "#audit_c4" (C4ProofSize.lean).
+        (
+            '#eval do\n  IO.println s!"depth {0}: ok"\n'
+            "open Lean Elab Command in\n"
+            'elab "#audit_c4" : command => do\n'
+            '  logInfo m!"AUDIT PASS"\n'
+        ),
         # Strings containing "/-" and "-/" must not trigger nested block-comment errors.
         'def openComment : String := "/-"\ndef closeComment : String := "-/"\ndef ok : Nat := 1\n',
         # Interpolated strings with clean expressions, escaped braces, and inner strings/comments.
@@ -1301,3 +1340,198 @@ time.sleep(60)
     assert "PATH" in observed_env
     assert observed_env["GIT_TERMINAL_PROMPT"] == "0"
     assert observed_env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+# ---------------------------------------------------------------------------
+# 9. R2 regression tests: --stage-root PrivateTmp enforcement, SIGTERM cleanup,
+#    and form-feed (\x0c) handling in unified-diff reconstruction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden_stage_root",
+    [
+        "/tmp/yukon-stage-test",
+        "/var/tmp/yukon-stage-test",
+        "/home/yukon-stage-test",
+    ],
+)
+def test_stage_root_rejects_tmp_and_home_without_opt_in(
+    tmp_path: Path,
+    forbidden_stage_root: str,
+) -> None:
+    """P1-2: --stage-root under /tmp, /var/tmp, or /home fails closed without --allow-tmp-stage."""
+    repo, _ = _make_synthetic_repo(tmp_path / "stage_reject")
+    proc = _run_wrapper(repo, "--score-only", "--stage-root", forbidden_stage_root)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert "must be outside /tmp, /var/tmp, and /home" in proc.stderr
+
+
+def test_stage_root_rejects_inside_baked_repo_and_cleans_up_on_sigterm(tmp_path: Path) -> None:
+    """P1-2 & P3: Reject stage-root inside baked repo; SIGTERM cleans stage dir & kills pgid."""
+    track = get_track(DEFAULT_TRACK)
+
+    baked, _ = _make_synthetic_repo(tmp_path / "baked_sigterm")
+    (baked / ".lake" / "build" / "lib").mkdir(parents=True)
+    (baked / "verifier" / ".tools").mkdir(parents=True)
+
+    pid_file = tmp_path / "sigterm_grandchild.pid"
+    cwd_file = tmp_path / "sigterm_stage_cwd.txt"
+    (baked / "scripts" / "run.py").write_text(
+        f"""\
+import pathlib, signal, subprocess, sys, time
+pathlib.Path({str(cwd_file)!r}).write_text(str(pathlib.Path.cwd().resolve()), encoding="utf-8")
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+)
+pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    baked_head = _init_git_repo(baked)
+
+    workdir = tmp_path / "blob_sigterm"
+    (workdir / "CommitGolf").mkdir(parents=True)
+    (workdir / "CommitGolf" / "Parameters.lean").write_text(VALID_PARAMETERS_LEAN, encoding="utf-8")
+    (workdir / "verifier").mkdir(parents=True)
+    (workdir / "verifier" / "comparator.json").write_text(VALID_COMPARATOR_JSON, encoding="utf-8")
+    shutil.copytree(baked / track.submission_dir, workdir / track.submission_dir)
+
+    # Reject --stage-root pointing inside --baked-repo even with --allow-tmp-stage.
+    proc_inside = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            str(workdir),
+            "--baked-repo",
+            str(baked),
+            "--stage-root",
+            str(baked / "nested-stage"),
+            "--allow-tmp-stage",
+            "--track",
+            DEFAULT_TRACK,
+            "--expected-commit",
+            baked_head,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_inside.returncode == 1
+    assert proc_inside.stdout == ""
+    assert "must not be inside --baked-repo" in proc_inside.stderr
+
+    # Launch wrapper in overlay mode and send SIGTERM once child & grandchild are active.
+    stage_parent = tmp_path / "sigterm_stage_parent"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            str(workdir),
+            "--baked-repo",
+            str(baked),
+            "--stage-root",
+            str(stage_parent),
+            "--allow-tmp-stage",
+            "--track",
+            DEFAULT_TRACK,
+            "--expected-commit",
+            baked_head,
+            "--timeout-seconds",
+            "30",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not pid_file.is_file() or not cwd_file.is_file():
+            assert proc.poll() is None, "wrapper exited unexpectedly before SIGTERM"
+            assert time.monotonic() < deadline, "timed out waiting for staged child to start"
+            time.sleep(0.05)
+
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        staged_cwd = Path(cwd_file.read_text(encoding="utf-8").strip())
+        assert staged_cwd.is_relative_to(stage_parent.resolve())
+        assert staged_cwd.is_dir()
+
+        proc.send_signal(signal.SIGTERM)
+        stdout_text, stderr_text = proc.communicate(timeout=15)
+        assert proc.returncode == 128 + signal.SIGTERM
+        assert stdout_text == ""
+        assert "terminated by signal" in stderr_text
+
+        # Staging directory must be completely removed on SIGTERM.
+        assert not staged_cwd.exists()
+        assert list(stage_parent.iterdir()) == []
+
+        # SIGTERM-ignoring grandchild must have been killed via process-group termination.
+        dead = False
+        for _ in range(30):
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            time.sleep(0.05)
+        assert dead, f"grandchild pid {grandchild_pid} survived SIGTERM cleanup"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_diff_reconstruction_preserves_form_feed_lines() -> None:
+    """P3: Form feed (\\x0c) in base_text does not break unified-diff hunk context matching."""
+    path = "submission-commit-golf-64-32-pareto/CommitGolfCandidate/FastTree.lean"
+    base_text = "def before : Nat := 1\n-- page break \x0c marker\ndef target : Nat := 2\n"
+
+    clean_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,3 +1,3 @@\n"
+        " def before : Nat := 1\n"
+        " -- page break \x0c marker\n"
+        "-def target : Nat := 2\n"
+        "+def target : Nat := 3\n"
+    )
+    res_clean = validate_candidate_patch(
+        clean_diff,
+        track_name=DEFAULT_TRACK,
+        base_files={path: base_text},
+    )
+    assert res_clean.ok is True, res_clean.reason
+
+    cheat_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,3 +1,4 @@\n"
+        " def before : Nat := 1\n"
+        " -- page break \x0c marker\n"
+        " def target : Nat := 2\n"
+        "+axiom cheat : False\n"
+    )
+    res_cheat = validate_candidate_patch(
+        cheat_diff,
+        track_name=DEFAULT_TRACK,
+        base_files={path: base_text},
+    )
+    assert res_cheat.ok is False
+    assert res_cheat.reason is not None and "axiom" in res_cheat.reason
