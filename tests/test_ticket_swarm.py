@@ -351,6 +351,7 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             "tool_calls",
             1,
             "fake-deepseek",
+            reasoning_content="write the fix" if name == "write_file" else "hf_" + "z" * 24,
         )
 
     writer = FakeChatClient(
@@ -369,6 +370,14 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         lab.prs,
         verifier=ContentVerifier(),
     )
+    attempt = coordinator.agent.run_attempt
+
+    def check_trace(entry: Entry) -> TicketAttemptResult:
+        result = attempt(entry)
+        assert [step.reasoning_content for step in result.trace] == ["write the fix", "[REDACTED]"]
+        return result
+
+    monkeypatch.setattr(coordinator.agent, "run_attempt", check_trace)
     coordinator.step()
     assert lab.entry("T1").state == State.BATCHED, lab.entry("T1").feedback
     assert writer.calls == 2

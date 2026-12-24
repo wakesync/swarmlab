@@ -5132,3 +5132,31 @@ def test_router_provenance_fleet_events(
     assert runner.run().passed == 1
     for kind in ("oracle.verdict", "leg.completed"):
         assert {key: events[kind][key] for key in _OPEN_ROUTE} == _OPEN_ROUTE
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected"),
+    [
+        (dict(_OPEN_ROUTE, provider_model_verified=False), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model_verified=1), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model="unknown"), "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, served_model="UNKNOWN"), "unverified_quarantined"),
+        ({"rights_class": "open_weight_oss"}, "unverified_quarantined"),
+        (dict(_OPEN_ROUTE, served_model="claude-opus-5-6"), "closed_frontier_quarantined"),
+        (dict(_OPEN_ROUTE, provider_model="gpt-6.3-astra"), "closed_frontier_quarantined"),
+        (
+            dict(
+                _OPEN_ROUTE,
+                served_model="gpt-oss-120b",
+                provider_model="openai/gpt-oss-120b",
+                provider_model_verified=True,
+            ),
+            "open_weight_oss",
+        ),
+        (dict(_OPEN_ROUTE, rights_class="public_domain"), "unverified_quarantined"),
+    ],
+)
+def test_router_rights_validation(meta: dict[str, object], expected: str) -> None:
+    from swarmlab.harness.live_agent import _router_fields
+
+    assert _router_fields(meta, (), ())["rights_class"] == expected

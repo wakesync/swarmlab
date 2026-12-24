@@ -72,6 +72,7 @@ from swarmlab.harness.live_agent import (
     truncate_head_tail,
     wire_prompt_token_upper_bound,
 )
+from swarmlab.harness.reasoning import safe_reasoning
 from swarmlab.harness.scrub import ScrubError, iter_url_credentials, scrub_pii, scrub_text
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionBackend
@@ -173,6 +174,7 @@ class TicketTraceStep:
     output_summary: str
     exit_code: int | None = None
     duration_ms: int = 0
+    reasoning_content: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3995,6 +3997,7 @@ class TicketAgent:
                         budget_dimension=BudgetDimension.WALL_SECONDS,
                     )
 
+                reasoning = safe_reasoning(completion.reasoning_content)
                 tool_calls: tuple[ChatToolCall, ...] = completion.tool_calls
                 if not tool_calls and completion.content:
                     parsed = parse_json_action(completion.content)
@@ -4065,6 +4068,7 @@ class TicketAgent:
                     if call.name == "finish":
                         trace.append(
                             TicketTraceStep(
+                                reasoning_content=reasoning,
                                 turn=turns_used,
                                 tool_name="finish",
                                 call_id=call.call_id,
@@ -4089,6 +4093,7 @@ class TicketAgent:
                             refusals.append(scrubbed_refusal)
                             trace.append(
                                 TicketTraceStep(
+                                    reasoning_content=reasoning,
                                     turn=turns_used,
                                     tool_name=call.name,
                                     call_id=call.call_id,
@@ -4114,6 +4119,7 @@ class TicketAgent:
                             refusals.append(obs)
                             trace.append(
                                 TicketTraceStep(
+                                    reasoning_content=reasoning,
                                     turn=turns_used,
                                     tool_name=call.name,
                                     call_id=call.call_id,
@@ -4151,6 +4157,7 @@ class TicketAgent:
                         refusals.append(scrubbed_obs)
                     trace.append(
                         TicketTraceStep(
+                            reasoning_content=reasoning,
                             turn=turns_used,
                             tool_name=call.name,
                             call_id=call.call_id,

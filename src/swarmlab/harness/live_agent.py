@@ -1675,6 +1675,13 @@ _ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
 _QUARANTINE = "closed_frontier_quarantined"
 
 
+_CLOSED_MODEL = re.compile(
+    r"claude|anthropic/|gpt-(?!oss)|gpt[45_]|o[1345]|openai/(?!gpt-oss)|gemini|google/|"
+    r"grok|x-?ai/|sonnet|opus|haiku|fable|astra|codex-mini|text-davinci",
+    re.IGNORECASE,
+)
+
+
 def _router_fields(
     meta: object, headers: Sequence[tuple[str, str]], secrets: Sequence[str]
 ) -> dict[str, str]:
@@ -1699,6 +1706,17 @@ def _router_fields(
         ):
             return {"rights_class": _QUARANTINE}
         result[key] = value
+    rights = result.get("rights_class")
+    if rights == "open_weight_oss":
+        models = (result.get("served_model", ""), result.get("provider_model", ""))
+        if any(_CLOSED_MODEL.search(model) for model in models):
+            result["rights_class"] = _QUARANTINE
+        elif fields.get("provider_model_verified", True) is not True or any(
+            model.lower() in ("", "unknown") for model in models
+        ):
+            result["rights_class"] = "unverified_quarantined"
+    elif rights is not None and rights not in (_QUARANTINE, "unverified_quarantined"):
+        result["rights_class"] = "unverified_quarantined"
     return result
 
 
