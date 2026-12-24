@@ -118,6 +118,97 @@ def test_plan_reports_worker_limits_that_block_the_witness() -> None:
     assert any("timeout_s=14940" in error for error in errors)
 
 
+def test_worker_limits_include_the_fleet_vm_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    problem = runner.build_problem(DEFAULT_TRACK)
+    errors = runner.worker_limit_errors(problem)
+    assert any("VMShape" in error and "128..8192" in error for error in errors)
+    assert set(errors) <= set(_blockers())
+    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 8192)
+    assert not any("VMShape" in error for error in runner.worker_limit_errors(problem))
+    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 8193)
+    assert any("VMShape" in error for error in runner.worker_limit_errors(problem))
+
+
+def _blockers(*extra: str) -> list[str]:
+    plan = runner.build_plan(runner.build_parser().parse_args(["--dry-run-plan", *extra]))
+    assert plan["launch_ready"] is not bool(plan["blockers"])
+    return plan["blockers"]
+
+
+TWO_WORKERS = ("--worker", "http://10.77.0.1:18910", "--worker", "http://10.77.0.6:18910")
+
+
+@pytest.mark.parametrize(
+    ("hosts", "blocked"),
+    [
+        ([], True),
+        ([""], True),
+        ([" "], True),
+        (["robot-swarm-6,"], True),
+        (["robot-swarm-6"], False),
+    ],
+)
+def test_a_named_witness_host_is_required(hosts: list[str], blocked: bool) -> None:
+    extra = [item for host in hosts for item in ("--witness-host", host)]
+    found = [item for item in _blockers(*TWO_WORKERS, *extra) if "--witness-host" in item]
+    assert bool(found) is blocked
+
+
+@pytest.mark.parametrize(
+    ("workers", "blocked"),
+    [
+        ([], True),
+        (["http://node-a:18910"], True),
+        (["http://node-a:18910", "http://node-a:18910"], True),
+        (["http://node-a:18910", "http://NODE-A.:18910/"], True),
+        (["http://node-a", "http://node-a:80"], True),
+        (["http://10.77.0.1:18910", "http://[::ffff:10.77.0.1]:18910"], True),
+        (["http://node-a:18910", "http://node-b:18910"], False),
+    ],
+)
+def test_two_distinct_workers_are_required(workers: list[str], blocked: bool) -> None:
+    extra = [item for url in workers for item in ("--worker", url)]
+    found = [item for item in _blockers(*extra) if "distinct --worker" in item]
+    assert bool(found) is blocked
+
+
+@pytest.mark.parametrize(
+    ("total", "per_run", "expected"),
+    [
+        ("nan", "1", ["--max-budget-usd must be"]),
+        ("inf", "1", ["--max-budget-usd must be"]),
+        ("0", "1", ["--max-budget-usd must be"]),
+        ("-1", "1", ["--max-budget-usd must be"]),
+        ("5", "nan", ["--per-run-budget-usd must be"]),
+        ("5", "inf", ["--per-run-budget-usd must be"]),
+        ("5", "0", ["--per-run-budget-usd must be"]),
+        ("5", "-1", ["--per-run-budget-usd must be"]),
+        ("nan", "nan", ["--max-budget-usd must be", "--per-run-budget-usd must be"]),
+        ("1", "1.01", ["--per-run-budget-usd must not exceed"]),
+        ("1", "1", []),
+    ],
+)
+def test_invalid_budgets_block_the_launch(total: str, per_run: str, expected: list[str]) -> None:
+    blockers = _blockers(f"--max-budget-usd={total}", f"--per-run-budget-usd={per_run}")
+    found = [item for item in blockers if "budget" in item]
+    assert len(found) == len(expected)
+    assert all(item.startswith(start) for item, start in zip(found, expected, strict=True))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired("debugfs", 600), subprocess.SubprocessError("debugfs broke")],
+)
+def test_rootfs_check_subprocess_error_is_a_blocker(
+    error: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(runner, "build_report", fail)
+    assert f"--rootfs cannot be checked: {error}" in _blockers("--rootfs", str(tmp_path))
+
+
 def test_fleet_command_parses_and_carries_the_options(tmp_path: Path) -> None:
     args = runner.build_parser().parse_args(
         [
@@ -164,6 +255,26 @@ def test_harness_policy_is_forwarded_or_blocks(
         ["--worker", "https://api.github.com"],
         ["--worker", "http://robot-swarm-5:18910"],
         ["--witness-host", "node-a,robot-swarm-5"],
+        ["--router-url", "https://commit.golf/api"],
+        ["--router-url", "https://api.Commit.Golf./v1"],
+        ["--worker", "https://commit.golf"],
+        ["--worker", "https://www.commit.golf:443"],
+        ["--worker", "http://10.77.0.5:18910"],
+        ["--worker", "http://10.77.0.5.:18910"],
+        ["--worker", "http://[::ffff:10.77.0.5]:18910"],
+        ["--worker", "http://[::ffff:a4d:5]:18910"],
+        ["--worker", "http://[0:0:0:0:0:FFFF:0A4D:0005]:18910"],
+        ["--router-url", "http://10.77.0.5/v1"],
+        ["--witness-host", "10.77.0.5"],
+        ["--witness-host", "node-a, ::ffff:10.77.0.5"],
+        ["--witness-host", "[::ffff:10.77.0.5]"],
+        # Other spellings that resolvers or HTTP clients turn into the same node.
+        ["--worker", "http://10.77.5:18910"],
+        ["--worker", "http://172818437:18910"],
+        ["--worker", "http://0x0a4d0005:18910"],
+        ["--worker", "http://012.77.0.5:18910"],
+        ["--worker", "http://robot-swarm-%35:18910"],
+        ["--worker", "http://10\u300277\u30020\u30025:18910"],
         ["--router-url", "http://user:pw@127.0.0.1"],
         ["--router-url", "file:///etc/passwd"],
     ],
@@ -173,6 +284,13 @@ def test_forbidden_endpoints_are_refused(
 ) -> None:
     assert runner.main(["--dry-run-plan", *extra]) == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "host", ["10.77.0.6", "10.77.0.50", "[::ffff:10.77.0.6]", "robot-swarm-6", "notcommit.golf"]
+)
+def test_other_endpoints_are_accepted(host: str) -> None:
+    assert _blockers("--worker", f"http://{host}:18910", "--witness-host", host)
 
 
 def test_no_external_submission_path_in_source() -> None:
@@ -262,6 +380,9 @@ def _record(
     *,
     path: str | None = None,
     accepted: bool = True,
+    replicate: int = 0,
+    bits: int = 120,
+    metric: float | None = None,
 ) -> str:
     problem = runner.build_problem(track_name)
     file = path or f"{get_track(track_name).submission_dir}/README.md"
@@ -283,17 +404,17 @@ def _record(
         attempt_id=attempt.attempt_id,
         problem_id=problem.problem_id,
         verdict=Verdict.PASS,
-        metric_value=float(cycles * size),
+        metric_value=float(cycles * size) if metric is None else metric,
         metrics={
             "prover_cycles": float(cycles),
             "proof_bytes": float(size),
-            "binding_security_bits": 120.0,
+            "binding_security_bits": float(bits),
             "hiding_security_bits": 120.0,
         },
         evidence_level=EvidenceLevel.LIMITED,
         sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
         security_acceptance=accepted,
-        stdout_sha256="0" * 64,
+        stdout_sha256=f"{replicate:064x}",
         stderr_sha256="0" * 64,
         duration_seconds=1.0,
         environment_digest="0" * 64,
@@ -341,6 +462,37 @@ def test_scalar_export_needs_a_lower_product(tmp_path: Path) -> None:
     assert set(result["skipped"]) == {worse}
     bundle = json.loads((tmp_path / "bundles" / better / "bundle.json").read_text())
     assert bundle["result"]["product_below_claimed_best"] is False
+
+
+def test_export_rejects_replicates_that_disagree(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path / "ledger")
+    base = get_track("product")
+    cycles, size = base.baseline_prover_cycles // 4 * 2, base.baseline_proof_bytes // 2 * 2
+
+    def pair(label: str, *second: int, **options: Any) -> str:
+        first = _record(store, "product", label, cycles, size)
+        assert _record(store, "product", label, *second, replicate=1, **options) == first
+        assert len(store.list_receipts(attempt_id=first)) == 2
+        return first
+
+    agree = pair("agree", cycles, size)
+    # An ineligible receipt is not a replicate.
+    ignored = pair("ignored", cycles - 2, size, accepted=False)
+    disagree = {
+        pair("cycles", cycles - 2, size),
+        pair("bytes", cycles, size - 2),
+        # Same product, different factors.
+        pair("factors", cycles // 2, size * 2),
+        pair("score", cycles, size, metric=1.0),
+    }
+    weak = pair("weak", cycles, size, bits=119)
+
+    result = runner.export_bundles(tmp_path / "ledger", tmp_path / "bundles", "product")
+    assert {Path(item).name for item in result["exported"]} == {agree, ignored}
+    assert set(result["skipped"]) == disagree | {weak}
+    assert all("replicates disagree" in result["skipped"][name] for name in disagree)
+    assert "security" in result["skipped"][weak]
+    assert {path.name for path in (tmp_path / "bundles").iterdir()} == {agree, ignored}
 
 
 def test_export_only_needs_a_ledger(tmp_path: Path) -> None:
@@ -486,6 +638,49 @@ def test_each_defect_is_named_with_a_fix(
     assert failed[expected]["remediation"] and failed[expected]["missing"]
     assert report["ready"] is False
     assert report["remediation"][0].startswith(f"{expected}: ")
+
+
+@pytest.mark.parametrize("path", ["usr/sbin/swarm-guest-init", "usr/bin/python3.14"])
+def test_guest_programs_must_be_executable(path: str, tmp_path: Path) -> None:
+    pins = _mock_rootfs(tmp_path)
+    (tmp_path / path).chmod(0o644)
+    failed = _failed(checker.build_report(tmp_path, pins=pins))
+    assert list(failed) == ["guest_system"]
+    assert "not executable" in failed["guest_system"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("status", "ready"),
+    [
+        ("Status: install ok installed\n", True),
+        ("Status: hold ok installed\n", True),
+        ("Status: deinstall ok config-files\n", False),
+        ("Status: install ok unpacked\n", False),
+        ("Status: install ok half-configured\n", False),
+        ("Status: install reinstreq installed\n", False),
+        ("", False),
+    ],
+)
+def test_systemd_must_be_installed(status: str, ready: bool, tmp_path: Path) -> None:
+    pins = _mock_rootfs(tmp_path)
+    # The status of a neighboring package must not count for systemd.
+    other = "Package: {}\nStatus: install ok installed\nVersion: 259.1\n"
+    _write(
+        tmp_path / "var/lib/dpkg/status",
+        f"{other.format('libsystemd0')}\nPackage: systemd\n{status}Version: 259.1-1ubuntu1\n\n"
+        f"{other.format('systemd-sysv')}",
+    )
+    failed = _failed(checker.build_report(tmp_path, pins=pins))
+    assert list(failed) == ([] if ready else ["guest_system"])
+
+
+@pytest.mark.parametrize(
+    "char", ["\x00", "\x01", "\t", "\n", "\r", "\x7f", "\x85", "\u2028", '"', "\\"]
+)
+def test_image_paths_with_control_characters_are_not_quotable(char: str) -> None:
+    quotable = checker.ImageTree._quotable
+    assert not quotable(f"/srv/a{char}b")
+    assert quotable("/srv/a b-é.olean")
 
 
 def test_empty_rootfs_and_real_pins_fail_closed(

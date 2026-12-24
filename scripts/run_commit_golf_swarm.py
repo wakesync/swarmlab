@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
+import math
 import os
+import re
 import shlex
 import stat
 import sys
@@ -28,7 +31,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from check_commit_golf_rootfs import TargetError, build_report
+from check_commit_golf_rootfs import CHECK_ERRORS, build_report
 from swarmlab.adapters.yukon_commit_golf import (
     DEFAULT_STAGE_ROOT,
     DEFAULT_TRACK,
@@ -47,15 +50,18 @@ from swarmlab.adapters.yukon_commit_golf import (
 )
 from swarmlab.cluster import fleet_runner, worker_daemon
 from swarmlab.contracts import Attempt, LedgerStore, ProblemSpec, Verdict, VerificationReceipt
-from swarmlab.harness.live_agent import is_eligible_receipt
+from swarmlab.harness.live_agent import VMShape, is_eligible_receipt
 
 PLAN_KIND = "swarmlab.commit_golf_run_plan.v1"
 BUNDLE_KIND = "swarmlab.commit_golf_patch_bundle.v1"
 ROUTER_KEY_ENV = "SWARMLAB_ROUTER_TOKEN"
 WORKER_KEY_ENV = "SWARMLAB_WORKER_TOKEN"
 REMOVED_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "YUKON_TOKEN", "YUKON_API_KEY")
-FORBIDDEN_DOMAINS = ("yukon.org", "github.com", "githubusercontent.com")
+FORBIDDEN_DOMAINS = ("yukon.org", "commit.golf", "github.com", "githubusercontent.com")
 FORBIDDEN_NODE = "robot-swarm-5"
+FORBIDDEN_NODE_IP = ipaddress.IPv4Address("10.77.0.5")
+# Resolvers read a host whose last label is a number as an IPv4 address, e.g. 10.77.5.
+_NUMERIC_HOST_RE = re.compile(r"(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)")
 # Upstream verifier/verify.py allows 24 GiB on two CPUs.
 WITNESS_VCPUS = 2
 WITNESS_MEM_MIB = 24 * 1024
@@ -67,8 +73,27 @@ SUBMISSION_NOTICE = (
 )
 
 
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP literal and unwrap IPv4-mapped IPv6. Returns None for a host name."""
+    try:
+        address = ipaddress.ip_address(host.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 def _check_host(host: str, name: str) -> None:
     host = host.lower().rstrip(".")
+    # HTTP clients decode percent escapes and normalize Unicode, which would hide the real host.
+    if not host.isascii() or "%" in host:
+        raise ValueError(f"{name} must be a plain ASCII host name or IP address")
+    address = _parse_ip(host)
+    if address == FORBIDDEN_NODE_IP:
+        raise ValueError(f"{name} must not use {FORBIDDEN_NODE} ({FORBIDDEN_NODE_IP})")
+    if address is None and _NUMERIC_HOST_RE.fullmatch(host):
+        raise ValueError(f"{name} must write IPv4 addresses as four decimal parts")
     if any(host == domain or host.endswith("." + domain) for domain in FORBIDDEN_DOMAINS):
         raise ValueError(f"{name} must not point at a submission host: {host}")
     if host.split(".", 1)[0] == FORBIDDEN_NODE:
@@ -83,6 +108,42 @@ def _check_url(url: str, name: str) -> str:
         raise ValueError(f"{name} must not contain credentials, a query or a fragment")
     _check_host(parts.hostname, name)
     return url
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    """Scheme, host and port, so that spellings of one worker URL compare equal."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").rstrip(".")
+    return (
+        parts.scheme,
+        str(_parse_ip(host) or host),
+        parts.port or (443 if parts.scheme == "https" else 80),
+    )
+
+
+def _isolation_errors(workers: Sequence[str], witness_hosts: Sequence[str]) -> list[str]:
+    """Lanes and the Witness need separate workers, and the Witness must be named."""
+    errors: list[str] = []
+    names = [name.strip() for value in witness_hosts for name in value.split(",")]
+    if not names or not all(names):
+        errors.append("pass a non-empty --witness-host to reserve a dedicated Witness")
+    if len({_origin(url) for url in workers}) < 2:
+        errors.append("pass at least 2 distinct --worker URLs, one of them for the Witness")
+    return errors
+
+
+def _budget_errors(max_usd: float, per_run_usd: float) -> list[str]:
+    errors = [
+        f"{option} must be finite and greater than 0"
+        for option, value in (
+            ("--max-budget-usd", max_usd),
+            ("--per-run-budget-usd", per_run_usd),
+        )
+        if not math.isfinite(value) or value <= 0
+    ]
+    if not errors and per_run_usd > max_usd:
+        errors.append("--per-run-budget-usd must not exceed --max-budget-usd")
+    return errors
 
 
 def _read_file(path: Path, name: str, max_bytes: int, *, private: bool = False) -> bytes:
@@ -120,7 +181,15 @@ def fleet_supports(option: str) -> bool:
 
 
 def worker_limit_errors(problem: ProblemSpec) -> list[str]:
-    """Validate the Witness request against the daemon's own /v1/verify schema."""
+    """Validate the Witness request against fleet_runner's VMShape and the /v1/verify schema."""
+    errors: list[str] = []
+    try:
+        VMShape(vcpus=WITNESS_VCPUS, mem_mib=WITNESS_MEM_MIB, work_mib=WORK_MIB)
+    except ValueError as exc:
+        errors.append(
+            f"fleet_runner VMShape rejects the Witness (vcpus={WITNESS_VCPUS}, "
+            f"mem_mib={WITNESS_MEM_MIB}, work_mib={WORK_MIB}): {exc}"
+        )
     model = cast(type[BaseModel], vars(worker_daemon)["_Verify"])
     request = {
         "repo_url": problem.repo_url,
@@ -134,12 +203,12 @@ def worker_limit_errors(problem: ProblemSpec) -> list[str]:
     try:
         model.model_validate(request)
     except ValidationError as exc:
-        return [
+        errors += [
             f"worker /v1/verify rejects {'.'.join(map(str, error['loc']))}={error['input']}: "
             f"{error['msg']}"
             for error in exc.errors()
         ]
-    return []
+    return errors
 
 
 def build_problem(track_name: str) -> ProblemSpec:
@@ -234,7 +303,7 @@ def _rootfs_info(args: argparse.Namespace) -> tuple[dict[str, object], list[str]
         return {"checked": False}, ["pass --rootfs so that the guest image can be checked"]
     try:
         report = build_report(target, elan_home=args.elan_home)
-    except (TargetError, OSError) as exc:
+    except CHECK_ERRORS as exc:
         return {"checked": False, "error": str(exc)}, [f"--rootfs cannot be checked: {exc}"]
     blockers = [f"rootfs: {item}" for item in cast(list[str], report["remediation"])]
     if report["target_kind"] == "checkout":
@@ -265,8 +334,8 @@ def build_plan(args: argparse.Namespace) -> dict[str, object]:
             f"guests get no writable volume at {DEFAULT_STAGE_ROOT}: the Firecracker boot "
             "attaches only rootfs and work drives. Pass --stage-volume-ready once it does"
         )
-    if not args.worker:
-        blockers.append("pass at least one --worker")
+    blockers += _isolation_errors(args.worker, args.witness_host)
+    blockers += _budget_errors(args.max_budget_usd, args.per_run_budget_usd)
     if not args.router_url:
         blockers.append("pass --router-url")
     if not args.model:
@@ -347,6 +416,7 @@ def export_bundles(
 
     Scalar tracks export patches below the baseline product. Pareto tracks export the
     non-dominated (cycles, bytes) points that the baseline does not dominate either.
+    Every eligible PASS receipt of an attempt must agree on the exact metrics.
     """
     track = get_track(track_name)
     problem = build_problem(track_name)
@@ -354,41 +424,51 @@ def export_bundles(
     attempts = {attempt.attempt_id: attempt for attempt in store.list_attempts(problem.problem_id)}
     skipped: dict[str, str] = {}
     found: dict[str, tuple[Attempt, VerificationReceipt, dict[str, object]]] = {}
-    refused = {
-        receipt.attempt_id
-        for receipt in store.list_receipts(problem.problem_id)
-        if receipt.verdict not in (Verdict.PASS, Verdict.ERROR)
-    }
+    refused: set[str] = set()
+    passed: dict[str, list[VerificationReceipt]] = {}
     for receipt in store.list_receipts(problem.problem_id):
-        attempt = attempts.get(receipt.attempt_id)
-        if receipt.verdict is not Verdict.PASS or attempt is None or attempt.attempt_id in found:
+        if receipt.verdict is Verdict.PASS:
+            passed.setdefault(receipt.attempt_id, []).append(receipt)
+        elif receipt.verdict is not Verdict.ERROR:
+            refused.add(receipt.attempt_id)
+    for attempt_id, receipts in passed.items():
+        attempt = attempts.get(attempt_id)
+        if attempt is None:
             continue
-        if attempt.attempt_id in refused:
-            skipped[attempt.attempt_id] = "another replay rejected this attempt"
+        if attempt_id in refused:
+            skipped[attempt_id] = "another replay rejected this attempt"
             continue
-        if not is_eligible_receipt(receipt):
-            skipped[attempt.attempt_id] = "receipt is not from an accepted Firecracker Witness"
+        eligible = [receipt for receipt in receipts if is_eligible_receipt(receipt)]
+        if not eligible:
+            skipped[attempt_id] = "receipt is not from an accepted Firecracker Witness"
             continue
-        if {attempt.base_sha, receipt.replayed_from_base_sha} != {PINNED_BASE_SHA}:
-            skipped[attempt.attempt_id] = "wrong base commit"
+        if {attempt.base_sha, *(r.replayed_from_base_sha for r in eligible)} != {PINNED_BASE_SHA}:
+            skipped[attempt_id] = "wrong base commit"
+            continue
+        measured = {
+            (r.metrics.get("prover_cycles"), r.metrics.get("proof_bytes"), r.metric_value)
+            for r in eligible
+        }
+        if len(measured) != 1:
+            skipped[attempt_id] = "replicates disagree on prover_cycles, proof_bytes or score"
             continue
         checked = validate_candidate_patch(
             attempt.patch_diff, track_name=track_name, repo_root=checkout
         )
         if not checked.ok:
-            skipped[attempt.attempt_id] = f"patch policy: {checked.reason}"
+            skipped[attempt_id] = f"patch policy: {checked.reason}"
             continue
         try:
-            result = _improvement(track, receipt)
+            # Check every replicate, because security bits may differ between them.
+            results = [_improvement(track, receipt) for receipt in eligible]
         except ValueError as exc:
-            skipped[attempt.attempt_id] = str(exc)
+            skipped[attempt_id] = str(exc)
             continue
         key = "on_frontier_with_baseline" if track.mode == "pareto" else "product_below_baseline"
-        if not result[key]:
-            skipped[attempt.attempt_id] = "no improvement over the baseline"
+        if not results[0][key]:
+            skipped[attempt_id] = "no improvement over the baseline"
             continue
-        skipped.pop(attempt.attempt_id, None)
-        found[attempt.attempt_id] = (attempt, receipt, result)
+        found[attempt_id] = (attempt, eligible[0], results[0])
 
     points = {
         name: (cast(int, result["prover_cycles"]), cast(int, result["proof_bytes"]))

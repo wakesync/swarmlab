@@ -127,6 +127,10 @@ class TargetError(ValueError):
     """The target itself cannot be inspected."""
 
 
+# Everything build_report() raises for a target that it cannot read, e.g. a debugfs timeout.
+CHECK_ERRORS = (TargetError, OSError, subprocess.SubprocessError)
+
+
 @dataclass(frozen=True)
 class Pins:
     """Expected values. Only tests replace the defaults."""
@@ -262,7 +266,8 @@ class Tree(ABC):
     def is_elf(self, path: str) -> bool:
         """True for an executable ELF file of any size."""
 
-    def _executable(self, path: str) -> str | None:
+    def executable(self, path: str) -> str | None:
+        """Resolved path of a regular file with an execute permission bit."""
         found = self.resolve(path)
         if found is None or not stat.S_ISREG(found[1].mode) or not found[1].mode & 0o111:
             return None
@@ -306,7 +311,7 @@ class DirTree(Tree):
         return out
 
     def is_elf(self, path: str) -> bool:
-        real = self._executable(path)
+        real = self.executable(path)
         if real is None:
             return False
         with self._host(real).open("rb") as handle:
@@ -347,7 +352,8 @@ class ImageTree(Tree):
 
     @staticmethod
     def _quotable(path: str) -> bool:
-        return not any(ch in path for ch in '"\\\n\r')
+        # NUL, other control characters and line separators would corrupt the command script.
+        return path.isprintable() and '"' not in path and "\\" not in path
 
     def _list_dirs(self, paths: Sequence[str]) -> dict[str, dict[str, Entry]]:
         commands = {f'ls -p "{path}"': path for path in paths if self._quotable(path)}
@@ -388,7 +394,7 @@ class ImageTree(Tree):
         return out
 
     def is_elf(self, path: str) -> bool:
-        real = self._executable(path)
+        real = self.executable(path)
         if real is None or not self._quotable(real):
             return False
         # `cat` streams, so stop after the magic instead of extracting a large binary.
@@ -681,6 +687,18 @@ def _check_oleans(tree: Tree, repo: str, elan: str, packages: dict[str, str], pi
     )
 
 
+def _installed_version(status: str, package: str) -> str | None:
+    """Upstream major version of a fully installed package in a dpkg status file."""
+    for stanza in re.split(r"\n[ \t]*\n", status):
+        if (
+            re.search(rf"^Package: {re.escape(package)}[ \t]*$", stanza, re.MULTILINE)
+            and re.search(r"^Status: \S+ ok installed[ \t]*$", stanza, re.MULTILINE)
+            and (version := re.search(r"^Version: (?:\d+:)?(\d+)", stanza, re.MULTILINE))
+        ):
+            return version[1]
+    return None
+
+
 def _check_guest(tree: Tree, repo: str, pins: Pins) -> list[Check]:
     accounts = [line.split(":") for line in (tree.text("/etc/passwd") or "").splitlines()]
     golf = next((row for row in accounts if len(row) == 7 and row[0] == "golf"), None)
@@ -705,19 +723,19 @@ def _check_guest(tree: Tree, repo: str, pins: Pins) -> list[Check]:
             wrapper.append(f"{GUEST_WRAPPER}: must have mode 0555 and be owned by root")
 
     system: list[str] = []
-    version = re.search(
-        r"^Package: systemd\n(?:.+\n)*?Version: (?:\d+:)?(\d+)",
-        tree.text("/var/lib/dpkg/status") or "",
-        re.MULTILINE,
-    )
-    if version is None or int(version[1]) < MIN_SYSTEMD:
-        system.append(f"systemd is {version[1] if version else 'missing'}, need {MIN_SYSTEMD}")
+    version = _installed_version(tree.text("/var/lib/dpkg/status") or "", "systemd")
+    if version is None or int(version) < MIN_SYSTEMD:
+        system.append(f"systemd is {version or 'not installed'}, need {MIN_SYSTEMD}")
     python = tree.resolve("/usr/bin/python3")
     minor = re.search(r"/python3\.(\d+)$", python[0]) if python else None
     if minor is None or int(minor[1]) < MIN_PYTHON_MINOR:
         system.append(f"/usr/bin/python3 is not Python 3.{MIN_PYTHON_MINOR} or newer")
+    elif not tree.is_file("/usr/bin/python3") or tree.executable("/usr/bin/python3") is None:
+        system.append("/usr/bin/python3 is empty or not executable")
     if not tree.is_file(GUEST_INIT):
         system.append(f"{GUEST_INIT}: missing, so the cluster cannot boot this image")
+    elif tree.executable(GUEST_INIT) is None:
+        system.append(f"{GUEST_INIT}: not executable, so the cluster cannot boot this image")
 
     secrets = [f"{path}: remove" for path in CREDENTIAL_FILES if tree.resolve(path) is not None]
     for path in ("/etc/environment", "/srv/golf/.profile", "/srv/golf/.bashrc"):
@@ -750,7 +768,7 @@ def _check_guest(tree: Tree, repo: str, pins: Pins) -> list[Check]:
         _verdict(
             "guest_system",
             system,
-            f"systemd {version[1] if version else ''}, Python and the guest init are present",
+            f"systemd {version or ''}, Python and the guest init are present",
             "Bake from Ubuntu 26.04 with systemd >= 257 and Python >= 3.12, and install the "
             "SwarmLab guest init.",
         ),
@@ -879,7 +897,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             elan_home=args.elan_home,
             expected_image_sha256=args.expected_image_sha256,
         )
-    except (TargetError, OSError, subprocess.SubprocessError) as exc:
+    except CHECK_ERRORS as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))
