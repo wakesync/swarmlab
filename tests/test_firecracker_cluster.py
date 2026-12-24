@@ -946,6 +946,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "draining",
             "host_pressure",
             "storage_health",
+            "witness_pubkey_hex",
         }
 
         # HTTP framing attacks: oversize CL, any Transfer-Encoding, duplicate/non-decimal CL.
@@ -1027,7 +1028,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert api(d, "POST", "/v1/verify", {"verify_cmd": "true"})[0] == 429
         assert api(d, "POST", address + "/exec", {"cmd": "a"}) == (
             200,
-            {"exit_code": 0, "stdout": "a", "stderr": "", "elapsed_ms": 1.5},
+            {"exit_code": 0, "stdout": "a", "stderr": "", "elapsed_ms": 1.5, "guest_uid": 1000},
         )
         # Guest transport error maps to HTTP 502 (not 400).
         assert api(d, "POST", address + "/exec", {"cmd": "TRUNCATED"})[0] == 502
