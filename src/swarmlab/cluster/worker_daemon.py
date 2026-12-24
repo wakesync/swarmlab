@@ -52,6 +52,7 @@ from swarmlab.contracts.models import (
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
 )
+from swarmlab.contracts.witness_output import observe_verifier_output
 from swarmlab.core.hibernation import EventSink, SessionCapabilities, ThinkPhase
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
@@ -418,47 +419,6 @@ def _load_witness_keypair(
     return keypair_from_seed(bytes.fromhex(text))
 
 
-def _extract_signed_metric(
-    stdout: str,
-    *,
-    exit_code: int,
-    timed_out: bool,
-    metric_key: str | None,
-    parse_mode: Literal["json_stdout", "exit_code"] | None,
-) -> float | None:
-    if timed_out:
-        return None
-    if exit_code != 0:
-        return 0.0 if parse_mode == "exit_code" else None
-    if parse_mode == "exit_code":
-        return 1.0
-    if metric_key is None:
-        return None
-    try:
-
-        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            out = dict(pairs)
-            if len(out) != len(pairs):
-                raise ValueError("duplicate JSON key")
-            return out
-
-        parsed: object = json.loads(stdout, object_pairs_hook=_unique)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    val = cast(dict[str, object], parsed).get(metric_key)
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        return None
-    try:
-        fval = float(val)
-    except OverflowError:
-        return None
-    if not math.isfinite(fval):
-        return None
-    return 0.0 if fval == 0.0 else fval
-
-
 class _Drive(BaseModel):
     is_root_device: bool = Field(strict=True)
     is_read_only: bool = Field(strict=True)
@@ -564,6 +524,11 @@ class _Verify(_Repo):
     problem_id: str | None = Field(default=None, min_length=1, max_length=256)
     metric_key: str | None = Field(default=None, min_length=1, max_length=256)
     parse_mode: Literal["json_stdout", "exit_code"] | None = None
+    # Signed as given. A primary replay commits to its mutants, a mutant names its primary.
+    hostile_set_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    hostile_parent_nonce: str | None = Field(
+        default=None, min_length=16, max_length=128, pattern=r"^[0-9a-zA-Z_-]+$"
+    )
 
 
 def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
@@ -2656,12 +2621,15 @@ class ClusterWorkerDaemon:
             return {}
         stdout_sha256 = hashlib.sha256(receipt.stdout.encode("utf-8")).hexdigest()
         stderr_sha256 = hashlib.sha256(receipt.stderr.encode("utf-8")).hexdigest()
-        signed_metric = _extract_signed_metric(
+        observed = observe_verifier_output(
             receipt.stdout,
             exit_code=receipt.exit_code,
             timed_out=receipt.timed_out,
+            command=req.verify_cmd,
+            problem_id=req.problem_id,
             metric_key=req.metric_key,
             parse_mode=req.parse_mode,
+            hostile=req.hostile_parent_nonce is not None,
         )
         receipt_payload = witness_receipt_signing_payload(
             daemon_id=self.daemon_id,
@@ -2674,8 +2642,14 @@ class ClusterWorkerDaemon:
             stdout_sha256=stdout_sha256,
             stderr_sha256=stderr_sha256,
             security_acceptance=security_acceptance,
+            witness_outcome=observed.outcome,
             problem_id=req.problem_id,
-            metric_value=signed_metric,
+            metric_value=observed.metric_value,
+            metrics=observed.metrics,
+            timing_samples_s=observed.timing_samples_s,
+            warmup_samples_s=observed.warmup_samples_s,
+            hostile_set_sha256=req.hostile_set_sha256,
+            hostile_parent_nonce=req.hostile_parent_nonce,
         )
         envelope_payload = witness_envelope_signing_payload(
             node=self.node,
@@ -2696,9 +2670,10 @@ class ClusterWorkerDaemon:
             network_interfaces=receipt.network_interfaces,
             firecracker_rc=receipt.firecracker_rc,
             security_acceptance=security_acceptance,
+            receipt_payload_sha256=hashlib.sha256(receipt_payload).hexdigest(),
             mirror_tree_sha256=mirror_tree_sha256,
             problem_id=req.problem_id,
-            metric_value=signed_metric,
+            metric_value=observed.metric_value,
         )
         out: dict[str, object] = {
             "request_nonce": req.request_nonce,
@@ -2708,8 +2683,8 @@ class ClusterWorkerDaemon:
         }
         if req.problem_id is not None:
             out["problem_id"] = req.problem_id
-        if signed_metric is not None:
-            out["signed_metric_value"] = signed_metric
+        if observed.metric_value is not None:
+            out["signed_metric_value"] = observed.metric_value
         return out
 
     @staticmethod

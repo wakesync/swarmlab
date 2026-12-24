@@ -122,15 +122,19 @@ from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.contracts.models import (
     SCAN_FAILED,
     SCAN_TIMEOUT,
+    HostileAttestation,
+    hostile_set_digest,
     pubkey_is_trusted,
     verify_ed25519_signature,
     verify_receipt_signature,
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
 )
+from swarmlab.contracts.witness_output import observe_verifier_output, parse_stdout_metrics
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
+from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.reasoning import parse_message, request_messages, safe_reasoning
 from swarmlab.harness.reference_bench import (
     bench_command,
@@ -1077,6 +1081,8 @@ class _VerifyCallParams:
     problem_id: str | None = None
     metric_key: str | None = None
     parse_mode: Literal["json_stdout", "exit_code"] | None = None
+    hostile_set_sha256: str | None = None
+    hostile_parent_nonce: str | None = None
 
 
 _VERIFY_CONTEXT: contextvars.ContextVar[_VerifyCallParams | None] = contextvars.ContextVar(
@@ -1146,8 +1152,13 @@ def check_verify_envelope(
     require_signature: bool = False,
     expected_problem_id: str | None = None,
     seen_nonces: set[str] | None = None,
+    params: _VerifyCallParams | None = None,
 ) -> str | None:
-    """Return a failure reason when the daemon envelope is not bound to this replay."""
+    """Return a failure reason when the daemon envelope is not bound to this replay.
+
+    The signed outcome, metrics and samples are recomputed here from the returned stdout
+    under the requested ``params``. A Witness that signed anything else is rejected.
+    """
     if not _HEX64_RE.fullmatch(result.environment_digest):
         return "witness environment digest missing or malformed"
     if result.base_sha != expected_base_sha:
@@ -1217,7 +1228,38 @@ def check_verify_envelope(
         pubkey_bytes = bytes.fromhex(result.signer_pubkey_hex)
         stdout_sha = sha256_utf8(result.stdout)
         stderr_sha = sha256_utf8(result.stderr)
+        call = params or _VerifyCallParams(result.request_nonce)
         try:
+            observed = observe_verifier_output(
+                result.stdout,
+                exit_code=result.exit_code,
+                timed_out=result.timed_out,
+                command=verify_cmd,
+                problem_id=result.problem_id,
+                metric_key=call.metric_key,
+                parse_mode=call.parse_mode,
+                hostile=call.hostile_parent_nonce is not None,
+            )
+            rcpt_payload = witness_receipt_signing_payload(
+                daemon_id=result.daemon_id,
+                run_id=result.run_id,
+                request_nonce=result.request_nonce,
+                base_sha=result.base_sha,
+                patch_sha256=result.patch_sha256,
+                command_sha256=result.verify_cmd_sha256,
+                environment_digest=result.environment_digest,
+                stdout_sha256=stdout_sha,
+                stderr_sha256=stderr_sha,
+                security_acceptance=result.security_acceptance,
+                witness_outcome=observed.outcome,
+                problem_id=result.problem_id,
+                metric_value=observed.metric_value,
+                metrics=observed.metrics,
+                timing_samples_s=observed.timing_samples_s,
+                warmup_samples_s=observed.warmup_samples_s,
+                hostile_set_sha256=call.hostile_set_sha256,
+                hostile_parent_nonce=call.hostile_parent_nonce,
+            )
             env_payload = witness_envelope_signing_payload(
                 node=result.node,
                 daemon_id=result.daemon_id,
@@ -1237,21 +1279,8 @@ def check_verify_envelope(
                 network_interfaces=result.runner.network_interfaces,
                 firecracker_rc=result.runner.firecracker_rc,
                 security_acceptance=result.security_acceptance,
+                receipt_payload_sha256=hashlib.sha256(rcpt_payload).hexdigest(),
                 mirror_tree_sha256=result.mirror_tree_sha256,
-                problem_id=result.problem_id,
-                metric_value=result.signed_metric_value,
-            )
-            rcpt_payload = witness_receipt_signing_payload(
-                daemon_id=result.daemon_id,
-                run_id=result.run_id,
-                request_nonce=result.request_nonce,
-                base_sha=result.base_sha,
-                patch_sha256=result.patch_sha256,
-                command_sha256=result.verify_cmd_sha256,
-                environment_digest=result.environment_digest,
-                stdout_sha256=stdout_sha,
-                stderr_sha256=stderr_sha,
-                security_acceptance=result.security_acceptance,
                 problem_id=result.problem_id,
                 metric_value=result.signed_metric_value,
             )
@@ -1720,7 +1749,13 @@ class RemoteWorkerClient:
             "work_mib": work_mib,
             "request_nonce": nonce,
         }
-        for name in ("problem_id", "metric_key", "parse_mode"):
+        for name in (
+            "problem_id",
+            "metric_key",
+            "parse_mode",
+            "hostile_set_sha256",
+            "hostile_parent_nonce",
+        ):
             if (value := getattr(params, name)) is not None:
                 payload[name] = value
         obj = self._request("POST", "/v1/verify", payload, timeout_s=timeout_s + 240)
@@ -3099,23 +3134,6 @@ class WitnessTrace:
         }
 
 
-def _parse_metrics(stdout: str) -> dict[str, float]:
-    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return result
-
-    obj: object = json.loads(stdout, object_pairs_hook=unique)
-    if not isinstance(obj, dict):
-        raise ValueError("expected metrics object")
-    return {
-        k: float(v)
-        for k, v in cast(dict[str, object], obj).items()
-        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
-    }
-
-
 _UNATTESTED_DIGEST = sha256_text("swarmlab:remote-witness:unattested:v1")
 
 
@@ -3437,7 +3455,7 @@ def screen_with_remote_witness(
                     session_host is not None
                     and not allow_same_node_witness
                     and not allow_same_host_witness
-                    and preflight.node.strip().lower() == session_host.strip().lower()
+                    and is_same_host(preflight.node, session_host)
                 ):
                     raise _SetupRejected("witness host matches work session host")
                 if retrying and retry_cancelled():
@@ -3497,6 +3515,7 @@ def screen_with_remote_witness(
                 require_signature=require_signed_witness,
                 expected_problem_id=problem.problem_id,
                 seen_nonces=seen_nonces,
+                params=screen_params,
             )
         if attestation_error is not None:
             raise _WitnessRejected(attestation_error)
@@ -3512,13 +3531,9 @@ def screen_with_remote_witness(
             if problem.verifier.parse_mode == "exit_code":
                 metrics = {problem.verifier.metric_key: 1.0}
             else:
-                metrics = _parse_metrics(primary.stdout)
-                if (
-                    problem.problem_id in FP2_IDS
-                    and "fp2_schema" in primary.stdout
-                    and fp2_invalid_output(
-                        problem.problem_id, primary.stdout, command=policy.command
-                    )
+                metrics = parse_stdout_metrics(primary.stdout)
+                if problem.problem_id in FP2_IDS and fp2_invalid_output(
+                    problem.problem_id, primary.stdout, command=policy.command
                 ):
                     reason = fp2_rejection_reason(problem.problem_id)
             if not reason:
@@ -3565,7 +3580,7 @@ def screen_with_remote_witness(
         primary is not None
         and session_host is not None
         and not same_daemon
-        and primary.node.strip().lower() == session_host.strip().lower()
+        and is_same_host(primary.node, session_host)
     )
     security_acceptance = (
         primary is not None
@@ -3648,6 +3663,8 @@ def verify_with_remote_witness(
 
     backend_accepted = True
     setup_rejected = False
+    hostile_set = hostile_set_digest([sha256_utf8(c) for c in hostile]) if hostile else None
+    attestations: list[HostileAttestation] = []
     local_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
 
     def attest(
@@ -3655,7 +3672,7 @@ def verify_with_remote_witness(
         command: str,
         expected: str | None,
         *,
-        expected_nonce: str,
+        params: _VerifyCallParams,
         expected_pubkey: str | None,
     ) -> str | None:
         nonlocal backend_accepted
@@ -3670,12 +3687,13 @@ def verify_with_remote_witness(
             forbidden_daemon_id=forbidden,
             expected_daemon_id=expected,
             expected_witness_host=preflight.node,
-            expected_request_nonce=expected_nonce,
+            expected_request_nonce=params.request_nonce,
             expected_pubkey_hex=expected_pubkey,
             trusted_pubkeys=trusted_witness_pubkeys,
             require_signature=require_signed_witness,
             expected_problem_id=problem.problem_id,
             seen_nonces=local_nonces,
+            params=params,
         )
         if (
             reason is None
@@ -3745,18 +3763,18 @@ def verify_with_remote_witness(
                         session_host is not None
                         and not allow_same_node_witness
                         and not allow_same_host_witness
-                        and preflight.node.strip().lower() == session_host.strip().lower()
+                        and is_same_host(preflight.node, session_host)
                     ):
                         raise _SetupRejected("witness host matches work session host")
                     # Failover bounds acquisition and preflight, never verifier execution.
                     if retrying and retry_cancelled():
                         raise ReplayDeferred
-                    primary_nonce = _fresh_request_nonce(local_nonces)
                     primary_params = _VerifyCallParams(
-                        request_nonce=primary_nonce,
+                        request_nonce=_fresh_request_nonce(local_nonces),
                         problem_id=problem.problem_id,
                         metric_key=problem.verifier.metric_key,
                         parse_mode=problem.verifier.parse_mode,
+                        hostile_set_sha256=hostile_set,
                     )
                     primary = witness_rpc(
                         cancelled,
@@ -3792,7 +3810,7 @@ def verify_with_remote_witness(
                 primary,
                 verify_cmd,
                 preflight.daemon_id,
-                expected_nonce=primary_nonce,
+                params=primary_params,
                 expected_pubkey=preflight.witness_pubkey_hex,
             )
             if attestation_error is not None:
@@ -3819,7 +3837,7 @@ def verify_with_remote_witness(
                 if problem.verifier.parse_mode == "exit_code":
                     metrics = {problem.verifier.metric_key: 1.0}
                 else:
-                    metrics = _parse_metrics(primary.stdout)
+                    metrics = parse_stdout_metrics(primary.stdout)
                 metric = metrics.get(problem.verifier.metric_key)
                 if metric is None:
                     raise ValueError("missing numeric metric")
@@ -3828,12 +3846,11 @@ def verify_with_remote_witness(
                 vacuous = gate.check_verifier_output(primary.stdout)
                 for command in hostile if vacuous is None else ():
                     hostile_runs += 1
-                    mutant_nonce = _fresh_request_nonce(local_nonces)
                     mutant_params = _VerifyCallParams(
-                        request_nonce=mutant_nonce,
+                        request_nonce=_fresh_request_nonce(local_nonces),
                         problem_id=problem.problem_id,
-                        metric_key=None,
-                        parse_mode=None,
+                        hostile_set_sha256=hostile_set,
+                        hostile_parent_nonce=primary_params.request_nonce,
                     )
                     mutant = witness_rpc(
                         cancelled,
@@ -3853,7 +3870,7 @@ def verify_with_remote_witness(
                         mutant,
                         command,
                         primary.daemon_id,
-                        expected_nonce=mutant_nonce,
+                        params=mutant_params,
                         expected_pubkey=primary.signer_pubkey_hex or preflight.witness_pubkey_hex,
                     )
                     if mutant_error is not None:
@@ -3865,6 +3882,17 @@ def verify_with_remote_witness(
                         vacuous = f"hostile mutant #{hostile_runs - 1} was accepted (exit 0)"
                     if vacuous is not None:
                         break
+                    if mutant.signature_hex is not None and mutant.request_nonce is not None:
+                        attestations.append(
+                            HostileAttestation(
+                                command_sha256=mutant.verify_cmd_sha256,
+                                run_id=mutant.run_id,
+                                request_nonce=mutant.request_nonce,
+                                stdout_sha256=sha256_utf8(mutant.stdout),
+                                stderr_sha256=sha256_utf8(mutant.stderr),
+                                signature_hex=mutant.signature_hex,
+                            )
+                        )
                 if vacuous is not None:
                     verdict = Verdict.REJECTED_VACUOUS
                     failure = "anti-vacuity: " + vacuous
@@ -3898,7 +3926,7 @@ def verify_with_remote_witness(
         primary is not None
         and session_host is not None
         and not same_daemon
-        and primary.node.strip().lower() == session_host.strip().lower()
+        and is_same_host(primary.node, session_host)
     )
     security_acceptance = (
         attested
@@ -3927,15 +3955,12 @@ def verify_with_remote_witness(
     ):
         timing_samples_s, warmup_samples_s = fp2_extract_timing_samples(primary.stdout)
     bind_primary = primary is not None and attested
-    sig_compatible = (
+    signed = (
         bind_primary
         and primary is not None
         and primary.signature_hex is not None
         and primary.signer_pubkey_hex is not None
         and primary.request_nonce is not None
-        and verdict is not Verdict.ERROR
-        and security_acceptance == primary.security_acceptance
-        and metric == primary.signed_metric_value
     )
     draft = VerificationReceipt(
         receipt_id="0" * 64,
@@ -3964,13 +3989,28 @@ def verify_with_remote_witness(
         daemon_id=primary.daemon_id if bind_primary and primary is not None else None,
         run_id=primary.run_id if bind_primary and primary is not None else None,
         request_nonce=primary.request_nonce if bind_primary and primary is not None else None,
-        signature_hex=primary.signature_hex if sig_compatible and primary is not None else None,
-        signer_pubkey_hex=(
-            primary.signer_pubkey_hex if sig_compatible and primary is not None else None
-        ),
+        signature_hex=primary.signature_hex if signed and primary is not None else None,
+        signer_pubkey_hex=primary.signer_pubkey_hex if signed and primary is not None else None,
         timing_samples_s=timing_samples_s,
         warmup_samples_s=warmup_samples_s,
+        hostile_set_sha256=hostile_set if signed else None,
+        hostile_attestations=(
+            tuple(attestations) if signed and verdict is Verdict.PASS and attestations else None
+        ),
     )
+    if signed and not verify_receipt_signature(draft):
+        # The coordinator reached a different conclusion than the Witness signed, for
+        # example a same-host cap or an accepted mutant. Never attach that signature.
+        draft = draft.model_copy(
+            update=dict.fromkeys(
+                (
+                    "signature_hex",
+                    "signer_pubkey_hex",
+                    "hostile_set_sha256",
+                    "hostile_attestations",
+                )
+            )
+        )
     receipt = draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
     trace = WitnessTrace(
         node=primary.node if primary else None,
@@ -4012,6 +4052,7 @@ def is_eligible_receipt(
     *,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
 ) -> bool:
     """Receipts that may set a frontier, seed hints, or anchor a reward reference."""
     if not (
@@ -4027,7 +4068,10 @@ def is_eligible_receipt(
         or receipt.signer_pubkey_hex is not None
     )
     return not must_verify or verify_receipt_signature(
-        receipt, trusted_pubkeys=trusted_witness_pubkeys
+        receipt,
+        trusted_pubkeys=trusted_witness_pubkeys,
+        require_signed=require_signed,
+        allow_unpinned_pubkeys=allow_unpinned_pubkeys,
     )
 
 
@@ -4171,6 +4215,7 @@ def measured_candidate(
     *,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
 ) -> relay.SeedCandidate | None:
     expected_patch_sha = sha256_utf8(attempt.patch_diff)
     expected_cmd_sha = sha256_utf8(shlex.join(problem.verifier.command))
@@ -4188,6 +4233,7 @@ def measured_candidate(
                 floor,
                 trusted_witness_pubkeys=trusted_witness_pubkeys,
                 require_signed=require_signed,
+                allow_unpinned_pubkeys=allow_unpinned_pubkeys,
             )
             or r.verdict is not Verdict.PASS
             or r.metric_value is None
@@ -4199,7 +4245,7 @@ def measured_candidate(
             and problem.verifier.parse_mode == "exit_code"
             and r.metric_value != 1.0
         ):
-            # The Witness signs 0.0 for a nonzero exit. The verdict label is not signed.
+            # A nonzero exit is signed as 0.0, so this can never be a real PASS.
             return None
         if r.patch_sha256 is not None and r.patch_sha256 != expected_patch_sha:
             return None
@@ -4463,6 +4509,7 @@ def verify_ledger_attempt(
     expected_patch: str | None = None,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> tuple[Attempt, relay.SeedCandidate] | None:
     """Verify an attempt against ledger publication batches with quorum and substantive-diff checks.
@@ -4502,6 +4549,7 @@ def verify_ledger_attempt(
             floor,
             trusted_witness_pubkeys=trusted_witness_pubkeys,
             require_signed=require_signed,
+            allow_unpinned_pubkeys=allow_unpinned_pubkeys,
         )
         if candidate is not None:
             return attempt, candidate
@@ -4647,6 +4695,7 @@ def guarded_frontier(
     baseline_metric: float | None = None,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
@@ -4658,6 +4707,7 @@ def guarded_frontier(
         baseline_metric,
         trusted_witness_pubkeys=trusted_witness_pubkeys,
         require_signed=require_signed,
+        allow_unpinned_pubkeys=allow_unpinned_pubkeys,
         timeout=timeout,
         check=check,
     )
@@ -4673,6 +4723,7 @@ def _replay_ledger(
     *,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
 ) -> _FrontierReplay:
@@ -4684,6 +4735,7 @@ def _replay_ledger(
         baseline_metric,
         trusted_witness_pubkeys=trusted_witness_pubkeys,
         require_signed=require_signed,
+        allow_unpinned_pubkeys=allow_unpinned_pubkeys,
     )
     with transaction(root, timeout=timeout, check=check) as db:
         raw = _raw_batches(db, problem)
@@ -4722,10 +4774,12 @@ class _FrontierReplay:
         *,
         trusted_witness_pubkeys: TrustedPubkeys | None = None,
         require_signed: bool = False,
+        allow_unpinned_pubkeys: bool = False,
     ) -> None:
         self.problem, self.floor, self.policy = problem, floor, policy
         self.trusted_witness_pubkeys = trusted_witness_pubkeys
         self.require_signed = require_signed
+        self.allow_unpinned_pubkeys = allow_unpinned_pubkeys
         self.baseline = self.score = resolve_effective_baseline(problem, baseline_metric)
         self.seed: relay.SeedCandidate | None = None
         self.delta = 0.0
@@ -4757,6 +4811,7 @@ class _FrontierReplay:
                 self.floor,
                 trusted_witness_pubkeys=self.trusted_witness_pubkeys,
                 require_signed=self.require_signed,
+                allow_unpinned_pubkeys=self.allow_unpinned_pubkeys,
             )
             if not candidate:
                 continue
@@ -4847,6 +4902,7 @@ def record_live_attempt(
     publication_id: str | None = None,
     trusted_witness_pubkeys: TrustedPubkeys | None = None,
     require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
     timeout: float = PUBLICATION_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
     niche_update: NicheUpdate | None = None,
@@ -4873,6 +4929,8 @@ def record_live_attempt(
     The trajectory and ``<ledger>/transcripts/<trajectory_id>.json`` are written
     after the commit. Losing them never changes the result.
     """
+    if require_signed and not trusted_witness_pubkeys and not allow_unpinned_pubkeys:
+        raise LedgerIntegrityError("require_signed needs pinned trusted_witness_pubkeys")
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
@@ -4904,6 +4962,8 @@ def record_live_attempt(
                 trusted_pubkeys=trusted_witness_pubkeys,
                 expected_patch_sha256=expected_patch_sha,
                 expected_command_sha256=expected_cmd_sha,
+                require_signed=require_signed,
+                allow_unpinned_pubkeys=allow_unpinned_pubkeys,
             ):
                 raise LedgerIntegrityError("receipt signature verification failed")
         elif (
@@ -4930,6 +4990,7 @@ def record_live_attempt(
         evidence_floor,
         trusted_witness_pubkeys=trusted_witness_pubkeys,
         require_signed=require_signed,
+        allow_unpinned_pubkeys=allow_unpinned_pubkeys,
     )
     trusted = all(
         is_eligible_receipt(
@@ -4937,6 +4998,7 @@ def record_live_attempt(
             evidence_floor,
             trusted_witness_pubkeys=trusted_witness_pubkeys,
             require_signed=require_signed,
+            allow_unpinned_pubkeys=allow_unpinned_pubkeys,
         )
         for r in samples
     )
@@ -4975,6 +5037,7 @@ def record_live_attempt(
             effective_baseline,
             trusted_witness_pubkeys=trusted_witness_pubkeys,
             require_signed=require_signed,
+            allow_unpinned_pubkeys=allow_unpinned_pubkeys,
         )
         with transaction(ledger_root, timeout=left(), check=check) as db:
             raw = _raw_batches(db, problem)
@@ -5841,6 +5904,7 @@ class LiveMicroVMAgent:
         allow_same_host_witness: bool = False,
         trusted_witness_pubkeys: TrustedPubkeys | None = None,
         require_signed_witness: bool = False,
+        allow_unpinned_pubkeys: bool = False,
         journal_path: Path | None = None,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
         sensitive_values: Sequence[str] = (),
@@ -5861,6 +5925,8 @@ class LiveMicroVMAgent:
             raise ValueError(
                 f"max_board_reads must be an integer in [0, {MAX_BOARD_READS_PER_EPISODE}]"
             )
+        if require_signed_witness and not trusted_witness_pubkeys and not allow_unpinned_pubkeys:
+            raise ValueError("require_signed_witness needs pinned trusted_witness_pubkeys")
         self._problem = problem
         self._llm = llm
         self._worker = worker
@@ -5886,6 +5952,7 @@ class LiveMicroVMAgent:
         self._allow_same_host_witness = allow_same_host_witness
         self._trusted_witness_pubkeys = trusted_witness_pubkeys
         self._require_signed_witness = require_signed_witness
+        self._allow_unpinned_pubkeys = allow_unpinned_pubkeys
         self._seen_nonces: set[str] = set()
         self._journal = ExecJournal(journal_path)
         self._evidence_floor = evidence_floor
@@ -6033,6 +6100,7 @@ class LiveMicroVMAgent:
                         baseline_metric=self._effective_baseline_metric(),
                         trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                         require_signed=self._require_signed_witness,
+                        allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                     )
                     if (
                         not winner
@@ -6130,6 +6198,7 @@ class LiveMicroVMAgent:
                     baseline_metric=referee_baseline,
                     trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                     require_signed=self._require_signed_witness,
+                    allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                 )
                 if seed_candidate is not None:
                     referee_incumbent = seed_candidate.metric
@@ -6685,6 +6754,7 @@ class LiveMicroVMAgent:
             expected_patch=expected_patch,
             trusted_witness_pubkeys=self._trusted_witness_pubkeys,
             require_signed=self._require_signed_witness,
+            allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
         )
         return verified[0].patch_diff if verified is not None else None
 
@@ -6863,6 +6933,7 @@ class LiveMicroVMAgent:
                     baseline_metric=effective_baseline,
                     trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                     require_signed=self._require_signed_witness,
+                    allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                     timeout=PUBLICATION_LOCK_TIMEOUT_S,
                     check=check_cancelled,
                 )
@@ -7007,6 +7078,7 @@ class LiveMicroVMAgent:
             self._evidence_floor,
             trusted_witness_pubkeys=self._trusted_witness_pubkeys,
             require_signed=self._require_signed_witness,
+            allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
         )
         if first and self._policy.quorum > 1:
             # A finished replicate is in hand, so wait as long as a publication would.
@@ -7018,6 +7090,7 @@ class LiveMicroVMAgent:
                 effective_baseline,
                 trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                 require_signed=self._require_signed_witness,
+                allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                 timeout=PUBLICATION_LOCK_TIMEOUT_S,
                 check=check_cancelled,
             )
@@ -7065,6 +7138,7 @@ class LiveMicroVMAgent:
                         self._evidence_floor,
                         trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                         require_signed=self._require_signed_witness,
+                        allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                     )
                     if not partial:
                         break
@@ -7080,6 +7154,7 @@ class LiveMicroVMAgent:
                             baseline_metric=effective_baseline,
                             trusted_witness_pubkeys=self._trusted_witness_pubkeys,
                             require_signed=self._require_signed_witness,
+                            allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
                             check=check_cancelled,
                         )
                         reference = seed.metric if seed else effective_baseline
@@ -7095,6 +7170,7 @@ class LiveMicroVMAgent:
             self._evidence_floor,
             trusted_witness_pubkeys=self._trusted_witness_pubkeys,
             require_signed=self._require_signed_witness,
+            allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
         )
         selected = next(
             (
@@ -7175,6 +7251,7 @@ class LiveMicroVMAgent:
             baseline_metric=effective_baseline,
             trusted_witness_pubkeys=self._trusted_witness_pubkeys,
             require_signed=self._require_signed_witness,
+            allow_unpinned_pubkeys=self._allow_unpinned_pubkeys,
             check=check_cancelled,
             niche_update=(
                 self._niche_update(attempt, outcome.status) if self._niche_update else None

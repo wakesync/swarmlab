@@ -998,7 +998,11 @@ def test_fleet_cli_board_seed_and_evidence_floor(
         config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
     monkeypatch.delenv("SWARMLAB_BOARD_SEED")
     floor = config_from_args(
-        build_parser().parse_args(_fleet_args(tmp_path, "--evidence-floor", "verified_oracle"))
+        build_parser().parse_args(
+            _fleet_args(
+                tmp_path, "--evidence-floor", "verified_oracle", "--witness-pubkey", "ab" * 32
+            )
+        )
     )
     assert floor.evidence_floor == EvidenceLevel.VERIFIED_ORACLE
     assert floor.board is None
@@ -1175,7 +1179,15 @@ def test_fleet_witness_capability(
     from swarmlab.harness.live_agent import LiveRunOutcome, RemoteWorkerClient, WorkerHealth
 
     args = _fleet_args(
-        tmp_path, "--worker", "http://10.0.0.2:1", "--evidence-floor", floor, "--concurrency", "1"
+        tmp_path,
+        "--worker",
+        "http://10.0.0.2:1",
+        "--evidence-floor",
+        floor,
+        "--concurrency",
+        "1",
+        "--witness-pubkey",
+        "ab" * 32,
     )
     if lane:
         args.extend(["--witness-host", "witness"])
@@ -1221,6 +1233,8 @@ def test_strict_lane_contention(
         "witness",
         "--evidence-floor",
         "verified_oracle",
+        "--witness-pubkey",
+        "ab" * 32,
         "--concurrency",
         "2",
         "--episodes",
@@ -1286,6 +1300,8 @@ def test_witness_restart(
         "http://10.0.0.2:1",
         "--evidence-floor",
         "verified_oracle",
+        "--witness-pubkey",
+        "ab" * 32,
         "--concurrency",
         "1",
     )

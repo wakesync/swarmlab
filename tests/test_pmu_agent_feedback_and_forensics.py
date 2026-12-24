@@ -596,16 +596,12 @@ class _GatedTelemetryWitness(_TelemetryWitness):
         accept: bool = True,
         **kwargs: Any,
     ) -> None:
-        super().__init__(telemetry, **kwargs)
-        self._fail_verify = fail_verify
-        self._accept = accept
-
-    def verify(self, *args: Any, **kwargs: Any) -> live.RemoteVerifyResult:
-        result = super().verify(*args, **kwargs)
-        runner = result.runner
-        if self._fail_verify:
-            runner = replace(runner, exit_code=1, stdout="")
-        return replace(result, runner=runner, security_acceptance=self._accept)
+        super().__init__(
+            telemetry,
+            fail_verify=fail_verify,
+            security_acceptance=accept,
+            **kwargs,
+        )
 
 
 def _submit_with(

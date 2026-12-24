@@ -160,7 +160,7 @@ def _extract_cli_nonneg_int_flag(
         else:
             idx += 1
             continue
-        if not raw_val.isdigit():
+        if not (raw_val.isascii() and raw_val.isdigit()):
             return False, None
         parsed = int(raw_val)
         if parsed < min_value:

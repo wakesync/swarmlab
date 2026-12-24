@@ -121,6 +121,7 @@ from swarmlab.contracts.ledger_db import (
     transaction,
 )
 from swarmlab.contracts.ledger_import import ensure_ledger
+from swarmlab.contracts.models import normalize_host_name
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.map_elites import (
@@ -133,6 +134,7 @@ from swarmlab.core.map_elites import (
 )
 from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
+from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     NICHE_ELIGIBLE_STATUSES,
@@ -665,6 +667,8 @@ class NodePool:
         self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
         self.witness_host = ",".join(self.witness_hosts) or None
         self.allow_same_host_witness = allow_same_host_witness
+        # First Witness key seen per daemon process. A restart gets a new daemon_id.
+        self._witness_pubkeys: dict[str, str] = {}
         if self.witness_hosts and self.allow_same_host_witness:
             raise ValueError("witness_host conflicts with allow_same_host_witness")
         self._cond = threading.Condition(self._lock)
@@ -711,6 +715,20 @@ class NodePool:
                         raise
         return pending
 
+    def pin_witness_pubkey(self, daemon_id: str, pubkey_hex: str | None) -> bool:
+        """Pin the first key seen for ``daemon_id``. False once it changes or disappears."""
+        with self._lock:
+            pinned = self._witness_pubkeys.get(daemon_id)
+            if pinned is None:
+                if pubkey_hex is not None:
+                    self._witness_pubkeys[daemon_id] = pubkey_hex
+                return True
+            return pubkey_hex == pinned
+
+    def pinned_witness_pubkey(self, daemon_id: str | None) -> str | None:
+        with self._lock:
+            return None if daemon_id is None else self._witness_pubkeys.get(daemon_id)
+
     def _probe(self, node: NodeState) -> None:
         health = None
         error = "health probe failed"
@@ -721,6 +739,12 @@ class NodePool:
             error = str(exc)
         finally:
             with self._lock:
+                if health is not None and not self.pin_witness_pubkey(
+                    health.daemon_id, health.witness_pubkey_hex
+                ):
+                    # Keep the last trusted health and stay out of rotation.
+                    health = None
+                    error = "witness public key changed for the same daemon_id"
                 if health is not None:
                     node.health = health
                 node.healthy = health is not None and health.ok
@@ -863,10 +887,7 @@ class NodePool:
             and any(
                 n.daemon_id != w.daemon_id
                 and self._work_host(n)
-                and (
-                    self.witness_host is not None
-                    or (n.node_name or "").strip().lower() != (w.node_name or "").strip().lower()
-                )
+                and not is_same_host(n.node_name, w.node_name)
                 for n in nodes
             )
             for w in nodes
@@ -908,6 +929,7 @@ class NodePool:
                 and n.url != work.url
                 and n.daemon_id is not None
                 and n.daemon_id != work.daemon_id
+                and not is_same_host(n.node_name, work.node_name)
                 and n.healthy
                 and n.health is not None
                 and n.health.jailed_verify is True
@@ -1083,9 +1105,13 @@ class NodePool:
             if not self._work_host(work):
                 return []
             ready = set(self.witness_hosts) - self._busy_hosts_locked()
-            return [n for n in candidates if (n.node_name or "").strip().lower() in ready]
-        work_host = (work.node_name or "").strip().lower()
-        distinct_hosts = [n for n in candidates if (n.node_name or "").strip().lower() != work_host]
+            return [
+                n
+                for n in candidates
+                if (n.node_name or "").strip().lower() in ready
+                and not is_same_host(n.node_name, work.node_name)
+            ]
+        distinct_hosts = [n for n in candidates if not is_same_host(n.node_name, work.node_name)]
         if distinct_hosts:
             return distinct_hosts
         # P2-4: never silently fall back to another daemon on the same machine.
@@ -1219,8 +1245,10 @@ class FleetConfig:
     allow_same_host_witness: bool = False
     witness_host: str | None = None
     trusted_witness_pubkeys: tuple[str, ...] | Mapping[str, str] | None = None
-    # Pinned keys always imply this. The CLI also sets it for verified_oracle runs.
+    # Always on with pinned keys or a verified_oracle floor.
     require_signed_witness: bool = False
+    # Development only: accept signatures from keys nobody pinned.
+    allow_unpinned_witness_pubkeys: bool = False
     evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR
     journal_dir: Path | None = None
     require_worker_token: bool = True
@@ -1341,6 +1369,11 @@ class FleetConfig:
                 raise ValueError(
                     "trusted_witness_pubkeys must contain non-empty 64-hex Ed25519 public keys"
                 )
+        if (
+            self.trusted_witness_pubkeys is not None
+            or self.evidence_floor >= EvidenceLevel.VERIFIED_ORACLE
+        ):
+            object.__setattr__(self, "require_signed_witness", True)
         if self.referee_hook is not None and self.referee_hook_factory is not None:
             raise ValueError("referee_hook and referee_hook_factory are mutually exclusive")
         if self.witness_screen is not None:
@@ -1601,6 +1634,12 @@ class FleetRunner:
         *,
         pool: NodePool | None = None,
     ) -> None:
+        if (
+            config.require_signed_witness
+            and config.trusted_witness_pubkeys is None
+            and not config.allow_unpinned_witness_pubkeys
+        ):
+            raise ValueError("require_signed_witness needs pinned trusted_witness_pubkeys")
         for task in config.tasks:
             task.preflight()
         self._config = config
@@ -1792,6 +1831,7 @@ class FleetRunner:
                     config.min_witness_replicates,
                     trusted_witness_pubkeys=config.trusted_witness_pubkeys,
                     require_signed=config.require_signed_witness,
+                    allow_unpinned_pubkeys=config.allow_unpinned_witness_pubkeys,
                     timeout=STARTUP_LOCK_TIMEOUT_S,
                 )
                 if verified is None:
@@ -1923,6 +1963,7 @@ class FleetRunner:
                 baseline_metric=self._config.limits.baseline_metric,
                 trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
                 require_signed=self._config.require_signed_witness,
+                allow_unpinned_pubkeys=self._config.allow_unpinned_witness_pubkeys,
                 timeout=timeout,
             )
             best = None
@@ -2514,6 +2555,7 @@ class FleetRunner:
 
             def reserve_client(end: float) -> RemoteWorkerClient:
                 nonlocal witness
+                fresh: WorkerHealth | None = None
                 lane_start = time.monotonic()
                 if witness is None and self._pool.witness_host is not None:
                     try:
@@ -2562,6 +2604,7 @@ class FleetRunner:
                         return cancelled() or (bool(rejected) and time.monotonic() >= deadline)
 
                     while witness is not None and not cancelled():
+                        fresh = None
                         try:
                             health = witness_rpc(interrupted, witness.client.health)
                         except WorkerProtocolError:
@@ -2583,7 +2626,11 @@ class FleetRunner:
                             and health.daemon_id != node.daemon_id
                             and health.node.strip().lower() == witness.reserved_host
                             and (not hosts or witness.reserved_host in hosts)
+                            and self._pool.pin_witness_pubkey(
+                                health.daemon_id, health.witness_pubkey_hex
+                            )
                         ):
+                            fresh = health
                             break
                         remaining = deadline - time.monotonic()
                         if len(hosts) < 2 and (not health or not health.ok) and remaining > 0:
@@ -2618,8 +2665,11 @@ class FleetRunner:
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon
+                    # Never the mutable pool snapshot: a probe may replace it meanwhile.
                     reservation.pubkey_hex = (
-                        witness.health.witness_pubkey_hex if witness.health is not None else None
+                        fresh.witness_pubkey_hex
+                        if fresh is not None
+                        else self._pool.pinned_witness_pubkey(witness.reserved_daemon)
                     )
                 raw_client = witness.client if witness is not None else node.client
                 if self._witness_admission is not None:
@@ -2761,6 +2811,7 @@ class FleetRunner:
                     allow_same_host_witness=self._config.allow_same_host_witness,
                     trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
                     require_signed_witness=self._config.require_signed_witness,
+                    allow_unpinned_pubkeys=self._config.allow_unpinned_witness_pubkeys,
                     journal_path=(
                         journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
                     ),
@@ -3679,6 +3730,7 @@ class FleetRunner:
                     cfg.min_witness_replicates,
                     trusted_witness_pubkeys=cfg.trusted_witness_pubkeys,
                     require_signed=cfg.require_signed_witness,
+                    allow_unpinned_pubkeys=cfg.allow_unpinned_witness_pubkeys,
                 )
                 if verified is None:
                     unusable.add(candidate_entry.attempt_id)
@@ -4387,6 +4439,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Pin a trusted Witness Ed25519 public key (64-hex or HOST=64HEX; repeatable).",
     )
+    parser.add_argument(
+        "--allow-unpinned-witness",
+        action="store_true",
+        help="Development only: allow --evidence-floor verified_oracle without --witness-pubkey. "
+        "Anyone who can write the ledger can then forge a signed receipt.",
+    )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
     parser.add_argument("--status-max-connections", type=int, default=16)
@@ -4650,7 +4708,7 @@ def _parse_trusted_witness_pubkeys(
             raise ValueError("empty --witness-pubkey entry")
         if "=" in item:
             host, key = item.split("=", 1)
-            host_norm = host.strip().lower()
+            host_norm = normalize_host_name(host)
             key_norm = key.strip().lower()
             if not host_norm or not re.fullmatch(r"^[0-9a-f]{64}$", key_norm):
                 raise ValueError(f"invalid --witness-pubkey entry {raw!r}; expected HOST=64HEX")
@@ -4879,6 +4937,19 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         max_tokens=max_tokens,
         max_tokens_field=max_tokens_field,
     )
+    trusted_pubkeys = _parse_trusted_witness_pubkeys(
+        cast(Sequence[str], getattr(args, "witness_pubkey", ()))
+    )
+    allow_unpinned = bool(getattr(args, "allow_unpinned_witness", False))
+    if (
+        extra.get("evidence_floor", DEFAULT_EVIDENCE_FLOOR) >= EvidenceLevel.VERIFIED_ORACLE
+        and trusted_pubkeys is None
+        and not allow_unpinned
+    ):
+        raise ValueError(
+            "--evidence-floor verified_oracle requires --witness-pubkey "
+            "(or --allow-unpinned-witness for development)"
+        )
     return FleetConfig(
         tasks=tuple(tasks),
         worker_urls=tuple(cast(list[str], args.worker)),
@@ -4907,13 +4978,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         allow_same_node_witness=bool(args.allow_same_node_witness),
         allow_same_host_witness=bool(getattr(args, "allow_same_host_witness", False)),
         witness_host=",".join(args.witness_host) if args.witness_host else None,
-        trusted_witness_pubkeys=_parse_trusted_witness_pubkeys(
-            cast(Sequence[str], getattr(args, "witness_pubkey", ()))
-        ),
-        require_signed_witness=(
-            floor_name is not None
-            and EVIDENCE_FLOOR_CHOICES[floor_name] >= EvidenceLevel.VERIFIED_ORACLE
-        ),
+        trusted_witness_pubkeys=trusted_pubkeys,
+        allow_unpinned_witness_pubkeys=allow_unpinned,
         async_witness=args.async_witness,
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,

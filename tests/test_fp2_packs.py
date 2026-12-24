@@ -103,7 +103,8 @@ HEAP_FIXTURE_SOURCE = (
 
 
 def real_output_text(pid: str) -> str:
-    return REAL_OUTPUT_FIXTURES[pid].read_text()
+    """Recorded output, relabelled with the five repetitions the frozen command asks for."""
+    return json.dumps({**real_output_data(pid), "bench_reps": 5})
 
 
 def real_output_data(pid: str) -> dict[str, object]:
@@ -2220,7 +2221,7 @@ def test_witness_and_live_gate_agree_on_bare_cr_and_crlf(
     # LF-only diff, so both live_gate and witness read the post-patch .rs file.
     # Path.read_text() in witness used to normalize bare CR to LF and diverge
     # from live_gate's raw UTF-8 decode; both must now reject it identically.
-    ok_script = f"print({json.dumps(real_output_data(FP2_INDEX))!r})"
+    ok_script = f"print({real_output_text(FP2_INDEX)!r})"
     bare_dir = tmp_path / "bare"
     bare_dir.mkdir()
     problem_bare = pinned_fixture(

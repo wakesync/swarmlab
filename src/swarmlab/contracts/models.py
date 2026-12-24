@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import re
@@ -174,8 +175,13 @@ _RECEIPT_EXTENSION_FIELDS = frozenset(
         "signer_pubkey_hex",
         "timing_samples_s",
         "warmup_samples_s",
+        "hostile_set_sha256",
+        "hostile_attestations",
     )
 )
+
+# What the Witness itself observed. ``fail`` covers a nonzero exit and unusable output.
+type WitnessOutcome = Literal["pass", "fail", "timeout"]
 
 
 def _normalize_signing_value(value: object) -> object:
@@ -213,6 +219,29 @@ def _canonical_signing_bytes(domain: str, payload: Mapping[str, object]) -> byte
     return domain.encode("utf-8") + b"\0" + body
 
 
+def _signing_float(value: object) -> float:
+    """Coerce a metric so ``1`` and ``1.0`` sign identically. Booleans are not numbers."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("signed metric must be a number")
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ValueError("signed metric is out of range") from exc
+
+
+def _signing_samples(samples: Collection[float] | None) -> list[float] | None:
+    return None if samples is None else [_signing_float(item) for item in samples]
+
+
+def hostile_set_digest(command_sha256s: Collection[str]) -> str:
+    """Digest of the ordered hostile-mutant command digests planned for one replay."""
+    return hashlib.sha256(
+        _canonical_signing_bytes(
+            "swarmlab:witness-hostile-set:v1", {"commands": list(command_sha256s)}
+        )
+    ).hexdigest()
+
+
 def witness_receipt_signing_payload(
     *,
     daemon_id: str,
@@ -225,10 +254,21 @@ def witness_receipt_signing_payload(
     stdout_sha256: str,
     stderr_sha256: str,
     security_acceptance: bool,
+    witness_outcome: WitnessOutcome,
     problem_id: str | None = None,
     metric_value: float | None = None,
+    metrics: Mapping[str, float] | None = None,
+    timing_samples_s: Collection[float] | None = None,
+    warmup_samples_s: Collection[float] | None = None,
+    hostile_set_sha256: str | None = None,
+    hostile_parent_nonce: str | None = None,
 ) -> bytes:
-    """Canonical domain-separated bytes signed by the Witness for receipt verification."""
+    """Canonical domain-separated bytes signed by the Witness for receipt verification.
+
+    ``hostile_set_sha256`` commits the primary replay to its hostile mutants before any
+    of them run. ``hostile_parent_nonce`` is set only on a mutant replay and ties it to
+    that primary, so a mutant result can never be used for another receipt.
+    """
     return _canonical_signing_bytes(
         WITNESS_RECEIPT_SIGNATURE_DOMAIN,
         {
@@ -236,7 +276,10 @@ def witness_receipt_signing_payload(
             "command_sha256": command_sha256,
             "daemon_id": daemon_id,
             "environment_digest": environment_digest,
-            "metric_value": metric_value,
+            "hostile_parent_nonce": hostile_parent_nonce,
+            "hostile_set_sha256": hostile_set_sha256,
+            "metric_value": None if metric_value is None else _signing_float(metric_value),
+            "metrics": {k: _signing_float(v) for k, v in (metrics or {}).items()},
             "patch_sha256": patch_sha256,
             "problem_id": problem_id,
             "request_nonce": request_nonce,
@@ -244,6 +287,9 @@ def witness_receipt_signing_payload(
             "security_acceptance": bool(security_acceptance),
             "stderr_sha256": stderr_sha256,
             "stdout_sha256": stdout_sha256,
+            "timing_samples_s": _signing_samples(timing_samples_s),
+            "warmup_samples_s": _signing_samples(warmup_samples_s),
+            "witness_outcome": witness_outcome,
         },
     )
 
@@ -268,11 +314,15 @@ def witness_envelope_signing_payload(
     network_interfaces: int,
     firecracker_rc: int,
     security_acceptance: bool,
+    receipt_payload_sha256: str,
     mirror_tree_sha256: str | None = None,
     problem_id: str | None = None,
     metric_value: float | None = None,
 ) -> bytes:
-    """Canonical domain-separated bytes signed by the Witness for ``/v1/verify`` wire replies."""
+    """Canonical domain-separated bytes signed by the Witness for ``/v1/verify`` wire replies.
+
+    ``receipt_payload_sha256`` binds every field of the receipt payload to this envelope.
+    """
     return _canonical_signing_bytes(
         WITNESS_ENVELOPE_SIGNATURE_DOMAIN,
         {
@@ -282,13 +332,14 @@ def witness_envelope_signing_payload(
             "exit_code": exit_code,
             "firecracker_rc": firecracker_rc,
             "guest_uid": guest_uid,
-            "metric_value": metric_value,
+            "metric_value": None if metric_value is None else _signing_float(metric_value),
             "mirror_tree_sha256": mirror_tree_sha256,
             "network_interfaces": network_interfaces,
             "network_mode": network_mode,
             "node": node,
             "patch_sha256": patch_sha256,
             "problem_id": problem_id,
+            "receipt_payload_sha256": receipt_payload_sha256,
             "request_nonce": request_nonce,
             "rootfs_read_only": bool(rootfs_read_only),
             "run_id": run_id,
@@ -309,6 +360,19 @@ def _median_samples(samples: tuple[float, ...]) -> float:
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
+def normalize_host_name(host: str) -> str:
+    """One spelling per host name or IP literal. Never resolves names."""
+    name = host.strip().rstrip(".").lower()
+    literal = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+    try:
+        address = ipaddress.ip_address(literal)
+    except ValueError:
+        return name
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
 def pubkey_is_trusted(
     signer_pubkey_hex: str,
     trusted_pubkeys: Collection[str] | Mapping[str, str],
@@ -316,27 +380,32 @@ def pubkey_is_trusted(
     daemon_id: str | None = None,
     node: str | None = None,
 ) -> bool:
-    """Fail-closed check that ``signer_pubkey_hex`` matches the pinned trusted key registry."""
+    """Fail-closed check that ``signer_pubkey_hex`` matches the pinned trusted key registry.
+
+    With a mapping, every claimed identity that has a pin must match it. A valid pin
+    for ``daemon_id`` never excuses a mismatch on ``node``, or the other way round.
+    """
     if not _HEX64_PATTERN.fullmatch(signer_pubkey_hex):
         return False
     if not trusted_pubkeys:
         return False
     if isinstance(trusted_pubkeys, Mapping):
         mapping = cast(Mapping[str, str], trusted_pubkeys)
-        lowered: dict[str, str] = {k.strip().lower(): v.strip().lower() for k, v in mapping.items()}
-        if daemon_id is not None and daemon_id.strip().lower() in lowered:
-            expected = lowered[daemon_id.strip().lower()]
-            return _HEX64_PATTERN.fullmatch(expected) is not None and hmac.compare_digest(
-                signer_pubkey_hex, expected
+        lowered: dict[str, str] = {}
+        for raw_name, raw_key in mapping.items():
+            key = raw_key.strip().lower()
+            if lowered.setdefault(normalize_host_name(raw_name), key) != key:
+                return False  # Two spellings of one identity disagree.
+        claimed = [normalize_host_name(name) for name in (node, daemon_id) if name is not None]
+        pins = [lowered[name] for name in claimed if name in lowered]
+        if pins:
+            return all(
+                _HEX64_PATTERN.fullmatch(pin) is not None
+                and hmac.compare_digest(signer_pubkey_hex, pin)
+                for pin in pins
             )
         if node is not None:
-            node_key = node.strip().lower()
-            if node_key not in lowered:
-                return False
-            expected = lowered[node_key]
-            return _HEX64_PATTERN.fullmatch(expected) is not None and hmac.compare_digest(
-                signer_pubkey_hex, expected
-            )
+            return False
         return any(
             _HEX64_PATTERN.fullmatch(val) is not None
             and hmac.compare_digest(signer_pubkey_hex, val)
@@ -349,14 +418,83 @@ def pubkey_is_trusted(
     )
 
 
+_OUTCOME_BY_VERDICT: dict[str, WitnessOutcome] = {
+    "pass": "pass",
+    "fail": "fail",
+    "rejected_vacuous": "fail",
+    "timeout": "timeout",
+}
+
+
+def signed_outcome_for(verdict: Verdict) -> WitnessOutcome | None:
+    """The Witness outcome a signed receipt with ``verdict`` must carry, if any can."""
+    return _OUTCOME_BY_VERDICT.get(verdict.value)
+
+
+def _hostile_proof_valid(receipt: VerificationReceipt, public_key: bytes) -> bool:
+    """Check that the Witness signed a rejection of every mutant the primary committed to."""
+    mutants = receipt.hostile_attestations
+    if (
+        not mutants
+        or receipt.verdict is not Verdict.PASS
+        or receipt.hostile_set_sha256 is None
+        or receipt.daemon_id is None
+        or receipt.patch_sha256 is None
+        or not hmac.compare_digest(
+            hostile_set_digest([m.command_sha256 for m in mutants]), receipt.hostile_set_sha256
+        )
+        or len({receipt.request_nonce, *(m.request_nonce for m in mutants)}) != len(mutants) + 1
+        or len({receipt.run_id, *(m.run_id for m in mutants)}) != len(mutants) + 1
+    ):
+        return False
+    return all(
+        verify_ed25519_signature(
+            public_key,
+            witness_receipt_signing_payload(
+                daemon_id=receipt.daemon_id,
+                run_id=m.run_id,
+                request_nonce=m.request_nonce,
+                base_sha=receipt.replayed_from_base_sha,
+                patch_sha256=receipt.patch_sha256,
+                command_sha256=m.command_sha256,
+                environment_digest=receipt.environment_digest,
+                stdout_sha256=m.stdout_sha256,
+                stderr_sha256=m.stderr_sha256,
+                security_acceptance=receipt.security_acceptance,
+                witness_outcome="fail",
+                problem_id=receipt.problem_id,
+                hostile_set_sha256=receipt.hostile_set_sha256,
+                hostile_parent_nonce=receipt.request_nonce,
+            ),
+            bytes.fromhex(m.signature_hex),
+        )
+        for m in mutants
+    )
+
+
 def verify_receipt_signature(
     receipt: VerificationReceipt,
     *,
     trusted_pubkeys: Collection[str] | Mapping[str, str] | None = None,
     expected_patch_sha256: str | None = None,
     expected_command_sha256: str | None = None,
+    require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
 ) -> bool:
-    """Verify the Witness Ed25519 signature and direct bindings on ``receipt`` fail-closed."""
+    """Verify the Witness Ed25519 signature and direct bindings on ``receipt`` fail-closed.
+
+    Without ``trusted_pubkeys`` this only shows the receipt is unmodified since *some* key
+    signed it. ``require_signed`` therefore needs pinned keys, unless a development run
+    passes ``allow_unpinned_pubkeys``. Evidence above ``LIMITED`` also needs a signed
+    rejection of every hostile mutant.
+    """
+    if require_signed and trusted_pubkeys is None and not allow_unpinned_pubkeys:
+        return False
+    outcome = signed_outcome_for(receipt.verdict)
+    if outcome is None or (
+        outcome != "pass" and receipt.evidence_level is not EvidenceLevel.UNTESTED
+    ):
+        return False
     if (
         not receipt.daemon_id
         or not receipt.run_id
@@ -398,16 +536,28 @@ def verify_receipt_signature(
             stdout_sha256=receipt.stdout_sha256,
             stderr_sha256=receipt.stderr_sha256,
             security_acceptance=receipt.security_acceptance,
+            witness_outcome=outcome,
             problem_id=receipt.problem_id,
             metric_value=receipt.metric_value,
+            metrics=receipt.metrics,
+            timing_samples_s=receipt.timing_samples_s,
+            warmup_samples_s=receipt.warmup_samples_s,
+            hostile_set_sha256=receipt.hostile_set_sha256,
         )
+        public_key = bytes.fromhex(receipt.signer_pubkey_hex)
+        if not verify_ed25519_signature(public_key, payload, bytes.fromhex(receipt.signature_hex)):
+            return False
+        if receipt.evidence_level > EvidenceLevel.LIMITED and not receipt.security_acceptance:
+            return False
+        needs_proof = (
+            receipt.evidence_level > EvidenceLevel.LIMITED
+            or receipt.hostile_attestations is not None
+            # The Witness was told mutants would follow, so a PASS must show their results.
+            or (outcome == "pass" and receipt.hostile_set_sha256 is not None)
+        )
+        return not needs_proof or _hostile_proof_valid(receipt, public_key)
     except ValueError:
         return False
-    return verify_ed25519_signature(
-        bytes.fromhex(receipt.signer_pubkey_hex),
-        payload,
-        bytes.fromhex(receipt.signature_hex),
-    )
 
 
 class MetricDirection(StrEnum):
@@ -563,6 +713,22 @@ class HostTelemetry(BaseModel):
         return value
 
 
+class HostileAttestation(BaseModel):
+    """Witness-signed rejection of one hostile mutant, bound to its primary replay.
+
+    The daemon, patch, base, environment and signer are those of the enclosing receipt.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    command_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    run_id: str = Field(min_length=1, max_length=128)
+    request_nonce: str = Field(min_length=16, max_length=128)
+    stdout_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stderr_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    signature_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
+
+
 class VerificationReceipt(BaseModel):
     """Tamper-evident receipt emitted exclusively by the independent Witness."""
 
@@ -597,6 +763,9 @@ class VerificationReceipt(BaseModel):
     # Ordered raw benchmark timing samples and warmup samples (P2-8).
     timing_samples_s: tuple[float, ...] | None = None
     warmup_samples_s: tuple[float, ...] | None = None
+    # The mutants the signed primary replay committed to, and their signed rejections.
+    hostile_set_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    hostile_attestations: tuple[HostileAttestation, ...] | None = None
 
     @field_validator("timing_samples_s", "warmup_samples_s", mode="before")
     @classmethod
