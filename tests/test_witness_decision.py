@@ -458,10 +458,27 @@ def test_audits_verify_rejections_and_are_reproducible(tmp_path: Path) -> None:
     assert not any(replace(tenth, audit_fraction=0.0).audits(b"k", i) for i in ids)
 
 
-def test_resubmitting_a_patch_never_redraws_its_audit(tmp_path: Path) -> None:
+def test_resubmitting_a_patch_never_redraws_its_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     policy = _screen(noise_allowance_ratio=0.0, audit_fraction=0.5)
-    draws: set[bool] = set()
-    for patch in range(12):
+    # A fixed ledger key, so the test can pick one patch with each answer up front.
+    key = "ab" * 32
+
+    def token_hex(_size: int) -> str:
+        return key
+
+    monkeypatch.setattr("swarmlab.contracts.ledger_db.secrets.token_hex", token_hex)
+    rules = relay.Policy(noise_floor_ratio=0.01, quorum=3)
+    by_draw = {
+        policy.audits(
+            bytes.fromhex(key),
+            audit_cohort(_make_problem(), _sample_patch("app.py", str(n)), policy, rules),
+        ): n
+        for n in range(64)
+    }
+    assert set(by_draw) == {True, False}
+    for drawn, patch in by_draw.items():
         payloads = [
             _payloads(
                 _run(tmp_path, [0.999], patch=str(patch), screen=policy, screen_score=0.999)[1],
@@ -471,9 +488,7 @@ def test_resubmitting_a_patch_never_redraws_its_audit(tmp_path: Path) -> None:
         ]
         assert len({p["attempt_id"] for p in payloads}) == 3
         assert len({p["audit_cohort"] for p in payloads}) == 1
-        assert len({p["audit"] for p in payloads}) == 1
-        draws.add(bool(payloads[0]["audit"]))
-    assert draws == {True, False}
+        assert [p["audit"] for p in payloads] == [drawn] * 3
 
 
 def test_audit_cohort_ignores_cosmetic_edits_but_not_code_or_policy() -> None:
