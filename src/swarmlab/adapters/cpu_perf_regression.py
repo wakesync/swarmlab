@@ -41,7 +41,7 @@ def list_tasks(split: Split | None = "train") -> tuple[Task, ...]:
     raw = (PACK / "manifest.json").read_bytes()
     if (
         hashlib.sha256(raw).hexdigest()
-        != "9ab587679e409ab1ac5b5adf5a07dde868a3e7065de76070b0c6e7b1ae83aa00"
+        != "7e3af31911c38a79cae6b54e86c877aea4156348dc8fd66c15833840a10abdce"
     ):
         raise ValueError("manifest drift")
     manifest = json.loads(raw)

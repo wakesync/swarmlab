@@ -43,7 +43,18 @@ PROXIES = {
     for name, keys in EXPORTS.items()
 }
 FRAME_ATTRIBUTES = frozenset(
-    "gi_frame cr_frame ag_frame f_back f_globals f_builtins f_locals tb_frame tb_next f_code".split()
+    [
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "f_back",
+        "f_globals",
+        "f_builtins",
+        "f_locals",
+        "tb_frame",
+        "tb_next",
+        "f_code",
+    ]
 )
 
 
