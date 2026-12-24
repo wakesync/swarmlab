@@ -1,0 +1,55 @@
+"""Offline flywheel artifacts. Output must be a new directory."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.rlvr.distill import (
+    build_ablation,
+    build_triage_dataset,
+    enrich_corpus,
+    filter_distillation_corpus,
+)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True, dest="command")
+    for name in ("enrich-provenance", "audit-corpus", "build-ablation", "build-triage-dataset"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("source", type=Path)
+        cmd.add_argument("--out", required=True, type=Path)
+        if name == "enrich-provenance":
+            cmd.add_argument(
+                "--events",
+                "--attestations",
+                required=True,
+                type=Path,
+                help="Independently trusted router JSONL; output still requires audit-corpus",
+            )
+        if name == "build-ablation":
+            cmd.add_argument(
+                "--student",
+                required=True,
+                help="Open-weight student. Supply enriched sft_train, openfrontier, unverified, held_out_repo and held_out_harness JSONL",
+            )
+            cmd.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    try:
+        if args.command == "build-ablation":
+            report = build_ablation(args.source, args.out, args.student, args.seed)
+        elif args.command == "enrich-provenance":
+            report = enrich_corpus(args.source, args.events, args.out)
+        elif args.command == "audit-corpus":
+            report = filter_distillation_corpus(args.source, args.out)
+        else:
+            report = build_triage_dataset(args.source, args.out)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(report, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
