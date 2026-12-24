@@ -53,12 +53,19 @@ EXPORTS = {
 FRAME_ATTRIBUTES = frozenset(
     [
         "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
         "cr_frame",
+        "cr_code",
+        "cr_await",
         "ag_frame",
+        "ag_code",
+        "ag_await",
         "f_back",
         "f_globals",
         "f_builtins",
         "f_locals",
+        "f_trace",
         "tb_frame",
         "tb_next",
         "f_code",
@@ -110,12 +117,51 @@ def compile_source(source: str) -> Any:
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             raise ValueError("reserved name")
-        if isinstance(node, ast.alias) and node.name.startswith("_"):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and (
+            node.name.startswith("__")
+        ):
+            raise ValueError("reserved name")
+        if isinstance(node, ast.arg) and node.arg.startswith("__"):
+            raise ValueError("reserved name")
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and any(
+            name.startswith("__") for name in node.names
+        ):
+            raise ValueError("reserved name")
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and (
+            node.name is not None and node.name.startswith("__")
+        ):
+            raise ValueError("reserved name")
+        if isinstance(node, ast.MatchMapping) and (
+            node.rest is not None and node.rest.startswith("__")
+        ):
+            raise ValueError("reserved name")
+        if isinstance(node, ast.keyword) and node.arg is not None and node.arg.startswith("__"):
+            raise ValueError("reserved name")
+        if isinstance(node, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)) and (
+            node.name.startswith("__")
+        ):
+            raise ValueError("reserved name")
+        if isinstance(node, ast.alias):
+            if any(part.startswith("_") for part in node.name.split(".")):
+                raise ValueError("private import")
+            if node.asname is not None and node.asname.startswith("__"):
+                raise ValueError("reserved name")
+        if isinstance(node, ast.ImportFrom) and (
+            node.level > 0
+            or (
+                node.module is not None
+                and any(part.startswith("_") for part in node.module.split("."))
+            )
+        ):
             raise ValueError("private import")
         if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
             raise ValueError("attribute mutation")
         if isinstance(node, ast.Attribute) and (
             node.attr.startswith("_") or node.attr in FRAME_ATTRIBUTES
+        ):
+            raise ValueError("private attribute")
+        if isinstance(node, ast.MatchClass) and any(
+            attr.startswith("_") or attr in FRAME_ATTRIBUTES for attr in node.kwd_attrs
         ):
             raise ValueError("private attribute")
     return compile(tree, "target.py", "exec")
@@ -150,10 +196,24 @@ def _build_proxies(names: set[str]) -> dict[str, FrozenNamespace]:
 
 
 def module(code: Any, proxies: dict[str, FrozenNamespace]) -> ModuleType:
-    def restricted_import(name: str, *args: object) -> FrozenNamespace:
-        if name not in proxies:
+    def _restricted_import(
+        name: str,
+        _globals: object = None,
+        _locals: object = None,
+        _fromlist: object = (),
+        level: int = 0,
+    ) -> FrozenNamespace:
+        if level != 0 or name not in proxies:
             raise ImportError(name)
         return proxies[name]
+
+    restricted_import = FunctionType(
+        _restricted_import.__code__,
+        {"ImportError": ImportError},
+        "__import__",
+        _restricted_import.__defaults__,
+        _restricted_import.__closure__,
+    )
 
     target = ModuleType("target")
     names = (

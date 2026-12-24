@@ -6,7 +6,7 @@
     "hidden_tests.py",
     "test_public.py"
   ],
-  "bench_sha256": "05abe8cf136112ed2bdb63cb7e4fc282b123bb2e95de27799e6b459d07599ddc",
+  "bench_sha256": "4aed408920ded8fc9b42b3a3a0e0d518e1af6838de17bb1444a31798e048c3e8",
   "tasks": [
     {
       "task_id": "suffix_match",

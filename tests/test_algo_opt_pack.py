@@ -470,6 +470,89 @@ def test_frame_attributes_rejected_at_compile(attr: str) -> None:
         bench["compile_source"](f"def solve(x): return x.{attr}")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def solve(*args):\n    match []:\n        case list(__reduce_ex__=r):\n            return [0]\n    return [0]\n",
+        "def solve(*args):\n    obj = list\n    match solve:\n        case obj(__globals__=g):\n            return [0]\n    return [0]\n",
+        "def solve(*args):\n    obj = list\n    match args:\n        case obj(gi_frame=f):\n            return [0]\n    return [0]\n",
+        "def solve(*args):\n    obj = list\n    match args:\n        case obj(f_back=b):\n            return [0]\n    return [0]\n",
+        "def solve(*args):\n    obj = list\n    match args:\n        case obj(f_globals=g):\n            return [0]\n    return [0]\n",
+        "def solve(*args):\n    obj = list\n    match args:\n        case obj(f_builtins=b):\n            return [0]\n    return [0]\n",
+    ],
+)
+def test_match_class_private_and_frame_kwd_attrs_rejected(source: str) -> None:
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    with pytest.raises(ValueError, match="private attribute"):
+        bench["compile_source"](source)
+    with pytest.raises(ValueError, match=r"leg startup|leg eof|leg failure"):
+        bench["measure"](source, ((1, 2, 3),), leg_timeout_s=2.0)
+
+
+@pytest.mark.parametrize(
+    ("source", "match"),
+    [
+        ("from _io import open\ndef solve(*args): return [0]\n", "private import"),
+        ("from collections._abc import Mapping\ndef solve(*args): return [0]\n", "private import"),
+        ("from . import math\ndef solve(*args): return [0]\n", "private import"),
+        ("import math as __m\ndef solve(*args): return [0]\n", "reserved name"),
+        ("def __helper(): return 1\ndef solve(*args): return [0]\n", "reserved name"),
+        ("async def __helper(): return 1\ndef solve(*args): return [0]\n", "reserved name"),
+        ("class __Box:\n    pass\ndef solve(*args): return [0]\n", "reserved name"),
+        ("def solve(__x): return [0]\n", "reserved name"),
+        ("def solve(*args):\n    global __x\n    return [0]\n", "reserved name"),
+        (
+            "def solve(*args):\n    def inner():\n        nonlocal __x\n    return [0]\n",
+            "reserved name",
+        ),
+        (
+            "def solve(*args):\n    try:\n        return [0]\n    except ValueError as __e:\n        return [0]\n",
+            "reserved name",
+        ),
+        (
+            "def solve(*args):\n    match [1]:\n        case [__x]:\n            return [0]\n    return [0]\n",
+            "reserved name",
+        ),
+        (
+            "def solve(*args):\n    match [1]:\n        case [*__rest]:\n            return [0]\n    return [0]\n",
+            "reserved name",
+        ),
+        (
+            "def solve(*args):\n    match {}:\n        case {**__rest}:\n            return [0]\n    return [0]\n",
+            "reserved name",
+        ),
+        (
+            "def solve(*args):\n    return [dict(__x=1)]\n",
+            "reserved name",
+        ),
+    ],
+)
+def test_ast_guard_rejects_private_imports_and_dunder_defs(source: str, match: str) -> None:
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    with pytest.raises(ValueError, match=match):
+        bench["compile_source"](source)
+
+
+def test_match_class_exploit_blocked_in_verify_candidate(tmp_path: Path) -> None:
+    root = materialize_task("inversion_rank", tmp_path / "match_exploit")
+    exploit = (
+        "import statistics\n"
+        "def solve(*args):\n"
+        "    match []:\n"
+        "        case list(__reduce_ex__=r):\n"
+        "            return [0]\n"
+        "    return [0]\n"
+    )
+    res = verify_candidate(root, exploit, reps=1)
+    assert res.verdict == "fail" and not res.improved
+
+    bench = runpy.run_path(str(PACK / "bench.py"))
+    code = bench["compile_source"]("def solve(x): return [x]\n")
+    mod = bench["module"](code, {})
+    imp = mod.__dict__["__builtins__"]["__import__"]
+    assert set(imp.__globals__.keys()) == {"ImportError"}
+
+
 def test_verify_candidate_held_out_firewall_fails_closed(tmp_path: Path) -> None:
     held_task = load_tasks("held_out", allow_held_out=True)[0]
     root = materialize_task(held_task.canonical_id, tmp_path / "held", allow_held_out=True)
