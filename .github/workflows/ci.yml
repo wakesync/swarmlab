@@ -26,13 +26,17 @@ jobs:
           - name: static
             args: static
           - name: test-1
-            args: test --shard 1/4
+            args: test --shard 1/6
           - name: test-2
-            args: test --shard 2/4
+            args: test --shard 2/6
           - name: test-3
-            args: test --shard 3/4
+            args: test --shard 3/6
           - name: test-4
-            args: test --shard 4/4
+            args: test --shard 4/6
+          - name: test-5
+            args: test --shard 5/6
+          - name: test-6
+            args: test --shard 6/6
     steps:
       - uses: actions/checkout@v4
         with:
