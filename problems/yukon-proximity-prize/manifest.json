@@ -73,7 +73,7 @@
           "lean4",
           "offline-only",
           "seed-claim-only",
-          "wrapper-sha256:4e591f056bbe5078"
+          "wrapper-sha256:4261ec9f520a608d"
         ],
         "title": "Proximity Prize (irs-reduction-threshold-lower)",
         "verifier": {
@@ -142,7 +142,7 @@
           "lean4",
           "offline-only",
           "seed-claim-only",
-          "wrapper-sha256:4e591f056bbe5078"
+          "wrapper-sha256:4261ec9f520a608d"
         ],
         "title": "Proximity Prize (irs-reduction-threshold-upper)",
         "verifier": {
@@ -211,7 +211,7 @@
           "lean4",
           "offline-only",
           "seed-claim-only",
-          "wrapper-sha256:4e591f056bbe5078"
+          "wrapper-sha256:4261ec9f520a608d"
         ],
         "title": "Proximity Prize (binary-irs-reduction-threshold-lower)",
         "verifier": {
@@ -280,7 +280,7 @@
           "lean4",
           "offline-only",
           "seed-claim-only",
-          "wrapper-sha256:4e591f056bbe5078"
+          "wrapper-sha256:4261ec9f520a608d"
         ],
         "title": "Proximity Prize (binary-irs-reduction-threshold-upper)",
         "verifier": {

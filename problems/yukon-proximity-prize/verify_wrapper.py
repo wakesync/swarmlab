@@ -184,6 +184,17 @@ def preflight() -> None:
 
 
 def run(selector: str) -> None:
+    def terminate(_sig: int, _frame: object) -> None:
+        raise GuestError("benchmark terminated")
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        _run(selector)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _run(selector: str) -> None:
     # A systemd transient service leaves the shell process group. Give it a
     # known name and a manager-enforced deadline as well as killing the group.
     unit = f"proximity-{os.getpid()}.service"
@@ -344,7 +355,9 @@ def verify(track: str) -> float:
     require(
         set(result) == {"score", "metrics"}
         and set(metrics) <= set(expected) | ancillary
-        and all(type(v) is Decimal and v == bits for v in (result["score"], metrics["bits"])),
+        and all(
+            type(v) in (int, Decimal) and v == bits for v in (result["score"], metrics["bits"])
+        ),
         "inconsistent score",
     )
     return cents / 100

@@ -103,6 +103,10 @@ def test_routes(tmp_path: Path, name: str, suffix: str, direction: str, seed: in
     assert problem.baseline_metric == seed
     _tree(tmp_path, t)
     assert _parse(tmp_path, _status(t), _report(t), t) == seed
+    constructive = f"'{t.theorem}' does not depend on any axioms\n".encode()
+    assert _parse(tmp_path, _status(t), constructive, t) == seed
+    with pytest.raises(ValueError, match="axiom"):
+        _parse(tmp_path, _status(t), constructive + _report(t), t)
     assert pack.validate_candidate_patch(
         _patch(t.submission_dir + "/Solution.lean", "import " + t.target),
         repo_root=tmp_path,
@@ -243,6 +247,12 @@ def test_artifact(tmp_path: Path, name: str) -> None:
         "modifyEnv foo",
         "setEnv foo",
         "debug.skipKernelTC",
+        "set_option debug.byAsSorry true",
+        "Lean.ofReduceBool",
+        "Lean.ofReduceNat",
+        "Lean.trustCompiler",
+        "Lean.lcProof",
+        "import Foreign.Data",
         "#exit",
         "#check foo",
         "#reduce foo",
@@ -360,7 +370,10 @@ def _wrapper() -> Any:
     spec = importlib.util.spec_from_file_location("prize_wrapper", WRAPPER)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Keep bytecode out of the sealed pack directory.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys, "dont_write_bytecode", True)
+        spec.loader.exec_module(module)
     return module
 
 
@@ -470,6 +483,10 @@ def _stub_guest(
     fallback.chmod(0o700)
     runtime.write_text(json.dumps({"sourceRef": pack.PINNED_BASE_SHA, "sha256": hashes}))
     result = _stub_score(t)
+    if mode in ("integer", "zero"):
+        bits = 53 if mode == "integer" else 0
+        (candidate / t.submission_dir / "score.txt").write_text(str(bits * 100))
+        result = result.replace("53.0", str(bits)).replace("5300", str(bits * 100))
     out = stage / ".yukon" / f"{t.name}-score.json"
     out.write_text(result)
     selector = ("binary-" if t.name.startswith("binary-") else "") + (
@@ -487,6 +504,8 @@ systemd-run --user --wait --pipe -- stub-command
 ./{w.TOOLS[0]}
 echo '{{"score": 999}}'
 """
+    if mode == "terminate":
+        script += 'kill -TERM "$PPID"; sleep 12\n'
     if mode == "timeout":
         script += "sleep 12\n"
     if mode == "oversize":
@@ -605,6 +624,9 @@ def test_wrapper_drift(tmp_path: Path) -> None:
 def test_ordinary_lean_additions(tmp_path: Path) -> None:
     _tree(tmp_path)
     lines = [
+        "import Std.Data.HashMap",
+        "import Batteries.Data.Rat.Basic",
+        "import Init.Data.Nat.Bitwise",
         "-- import is mentioned in a comment",
         "/-! The unsafe module contains /- admit -/ examples",
         "and native_decide in documentation. -/",
@@ -651,8 +673,9 @@ def test_upper_index_bound(tmp_path: Path, track: pack.Track) -> None:
         pack.validate_submission_tree(tmp_path, track_name=track.name)
 
 
-def test_stub_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    w = _stub_guest(tmp_path, monkeypatch, TRACK, mode="timeout")
+@pytest.mark.parametrize("mode", ["timeout", "terminate"])
+def test_stub_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    w = _stub_guest(tmp_path, monkeypatch, TRACK, mode=mode)
     kills: list[tuple[int, int]] = []
     killpg = os.killpg
 
@@ -661,7 +684,9 @@ def test_stub_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         killpg(group, sig)
 
     monkeypatch.setattr(os, "killpg", observe)
+    previous = signal.getsignal(signal.SIGTERM)
     assert w.main() == 3
+    assert signal.getsignal(signal.SIGTERM) is previous
     pid = int((tmp_path / "guest/shell-pid").read_text())
     assert kills == [(pid, signal.SIGKILL)]
     assert (tmp_path / "ctl-args").read_text().splitlines()[
@@ -675,3 +700,9 @@ def test_dirty_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rel: str) 
     (w.STAGE / rel).mkdir()
     assert w.main() == 3
     assert not (w.STAGE / "shell-pid").exists()
+
+
+@pytest.mark.parametrize("mode", ["integer", "zero"])
+def test_integer_scores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    w = _stub_guest(tmp_path, monkeypatch, TRACK, mode=mode)
+    assert w.verify(TRACK.name) == (53 if mode == "integer" else 0)

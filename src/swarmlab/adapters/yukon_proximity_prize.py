@@ -19,7 +19,7 @@ from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
 from swarmlab.sandbox.patch_guard import PatchGuardResult, inspect_unified_diff
 
 PACK_ID = "yukon-proximity-prize"
-PINNED_WRAPPER_SHA256 = "4e591f056bbe5078292d716fdb708d772d8e473a6a712e1096cd2d7bd7072b90"
+PINNED_WRAPPER_SHA256 = "4261ec9f520a608d7f51a65cf45295e0bd4fd8fd8a88f20bc4eb4e8e6fa8f4af"
 PINNED_BASE_SHA = "99fd12caf99385d85932f4c3e3d5b7f77000be69"
 REPO = "https://github.com/proximity-prize/proximity-prize"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
@@ -175,7 +175,7 @@ def _root(repo_root: Path, track: Track) -> Path:
 # Early rejection only. Accept the small quotation grammar used by local
 # notation, not arbitrary strings or interpolation. Never strip live RHS code.
 _BANNED = re.compile(
-    r"#(?:eval|exit|check|reduce)|(?<![a-zA-Z0-9_])(?:sorry|sorryAx|admit|axiom|axioms|unsafe|native_decide|run_cmd|run_elab|run_meta|run_tac|initialize|builtin_initialize|implemented_by|extern|elab|elab_rules|macro|macro_rules|syntax|syntax_cat|(?<!\.)module|importModules|withImportModules|addDecl|modifyEnv|setEnv|skipKernelTC)(?![a-zA-Z0-9_])"
+    r"#(?:eval|exit|check|reduce)|(?<![a-zA-Z0-9_])(?:sorry|sorryAx|admit|axiom|axioms|unsafe|native_decide|run_cmd|run_elab|run_meta|run_tac|initialize|builtin_initialize|implemented_by|extern|elab|elab_rules|macro|macro_rules|syntax|syntax_cat|(?<!\.)module|importModules|withImportModules|addDecl|modifyEnv|setEnv|skipKernelTC|ofReduceBool|ofReduceNat|trustCompiler|lcProof|byAsSorry)(?![a-zA-Z0-9_])"
 )
 
 
@@ -217,7 +217,14 @@ def _scan(line: str, track: Track, depth: int = 0) -> int:
             raise ValueError("ambiguous import")
         module = match[1]
         prefix = track.submission_dir.replace("/", ".") + "."
-        if module == track.target or module.partition(".")[0] in ("Mathlib", "ArkLib", "CompPoly"):
+        if module == track.target or module.partition(".")[0] in (
+            "Mathlib",
+            "ArkLib",
+            "CompPoly",
+            "Init",
+            "Std",
+            "Batteries",
+        ):
             return depth
         if not module.startswith(prefix) or not re.fullmatch(
             "[A-Za-z_][A-Za-z0-9_]*", module[len(prefix) :]
@@ -316,6 +323,8 @@ def _reject_number(_: str) -> object:
 
 def _audit(report: bytes, track: Track) -> None:
     text = report.decode("ascii").removesuffix("\n")
+    if text == f"'{track.theorem}' does not depend on any axioms":
+        return
     prefix = f"'{track.theorem}' depends on axioms: ["
     if not text.startswith(prefix) or not text.endswith("]"):
         raise ValueError("missing or malformed candidate axiom report")
