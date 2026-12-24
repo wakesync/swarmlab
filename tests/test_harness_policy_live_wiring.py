@@ -1763,3 +1763,77 @@ def test_p2_4_open_to_open_escalation_preserves_provenance_and_quarantines_unver
     assert clean_mixed.provenance["rights_class"] == "open_weight_oss"
     assert clean_mixed.provenance["served_models"] == "qwen3-coder,qwen3-235b"
     assert clean_mixed.provenance["provider_models"] == "qwen/qwen3-coder,qwen/qwen3-235b"
+
+    # Single-turn and repeated identical-turn unknown-model open_weight_oss claims
+    # must fail closed to quarantine before the identical-turn shortcut.
+    unknown_open = {
+        "served_model": "mystery-custom-model",
+        "provider_model": "mystery-custom-model",
+        "rights_class": "open_weight_oss",
+    }
+    for turns in ([unknown_open], [unknown_open, dict(unknown_open)]):
+        quarantined_unknown = LiveRunOutcome(
+            status="submitted",
+            turns=len(turns),
+            cost_usd=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            turn_provenance=turns,
+        )
+        assert quarantined_unknown.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+    # Legitimate single/repeated verified open turns and non-open turns remain preserved.
+    closed_turn: dict[str, str] = {
+        "served_model": "claude-opus-5-6",
+        "provider_model": "anthropic/claude-opus-5-6",
+        "rights_class": "closed_frontier_quarantined",
+    }
+    empty_turn: dict[str, str] = {}
+    preserved_cases: tuple[tuple[list[dict[str, str]], dict[str, str]], ...] = (
+        ([open_a], open_a),
+        ([open_a, dict(open_a)], open_a),
+        ([empty_turn], {}),
+        ([closed_turn], closed_turn),
+    )
+    for turns, expected in preserved_cases:
+        preserved = LiveRunOutcome(
+            status="submitted",
+            turns=len(turns),
+            cost_usd=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            turn_provenance=turns,
+        )
+        assert preserved.provenance == expected
+
+    # End-to-end single-turn and repeated identical-turn unknown-model open_weight_oss runs.
+    mystery_bash = replace(
+        _tool_turn("bash", {"cmd": "ls"}),
+        served_model="mystery-custom-model",
+        provider_model="mystery-custom-model",
+        rights_class="open_weight_oss",
+    )
+    mystery_finish = replace(
+        _tool_turn("finish", {"summary": "mystery"}),
+        served_model="mystery-custom-model",
+        provider_model="mystery-custom-model",
+        rights_class="open_weight_oss",
+    )
+    for label, turns in (
+        ("single_unknown_open", [mystery_finish]),
+        ("repeated_unknown_open", [mystery_bash, mystery_finish]),
+    ):
+        out_mystery = _agent(
+            tmp_path / label,
+            PolicyAwareClient(turns, model_name="mystery-custom-model"),
+            policy=None,
+            limits=AgentLimits(max_turns=4),
+        ).run()
+        assert out_mystery.status == "submitted"
+        assert out_mystery.provenance == {"rights_class": "closed_frontier_quarantined"}
+        assert out_mystery.attempt is not None
+        assert out_mystery.attempt.metadata["rights_class"] == "closed_frontier_quarantined"
+        assert "served_model" not in out_mystery.attempt.metadata
+        assert out_mystery.transcript_path is not None
+        mystery_transcript = json.loads(out_mystery.transcript_path.read_text(encoding="utf-8"))
+        assert mystery_transcript["rights_class"] == "closed_frontier_quarantined"

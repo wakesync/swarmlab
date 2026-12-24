@@ -5889,6 +5889,11 @@ class LiveRunOutcome:
         # Missing evidence on even one turn taints an otherwise attributed episode.
         if not self.turn_provenance:
             return {}
+        if any(
+            turn.get("rights_class") == "open_weight_oss" and not _is_verified_open_turn(turn)
+            for turn in self.turn_provenance
+        ):
+            return {"rights_class": _QUARANTINE}
         first = self.turn_provenance[0]
         if all(turn == first for turn in self.turn_provenance):
             return dict(first)
