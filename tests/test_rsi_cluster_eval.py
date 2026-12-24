@@ -146,6 +146,7 @@ def test_guest_without_python_is_excluded_by_the_probe(
     worker: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def missing(_session_id: str, _cmd: str) -> dict[str, object]:
+        assert all(module in _cmd for module in ("sqlite3", "ctypes", "resource"))
         return {"exit_code": 127, "stdout": ""}
 
     monkeypatch.setattr(worker, "_exec", missing)
@@ -158,6 +159,10 @@ def test_guest_without_python_is_excluded_by_the_probe(
     "url",
     [
         "http://example.com:18910",
+        "http://169.254.169.254",
+        "http://[fe80::1]",
+        "http://240.0.0.1",
+        "http://192.0.2.1",
         "http://8.8.8.8:18910",
         "http://0.0.0.0:18910",
         "http://u:p@10.0.0.1",
@@ -320,6 +325,67 @@ def test_inconsistent_cpu_report_is_unmeasured(changes: dict[str, Any]) -> None:
         parse_cpu_verdict(_report(**changes), 9)
 
 
+@pytest.mark.parametrize("code", [400, 401, 403])
+@pytest.mark.parametrize("probe", [True, False])
+def test_refused_session_excluded(worker: Any, code: int, probe: bool) -> None:
+    with cli.MockWorker(TOKEN, "healthy") as healthy:
+        worker.fault = _fail_first("POST", "/v1/sessions", code, 99)
+        evaluator = _evaluator(worker, healthy, attempts=1)
+        evaluator.check_nodes(probe_guest=probe)
+        assert _cpu(evaluator).speedup == 4.0
+        assert _status(evaluator)["nodes"] == ["healthy"]
+        assert len(_posts(worker)) == 1
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_strict_numbers(constant: str) -> None:
+    with pytest.raises(WorkerFault):
+        parse_ticket_outputs('[{"value":' + constant + "}]", 1, 1)
+    assert not cli.case_matches({"expected": float(constant)}, (float(constant),))
+
+
+def test_deep_answer() -> None:
+    value: object = 0
+    for _ in range(sys.getrecursionlimit() + 10):
+        value = [value]
+    assert not cli.case_matches({"expected": 0}, (value,))
+
+
+def test_shutdown_not_verifier_error(worker: Any, tmp_path: Path) -> None:
+    evaluator = _evaluator(worker)
+    evaluator.stopping = lambda: True
+    task = cli.ClusterSmokeTasks(evaluator).open(TICKET_PACK, "query", tmp_path)
+    with pytest.raises(cli.Stopping):
+        task.grade(task.base)
+    assert not worker.jobs
+
+
+def test_shutdown_leaves_no_error_episodes(tmp_path: Path) -> None:
+    with _loop(tmp_path) as (loop, mock):
+        loop._evaluator.stopping = lambda: True
+        loop.run(1)
+        status = json.loads((tmp_path / "state/status.json").read_text())
+        assert status["train_errors"] == 0 and not mock.jobs
+        episodes = tmp_path / "state/episodes.jsonl"
+        assert not episodes.exists() or not episodes.read_text()
+
+
+def test_incumbent_ticket_child_outage(tmp_path: Path) -> None:
+    with _loop(tmp_path) as (loop, mock):
+
+        def result(job: dict[str, Any]) -> object:
+            if job["kind"] == "ticket" and job["source"].strip() in ("LEVEL = 2", "LEVEL = 0"):
+                return [None] * len(job["inputs"])
+            return cli.mock_result(job)
+
+        mock.result = result
+        loop.run(1)
+        record = loop.archive.records()[0]
+        assert record.train_gate.incumbent_error_rate > 0
+        assert not record.promoted and record.holdout_gate is None
+        assert loop.archive.load_incumbent() == DEFAULT_HARNESS_POLICY
+
+
 def test_ticket_outputs() -> None:
     assert parse_ticket_outputs('[{"value": 1}, null]', 2, 1) == [(1,), None]
     assert parse_ticket_outputs('[{"value": 1}, null]', 4, 1) == [(1,), None, None, None]
@@ -360,6 +426,10 @@ def test_held_out_tasks_stay_sealed(worker: Any, tmp_path: Path) -> None:
     assert worker.requests == []
 
 
+def _missing_child(job: dict[str, Any]) -> list[None]:
+    return [None] * len(job["inputs"])
+
+
 def test_local_grader_is_never_used(
     worker: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -371,15 +441,24 @@ def test_local_grader_is_never_used(
     monkeypatch.setattr(cli.ticket_pack, "verify_ticket_patch", refuse)
     tasks = cli.ClusterPackTasks(_evaluator(worker))
     for index, (pack, task_id) in enumerate(tasks.keys("train")):
+        if pack != CPU_PACK:
+            worker.result = _missing_child
+            with pytest.raises(cli.VerifierError, match="baseline"):
+                tasks.open(pack, task_id, tmp_path / str(index)).grade("LEVEL = 4\n")
+            continue
         grade = tasks.open(pack, task_id, tmp_path / str(index)).grade("LEVEL = 4\n")
         assert grade.passed is (pack == CPU_PACK)
-    assert len(worker.jobs) == 16
 
 
 def test_ticket_job_carries_no_expected_values(worker: Any, tmp_path: Path) -> None:
     task = cli.ClusterPackTasks(_evaluator(worker)).open(TICKET_PACK, "query", tmp_path)
-    task.grade(task.base)
-    (job,) = worker.jobs
+    worker.result = _missing_child
+    with pytest.raises(cli.VerifierError, match="baseline"):
+        task.grade("broken")
+    job, reference = worker.jobs[:2]
+    assert reference["source"] == task.base
+    assert reference["inputs"] == job["inputs"][: reference["visible"]]
+    assert reference["visible"] < job["visible"] and "expected" not in reference
     assert job["files"] == {} and "expected" not in json.dumps(job["inputs"])
     assert set(job) == {
         *("kind", "files", "child", "task_id", "source"),
@@ -456,7 +535,9 @@ def _loop(tmp_path: Path, chat: Any = None, *, mode: str = "smoke") -> Generator
 def test_live_cluster_status(tmp_path: Path) -> None:
     with _loop(tmp_path, mode="live") as (_, mock):
         status = json.loads((tmp_path / "state/status.json").read_text())
-        assert status["security_acceptance"] is True
+        assert status["security_acceptance"] is False
+        assert status["cluster"]["isolation"] == "cpu_firecracker"
+        assert status["witness_verified"] is False
         assert not mock.requests
 
 
@@ -541,6 +622,7 @@ def test_mock_cluster_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert status["cluster"]["isolation"] == "cpu_firecracker"
     assert status["allow_unsandboxed_reason"] == ""
     assert status["security_acceptance"] is False
+    assert status["witness_verified"] is False
     for path in state.iterdir():
         assert "smoke-held_out" not in path.read_text(), path.name
 

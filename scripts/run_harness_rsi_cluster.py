@@ -45,6 +45,7 @@ from run_harness_rsi import (
     PackTasks,
     RouterChat,
     SmokeTasks,
+    Stopping,
     Task,
     Tasks,
     VerifierError,
@@ -65,6 +66,7 @@ from swarmlab.rsi.cluster_eval import (
     MAX_SOURCE_BYTES,
     TOKEN_HEADER,
     ClusterError,
+    EvaluationStopping,
     FirecrackerEvaluator,
     WorkerClient,
 )
@@ -81,6 +83,8 @@ def _bounded(grade: Callable[[str], Grade]) -> Callable[[str], Grade]:
             return Grade(False, "the submission is too large")
         try:
             return grade(source)
+        except EvaluationStopping as exc:
+            raise Stopping from exc
         except ClusterError as exc:
             raise VerifierError(str(exc)) from exc
 
@@ -121,21 +125,36 @@ def case_matches(case: dict[str, Any], output: tuple[object] | None) -> bool:
         if not isinstance(actual, list) or len(cast(list[object], actual)) != 2:
             return False
         actual = cast(list[object], actual)[0]
-    return json.dumps(actual, sort_keys=True) == json.dumps(case["expected"], sort_keys=True)
+    try:
+        return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(
+            case["expected"], sort_keys=True, allow_nan=False
+        )
+    except (ValueError, RecursionError):
+        return False
 
 
 def ticket_grader(
-    evaluator: FirecrackerEvaluator, child: str, task_id: str, suites: dict[str, Any]
+    evaluator: FirecrackerEvaluator, child: str, task_id: str, suites: dict[str, Any], baseline: str
 ) -> Callable[[str], Grade]:
     """Send case inputs to a VM and compare the answers here."""
     visible = [(s, c) for s in ("public", "regression") for c in suites[s]]
     hidden: list[dict[str, Any]] = suites["hidden"]
-    inputs = [c["inputs"] for _, c in visible] + [c["inputs"] for c in hidden]
+    cases = [c for _, c in visible] + hidden
+    inputs = [c["inputs"] for c in cases]
     if not all(suites[s] for s in ("public", "regression", "hidden")):
         raise ValueError("every suite needs a case")
 
     def grade(source: str) -> Grade:
-        outputs = evaluator.run_ticket(child, task_id, source, inputs, visible=len(visible))
+        outputs = evaluator.run_ticket(
+            child,
+            task_id,
+            source,
+            inputs,
+            visible=len(visible),
+            baseline=baseline,
+            public=len(suites["public"]),
+            matches=lambda i, output: case_matches(cases[i], output),
+        )
         failures: tuple[dict[str, object], ...] = tuple(
             {"suite": suite, "inputs": case["inputs"], "expected": case["expected"]}
             for (suite, case), output in zip(visible, outputs, strict=False)
@@ -174,7 +193,9 @@ class ClusterPackTasks(PackTasks):
         else:
             files = ticket_pack._load(task_id)  # pyright: ignore[reportPrivateUsage]
             child = ticket_pack._CHILD  # pyright: ignore[reportPrivateUsage]
-            grade = ticket_grader(self._evaluator, child, task_id, json.loads(files["cases.json"]))
+            grade = ticket_grader(
+                self._evaluator, child, task_id, json.loads(files["cases.json"]), task.base
+            )
         return replace(task, grade=grade)
 
 
@@ -192,7 +213,7 @@ class ClusterSmokeTasks(SmokeTasks):
             suite: [{"inputs": [suite], "expected": [suite]}]
             for suite in ("public", "regression", "hidden")
         }
-        return replace(task, grade=ticket_grader(self._evaluator, "", task_id, suites))
+        return replace(task, grade=ticket_grader(self._evaluator, "", task_id, suites, task.base))
 
 
 class ClusterRSILoop(HarnessRSILoop):
@@ -202,8 +223,9 @@ class ClusterRSILoop(HarnessRSILoop):
         self._evaluator = evaluator
         super().__init__(*args, **kwargs)
         evaluator.stopping = lambda: self.stopping
+        # Interactive sessions provide neither signed Witness receipts nor teardown attestation.
         self.update_status(
-            cluster=evaluator.status(), security_acceptance=self.settings.mode == "live"
+            cluster=evaluator.status(), security_acceptance=False, witness_verified=False
         )
 
     def run_generation(self, generation: int) -> bool:
@@ -226,7 +248,9 @@ def mock_result(job: dict[str, Any]) -> object:
     match = re.search(r"LEVEL = (\d+)", str(job["source"]))
     level = int(match[1]) if match else 0
     if job["kind"] == "ticket":
-        return [{"value": inputs} if level else None for inputs in job["inputs"]]
+        return [
+            {"value": inputs} if level or inputs == ["public"] else None for inputs in job["inputs"]
+        ]
     slow, fast = max(1, level) * 1_000_000, 1_000_000
     return {
         "verdict": "pass" if level else "fail",

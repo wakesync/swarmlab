@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 __all__ = [
     "ClusterError",
     "CpuVerdict",
+    "EvaluationStopping",
     "FirecrackerEvaluator",
     "NodeHealth",
     "NodeIneligible",
@@ -71,6 +72,7 @@ from pathlib import Path
 if sys.version_info < (3, 12):
     sys.exit(78)
 if len(sys.argv) == 1:
+    import ctypes, resource, sqlite3
     print("ready")
     sys.exit(0)
 packed = base64.b64decode(Path(sys.argv[1]).read_bytes(), validate=True)
@@ -150,6 +152,10 @@ class ClusterError(RuntimeError):
     """The verification was not measured. Never treat this as a wrong answer."""
 
 
+class EvaluationStopping(ClusterError):
+    """The coordinator requested shutdown."""
+
+
 class WorkerFault(ClusterError):
     """A transport or worker failure. A fresh VM may succeed."""
 
@@ -173,7 +179,10 @@ def check_worker_url(url: str) -> str:
     host = parts.hostname or ""
     try:
         address = ipaddress.ip_address(host)
-        private = address.is_private and not address.is_unspecified
+        private = address.is_loopback or any(
+            address in ipaddress.ip_network(net)
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+        )
     except ValueError:
         private = host == "localhost"
     if parts.scheme not in ("http", "https") or not host:
@@ -236,6 +245,8 @@ class WorkerClient:
         except urllib.error.HTTPError as exc:
             # The reply body may echo guest details, so report only the status.
             exc.close()
+            if path == "/v1/sessions" and exc.code in (400, 401, 403):
+                raise NodeIneligible(f"worker refused sessions with HTTP {exc.code}") from None
             if exc.code == 429:
                 raise WorkerBusy("worker is at capacity") from None
             if exc.code in (408, 409) or exc.code >= 500:
@@ -326,9 +337,13 @@ class CpuVerdict:
     error: str
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(value)
+
+
 def _loads(stdout: str) -> object:
     try:
-        return json.loads(stdout)
+        return json.loads(stdout, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         raise WorkerFault("guest sent a malformed result") from None
 
@@ -516,7 +531,7 @@ class FirecrackerEvaluator:
         with self._vm(node, health) as session_id:
             code, stdout = node.client.exec(session_id, self._driver(), timeout_s=30)
         if code != 0 or stdout != "ready\n":
-            reason = "guest image has no Python 3.12"
+            reason = "guest image has no Python 3.12 or lacks ticket dependencies"
             self._exclude(node, reason)
             raise NodeIneligible(reason)
 
@@ -524,7 +539,7 @@ class FirecrackerEvaluator:
         with self._ready:
             while True:
                 if self.stopping():
-                    raise ClusterError("evaluation is stopping")
+                    raise EvaluationStopping("evaluation is stopping")
                 usable = [n for n in self._nodes if not n.excluded]
                 if not usable:
                     raise ClusterError("no eligible Firecracker node is left")
@@ -549,9 +564,13 @@ class FirecrackerEvaluator:
 
     @contextlib.contextmanager
     def _vm(self, node: _Node, health: NodeHealth) -> Generator[str]:
-        session_id, daemon_id = node.client.create_session(
-            vcpus=self._vcpus, mem_mib=self._mem_mib, work_mib=health.work_mib
-        )
+        try:
+            session_id, daemon_id = node.client.create_session(
+                vcpus=self._vcpus, mem_mib=self._mem_mib, work_mib=health.work_mib
+            )
+        except NodeIneligible as exc:
+            self._exclude(node, str(exc))
+            raise
         with self._ready:
             self._vms += 1
         try:
@@ -593,7 +612,13 @@ class FirecrackerEvaluator:
                 raise WorkerFault(f"guest driver exited with {code}")
             return parse(stdout)
 
-    def _run[T](self, job: Mapping[str, object], timeout_s: int, parse: Callable[[str], T]) -> T:
+    def _run[T](
+        self,
+        job: Mapping[str, object],
+        timeout_s: int,
+        parse: Callable[[str], T],
+        validate: Callable[[_Node, T], None] | None = None,
+    ) -> T:
         packed = zlib.compress(json.dumps(job, allow_nan=False).encode())
         busy_until = time.monotonic() + self._busy_wait_s
         failures = waits = 0
@@ -601,7 +626,10 @@ class FirecrackerEvaluator:
         while True:
             node = self._pick(avoid)
             try:
-                return self._attempt(node, packed, timeout_s, parse)
+                result = self._attempt(node, packed, timeout_s, parse)
+                if validate is not None:
+                    validate(node, result)
+                return result
             except NodeIneligible:
                 continue  # Excluded now. _pick raises once no node is left.
             except WorkerBusy:
@@ -643,7 +671,16 @@ class FirecrackerEvaluator:
         return self._run(job, _CPU_TIMEOUT_S, lambda out: parse_cpu_verdict(out, reps))
 
     def run_ticket(
-        self, child: str, task_id: str, source: str, inputs: Sequence[object], *, visible: int
+        self,
+        child: str,
+        task_id: str,
+        source: str,
+        inputs: Sequence[object],
+        *,
+        visible: int,
+        baseline: str,
+        public: int,
+        matches: Callable[[int, tuple[object] | None], bool],
     ) -> list[tuple[object] | None]:
         """Collect the candidate's answers. The first ``visible`` inputs always all run."""
         job = {
@@ -656,7 +693,22 @@ class FirecrackerEvaluator:
             "visible": visible,
             "case_timeout_s": _CASE_TIMEOUT_S,
         }
+
+        def validate(node: _Node, outputs: list[tuple[object] | None]) -> None:
+            if all(matches(i, output) for i, output in enumerate(outputs)):
+                return
+            # A fresh VM on the same worker distinguishes a broken image from a wrong answer.
+            reference = dict(job, source=baseline, inputs=list(inputs[:public]), visible=public)
+            answers = self._attempt(
+                node,
+                zlib.compress(json.dumps(reference, allow_nan=False).encode()),
+                timeout_s,
+                lambda out: parse_ticket_outputs(out, public, public),
+            )
+            if not all(matches(i, output) for i, output in enumerate(answers)):
+                raise WorkerFault("the pinned baseline fails its public cases")
+
         timeout_s = min(1800, 30 + (_CASE_TIMEOUT_S + 1) * len(inputs))
         return self._run(
-            job, timeout_s, lambda out: parse_ticket_outputs(out, len(inputs), visible)
+            job, timeout_s, lambda out: parse_ticket_outputs(out, len(inputs), visible), validate
         )
