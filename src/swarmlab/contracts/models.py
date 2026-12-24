@@ -10,7 +10,15 @@ from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class MetricDirection(StrEnum):
@@ -216,6 +224,17 @@ class ToolStep(BaseModel):
     output_summary: str
     exit_code: int | None = None
     duration_ms: int = Field(default=0, ge=0)
+
+    reasoning_content: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_reasoning(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # The v1 ledger hashes the Python dump, including explicit nulls for
+        # older fields. Do not globally exclude_none or change legacy bytes.
+        data: dict[str, object] = handler(self)
+        if not self.reasoning_content or not self.reasoning_content.strip():
+            data.pop("reasoning_content", None)
+        return data
 
 
 class TrajectoryRecord(BaseModel):

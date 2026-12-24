@@ -226,12 +226,15 @@ def scrub_text(text: str) -> tuple[str, int]:
 
 
 def _scrub_step(step: ToolStep) -> ToolStep:
+    from swarmlab.harness.reasoning import safe_reasoning
+
     tool_name, _ = scrub_text(step.tool_name)
     input_summary, _ = scrub_text(step.input_summary)
     output_summary, _ = scrub_text(step.output_summary)
     return step.model_copy(
         update={
             "tool_name": tool_name,
+            "reasoning_content": safe_reasoning(step.reasoning_content),
             "input_summary": input_summary,
             "output_summary": output_summary,
         }
