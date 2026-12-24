@@ -2519,7 +2519,8 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     from swarmlab.rlvr._secret_guard import detect_credential
 
     # Exact R5 Blocker 6 reproducers that previously stalled ~49s at 64 KiB.
-    t0 = time.monotonic()
+    # CPU time excludes time descheduled by other CI shards.
+    t0 = time.process_time()
     for text in (
         "token=" * 10_922,
         "token = a.b, " * 5_000,
@@ -2527,20 +2528,20 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
         "https://" + ("a" * 100_000),
     ):
         assert detect_credential(redact_secrets(text)) is None
-    elapsed_64k = time.monotonic() - t0
+    elapsed_64k = time.process_time() - t0
     assert elapsed_64k < 0.5, f"expected linear-time guard, took {elapsed_64k:.3f}s"
 
     # Linear ratio check: 4x input length must stay well below quadratic 16x growth.
     small = "token = a.b, " * 2_000
     large = "token = a.b, " * 8_000
-    t_s0 = time.monotonic()
+    t_s0 = time.process_time()
     _ = detect_credential(small)
     _ = redact_secrets(small)
-    dt_small = max(time.monotonic() - t_s0, 1e-4)
-    t_l0 = time.monotonic()
+    dt_small = max(time.process_time() - t_s0, 1e-4)
+    t_l0 = time.process_time()
     _ = detect_credential(large)
     _ = redact_secrets(large)
-    dt_large = time.monotonic() - t_l0
+    dt_large = time.process_time() - t_l0
     assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
 
 
@@ -2567,25 +2568,28 @@ def test_r7_linear_scaling_cli_flags() -> None:
         "curl_empty_user": 6_500,
         "mysql_repeat": 10_922,
         "git_u_repeat": 9_362,
-        "semi_u_repeat": 1_920,
+        "semi_u_repeat": 4_369,  # 15 bytes per repetition
     }
 
-    t_all = time.monotonic()
+    t_all = time.process_time()
     for name, fn, expect_detect in builders:
         k_large = counts_64k[name]
         k_small = k_large // 4
         small = fn(k_small)
         large = fn(k_large)
 
-        t_s0 = time.monotonic()
+        # Warm each path before comparing CPU times, excluding runner preemption.
+        detect_credential(small)
+        redact_secrets(small)
+        t_s0 = time.process_time()
         _ = detect_credential(small)
         _ = redact_secrets(small)
-        dt_small = max(time.monotonic() - t_s0, 0.005)
+        dt_small = time.process_time() - t_s0
 
-        t_l0 = time.monotonic()
+        t_l0 = time.process_time()
         det = detect_credential(large)
         red = redact_secrets(large)
-        dt_large = time.monotonic() - t_l0
+        dt_large = time.process_time() - t_l0
 
         if expect_detect:
             assert det == "cli_flag", f"{name}: expected cli_flag, got {det!r}"
@@ -2593,12 +2597,12 @@ def test_r7_linear_scaling_cli_flags() -> None:
             assert det is None, f"{name}: unexpected detection {det!r}"
         assert detect_credential(red) is None, f"{name}: redaction left credential"
         assert redact_secrets(red) == red, f"{name}: second pass not stable"
-        # Quadratic 4x input growth would yield ~16x time; 5ms floor prevents slow-CI jitter.
-        assert dt_large < 1.5 and (dt_large / dt_small) < 10.0, (
+        # Quadratic 4x input growth would yield ~16x CPU time.
+        assert dt_large < 1.5 and dt_large < 10.0 * dt_small, (
             f"{name}: non-linear scaling dt_small={dt_small:.4f}s dt_large={dt_large:.4f}s"
         )
 
-    assert time.monotonic() - t_all < 3.0
+    assert time.process_time() - t_all < 3.0
 
 
 def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: Path) -> None:
