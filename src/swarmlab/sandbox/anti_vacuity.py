@@ -1035,10 +1035,19 @@ def _scan_rust(
 
 
 def _std_imports(code: str) -> Counter[str]:
-    modules = r"\b(net|fs|process)\b"
+    modules = r"\b(net|fs|process|env)\b"
     counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, code))
-    for match in re.finditer(r"\buse\s+(?:::\s*)?(?:std|core)\s*::([^;]*)", code):
-        counts.update(re.findall(modules, match.group(1)))
+    for decl in _USE_DECL.finditer(code):
+        if re.search(r"\b(?:std|core)\b", decl[0]):
+            counts["restricted_import"] += len(re.findall(r"\bas\b|\*", decl[0]))
+            counts.update(re.findall(modules, decl[0]))
+    for pattern in (
+        r"\bextern\s+crate\b",
+        r"\benv\s*::\s*(?:var|args)(?:_os)?\b",
+        r"\bcrate\s*::\s*(?:read_file|create)\b",
+        r"\b(?:read_file|create)\s*\(",
+    ):
+        counts[pattern] = len(re.findall(pattern, code))
     return counts
 
 
