@@ -70,6 +70,12 @@ def boot_config() -> dict[str, Any]:
     return config
 
 
+def write_trusted(path: Path, text: str) -> None:
+    """Write a file that is not group-writable, whatever the umask is."""
+    path.write_text(text)
+    path.chmod(0o644)
+
+
 @dataclass
 class Bundle:
     root: Path
@@ -91,7 +97,7 @@ class Bundle:
 
     def seal(self) -> None:
         """Write the config and manifest and pin what is on disk now."""
-        (self.images / "vm-config.json").write_text(json.dumps(self.config))
+        write_trusted(self.images / "vm-config.json", json.dumps(self.config))
         for role, entry in self.manifest["artifacts"].items():
             data = (self.images / entry["file"]).read_bytes()
             entry.update(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
@@ -99,12 +105,12 @@ class Bundle:
         self.write_manifest(json.dumps(self.manifest))
 
     def write_manifest(self, text: str) -> None:
-        self.manifest_path.write_text(text)
+        write_trusted(self.manifest_path, text)
         self.pins["sha256"]["manifest"] = hashlib.sha256(text.encode()).hexdigest()
         self.write_pins()
 
     def write_pins(self) -> None:
-        self.pins_path.write_text(json.dumps(self.pins))
+        write_trusted(self.pins_path, json.dumps(self.pins))
 
     def verify(self) -> rm.Report:
         return rm.verify(self.manifest_path, self.pins_path, self.images)
@@ -384,7 +390,7 @@ def test_strict_json(bundle: Bundle, text: str) -> None:
         value = text.removeprefix('{"guest_uid": ').removesuffix("}")
         bundle.write_manifest(good.replace('"guest_uid": 1000', f'"guest_uid": {value}'))
         assert bundle.problems() == {"manifest": "VIOLATION"}
-    bundle.pins_path.write_text(text)
+    write_trusted(bundle.pins_path, text)
     assert bundle.problems() == {"pins": "VIOLATION"}
 
 
@@ -420,6 +426,48 @@ def test_only_regular_files_are_read(
     assert found.status == "VIOLATION"
     if kind in ("fifo", "directory"):
         assert found.detail == "not a regular file"
+
+
+@pytest.mark.parametrize(
+    ("path", "detail"),
+    [
+        (".", "not a regular file"),
+        ("/", "not a regular file"),
+        ("..", "path contains '..'"),
+        ("/tmp/..", "path contains '..'"),
+        ("/no/such/dir/..", "path contains '..'"),
+        ("/no/such/../file.json", "path contains '..'"),
+    ],
+)
+@pytest.mark.parametrize("target", ["pins", "manifest"])
+def test_paths_that_name_no_file_are_refused_not_missing(
+    bundle: Bundle, target: str, path: str, detail: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = {"pins": bundle.pins_path, "manifest": bundle.manifest_path, target: Path(path)}
+    report = rm.verify(paths["manifest"], paths["pins"], bundle.images)
+    assert report.failing == [rm.Check(target, "VIOLATION", detail)]
+    assert report.verdict == "REFUSED"
+    argv = bundle.argv()
+    argv[argv.index(f"--{target}") + 1] = path
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "failing": {target: "VIOLATION"},
+        "verdict": "REFUSED",
+    }
+
+
+def test_parent_components_in_directories_are_refused(bundle: Bundle) -> None:
+    argv = bundle.argv()
+    for directory in (bundle.root / "absent" / "..", bundle.images / ".." / "images"):
+        report = rm.verify(bundle.manifest_path, bundle.pins_path, directory)
+        artifacts = [check for check in report.checks if check.id.startswith("artifact.")]
+        assert len(artifacts) == len(rm.MAX_BYTES)
+        assert {(c.status, c.detail) for c in artifacts} == {("VIOLATION", "path contains '..'")}
+        assert report.verdict == "REFUSED"
+        with pytest.raises(ValueError):
+            rm.publish(report, directory)
+        assert main([*argv[:-1], str(directory)]) == 4
+    assert list((bundle.root / "out").iterdir()) == []
 
 
 def test_symlinked_directory_is_refused(bundle: Bundle) -> None:

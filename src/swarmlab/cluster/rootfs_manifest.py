@@ -325,6 +325,11 @@ def _hash(
     jailer_uid: int | None = None,
 ) -> _File:
     """Hash one file from one descriptor, keeping its first ``keep`` bytes."""
+    # Before any open, so that a bad path is never reported as a missing file.
+    if ".." in (*directory.parts, name):
+        raise _Problem("VIOLATION", "path contains '..'")
+    if name in ("", "."):  # Path(".") and Path("/") have no name.
+        raise _Problem("VIOLATION", "not a regular file")
     try:
         with _directory(directory) as parent:
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
