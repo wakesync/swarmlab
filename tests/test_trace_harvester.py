@@ -2354,6 +2354,8 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
             payload={
                 "attempt_id": attempt_id,
                 "rollout_id": "fleet-run-1-leg-0",
+                "served_model": "actual",
+                "rights_class": "internal",
                 "verdict": "pass",
                 "metric_value": 0.80,
                 "replicates": 3,
@@ -2404,6 +2406,8 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
     assert report.sft_positive == 1
     assert len(traces) == 1
     assert traces[0].model_id == "tier:frontier"
+    assert traces[0].witness_meta["served_model"] == "actual"
+    assert traces[0].witness_meta["rights_class"] == "internal"
 
 
 def test_r5_ancestor_symlink_output_and_secrets_file_refusal(tmp_path: Path) -> None:

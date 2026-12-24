@@ -870,6 +870,16 @@ def _parse_and_validate_record(
     witness_meta = _as_dict(cleaned_meta_obj)
     if witness_meta is None:
         raise ValueError("redacted witness_meta is not a JSON object")
+    for key in (
+        "tools",
+        "tool_manifest",
+        "served_model",
+        "provider_model",
+        "rights_class",
+        "provenance",
+    ):
+        if key in obj:
+            witness_meta[key] = _defensive_redact_obj(obj[key], extra_secrets)
     witness_meta["security_acceptance"] = security_acceptance
 
     raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
@@ -1004,15 +1014,41 @@ class _Drop(ValueError):
     pass
 
 
-def _tools(system: str, steps: _Chat) -> tuple[_Chat, bool]:
-    # Older/custom prompts omit the inventory. Use the base set plus observed
-    # optional tools only, and report this fallback separately.
-    inventory = next((line for line in system.splitlines() if line.startswith("Tools: bash(")), "")
-    observed = [s.get("tool") for s in steps] if not inventory else []
+def _tools(system: str, steps: _Chat, meta: dict[str, object]) -> tuple[_Chat, bool]:
+    # Only recover names. Never trust supplied parameter schemas over the harness.
+    for source in (steps[0], meta):
+        manifest = source.get("tool_manifest", source.get("tools"))
+        if manifest is None:
+            continue
+        items = _as_list((_as_dict(manifest) or {}).get("tools", manifest))
+        if items is None:
+            raise ValueError("invalid tool manifest")
+        names: set[str] = set()
+        for item in items:
+            spec = _as_dict(item) or {}
+            name = (
+                item
+                if isinstance(item, str)
+                else (_as_dict(spec.get("function")) or spec).get("name")
+            )
+            if not isinstance(name, str) or not name:
+                raise ValueError("invalid tool name")
+            names.add(name)
+        return openai_tool_schemas(
+            include_board_read="read_board" in names, bench="bench" in names
+        ), False
+
+    inventory = re.search(r"(?m)^[ \t]*Tools:[ \t]*(.+)$", system)
+    if inventory:
+        names = set(re.findall(r"\b(\w+)\s*\(", inventory[1]))
+    else:
+        names = {str(step.get("tool")) for step in steps}
+    names.update(
+        re.findall(r"(?m)^[ \t]*(?:Additional tool:|Use)[ \t]+(bench|read_board)[ \t]*\(", system)
+    )
     return openai_tool_schemas(
-        include_board_read="read_board(" in inventory or "read_board" in observed,
-        bench="\nAdditional tool: bench(" in system or "bench" in observed,
-    ), not inventory
+        include_board_read="read_board" in names, bench="bench" in names
+    ), inventory is None
 
 
 def _validate_call(tools: _Chat, name: str, args: dict[str, object]) -> None:
@@ -1131,7 +1167,7 @@ def _build_sft_messages(
     task = _complete_text(red_task, verified=prompt_verified)
     if not system.strip() or not task.strip():
         raise ValueError("empty prompt")
-    tools, fallback = _tools(system, steps)
+    tools, fallback = _tools(system, steps, trace.witness_meta)
     messages: _Chat = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     i = 1
     while i < len(steps):
@@ -1943,6 +1979,11 @@ def build_corpus(
                 "evidence_level": trace.evidence_level,
                 "replicates": trace.replicates,
                 "model_id": trace.model_id,
+                **{
+                    key: value
+                    for key in ("served_model", "provider_model", "rights_class", "provenance")
+                    if isinstance(value := trace.witness_meta.get(key), str) and value.strip()
+                },
             },
         }
         split_name = _trace_split(trace)
@@ -1959,7 +2000,14 @@ def build_corpus(
             sft_train_rows.append(sft_row)
             exported_train_families.add(split_key)
             _bump_problem(trace.problem_id, "sft_train")
-        model_key = trace.model_id or "unknown"
+        concrete = trace.witness_meta.get("served_model") or trace.witness_meta.get(
+            "provider_model"
+        )
+        model_key = (
+            concrete
+            if isinstance(concrete, str) and concrete.strip()
+            else trace.model_id or "unknown"
+        )
         counts_by_model[model_key] = counts_by_model.get(model_key, 0) + 1
 
     dpo_train_rows: list[dict[str, object]] = []

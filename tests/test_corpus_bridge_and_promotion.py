@@ -5297,3 +5297,49 @@ def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> N
     assert '[{"secret":true},{"a":1}]' in safe_obs
     sec_blob = (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
     assert canary not in sec_blob
+
+
+@pytest.mark.parametrize(
+    "mode", ["indexer", "proved", "manifest", "missing", "malformed", "excluded"]
+)
+def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
+    from swarmlab.harness.reference_bench import bench_guidance
+
+    steps = _episode("ls")
+    guidance = bench_guidance(indexer=mode == "indexer", seeded=False)
+    steps[0]["input_summary"] = (
+        "Tools: bash(cmd), finish(summary)."
+        + ("" if mode in ("manifest", "missing") else guidance)
+        + "\n\nTask"
+    )
+    if mode in ("manifest", "excluded"):
+        steps[0]["tools"] = [{"function": {"name": "bench" if mode == "manifest" else "bash"}}]
+    args = {"reps": "2" if mode == "malformed" else 2}
+    steps[1]["output_summary"] = json.dumps(
+        {"content": None, "tool_calls": [{"name": "bench", "arguments": args}]}
+    )
+    steps[2].update(tool="bench", input_summary=json.dumps(args))
+    row = _make_trace_dict(
+        tool_trace=steps,
+        model_id="tier:frontier",
+        witness_meta={
+            "security_acceptance": True,
+            "served_model": "actual",
+            "rights_class": "internal",
+        },
+    )
+    path = tmp_path / "in.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+    out = tmp_path / "out"
+    report = build_corpus(path, out, BridgeConfig(val_ratio=0.0))
+    if mode in ("malformed", "missing", "excluded"):
+        assert report.sft_train_count == 0
+        return
+    assert report.sft_train_count == 1
+    meta = json.loads((out / "sft_train.jsonl").read_text())["metadata"]
+    assert (meta["model_id"], meta["served_model"], meta["rights_class"]) == (
+        "tier:frontier",
+        "actual",
+        "internal",
+    )
+    assert json.loads((out / "manifest.json").read_text())["counts"]["by_model"] == {"actual": 1}

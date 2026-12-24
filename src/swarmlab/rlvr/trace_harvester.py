@@ -494,6 +494,8 @@ class _ParsedReceipt:
     replayed_from_base_sha: str | None
     environment_digest: str | None
 
+    provenance: dict[str, str]
+
     def evidence_signature(self) -> tuple[object, ...]:
         return (
             self.attempt_id,
@@ -558,6 +560,15 @@ class _StatusMetadata:
     ambiguous_attempts: set[str]
 
 
+def _provenance(source: Mapping[str, object]) -> dict[str, str]:
+    metadata = _as_dict(source.get("metadata")) or {}
+    return {
+        key: value
+        for key in ("served_model", "provider_model", "rights_class", "provenance")
+        if (value := _as_nonempty_str(source.get(key, metadata.get(key))))
+    }
+
+
 class _TelemetryIndex:
     def __init__(self) -> None:
         self.run_id: str | None = None
@@ -572,6 +583,7 @@ class _TelemetryIndex:
         self.oracle_by_attempt: dict[str, _TaggedPayload] = {}
         self.leg_by_attempt: dict[str, _TaggedPayload] = {}
         self.screen_by_attempt: dict[str, _TaggedPayload] = {}
+        self.provenance_by_rollout: dict[str, dict[str, set[str]]] = {}
         self.model_by_rollout: dict[str, str] = {}
         self.trace_by_rollout: dict[str, list[_TaggedTraceEntry]] = {}
         self.trace_by_attempt: dict[str, list[_TaggedTraceEntry]] = {}
@@ -858,6 +870,7 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             failure_reason=failure_reason,
             replayed_from_base_sha=replayed_from_base_sha,
             environment_digest=environment_digest,
+            provenance=_provenance(obj),
         )
 
         existing = index.by_id.get(receipt_id)
@@ -1498,6 +1511,12 @@ def _load_telemetry(
         ):
             continue
 
+        if rollout_id is not None:
+            for source in (event_obj, payload):
+                for key, value in _provenance(source).items():
+                    index.provenance_by_rollout.setdefault(rollout_id, {}).setdefault(
+                        key, set()
+                    ).add(value)
         if rollout_id is not None and model_id is not None:
             model_candidates.setdefault(rollout_id, set()).add(model_id)
 
@@ -2699,6 +2718,27 @@ def _harvest_single_run(
             security_acceptance=final_security_acceptance,
             extra_secrets=effective_extras,
         )
+
+        # Keep the requested model separate. Omit conflicting attributions.
+        candidates: dict[str, set[str]] = {}
+        if (
+            rollout_id is not None
+            and not is_ambiguous_attempt
+            and rollout_id not in telemetry.ambiguous_rollouts
+        ):
+            candidates = {
+                k: set(v) for k, v in telemetry.provenance_by_rollout.get(rollout_id, {}).items()
+            }
+        for fields in (
+            _provenance(attempt.metadata),
+            _provenance(oracle_payload or {}),
+            *(r.provenance for r in samples),
+        ):
+            for key, value in fields.items():
+                candidates.setdefault(key, set[str]()).add(value)
+        for key, values in candidates.items():
+            if len(values) == 1:
+                witness_meta[key] = redact_secrets(next(iter(values)), effective_extras)
 
         trace = HarvestedTrace(
             record_id=record_id,
