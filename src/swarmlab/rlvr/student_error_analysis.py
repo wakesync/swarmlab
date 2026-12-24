@@ -8,9 +8,10 @@ The manifest's hashed held-out files decide which split owns each task.
 
 A failed row may also carry ``failure_mode``, which ``gym_eval`` ignores and no
 current writer emits. ``infra_error`` and ``timeout`` are left out of the primary
-result. Any other mode is a label of 1-64 ASCII letters, digits, dots, underscores
-or hyphens, alphanumeric first. ``unlabelled`` is reserved for missing modes.
-All other fields are refused, so task and answer bodies cannot reach a report.
+result. Reports only ever name modes in ``FAILURE_MODE_VOCABULARY``. Any other label
+of 1-64 ASCII letters, digits, dots, underscores or hyphens, alphanumeric first, is
+counted as ``other``; anything else is refused. ``unlabelled`` is reserved for missing
+modes. All other fields are refused, so task and answer bodies cannot reach a report.
 """
 
 import json
@@ -33,10 +34,29 @@ MAX_LINE = 2048
 SAMPLES = 32
 ARMS = "ABCD"
 EXCLUDED = ("infra_error", "timeout")
+UNLABELLED = "unlabelled"
+OTHER = "other"
+# The only failure modes a report can contain. Supplied text is never exported.
+FAILURE_MODE_VOCABULARY = frozenset(
+    {
+        *EXCLUDED,
+        UNLABELLED,
+        OTHER,
+        "wrong_answer",
+        "compile_error",
+        "syntax_error",
+        "runtime_error",
+        "verifier_error",
+        "format_error",
+        "patch_apply_error",
+        "security_rejected",
+        "empty_output",
+    }
+)
 REQUIRED = {"manifest_sha256", "arm", "seed", "task_id", "sample", "passed"}
 OPTIONAL = {"receipt_id", "failure_mode"}
 NOTES = (
-    "Splits come from the hashed manifest. Rows name an arm and seed, not an adapter checkpoint. Receipt signatures are not checked, and failure modes are exported as supplied.",
+    "Splits come from the hashed manifest. Rows name an arm and seed, not an adapter checkpoint. Receipt signatures are not checked. Failure modes are self-reported; labels outside the fixed vocabulary are counted as other.",
     "A base is reused across seeds for the same task and sample; B open-frontier, C unverified matched, D SwarmLab-verified.",
     "D minus C: mean paired pass difference across samples, then seeds, then tasks with usable pairs at every seed. Primary excludes either-side infra errors and timeouts; exclusions may bias lift. Sensitivity counts both as failures. Without failure modes the two are identical.",
     "Direction is the sign of the exact fraction, never of a rounded value. It is descriptive: a split has too few tasks for a useful interval. Use the evaluator verdict and p-values for claims.",
@@ -112,8 +132,10 @@ def _parse(line: bytes) -> tuple[Row, g.Row]:
         mode = None
         if "failure_mode" in row:
             mode = _token(row["failure_mode"])
-            if passed or mode == "unlabelled":
+            if passed or mode == UNLABELLED:
                 raise ValueError
+            if mode not in FAILURE_MODE_VOCABULARY:
+                mode = OTHER
         return Row(_text(row["manifest_sha256"]), cell, passed, mode), row
     except (ValueError, RecursionError):
         raise ValueError("invalid student evaluation row") from None
@@ -261,8 +283,8 @@ class ModeDelta:
 
 
 def _modes(valid: list[Pair]) -> dict[str, ModeDelta]:
-    left = Counter(p.left.mode or "unlabelled" for p in valid if not p.left.passed)
-    right = Counter(p.right.mode or "unlabelled" for p in valid if not p.right.passed)
+    left = Counter(p.left.mode or UNLABELLED for p in valid if not p.left.passed)
+    right = Counter(p.right.mode or UNLABELLED for p in valid if not p.right.passed)
     n = len(valid)
     return {
         k: ModeDelta(
@@ -360,6 +382,10 @@ def analyze(manifest: Path, predictions: Path) -> Report:
     try:
         if not _safe(manifest).is_file():
             raise Refusal("expected regular file")
+        # preflight opens these with a blocking open, so a FIFO would hang it.
+        for name in g.FILES.values():
+            if not stat.S_ISREG(_safe(manifest.parent / name).lstat().st_mode):
+                raise Refusal("expected regular file")
         gym = g.preflight(manifest)
         splits = {
             f"held_out_{role}": sorted({d.canonical_problem_id(r) or "" for r in gym.arms[role]})

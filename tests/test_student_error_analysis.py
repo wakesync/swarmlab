@@ -143,9 +143,9 @@ def test_errors_and_modes(rows: list[g.Row], analyze: Analyze) -> None:
         return next(r for r in rows if (r["arm"], r["seed"], r["task_id"], r["sample"]) == key)
 
     at("C", 20).update(failure_mode="timeout")
-    at("C", 21).update(failure_mode="compile")
+    at("C", 21).update(failure_mode="compile_error")
     at("D", 30).update(failure_mode="infra_error")
-    at("D", 31).update(failure_mode="syntax")
+    at("D", 31).update(failure_mode="syntax_error")
     report = analyze(rows)
     c = report.transfers["held_out_repo"].comparisons["CD"]
     assert c.by_task[REPO[0]] == sea.Summary(
@@ -153,13 +153,36 @@ def test_errors_and_modes(rows: list[g.Row], analyze: Analyze) -> None:
     )
     n = 382
     assert c.modes == {
-        "compile": sea.ModeDelta(n, 1, 0, -1, 1 / n, 0, -1 / n),
-        "syntax": sea.ModeDelta(n, 0, 1, 1, 0, 1 / n, 1 / n),
+        "compile_error": sea.ModeDelta(n, 1, 0, -1, 1 / n, 0, -1 / n),
+        "syntax_error": sea.ModeDelta(n, 0, 1, 1, 0, 1 / n, 1 / n),
         "unlabelled": sea.ModeDelta(n, 249, 118, -131, 249 / n, 118 / n, -131 / n),
     }
     text = sea.markdown(report)
-    assert "- `compile` (n=382): 1 to 0 (-1); rate 0.0026178 to 0 (-0.0026178)" in text
+    assert "- `compile_error` (n=382): 1 to 0 (-1); rate 0.0026178 to 0 (-0.0026178)" in text
     assert f"| `task {REPO[0]}` | 96 | 2 | 33/0/32/29 | 33/0/33/30 | 0/1 | 1/0 |" in text
+
+
+def test_unknown_failure_mode_is_never_exported(
+    manifest: Path, rows: list[g.Row], tmp_path: Path
+) -> None:
+    failed = [r for r in rows if r["arm"] == "D" and r["task_id"] == REPO[0] and not r["passed"]]
+    labels = ["PrivateAnswer42", "Timeout", "other", *sorted(sea.FAILURE_MODE_VOCABULARY)]
+    labels.remove("unlabelled")  # Reserved, so a supplied one is refused.
+    for row, label in zip(failed, labels, strict=False):
+        row["failure_mode"] = label
+    assert len(failed) >= len(labels)
+    export(tmp_path / "predictions", rows)
+    result = cli(manifest, tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = (tmp_path / "out/report.json").read_text()
+    markdown = (tmp_path / "out/report.md").read_text()
+    for output in (text, markdown, result.stdout, result.stderr):
+        assert "PrivateAnswer42" not in output and "`Timeout`" not in output
+    modes = json.loads(text)["transfers"]["held_out_repo"]["comparisons"]["CD"]["modes"]
+    # Excluded modes have their own columns; every other known mode is kept.
+    assert set(modes) == sea.FAILURE_MODE_VOCABULARY - set(sea.EXCLUDED)
+    assert modes["other"]["right"] == 4 and modes["wrong_answer"]["right"] == 1
+    assert "- `other` (n=382): 0 to 4 (+4)" in markdown
 
 
 # (D minus C passes, usable samples) for each repo task and seed. The mean is exactly
@@ -333,6 +356,23 @@ def test_manifest_refusals(manifest: Path, tmp_path: Path) -> None:
     repo = tmp_path / g.FILES["repo"]
     repo.write_text(repo.read_text().replace("held_out_repo-0", MARKER))
     refused(manifest.read_text())
+
+
+@pytest.mark.parametrize("name", g.FILES.values())
+def test_unsafe_split_file_is_refused(name: str, manifest: Path, tmp_path: Path) -> None:
+    """A FIFO must fail closed; the CLI timeout catches a blocking open."""
+    for source in (manifest, *(manifest.parent / n for n in g.FILES.values())):
+        (tmp_path / source.name).write_bytes(source.read_bytes())
+    split = tmp_path / name
+    split.unlink()
+    os.mkfifo(split)
+    result = cli(tmp_path / manifest.name, tmp_path)
+    assert result.returncode == 1 and not (tmp_path / "out").exists()
+    assert result.stderr == "Student analysis refused: manifest: expected regular file.\n"
+    split.unlink()
+    split.symlink_to(manifest.parent / name)
+    with pytest.raises(sea.Refusal, match=r"^manifest: symlink refused$"):
+        sea.analyze(tmp_path / manifest.name, tmp_path / "predictions")
 
 
 def test_unsafe_task_name_is_refused(
