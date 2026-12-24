@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.rlvr.distill import (
     AblationInputError,
+    attest_corpus_witness,
     build_ablation,
     build_triage_dataset,
     enrich_corpus,
@@ -18,7 +19,13 @@ from swarmlab.rlvr.distill import (
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
-    for name in ("enrich-provenance", "audit-corpus", "build-ablation", "build-triage-dataset"):
+    for name in (
+        "attest-witness",
+        "enrich-provenance",
+        "audit-corpus",
+        "build-ablation",
+        "build-triage-dataset",
+    ):
         cmd = commands.add_parser(name)
         cmd.add_argument("source", type=Path)
         cmd.add_argument("--out", required=True, type=Path)
@@ -30,6 +37,13 @@ def main() -> None:
                 type=Path,
                 help="Independently trusted router JSONL. build-ablation checks every row against it again",
             )
+        if name in ("attest-witness", "build-ablation"):
+            cmd.add_argument(
+                "--receipts",
+                type=Path,
+                required=name == "attest-witness",
+                help="Trusted Witness JSONL or ledger root",
+            )
         if name == "build-ablation":
             cmd.add_argument(
                 "--student",
@@ -40,7 +54,11 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "build-ablation":
-            report = build_ablation(args.source, args.events, args.out, args.student, args.seed)
+            report = build_ablation(
+                args.source, args.events, args.out, args.student, args.seed, receipts=args.receipts
+            )
+        elif args.command == "attest-witness":
+            report = attest_corpus_witness(args.source, args.receipts, args.out)
         elif args.command == "enrich-provenance":
             report = enrich_corpus(args.source, args.events, args.out)
         elif args.command == "audit-corpus":
