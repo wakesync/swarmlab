@@ -114,6 +114,7 @@ class BountyService:
 
     def recover(self) -> int:
         """Finish submissions that were queued when an earlier process stopped."""
+        self.store.expire(self._clock())
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
         for submission in pending:
             self._run_witness(submission)
@@ -185,6 +186,7 @@ class BountyService:
         return {"lease_id": args.lease_id, "status": "committed", "newly_recorded": recorded}
 
     def submit_patch(self, args: SubmitPatchArgs) -> dict[str, object]:
+        self.store.expire(self._clock())
         # Check ownership first, so a stranger cannot use up someone else's quota here.
         self.store.require_lease(args.lease_id, args.contributor_id, self._clock())
         self._allow(args.contributor_id, "submission", self._limits.submissions_per_hour)
@@ -209,13 +211,14 @@ class BountyService:
                 )
                 return self._status(submission)
             attempt = self._attempt(submission, bounty, patch)
-            self.store.enqueue(submission, attempt.model_dump_json(), self._limits.max_queued)
+            self.store.enqueue(submission, attempt.model_dump_json(), self._limits, self._clock())
             submission = self._reload(submission)
         if submission.state == "queued":
             submission = self._run_witness(submission)
         return self._status(submission)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
+        self.store.expire(self._clock())
         found = self.store.find(submission_id=args.submission_id, receipt_id=args.receipt_id)
         if found is None:
             raise McpError("not_found", "no such submission or receipt")
@@ -289,6 +292,12 @@ class BountyService:
             return self._finalize(
                 submission, "queued", Verdict.ERROR, None, "the Witness failed repeatedly"
             )
+        try:
+            witnessed = VerificationReceipt.model_validate(witnessed.model_dump(), strict=True)
+        except ValidationError:
+            return self._finalize(
+                submission, "queued", Verdict.ERROR, None, "invalid Witness receipt"
+            )
         problem = self._witness_problem(witnessed, attempt, bounty)
         if problem is not None:
             return self._finalize(submission, "queued", Verdict.ERROR, None, problem)
@@ -336,6 +345,8 @@ class BountyService:
             scored = metric is not None and verdict is Verdict.PASS
             return seal_receipt(
                 McpReceipt(
+                    track="open_arena",
+                    receipt_version=1,
                     receipt_id="0" * 64,
                     submission_id=submission.submission_id,
                     bounty_id=submission.bounty_id,

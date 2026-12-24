@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hmac
+import io
 import ipaddress
 import json
 import socket
 import sys
 import threading
+import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, cast
@@ -26,6 +28,7 @@ from swarmlab.mcp.models import (
     SubmitPatchArgs,
     ToolArgs,
 )
+from swarmlab.mcp.receipts import no_duplicates
 from swarmlab.mcp.service import BountyService
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
@@ -116,13 +119,6 @@ def _describe(exc: ValidationError) -> str:
     return "invalid arguments: " + "; ".join(parts)
 
 
-def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate key")
-    return result
-
-
 def _no_constants(name: str) -> object:
     raise ValueError(f"{name} is not JSON")
 
@@ -139,7 +135,7 @@ class McpSession:
         try:
             message: object = json.loads(
                 raw.decode("utf-8"),
-                object_pairs_hook=_no_duplicates,
+                object_pairs_hook=no_duplicates,
                 parse_constant=_no_constants,
             )
         except (ValueError, RecursionError):
@@ -260,7 +256,15 @@ class McpHttpServer(ThreadingHTTPServer):
     daemon_threads = True
     max_connections = 32
 
-    def __init__(self, address: tuple[str, int], service: BountyService, token: str | None) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        service: BountyService,
+        token: str | None,
+        *,
+        request_timeout_s: float = 15.0,
+    ) -> None:
+        self.request_timeout_s = request_timeout_s
         if token is not None and len(token) < 16:
             raise ValueError("the HTTP token must have at least 16 characters")
         if token is None and not is_loopback(address[0]):
@@ -287,9 +291,49 @@ class McpHttpServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+class _ReadDeadline(Exception):
+    pass
+
+
+class _RequestReader(io.RawIOBase):
+    """Bound each underlying recv, including refills inside buffered readline."""
+
+    def __init__(self, sock: socket.socket, timeout: float) -> None:
+        self.sock = sock
+        self.deadline = time.monotonic() + timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Buffer, /) -> int:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ReadDeadline
+        self.sock.settimeout(remaining)
+        try:
+            size = self.sock.recv_into(memoryview(b))
+        except TimeoutError as exc:
+            raise _ReadDeadline from exc
+        if time.monotonic() >= self.deadline:
+            raise _ReadDeadline
+        return size
+
+
 class _HttpHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 15.0
+
+    def handle(self) -> None:
+        self.rfile.close()
+        timeout = cast(McpHttpServer, self.server).request_timeout_s
+        self.rfile = io.BufferedReader(_RequestReader(self.connection, timeout))
+        try:
+            super().handle()
+        except _ReadDeadline:
+            self.close_connection = True
+            self.connection.settimeout(1.0)
+            self.wfile.write(
+                b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )
 
     def log_message(self, format: str, *args: object) -> None:
         return

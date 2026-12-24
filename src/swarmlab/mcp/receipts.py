@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -14,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.cluster.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 from swarmlab.contracts import (
@@ -43,6 +44,13 @@ def log_improvement(direction: MetricDirection, old_best: float, new_best: float
     return max(0.0, -gain if direction is MetricDirection.MINIMIZE else gain)
 
 
+def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
 class McpReceipt(BaseModel):
     """Verification result for one MCP submission.
 
@@ -51,10 +59,10 @@ class McpReceipt(BaseModel):
     receipt, so a signature proves who issued the result, not how strong the sandbox was.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
 
-    receipt_version: Literal[1] = 1
-    track: Literal["open_arena"] = "open_arena"
+    receipt_version: Literal[1]
+    track: Literal["open_arena"]
     receipt_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     submission_id: str
     bounty_id: str
@@ -75,6 +83,12 @@ class McpReceipt(BaseModel):
     verified_at_utc: str
     public_key_hex: str = Field(pattern=r"^[0-9a-f]{64}$")
     signature_b64: str
+
+
+def load_receipt(raw: str) -> McpReceipt:
+    """Reject duplicate keys before Pydantic can collapse them."""
+    json.loads(raw, object_pairs_hook=no_duplicates)
+    return McpReceipt.model_validate_json(raw)
 
 
 def signing_bytes(domain: bytes, record: BaseModel, *exclude: str) -> bytes:
@@ -110,10 +124,8 @@ def verify_receipt(receipt: McpReceipt | Mapping[str, object], public_key_hex: s
     the pinned one. Returns False on any malformed input.
     """
     try:
-        parsed = (
-            receipt if isinstance(receipt, McpReceipt) else McpReceipt.model_validate(dict(receipt))
-        )
-    except ValidationError:
+        parsed = McpReceipt.model_validate_json(json.dumps(dict(receipt)))
+    except (ValueError, TypeError):
         return False
     return (
         parsed.public_key_hex == public_key_hex

@@ -38,9 +38,9 @@ from swarmlab.contracts import (
 )
 from swarmlab.mcp.models import BountySpec, Limits
 from swarmlab.mcp.prescreen import canonical_patch, screen_patch
+from swarmlab.sandbox.patch_guard import parse_hunk_header
 
 UNSANDBOXED_REASON = "data-only checker: submitted integers are parsed, no submitted code runs"
-_HUNK_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
 _MAX_INTEGERS = 1000
 
 
@@ -93,17 +93,17 @@ def apply_patch_to_text(base: str, patch: str) -> str:
     position = 0
     index = next((i for i, line in enumerate(lines) if line.startswith("@@ ")), len(lines))
     while index < len(lines):
-        header = _HUNK_RE.fullmatch(lines[index])
-        if header is None:
-            raise CandidateError("patch must edit exactly one file")
+        try:
+            old, left, new, right = parse_hunk_header(lines[index])
+        except ValueError as exc:
+            raise CandidateError("invalid hunk header") from exc
         index += 1
-        left, right = int(header[2] or 1), int(header[4] or 1)
-        start = int(header[1]) - (1 if left else 0)
+        start = old - (1 if left else 0)
         if start < position or start > len(source):
             raise CandidateError("hunk does not match the base file")
         result += source[position:start]
         position = start
-        if int(header[3]) - (1 if right else 0) != len(result):
+        if new - (1 if right else 0) != len(result):
             raise CandidateError("hunk does not match the base file")
         while left or right:
             tag, body = lines[index][0], lines[index][1:]

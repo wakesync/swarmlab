@@ -5,8 +5,10 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -478,6 +480,7 @@ def test_repeated_witness_failure_ends_in_an_error_receipt(tmp_path: Path, clock
         {"attempt_id": "f" * 64},
         {"problem_id": "sidon-set-64"},
         {"evidence_level": EvidenceLevel.VERIFIED_ORACLE},
+        {"security_acceptance": True},
         {"metric_value": 0.0},
         {"metric_value": math.inf},
         {"metrics": {"ruler_length": math.nan}},
@@ -516,6 +519,11 @@ def test_receipt_signature_and_tampering(service: BountyService) -> None:
     key = service.public_key_hex
     assert verify_receipt(receipt, key)
     assert not verify_receipt(receipt, generate_keypair().public_key_hex)
+    assert not verify_receipt({k: v for k, v in receipt.items() if k != "track"}, key)
+    assert not verify_receipt({**receipt, "security_acceptance": "false"}, key)
+    assert not verify_receipt(
+        {**receipt, "log_improvement_score": str(receipt["log_improvement_score"])}, key
+    )
     changes: Json = {
         "receipt_id": "0" * 64,
         "contributor_id": "mallory",
@@ -540,9 +548,11 @@ def test_verify_receipt_command(
     path.write_text(json.dumps(receipt))
     args = ["--verify-receipt", str(path), "--public-key", service.public_key_hex]
     assert mcp_main(args) == 0
+    path.write_text('{"track":"open_arena",' + json.dumps(receipt)[1:])
+    assert mcp_main(args) == 1
     path.write_text(json.dumps({**receipt, "contributor_id": "mallory"}))
     assert mcp_main(args) == 1
-    assert capsys.readouterr().out.split() == ["valid", "INVALID"]
+    assert capsys.readouterr().out.split() == ["valid", "INVALID", "INVALID"]
 
 
 def test_key_file_is_private_and_bound_to_the_database(tmp_path: Path, clock: Clock) -> None:
@@ -612,3 +622,68 @@ def test_only_attested_runner_keys_can_write_evals(tmp_path: Path, clock: Clock)
 def test_demo_passes(capsys: pytest.CaptureFixture[str]) -> None:
     assert demo.main() == 0
     assert "DEMO PASSED" in capsys.readouterr().out
+
+
+def test_huge_hunk_is_rejected_before_queue(tmp_path: Path, clock: Clock) -> None:
+    service = make_service(tmp_path, clock, limits=Limits(max_queued=1))
+    patch = ruler_patch(RULER_55)
+    bad = patch.replace("@@ -1", "@@ -" + "9" * 5000)
+    result = submit(service, bad)
+    assert result["status"] == "rejected"
+    assert obj(result["receipt"])["verdict"] == Verdict.REJECTED_HOSTILE.value
+    assert not service.store.queued()
+    assert submit(service, patch)["status"] == "verified"
+
+
+def test_queue_ttl_releases_slot(tmp_path: Path, clock: Clock) -> None:
+    def broken(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        raise RuntimeError("offline")
+
+    service = make_service(tmp_path, clock, broken, Limits(max_queued=1, queued_ttl_seconds=2))
+    first = submit(service, ruler_patch(RULER_55))
+    assert first["status"] == "queued"
+    clock.now += 2
+    assert (
+        service.get_receipt(GetReceiptArgs(submission_id=str(first["submission_id"])))["status"]
+        == "expired"
+    )
+    assert submit(service, ruler_patch(RULER_55))["status"] == "queued"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"POST /",
+        b"POST /mcp HTTP/1.1\r\nX: ",
+        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
+    ],
+)
+def test_http_read_deadline(service: BountyService, prefix: bytes) -> None:
+    class SingleSlot(McpHttpServer):
+        max_connections = 1
+
+    with SingleSlot(("127.0.0.1", 0), service, None, request_timeout_s=0.25) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            addr = ("127.0.0.1", server.server_address[1])
+            with socket.create_connection(addr, timeout=2) as client:
+                client.sendall(prefix)
+                client.settimeout(0.04)
+                for _ in range(20):
+                    try:
+                        response = client.recv(512)
+                    except TimeoutError:
+                        client.sendall(b"x")
+                    else:
+                        assert response.startswith(b"HTTP/1.1 408")
+                        break
+                else:
+                    pytest.fail("read deadline not enforced")
+            time.sleep(0.05)
+            with socket.create_connection(addr, timeout=2) as client:
+                client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+                assert client.recv(512).startswith(b"HTTP/1.1 405")
+        finally:
+            server.shutdown()
+            thread.join()

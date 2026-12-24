@@ -1,7 +1,7 @@
 """SQLite WAL state: leases, commitments, submissions, receipts and leaderboards.
 
 A lease moves ``leased -> committed -> revealed -> queued -> verified|rejected``, or
-to ``expired`` from the first two states. Every move is a compare-and-swap inside a
+to ``expired`` from leased, committed or queued. Every move is a compare-and-swap inside a
 ``BEGIN IMMEDIATE`` transaction, so servers sharing one database cannot double-credit.
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from swarmlab.contracts import Verdict, canonical_json, canonical_sha256, is_strict_improvement
 from swarmlab.mcp.models import BountySpec, Limits, McpError
-from swarmlab.mcp.receipts import McpReceipt
+from swarmlab.mcp.receipts import McpReceipt, load_receipt
 
 SCHEMA_VERSION = 1
 _HOUR = 3600.0
@@ -115,7 +115,7 @@ def _submission(row: sqlite3.Row) -> Submission:
         revealed_at=float(row["revealed_at"]),
         attempt_json=None if row["attempt_json"] is None else str(row["attempt_json"]),
         witness_attempts=int(row["witness_attempts"]),
-        receipt=None if raw is None else McpReceipt.model_validate_json(str(raw)),
+        receipt=None if raw is None else load_receipt(str(raw)),
     )
 
 
@@ -220,7 +220,7 @@ class McpStore:
     @staticmethod
     def _expire(conn: sqlite3.Connection, now: float) -> None:
         conn.execute(
-            "UPDATE leases SET state = 'expired' WHERE state IN ('leased','committed')"
+            "UPDATE leases SET state = 'expired' WHERE state IN ('leased','committed','queued')"
             " AND expires_at <= ?",
             (now,),
         )
@@ -293,13 +293,24 @@ class McpStore:
             found = conn.execute(_SUBMISSION_SQL + "s.lease_id = ?", (lease_id,)).fetchone()
             return _submission(found)
 
-    def enqueue(self, submission: Submission, attempt_json: str, max_queued: int) -> None:
+    def expire(self, now: float) -> None:
+        with self._tx() as conn:
+            self._expire(conn, now)
+
+    def enqueue(
+        self, submission: Submission, attempt_json: str, limits: Limits, now: float
+    ) -> None:
         """Move a screened submission into the Witness queue. A lost race is a no-op."""
         with self._tx() as conn:
+            self._expire(conn, now)
             queued = conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'queued'").fetchone()
-            if int(queued[0]) >= max_queued:
+            if int(queued[0]) >= limits.max_queued:
                 raise McpError("queue_full", "the Witness queue is full; send this call again")
             if _cas(conn, submission.lease_id, "revealed", "queued"):
+                conn.execute(
+                    "UPDATE leases SET expires_at = ? WHERE lease_id = ?",
+                    (now + limits.queued_ttl_seconds, submission.lease_id),
+                )
                 conn.execute(
                     "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
                     (attempt_json, submission.submission_id),

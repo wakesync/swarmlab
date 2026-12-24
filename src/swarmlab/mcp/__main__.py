@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
 
-from swarmlab.mcp.receipts import verify_receipt
+from swarmlab.mcp.receipts import load_receipt, verify_receipt
 from swarmlab.mcp.server import McpHttpServer, serve_stdio
 from swarmlab.mcp.service import BountyService
 from swarmlab.mcp.witness import SAMPLE_BOUNTIES, sample_witness
@@ -32,12 +30,9 @@ def _default_state_dir() -> Path:
 
 def _verify_file(path: Path, public_key: str) -> int:
     try:
-        loaded: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        loaded = None
-    valid = isinstance(loaded, dict) and verify_receipt(
-        cast(Mapping[str, object], loaded), public_key
-    )
+        valid = verify_receipt(load_receipt(path.read_text(encoding="utf-8")), public_key)
+    except (OSError, ValueError, RecursionError):
+        valid = False
     sys.stdout.write(("valid" if valid else "INVALID") + "\n")
     return 0 if valid else 1
 

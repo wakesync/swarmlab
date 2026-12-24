@@ -19,6 +19,16 @@ class PatchGuardResult:
     reason: str | None = None
 
 
+def parse_hunk_header(line: str) -> tuple[int, int, int, int]:
+    match = re.fullmatch(
+        r"@@ -([0-9]{1,8})(?:,([0-9]{1,8}))? \+([0-9]{1,8})(?:,([0-9]{1,8}))? @@(?: .*)?", line
+    )
+    if not match or any(n > "10000000" for n in match.groups("1") if len(n) == 8):
+        raise PatchGuardViolation("invalid hunk header")
+    old, left, new, right = match.groups("1")
+    return int(old), int(left), int(new), int(right)
+
+
 def inspect_unified_diff(
     patch_diff: str,
     allowed_paths: tuple[str, ...],
@@ -121,11 +131,8 @@ def inspect_unified_diff(
             sections.add(target)
             hunks = 0
             while i < len(lines) and lines[i].startswith("@@ "):
-                m = re.fullmatch(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?", lines[i])
+                _, left, _, right = parse_hunk_header(lines[i])
                 i += 1
-                if not m:
-                    raise PatchGuardViolation("invalid hunk header")
-                left, right = int(m[1] or 1), int(m[2] or 1)
                 hunks += 1
                 while left or right:
                     tag = lines[i][0]
