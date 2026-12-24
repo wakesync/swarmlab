@@ -1,157 +1,261 @@
-"""Offline K=1 trial schedule and analysis. Input is trusted controller output, NOT guest receipts.
+"""Offline split smoke test, NOT equivalence or authority to promote.
 
-Run rows serially, one full attempt per row, using the same pristine guest image and pin.
-Return the schedule CSV unchanged with appended columns host,pin,attempt,teardown,verdict,
-primary,circuit,rss_kib,pin_s,wall_s. Metrics are medians of three five-rep replay
-medians. Leave circuit empty for fast and all metric columns through rss empty on reject.
-Never retry, drop or replace observations. This script cannot certify guest isolation.
+Stage 1: rejects and fast. Stage 2: append index only after CONTINUE.
+Controller must freeze patches, seed, locks and location before collecting data.
+Supply independent trusted SHA256 of each complete CSV (including header); stage
+2 also requires the original stage 1 file and digest. Never retry or edit rows.
+See scripts/witness_split_trial.md for worker contract and limitations.
 """
 
 import argparse
 import csv
+import hashlib
+import io
 import math
 import random
-import statistics
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from statistics import median, stdev
 
-PROFILES = {"proved-fast": (360, 230), "verifier-indexer": (2079, 1440)}
-PATCHES = ("base", "frontier", "slow")
-FIELDS = ["pair", "profile", "patch", "control", "arm", "lock", "k", "warmup", "reps", "replays"]
+FAST, INDEX = "proved-fast", "verifier-indexer"
+PATCHES = ("frontier", "base", "slow")
+REJECTS = ("reject-static", "reject-build", "reject-runtime")
+FIELDS = ["stage", "cluster", "profile", "patch", "arm", "replay", "lock", "k", "warmup", "reps"]
 EXTRA = [
     "host",
     "pin",
     "attempt",
+    "qual_id",
+    "binary_sha256",
     "teardown",
     "verdict",
+    "reject_class",
     "primary",
     "circuit",
     "rss_kib",
     "pin_s",
     "wall_s",
+    "qual_wall_s",
 ]
-MARGIN = math.log1p(0.005)
+# Seconds, including estimated 4.3s admission per VM. Reject budget per AB pair.
+QUAL = {FAST: 81, INDEX: 388}
+TIMING = {FAST: 55, INDEX: 356}
+REJECT_PAIR = {FAST: (0, 40, 180), INDEX: (0, 80, 760)}
+PIN_LIMIT = {FAST: 0.70, INDEX: 0.75}
+CLEAR = 1.02
+GROSS = 1.05
+PROMOTION = 1.01
+# Single independent B vs B one-sided 5% false gain under Gaussian log noise.
+SD_LIMIT = math.log(PROMOTION) / (math.sqrt(2) * 1.644853627)
+# Lower 5% chi-square quantiles, rounded down (df = repeats - patches).
+CHI = {2: 0.10258658, 3: 0.35184631}
+PASS, FAIL, CONTINUE = 0, 1, 2
+Row = dict[str, str]
 
 
-def schedule(seed: int) -> list[list[str]]:
-    rng = random.Random(seed)
-    blocks: list[tuple[str, str, str, list[str]]] = []
-    for profile in PROFILES:
-        for patch in (*PATCHES, "known-reject"):
-            for control, n in [("AB", 10), ("AA", 10)]:
-                if patch == "known-reject":
-                    if control == "AA":
-                        continue
-                    n = 4
-                for i in range(n):
-                    arms = ["A", control[1]]
-                    if i % 2:
-                        arms.reverse()
-                    blocks.append((profile, patch, control, arms))
-    rng.shuffle(blocks)
-    return [
-        [str(i), profile, patch, control, arm, "v2" if arm == "A" else "v3", "1", "1", "5", "3"]
-        for i, (profile, patch, control, arms) in enumerate(blocks)
-        for arm in arms
-    ]
+def schedule(seed: int, stage: int) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for look, profile in enumerate((FAST, INDEX)[:stage], 1):
+        rng = random.Random(seed + look)
+        blocks = [(profile, p) for p in PATCHES]
+        rng.shuffle(blocks)
+        if look == 1:
+            blocks = [(p, r) for p in (FAST, INDEX) for r in REJECTS] + blocks
+        for i, (p, patch) in enumerate(blocks):
+            reject = patch in REJECTS
+            count = 1 if reject else 2 if p == FAST else 3 if patch == "frontier" else 1
+            arms = "A" + "B" * count
+            if i % 2:
+                arms = arms[::-1]
+            for j, arm in enumerate(arms):
+                replay = arms[:j].count(arm) + 1
+                key = [str(look), f"{look}.{i}", p, patch, arm, str(replay)]
+                lock = "v2" if arm == "A" else "v3"
+                rows.append([*key, lock, "1", "0" if reject else "1", "1" if reject else "5"])
+    return rows
 
 
-def positive(text: str) -> float:
+def estimate(plan: list[list[str]]) -> tuple[float, int]:
+    seconds = 0.0
+    vms = 0
+    for _, _, p, patch, arm, replay, *_ in plan:
+        if patch in REJECTS:
+            if arm == "A":
+                seconds += REJECT_PAIR[p][REJECTS.index(patch)]
+                vms += 0 if patch == "reject-static" else 2
+            continue
+        vms += 1
+        if arm == "A":
+            seconds += 124.7 if p == FAST else 697.1 if patch == "frontier" else 726.4
+        else:
+            seconds += TIMING[p]
+            if replay == "1":
+                seconds += QUAL[p]
+                vms += 1
+    return seconds / 3600, vms
+
+
+def load(path: Path, digest: str, plan: list[list[str]]) -> list[Row]:
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("missing or mismatched controller digest")
+    rows = list(csv.reader(io.StringIO(data.decode(), newline=""), strict=True))
+    names = FIELDS + EXTRA
+    if not rows or rows.pop(0) != names or [r[: len(FIELDS)] for r in rows] != plan:
+        raise ValueError("schedule mismatch")
+    return [dict(zip(names, row, strict=True)) for row in rows]
+
+
+def number(text: str, zero: bool = False) -> float:
     x = float(text)
-    if not math.isfinite(x) or x <= 0:
+    if not math.isfinite(x) or x < 0 or (not x and not zero):
         raise ValueError("invalid measurement")
     return x
 
 
-def analyze(plan: list[list[str]], path: Path) -> bool:
-    with path.open(newline="") as f:
-        rows = list(csv.reader(f))
-    if not rows or rows.pop(0) != FIELDS + EXTRA or [r[: len(FIELDS)] for r in rows] != plan:
-        raise ValueError("schedule mismatch")
-    locations: set[tuple[str, str]] = set()
+def analyze(rows: list[Row], stage: int) -> int:
     attempts: set[str] = set()
-    ratios: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
-    levels: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
-    costs: dict[tuple[str, str, str], list[float]] = defaultdict(list)
-    first: dict[str, float] = {}
-    for i, row in enumerate(rows):
-        _, profile, patch, control, arm = row[:5]
-        host, pin, attempt, teardown, verdict, primary, circuit, rss, occupied, wall = row[
-            len(FIELDS) :
-        ]
-        locations.add((host, pin))
+    quals: dict[str, tuple[str, str]] = {}
+    groups: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+    total = rejected = 0.0
+    for r in rows:
+        p, patch, arm = r["profile"], r["patch"], r["arm"]
+        reject = patch in REJECTS
         if (
-            not all(x.strip() for x in (host, pin, attempt))
-            or len(locations) != 1
-            or attempt in attempts
-            or teardown != "ok"
+            r["host"] != "robot-swarm-6"
+            or not re.fullmatch(r"[0-9]+", r["pin"])
+            or r["pin"] != rows[0]["pin"]
+            or r["teardown"] != "ok"
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]+", r["attempt"])
+            or r["attempt"] in attempts
         ):
             raise ValueError("location, attempt or teardown mismatch")
-        attempts.add(attempt)
-        for name, value in [("pin", occupied), ("wall", wall)]:
-            costs[profile, arm, name].append(positive(value))
-        if patch == "known-reject":
-            if verdict != "reject" or primary or circuit or rss:
-                raise ValueError("expected rejection")
+        attempts.add(r["attempt"])
+        pin = number(r["pin_s"], reject)
+        wall = number(r["wall_s"], patch == "reject-static")
+        if wall < pin:
+            raise ValueError("pin exceeds wall")
+        total += wall
+        q, binary = r["qual_id"], r["binary_sha256"]
+        if reject:
+            metrics = ("primary", "circuit", "rss_kib", "qual_wall_s")
+            if (
+                r["verdict"] != "reject"
+                or r["reject_class"] != patch
+                or q
+                or binary
+                or any(r[k] for k in metrics)
+                or ((patch == "reject-static" or arm == "B") and pin)
+            ):
+                raise ValueError("reject mismatch")
+            rejected += wall
             continue
-        if verdict != "accept" or (profile == "proved-fast" and circuit):
-            raise ValueError("unexpected verdict or metric")
-        costs[profile, arm, "rss"].append(positive(rss))
-        metrics = {"primary": positive(primary)}
-        if profile == "verifier-indexer":
-            metrics["circuit"] = positive(circuit)
-        if i % 2 == 0:
-            first = metrics
-        for metric, x in metrics.items():
-            if control == "AB":
-                levels[profile, metric, arm, patch].append(x)
-            if i % 2:
-                sign = -1 if control == "AB" and arm == "A" else 1
-                ratios[profile, metric, patch, control].append(
-                    sign * (math.log(x) - math.log(first[metric]))
-                )
-    passed = True
-    # Two-sided 95% Student intervals (9 df), independent unit = attempt pair.
-    # Every stratum and its noise control must fit; no pooled cancellation.
-    for key, xs in sorted(ratios.items()):
-        center = statistics.mean(xs)
-        radius = 2.263 * statistics.stdev(xs) / math.sqrt(len(xs))
-        print(key, "log CI", center - radius, center + radius)
-        passed &= abs(center) + radius < MARGIN
-    for profile, metric in sorted({(p, m) for p, m, _, _ in levels}):
-        ranks: list[list[str]] = []
-        for arm in "AB":
-            medians = {
-                patch: statistics.median(levels[profile, metric, arm, patch]) for patch in PATCHES
-            }
-            ranks.append(sorted(PATCHES, key=medians.__getitem__))
-            passed &= len(set(medians.values())) == len(PATCHES)
-        passed &= ranks[0] == ranks[1]
-    for cost, values in sorted(costs.items()):
-        print(cost, "median/max/sum", statistics.median(values), max(values), sum(values))
-    return passed
+        if (
+            r["verdict"] != "accept"
+            or r["reject_class"]
+            or not re.fullmatch("[0-9a-f]{64}", binary)
+        ):
+            raise ValueError("expected accepted binary")
+        if arm == "B":
+            identity = (r["cluster"], binary)
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_.:-]+", q)
+                or quals.setdefault(q, identity) != identity
+            ):
+                raise ValueError("invalid qualification")
+            if r["replay"] == "1":
+                total += number(r["qual_wall_s"])
+            elif q != groups[p, patch, arm][0]["qual_id"] or r["qual_wall_s"]:
+                raise ValueError("changed qualification or duplicate cost")
+        elif q or r["qual_wall_s"]:
+            raise ValueError("unexpected qualification")
+        number(r["primary"])
+        number(r["rss_kib"])
+        if p == INDEX:
+            number(r["circuit"])
+        elif r["circuit"]:
+            raise ValueError("unexpected circuit")
+        groups[p, patch, arm].append(r)
+    print("total/reject wall seconds", total, rejected)
+    for p in (FAST, INDEX)[:stage]:
+        levels: dict[str, list[float]] = {"A": [], "B": []}
+        for patch in PATCHES:
+            a = groups[p, patch, "A"][0]
+            b = groups[p, patch, "B"]
+            for arm in "AB":
+                levels[arm].append(median(float(r["primary"]) for r in groups[p, patch, arm]))
+            for metric in ["primary", "circuit"] if p == INDEX else ["primary"]:
+                vals = [float(r[metric]) for r in b]
+                ratio = median(vals) / float(a[metric])
+                print(p, patch, metric, "B/A", ratio, "B spread", max(vals) / min(vals))
+                if not 1 / GROSS < ratio < GROSS or max(vals) / min(vals) >= PROMOTION:
+                    raise ValueError("gross discrepancy or noisy repeats")
+            old = float(a["pin_s"])
+            new = sum(float(r["pin_s"]) / len(b) for r in b)
+            print(p, patch, "saved pin seconds per replay", old - new)
+            if new > PIN_LIMIT[p] * old:
+                raise ValueError("insufficient pin savings")
+            rss = float(a["rss_kib"])
+            if max(float(r["rss_kib"]) for r in b) > max(1.10 * rss, rss + 16384):
+                raise ValueError("RSS inflation")
+        for frontier, base, slow in levels.values():
+            if not frontier * CLEAR <= base <= slow / CLEAR:
+                raise ValueError("primary ordering unclear or reversed")
+        # Equal-SD model for fast pairs; index frontier only. Never pool builds.
+        ss = 0.0
+        df = 0
+        for patch in PATCHES:
+            logs = [math.log(float(r["primary"])) for r in groups[p, patch, "B"]]
+            if len(logs) > 1:
+                df += len(logs) - 1
+                ss += (len(logs) - 1) * stdev(logs) ** 2
+        upper = math.sqrt(ss / CHI[df])
+        print(p, "conditional log SD estimate/95% upper/limit", math.sqrt(ss / df), upper, SD_LIMIT)
+        if upper > SD_LIMIT:
+            raise ValueError("insufficient conditional noise evidence")
+    return PASS if stage == 2 else CONTINUE
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=1224)
+    parser.add_argument("--stage", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--sha256", default="")
+    parser.add_argument("--prior", type=Path)
+    parser.add_argument("--prior-sha256", default="")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--analyze", type=Path)
     args = parser.parse_args()
-    plan = schedule(args.seed)
-    if args.analyze is not None:
-        ok = analyze(plan, args.analyze)
-        print("PASS" if ok else "FAIL")
-        return 0 if ok else 1
-    seconds = sum(PROFILES[r[1]][int(r[4] == "B")] for r in plan)
-    print(
-        f"{len(plan)} serial attempts; {seconds / 3600:.1f} host hours assuming full-cost rejects, excluding boot/transport/settle",
-        file=sys.stderr,
-    )
-    csv.writer(sys.stdout).writerows([FIELDS, *plan])
-    return 0
+    first = schedule(args.seed, 1)
+    full = schedule(args.seed, 2)
+    plan = first if args.stage == 1 else full
+    if args.dry_run:
+        for name, part in [("stage 1", first), ("maximum", full)]:
+            hours, vms = estimate(part)
+            print(
+                f"{name}: estimated {hours:.3f} host hours, {vms} VMs before extra settle/transfer",
+                file=sys.stderr,
+            )
+        csv.writer(sys.stdout).writerows([FIELDS, *plan])
+        return PASS
+    try:
+        rows = load(args.analyze, args.sha256, plan)
+        if args.stage == 2:
+            if not args.prior:
+                raise ValueError("stage 1 required")
+            prior = load(args.prior, args.prior_sha256, first)
+            if prior != rows[: len(first)] or analyze(prior, 1) != CONTINUE:
+                raise ValueError("stage 1 mismatch")
+        result = analyze(rows, args.stage)
+    except (ValueError, ArithmeticError, OSError, csv.Error) as exc:
+        print(exc, file=sys.stderr)
+        print("FAIL")
+        return FAIL
+    print("PASS" if result == PASS else "CONTINUE")
+    return result
 
 
 if __name__ == "__main__":
