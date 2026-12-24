@@ -2,7 +2,8 @@
 """Check whether the Loop 2 Gym is ready to collect training attempts. Fails closed.
 
     python3 -B scripts/check_loop2_readiness.py --oss-backends-config oss_backends.json \\
-        --router-url http://127.0.0.1:18900 --router-events-dir router-state --json
+        --router-url http://127.0.0.1:18900 --router-events-dir router-state \\
+        --witness-url http://127.0.0.1:18950 --json
 
 Checks:
 
@@ -15,8 +16,15 @@ HTTP goes only to literal loopback addresses, never through a proxy or redirect.
 probe is an unauthenticated POST to a path that does not exist, so it cannot reach a model.
 Provenance is therefore read from the router's own event log, not from a live completion.
 
-Router checks run only when requested. Everything else always runs, and a missing input is
-a NO-GO. Exit 0 means every requested check is GREEN, 1 means at least one is NO-GO.
+A missing input is a NO_GO. The verdict is one of:
+
+- ``GO``: every check is GREEN with a Firecracker Witness. Only this sets ``production_go``.
+- ``DEV_ONLY``: every check is GREEN, but the Witness is local bubblewrap. Exits 1 unless
+  ``--allow-dev-witness`` is given.
+- ``OFFLINE_PASS``: ``--offline`` skipped the live router probes and the rest is GREEN.
+- ``NO_GO``: at least one check failed.
+
+Exit 0 means GO, OFFLINE_PASS or an allowed DEV_ONLY. Exit 1 means anything else.
 """
 
 import argparse
@@ -25,9 +33,11 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from email.message import Message
@@ -52,18 +62,20 @@ ROOT = Path(__file__).resolve().parents[1]
 KIND = "swarmlab.loop2_readiness.v1"
 CPU = "cpu-perf-regression-v1"
 OSS = "oss-ticket-pack-v1"
-REQUIRED_PACKS = (CPU, OSS)
-# Checked only when the directory exists.
-OPTIONAL_PACKS = ("algo-opt-pack-v1",)
+ALGO = "algo-opt-pack-v1"
+REQUIRED_PACKS = (CPU, OSS, ALGO)
 WORKER_TOKEN_ENV = "SWARMLAB_WORKER_TOKEN"
 # The path scripts/witness_verify_pack.py runs.
 BWRAP = Path("/usr/bin/bwrap")
 PROBE_PATH = "/v1/loop2-readiness-probe"
 TIMEOUT_S = 5.0
 MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_PACK_FILE_BYTES = 1024 * 1024
 CLOCK_SKEW_S = 300
+PROVENANCE_KEYS = ("served_model", "provider_model", "provider_model_verified", "rights_class")
 _REQUEST_ID = re.compile(r"swr-[A-Za-z0-9_.:-]{1,240}")
-_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# No separators and no leading dot, so a name is always one visible path component.
+_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -79,15 +91,17 @@ class Report:
     not_requested: list[str] = field(default_factory=list[str])
     warnings: list[str] = field(default_factory=list[str])
     witness_mode: str | None = None
+    offline: bool = False
+    allow_dev_witness: bool = False
 
     def run(self, check_id: str, probe: Callable[[], str]) -> None:
-        """Record GREEN only if ``probe`` returns. Any exception is a NO-GO."""
+        """Record GREEN only if ``probe`` returns. Any exception is a NO_GO."""
         try:
             status, detail = "GREEN", probe()
         except ValueError as exc:
-            status, detail = "NO-GO", str(exc)
+            status, detail = "NO_GO", str(exc)
         except Exception as exc:
-            status, detail = "NO-GO", f"{type(exc).__name__}: {exc}"
+            status, detail = "NO_GO", f"{type(exc).__name__}: {exc}"
         line = "".join(c if c.isprintable() else " " for c in detail)
         self.checks.append(Check(check_id, status, line[:1000]))
 
@@ -96,13 +110,30 @@ class Report:
         return [check.id for check in self.checks if check.status != "GREEN"]
 
     @property
-    def go(self) -> bool:
-        return bool(self.checks) and not self.failing
+    def verdict(self) -> str:
+        if not self.checks or self.failing:
+            return "NO_GO"
+        if self.offline:
+            return "OFFLINE_PASS"
+        if self.not_requested:
+            return "NO_GO"
+        return "GO" if self.witness_mode == "firecracker" else "DEV_ONLY"
+
+    @property
+    def production_go(self) -> bool:
+        return self.verdict == "GO"
+
+    @property
+    def exit_code(self) -> int:
+        passing = {"GO", "OFFLINE_PASS"} | ({"DEV_ONLY"} if self.allow_dev_witness else set[str]())
+        return 0 if self.verdict in passing else 1
 
     def to_dict(self) -> Row:
         return dict(
             kind=KIND,
-            verdict="GO" if self.go else "NO-GO",
+            verdict=self.verdict,
+            production_go=self.production_go,
+            mode="offline" if self.offline else "live",
             checks=[asdict(check) for check in self.checks],
             failing=self.failing,
             not_requested=self.not_requested,
@@ -111,7 +142,9 @@ class Report:
         )
 
     def render(self) -> str:
-        lines = [f"Loop 2 readiness: {'GO' if self.go else 'NO-GO'}"]
+        lines = [f"Loop 2 readiness: {self.verdict}"]
+        if not self.production_go:
+            lines.append("  Not a production GO")
         lines += [f"  [{c.status}] {c.id}: {c.detail}" for c in self.checks]
         lines += [f"  [NOT CHECKED] {check_id}" for check_id in self.not_requested]
         lines += [f"  WARNING: {warning}" for warning in self.warnings]
@@ -185,17 +218,57 @@ def _get_object(url: str, path: str, headers: dict[str, str]) -> Row:
 # ---------------------------------------------------------------------------
 
 
-def _gym_packs(root: Path) -> list[str]:
-    # is_symlink too: a dangling link must be checked and refused, not skipped.
-    found = [root / "problems" / name for name in OPTIONAL_PACKS]
-    return [*REQUIRED_PACKS, *(p.name for p in found if p.exists() or p.is_symlink())]
+def _read_source(path: Path) -> str:
+    """Read a small regular file without following links or blocking on a FIFO."""
+    refuse_symlinks_in_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        data = stream.read(MAX_PACK_FILE_BYTES + 1)
+    if len(data) > MAX_PACK_FILE_BYTES:
+        raise ValueError(f"file is too large: {path}")
+    return data.decode("utf-8")
+
+
+def _refuse_unsafe_tree(problems: Path) -> None:
+    """Refuse files that spec_lock, which hashes whole files, could block on or exhaust.
+
+    Links inside the tree are left to spec_lock, which names the pack that holds them.
+    """
+    refuse_symlinks_in_path(problems)
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    for folder, _, files in os.walk(problems, onerror=fail):
+        for name in files:
+            path = Path(folder, name)
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"not a regular file: {path}")
+            if info.st_size > MAX_PACK_FILE_BYTES:
+                raise ValueError(f"file is too large: {path}")
+
+
+def _task_dir(base: Path, name: object) -> Path:
+    """Join a task name from a pack file only once it is known to stay inside the pack."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError(f"{base.name}: invalid task name {name!r}")
+    path = base / name
+    if path.resolve().parent != base.resolve():
+        raise ValueError(f"{base.name}: task {name!r} escapes the pack")
+    return path
 
 
 def _pack_tasks(root: Path, pack: str) -> list[Row]:
     base = root / "problems" / pack
     if pack == OSS:
         tickets = sorted(load_strict_json_file(base / "bases.json")[0])
-        rows = [load_strict_json_file(base / name / "ticket.json")[0] for name in tickets]
+        folders = [_task_dir(base, name) for name in tickets]
+        rows = [load_strict_json_file(folder / "ticket.json")[0] for folder in folders]
         if [row["ticket_id"] for row in rows] != tickets:
             raise ValueError(f"{pack}: ticket_id does not match its directory")
         return [{**row, "task_id": row["ticket_id"]} for row in rows]
@@ -210,8 +283,7 @@ def check_splits(root: Path, packs: Sequence[str]) -> str:
         found: set[str] = set()
         for task in _pack_tasks(root, pack):
             name, split = task["task_id"], task["split"]
-            if not isinstance(name, str) or not _NAME.fullmatch(name):
-                raise ValueError(f"{pack}: invalid task_id")
+            folder = _task_dir(root / "problems" / pack, name)
             problem = f"{pack}:{name}"
             if split not in splits or task["never_train"] is not (split == "held_out"):
                 raise ValueError(f"{problem}: split and never_train disagree")
@@ -220,7 +292,7 @@ def check_splits(root: Path, packs: Sequence[str]) -> str:
             seen.add(problem)
             found.add(split)
             source = f"{name}.py.txt" if pack == OSS else "target.py"
-            text = (root / "problems" / pack / name / source).read_text(encoding="utf8")
+            text = _read_source(folder / source)
             splits[split].append(
                 dict(
                     problem_id=problem,
@@ -239,11 +311,11 @@ def check_splits(root: Path, packs: Sequence[str]) -> str:
 
 
 def check_packs(report: Report, root: Path) -> None:
-    packs = _gym_packs(root)
     violations: list[str] = []
     failure: Exception | None = None
     try:
-        violations = check_all_problem_locks(root, require_pinned_packs=False)
+        _refuse_unsafe_tree(root / "problems")
+        violations = check_all_problem_locks(root, require_pinned_packs=True)
     except Exception as exc:
         failure = exc
 
@@ -252,24 +324,35 @@ def check_packs(report: Report, root: Path) -> None:
 
     def verify(problems: list[str], detail: str) -> str:
         if failure is not None:
-            raise ValueError(f"spec_lock failed: {type(failure).__name__}: {failure}")
+            raise ValueError(f"cannot check locks: {type(failure).__name__}: {failure}")
         if problems:
             raise ValueError("; ".join(problems))
         return detail
 
-    for pack in packs:
+    for pack in REQUIRED_PACKS:
         mine = [v for v in violations if owned(v, pack)]
-        if not (root / "problems" / pack).is_dir():
+        if not mine and not (root / "problems" / pack).is_dir():
             mine.append(f"problems/{pack}: missing pack")
         report.run(f"packs.lock.{pack}", lambda mine=mine: verify(mine, "matches lock.json"))
-    rest = [v for v in violations if not any(owned(v, pack) for pack in packs)]
+    rest = [v for v in violations if not any(owned(v, pack) for pack in REQUIRED_PACKS)]
     report.run("packs.lock.other", lambda: verify(rest, "no other lock violations"))
-    report.run("packs.splits", lambda: check_splits(root, packs))
+    report.run("packs.splits", lambda: check_splits(root, REQUIRED_PACKS))
 
 
 # ---------------------------------------------------------------------------
 # Open-weight backends
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Pool:
+    """Every configured backend, because the router also serves the disabled ones."""
+
+    backends: dict[str, Row]
+    enabled: frozenset[str]
+
+    def model(self, name: str) -> object:
+        return self.backends[name].get("upstream_model")
 
 
 def _model_lane(name: str, model: object, rights: object) -> DataRightsLane:
@@ -337,16 +420,16 @@ def check_rights(backends: dict[str, Row]) -> str:
     return f"{len(backends)} backends are GREEN"
 
 
-def check_backends(report: Report, path: Path | None) -> dict[str, str] | None:
-    """Return the enabled backends and their models, or None if the config is unusable."""
+def check_backends(report: Report, path: Path | None) -> Pool | None:
+    """Return the configured pool, or None if the config is unusable."""
     backends: dict[str, Row] = {}
-    enabled: dict[str, str] = {}
+    enabled: set[str] = set()
 
     def config() -> str:
         if path is None:
             raise ValueError("--oss-backends-config was not given")
         backends.update(load_backends(path))
-        live = {n: str(e.get("upstream_model")) for n, e in backends.items() if _enabled(n, e)}
+        live = {name for name, entry in backends.items() if _enabled(name, entry)}
         if not live:
             raise ValueError("no enabled open-weight backend")
         enabled.update(live)
@@ -359,7 +442,7 @@ def check_backends(report: Report, path: Path | None) -> dict[str, str] | None:
 
     report.run("oss_backends.config", config)
     report.run("oss_backends.rights", rights)
-    return enabled or None
+    return Pool(backends, frozenset(enabled)) if enabled else None
 
 
 # ---------------------------------------------------------------------------
@@ -377,27 +460,36 @@ def check_live_request_id(url: str) -> str:
     return "router mints swr- request IDs"
 
 
-def check_live_pool(url: str, enabled: dict[str, str] | None) -> str:
-    pool: object = _get_object(url, "/health", {}).get("oss_backends")
-    if not isinstance(pool, dict) or not pool:
+def check_live_pool(url: str, pool: Pool | None) -> str:
+    """Require the running pool to be exactly the audited config, disabled entries included.
+
+    ``/health`` does not report ``rights_class``, so rights come only from the config. A
+    backend that is not in the config has none.
+    """
+    running: object = _get_object(url, "/health", {}).get("oss_backends")
+    if pool is None:
+        raise ValueError("no usable OSS backends config to compare with")
+    if not isinstance(running, dict) or not running:
         raise ValueError("the running router has no OSS backends")
     models: dict[str, object] = {}
-    for name, entry in cast(dict[str, object], pool).items():
+    for name, entry in cast(dict[str, object], running).items():
         if not isinstance(entry, dict):
             raise ValueError("malformed oss_backends in /health")
         models[name] = cast(Row, entry).get("upstream_model")
-    # /health does not report rights_class, so this covers the model names only.
-    bad = [
-        name
-        for name, model in models.items()
-        if _model_lane(name, model, "open_weight_oss") is not DataRightsLane.GREEN
-    ]
-    if bad:
-        raise ValueError(f"running router serves non-open models on: {', '.join(sorted(bad))}")
-    stale = [name for name, model in (enabled or {}).items() if models.get(name) != model]
-    if stale:
-        raise ValueError(f"running router does not match the config for: {', '.join(stale)}")
-    return f"{len(models)} running OSS backends serve open-weight models"
+    shared = models.keys() & pool.backends.keys()
+    rights = {name: pool.backends[name].get("rights_class") for name in shared}
+    faults = {
+        "not in the config": models.keys() - shared,
+        "configured but not running": pool.backends.keys() - shared,
+        "model differs from the config": {n for n in shared if models[n] != pool.model(n)},
+        "not GREEN": {
+            n for n in shared if _model_lane(n, models[n], rights[n]) is not DataRightsLane.GREEN
+        },
+    }
+    problems = [f"{why}: {', '.join(sorted(names))}" for why, names in faults.items() if names]
+    if problems:
+        raise ValueError("running router: " + "; ".join(problems))
+    return f"{len(models)} running OSS backends match the audited config"
 
 
 def _event_gaps(event: Row, max_age_s: float, now: float) -> list[str]:
@@ -421,80 +513,143 @@ def check_event_request_id(events: list[Row], max_age_s: float, now: float) -> s
     return "newest router event has a swr- request_id"
 
 
+def _concrete(value: object) -> bool:
+    """The identifier rule in ``swarmlab.rlvr.distill``. A test keeps the two equal."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip().lower()
+    return text not in ("", "unknown", "null", "none", "n/a") and not text.startswith("tier:")
+
+
+def _flat(event: Row) -> Row:
+    """Merge ``metadata`` as distill does, so nested fields cannot escape the audit."""
+    meta: object = event.get("metadata", {})
+    if not isinstance(meta, dict):
+        raise ValueError("router event metadata is not an object")
+    fields = cast(Row, meta)
+    if any(key in event and event[key] != value for key, value in fields.items()):
+        raise ValueError("router event has conflicting metadata")
+    return {**fields, **event}
+
+
+def _rights_gaps(event: Row) -> list[str]:
+    gaps: list[str] = []
+    if event.get("provider_model_verified") is not True:
+        gaps.append("provider_model_verified is not true")
+    lane = classify_data_rights(event)
+    if lane is not DataRightsLane.GREEN:
+        gaps.append(f"data rights are {lane.value}, not green")
+    return gaps
+
+
 def check_event_provenance(
-    events: list[Row], enabled: dict[str, str] | None, max_age_s: float, now: float
+    events: list[Row], pool: Pool | None, max_age_s: float, now: float
 ) -> str:
-    """Require GREEN evidence in the newest success of every OSS backend that has one."""
+    """Audit every OSS event, then require fresh evidence from every enabled backend.
+
+    Rights are judged on all events of any age, so a log with an old unverified success
+    must be rotated. A failed upstream call proves nothing, and the router logs it without
+    provenance. If it does carry any, or looks closed, it must be GREEN like the rest.
+    """
+    if pool is None:
+        raise ValueError("no usable OSS backends config to audit against")
+    problems: Counter[str] = Counter()
     newest: dict[str, Row] = {}
-    for event in events:
+    for event in map(_flat, events):
         backend, status = event.get("backend"), event.get("http")
-        if isinstance(backend, str) and backend.startswith("oss-") and type(status) is int:
-            name = backend[4:]
-            if status == 200 and (enabled is None or name in enabled):
-                newest[name] = event
-    if not newest:
-        raise ValueError(
-            "no successful OSS event; make one call that sends X-Swarmlab-Attempt-Id first"
-        )
-    problems: list[str] = []
+        if not isinstance(backend, str):
+            problems["event names no backend"] += 1
+            continue
+        if type(status) is not int:
+            problems[f"{backend}: http status is not an integer"] += 1
+        if not backend.strip().lower().startswith("oss") and event.get("provider") != "oss":
+            continue
+        name = backend.removeprefix("oss-")
+        if name == backend or name not in pool.backends:
+            problems[f"{backend}: not in the OSS backends config"] += 1
+        elif type(status) is int and status != 200:
+            claimed = any(event.get(key) is not None for key in PROVENANCE_KEYS)
+            if claimed or classify_data_rights(event) is DataRightsLane.RED:
+                problems.update(f"{name}: {gap}" for gap in _rights_gaps(event))
+        else:
+            problems.update(f"{name}: {gap}" for gap in _rights_gaps(event))
+            newest[name] = event
     for name, event in newest.items():
-        gaps = _event_gaps(event, max_age_s, now)
-        if event.get("provider_model_verified") is not True:
-            gaps.append("provider_model_verified is not true")
-        lane = classify_data_rights(event)
-        if lane is not DataRightsLane.GREEN:
-            gaps.append(f"data rights are {lane.value}, not green")
-        # distill refuses to attest a row from an event that names no attempt.
-        if not any(event.get(key) for key in ("attempt_id", "episode_id")):
-            gaps.append("no attempt_id or episode_id")
-        if enabled is not None and event.get("served_model") != enabled[name]:
+        gaps: list[str] = []
+        if event.get("served_model") != pool.model(name):
             gaps.append("served_model differs from the config")
-        if gaps:
-            problems.append(f"{name}: {', '.join(gaps)}")
+        if name in pool.enabled:
+            gaps += _event_gaps(event, max_age_s, now)
+            # distill refuses to attest a row from an event that names no usable attempt.
+            owners = [event.get(key) for key in ("attempt_id", "episode_id")]
+            owners = [owner for owner in owners if owner is not None]
+            if not owners or not all(map(_concrete, owners)):
+                gaps.append("no attempt_id or episode_id that distill accepts")
+        problems.update(f"{name}: newest success: {gap}" for gap in gaps)
+    for name in sorted(pool.enabled - newest.keys()):
+        problems[
+            f"{name}: no successful OSS event; make one call that sends X-Swarmlab-Attempt-Id"
+        ] += 1
     if problems:
-        raise ValueError("; ".join(problems))
-    unproven = sorted(set(enabled or ()) - set(newest))
-    note = f"; no evidence yet for: {', '.join(unproven)}" if unproven else ""
-    return f"verified GREEN provenance from: {', '.join(sorted(newest))}{note}"
+        raise ValueError(
+            "; ".join(f"{text} ({n} events)" if n > 1 else text for text, n in problems.items())
+        )
+    return (
+        f"verified GREEN provenance from every enabled backend: {', '.join(sorted(pool.enabled))}"
+    )
 
 
 def check_router(
     report: Report,
     url: str | None,
     events_dir: Path | None,
-    enabled: dict[str, str] | None,
+    pool: Pool | None,
     max_age_s: float,
 ) -> None:
-    if url is not None:
-        report.run("router.live_request_id", lambda: check_live_request_id(url))
-        report.run("router.live_pool", lambda: check_live_pool(url, enabled))
-    else:
-        report.not_requested += ["router.live_request_id", "router.live_pool"]
-    if events_dir is None:
-        report.not_requested.append("router.event_request_id")
-        if url is None:
-            report.not_requested.append("router.event_provenance")
-            return
+    """Run all four router checks. Only ``report.offline`` lets a missing input skip any."""
 
-    def events() -> list[Row]:
-        if events_dir is None:
-            raise ValueError("--router-url alone cannot prove provenance; add --router-events-dir")
+    def missing(flag: str) -> str:
+        raise ValueError(f"{flag} was not given; only --offline may skip this check")
+
+    live = ["router.live_request_id", "router.live_pool"]
+    logged = ["router.event_request_id", "router.event_provenance"]
+    if url is not None:
+        report.run(live[0], lambda: check_live_request_id(url))
+        report.run(live[1], lambda: check_live_pool(url, pool))
+    elif report.offline:
+        report.not_requested += live
+    else:
+        for check_id in live:
+            report.run(check_id, lambda: missing("--router-url"))
+    if events_dir is None:
+        if report.offline:
+            report.not_requested += logged
+        else:
+            for check_id in logged:
+                report.run(check_id, lambda: missing("--router-events-dir"))
+        return
+
+    # Read once, so both checks judge the same snapshot of a log that is still growing.
+    rows: list[Row] = []
+    failure: Exception | None = None
+    try:
         path = events_dir.absolute() / "events.jsonl"
         refuse_symlinks_in_path(path)
         if not path.is_file():
             raise ValueError("events.jsonl is missing or not a regular file")
-        # The reader that enrich-provenance uses, so a log it would refuse is a NO-GO here.
-        return read_rows(path)
+        # The reader that enrich-provenance uses, so a log it would refuse is a NO_GO here.
+        rows = read_rows(path)
+    except Exception as exc:
+        failure = exc
+
+    def events() -> list[Row]:
+        if failure is not None:
+            raise failure
+        return rows
 
     now = time.time()
-    if events_dir is not None:
-        report.run(
-            "router.event_request_id", lambda: check_event_request_id(events(), max_age_s, now)
-        )
-    report.run(
-        "router.event_provenance",
-        lambda: check_event_provenance(events(), enabled, max_age_s, now),
-    )
+    report.run(logged[0], lambda: check_event_request_id(events(), max_age_s, now))
+    report.run(logged[1], lambda: check_event_provenance(events(), pool, max_age_s, now))
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +732,9 @@ def _hours(text: str) -> float:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root")
     parser.add_argument("--oss-backends-config", type=Path, help="router OSS backends JSON")
@@ -589,24 +746,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"loopback worker origin, token from {WORKER_TOKEN_ENV}; default: local bubblewrap",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="skip the live router probes; the best verdict is OFFLINE_PASS, never GO",
+    )
+    parser.add_argument(
+        "--allow-dev-witness",
+        action="store_true",
+        help="exit 0 for DEV_ONLY, when bubblewrap is the only Witness; never a production GO",
+    )
+    parser.add_argument(
         "--json", action="store_true", help="JSON on stdout, with the checklist on stderr"
     )
     args = parser.parse_args(argv)
-    report = Report()
+    if args.offline and args.router_url is not None:
+        parser.error("--offline cannot be combined with --router-url")
+    report = Report(offline=args.offline, allow_dev_witness=args.allow_dev_witness)
     check_packs(report, args.root.absolute())
-    enabled = check_backends(report, args.oss_backends_config)
+    pool = check_backends(report, args.oss_backends_config)
     check_router(
         report,
         args.router_url,
         args.router_events_dir,
-        enabled,
+        pool,
         args.router_events_max_age_hours * 3600,
     )
     check_witness(report, args.witness_url)
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     print(report.render(), file=sys.stderr if args.json else sys.stdout)
-    return 0 if report.go else 1
+    return report.exit_code
 
 
 if __name__ == "__main__":
