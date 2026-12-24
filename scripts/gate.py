@@ -57,6 +57,7 @@ TEST_SECONDS: dict[str, int] = {
     "tests/test_live_agent_and_rlvr.py": 123,
     "tests/test_witness_decision.py": 110,
     "tests/test_ticket_agent.py": 87,
+    "tests/test_algo_opt_pack.py": 85,
     "tests/test_fp2_packs.py": 79,
     "tests/test_ticket_checker.py": 72,
     "tests/test_firecracker_cluster.py": 67,
