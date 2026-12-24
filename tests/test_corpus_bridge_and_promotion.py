@@ -5482,3 +5482,446 @@ def test_dpo_uses_visible_decision_not_reasoning(tmp_path: Path) -> None:
     assert row["chosen"][0]["reasoning_content"] == "good finish"
     assert row["rejected"][0]["reasoning_content"] == "bad finish"
     assert "reasoning_content" not in row["prompt"][2]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("closed_model_non_gym", True),
+        ("tag", " CLOSED_MODEL_NON_GYM "),
+        ("tags", ["open", {"source": ["closed_model_non_gym"]}]),
+        ("labels", {" Closed_Model_Non_Gym ": True}),
+        ("metadata", {"nested": {"rights_class": "closed_frontier_quarantined"}}),
+        ("witness_meta", {"security_acceptance": True, "labels": ["closed_model_non_gym"]}),
+        ("data_rights", {"class": " CLOSED_FRONTIER_QUARANTINED "}),
+        ("rights_class", "closed_frontier_quarantined"),
+        ("tags", ["open"] * 10001),
+        ("metadata", json.loads("[" * 40 + "0" + "]" * 40)),
+    ],
+)
+def test_bridge_quarantine_exports(tmp_path: Path, field: str, value: object) -> None:
+    clean = _make_trace_dict()
+    rows = [clean]
+    for split in ("sft_positive", "rlvr_positive", "rlvr_negative"):
+        aid = "blocked_" + split
+        row = _make_trace_dict(
+            attempt_id=aid,
+            split=split,
+            tool_trace=_episode("privatebody"),
+            metric=115.0,
+            delta_pct=15.0,
+        )
+        if split == "rlvr_negative":
+            row.update(verdict="fail", metric=None, delta_pct=None, reward=-0.5, promoted=False)
+        row[field] = value
+        rows.append(row)
+    source = tmp_path / "input"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    out = tmp_path / "out"
+    report = build_corpus(source, out, BridgeConfig(val_ratio=0))
+    for file in out.iterdir():
+        text = file.read_text()
+        assert "privatebody" not in text and "blocked_" not in text
+        assert all(str(row["record_id"]) not in text for row in rows[1:])
+    # Clean-only fixture bytes at 0801e14. Conflicting directions must not matter.
+    assert (
+        hashlib.sha256((out / "rlvr_tasks.jsonl").read_bytes()).hexdigest()
+        == "08e19f9fd10d1023cc1d42d8674e6261282dd757ff204c60b397a03dff6ae4c3"
+    )
+    assert (
+        hashlib.sha256((out / "sft_train.jsonl").read_bytes()).hexdigest()
+        == "cb3e18cf4f7806a32a8d77f2dab697762ee7e28a6990a7a43691c9f89d5c9ae4"
+    )
+    assert report.to_dict()["quarantined"] == 3
+    assert json.loads((out / "manifest.json").read_text())["counts"]["quarantined"] == 3
+    assert report.skipped_invalid == 0 and report.records_valid == 1
+    with pytest.raises(ValueError, match="quarantine"):
+        build_corpus(source, tmp_path / "strict", BridgeConfig(strict=True))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_bridge_quarantine_duplicate(tmp_path: Path, reverse: bool, malformed: bool) -> None:
+    row = _make_trace_dict(attempt_id="blocked_copy", tool_trace=_episode("privatebody"))
+    tagged = {**row, "metadata": {"labels": ["closed_model_non_gym"]}}
+    if malformed:
+        del tagged["schema_version"]
+    paths = [tmp_path / "a", tmp_path / "b"]
+    for path, data in zip(paths, [row, tagged], strict=True):
+        path.write_text(json.dumps(data))
+    out = tmp_path / "out"
+    report = build_corpus(paths[::-1] if reverse else paths, out)
+    assert not any(f.read_bytes() for f in out.glob("*.jsonl"))
+    assert report.records_valid == report.skipped_invalid == 0
+    assert report.to_dict()["quarantined"] == 2
+
+
+def test_bridge_quarantine_text(tmp_path: Path) -> None:
+    row = _make_trace_dict(tool_trace=_episode("explain closed_model_non_gym here"))
+    row.update(
+        closed_model_non_gym=False, metadata={"notes": "mentions closed_frontier_quarantined here"}
+    )
+    path = tmp_path / "input"
+    path.write_text(json.dumps(row))
+    assert build_corpus(path, tmp_path / "out", BridgeConfig(val_ratio=0)).sft_train_count == 1
+
+
+@pytest.mark.parametrize("defect", ["nonfinite", "duplicate", "too_long"])
+def test_bridge_quarantine_readable_invalid_copy(tmp_path: Path, defect: str) -> None:
+    row = _make_trace_dict()
+    tagged = json.dumps({**row, "tags": ["closed_model_non_gym"]})
+    extra = {
+        "nonfinite": '"bad":NaN',
+        "duplicate": '"tags":[]',
+        "too_long": '"pad":"' + "a" * 4096 + '"',
+    }
+    source = tmp_path / "input"
+    source.write_text(json.dumps(row) + "\n" + tagged[:-1] + "," + extra[defect] + "}")
+    report = build_corpus(source, tmp_path / "out", BridgeConfig(max_line_bytes=4096))
+    assert report.records_valid == 0 and report.quarantined == 2
+
+
+def test_bridge_quarantine_uninspectable_copy(tmp_path: Path) -> None:
+    row = _make_trace_dict()
+    line = json.dumps(row)
+    tagged = line[:-1] + ',"tags":' + "[" * 10_000 + '"closed_model_non_gym"' + "]" * 10_000 + "}"
+    path = tmp_path / "input"
+    path.write_text(line + "\n" + tagged)
+    with pytest.raises(ValueError, match="nesting"):
+        build_corpus(path, tmp_path / "out")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "case", ["receipt", "missing", "wrong", "padded", "redacted_attempt", "redacted_record"]
+)
+def test_quarantine_attempt_across_files(tmp_path: Path, case: str, reverse: bool) -> None:
+    aid = "blocked_episode"
+    clean = _make_trace_dict(attempt_id=aid, tool_trace=_episode("privatebody"))
+    marked = _make_trace_dict(
+        attempt_id=aid, receipt_id="other" if case == "receipt" else "rcpt_001"
+    )
+    secrets: tuple[str, ...] = ()
+    if case == "missing":
+        del marked["record_id"]
+    elif case == "wrong":
+        marked["record_id"] = "0" * 64
+    elif case == "padded":
+        marked["record_id"] = str(marked["record_id"]) + " "
+    elif case == "redacted_attempt":
+        secrets = ("episode",)
+        clean = _make_trace_dict(
+            attempt_id="blocked_[REDACTED]", tool_trace=_episode("privatebody")
+        )
+    elif case == "redacted_record":
+        secrets = (str(clean["record_id"]),)
+        del marked["attempt_id"]
+    marked["rights_class"] = "closed_frontier_quarantined"
+    files = [tmp_path / "a", tmp_path / "b"]
+    files[0].write_text(json.dumps(marked))
+    files[1].write_text((json.dumps(clean) + "\n") * 2)
+    out = tmp_path / "out"
+    report = build_corpus(
+        files[::-1] if reverse else files, out, BridgeConfig(val_ratio=0, extra_secrets=secrets)
+    )
+    assert all(not path.read_bytes() for path in out.glob("*.jsonl"))
+    assert all("privatebody" not in path.read_text() for path in out.iterdir())
+    assert report.quarantined == report.records_read == 3
+    assert report.duplicates_skipped == report.records_valid == report.skipped_invalid == 0
+
+
+def test_quarantine_oversized_copy_aborts(tmp_path: Path) -> None:
+    row = _make_trace_dict()
+    source = tmp_path / "input"
+    tagged = {**row, "tags": ["closed_model_non_gym"], "pad": "x" * (2 * 1024 * 1024)}
+    source.write_text(json.dumps(row) + "\n" + json.dumps(tagged))
+    with pytest.raises(ValueError, match="max_line_bytes"):
+        build_corpus(source, tmp_path / "out")
+    assert not list((tmp_path / "out").glob("*.jsonl"))
+
+
+def test_quarantine_wide_mapping(tmp_path: Path) -> None:
+    row = _make_trace_dict()
+    row.update({f"key{i}": i for i in range(10_001)})
+    source = tmp_path / "input"
+    source.write_text(json.dumps(row))
+    report = build_corpus(source, tmp_path / "out")
+    assert report.quarantined == 1 and report.records_valid == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("field", ["parent_attempt_id", "root_attempt_id", "lineage_attempt_ids"])
+@pytest.mark.parametrize("redacted", [False, True])
+def test_quarantine_directed_lineage(
+    tmp_path: Path, field: str, reverse: bool, redacted: bool
+) -> None:
+    tagged = _make_trace_dict(attempt_id="blocked_private")
+    tagged.update(metadata={"rights_class": "unverified_quarantined"}, parent_attempt_id="root")
+    del tagged["record_id"]
+    root = _make_trace_dict(attempt_id="root")
+    sibling = _make_trace_dict(attempt_id="sibling")
+    sibling["parent_attempt_id"] = "root"
+    child = _make_trace_dict(attempt_id="bad_child", tool_trace=_episode("forbiddenbody"))
+    ancestor = "blocked_[REDACTED]" if redacted else "blocked_private"
+    child[field] = [ancestor] if field == "lineage_attempt_ids" else ancestor
+    negative = _make_trace_dict(
+        attempt_id="bad_negative",
+        split="rlvr_negative",
+        verdict="fail",
+        metric=None,
+        delta_pct=None,
+        reward=-0.5,
+        promoted=False,
+        tool_trace=_episode("forbiddenbody"),
+    )
+    negative["parent_attempt_id"] = "bad_child"
+    grandchild = _make_trace_dict(attempt_id="bad_grandchild", tool_trace=_episode("forbiddenbody"))
+    grandchild["parent_attempt_id"] = "bad_negative"
+    files = [tmp_path / "one", tmp_path / "two"]
+    files[0].write_text("\n".join(map(json.dumps, [tagged, negative, root])))
+    files[1].write_text("\n".join(map(json.dumps, [grandchild, child, sibling, child])))
+    out = tmp_path / "out"
+    report = build_corpus(
+        files[::-1] if reverse else files,
+        out,
+        BridgeConfig(val_ratio=0, extra_secrets=("private",) if redacted else ()),
+    )
+    assert report.records_valid == report.sft_train_count == 2
+    assert report.quarantined == 1 and report.quarantined_descendants == 4
+    assert report.skipped_invalid == report.duplicates_skipped == 0 and report.records_read == 7
+    assert report.records_without_lineage == 1
+    assert report.to_dict()["quarantined_descendants"] == 4
+    assert report.to_dict()["quarantined_descendants_by_problem"] == {"prob_alpha": 4}
+    assert json.loads((out / "manifest.json").read_text())["counts"]["quarantined_descendants"] == 4
+    for path in out.iterdir():
+        text = path.read_text()
+        assert "forbiddenbody" not in text and "bad_" not in text and "blocked_" not in text
+
+
+def test_quarantine_malformed_intermediate_and_direct_precedence(tmp_path: Path) -> None:
+    parent = _make_trace_dict(attempt_id="parent")
+    parent.update(tags=["closed_model_non_gym"])
+    mid = _make_trace_dict(attempt_id="mid", schema_version=99)
+    mid["parent_attempt_id"] = "parent"
+    leaf = _make_trace_dict(attempt_id="leaf")
+    leaf["parent_attempt_id"] = "mid"
+    direct = _make_trace_dict(attempt_id="direct")
+    direct.update(parent_attempt_id="leaf", rights_class="unverified_quarantined")
+    path = tmp_path / "rows"
+    path.write_text("\n".join(map(json.dumps, [leaf, mid, parent, direct])))
+    report = build_corpus(path, tmp_path / "out")
+    assert report.records_valid == 0 and report.skipped_invalid == 1
+    assert report.quarantined == 2 and report.quarantined_descendants == 1
+
+
+@pytest.mark.parametrize("fail_at", range(1, 7))
+def test_quarantine_failed_rebuild(tmp_path: Path, fail_at: int) -> None:
+    from swarmlab.rlvr import corpus_bridge as bridge
+
+    source = tmp_path / "rows"
+    out = tmp_path / "out"
+    row = _make_trace_dict(attempt_id="tainted", tool_trace=_episode("taintedbody"))
+    source.write_text(json.dumps(row))
+    build_corpus(source, out, BridgeConfig(val_ratio=0))
+    assert "taintedbody" in (out / "sft_train.jsonl").read_text()
+    assert "tainted" in (out / "rlvr_tasks.jsonl").read_text()
+    source.write_text(json.dumps({**row, "tags": ["closed_model_non_gym"]}))
+    original = bridge._atomic_write_bytes
+    calls = 0
+
+    def fail_write(path: Path, data: bytes) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError("interrupted rebuild")
+        return original(path, data)
+
+    with (
+        patch.object(bridge, "_atomic_write_bytes", side_effect=fail_write),
+        pytest.raises(OSError, match="interrupted rebuild"),
+    ):
+        build_corpus(source, out)
+    assert calls == fail_at and not (out / "manifest.json").exists()
+    assert all("tainted" not in file.read_text() for file in out.iterdir())
+
+
+def test_quarantine_legacy_middle_from_ordered_chain(tmp_path: Path) -> None:
+    tagged = _make_trace_dict(attempt_id="T")
+    tagged["tags"] = ["closed_model_non_gym"]
+    middle = _make_trace_dict(attempt_id="mid")
+    leaf = _make_trace_dict(attempt_id="leaf")
+    leaf["lineage_attempt_ids"] = ["mid", "T", "root"]
+    source = tmp_path / "rows"
+    source.write_text(
+        "\n".join(map(json.dumps, [middle, tagged, leaf, _make_trace_dict(attempt_id="root")]))
+    )
+    report = build_corpus(source, tmp_path / "out")
+    assert report.records_valid == 1 and report.quarantined_descendants == 2
+    assert "mid" not in (tmp_path / "out/rlvr_tasks.jsonl").read_text()
+
+
+@pytest.mark.parametrize("defect", ["nan", "duplicate", "length"])
+def test_quarantine_middle_rejected_before_validation(tmp_path: Path, defect: str) -> None:
+    tagged = _make_trace_dict(attempt_id="T")
+    tagged["tags"] = ["closed_model_non_gym"]
+    leaf = _make_trace_dict(attempt_id="leaf")
+    leaf["parent_attempt_id"] = "mid"
+    middle = json.dumps({"attempt_id": "mid", "parent_attempt_id": "T"})[:-1]
+    middle += {
+        "nan": ',"metric":NaN}',
+        "duplicate": ',"n":0,"n":1}',
+        "length": ',"pad":"' + "a" * 5000 + '"}',
+    }[defect]
+    source = tmp_path / "rows"
+    source.write_text("\n".join([middle, json.dumps(tagged), json.dumps(leaf)]))
+    report = build_corpus(source, tmp_path / "out", BridgeConfig(max_line_bytes=4096))
+    assert (
+        report.records_valid == 0 and report.skipped_invalid == report.quarantined_descendants == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "raw_secret_parent",
+        "padded_parent",
+        "padded_tag",
+        "padded_copy",
+        "padded_mid",
+        "duplicate_id",
+        "orphan_record",
+        "orphan_secret",
+    ],
+)
+def test_quarantine_identity_recovery(tmp_path: Path, case: str) -> None:
+    aid = "T_private" if case in ("raw_secret_parent", "orphan_secret") else "T"
+    tagged = _make_trace_dict(attempt_id=aid, receipt_id="old")
+    tagged["tags"] = ["closed_model_non_gym"]
+    clean = _make_trace_dict(attempt_id=" T " if case == "padded_copy" else aid, receipt_id="new")
+    leaf = _make_trace_dict(attempt_id="leaf")
+    leaf["parent_attempt_id"] = " T " if case == "padded_parent" else aid
+    rows = [clean, leaf]
+    if case == "padded_tag":
+        tagged["attempt_id"] = " T "
+    if case == "padded_mid":
+        middle = _make_trace_dict(attempt_id=" mid ")
+        middle["parent_attempt_id"] = aid
+        rows.append(middle)
+        leaf["parent_attempt_id"] = "mid"
+    if case in ("orphan_record", "orphan_secret"):
+        del tagged["attempt_id"]
+    raw = json.dumps(tagged)
+    if case == "duplicate_id":
+        raw = raw[:-1] + ',"attempt_id":"second"}'
+        rows.append(_make_trace_dict(attempt_id="second"))
+    path = tmp_path / "rows"
+    path.write_text("\n".join([*map(json.dumps, rows), raw]))
+    report = build_corpus(path, tmp_path / "out", BridgeConfig(extra_secrets=("private",)))
+    assert report.records_valid == 0 and report.skipped_invalid == 0
+    assert report.quarantined + report.quarantined_descendants == len(rows) + 1
+    assert report.quarantined_descendants == (2 if case == "padded_mid" else 1)
+
+
+def test_quarantine_cycle_terminates() -> None:
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            'from swarmlab.rlvr.trace_harvester import QuarantineLineage as Q; q=Q(); q.add("a",("T","b")); q.add("b",("a",)); assert q.descendants({"T"})=={"a","b"}',
+        ],
+        check=True,
+        timeout=8,
+    )
+
+
+def test_quarantine_unknown_ancestors(tmp_path: Path) -> None:
+    row = _make_trace_dict()
+    row.update(parent_attempt_id="absent", lineage_attempt_ids=["absent", "older"])
+    path = tmp_path / "rows"
+    path.write_text(json.dumps(row))
+    report = build_corpus(path, tmp_path / "out")
+    assert report.records_valid == 1 and report.to_dict()["unknown_parents"] == 2
+    assert (
+        json.loads((tmp_path / "out/manifest.json").read_text())["counts"]["unknown_parents"] == 2
+    )
+
+
+@pytest.mark.parametrize("case", ["recovery", "recovery_text", "ambiguous"])
+def test_quarantine_inspection_limits_abort(tmp_path: Path, case: str) -> None:
+    from swarmlab.rlvr.trace_harvester import QuarantineLimitError
+
+    out = tmp_path / "out"
+    path = tmp_path / "rows"
+    path.write_text(json.dumps(_make_trace_dict(attempt_id="old")))
+    build_corpus(path, out)
+    before = {file.name: file.read_bytes() for file in out.iterdir()}
+    if case.startswith("recovery"):
+        row = _make_trace_dict(attempt_id="T")
+        row["lineage_attempt_ids"] = [f"a{i}" for i in range(1000)]
+        rows = [json.dumps(row)]
+        for i in range(1001 if case == "recovery" else 1):
+            receipt = f"r{i}" if case == "recovery" else "r" * 140_000
+            tagged = {"record_id": "a" * 64, "receipt_id": receipt, "tags": "closed_model_non_gym"}
+            rows.append(json.dumps(tagged))
+    else:
+        ids = ",".join(f'"attempt_id":"m{i}"' for i in range(400))
+        rows = [
+            "{" + ids + ',"lineage_attempt_ids":' + json.dumps([f"x{i}" for i in range(300)]) + "}"
+        ]
+    path.write_text("\n".join(rows))
+    with pytest.raises(QuarantineLimitError) as error:
+        build_corpus(path, out)
+    line_no = len(rows)
+    assert f"rows:{line_no}:" in str(error.value)
+    assert "closed_model_non_gym" not in str(error.value)
+    assert {file.name: file.read_bytes() for file in out.iterdir()} == before
+
+
+def test_quarantine_orphan_owner_known_only_as_parent(tmp_path: Path) -> None:
+    tagged = _make_trace_dict(attempt_id="T", receipt_id="old")
+    tagged["tags"] = ["closed_model_non_gym"]
+    del tagged["attempt_id"]
+    leaf = _make_trace_dict(attempt_id="leaf")
+    leaf["parent_attempt_id"] = "T"
+    path = tmp_path / "rows"
+    path.write_text("\n".join(map(json.dumps, [tagged, leaf])))
+    report = build_corpus(path, tmp_path / "out")
+    assert report.records_valid == 0 and report.quarantined_descendants == 1
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        "manifest.json",
+        "rlvr_tasks.jsonl",
+        "dpo_val.jsonl",
+        "dpo_train.jsonl",
+        "sft_val.jsonl",
+        "sft_train.jsonl",
+        "multiple",
+    ],
+)
+def test_quarantine_failed_deletion_removes_the_rest(tmp_path: Path, stuck: str) -> None:
+    path = tmp_path / "rows"
+    out = tmp_path / "out"
+    row = _make_trace_dict(attempt_id="tainted", tool_trace=_episode("taintedbody"))
+    path.write_text(json.dumps(row))
+    build_corpus(path, out, BridgeConfig(val_ratio=0))
+    path.write_text(json.dumps({**row, "tags": ["closed_model_non_gym"]}))
+    original = Path.unlink
+    attempted: list[str] = []
+    failures = ["rlvr_tasks.jsonl", "sft_val.jsonl"] if stuck == "multiple" else [stuck]
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        attempted.append(self.name)
+        if self.name in failures:
+            raise PermissionError(self.name)
+        original(self, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", unlink), pytest.raises(PermissionError) as error:
+        build_corpus(path, out)
+    assert str(error.value) == failures[0]
+    assert attempted[0] == "manifest.json" and len(attempted) == 6
+    assert sorted(file.name for file in out.iterdir()) == sorted(failures)

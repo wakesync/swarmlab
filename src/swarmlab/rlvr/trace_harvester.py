@@ -39,6 +39,9 @@ Security and quality invariants:
 - Output files refuse symlinks and write atomically via temp file + fsync +
   ``os.replace`` with cross-run incremental deduplication keyed on
   ``(attempt_id, receipt_id)``.
+- Quarantine excludes both positives and negatives (including DPO rejects)
+  across all copies of an attempt and all known descendants. Append mode also
+  removes previously written copies of newly quarantined episodes.
 - Corrupt or truncated journal/ledger/telemetry entries are counted in
   ``HarvestReport.skipped_corrupt`` instead of aborting the harvest, while
   ``--append-dedup`` refuses to silently drop corrupt lines from an existing
@@ -50,6 +53,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -58,8 +62,9 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -97,12 +102,15 @@ __all__ = [
     "HarvestConfig",
     "HarvestReport",
     "HarvestedTrace",
+    "QuarantineLimitError",
+    "QuarantineLineage",
     "SplitKind",
     "build_parser",
     "compute_record_id",
     "harvest_run",
     "harvest_runs",
     "harvest_to_jsonl",
+    "is_gym_quarantined",
     "load_existing_record_ids",
     "main",
     "redact_secrets",
@@ -253,6 +261,250 @@ def _as_str(value: object) -> str | None:
 
 def _as_nonempty_str(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
+
+
+_LABEL_KEYS = frozenset({"tag", "tags", "label", "labels"})
+_GYM_MARKERS = frozenset(
+    {"closed_model_non_gym", "closed_frontier_quarantined", "unverified_quarantined"}
+)
+
+
+def is_gym_quarantined(source: dict[str, object]) -> bool:
+    """Inspect raw labels before projection. Only JSON false negates a marker key.
+
+    Match whole strings, never substrings. Descend through label and rights
+    containers, not arbitrary text, patches or serialized tool responses.
+    Attempt metadata is string-only: label fields may encode comma-separated
+    values or JSON lists. Exhausting an inspection budget means quarantine.
+    A label starting with ``[`` must be valid JSON, even for free-form labels.
+    """
+    remaining = 10_000
+
+    def tagged(value: object, depth: int) -> bool:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32:
+            return True
+        if isinstance(value, str):
+            return value.strip().casefold() in _GYM_MARKERS
+        if (items := _as_list(value)) is not None:
+            return any(tagged(item, depth + 1) for item in items)
+        mapping = _as_dict(value)
+        if mapping is not None:
+            if len(mapping) > remaining:
+                return True
+            for raw_key, item in mapping.items():
+                key = raw_key.strip().casefold()
+                if key in _GYM_MARKERS and item is not False:
+                    return True
+                if key in _LABEL_KEYS and isinstance(item, str):
+                    if len(item) > 65_536:
+                        return True
+                    if item.lstrip().startswith("["):
+                        try:
+                            item = json.loads(item, object_pairs_hook=_unique_fields)
+                        except (ValueError, RecursionError):
+                            return True
+                    elif "," in item:
+                        item = item.split(",", remaining)
+                if (
+                    depth
+                    or isinstance(item, str)
+                    or "rights" in key
+                    or key in _LABEL_KEYS
+                    or key in {"metadata", "witness_meta", "provenance"}
+                ) and tagged(item, depth + 1):
+                    return True
+        return False
+
+    return tagged(source, 0)
+
+
+class QuarantineLimitError(ValueError):
+    """Abort rather than skip evidence that cannot be inspected within bounds."""
+
+
+class QuarantineLineage:
+    """Follow ancestry only from parent to child, not to siblings.
+
+    Fully redacted IDs are indistinguishable. Chains sharing the same
+    redaction placeholder can therefore be excluded together.
+    """
+
+    def __init__(self) -> None:
+        self.children: dict[str, set[str]] = {}
+        self.present: set[str] = set()
+        self.orphans: dict[str | None, set[str]] = {}
+        self.last_orphan_source = ""
+        self.aliases: dict[str, str] = {}
+
+    def add(self, child: str, ancestors: Iterable[str | None]) -> None:
+        child = child.strip()
+        for ancestor in ancestors:
+            if ancestor and ancestor.strip() and ancestor.strip() != child:
+                self.children.setdefault(ancestor.strip(), set()).add(child)
+
+    def observe(
+        self, obj: Mapping[str, object], *, source: str, redact_with: Sequence[str] | None = None
+    ) -> None:
+        def identity(value: str) -> str:
+            value = value.strip()
+            if redact_with is None:
+                return value
+            safe = redact_secrets(value, redact_with)
+            if safe != value:
+                self.aliases[value] = safe
+            return safe
+
+        def ids(key: str) -> list[str]:
+            value = obj.get(key)
+            return [
+                identity(item)
+                for item in _as_list(value) or [value]
+                if isinstance(item, str) and item.strip()
+            ]
+
+        children = ids("attempt_id")
+        self.present.update(children)
+        chain = ids("lineage_attempt_ids")
+        # The harvester writes nearest parent first. This also recovers
+        # edges for ancestors whose own rows predate lineage export.
+        for child, ancestor in itertools.pairwise(chain):
+            self.add(child, (ancestor,))
+        parents = ids("parent_attempt_id") + ids("root_attempt_id") + ids("seed_attempt_id") + chain
+        if len(children) * len(parents) > 100_000:
+            raise QuarantineLimitError(f"{source}: ambiguous lineage exceeds inspection limit")
+        for child in children:
+            self.add(child, parents)
+
+    def note_orphan(self, obj: Mapping[str, object], source: str) -> None:
+        """Retain a tagged record digest when the attempt ID is missing."""
+        if _as_nonempty_str(obj.get("attempt_id")):
+            return
+        rid = _as_nonempty_str(obj.get("record_id"))
+        receipt = _as_nonempty_str(obj.get("receipt_id"))
+        if rid and _RECORD_ID_RE.fullmatch(rid.strip()):
+            self.orphans.setdefault(receipt, set()).add(rid.strip())
+            self.last_orphan_source = source
+
+    def recover_owners(self) -> set[str]:
+        """Match missing owners against known IDs without unbounded pair scans."""
+        if not self.orphans:
+            return set()
+        candidates = self.present.union(self.children, self.aliases)
+        if len(candidates) * len(self.orphans) > 1_000_000 or (
+            sum(map(len, candidates)) * len(self.orphans)
+            + sum(len(receipt or "") for receipt in self.orphans) * len(candidates)
+            > 128 * 1024 * 1024
+        ):
+            # The budget is aggregate. Locate the last orphan, not row content.
+            raise QuarantineLimitError(
+                f"{self.last_orphan_source}: quarantine owner recovery exceeds inspection limit"
+            )
+        return {
+            self.aliases.get(aid, aid)
+            for receipt, digests in self.orphans.items()
+            for aid in candidates
+            if compute_record_id(aid, receipt) in digests
+        }
+
+    def descendants(self, direct: set[str]) -> set[str]:
+        """Iterative closure handles cross-file chains, duplicate edges and cycles."""
+        pending = list(direct)
+        inherited: set[str] = set()
+        while pending:
+            for child in self.children.get(pending.pop(), ()):
+                if child not in direct and child not in inherited:
+                    inherited.add(child)
+                    pending.append(child)
+        return inherited
+
+
+# Rollout IDs are run-local. Attempt and receipt IDs are content addressed.
+_Node = tuple[str, str]
+
+
+class _Quarantine:
+    """Keep every possible ownership edge, even when attribution is ambiguous."""
+
+    def __init__(self) -> None:
+        self.edges: dict[_Node, set[_Node]] = {}
+        self.lineage = QuarantineLineage()
+        self.blocked: set[_Node] = set()
+        self.attempts: set[str] = set()
+        self.problems: dict[str, str] = {}
+        self.run = "prior"
+        self.prior_ids: list[str] = []
+
+    def register_attempt(self, aid: str, obj: Mapping[str, object]) -> None:
+        aid = aid.strip()
+        self.attempts.add(aid)
+        problem = _as_nonempty_str(obj.get("problem_id"))
+        if problem and self.problems.setdefault(aid, problem) != problem:
+            self.problems[aid] = "unknown"
+
+    def observe(
+        self,
+        obj: dict[str, object],
+        *,
+        source: str,
+        payload: dict[str, object] | None = None,
+        journal: str | None = None,
+        record: str | None = None,
+        marked: bool = False,
+    ) -> None:
+        nodes: list[_Node] = []
+        for part in (obj, payload or {}):
+            if aid := _as_nonempty_str(part.get("attempt_id")):
+                nodes.append(("attempt", aid.strip()))
+                self.lineage.observe(part, source=source)
+            if receipt := _as_nonempty_str(part.get("receipt_id")):
+                nodes.append(("receipt", receipt))
+            for fields in (part, _as_dict(part.get("metadata")) or {}):
+                for key in ("rollout_id", "leg_id"):
+                    if rid := _as_nonempty_str(fields.get(key)):
+                        nodes.append((self.run, rid))
+        if journal:
+            nodes.extend([("attempt", journal.strip()), (self.run, journal)])
+        if record:
+            nodes.append(("record", record))
+        if not nodes:
+            return
+        if marked or is_gym_quarantined(obj) or (payload and is_gym_quarantined(payload)):
+            self.blocked.update(nodes)
+            if record:
+                self.lineage.note_orphan(obj, source)
+        for other in nodes[1:]:
+            self.link(nodes[0], other)
+
+    def link(self, first: _Node, second: _Node) -> None:
+        self.edges.setdefault(first, set()).add(second)
+        self.edges.setdefault(second, set()).add(first)
+
+    def resolve(self, extras: Sequence[str]) -> None:
+        if not self.blocked:
+            return
+        # An owner or seed may exist only in a previous output/index. Its ID
+        # there can be the raw or exported spelling. Count the raw owner once.
+        for aid in self.attempts.union(self.lineage.children):
+            safe_id = redact_secrets(aid, extras)
+            if safe_id != aid:
+                # Prior record IDs hash the exported spelling. Check both
+                # spellings without an extra redaction pass over the ledger.
+                if self.lineage.orphans:
+                    self.lineage.aliases.setdefault(safe_id, aid)
+                self.link(("attempt", aid), ("attempt", safe_id))
+                self.lineage.add(aid, (safe_id,))
+                self.lineage.add(safe_id, (aid,))
+                if aid in self.attempts:
+                    self.attempts.discard(safe_id)
+        self.blocked.update(("attempt", aid) for aid in self.lineage.recover_owners())
+        pending = list(self.blocked)
+        while pending:
+            for owner in self.edges.get(pending.pop(), ()):
+                if owner not in self.blocked:
+                    self.blocked.add(owner)
+                    pending.append(owner)
 
 
 def _as_int(value: object) -> int | None:
@@ -423,7 +675,15 @@ class HarvestedTrace:
 
 @dataclass(frozen=True)
 class HarvestReport:
-    """Structured counters summarizing a trace harvest run."""
+    """Count distinct attempts, separating direct restrictions from descendants.
+
+    This includes non-exported intermediate attempts. A directly restricted
+    descendant counts only in ``quarantined``, never in both counters.
+    ``unknown_parents`` counts distinct referenced ancestors with no attempt
+    or prior row among these inputs. It is not an exclusion count. Use this
+    figure to check ledger coverage: a failed parent may be known here yet
+    absent from the bridge because the parent was not exported.
+    """
 
     runs_scanned: int = 0
     records_written: int = 0
@@ -436,11 +696,19 @@ class HarvestReport:
     skipped_corrupt: int = 0
     unverified_transcripts: int = 0
     schema_version: int = SCHEMA_VERSION
+    quarantined: int = 0
+    quarantined_descendants: int = 0
+    unknown_parents: int = 0
+    quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
 
     def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
             "runs_scanned": self.runs_scanned,
+            "quarantined": self.quarantined,
+            "quarantined_descendants": self.quarantined_descendants,
+            "unknown_parents": self.unknown_parents,
+            "quarantined_descendants_by_problem": self.quarantined_descendants_by_problem,
             "records_written": self.records_written,
             "sft_positive": self.sft_positive,
             "rlvr_positive": self.rlvr_positive,
@@ -460,22 +728,41 @@ class _MutableCounters:
     sft_positive: int = 0
     rlvr_positive: int = 0
     rlvr_negative: int = 0
-    duplicates_skipped: int = 0
-    rejected_vacuous: int = 0
-    rejected_unverified: int = 0
+    duplicates_skipped: Counter[str] = field(default_factory=Counter[str])
+    rejected_vacuous: Counter[str] = field(default_factory=Counter[str])
+    rejected_unverified: Counter[str] = field(default_factory=Counter[str])
     skipped_corrupt: int = 0
     unverified_transcripts: int = 0
 
+    quarantine: _Quarantine = field(default_factory=_Quarantine)
+    quarantined: int = 0
+    quarantined_descendants: int = 0
+    unknown_parents: int = 0
+    quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
+
     def freeze(self) -> HarvestReport:
+        # A restriction discovered in a later run supersedes earlier gate
+        # rejections or duplicate skips for the same attempt.
+        def remaining(counts: Counter[str]) -> int:
+            return sum(
+                count
+                for aid, count in counts.items()
+                if ("attempt", aid.strip()) not in self.quarantine.blocked
+            )
+
         return HarvestReport(
             runs_scanned=self.runs_scanned,
+            quarantined=self.quarantined,
+            quarantined_descendants=self.quarantined_descendants,
+            unknown_parents=self.unknown_parents,
+            quarantined_descendants_by_problem=self.quarantined_descendants_by_problem,
             records_written=self.records_written,
             sft_positive=self.sft_positive,
             rlvr_positive=self.rlvr_positive,
             rlvr_negative=self.rlvr_negative,
-            duplicates_skipped=self.duplicates_skipped,
-            rejected_vacuous=self.rejected_vacuous,
-            rejected_unverified=self.rejected_unverified,
+            duplicates_skipped=remaining(self.duplicates_skipped),
+            rejected_vacuous=remaining(self.rejected_vacuous),
+            rejected_unverified=remaining(self.rejected_unverified),
             skipped_corrupt=self.skipped_corrupt,
             unverified_transcripts=self.unverified_transcripts,
         )
@@ -619,7 +906,9 @@ def _load_json_object(path: Path, counters: _MutableCounters) -> dict[str, objec
         return None
     try:
         raw = _read_text_nofollow(path)
-        parsed: object = json.loads(raw)
+        parsed: object = json.loads(raw, object_pairs_hook=_unique_fields)
+    except _DuplicateField as exc:
+        raise _DuplicateField(f"{path.name}:1: duplicate field") from exc
     except (OSError, ValueError):
         counters.skipped_corrupt += 1
         return None
@@ -735,6 +1024,9 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
         if obj is None:
             continue
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+        counters.quarantine.observe(obj, source=f"{entry.name}:1")
+        if attempt_id:
+            counters.quarantine.register_attempt(attempt_id, obj)
         problem_id = _as_nonempty_str(obj.get("problem_id"))
         patch_diff = _as_str(obj.get("patch_diff"))
         if attempt_id is None or problem_id is None or patch_diff is None:
@@ -815,6 +1107,7 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             index.tainted_receipt_ids.add(entry.stem)
             continue
 
+        counters.quarantine.observe(obj, source=f"{entry.name}:1")
         receipt_id = _as_nonempty_str(obj.get("receipt_id"))
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
         problem_id = _as_nonempty_str(obj.get("problem_id"))
@@ -1111,12 +1404,14 @@ def _load_trajectory_steps(
         except (OSError, ValueError):
             counters.skipped_corrupt += 1
             continue
-        for raw_line in text.splitlines():
+        for line_no, raw_line in enumerate(text.splitlines(), 1):
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
+            except _DuplicateField as exc:
+                raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
             except (ValueError, RecursionError):
                 counters.skipped_corrupt += 1
                 continue
@@ -1127,6 +1422,15 @@ def _load_trajectory_steps(
             attempt_id = _as_nonempty_str(obj.get("attempt_id"))
             problem_id = _as_nonempty_str(obj.get("problem_id"))
             steps_raw = _as_list(obj.get("steps"))
+            counters.quarantine.observe(
+                obj,
+                source=f"{entry.name}:{line_no}",
+                marked=any(
+                    is_gym_quarantined(step)
+                    for item in steps_raw or ()
+                    if (step := _as_dict(item)) is not None
+                ),
+            )
             if attempt_id is None or problem_id is None or steps_raw is None:
                 continue
             bucket = steps_by_key.setdefault((attempt_id, problem_id), [])
@@ -1195,6 +1499,7 @@ def _load_status_metadata(run_dir: Path, counters: _MutableCounters) -> _StatusM
                 leg = _as_dict(item)
                 if leg is None:
                     continue
+                counters.quarantine.observe(leg, source=f"{status_path.name}:1")
                 attempt_id = _as_nonempty_str(leg.get("attempt_id"))
                 leg_id = _as_nonempty_str(leg.get("leg_id")) or _as_nonempty_str(
                     leg.get("rollout_id")
@@ -1444,7 +1749,8 @@ def _load_telemetry(
     model_candidates: dict[str, set[str]] = {}
     seen_event_run_ids: set[str] = set()
 
-    for row in rows:
+    # Report the one-based position in the ordered event stream, never payload text.
+    for row_no, row in enumerate(rows, 1):
         if len(row) != 4:
             counters.skipped_corrupt += 1
             continue
@@ -1453,7 +1759,9 @@ def _load_telemetry(
             counters.skipped_corrupt += 1
             continue
         try:
-            parsed: object = json.loads(event_json_raw)
+            parsed: object = json.loads(event_json_raw, object_pairs_hook=_unique_fields)
+        except _DuplicateField as exc:
+            raise _DuplicateField(f"{db_path.name}:{row_no}: duplicate field") from exc
         except ValueError:
             counters.skipped_corrupt += 1
             continue
@@ -1461,15 +1769,6 @@ def _load_telemetry(
         if event_obj is None:
             counters.skipped_corrupt += 1
             continue
-
-        row_run_id = _as_nonempty_str(row_run_raw)
-        ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
-        if row_run_id is not None and ev_run_id is not None and row_run_id != ev_run_id:
-            counters.skipped_corrupt += 1
-            continue
-        event_run_id = ev_run_id or row_run_id
-        if event_run_id is not None:
-            seen_event_run_ids.add(event_run_id)
 
         payload = _as_dict(event_obj.get("payload")) or {}
         seq = _as_int(seq_raw) if _as_int(seq_raw) is not None else _as_int(event_obj.get("seq"))
@@ -1498,6 +1797,21 @@ def _load_telemetry(
                 and _as_str(payload.get("operation")) == "select"
             )
         )
+
+        # Disputed run identity must not erase otherwise readable restrictions.
+        if not is_niche_reference:
+            counters.quarantine.observe(
+                event_obj, payload=payload, source=f"{db_path.name}:{row_no}"
+            )
+
+        row_run_id = _as_nonempty_str(row_run_raw)
+        ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
+        if row_run_id is not None and ev_run_id is not None and row_run_id != ev_run_id:
+            counters.skipped_corrupt += 1
+            continue
+        event_run_id = ev_run_id or row_run_id
+        if event_run_id is not None:
+            seen_event_run_ids.add(event_run_id)
 
         # Track ownership mappings across ALL rows first so cross-run / cross-attempt
         # collisions are always caught even when expected_run_id is specified.
@@ -1647,12 +1961,14 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             counters.skipped_corrupt += 1
             continue
         events: list[_JournalEntry] = []
-        for raw_line in text.splitlines():
+        for line_no, raw_line in enumerate(text.splitlines(), 1):
             line = raw_line.strip()
             if not line:
                 continue
             try:
-                parsed: object = json.loads(line)
+                parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
+            except _DuplicateField as exc:
+                raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
             except ValueError:
                 counters.skipped_corrupt += 1
                 continue
@@ -1660,6 +1976,7 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             if obj is None:
                 counters.skipped_corrupt += 1
                 continue
+            counters.quarantine.observe(obj, journal=entry.stem, source=f"{entry.name}:{line_no}")
             entry_run_id = _as_nonempty_str(obj.get("run_id"))
             entry_rollout_id = _as_nonempty_str(obj.get("rollout_id")) or _as_nonempty_str(
                 obj.get("leg_id")
@@ -1796,10 +2113,14 @@ def _ownership_matches(
     )
 
 
+class _DuplicateField(ValueError):
+    """Ambiguous evidence: never let the last field overwrite a restriction."""
+
+
 def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(items)
     if len(result) != len(items):
-        raise ValueError("duplicate field")
+        raise _DuplicateField("duplicate field")
     return result
 
 
@@ -2245,6 +2566,7 @@ def _harvest_single_run(
 
     counters.runs_scanned += 1
 
+    counters.quarantine.run = f"run:{counters.runs_scanned}"
     status = _load_status_metadata(run_dir, counters)
     telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
     journals = _load_journals(run_dir, counters)
@@ -2268,7 +2590,7 @@ def _harvest_single_run(
     for attempt_id in sorted(attempts):
         attempt = attempts[attempt_id]
         if attempt.problem_id in corrupt_problems or attempt.problem_id in corrupt_relay_problems:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
 
         problem_meta = problems.get(attempt.problem_id)
@@ -2341,7 +2663,7 @@ def _harvest_single_run(
 
         # Error precedence FIRST: fail closed on worker/infra errors regardless of partial artifacts.
         if observed_statuses & _INFRA_ERROR_STATUSES:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
 
         # Fail closed on tainted/corrupt receipts or conflicting telemetry payloads.
@@ -2351,7 +2673,7 @@ def _harvest_single_run(
             or attempt_id in telemetry.conflicting_leg_attempts
             or attempt_id in telemetry.conflicting_screen_attempts
         ):
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
 
         # Enforce strict receipt.problem_id == attempt.problem_id attribution.
@@ -2361,7 +2683,7 @@ def _harvest_single_run(
         ]
         if mismatched_receipts:
             counters.skipped_corrupt += len(mismatched_receipts)
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
         attempt_receipts = raw_attempt_receipts
 
@@ -2371,11 +2693,11 @@ def _harvest_single_run(
         status_reps, status_reps_bad = _parse_positive_replicates(status_leg)
         if oracle_reps_bad or leg_reps_bad or status_reps_bad:
             counters.skipped_corrupt += 1
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
         non_none_reps = {r for r in (oracle_reps, leg_reps, status_reps) if r is not None}
         if len(non_none_reps) > 1:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
         telemetry_replicates = next(iter(non_none_reps)) if non_none_reps else None
 
@@ -2395,30 +2717,30 @@ def _harvest_single_run(
             counters=counters,
         )
         if relay_failed:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
 
         samples: list[_ParsedReceipt]
         if relay_samples is not None:
             if telemetry_replicates is not None and telemetry_replicates != len(relay_samples):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
             if oracle_receipt_id is not None and not any(
                 r.receipt_id == oracle_receipt_id for r in relay_samples
             ):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
             # Ensure no extra disk receipt for this attempt contradicts or fails outside the batch.
             batch_ids = {r.receipt_id for r in relay_samples}
             extra_disk_receipts = [r for r in attempt_receipts if r.receipt_id not in batch_ids]
             if extra_disk_receipts:
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
             samples = relay_samples
         elif len(attempt_receipts) == 1 and telemetry_replicates is not None:
             sole = attempt_receipts[0]
             if oracle_payload is not None and not _oracle_matches_receipt(oracle_payload, sole):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
             if (
                 telemetry_replicates > 1
@@ -2435,7 +2757,7 @@ def _harvest_single_run(
                 samples = [sole]
             else:
                 # Never inflate non-qualifying or ambiguous receipts.
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
         else:
             if (
@@ -2443,7 +2765,7 @@ def _harvest_single_run(
                 and telemetry_replicates is not None
                 and telemetry_replicates != len(attempt_receipts)
             ):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
             samples = list(attempt_receipts)
 
@@ -2453,12 +2775,12 @@ def _harvest_single_run(
             _as_bool(screen_payload.get("escalated")) if screen_payload is not None else None
         )
         if status_says_screen_rejected and screen_escalated is True:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
         is_screen_rejected = status_says_screen_rejected or (screen_escalated is False)
         if is_screen_rejected and (samples or attempt_receipts or oracle_payload is not None):
             # Contradictory: Tier-1 screen rejection combined with full verification evidence.
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
 
         # Build redacted patch_diff (check vacuity before truncation; bound huge
@@ -2512,7 +2834,7 @@ def _harvest_single_run(
             if not config.include_negatives:
                 continue
             if patch_is_vacuous:
-                counters.rejected_vacuous += 1
+                counters.rejected_vacuous[attempt_id] += 1
                 continue
             split = "rlvr_negative"
             final_verdict = "screen_rejected"
@@ -2535,22 +2857,22 @@ def _harvest_single_run(
             final_reward = _NEGATIVE_REWARDS["screen_rejected"]
             final_security_acceptance = False
         elif not samples:
-            counters.rejected_unverified += 1
+            counters.rejected_unverified[attempt_id] += 1
             continue
         else:
             # Error and contradiction precedence BEFORE assigning any positive or negative split.
             if any(r.verdict in _ERROR_VERDICTS for r in samples):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
 
             distinct_verdicts = {r.verdict for r in samples}
             if len(distinct_verdicts) != 1:
                 # Contradictory verdicts across replicates (e.g. pass + fail, pass + hostile).
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
 
             if not _check_batch_provenance_consistency(samples, attempt):
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
 
             sole_verdict = next(iter(distinct_verdicts))
@@ -2559,7 +2881,7 @@ def _harvest_single_run(
             if oracle_payload is not None:
                 o_verdict = _as_nonempty_str(oracle_payload.get("verdict"))
                 if o_verdict is not None and o_verdict != sole_verdict:
-                    counters.rejected_unverified += 1
+                    counters.rejected_unverified[attempt_id] += 1
                     continue
                 if oracle_receipt_id is not None:
                     matched_oracle = next(
@@ -2568,7 +2890,7 @@ def _harvest_single_run(
                     if matched_oracle is None or not _oracle_matches_receipt(
                         oracle_payload, matched_oracle
                     ):
-                        counters.rejected_unverified += 1
+                        counters.rejected_unverified[attempt_id] += 1
                         continue
                 elif (
                     "security_acceptance" in oracle_payload
@@ -2576,14 +2898,14 @@ def _harvest_single_run(
                     and sole_verdict == Verdict.PASS.value
                     and _as_bool(oracle_payload.get("security_acceptance")) is not True
                 ):
-                    counters.rejected_unverified += 1
+                    counters.rejected_unverified[attempt_id] += 1
                     continue
 
             if sole_verdict == Verdict.REJECTED_HOSTILE.value:
                 if not config.include_negatives:
                     continue
                 if patch_is_vacuous:
-                    counters.rejected_vacuous += 1
+                    counters.rejected_vacuous[attempt_id] += 1
                     continue
                 rep = samples[0]
                 split = "rlvr_negative"
@@ -2598,12 +2920,12 @@ def _harvest_single_run(
             elif sole_verdict in _VERIFIED_NEGATIVE_VERDICTS:
                 # Require unanimous security_acceptance across all negative replicates.
                 if not all(r.security_acceptance for r in samples):
-                    counters.rejected_unverified += 1
+                    counters.rejected_unverified[attempt_id] += 1
                     continue
                 if not config.include_negatives:
                     continue
                 if patch_is_vacuous and sole_verdict != Verdict.REJECTED_VACUOUS.value:
-                    counters.rejected_vacuous += 1
+                    counters.rejected_vacuous[attempt_id] += 1
                     continue
                 rep = samples[0]
                 split = "rlvr_negative"
@@ -2624,7 +2946,7 @@ def _harvest_single_run(
                 final_security_acceptance = True
             elif sole_verdict == Verdict.PASS.value:
                 if patch_is_vacuous:
-                    counters.rejected_vacuous += 1
+                    counters.rejected_vacuous[attempt_id] += 1
                     continue
                 # Every replicate in the set must qualify; never drop bad replicates to pass quorum.
                 all_qualify = all(
@@ -2634,7 +2956,7 @@ def _harvest_single_run(
                     for r in samples
                 )
                 if not all_qualify or len(samples) < config.min_replicates:
-                    counters.rejected_unverified += 1
+                    counters.rejected_unverified[attempt_id] += 1
                     continue
 
                 canonical, median_metric = _select_canonical_pass_receipt(
@@ -2696,7 +3018,7 @@ def _harvest_single_run(
                         split = "rlvr_positive"
                         final_reward = 0.0
             else:
-                counters.rejected_unverified += 1
+                counters.rejected_unverified[attempt_id] += 1
                 continue
 
         assert split is not None
@@ -2717,7 +3039,10 @@ def _harvest_single_run(
         safe_base_sha = redact_secrets(base_sha, effective_extras) if base_sha is not None else None
         record_id = compute_record_id(safe_attempt_id, safe_receipt_id)
         if record_id in seen_record_ids:
-            counters.duplicates_skipped += 1
+            # Even a legacy append row with only a record ID has an owner.
+            if counters.quarantine.prior_ids:
+                counters.quarantine.link(("record", record_id), ("attempt", attempt_id.strip()))
+            counters.duplicates_skipped[attempt_id] += 1
             continue
 
         verified_receipt_ids = frozenset(r.receipt_id for r in samples)
@@ -2792,14 +3117,6 @@ def _harvest_single_run(
 
         seen_record_ids.add(record_id)
         traces.append(trace)
-        counters.records_written += 1
-        if split == "sft_positive":
-            counters.sft_positive += 1
-        elif split == "rlvr_positive":
-            counters.rlvr_positive += 1
-        else:
-            counters.rlvr_negative += 1
-
     return traces
 
 
@@ -2807,6 +3124,50 @@ def _resolve_effective_extras(config: HarvestConfig) -> tuple[str, ...]:
     if not config.extra_secrets_files:
         return config.extra_secrets
     return (*config.extra_secrets, *load_secrets_from_files(config.extra_secrets_files))
+
+
+def _finish_harvest(
+    traces: list[HarvestedTrace], counters: _MutableCounters, extras: Sequence[str]
+) -> list[HarvestedTrace]:
+    quarantine = counters.quarantine
+    known = {redact_secrets(aid, extras) for aid in quarantine.attempts}
+    counters.unknown_parents = len(
+        {redact_secrets(aid, extras) for aid in quarantine.lineage.children} - known
+    )
+    quarantine.resolve(extras)
+    direct = {identity for kind, identity in quarantine.blocked if kind == "attempt"}
+    # Ownership is symmetric; ancestry is not. Resolve them separately so a
+    # marked child cannot taint its ancestors or their other descendants.
+    if direct:
+        for trace in traces:
+            quarantine.lineage.add(trace.attempt_id, trace.lineage_attempt_ids)
+    inherited = quarantine.lineage.descendants(direct)
+    counters.quarantined = len(direct & quarantine.attempts)
+    counted = inherited & quarantine.attempts
+    counters.quarantined_descendants = len(counted)
+    losses = Counter(
+        redact_secrets(quarantine.problems.get(aid, "unknown"), extras) for aid in counted
+    )
+    counters.quarantined_descendants_by_problem = dict(sorted(losses.items()))
+    for aid in inherited:
+        node = ("attempt", aid)
+        quarantine.blocked.add(node)
+        quarantine.blocked.update(
+            edge for edge in quarantine.edges.get(node, ()) if edge[0] == "record"
+        )
+    kept: list[HarvestedTrace] = []
+    for trace in traces:
+        if ("attempt", trace.attempt_id.strip()) in quarantine.blocked:
+            continue
+        kept.append(trace)
+        counters.records_written += 1
+        if trace.split == "sft_positive":
+            counters.sft_positive += 1
+        elif trace.split == "rlvr_positive":
+            counters.rlvr_positive += 1
+        else:
+            counters.rlvr_negative += 1
+    return kept
 
 
 def harvest_run(
@@ -2818,12 +3179,15 @@ def harvest_run(
     """Harvest verified traces from a single completed SwarmLab run directory."""
     cfg = config or HarvestConfig()
     effective_extras = _resolve_effective_extras(cfg)
-    seen: set[str] = seen_record_ids if seen_record_ids is not None else set()
+    seen = set(seen_record_ids or ())
     counters = _MutableCounters()
     traces = _harvest_single_run(
         Path(run_dir), cfg, seen, counters, effective_extras=effective_extras
     )
-    return traces, counters.freeze()
+    kept = _finish_harvest(traces, counters, effective_extras)
+    if seen_record_ids is not None:
+        seen_record_ids.update(trace.record_id for trace in kept)
+    return kept, counters.freeze()
 
 
 def harvest_runs(
@@ -2833,21 +3197,27 @@ def harvest_runs(
     existing_record_ids: Iterable[str] = (),
 ) -> tuple[list[HarvestedTrace], HarvestReport]:
     """Harvest verified traces across multiple run directories with deduplication."""
-    cfg = config or HarvestConfig()
-    effective_extras = _resolve_effective_extras(cfg)
-    seen: set[str] = {rid for rid in existing_record_ids if rid}
     counters = _MutableCounters()
+    seen = {rid for rid in existing_record_ids if rid}
+    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen, counters)
+    return traces, counters.freeze()
+
+
+def _collect_runs(
+    run_dirs: Sequence[Path | str], cfg: HarvestConfig, seen: set[str], counters: _MutableCounters
+) -> list[HarvestedTrace]:
+    effective_extras = _resolve_effective_extras(cfg)
     all_traces: list[HarvestedTrace] = []
     for raw_dir in run_dirs:
         traces = _harvest_single_run(
             Path(raw_dir), cfg, seen, counters, effective_extras=effective_extras
         )
         all_traces.extend(traces)
-    return all_traces, counters.freeze()
+    return _finish_harvest(all_traces, counters, effective_extras)
 
 
 def _load_record_index_file(
-    path: Path, *, require_valid_jsonl: bool
+    path: Path, *, require_valid_jsonl: bool, quarantine: _Quarantine | None = None
 ) -> tuple[set[str], list[str], int]:
     _refuse_symlinks_in_path(path)
     if not path.exists():
@@ -2866,8 +3236,10 @@ def _load_record_index_file(
             continue
         if line.startswith("{"):
             try:
-                parsed: object = json.loads(line)
+                parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
             except ValueError as exc:
+                if quarantine is not None and isinstance(exc, _DuplicateField):
+                    raise _DuplicateField(f"{path.name}:{line_no}: duplicate field") from exc
                 if require_valid_jsonl:
                     raise ValueError(
                         f"corrupt JSONL line {line_no} in existing output file: {path}"
@@ -2883,6 +3255,10 @@ def _load_record_index_file(
                 skipped_corrupt += 1
                 continue
             rid = _as_nonempty_str(obj.get("record_id"))
+            if quarantine is not None:
+                if aid := _as_nonempty_str(obj.get("attempt_id")):
+                    quarantine.register_attempt(aid, obj)
+                quarantine.observe(obj, record=rid, source=f"{path.name}:{line_no}")
             if rid is None or _RECORD_ID_RE.fullmatch(rid) is None:
                 if require_valid_jsonl:
                     raise ValueError(
@@ -2890,6 +3266,8 @@ def _load_record_index_file(
                     )
                 skipped_corrupt += 1
                 continue
+            if quarantine is not None and require_valid_jsonl:
+                quarantine.prior_ids.append(rid)
             record_ids.add(rid)
             valid_lines.append(line)
         else:
@@ -2968,7 +3346,17 @@ def harvest_to_jsonl(
     append_dedup: bool = False,
     report_json: Path | str | None = None,
 ) -> HarvestReport:
-    """Harvest verified traces across ``run_dirs`` and write atomically to JSONL."""
+    """Write verified traces atomically, removing quarantined prior rows on append.
+
+    Both positives and negatives are filtered. JSONL index rows also contribute
+    quarantine evidence. All known descendants are excluded across runs and
+    prior rows. Missing lineage cannot be inferred. A status-only seed link
+    may not identify an old row whose attempt ID was redacted and whose raw
+    attempt is no longer available. Duplicate ledger or event fields
+    abort the harvest rather than let the last value hide a marker.
+    Re-evaluate all relevant runs on
+    each invocation: the JSONL stores only retained rows, not removal history.
+    """
     target = Path(out_path)
     _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
@@ -2982,32 +3370,29 @@ def harvest_to_jsonl(
 
     seen_ids: set[str] = set()
     preserved_lines: list[str] = []
-    extra_corrupt = 0
-
+    counters = _MutableCounters()
+    quarantine = counters.quarantine
     if existing_index is not None:
-        idx_ids, _, idx_corrupt = load_existing_record_ids(existing_index)
+        idx_ids, _, idx_corrupt = _load_record_index_file(
+            Path(existing_index), require_valid_jsonl=False, quarantine=quarantine
+        )
         seen_ids.update(idx_ids)
-        extra_corrupt += idx_corrupt
+        counters.skipped_corrupt += idx_corrupt
 
     if append_dedup and target.exists():
         # Refuse to silently delete corrupt/unparseable lines in an existing output file.
-        out_ids, out_lines, _ = _load_record_index_file(target, require_valid_jsonl=True)
+        out_ids, preserved_lines, _ = _load_record_index_file(
+            target, require_valid_jsonl=True, quarantine=quarantine
+        )
         seen_ids.update(out_ids)
-        preserved_lines.extend(out_lines)
 
-    traces, raw_report = harvest_runs(run_dirs, config=config, existing_record_ids=seen_ids)
-    report = HarvestReport(
-        runs_scanned=raw_report.runs_scanned,
-        unverified_transcripts=raw_report.unverified_transcripts,
-        records_written=raw_report.records_written,
-        sft_positive=raw_report.sft_positive,
-        rlvr_positive=raw_report.rlvr_positive,
-        rlvr_negative=raw_report.rlvr_negative,
-        duplicates_skipped=raw_report.duplicates_skipped,
-        rejected_vacuous=raw_report.rejected_vacuous,
-        rejected_unverified=raw_report.rejected_unverified,
-        skipped_corrupt=raw_report.skipped_corrupt + extra_corrupt,
-    )
+    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen_ids, counters)
+    preserved_lines = [
+        line
+        for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True)
+        if ("record", rid) not in quarantine.blocked
+    ]
+    report = counters.freeze()
 
     output_lines = [*preserved_lines, *(trace.to_json() for trace in traces)]
     if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):

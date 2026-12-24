@@ -38,7 +38,9 @@ Security and quality invariants:
   write.
 - Enforces bounded file and line sizes and strict JSON parsing (rejecting
   ``NaN``/``Infinity`` constants, numeric overflow, excessive nesting, and
-  duplicate object keys).
+  duplicate object keys). A single line beyond decoder depth or the hard
+  inspection ceiling (2 MiB by default) aborts the whole build even in
+  non-strict mode, since we cannot exclude its copies reliably.
 - Validates canonical ``record_id == compute_record_id(attempt_id, receipt_id)``
   and defensively re-applies ``redact_secrets`` on every text field and exported
   identifier, including caller-supplied ``extra_secrets``. A credential, or a
@@ -112,8 +114,11 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_NOISE_FLOOR_RATIO,
     SCHEMA_VERSION,
     DirectionKind,
+    QuarantineLimitError,
+    QuarantineLineage,
     SplitKind,
     compute_record_id,
+    is_gym_quarantined,
 )
 
 __all__ = [
@@ -454,6 +459,10 @@ class BridgeReport:
     split_families_val: int = 0
     records_without_lineage: int = 0
     schema_version: int = BRIDGE_SCHEMA_VERSION
+    quarantined: int = 0
+    quarantined_descendants: int = 0
+    unknown_parents: int = 0
+    quarantined_descendants_by_problem: dict[str, int] = field(default_factory=_empty_reason_counts)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -461,6 +470,10 @@ class BridgeReport:
             "records_read": self.records_read,
             "records_valid": self.records_valid,
             "skipped_invalid": self.skipped_invalid,
+            "quarantined": self.quarantined,
+            "quarantined_descendants": self.quarantined_descendants,
+            "unknown_parents": self.unknown_parents,
+            "quarantined_descendants_by_problem": self.quarantined_descendants_by_problem,
             "duplicates_skipped": self.duplicates_skipped,
             "rejected_vacuous": self.rejected_vacuous,
             "rejected_gate": self.rejected_gate,
@@ -1755,12 +1768,69 @@ def _safe_manifest_record_id(record_id: str, extras: Sequence[str]) -> str:
     return cleaned if detect_credential(cleaned, extras) is None else _REDACTED
 
 
+def _decode_corpus_row(
+    raw: str, lineage: QuarantineLineage, extras: Sequence[str], source: str
+) -> tuple[object, dict[str, object] | None]:
+    """Keep all marker and ID evidence on otherwise invalid JSON objects.
+
+    Never return a malformed object for training. Duplicate keys and non-finite
+    numbers are errors, but must not hide a quarantine on a readable copy.
+    """
+    error: str | None = None
+
+    def invalid_number(_token: str) -> None:
+        nonlocal error
+        error = "non-finite JSON constant rejected"
+
+    def pairs(fields: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal error
+        obj = dict(fields)
+        if len(obj) != len(fields):
+            error = "duplicate JSON key rejected"
+            values: dict[str, list[object]] = {}
+            for key, value in fields:
+                values.setdefault(key, []).append(value)
+            for key, items in values.items():
+                if len(items) > 1:
+                    obj[key] = items
+        return obj
+
+    parsed: object = json.loads(raw, parse_constant=invalid_number, object_pairs_hook=pairs)
+    obj = _as_dict(parsed)
+    if obj is not None:
+        # Even a malformed intermediate can carry the only link to a seed.
+        lineage.observe(obj, redact_with=extras, source=source)
+        if is_gym_quarantined(obj):
+            lineage.note_orphan(obj, source)
+            return None, obj
+    if error:
+        raise ValueError(error)
+    return parsed, None
+
+
 def build_corpus(
     inputs: Path | str | Sequence[Path | str],
     out_dir: Path | str,
     config: BridgeConfig | None = None,
 ) -> BridgeReport:
-    """Build deterministic SFT, DPO, and RLVR task datasets from HarvestedTrace JSONL."""
+    """Build deterministic SFT, DPO, and RLVR task datasets from HarvestedTrace JSONL.
+
+    Strict mode refuses quarantined input like any other invalid row. Otherwise
+    exclude and count every marked row and every valid copy of its record or attempt
+    and separately count its transitive descendants before resolving directions,
+    splits or preferences. Missing ancestry cannot be checked: retained legacy
+    rows without lineage are counted in ``records_without_lineage``. Distinct
+    referenced ancestors absent from all inputs count as ``unknown_parents``.
+    Failed parents are often not exported; use the harvester count to check
+    ledger coverage. Chains sharing a fully redacted ID may be dropped together.
+
+    Preflight failures (including decoder and inspection limits) leave the
+    previous corpus untouched. Do not train from it after a failed build.
+    Publication invalidates the manifest first and writes it last. A process
+    killed during deletion can leave stale rows without a manifest. Readers
+    must require a complete manifest and verify the file digests before use,
+    including before invoking ``distill.py``, which reads SFT files directly.
+    """
     cfg = config or BridgeConfig()
     effective_extras: tuple[str, ...] = (
         (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
@@ -1807,6 +1877,13 @@ def build_corpus(
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
     index_by_record_id: dict[str, int] = {}
+    lineage = QuarantineLineage()
+    blocked_ids: set[str] = set()
+    blocked_attempts: set[str] = set()
+    valid_copies: dict[str, int] = {}
+    quarantined = 0
+    quarantined_descendants = 0
+    losses: dict[str, int] = {}
     records_read = 0
     skipped_invalid = 0
     duplicates_skipped = 0
@@ -1827,25 +1904,57 @@ def build_corpus(
             if not raw_line.strip():
                 continue
             records_read += 1
-            if len(raw_line) > cfg.max_line_bytes:
-                if cfg.strict:
-                    raise ValueError(
-                        f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
-                    )
-                skipped_invalid += 1
-                continue
+            oversized = len(raw_line) > cfg.max_line_bytes
+            # Never decode arbitrarily large lines just to recover an identity.
+            # Refuse the build if even the normal inspection ceiling is exceeded.
+            if oversized and (cfg.strict or len(raw_line) > DEFAULT_MAX_LINE_BYTES):
+                raise ValueError(
+                    f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                )
             try:
-                line_text = raw_line.decode("utf-8")
-                parsed_json = _loads_strict_json(line_text)
+                parsed_json, marked = _decode_corpus_row(
+                    raw_line.decode("utf-8"),
+                    lineage,
+                    effective_extras,
+                    f"{input_path.name}:{line_no}",
+                )
+                if marked is not None:
+                    if cfg.strict:
+                        raise ValueError("quarantined Gym record")
+                    # Multiple receipts can describe one restricted episode. Match
+                    # against the same exported identities as validated traces.
+                    for key, blocked in (
+                        ("record_id", blocked_ids),
+                        ("attempt_id", blocked_attempts),
+                    ):
+                        raw_id = marked.get(key)
+                        for value in _as_list(raw_id) or [raw_id]:
+                            if isinstance(value, str) and value.strip():
+                                blocked.add(_defensive_redact(value, effective_extras))
+                                if value != value.strip():
+                                    blocked.add(_defensive_redact(value.strip(), effective_extras))
+                    quarantined += 1
+                    continue
+                if oversized:
+                    skipped_invalid += 1
+                    continue
                 trace = _parse_and_validate_record(
                     parsed_json, extra_secrets=effective_extras, strict=cfg.strict
                 )
-            except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
+            except QuarantineLimitError:
+                raise
+            except RecursionError as exc:
+                # No reliable identity remains if the decoder itself ran out of depth.
+                raise ValueError(
+                    f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
+                ) from exc
+            except (UnicodeDecodeError, ValueError, OverflowError) as exc:
                 if cfg.strict:
                     raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
                 skipped_invalid += 1
                 continue
 
+            valid_copies[trace.record_id] = valid_copies.get(trace.record_id, 0) + 1
             kept_index = index_by_record_id.get(trace.record_id)
             if kept_index is not None:
                 # An older copy may lack the lineage that a fresh harvest carries.
@@ -1856,6 +1965,27 @@ def build_corpus(
                 continue
             index_by_record_id[trace.record_id] = len(parsed_traces)
             parsed_traces.append(trace)
+
+    unknown_parents = len(lineage.children.keys() - lineage.present)
+    blocked_attempts.update(lineage.recover_owners())
+    if blocked_ids or blocked_attempts:
+        blocked_attempts.update(
+            trace.attempt_id.strip() for trace in parsed_traces if trace.record_id in blocked_ids
+        )
+        inherited = lineage.descendants(blocked_attempts)
+        retained: list[_ParsedTrace] = []
+        for trace in parsed_traces:
+            copies = valid_copies[trace.record_id]
+            if trace.attempt_id.strip() in blocked_attempts:
+                quarantined += copies
+            elif trace.attempt_id.strip() in inherited:
+                quarantined_descendants += copies
+                losses[trace.problem_id] = losses.get(trace.problem_id, 0) + copies
+            else:
+                retained.append(trace)
+                continue
+            duplicates_skipped -= copies - 1
+        parsed_traces = retained
 
     # Sort deterministically so downstream order never depends on input file ordering.
     parsed_traces.sort(key=lambda t: (t.problem_id, t.attempt_id, t.record_id))
@@ -2321,6 +2451,10 @@ def build_corpus(
             "dpo_no_common_decision": no_decision,
             "dpo_duplicate_decisions": duplicate_decisions,
             "skipped_invalid": skipped_invalid,
+            "quarantined": quarantined,
+            "quarantined_descendants": quarantined_descendants,
+            "unknown_parents": unknown_parents,
+            "quarantined_descendants_by_problem": dict(sorted(losses.items())),
             "duplicates_skipped": duplicates_skipped,
             "rejected_vacuous": rejected_vacuous,
             "rejected_gate": rejected_gate,
@@ -2353,6 +2487,18 @@ def build_corpus(
     if _unsafe_artifact(parsed_manifest, effective_extras):
         raise ValueError("unsafe serialized training artifact")
 
+    # Remove every stale file we can, even if one is immutable. Do not start
+    # a new generation if invalidation was incomplete.
+    _refuse_symlinks_in_path(target_dir)
+    failure: OSError | None = None
+    for stale in reversed(output_targets):  # manifest first
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
     for filename, (payload, _) in artifacts.items():
         _atomic_write_bytes(target_dir / filename, payload)
     manifest_path = target_dir / "manifest.json"
@@ -2362,6 +2508,10 @@ def build_corpus(
         records_read=records_read,
         records_valid=len(parsed_traces),
         skipped_invalid=skipped_invalid,
+        quarantined=quarantined,
+        quarantined_descendants=quarantined_descendants,
+        unknown_parents=unknown_parents,
+        quarantined_descendants_by_problem=dict(sorted(losses.items())),
         duplicates_skipped=duplicates_skipped,
         rejected_vacuous=rejected_vacuous,
         rejected_gate=rejected_gate,
