@@ -1,0 +1,693 @@
+"""Offline content audit, complementary to distill.validate_splits, not a replacement.
+
+Supply each JSONL, whole pack (one directory per task), or individual CPU/OSS
+task directory on its intended side. Never route by filenames or split fields.
+Each task file is compared separately, including frozen tests: a copied source
+must not be diluted by unrelated tests. Root manifests/locks and shared bench
+infrastructure are not tasks. Ticket text is title + description.
+
+Scores are set Jaccard and symmetric containment (intersection / smaller set).
+Either containment >= threshold flags a candidate for review, not proof of a
+leak. No frequency filtering: even boilerplate may be evidence. Exclusions are
+fixed and counted; tiny signals require exact normalized sequence equality.
+Score user/system task text separately on tokens; pool Python structure per row.
+System prompts are scored once per distinct text per side after removing the
+known harness boilerplate. Identical residuals still count as matches.
+Numbered listings, quoted/doctest code and removed diff lines are weak forms:
+only post-image hunks are reconstructed, not the original source tree.
+
+Between chat rows, a task in assistant/tool content or a copied function beside
+other code can be missed. Also supply the held-out pack where available; only
+CPU perf and OSS ticket layouts are supported. Shared verifier commands and
+short live harness user turns can trigger matches on unrelated tasks. Keep
+verifier text because removing it can also hide genuine copies.
+"""
+
+import ast
+import hashlib
+import json
+import os
+import re
+import stat
+import textwrap
+import warnings
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+from typing import cast
+
+from swarmlab.contracts.models import ProblemSpec
+from swarmlab.harness.live_agent import build_live_system_prompt
+from swarmlab.harness.reference_bench import bench_guidance
+from swarmlab.rlvr.distill import canonical_problem_id
+
+# 476 mechanical edits: 89% recall, 83% renamed. False positives: 0/552
+# other solution pairs, 4/23616 fixed repo function/class pairs. At 5/20/60
+# unrelated functions per row, 2/10/62 solution hits per 2880 comparisons.
+DEFAULT_THRESHOLD = 0.80
+MAX_JSON_ATTEMPTS = 256
+# At 960 synthetic rows versus both packs and 100 extra held-out rows:
+# 8k chars/row: 3.37M features, 699 MiB peak; 16k: 6.68M, 1276 MiB.
+# Work counts posting visits, not the sizes of full candidate intersections.
+MAX_FILE = 32 << 20
+MAX_BYTES = 128 << 20
+MAX_WORK = 500_000_000
+MAX_ITEM = 256 << 10
+MAX_ITEMS = 10_000
+MAX_PAIRS = 2_000_000
+MAX_FEATURES = 8_000_000
+MAX_HITS = 50_000
+_TOKEN = re.compile(r"\w+|[^\w\s]")
+_GOAL = (
+    "Goal: Produce a verified unified git diff patch that improves the target metric "
+    "without weakening tests, security constraints, or verifier invariants."
+)
+type Row = dict[str, object]
+type Features = frozenset[tuple[str, ...]]
+
+
+def _object(value: object) -> Row:
+    if not isinstance(value, dict):
+        raise ValueError("expected object")
+    return cast(Row, value)
+
+
+def _array(value: object) -> list[object]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("expected nonempty array")
+    return cast(list[object], value)
+
+
+def _string(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected nonempty text")
+    return value
+
+
+def _unique(pairs: list[tuple[str, object]]) -> Row:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _json(text: str) -> object:
+    value: object = json.loads(text, object_pairs_hook=_unique)
+    # Also reject exponent overflow, lone surrogates and nonfinite metadata.
+    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+    return value
+
+
+def _arguments(value: object, depth: int = 0) -> Iterator[str]:
+    if depth > 32:
+        raise ValueError("argument depth exceeded")
+    if isinstance(value, str):
+        if value.strip():
+            yield value
+    elif isinstance(value, dict):
+        for child in cast(Row, value).values():
+            yield from _arguments(child, depth + 1)
+    elif isinstance(value, list):
+        for child in cast(list[object], value):
+            yield from _arguments(child, depth + 1)
+    else:
+        yield json.dumps(value)
+
+
+@cache
+def _prompt_fragments() -> re.Pattern[str]:
+    """Derive the exact emitted templates, wildcarding only the base SHA."""
+    sha = "a" * 40
+    problem = ProblemSpec.model_construct(base_sha=sha)
+    lines = {
+        re.escape(line).replace(sha, r"[0-9a-fA-F]{7,64}")
+        for mode in ("native", "json")
+        for board in (False, True)
+        for line in build_live_system_prompt(
+            problem, tool_mode=mode, allow_board_read=board
+        ).splitlines()
+        if line
+    }
+    lines.update(
+        re.escape(line)
+        for indexer in (False, True)
+        for seeded in (False, True)
+        for line in bench_guidance(indexer=indexer, seeded=seeded).splitlines()
+        if line
+    )
+    # Inline fallback in corpus_bridge._build_sft_messages, not an exported constant.
+    lines.add(re.escape("Use the available tools and call finish when done."))
+    # The seeded guidance extends the unseeded line. Match longer variants first.
+    return re.compile("|".join(sorted(lines, key=lambda line: (-len(line), line))))
+
+
+def _strip_prompt(text: str) -> str:
+    # Subtract fragments, never whole lines: a task can share a line with the prompt.
+    residual = _prompt_fragments().sub("", text).strip()
+    if re.fullmatch(r"be (brief|concise|succinct)[.!]?", residual, re.I):
+        return ""
+    return residual
+
+
+def _messages(row: Row) -> tuple[list[str], list[str], list[str]]:
+    data = {**_object(row.get("metadata", {})), **row}
+    parts: list[str] = []
+    users: list[str] = []
+    systems: list[str] = []
+    assistant = False
+    for raw in _array(data.get("messages")):
+        msg = _object(raw)
+        role = _string(msg.get("role"))
+        if role not in ("system", "user", "assistant", "tool"):
+            raise ValueError("unknown role")
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "\n".join(_string(_object(p).get("text")) for p in _array(msg["content"]))
+        if role == "system":
+            systems.append(_string(content))
+            continue
+        if content is not None and not isinstance(content, str):
+            raise ValueError("invalid content")
+        if content and content.strip():
+            if role == "user" and content.strip() != _GOAL:
+                users.append(content)
+            parts.append(content)
+        elif role != "assistant" or not msg.get("tool_calls"):
+            raise ValueError("missing content")
+        if role == "assistant":
+            assistant = True
+            if msg.get("reasoning_content") not in (None, ""):
+                parts.append(_string(msg["reasoning_content"]))
+            if msg.get("tool_calls") not in (None, []):
+                for entry in _array(msg["tool_calls"]):
+                    call = _object(entry)
+                    fn = _object(call.get("function", call))
+                    parts.append(_string(fn.get("name")))
+                    args = fn.get("arguments", {})
+                    if isinstance(args, str):
+                        args = _json(args)
+                    payload = _object(args)
+                    parts.extend(_arguments(payload))
+    if not assistant:
+        raise ValueError("missing assistant")
+    for key in ("patch_diff", "patch"):
+        if key in data:
+            parts.append(_string(data[key]))
+    return parts, systems, users
+
+
+def _python(text: str, source: bool) -> Iterator[tuple[str, str]]:
+    if source:
+        yield text, "source"
+        return
+    # Parse each fenced block or unified diff hunk independently. Keep context
+    # and additions (post-image); all original lines also enter token scoring.
+    block: list[str] = []
+    fence = False
+    found = False
+    hunk = False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            if block:
+                yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
+            block = []
+            fence = not fence
+            found = True
+            hunk = False
+        elif line.startswith(("@@", "diff --git ", "--- ", "+++ ")):
+            if block:
+                yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
+            block = []
+            found = True
+            hunk = line.startswith("@@") or line.startswith("+++ ")
+        elif hunk:
+            if line.startswith(("+", " ")):
+                block.append(line[1:])
+        elif fence:
+            block.append(line)
+    if block:
+        yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
+    if not found and re.search(
+        r"(?m)^[ \t]*(?:async def |def |class |import |from |@|\w+\s*=)", text
+    ):
+        yield textwrap.dedent(text), "guess"
+
+
+def _shape(node: ast.AST, depth: int = 0) -> Iterator[str]:
+    if depth > 96:
+        raise ValueError("AST depth exceeded")
+    # Only node types and boundaries: names, literal values and positions
+    # never enter the signature. Drop docstrings before emitting boundaries.
+    doc = None
+    if (
+        isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.body
+    ):
+        head = node.body[0]
+        if (
+            isinstance(head, ast.Expr)
+            and isinstance(head.value, ast.Constant)
+            and isinstance(head.value.value, str)
+        ):
+            doc = head
+    yield type(node).__name__
+    for child in ast.iter_child_nodes(node):
+        if child is not doc:
+            yield from _shape(child, depth + 1)
+    yield ")"
+
+
+def _grams(sequence: list[str], width: int) -> Features:
+    if not sequence:
+        return frozenset()
+    if len(sequence) < width + 3:
+        return frozenset({("", *sequence)})
+    return frozenset(tuple(sequence[i : i + width]) for i in range(len(sequence) - width + 1))
+
+
+@dataclass(frozen=True)
+class Item:
+    info: Row
+    tokens: Features
+    syntax: Features
+    systems: tuple[str, ...] = ()
+
+
+def _recover(code: str, shapes: list[str]) -> None:
+    """Recover complete definitions from partial hunk context or surrounding prose."""
+    lines = code.splitlines()
+    i = 0
+    while i < len(lines):
+        match = re.match(
+            r"([ \t]*)(?:async def |def |class |from [\w.]+ import |import )", lines[i]
+        )
+        if not match:
+            i += 1
+            continue
+        indent = len(match[1])
+        start = i
+        i += 1
+        while i < len(lines):
+            line = lines[i]
+            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                break
+            i += 1
+        if not _parse(textwrap.dedent("\n".join(lines[start:i])), shapes):
+            # A cut-off outer class/function may contain intact definitions.
+            i = start + 1
+
+
+def _parse(code: str, shapes: list[str]) -> bool:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    # Statement order inside a function matters, definition order does not.
+    functions: list[list[str]] = []
+    for statement in tree.body:
+        if statement is tree.body[0] and ast.get_docstring(tree, clean=False) is not None:
+            continue
+        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions.append(list(_shape(statement)))
+        else:
+            shapes.extend(_shape(statement))
+    for function in sorted(functions):
+        shapes.extend(function)
+    return True
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique)
+
+
+@dataclass
+class _Signals:
+    tokens: list[str] = field(default_factory=list[str])
+    shapes: list[str] = field(default_factory=list[str])
+    fallback: int = 0
+    guesses: int = 0
+    licences: int = 0
+    excluded: int = 0
+
+    json_attempts: int = 0
+    json_fallbacks: int = 0
+    json_limit_reached: bool = False
+
+    def embedded(self, text: str, depth: int) -> Iterator[str]:
+        # Message text is not the record envelope: malformed tool output stays
+        # searchable as plain text. Bound failed starts as well as nested strings.
+        end = 0
+        for match in re.finditer(r"[{\[]", text):
+            if match.start() < end:
+                continue
+            if depth >= 4 or self.json_attempts >= MAX_JSON_ATTEMPTS:
+                self.json_limit_reached = True
+                self.json_fallbacks += 1
+                return
+            self.json_attempts += 1
+            try:
+                value, end = _DECODER.raw_decode(text, match.start())
+                json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+                strings = list(_arguments(value))
+            except (ValueError, RecursionError, OverflowError):
+                self.json_fallbacks += 1
+                continue
+            yield from strings
+
+    def tokenize(self, text: str) -> None:
+        for line in text.splitlines():
+            if line.strip() == _GOAL:
+                self.excluded += 1
+            elif self.licences < 2 and re.match(
+                r"^\s*(?:#|//)\s*(?:SPDX-|Copyright\b)", line, re.I
+            ):
+                self.licences += 1
+                self.excluded += 1
+            else:
+                self.tokens.extend(_TOKEN.findall(line.casefold()))
+
+    def add(self, text: str, source: bool = False, depth: int = 0) -> None:
+        self.tokenize(text)
+        if not source:
+            for child in self.embedded(text, depth):
+                self.add(child, depth=depth + 1)
+        for code, kind in _python(text, source):
+            if kind == "patch":
+                # Retain raw patch evidence too, including removed lines.
+                self.tokenize(code)
+            if not _parse(code, self.shapes):
+                self.fallback += 1
+                self.guesses += int(kind == "guess")
+                _recover(code, self.shapes)
+
+
+def fingerprint(
+    identity: str,
+    parts: list[str],
+    *,
+    source: bool = False,
+    systems: Sequence[str] = (),
+    kind: str = "pack",
+) -> Item:
+    if not re.fullmatch(r"[\w.:/@+-]{1,512}", identity):
+        raise ValueError("invalid item identifier")
+    raw = json.dumps(parts, ensure_ascii=False).encode()
+    if len(raw) > MAX_ITEM:
+        raise ValueError("item too large")
+    signals = _Signals()
+    for text in parts:
+        if kind == "task":
+            signals.tokenize(_string(text))
+        else:
+            signals.add(_string(text), source)
+    # System prose belongs to the standalone task comparison, not to the
+    # row token denominator. Keep its code in the same AST as all other turns.
+    for system in systems:
+        residual = _strip_prompt(system)
+        if residual:
+            start = len(signals.tokens)
+            signals.add(residual)
+            del signals.tokens[start:]
+    if not signals.tokens:
+        raise ValueError("no non-template content")
+    tokens = _grams(signals.tokens, 5)
+    syntax = _grams(signals.shapes, 12)
+    info: Row = dict(
+        id=identity,
+        kind=kind,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        python_fallbacks=signals.fallback,
+        embedded_json_fallbacks=signals.json_fallbacks,
+        embedded_json_limit_reached=signals.json_limit_reached,
+        prose_guess_fallbacks=signals.guesses,
+        system_messages_excluded=0,
+        template_lines_excluded=signals.excluded,
+        exact_tokens=len(signals.tokens) < 8,
+        exact_ast=0 < len(signals.shapes) < 15,
+        token_shingles=len(tokens),
+        ast_shingles=len(syntax),
+    )
+    return Item(info, tokens, syntax, tuple(dict.fromkeys(systems)))
+
+
+@dataclass
+class _Budget:
+    remaining: int = field(default_factory=lambda: MAX_BYTES)
+
+
+def _read(path: Path, budget: _Budget) -> str:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        mode = os.fstat(stream.fileno())
+        if not stat.S_ISREG(mode.st_mode) or mode.st_size > MAX_FILE:
+            raise ValueError("unsupported file")
+        raw = stream.read(MAX_FILE + 1)
+        if not raw or len(raw) > MAX_FILE:
+            raise ValueError("empty or oversized file")
+        budget.remaining -= len(raw)
+        if budget.remaining < 0:
+            raise ValueError("input budget exceeded")
+        return raw.decode()
+
+
+def _entries(path: Path) -> list[Path]:
+    result: list[Path] = []
+    for entry in path.iterdir():
+        if entry.is_symlink() or len(result) >= MAX_ITEMS:
+            raise ValueError("unsafe directory")
+        result.append(entry)
+    if not result:
+        raise ValueError("empty directory")
+    return sorted(result)
+
+
+def _task(path: Path, budget: _Budget) -> Iterator[Item]:
+    entries = _entries(path)
+    names = {entry.name for entry in entries}
+    if "target.py" in names:
+        expected = {"target.py", "hidden_tests.py", "test_public.py"}
+    elif "ticket.json" in names:
+        expected = {
+            "ticket.json",
+            "cases.json",
+            f"{path.name}.py.txt",
+            "regression.py.txt",
+            "public.py.txt",
+        }
+    else:
+        raise ValueError("unknown task layout")
+    if not expected <= names:
+        raise ValueError("incomplete task")
+    for entry in entries:
+        text = _read(entry, budget)
+        if entry.suffix == ".json":
+            obj = _object(_json(text))
+            if entry.name == "ticket.json":
+                text = _string(obj["title"]) + "\n" + _string(obj["description"])
+            else:
+                text = json.dumps(obj, sort_keys=True, ensure_ascii=False)
+        yield fingerprint(
+            f"{path.parent.name}:{path.name}/{entry.name}",
+            [text],
+            source=entry.name.endswith((".py", ".py.txt")),
+        )
+
+
+def _load(path: Path, number: int, budget: _Budget) -> Iterator[Item]:
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError("symlink")
+    path = path.resolve(strict=True)
+    if not path.is_dir():
+        for line_no, line in enumerate(_read(path, budget).removesuffix("\n").split("\n"), 1):
+            if len(line) > MAX_ITEM:
+                raise ValueError("row too large")
+            row = _object(_json(line))
+            name = _string(canonical_problem_id(row))
+            parts, systems, users = _messages(row)
+            key = f"{name}@{number}:{line_no}"
+            yield fingerprint(key, parts, systems=systems, kind="row")
+            for i, text in enumerate(users):
+                yield fingerprint(f"{key}/user{i}", [text], kind="task")
+        return
+    entries = _entries(path)
+    if any(p.name in ("target.py", "ticket.json") for p in entries):
+        yield from _task(path, budget)
+        return
+    tasks = {p for p in entries if p.is_dir()}
+    if not tasks:
+        raise ValueError("no task directories")
+    for p in entries:
+        if p in tasks:
+            continue
+        if p.name not in ("manifest.json", "bases.json", "lock.json", "README.md", "bench.py"):
+            raise ValueError("unexpected pack file")
+        text = _read(p, budget)
+        if p.suffix == ".json":
+            meta = _object(_json(text))
+            names = {t.name for t in tasks}
+            if p.name == "bases.json" and set(meta) != names:
+                raise ValueError("incomplete pack")
+            if (
+                "tasks" in meta
+                and {_string(_object(t)["task_id"]) for t in _array(meta["tasks"])} != names
+            ):
+                raise ValueError("incomplete pack")
+    for task in sorted(tasks):
+        yield from _task(task, budget)
+
+
+def score(left: Features, right: Features) -> dict[str, float]:
+    return _scores(len(left), len(right), len(left & right))
+
+
+def _scores(left: int, right: int, overlap: int) -> dict[str, float]:
+    return {
+        "containment": overlap / min(left, right) if overlap else 0.0,
+        "jaccard": overlap / (left + right - overlap) if overlap else 0.0,
+    }
+
+
+def _pair_count(train: Sequence[Item], held: Sequence[Item]) -> int:
+    left, right = (Counter(item.info["kind"] for item in side) for side in (train, held))
+    cross_kind = left["row"] * right["task"] + left["task"] * right["row"]
+    return len(train) * len(held) - cross_kind
+
+
+def matches(train: Sequence[Item], held: Sequence[Item], threshold: float) -> Iterator[Row]:
+    """Exact index: every positive intersection shares at least one posting."""
+    if (
+        isinstance(threshold, bool)
+        or not 0 < threshold <= 1
+        or not train
+        or not held
+        or _pair_count(train, held) > MAX_PAIRS
+    ):
+        raise ValueError("invalid threshold or corpus size")
+    # Index the smaller side to keep the large training corpus out of postings.
+    if len(train) > len(held):
+        for hit in matches(held, train, threshold):
+            hit["train"], hit["held_out"] = hit["held_out"], hit["train"]
+            yield hit
+        return
+    # A set contributes each shingle once. Counting its postings therefore
+    # yields exact intersection sizes without rescanning candidate sets.
+    tokens: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    syntax: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    for i, item in enumerate(train):
+        for key in item.tokens:
+            tokens[key].append(i)
+        for key in item.syntax:
+            syntax[key].append(i)
+    work = 0
+    for j, item in enumerate(held):
+        words: Counter[int] = Counter()
+        nodes: Counter[int] = Counter()
+        for features, index, counts in ((item.tokens, tokens, words), (item.syntax, syntax, nodes)):
+            for key in features:
+                if posting := index.get(key):
+                    work += len(posting)
+                    if work > MAX_WORK:
+                        raise ValueError("comparison budget exceeded")
+                    counts.update(posting)
+        for i in sorted(words.keys() | nodes.keys()):
+            other = train[i]
+            # Pack files participate in both comparisons; a short task is not
+            # compared to an entire chat row or an individual tool response.
+            if {item.info["kind"], other.info["kind"]} == {"row", "task"}:
+                continue
+            scores = {
+                "tokens": _scores(len(item.tokens), len(other.tokens), words[i]),
+                "ast": _scores(len(item.syntax), len(other.syntax), nodes[i]),
+            }
+            signals = [k for k, v in scores.items() if v["containment"] >= threshold]
+            if signals:
+                yield dict(train=i, held_out=j, signals=signals, **scores)
+
+
+def _fallbacks(side: list[Item]) -> dict[str, int]:
+    total = sum(cast(int, x.info["python_fallbacks"]) for x in side)
+    guesses = sum(cast(int, x.info["prose_guess_fallbacks"]) for x in side)
+    return dict(total=total, prose_guesses=guesses, code=total - guesses)
+
+
+def check(
+    train: Sequence[Path], held_out: Sequence[Path], threshold: float = DEFAULT_THRESHOLD
+) -> Row:
+    sides: list[list[Item]] = [[], []]
+    budget = _Budget()
+    features = 0
+    for side, paths in zip(sides, (train, held_out), strict=True):
+        for number, path in enumerate(paths, 1):
+            for item in _load(path, number, budget):
+                features += len(item.tokens) + len(item.syntax)
+                if features > MAX_FEATURES or len(side) >= MAX_ITEMS:
+                    raise ValueError("corpus too large")
+                side.append(item)
+    # Score every distinct system text against the opposite side independently.
+    # Coalesce repeats, but never hide a held-out task inside a common prompt.
+    counts = Counter(text for side in sides for item in side for text in item.systems)
+    repeated: list[Row] = []
+    for text, count in counts.items():
+        if count > 1:
+            repeated.append(dict(sha256=hashlib.sha256(text.encode()).hexdigest(), rows=count))
+    for side in sides:
+        refs: dict[str, list[int]] = defaultdict(list)
+        for i, item in enumerate(side):
+            for text in item.systems:
+                refs[text].append(i)
+        for text, rows in refs.items():
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            residual = _strip_prompt(text)
+            if not residual:
+                for index in rows:
+                    info = side[index].info
+                    info["system_messages_excluded"] = (
+                        cast(int, info["system_messages_excluded"]) + 1
+                    )
+                continue
+            item = fingerprint(f"system:{digest}", [residual], kind="task")
+            item.info["system_rows"] = rows
+            features += len(item.tokens) + len(item.syntax)
+            if features > MAX_FEATURES or len(side) >= MAX_ITEMS:
+                raise ValueError("corpus too large")
+            side.append(item)
+    hits: list[Row] = []
+    for hit in matches(sides[0], sides[1], threshold):
+        if len(hits) >= MAX_HITS:
+            raise ValueError("report too large")
+        hits.append(hit)
+    return dict(
+        threshold=threshold,
+        repeated_systems=repeated,
+        embedded_json={
+            label: dict(
+                fallbacks=sum(cast(int, x.info["embedded_json_fallbacks"]) for x in side),
+                limit_reached=sum(bool(x.info["embedded_json_limit_reached"]) for x in side),
+            )
+            for label, side in zip(("train", "held_out"), sides, strict=True)
+        },
+        fallbacks={
+            label: _fallbacks(side)
+            for label, side in zip(("train", "held_out"), sides, strict=True)
+        },
+        metric="max(token, AST) containment",
+        pairs=_pair_count(sides[0], sides[1]),
+        token_width=5,
+        ast_width=12,
+        train=[x.info for x in sides[0]],
+        held_out=[x.info for x in sides[1]],
+        matches=hits,
+        policy=(
+            "Compare rows on both signals and individual user/system tasks on tokens. "
+            "Pack files participate in both. Remove live harness, bench and bridge prompt "
+            "fragments and standalone brevity directives from systems. Exclude fixed bridge "
+            "goal and at most two SPDX/copyright comment lines. Exact normalized match "
+            "below 8 tokens or 15 AST events. Match indices are zero-based. Between chat "
+            "rows, tasks in assistant/tool content and functions beside other code can be "
+            "missed. Also supply the held-out pack (only CPU perf and OSS ticket layouts "
+            "supported). Shared verifier commands or short live user turns can match "
+            "unrelated tasks."
+        ),
+    )
