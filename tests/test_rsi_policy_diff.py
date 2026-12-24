@@ -784,6 +784,29 @@ def test_scans_effective_defaults(tmp_path: Path, a: Row, b: Row, sides: tuple[b
     assert custom.exit_code == 0 and not custom.report["findings"]
 
 
+def test_omitted_field_names_are_not_scanned(tmp_path: Path) -> None:
+    clean = audit(*_files(tmp_path, {}, {}), detector=detect_in_object, task_ids=["temperature"])
+    assert clean.exit_code == 0 and clean.report["status"] == "clean"
+    assert not clean.report["findings"]
+
+    supplied = audit(
+        *_files(tmp_path, {}, {"temperature": 0.2}),
+        detector=detect_in_object,
+        task_ids=["temperature"],
+    )
+    assert supplied.exit_code == 1
+    assert _rows(supplied, "findings") == [
+        {
+            "path": "/~0redacted-1",
+            "source": "key",
+            "rule": "held_out_name",
+            "line": 1,
+            "present_old": False,
+            "present_new": True,
+        }
+    ]
+
+
 def test_parent_traversal(tmp_path: Path) -> None:
     old, new = _files(tmp_path, {}, {})
     (tmp_path / "subdir").mkdir()

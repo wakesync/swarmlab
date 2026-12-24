@@ -343,13 +343,15 @@ def _scan(
     hidden: set[str],
     sensitive: set[Location],
     levers: Mapping[str, Role],
+    defaults: Mapping[Location, object],
 ) -> set[Hit]:
     hits: set[Hit] = set()
-    for loc, value in nodes.items():
+    for loc, value in {**defaults, **nodes}.items():
         if not loc:
             continue
         key = loc[-1]
-        if isinstance(nodes[loc[:-1]], dict):
+        # Omitted field names come from the schema, not the input: scan only their values.
+        if loc in nodes and isinstance(nodes[loc[:-1]], dict):
             key_hits = scanner.scan(key)
             # Probe the key in context without recursively rescanning the subtree.
             probe = "sample" if isinstance(value, (str, list, dict)) else 0
@@ -669,12 +671,12 @@ def audit(
     masked: set[str] = set()
     sensitive: set[Location] = set()
     v1 = levers.keys() == DEFAULT_LEVERS.keys()
-    # Omitted fields still take effect, so scan their defaults. Supplied values win.
+    # Omitted fields still take effect, so scan their default values. Supplied values win.
     defaults: dict[Location, object] = (
         {(name,): field.default for name, field in _FIELDS.items()} if v1 else {}
     )
-    past = _scan(defaults | old, scanner, masked, sensitive, levers)
-    current = _scan(defaults | new, scanner, masked, sensitive, levers)
+    past = _scan(old, scanner, masked, sensitive, levers, defaults)
+    current = _scan(new, scanner, masked, sensitive, levers, defaults)
     hidden = {key: i for i, key in enumerate(sorted(masked), 1)}
     findings = [
         {
