@@ -57,7 +57,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from swarmlab.contracts import (
     EvidenceLevel,
@@ -76,6 +76,8 @@ type Record = dict[str, Any]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Signature = Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")]
 Slug = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$")]
+_PROBLEM_SEGMENT = r"[a-z0-9](?:[a-z0-9_-]|\.[a-z0-9])*"
+PROBLEM_ID_PATTERN = rf"^{_PROBLEM_SEGMENT}(?::{_PROBLEM_SEGMENT})*$"
 
 
 class Refused(ValueError):
@@ -91,10 +93,17 @@ class _Strict(BaseModel):
 
 class Pin(_Strict):
     pack_id: Slug
-    problem_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")
+    problem_id: str = Field(min_length=1, max_length=128, pattern=PROBLEM_ID_PATTERN)
     pack_sha256: Digest
     lock_sha256: Digest
     direction: MetricDirection
+
+    @field_validator("pack_id", "problem_id")
+    @classmethod
+    def _reject_restricted_identifier(cls, value: str) -> str:
+        if _RESTRICTED.search(unicodedata.normalize("NFKC", value)):
+            raise ValueError("restricted marker")
+        return value
 
 
 class _Entry(_Strict):

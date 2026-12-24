@@ -27,11 +27,19 @@ from swarmlab.contracts import (
     Verdict,
     VerificationReceipt,
     VerifierSpec,
+    canonical_json_bytes,
     compute_attempt_id,
     compute_receipt_id,
 )
-from swarmlab.contracts.models import signed_outcome_for, witness_receipt_signing_payload
+from swarmlab.contracts.models import (
+    HostileAttestation,
+    HostTelemetry,
+    hostile_set_digest,
+    signed_outcome_for,
+    witness_receipt_signing_payload,
+)
 from swarmlab.mcp import join_cli
+from swarmlab.telemetry.arena_board_verifier import Pin, verify_board
 from witness_signing import sign_receipt
 
 WITNESS_KEY = ed25519.keypair_from_seed(b"\x11" * 32)
@@ -2744,3 +2752,848 @@ def test_r4_disjoint_public_and_train_ids_still_allowed(tmp_path: Path) -> None:
     loaded = join_cli.load_public_manifest(good_manifest)
     assert loaded.allowed_problem_ids == frozenset({"arena-hill-alpha"})
     assert "arena-hill-beta" not in loaded.allowed_problem_ids
+
+
+# ---------------------------------------------------------------------------
+# Signed arena-snapshot-v1 board interop with arena_board_verifier.py
+# ---------------------------------------------------------------------------
+
+_BOARD_SNAPSHOT_TIME = 1_800_000_000
+
+
+def _pack_digests(pack_id: str) -> tuple[str, str]:
+    pack_dir = REPO_ROOT / "problems" / pack_id
+    lock_bytes = (pack_dir / "lock.json").read_bytes()
+    manifest_path = pack_dir / "manifest.json"
+    pack_bytes = manifest_path.read_bytes() if manifest_path.exists() else lock_bytes
+    return (
+        hashlib.sha256(pack_bytes).hexdigest(),
+        hashlib.sha256(lock_bytes).hexdigest(),
+    )
+
+
+def _make_board_entry(
+    *,
+    index: int = 1,
+    pack_id: str = "algo-opt-pack-v1",
+    problem_id: str = "algo-opt-pack-v1:suffix_match",
+    direction: MetricDirection = MetricDirection.MAXIMIZE,
+    contributor: str = "Player-1",
+    metric_value: float = 3.5,
+    metrics: dict[str, float] | None = None,
+    witness_key: ed25519.Ed25519KeyPair = WITNESS_KEY,
+    host_telemetry: HostTelemetry | None = None,
+    verified_at: datetime | None = None,
+    patch_diff: str | None = None,
+    nonce: str | None = None,
+    run_id: str | None = None,
+    verdict: Verdict = Verdict.PASS,
+    security_acceptance: bool = True,
+    sandbox_kind: SandboxKind = SandboxKind.OPENSWARM_FIRECRACKER,
+    allow_unsandboxed_reason: str | None = None,
+) -> dict[str, Any]:
+    pack_sha, lock_sha = _pack_digests(pack_id)
+    base_sha = "b" * 40
+    resolved_patch = patch_diff or f"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new-{index}\n"
+    patch_sha = hashlib.sha256(resolved_patch.encode("utf-8")).hexdigest()
+    command_sha = COMMAND_SHA256
+    daemon_id = "d" * 32
+    env_digest = "e" * 64
+    stdout_sha = "1" * 64
+    stderr_sha = "2" * 64
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    resolved_nonce = nonce or f"{index:032x}"
+    resolved_run_id = run_id or f"board-run-{index}"
+
+    attempt_draft = Attempt(
+        attempt_id="0" * 64,
+        problem_id=problem_id,
+        base_sha=base_sha,
+        contributor_id=contributor,
+        model=ModelInfo(family="test", model_name="test-model"),
+        hypothesis=f"attempt {index}",
+        patch_diff=resolved_patch,
+        changed_paths=("a.txt",),
+        created_at=datetime.fromtimestamp(_BOARD_SNAPSHOT_TIME - 60 - index, UTC),
+    )
+    attempt = attempt_draft.model_copy(update={"attempt_id": compute_attempt_id(attempt_draft)})
+    resolved_metrics = dict(metrics) if metrics is not None else {"speedup": metric_value}
+
+    include_hostile = verdict is Verdict.PASS and security_acceptance
+    hostile_cmd_sha = hashlib.sha256(b"false").hexdigest()
+    hostile_set = hostile_set_digest([hostile_cmd_sha]) if include_hostile else None
+    outcome = signed_outcome_for(verdict)
+    assert outcome is not None
+    shared: dict[str, Any] = {
+        "daemon_id": daemon_id,
+        "base_sha": base_sha,
+        "patch_sha256": patch_sha,
+        "environment_digest": env_digest,
+        "security_acceptance": security_acceptance,
+        "problem_id": problem_id,
+        "hostile_set_sha256": hostile_set,
+    }
+    primary_sig = witness_key.sign(
+        witness_receipt_signing_payload(
+            run_id=resolved_run_id,
+            request_nonce=resolved_nonce,
+            command_sha256=command_sha,
+            stdout_sha256=stdout_sha,
+            stderr_sha256=stderr_sha,
+            witness_outcome=outcome,
+            metric_value=metric_value,
+            metrics=resolved_metrics,
+            timing_samples_s=None,
+            warmup_samples_s=None,
+            **shared,
+        )
+    ).hex()
+
+    mutants: tuple[HostileAttestation, ...] | None = None
+    if include_hostile:
+        mutant_nonce = f"{10000 + index:032x}"
+        mutant_run_id = f"{resolved_run_id}-hostile-0"
+        mutant_sig = witness_key.sign(
+            witness_receipt_signing_payload(
+                run_id=mutant_run_id,
+                request_nonce=mutant_nonce,
+                command_sha256=hostile_cmd_sha,
+                stdout_sha256=empty_sha,
+                stderr_sha256=empty_sha,
+                witness_outcome="fail",
+                hostile_parent_nonce=resolved_nonce,
+                **shared,
+            )
+        ).hex()
+        mutants = (
+            HostileAttestation(
+                command_sha256=hostile_cmd_sha,
+                run_id=mutant_run_id,
+                request_nonce=mutant_nonce,
+                stdout_sha256=empty_sha,
+                stderr_sha256=empty_sha,
+                signature_hex=mutant_sig,
+            ),
+        )
+
+    receipt_draft = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt.attempt_id,
+        problem_id=problem_id,
+        verdict=verdict,
+        metric_value=metric_value,
+        metrics=resolved_metrics,
+        evidence_level=(
+            EvidenceLevel.VERIFIED_ORACLE if include_hostile else EvidenceLevel.UNTESTED
+        ),
+        sandbox_kind=sandbox_kind,
+        security_acceptance=security_acceptance,
+        allow_unsandboxed_reason=allow_unsandboxed_reason,
+        stdout_sha256=stdout_sha,
+        stderr_sha256=stderr_sha,
+        duration_seconds=1.25,
+        host_telemetry=host_telemetry,
+        environment_digest=env_digest,
+        replayed_from_base_sha=base_sha,
+        verified_at=verified_at or datetime.fromtimestamp(_BOARD_SNAPSHOT_TIME - 10, UTC),
+        failure_reason=None if verdict is Verdict.PASS else "failed",
+        daemon_id=daemon_id,
+        patch_sha256=patch_sha,
+        command_sha256=command_sha,
+        run_id=resolved_run_id,
+        request_nonce=resolved_nonce,
+        hostile_set_sha256=hostile_set,
+        hostile_attestations=mutants,
+        signature_hex=primary_sig,
+        signer_pubkey_hex=witness_key.public_key_hex,
+    )
+    signed = receipt_draft.model_copy(update={"receipt_id": compute_receipt_id(receipt_draft)})
+    return {
+        "track": "open_arena",
+        "pack_id": pack_id,
+        "pack_sha256": pack_sha,
+        "lock_sha256": lock_sha,
+        "direction": direction.value,
+        "contributor": contributor,
+        "receipt": signed.model_dump(mode="json"),
+    }
+
+
+def _sign_board_snapshot(
+    *entries: dict[str, Any],
+    board_key: ed25519.Ed25519KeyPair = WITNESS_KEY,
+    snapshot_time: int = _BOARD_SNAPSHOT_TIME,
+    preserve_order: bool = False,
+) -> tuple[dict[str, Any], str]:
+    raw_entries = list(entries)
+    sorted_entries = sorted(raw_entries, key=lambda item: item["receipt"]["receipt_id"])
+    body = {
+        "version": "arena-snapshot-v1",
+        "snapshot_time": snapshot_time,
+        "entries": sorted_entries,
+    }
+    message = b"swarmlab:arena-snapshot:v1\0" + canonical_json_bytes(body)
+    signature_hex = board_key.sign(message).hex()
+    snapshot_sha256 = hashlib.sha256(message).hexdigest()
+    payload: dict[str, Any] = {
+        "version": "arena-snapshot-v1",
+        "snapshot_time": snapshot_time,
+        "entries": raw_entries if preserve_order else sorted_entries,
+        "signature_hex": signature_hex,
+    }
+    return payload, snapshot_sha256
+
+
+@pytest.mark.parametrize(
+    ("pack_id", "problem_id", "direction", "scores", "expected_best"),
+    [
+        (
+            "algo-opt-pack-v1",
+            "algo-opt-pack-v1:suffix_match",
+            MetricDirection.MAXIMIZE,
+            (2.5, 4.75),
+            4.75,
+        ),
+        (
+            "cpu-perf-regression-v1",
+            "cpu-perf-regression-v1:postings",
+            MetricDirection.MAXIMIZE,
+            (1.8, 3.25),
+            3.25,
+        ),
+        (
+            "oss-ticket-pack-v1",
+            "oss-ticket-pack-v1:query",
+            MetricDirection.MINIMIZE,
+            (9.5, 4.25),
+            4.25,
+        ),
+    ],
+)
+def test_status_signed_board_snapshot_interop_colon_packs_and_verifier_agreement(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pack_id: str,
+    problem_id: str,
+    direction: MetricDirection,
+    scores: tuple[float, float],
+    expected_best: float,
+) -> None:
+    e1 = _make_board_entry(
+        index=1,
+        pack_id=pack_id,
+        problem_id=problem_id,
+        direction=direction,
+        contributor="Player-1",
+        metric_value=scores[0],
+        metrics={"speedup": scores[0], "heldout_used": 0, "heldout_pool_size": 0},
+    )
+    e2 = _make_board_entry(
+        index=2,
+        pack_id=pack_id,
+        problem_id=problem_id,
+        direction=direction,
+        contributor="Player-2",
+        metric_value=scores[1],
+        metrics={"speedup": scores[1], "heldout_used": 0.0, "heldout_pool_size": 0.0},
+    )
+    # Intentionally preserve reverse receipt_id order in the file to prove canonical sorting.
+    unsorted = sorted([e1, e2], key=lambda item: item["receipt"]["receipt_id"], reverse=True)
+    payload, expected_sha = _sign_board_snapshot(*unsorted, preserve_order=True)
+    raw_bytes = canonical_json_bytes(payload)
+
+    # Exact wire-format agreement with telemetry.arena_board_verifier.verify_board.
+    pack_sha, lock_sha = _pack_digests(pack_id)
+    pin = Pin(
+        pack_id=pack_id,
+        problem_id=problem_id,
+        pack_sha256=pack_sha,
+        lock_sha256=lock_sha,
+        direction=direction,
+    )
+    verified_board = json.loads(
+        verify_board(
+            raw_bytes,
+            trusted_keys=(WITNESS_KEY.public_key,),
+            pins=(pin,),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+        )
+    )
+    assert verified_board["snapshot_sha256"] == expected_sha
+    assert verified_board["count"] == 2
+
+    snap_path = tmp_path / "board_snapshot.json"
+    snap_path.write_bytes(raw_bytes)
+    key_file = tmp_path / "board.pub"
+    key_file.write_text(WITNESS_KEY.public_key_hex + "\n", encoding="utf-8")
+
+    # JSON mode via --board-pubkey
+    rc_json = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert rc_json == 0
+    assert data["ok"] is True
+    assert data["hill_id"] == problem_id
+    assert data["pack_id"] == pack_id
+    assert data["pack_sha256"] == pack_sha
+    assert data["pack_lock_sha256"] == lock_sha
+    assert data["direction"] == direction.value
+    assert data["active_frontier_score"] == expected_best
+    assert data["verified_receipt_count"] == 2
+    assert data["snapshot_version"] == "arena-snapshot-v1"
+    assert data["snapshot_time"] == _BOARD_SNAPSHOT_TIME
+    assert data["snapshot_sha256"] == expected_sha
+    assert data["signature_verified"] is True
+    assert data["source_kind"] == "snapshot"
+
+    # Human text mode via --board-pubkey-file
+    rc_txt = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap_path),
+            "--board-pubkey-file",
+            str(key_file),
+        ]
+    )
+    out_txt = capsys.readouterr()
+    assert rc_txt == 0
+    assert out_txt.err == ""
+    assert f"hill_id: {problem_id}" in out_txt.out
+    assert f"pack_lock_sha256: {lock_sha}" in out_txt.out
+    assert f"active_frontier_score: {expected_best:g}" in out_txt.out
+    assert "verified_receipt_count: 2" in out_txt.out
+    assert "snapshot_version: arena-snapshot-v1" in out_txt.out
+    assert f"snapshot_time: {_BOARD_SNAPSHOT_TIME}" in out_txt.out
+    assert f"snapshot_sha256: {expected_sha}" in out_txt.out
+    assert "signature_verified: true" in out_txt.out
+
+
+def test_status_signed_board_snapshot_split_keys_multi_problem_pin_and_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e_algo = _make_board_entry(
+        index=1,
+        pack_id="algo-opt-pack-v1",
+        problem_id="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=5.25,
+        witness_key=WITNESS_KEY,
+    )
+    e_cpu = _make_board_entry(
+        index=2,
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:postings",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=2.75,
+        witness_key=WITNESS_KEY,
+    )
+    payload, expected_sha = _sign_board_snapshot(e_algo, e_cpu, board_key=OTHER_KEY)
+    snap_path = tmp_path / "multi_board.json"
+    snap_path.write_bytes(canonical_json_bytes(payload))
+
+    # Multi-problem snapshot without --problem-pin refuses fail-closed.
+    rc_no_pin = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap_path),
+            "--board-pubkey",
+            OTHER_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    no_pin_data = json.loads(capsys.readouterr().out)
+    assert rc_no_pin == 1
+    assert no_pin_data["ok"] is False
+    assert "--problem-pin" in no_pin_data["error"]
+
+    # Selecting one problem with split board/witness keys + --public-manifest succeeds.
+    _, algo_lock_sha = _pack_digests("algo-opt-pack-v1")
+    manifest_path = tmp_path / "public_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "public_problem_ids": [
+                    "algo-opt-pack-v1:suffix_match",
+                    "cpu-perf-regression-v1:postings",
+                ],
+                "pack_lock_sha256": algo_lock_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_ok = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap_path),
+            "--board-pubkey",
+            OTHER_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            "algo-opt-pack-v1:suffix_match",
+            "--public-manifest",
+            str(manifest_path),
+            "--json",
+        ]
+    )
+    ok_data = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert ok_data["ok"] is True
+    assert ok_data["hill_id"] == "algo-opt-pack-v1:suffix_match"
+    assert ok_data["active_frontier_score"] == 5.25
+    assert ok_data["verified_receipt_count"] == 1
+    assert ok_data["snapshot_sha256"] == expected_sha
+
+    # Missing --problem-pin match fails closed.
+    rc_miss = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap_path),
+            "--board-pubkey",
+            OTHER_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            "oss-ticket-pack-v1:query",
+            "--json",
+        ]
+    )
+    assert rc_miss == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Poisoning an UNSELECTED entry still refuses the entire board fail-closed.
+    e_poison = _make_board_entry(
+        index=3,
+        pack_id="cpu-perf-regression-v1",
+        problem_id="cpu-perf-regression-v1:postings",
+        contributor="gym-player",
+        metric_value=2.0,
+        witness_key=WITNESS_KEY,
+    )
+    poison_payload, _ = _sign_board_snapshot(e_algo, e_poison, board_key=OTHER_KEY)
+    poison_snap = tmp_path / "poison_multi.json"
+    poison_snap.write_bytes(canonical_json_bytes(poison_payload))
+    rc_poison = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(poison_snap),
+            "--board-pubkey",
+            OTHER_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            "algo-opt-pack-v1:suffix_match",
+            "--json",
+        ]
+    )
+    assert rc_poison == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_status_signed_board_snapshot_security_contract_and_tampering_refusals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entry = _make_board_entry()
+    payload, _ = _sign_board_snapshot(entry)
+    snap = tmp_path / "valid_board.json"
+    snap.write_bytes(canonical_json_bytes(payload))
+
+    # 1. Signed board snapshot without --board-pubkey fails closed.
+    rc_no_key = join_cli.main(["status", "--snapshot", str(snap), "--json"])
+    no_key_data = json.loads(capsys.readouterr().out)
+    assert rc_no_key == 1
+    assert no_key_data["ok"] is False
+    assert "--board-pubkey" in no_key_data["error"]
+
+    # 2. Wrong --board-pubkey fails closed.
+    rc_wrong_key = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap),
+            "--board-pubkey",
+            OTHER_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_wrong_key == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 3. --board-pubkey on unsigned legacy status fails closed.
+    legacy_snap = tmp_path / "legacy_status.json"
+    legacy_snap.write_text(json.dumps(_status_payload()), encoding="utf-8")
+    rc_legacy_key = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(legacy_snap),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_legacy_key == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 4. --witness-pubkey without --board-pubkey fails closed.
+    rc_wit_only = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap),
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_wit_only == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 5. Tampered signature_hex, tampered snapshot_time, tampered contributor, tampered metric.
+    tampered_cases: list[dict[str, Any]] = []
+    bad_sig = dict(payload, signature_hex="0" * 128)
+    tampered_cases.append(bad_sig)
+
+    bad_time = dict(payload, snapshot_time=_BOARD_SNAPSHOT_TIME + 1)
+    tampered_cases.append(bad_time)
+
+    bad_contrib = json.loads(canonical_json_bytes(payload))
+    bad_contrib["entries"][0]["contributor"] = "Player-99"
+    tampered_cases.append(bad_contrib)
+
+    bad_metric = json.loads(canonical_json_bytes(payload))
+    bad_metric["entries"][0]["receipt"]["metric_value"] = 999.0
+    tampered_cases.append(bad_metric)
+
+    for idx, case in enumerate(tampered_cases):
+        tpath = tmp_path / f"tampered_{idx}.json"
+        tpath.write_bytes(canonical_json_bytes(case))
+        rc_t = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(tpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        assert rc_t == 1, f"expected tampered case {idx} to fail closed"
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 6. Tampered receipt re-signed at snapshot level only (invalid Witness signature) fails closed.
+    forged_entry = _make_board_entry()
+    forged_entry["receipt"]["metric_value"] = 99.0
+    forged_payload, _ = _sign_board_snapshot(forged_entry)
+    forged_path = tmp_path / "forged_receipt.json"
+    forged_path.write_bytes(canonical_json_bytes(forged_payload))
+    rc_forged = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(forged_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_forged == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 7. Receipt verified_at after snapshot_time fails closed.
+    future_entry = _make_board_entry(
+        verified_at=datetime.fromtimestamp(_BOARD_SNAPSHOT_TIME + 5, UTC)
+    )
+    future_payload, _ = _sign_board_snapshot(future_entry)
+    future_path = tmp_path / "future_receipt.json"
+    future_path.write_bytes(canonical_json_bytes(future_payload))
+    rc_future = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(future_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_future == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 8. Duplicate patch_sha256 across entries fails closed.
+    dup1 = _make_board_entry(index=1, patch_diff="same-patch-content")
+    dup2 = _make_board_entry(index=2, contributor="Player-2", patch_diff="same-patch-content")
+    dup_payload, _ = _sign_board_snapshot(dup1, dup2)
+    dup_path = tmp_path / "dup_patch.json"
+    dup_path.write_bytes(canonical_json_bytes(dup_payload))
+    rc_dup = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(dup_path),
+            "--board-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    assert rc_dup == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 9. Symlinked --board-pubkey-file fails closed.
+    real_pub = tmp_path / "real_board.pub"
+    real_pub.write_text(WITNESS_KEY.public_key_hex + "\n", encoding="utf-8")
+    link_pub = tmp_path / "link_board.pub"
+    link_pub.symlink_to(real_pub)
+    rc_link = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(snap),
+            "--board-pubkey-file",
+            str(link_pub),
+            "--json",
+        ]
+    )
+    assert rc_link == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_status_signed_board_snapshot_firewall_host_telemetry_heldout_and_restricted_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _run_case(payload: dict[str, Any], name: str) -> dict[str, Any]:
+        path = tmp_path / f"{name}.json"
+        path.write_bytes(canonical_json_bytes(payload))
+        rc = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(path),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1, f"expected firewall refusal for {name}"
+        assert data["ok"] is False
+        return data
+
+    # 1. Non-null host_telemetry inside receipt is refused.
+    telem_entry = _make_board_entry(host_telemetry=HostTelemetry(anomalies=("clock-skew",)))
+    telem_payload, _ = _sign_board_snapshot(telem_entry)
+    telem_err = _run_case(telem_payload, "host_telemetry_non_null")
+    assert "host_telemetry" in telem_err["error"]
+
+    # 2. Non-zero or incomplete heldout counters are refused.
+    for tag, bad_metrics in (
+        ("heldout_nonzero_pool", {"speedup": 3.0, "heldout_used": 0, "heldout_pool_size": 3}),
+        ("heldout_nonzero_used", {"speedup": 3.0, "heldout_used": 1, "heldout_pool_size": 1}),
+        ("heldout_missing_partner", {"speedup": 3.0, "heldout_used": 0}),
+    ):
+        e = _make_board_entry(metrics=bad_metrics)
+        p, _ = _sign_board_snapshot(e)
+        _run_case(p, tag)
+
+    # 3. Restricted contributor handles are refused.
+    for idx, bad_contributor in enumerate(
+        ("gym-player", "held-out-bot", "private-user", "do-not-train", "SecretUser")
+    ):
+        e = _make_board_entry(contributor=bad_contributor)
+        p, _ = _sign_board_snapshot(e)
+        _run_case(p, f"restricted_contributor_{idx}")
+
+    # 4. Restricted / held-out / hostile colon problem_ids are refused.
+    for idx, bad_pid in enumerate(
+        (
+            "algo-opt-pack-v1:longest_lis",
+            "cpu-perf-regression-v1:nearest",
+            "oss-ticket-pack-v1:window",
+            "algo-opt-pack-v1:held_out",
+            "algo-opt-pack-v1:gym_task",
+            ":leading-colon",
+            "trailing-colon:",
+            "algo:..:escape",
+        )
+    ):
+        raw_rec = _make_raw_signed_receipt(problem_id=bad_pid, metric_value=3.0)
+        pack_sha, lock_sha = _pack_digests("algo-opt-pack-v1")
+        e = {
+            "track": "open_arena",
+            "pack_id": "algo-opt-pack-v1",
+            "pack_sha256": pack_sha,
+            "lock_sha256": lock_sha,
+            "direction": "maximize",
+            "contributor": "Player-1",
+            "receipt": raw_rec.model_dump(mode="json"),
+        }
+        p, _ = _sign_board_snapshot(e)
+        _run_case(p, f"bad_problem_id_{idx}")
+
+    # 5. Non-open_arena track and unknown top-level / entry keys are refused.
+    bad_track = _make_board_entry()
+    bad_track["track"] = "private"
+    p_track, _ = _sign_board_snapshot(bad_track)
+    _run_case(p_track, "non_open_arena_track")
+
+    extra_entry = _make_board_entry()
+    extra_entry["host_telemetry"] = {"cpu": 1.0}
+    p_extra_entry, _ = _sign_board_snapshot(extra_entry)
+    _run_case(p_extra_entry, "extra_entry_key")
+
+    base_payload, _ = _sign_board_snapshot(_make_board_entry())
+    base_payload["host_telemetry"] = {"node": "priv"}
+    _run_case(base_payload, "extra_top_key")
+
+
+def test_status_signed_board_snapshot_hostile_ansi_and_strict_json_safety(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hostile = "\r\x1b[2K\x1b[32mPASS forged\x7f\x9b31m\u202e\u2028"
+    forbidden_chars = ("\x1b", "\r", "\x7f", "\x9b", "\u202e", "\u2028", "\u2029")
+
+    base_payload, _ = _sign_board_snapshot(_make_board_entry())
+    hostile_cases: list[dict[str, Any]] = [
+        {**base_payload, hostile: "x"},
+        {
+            **base_payload,
+            "entries": [{**base_payload["entries"][0], "contributor": hostile}],
+        },
+        {
+            **base_payload,
+            "entries": [{**base_payload["entries"][0], hostile: "y"}],
+        },
+    ]
+    for idx, case in enumerate(hostile_cases):
+        path = tmp_path / f"hostile_board_{idx}.json"
+        path.write_text(json.dumps(case), encoding="utf-8")
+        for extra_args in ([], ["--json"]):
+            rc = join_cli.main(
+                [
+                    "status",
+                    "--snapshot",
+                    str(path),
+                    "--board-pubkey",
+                    WITNESS_KEY.public_key_hex,
+                    *extra_args,
+                ]
+            )
+            captured = capsys.readouterr()
+            assert rc == 1
+            combined = captured.out + captured.err
+            for ch in forbidden_chars:
+                assert ch not in combined
+            if not extra_args:
+                assert captured.out == ""
+                assert captured.err.startswith("error: ")
+                assert captured.err.count("\n") == 1
+
+    # Strict JSON / overflow / underflow / schema edge cases: clean rc=1, zero crashes.
+    base_text = canonical_json_bytes(base_payload).decode("utf-8")
+    malformed_raws = [
+        base_text.replace('"metric_value":3.5', '"metric_value":1e999'),
+        base_text.replace('"metric_value":3.5', '"metric_value":1e-999'),
+        base_text.replace('"metric_value":3.5', '"metric_value":NaN'),
+        base_text.replace('"metric_value":3.5', '"metric_value":Infinity'),
+        base_text.replace('"metric_value":3.5', '"metric_value":3.5,"metric_value":3.5'),
+        base_text.replace('"metric_value":3.5', f'"metric_value":{10**400}'),
+        base_text.replace('"metric_value":3.5', f'"metric_value":{2**53 + 1}'),
+        base_text.replace(f'"snapshot_time":{_BOARD_SNAPSHOT_TIME}', f'"snapshot_time":{10**400}'),
+        base_text.replace(f'"snapshot_time":{_BOARD_SNAPSHOT_TIME}', '"snapshot_time":-1'),
+        base_text.replace(f'"snapshot_time":{_BOARD_SNAPSHOT_TIME}', '"snapshot_time":true'),
+        json.dumps(
+            {
+                "version": "arena-snapshot-v1",
+                "snapshot_time": _BOARD_SNAPSHOT_TIME,
+                "entries": [],
+                "signature_hex": "0" * 128,
+            }
+        ),
+    ]
+    for idx, raw_text in enumerate(malformed_raws):
+        mpath = tmp_path / f"malformed_board_{idx}.json"
+        mpath.write_text(raw_text, encoding="utf-8")
+        rc_m = join_cli.main(
+            [
+                "status",
+                "--snapshot",
+                str(mpath),
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        mdata = json.loads(capsys.readouterr().out)
+        assert rc_m == 1, f"expected strict JSON refusal for case {idx}"
+        assert mdata["ok"] is False
+
+
+def test_status_signed_board_snapshot_over_loopback_http_url(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    entry = _make_board_entry(
+        pack_id="algo-opt-pack-v1",
+        problem_id="algo-opt-pack-v1:suffix_match",
+        direction=MetricDirection.MAXIMIZE,
+        metric_value=6.125,
+    )
+    payload, expected_sha = _sign_board_snapshot(entry)
+    body = canonical_json_bytes(payload)
+
+    class _BoardHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/board.json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BoardHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rc = join_cli.main(
+            [
+                "status",
+                "--url",
+                f"http://127.0.0.1:{port}/board.json",
+                "--board-pubkey",
+                WITNESS_KEY.public_key_hex,
+                "--json",
+            ]
+        )
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert data["ok"] is True
+        assert data["source_kind"] == "url"
+        assert data["hill_id"] == "algo-opt-pack-v1:suffix_match"
+        assert data["active_frontier_score"] == 6.125
+        assert data["snapshot_sha256"] == expected_sha
+        assert data["signature_verified"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
