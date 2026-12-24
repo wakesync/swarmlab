@@ -1,0 +1,354 @@
+"""MCP JSON-RPC 2.0 dispatch, plus the stdio and HTTP transports."""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import socket
+import sys
+import threading
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import BinaryIO, cast
+
+from pydantic import ValidationError
+
+from swarmlab.mcp.models import (
+    ClaimLeaseArgs,
+    CommitPatchArgs,
+    GetReceiptArgs,
+    LeaderboardArgs,
+    ListBountiesArgs,
+    McpError,
+    SubmitPatchArgs,
+    ToolArgs,
+)
+from swarmlab.mcp.service import BountyService
+
+PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
+SERVER_INFO = {"name": "swarmlab-mcp-prototype", "version": "0.1.0"}
+INSTRUCTIONS = (
+    "Work on SwarmLab bounties by submitting unified diffs. Order: swarmlab_list_bounties, "
+    "swarmlab_claim_lease, swarmlab_commit_patch, swarmlab_submit_patch, swarmlab_get_receipt. "
+    "Never put credentials in a patch."
+)
+# A patch at the size limit can grow about sixfold when JSON-escaped.
+MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND = -32700, -32600, -32601
+INVALID_PARAMS, INTERNAL_ERROR, NOT_INITIALIZED = -32602, -32603, -32002
+
+type Reply = dict[str, object]
+type Connection = socket.socket | tuple[bytes, socket.socket]
+
+
+class RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _error(request_id: object, code: int, message: str) -> Reply:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+@dataclass(frozen=True)
+class Tool:
+    description: str
+    args: type[ToolArgs]
+    run: Callable[[ToolArgs], dict[str, object]]
+    read_only: bool
+
+
+def _tool[A: ToolArgs](
+    description: str, args: type[A], run: Callable[[A], dict[str, object]], read_only: bool = False
+) -> Tool:
+    return Tool(description, args, lambda value: run(cast(A, value)), read_only)
+
+
+def build_tools(service: BountyService) -> dict[str, Tool]:
+    return {
+        "swarmlab_list_bounties": _tool(
+            "List open bounties with their metric, baseline, current best, paths and scoring.",
+            ListBountiesArgs,
+            service.list_bounties,
+            read_only=True,
+        ),
+        "swarmlab_claim_lease": _tool(
+            "Claim a time-limited lease on one bounty. Returns the base files and commit rules.",
+            ClaimLeaseArgs,
+            service.claim_lease,
+        ),
+        "swarmlab_commit_patch": _tool(
+            "Record the SHA-256 commitment to a patch before revealing it.",
+            CommitPatchArgs,
+            service.commit_patch,
+        ),
+        "swarmlab_submit_patch": _tool(
+            "Reveal the committed unified diff and nonce. The patch is screened, then verified.",
+            SubmitPatchArgs,
+            service.submit_patch,
+        ),
+        "swarmlab_get_receipt": _tool(
+            "Get status and the signed receipt by submission_id or by receipt_id (exactly one).",
+            GetReceiptArgs,
+            service.get_receipt,
+            read_only=True,
+        ),
+        "swarmlab_leaderboard": _tool(
+            "Read one track: open_arena ranks contributors, attested_evals ranks models.",
+            LeaderboardArgs,
+            service.leaderboard,
+            read_only=True,
+        ),
+    }
+
+
+def _describe(exc: ValidationError) -> str:
+    """Name the bad fields without echoing their values."""
+    parts: list[str] = []
+    for item in exc.errors(include_url=False, include_context=False, include_input=False)[:5]:
+        where = ".".join(str(part)[:64] for part in item["loc"]) or "arguments"
+        parts.append(f"{where}: {item['msg']}")
+    return "invalid arguments: " + "; ".join(parts)
+
+
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _no_constants(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
+class McpSession:
+    """One client conversation. HTTP is stateless and so skips the initialize check."""
+
+    def __init__(self, service: BountyService, *, require_initialize: bool = True) -> None:
+        self._tools = build_tools(service)
+        self._ready = not require_initialize
+
+    def handle(self, raw: bytes) -> Reply | None:
+        """Handle one message. Returns None when no reply is due."""
+        try:
+            message: object = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_no_duplicates,
+                parse_constant=_no_constants,
+            )
+        except (ValueError, RecursionError):
+            return _error(None, PARSE_ERROR, "invalid JSON")
+        if not isinstance(message, dict):
+            return _error(None, INVALID_REQUEST, "expected one JSON-RPC object")
+        request = cast(dict[str, object], message)
+        request_id = request.get("id")
+        id_ok = isinstance(request_id, (str, int)) and not isinstance(request_id, bool)
+        method = request.get("method")
+        if (
+            request.get("jsonrpc") != "2.0"
+            or not isinstance(method, str)
+            or ("id" in request and not id_ok)
+        ):
+            return _error(request_id if id_ok else None, INVALID_REQUEST, "invalid request")
+        if "id" not in request:
+            return None
+        params = request.get("params", {})
+        try:
+            if not isinstance(params, dict):
+                raise RpcError(INVALID_PARAMS, "params must be an object")
+            result = self._dispatch(method, cast(dict[str, object], params))
+        except RpcError as exc:
+            return _error(request_id, exc.code, exc.message)
+        except Exception as exc:
+            sys.stderr.write(f"swarmlab-mcp: internal error: {type(exc).__name__}\n")
+            return _error(request_id, INTERNAL_ERROR, "internal error")
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    def _dispatch(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "ping":
+            return {}
+        if method == "initialize":
+            wanted = params.get("protocolVersion")
+            if not isinstance(wanted, str):
+                raise RpcError(INVALID_PARAMS, "protocolVersion must be a string")
+            self._ready = True
+            return {
+                "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+                "instructions": INSTRUCTIONS,
+            }
+        if method not in ("tools/list", "tools/call"):
+            raise RpcError(METHOD_NOT_FOUND, "method not found")
+        if not self._ready:
+            raise RpcError(NOT_INITIALIZED, "send initialize first")
+        if method == "tools/list":
+            return {
+                "tools": [
+                    {
+                        "name": name,
+                        "description": tool.description,
+                        "inputSchema": tool.args.model_json_schema(),
+                        "annotations": {"readOnlyHint": tool.read_only},
+                    }
+                    for name, tool in self._tools.items()
+                ]
+            }
+        return self._call(params)
+
+    def _call(self, params: dict[str, object]) -> dict[str, object]:
+        name = params.get("name")
+        tool = self._tools.get(name) if isinstance(name, str) else None
+        if tool is None:
+            raise RpcError(INVALID_PARAMS, "unknown tool")
+        try:
+            args = tool.args.model_validate(params.get("arguments", {}))
+        except ValidationError as exc:
+            raise RpcError(INVALID_PARAMS, _describe(exc)) from exc
+        failed = False
+        try:
+            payload = tool.run(args)
+        except McpError as exc:
+            failed = True
+            payload = {"error": {"code": exc.code, "message": exc.message}}
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}],
+            "structuredContent": payload,
+            "isError": failed,
+        }
+
+
+def encode(reply: Reply) -> bytes:
+    return json.dumps(reply, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def serve_stdio(service: BountyService, reader: BinaryIO, writer: BinaryIO) -> None:
+    """Newline-delimited JSON-RPC until end of input. Only replies go to ``writer``."""
+    session = McpSession(service)
+    while line := reader.readline(MAX_MESSAGE_BYTES + 1):
+        if len(line) > MAX_MESSAGE_BYTES:
+            while line and not line.endswith(b"\n"):
+                line = reader.readline(MAX_MESSAGE_BYTES)
+            reply: Reply | None = _error(None, INVALID_REQUEST, "message too large")
+        elif not line.strip():
+            continue
+        else:
+            reply = session.handle(line)
+        if reply is not None:
+            writer.write(encode(reply) + b"\n")
+            writer.flush()
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class McpHttpServer(ThreadingHTTPServer):
+    """``POST /mcp`` bridge. A non-loopback bind requires a bearer token."""
+
+    daemon_threads = True
+    max_connections = 32
+
+    def __init__(self, address: tuple[str, int], service: BountyService, token: str | None) -> None:
+        if token is not None and len(token) < 16:
+            raise ValueError("the HTTP token must have at least 16 characters")
+        if token is None and not is_loopback(address[0]):
+            raise ValueError("a non-loopback bind requires a bearer token")
+        self.session = McpSession(service, require_initialize=False)
+        self.token = token
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(address, _HttpHandler)
+
+    def process_request(self, request: Connection, client_address: object) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Connection, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _HttpHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 15.0
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send(self, status: int, body: bytes = b"") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def _refusal(self) -> int | None:
+        server = cast(McpHttpServer, self.server)
+        if self.path != "/mcp":
+            return 404
+        if server.token is None:
+            # Without a token, a web page must not reach us through DNS rebinding.
+            host = urllib.parse.urlsplit(f"//{self.headers.get('Host', '')}").hostname
+            if host is None or not is_loopback(host):
+                return 403
+        else:
+            sent = self.headers.get("Authorization", "").encode("utf-8", "replace")
+            if not hmac.compare_digest(sent, f"Bearer {server.token}".encode()):
+                return 401
+        origin = self.headers.get("Origin")
+        if origin is not None and not is_loopback(urllib.parse.urlsplit(origin).hostname or ""):
+            return 403
+        if self.headers.get_content_type() != "application/json":
+            return 415
+        return None
+
+    def do_POST(self) -> None:
+        try:
+            refusal = self._refusal()
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._send(400)
+            return
+        if refusal is not None:
+            self._send(refusal)
+            return
+        if not 0 < length <= MAX_MESSAGE_BYTES:
+            self._send(413)
+            return
+        try:
+            body = self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+            return
+        if len(body) != length:
+            self._send(400)
+            return
+        reply = cast(McpHttpServer, self.server).session.handle(body)
+        if reply is None:
+            self._send(202)
+        else:
+            self._send(200, encode(reply))
+
+    def do_GET(self) -> None:
+        self._send(405)
