@@ -300,3 +300,18 @@ def test_release_rejects_input_mutation():
 )
 def test_other_fixes(ticket: str, old: str, new: str):
     assert pack.verify_ticket_patch(ticket, diff(ticket, old, new), allow_held_out=True)
+
+
+def test_query_defaultdict_fix():
+    patch = diff(
+        "query",
+        "from urllib.parse import parse_qs\n\n\ndef group(raw):\n    return parse_qs(raw)",
+        "from collections import defaultdict\n"
+        "from urllib.parse import parse_qsl\n\n\n"
+        "def group(raw):\n"
+        "    out = defaultdict(list)\n"
+        "    for k, v in parse_qsl(raw, keep_blank_values=True):\n"
+        "        out[k].append(v)\n"
+        "    return out",
+    )
+    assert pack.verify_ticket_patch("query", patch)

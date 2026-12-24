@@ -9,7 +9,7 @@ import os
 import resource
 import sqlite3
 import sys
-from collections import deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime
 from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
@@ -285,10 +285,6 @@ def _compile_candidate(source: str, allowed_modules: frozenset[str]) -> Any:
             raise ValueError("unsupported introspection")
         if isinstance(node, ast.Match):
             raise ValueError("unsupported match statement")
-        if isinstance(node, ast.MatchClass) and any(
-            attr.startswith("_") or attr in FRAME_ATTRIBUTES for attr in node.kwd_attrs
-        ):
-            raise ValueError("unsupported introspection")
     return compile(tree, "<candidate>", "exec")
 
 
@@ -413,19 +409,20 @@ def _make_json_encoder(nonce: str) -> Any:
         "        return 'true'\n"
         "    if value is False:\n"
         "        return 'false'\n"
-        "    if type(value) is int:\n"
+        "    t = type(value)\n"
+        "    if t is int:\n"
         "        return str(value)\n"
-        "    if type(value) is float:\n"
+        "    if t is float:\n"
         "        if not isfinite(value):\n"
         "            raise ValueError('non-finite float')\n"
         "        return repr(value)\n"
-        "    if type(value) is str:\n"
+        "    if t is str:\n"
         "        return encode_str(value)\n"
-        "    if type(value) in (list, tuple):\n"
+        "    if t is list or t is tuple:\n"
         "        return '[' + ', '.join(_enc(item) for item in value) + ']'\n"
-        "    if type(value) is dict:\n"
+        "    if t is dict or t is defaultdict or t is OrderedDict or t is Counter:\n"
         "        items = []\n"
-        "        for k, v in value.items():\n"
+        "        for k, v in dict_items(value):\n"
         "            if type(k) is not str:\n"
         "                raise TypeError('dict keys must be str')\n"
         "            items.append(encode_str(k) + ': ' + _enc(v))\n"
@@ -448,6 +445,10 @@ def _make_json_encoder(nonce: str) -> Any:
         "list": list,
         "tuple": tuple,
         "dict": dict,
+        "defaultdict": defaultdict,
+        "OrderedDict": OrderedDict,
+        "Counter": Counter,
+        "dict_items": dict[str, object].items,
         "ValueError": ValueError,
         "TypeError": TypeError,
     }
