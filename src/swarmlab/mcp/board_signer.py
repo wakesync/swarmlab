@@ -62,7 +62,18 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _SAFE_TEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
 _METRIC_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", re.ASCII)
 _CONTRIBUTOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}", re.ASCII)
-_WIRE_PROBLEM_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}", re.ASCII)
+_MAX_WIRE_PROBLEM_ID_LEN = 128
+_WIRE_PROBLEM_SEGMENT = r"[a-z0-9](?:[a-z0-9_-]|\.[a-z0-9])*"
+_WIRE_PROBLEM_ID_RE = re.compile(
+    rf"^{_WIRE_PROBLEM_SEGMENT}(?::{_WIRE_PROBLEM_SEGMENT})*$", re.ASCII
+)
+
+
+def _is_valid_wire_problem_id(problem_id: str) -> bool:
+    return (
+        1 <= len(problem_id) <= _MAX_WIRE_PROBLEM_ID_LEN
+        and _WIRE_PROBLEM_ID_RE.fullmatch(problem_id) is not None
+    )
 
 
 class BoardSignerError(ValueError):
@@ -204,7 +215,9 @@ class _Record(BaseModel):
 class ProblemPin(_Record):
     """The exact verifier command and base commit that every admitted receipt used."""
 
-    problem_id: str
+    problem_id: str = Field(
+        min_length=1, max_length=_MAX_WIRE_PROBLEM_ID_LEN, pattern=_WIRE_PROBLEM_ID_RE.pattern
+    )
     direction: MetricDirection
     command_sha256: str = Field(pattern=_HEX64)
     base_sha: str = Field(pattern=r"^[0-9a-f]{7,64}$")
@@ -466,12 +479,13 @@ def _witness_keys(keys: Collection[str]) -> frozenset[str]:
 
 
 def _resolve_pin(pack: str, problem_id: str, offered: ProblemPin | None) -> ProblemPin:
+    if not _is_valid_wire_problem_id(problem_id):
+        # Mirror arena_board_verifier.Pin's segmented colon grammar and 128-char cap;
+        # malformed IDs are rejected before lookup without quoting untrusted input.
+        raise BoardSignerError("arena-snapshot-v1 cannot carry this problem ID")
     problem = PUBLIC_PACKS.get(pack, {}).get(problem_id)
     if problem is None:
         raise BoardSignerError("receipt is not for a public problem of this pack")
-    if not _WIRE_PROBLEM_ID_RE.fullmatch(problem_id):
-        # The offline verifier cannot pin such an ID, so nobody could read the board.
-        raise BoardSignerError(f"{problem_id}: arena-snapshot-v1 cannot carry this problem ID")
     if problem.command_sha256 is not None and problem.base_sha is not None:
         known = ProblemPin(
             problem_id=problem_id,
