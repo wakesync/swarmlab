@@ -245,8 +245,8 @@ class WorkerClient:
         except urllib.error.HTTPError as exc:
             # The reply body may echo guest details, so report only the status.
             exc.close()
-            if path == "/v1/sessions" and exc.code in (400, 401, 403):
-                raise NodeIneligible(f"worker refused sessions with HTTP {exc.code}") from None
+            if path in ("/v1/health", "/v1/sessions") and exc.code in (400, 401, 403):
+                raise NodeIneligible(f"worker refused {path} with HTTP {exc.code}") from None
             if exc.code == 429:
                 raise WorkerBusy("worker is at capacity") from None
             if exc.code in (408, 409) or exc.code >= 500:
@@ -467,6 +467,7 @@ class FirecrackerEvaluator:
         self._busy_wait_s, self._sleep = busy_wait_s, sleep
         self._vcpus, self._mem_mib = vcpus, mem_mib
         self._ready = threading.Condition()
+        self._last_exclusion = ""
         self._retries = self._undeleted = self._vms = 0
         # The loop sets this, so that an interrupt also ends the waits here.
         self.stopping: Callable[[], bool] = lambda: False
@@ -503,6 +504,7 @@ class FirecrackerEvaluator:
     def _exclude(self, node: _Node, reason: str) -> None:
         with self._ready:
             node.excluded = reason
+            self._last_exclusion = reason
             self._ready.notify_all()
 
     def check_nodes(self, *, probe_guest: bool = False) -> None:
@@ -542,7 +544,9 @@ class FirecrackerEvaluator:
                     raise EvaluationStopping("evaluation is stopping")
                 usable = [n for n in self._nodes if not n.excluded]
                 if not usable:
-                    raise ClusterError("no eligible Firecracker node is left")
+                    raise ClusterError(
+                        f"no eligible Firecracker node is left: {self._last_exclusion}"
+                    )
                 free = [n for n in usable if n.active < self._per_node]
                 if free:
                     now = time.monotonic()

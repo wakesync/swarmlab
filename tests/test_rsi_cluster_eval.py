@@ -337,6 +337,20 @@ def test_refused_session_excluded(worker: Any, code: int, probe: bool) -> None:
         assert len(_posts(worker)) == 1
 
 
+@pytest.mark.parametrize("code", [400, 401, 403])
+@pytest.mark.parametrize("preflight", [True, False])
+def test_refused_health_excluded(worker: Any, code: int, preflight: bool) -> None:
+    with cli.MockWorker(TOKEN, "healthy") as healthy:
+        worker.fault = _fail_first("GET", "/v1/health", code, 99)
+        evaluator = _evaluator(worker, healthy, attempts=1)
+        if preflight:
+            evaluator.check_nodes()
+            assert _status(evaluator)["nodes"] == ["healthy"]
+        assert _cpu(evaluator).speedup == 4.0
+        assert _status(evaluator)["nodes"] == ["healthy"]
+        assert worker.requests == [("GET", "/v1/health")]
+
+
 @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
 def test_strict_numbers(constant: str) -> None:
     with pytest.raises(WorkerFault):
