@@ -1,0 +1,142 @@
+{
+  "frozen_paths": [
+    "bench.py",
+    "hidden_tests.py",
+    "test_public.py"
+  ],
+  "bench_sha256": "3aebffae788c4df827d6eb9a22db057cfc374997b692e34de34c40ce4173d2ed",
+  "tasks": [
+    {
+      "task_id": "postings",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "d5ffa97e3d6bdc54416f47e597cd49e2aa2c34596f968d6bda1d79eb51808116",
+        "target.py": "8de20456dbb492f6dde0bcd3b7d61f83824b6141f484013b6d58e152e57b950f",
+        "test_public.py": "1d08524960f64145e654c1849efb2ff700341c3d9e8e86c8047f8d4170fd1904"
+      }
+    },
+    {
+      "task_id": "rolling",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "82a97da30ab9a4bfaec3055641443c2a9380c330ab8790164612c765868e146a",
+        "target.py": "cf5d07955b5bd080bd422a578ef6c00bd4ed3e9c484252d269d255a169b358d2",
+        "test_public.py": "3f207d11e4a46587151b65e503a157338157067f2db03cc889b2f7619ed3c021"
+      }
+    },
+    {
+      "task_id": "frequency",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "44025c2e71fefc373ceeb286cf2e5b0d35f2a330c5d387c2042d5ecabaa79f08",
+        "target.py": "ed0e30a1bfcb8f4c253a15d09f23d6404774266b06d76bf0875e1c6bb8e225db",
+        "test_public.py": "fa97c7d0f32e68dbf4860c616037f341ebaa94567c811ce7f720487dd8f94b26"
+      }
+    },
+    {
+      "task_id": "lru",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "f869f9f280eed6ad2fdb3206440c6d3efa1ffb493dd95e0960c5f493ed29a07c",
+        "target.py": "1b9ed3b873bc9e1a6ec6832c5142e97e048151f08662719ed607a4de736999b1",
+        "test_public.py": "9120657d69e889bbed8451e016eb9b3b81b2399d0eebb1f35f5aaabb3c6ce1d4"
+      }
+    },
+    {
+      "task_id": "routing",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "5894894e90e366bf1cad4ede4bbcfc8957293011b963313046e884f83c10185d",
+        "target.py": "695a4c3debe98d9b4e6e076f7ea95d6354dc3f572cfe9c050405ec1df66d28b6",
+        "test_public.py": "82cdf99d22e7bf8a561c5dd5ae9da64af1493b1c103d80bd79c01aeac9648a6b"
+      }
+    },
+    {
+      "task_id": "ledger",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "7ef320a01fe6d588f52633813ca71227a679f46c7414d26ba99df3fa687a8139",
+        "target.py": "f22aae2266271818954cc6faf87664de8247bf679ac0436adea223316ad73c36",
+        "test_public.py": "5788b98cf1a6cd07f9124032e761fed26fe7131071d330aa955dbc97a3a9d8ff"
+      }
+    },
+    {
+      "task_id": "alerts",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "8651918b06e3562d3b78f63d7170b9a57d3e66a110ebd77ca4db0afe8d0e0f91",
+        "target.py": "6c06a24d240f37bd43b46ef8e17b1e4c93cdad8b3b4fbc006f7bdd0b2c41f5e6",
+        "test_public.py": "6435aa0b5f421a28f6ec33a4d44754f09a6e7933fa20eb5de1e7dfebb0294af0"
+      }
+    },
+    {
+      "task_id": "scheduler",
+      "split": "train",
+      "never_train": false,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "dea4860b924e3e754c4ca95e396c2e987153c6c76213d13f3d10ebaba7b92ca3",
+        "target.py": "6c983d70f7945ce007fc70a943763653b9b1453915c8a894ac4f1c8e16351d43",
+        "test_public.py": "7a312edc5fc322e75045b7285c2a043c91dd512755e6b746d86e703dd5d09986"
+      }
+    },
+    {
+      "task_id": "nearest",
+      "split": "held_out",
+      "never_train": true,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "ecbb32fd73b28a9d199f3ae3c72b0b94a2b192e41a586cfa8aa91eed7458793f",
+        "target.py": "0108075fed78521770c4d4219dd3d2b2b1e448ca3ee9281705b51bb7a3b4dede",
+        "test_public.py": "937ccabdfe7b4a0449856d8f70c727b6cf8ab87abfcae001d78c3bb159c97ddf"
+      }
+    },
+    {
+      "task_id": "percentile",
+      "split": "held_out",
+      "never_train": true,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "39929287a7c560ad71aa0c4c4fbddc3ee7b57591a2f8e0b8162a184ffc00f63e",
+        "target.py": "3a9832b0b067adbebb1b507f5203003acb383b3e05c2ba3615b948ef1b174367",
+        "test_public.py": "7b4d6d5d53c371ac382db678b942d96292ba477b55459f71b5ef411d70329f98"
+      }
+    },
+    {
+      "task_id": "dedup",
+      "split": "held_out",
+      "never_train": true,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "2b29fb97c084e6f425524192cf47cd64e6b548dd6cea61815fa4e9e191ed6b5c",
+        "target.py": "eb4026b74756e5a9ffbe7042581d63e9696e4214637be66da884307c9b90e992",
+        "test_public.py": "2cebec00e385bb64ef9243e734b9f4bab30de662a7567723a8165931defaf6c2"
+      }
+    },
+    {
+      "task_id": "intervals",
+      "split": "held_out",
+      "never_train": true,
+      "expected_speedup": 2.0,
+      "sha256": {
+        "hidden_tests.py": "9e720e39afca02cf97e6bda19f3a686019e5c05b18005071e9e43711e27abe3c",
+        "target.py": "f983842372d5f2d6873fc45e5ab8fbb534d4ea219a1fe4880144510b61f7e8d6",
+        "test_public.py": "886b9b938d3bb08628d6c3df9a61e47ebd4f345f43ab0707207c340c2f387b4c"
+      }
+    }
+  ]
+}
