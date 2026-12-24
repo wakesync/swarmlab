@@ -3,6 +3,7 @@ import difflib
 import hashlib
 import json
 import random
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -734,3 +735,260 @@ def test_pair_limit_excludes_cross_kind_pairs(
     monkeypatch.setattr(d, "MAX_PAIRS", 1)
     with pytest.raises(ValueError, match="corpus size"):
         d.check([train], [held])
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "empty_manifest",
+        "empty_manifest_and_drop_task",
+        "drop_task_cpu_lock",
+        "drop_task_oss_lock",
+        "empty_lock",
+        "modified_locked_file",
+    ],
+)
+def test_manifest_and_lock_inventory_fail_closed_cli(tmp_path: Path, tamper: str) -> None:
+    train = tmp_path / "train.jsonl"
+    train.write_text(row("unrelated training note"))
+    if tamper == "drop_task_oss_lock":
+        pack = tmp_path / "oss"
+        shutil.copytree(OSS, pack)
+        shutil.rmtree(pack / "window")
+        (pack / "bases.json").unlink()
+    else:
+        pack = tmp_path / "cpu"
+        shutil.copytree(CPU, pack)
+        if tamper == "empty_manifest":
+            (pack / "manifest.json").write_text("{}")
+            (pack / "lock.json").unlink()
+        elif tamper == "empty_manifest_and_drop_task":
+            (pack / "manifest.json").write_text("{}")
+            shutil.rmtree(pack / "percentile")
+        elif tamper == "drop_task_cpu_lock":
+            (pack / "manifest.json").unlink()
+            shutil.rmtree(pack / "percentile")
+        elif tamper == "empty_lock":
+            (pack / "lock.json").write_text("{}")
+        elif tamper == "modified_locked_file":
+            (pack / "percentile" / "target.py").write_text("def stub():\n    return 0\n")
+    result = cli("--train", train, "--held-out", pack)
+    assert result.returncode == 2
+    assert not result.stdout
+
+
+@pytest.mark.parametrize("mode", ["attempts", "depth"])
+def test_embedded_json_limit_exits_incomplete_not_clean(tmp_path: Path, mode: str) -> None:
+    held = tmp_path / "held"
+    task(held / "ledger", FUNCTION)
+    train = tmp_path / "train.jsonl"
+    if mode == "attempts":
+        payload = "[" * (d.MAX_JSON_ATTEMPTS + 10) + json.dumps({"code": RENAMED})
+    else:
+        payload = RENAMED
+        for _ in range(d.MAX_JSON_DEPTH + 1):
+            payload = json.dumps({"inner": payload})
+    train.write_text(row(payload))
+    result = cli("--train", train, "--held-out", held)
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report["status"] == "incomplete"
+    assert report["incomplete"] is True
+    assert report["matches"] == []
+    assert report["embedded_json"]["train"]["limit_reached"] == 1
+
+
+@pytest.mark.parametrize("same_message", [False, True])
+def test_realistic_raw_source_plus_embedded_json_still_detects(
+    tmp_path: Path, same_message: bool
+) -> None:
+    held_src = (CPU / "percentile" / "target.py").read_text()
+    renamed_src = (
+        held_src.replace("samples", "values")
+        .replace("result", "output")
+        .replace("window", "region")
+    )
+    raw_source = "\n".join(
+        f"val_{i} = data[key_{i}] + len({{item_{i}: arr[idx_{i}]}}) + len([]) + len({{}})"
+        for i in range(180)
+    )
+    encoded_copy = json.dumps({"code": renamed_src})
+    train = tmp_path / "train.jsonl"
+    if same_message:
+        messages = [
+            {"role": "assistant", "content": raw_source + "\n" + encoded_copy},
+        ]
+    else:
+        messages = [
+            {"role": "assistant", "content": "reading files"},
+            {"role": "tool", "content": "[" * (d.MAX_JSON_ATTEMPTS + 10) + "\n" + raw_source},
+            {"role": "assistant", "content": encoded_copy},
+        ]
+    train.write_text(json.dumps({"problem_id": "train:task", "messages": messages}) + "\n")
+    result = cli("--train", train, "--held-out", CPU / "percentile")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert report["status"] == "contaminated"
+    assert any("ast" in cast(list[str], m["signals"]) for m in report["matches"])
+    assert report["incomplete"] is (not same_message)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        RENAMED + "\n--- end\n",
+        RENAMED + "\n```text\nsmall note\n```\n",
+        "```text\nsmall note\n```\n" + RENAMED,
+        "+++ fake/header.py\n" + RENAMED,
+    ],
+)
+def test_fence_or_diff_marker_does_not_suppress_outside_ast(tmp_path: Path, text: str) -> None:
+    held = tmp_path / "held"
+    task(held / "ledger", FUNCTION)
+    train = tmp_path / "train.jsonl"
+    train.write_text(row(text))
+    result = cli("--train", train, "--held-out", held)
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert any("ast" in cast(list[str], m["signals"]) for m in report["matches"])
+
+
+def test_multiline_signature_recovery_after_prose_cli(tmp_path: Path) -> None:
+    original = (
+        "def accumulate(items, factor, cap):\n"
+        "    total = 0\n"
+        "    for item in items:\n"
+        "        total += item * factor\n"
+        "    return min(total, cap)\n"
+    )
+    multiline = (
+        "Here is the rewritten helper:\n"
+        "def tally(\n"
+        "    rows,\n"
+        "    scale,\n"
+        "    limit,\n"
+        "):\n"
+        "    acc = 0\n"
+        "    for row in rows:\n"
+        "        acc += row * scale\n"
+        "    return min(acc, limit)\n"
+        "Summary: returns the bounded weighted total.\n"
+    )
+    annotated = (
+        "Explanation before code:\n"
+        "def tally(\n"
+        "    rows: list[int],  # ): comment inside signature\n"
+        "    scale: int = 1,\n"
+        "    limit: int = 10,\n"
+        ") -> int:\n"
+        "    acc = 0\n"
+        "    for row in rows:\n"
+        "        acc += row * scale\n"
+        "    return min(acc, limit)\n"
+    )
+    held = tmp_path / "held"
+    task(held / "ledger", original)
+    train = tmp_path / "train.jsonl"
+    for candidate in (multiline, annotated):
+        train.write_text(row(candidate))
+        result = cli("--train", train, "--held-out", held)
+        assert result.returncode == 1
+        report = json.loads(result.stdout)
+        assert any("ast" in cast(list[str], m["signals"]) for m in report["matches"])
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["diff", "prompt", "completion", "reasoning", "function_call"],
+)
+def test_supported_extra_content_fields_detect_contamination_cli(
+    tmp_path: Path, field: str
+) -> None:
+    held_src = (CPU / "percentile" / "target.py").read_text()
+    train = tmp_path / "train.jsonl"
+    record: d.Row
+    if field == "diff":
+        patch = "--- a/target.py\n+++ b/target.py\n@@ -0,0 +1,2 @@\n" + "\n".join(
+            f"+{line}" for line in held_src.splitlines()
+        )
+        record = {
+            "problem_id": "train:task",
+            "messages": [{"role": "assistant", "content": "done"}],
+            "diff": patch,
+        }
+    elif field == "prompt":
+        record = {
+            "problem_id": "train:task",
+            "prompt": held_src,
+            "completion": "ready",
+        }
+    elif field == "completion":
+        record = {
+            "problem_id": "train:task",
+            "prompt": "implement the helper",
+            "completion": held_src,
+        }
+    elif field == "reasoning":
+        record = {
+            "problem_id": "train:task",
+            "messages": [{"role": "assistant", "content": "done", "reasoning": held_src}],
+        }
+    else:
+        record = {
+            "problem_id": "train:task",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "function_call": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"code": held_src}),
+                    },
+                }
+            ],
+        }
+    train.write_text(json.dumps(record) + "\n")
+    result = cli("--train", train, "--held-out", CPU / "percentile")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert report["status"] == "contaminated"
+    assert report["matches"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {
+            "problem_id": "train:task",
+            "messages": [{"role": "assistant", "content": "ok"}],
+            "solution": FUNCTION,
+        },
+        {
+            "problem_id": "train:task",
+            "messages": [{"role": "assistant", "content": "ok"}],
+            "chosen": [{"role": "assistant", "content": FUNCTION}],
+        },
+        {
+            "problem_id": "train:task",
+            "messages": [{"role": "assistant", "content": "ok", "thinking": FUNCTION}],
+        },
+        {
+            "problem_id": "train:task",
+            "messages": [
+                {"role": "user", "content": "hi", "reasoning": FUNCTION},
+                {"role": "assistant", "content": "ok"},
+            ],
+        },
+        {
+            "problem_id": "train:task",
+            "metadata": {"notes": FUNCTION},
+            "messages": [{"role": "assistant", "content": "ok"}],
+        },
+    ],
+)
+def test_unknown_content_bearing_fields_fail_closed_cli(tmp_path: Path, record: d.Row) -> None:
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps(record) + "\n")
+    result = cli("--train", train, "--held-out", CPU / "ledger")
+    assert result.returncode == 2
+    assert not result.stdout

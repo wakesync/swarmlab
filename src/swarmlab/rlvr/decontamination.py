@@ -30,6 +30,7 @@ import os
 import re
 import stat
 import textwrap
+import tokenize
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
@@ -48,6 +49,9 @@ from swarmlab.rlvr.distill import canonical_problem_id
 # unrelated functions per row, 2/10/62 solution hits per 2880 comparisons.
 DEFAULT_THRESHOLD = 0.80
 MAX_JSON_ATTEMPTS = 256
+MAX_ROW_JSON_ATTEMPTS = 2048
+MAX_JSON_DEPTH = 4
+_MAX_HEADER_LINES = 256
 # At 960 synthetic rows versus both packs and 100 extra held-out rows:
 # 8k chars/row: 3.37M features, 699 MiB peak; 16k: 6.68M, 1276 MiB.
 # Work counts posting visits, not the sizes of full candidate intersections.
@@ -60,10 +64,80 @@ MAX_PAIRS = 2_000_000
 MAX_FEATURES = 8_000_000
 MAX_HITS = 50_000
 _TOKEN = re.compile(r"\w+|[^\w\s]")
+_JSON_START = re.compile(r'\{(?=\s*")|\[(?=\s*(?:["{\[\]-]|[0-9]|true\b|false\b|null\b))')
+_CODE_HINT = re.compile(r"(?m)^[ \t]*(?:async def |def |class |import |from |@|\w+\s*=)")
+_MSG_NAME = re.compile(r"[\w.:/@-]{1,128}")
 _GOAL = (
     "Goal: Produce a verified unified git diff patch that improves the target metric "
     "without weakening tests, security constraints, or verifier invariants."
 )
+_ROW_CONTENT_KEYS = frozenset({"messages", "prompt", "completion", "patch_diff", "patch", "diff"})
+_ROW_METADATA_KEYS = frozenset(
+    {
+        "metadata",
+        "problem_id",
+        "task_id",
+        "pack_id",
+        "pack",
+        "problem_family",
+        "repo_id",
+        "harness_id",
+        "record_id",
+        "attempt_id",
+        "parent_attempt_id",
+        "root_attempt_id",
+        "episode_id",
+        "request_id",
+        "request_ids",
+        "split_key",
+        "split",
+        "receipt_id",
+        "run_id",
+        "base_sha",
+        "schema_version",
+        "rights_class",
+        "served_model",
+        "provider_model",
+        "provider_model_verified",
+        "model_id",
+        "provider",
+        "provenance",
+        "teacher_model",
+        "teacher",
+        "model",
+        "source_model",
+        "base_model",
+        "witness_verified",
+        "witness_passed",
+        "local_screen_passed",
+        "token_count",
+        "metric",
+        "baseline_metric",
+        "improvement_ratio",
+        "delta_pct",
+        "evidence_level",
+        "replicates",
+        "direction",
+        "verdict",
+        "reward",
+        "candidate_id",
+        "discarded",
+        "pin_seconds",
+        "http",
+        "timestamp",
+        "created_at",
+    }
+)
+_MSG_METADATA_KEYS = frozenset(
+    {"role", "tool_call_id", "name", "model", "id", "index", "finish_reason", "request_id"}
+)
+_ASSISTANT_CONTENT_KEYS = frozenset(
+    {"content", "reasoning", "reasoning_content", "tool_calls", "function_call"}
+)
+_NON_ASSISTANT_CONTENT_KEYS = frozenset({"content"})
+_CONTENT_BLOCK_KEYS = frozenset({"type", "text"})
+_TOOL_CALL_KEYS = frozenset({"id", "type", "index", "function", "name", "arguments"})
+_FUNCTION_CALL_KEYS = frozenset({"name", "arguments"})
 type Row = dict[str, object]
 type Features = frozenset[tuple[str, ...]]
 
@@ -150,48 +224,119 @@ def _strip_prompt(text: str) -> str:
     return residual
 
 
-def _messages(row: Row) -> tuple[list[str], list[str], list[str]]:
-    data = {**_object(row.get("metadata", {})), **row}
-    parts: list[str] = []
-    users: list[str] = []
-    systems: list[str] = []
+def _reject_unknown_content_fields(obj: Row, allowed: frozenset[str], label: str) -> None:
+    for key, value in obj.items():
+        if key not in allowed and isinstance(value, str | list | dict):
+            raise ValueError(f"unsupported {label} field: {key}")
+
+
+def _extract_call_parts(fn: Row, parts: list[str]) -> None:
+    _reject_unknown_content_fields(fn, _FUNCTION_CALL_KEYS, "function_call")
+    parts.append(_string(fn.get("name")))
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        args = _json(args)
+    payload = _object(args)
+    parts.extend(_arguments(payload))
+
+
+def _extract_message_list(
+    raw_messages: object, parts: list[str], systems: list[str], users: list[str]
+) -> bool:
     assistant = False
-    for raw in _array(data.get("messages")):
+    for raw in _array(raw_messages):
         msg = _object(raw)
         role = _string(msg.get("role"))
         if role not in ("system", "user", "assistant", "tool"):
             raise ValueError("unknown role")
+        allowed = _MSG_METADATA_KEYS | (
+            _ASSISTANT_CONTENT_KEYS if role == "assistant" else _NON_ASSISTANT_CONTENT_KEYS
+        )
+        _reject_unknown_content_fields(msg, allowed, "message")
+        if "name" in msg and msg["name"] is not None:
+            msg_name = _string(msg["name"])
+            if not _MSG_NAME.fullmatch(msg_name):
+                raise ValueError("invalid message name")
         content = msg.get("content")
         if isinstance(content, list):
-            content = "\n".join(_string(_object(p).get("text")) for p in _array(msg["content"]))
+            blocks: list[str] = []
+            for raw_part in _array(msg["content"]):
+                block = _object(raw_part)
+                _reject_unknown_content_fields(block, _CONTENT_BLOCK_KEYS, "content block")
+                block_type = block.get("type")
+                if block_type is not None and block_type != "text":
+                    raise ValueError("unsupported content block type")
+                blocks.append(_string(block.get("text")))
+            content = "\n".join(blocks)
         if role == "system":
             systems.append(_string(content))
             continue
         if content is not None and not isinstance(content, str):
             raise ValueError("invalid content")
+        has_call = bool(msg.get("tool_calls") or msg.get("function_call"))
         if content and content.strip():
             if role == "user" and content.strip() != _GOAL:
                 users.append(content)
             parts.append(content)
-        elif role != "assistant" or not msg.get("tool_calls"):
+        elif role != "assistant" or not has_call:
             raise ValueError("missing content")
         if role == "assistant":
             assistant = True
-            if msg.get("reasoning_content") not in (None, ""):
-                parts.append(_string(msg["reasoning_content"]))
+            for key in ("reasoning", "reasoning_content"):
+                if msg.get(key) not in (None, ""):
+                    parts.append(_string(msg[key]))
+            if msg.get("function_call") not in (None, {}):
+                _extract_call_parts(_object(msg["function_call"]), parts)
             if msg.get("tool_calls") not in (None, []):
                 for entry in _array(msg["tool_calls"]):
                     call = _object(entry)
-                    fn = _object(call.get("function", call))
-                    parts.append(_string(fn.get("name")))
-                    args = fn.get("arguments", {})
-                    if isinstance(args, str):
-                        args = _json(args)
-                    payload = _object(args)
-                    parts.extend(_arguments(payload))
+                    _reject_unknown_content_fields(call, _TOOL_CALL_KEYS, "tool_call")
+                    if "function" in call:
+                        fn = _object(call["function"])
+                    else:
+                        fn = {k: call[k] for k in ("name", "arguments") if k in call}
+                    _extract_call_parts(fn, parts)
+    return assistant
+
+
+def _messages(row: Row) -> tuple[list[str], list[str], list[str]]:
+    meta = _object(row.get("metadata", {}))
+    allowed_row = _ROW_CONTENT_KEYS | _ROW_METADATA_KEYS
+    _reject_unknown_content_fields(row, allowed_row, "row")
+    _reject_unknown_content_fields(meta, allowed_row, "metadata")
+    for key, value in meta.items():
+        if key in row and row[key] != value:
+            raise ValueError("conflicting metadata")
+    data = {**meta, **row}
+    parts: list[str] = []
+    users: list[str] = []
+    systems: list[str] = []
+    assistant = False
+    if data.get("messages") is not None:
+        assistant = _extract_message_list(data["messages"], parts, systems, users) or assistant
+    elif "messages" in data:
+        raise ValueError("expected nonempty array")
+    if data.get("prompt") is not None:
+        prompt_val: object = data["prompt"]
+        if isinstance(prompt_val, list):
+            assistant = (
+                _extract_message_list(cast(object, prompt_val), parts, systems, users) or assistant
+            )
+        else:
+            prompt_text = _string(prompt_val)
+            if prompt_text.strip() != _GOAL:
+                users.append(prompt_text)
+            parts.append(prompt_text)
+    elif "prompt" in data:
+        raise ValueError("expected nonempty text")
+    if data.get("completion") is not None:
+        parts.append(_string(data["completion"]))
+        assistant = True
+    elif "completion" in data:
+        raise ValueError("expected nonempty text")
     if not assistant:
         raise ValueError("missing assistant")
-    for key in ("patch_diff", "patch"):
+    for key in ("patch_diff", "patch", "diff"):
         if key in data:
             parts.append(_string(data[key]))
     return parts, systems, users
@@ -201,37 +346,55 @@ def _python(text: str, source: bool) -> Iterator[tuple[str, str]]:
     if source:
         yield text, "source"
         return
-    # Parse each fenced block or unified diff hunk independently. Keep context
-    # and additions (post-image); all original lines also enter token scoring.
+    # Parse each fenced block, unified diff hunk, and unfenced segment independently.
+    # Keep context and additions (post-image); all original lines also enter token scoring.
     block: list[str] = []
+    outside: list[str] = []
     fence = False
-    found = False
     hunk = False
+
+    def flush_block() -> Iterator[tuple[str, str]]:
+        if block:
+            yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
+            block.clear()
+
+    def flush_outside() -> Iterator[tuple[str, str]]:
+        if outside:
+            segment = "\n".join(outside)
+            outside.clear()
+            if _CODE_HINT.search(segment):
+                yield textwrap.dedent(segment), "guess"
+
     for line in text.splitlines():
         if line.lstrip().startswith(("```", "~~~")):
-            if block:
-                yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
-            block = []
+            yield from flush_block()
+            yield from flush_outside()
             fence = not fence
-            found = True
             hunk = False
         elif line.startswith(("@@", "diff --git ", "--- ", "+++ ")):
-            if block:
-                yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
-            block = []
-            found = True
-            hunk = line.startswith("@@") or line.startswith("+++ ")
+            yield from flush_block()
+            yield from flush_outside()
+            hunk = line.startswith(("@@", "+++ "))
         elif hunk:
             if line.startswith(("+", " ")):
                 block.append(line[1:])
+            elif line.startswith(("-", "\\")):
+                continue
+            elif not line and block:
+                block.append("")
+            else:
+                yield from flush_block()
+                hunk = False
+                if fence:
+                    block.append(line)
+                else:
+                    outside.append(line)
         elif fence:
             block.append(line)
-    if block:
-        yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
-    if not found and re.search(
-        r"(?m)^[ \t]*(?:async def |def |class |import |from |@|\w+\s*=)", text
-    ):
-        yield textwrap.dedent(text), "guess"
+        else:
+            outside.append(line)
+    yield from flush_block()
+    yield from flush_outside()
 
 
 def _shape(node: ast.AST, depth: int = 0) -> Iterator[str]:
@@ -274,6 +437,18 @@ class Item:
     systems: tuple[str, ...] = ()
 
 
+def _header_end(lines: list[str], start: int) -> int:
+    """Return the first line index after the logical header starting at ``start``."""
+    window = iter(f"{line}\n" for line in lines[start : start + _MAX_HEADER_LINES])
+    try:
+        for token in tokenize.generate_tokens(window.__next__):
+            if token.type == tokenize.NEWLINE:
+                return start + token.end[0]
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return start + 1
+
+
 def _recover(code: str, shapes: list[str]) -> None:
     """Recover complete definitions from partial hunk context or surrounding prose."""
     lines = code.splitlines()
@@ -287,7 +462,7 @@ def _recover(code: str, shapes: list[str]) -> None:
             continue
         indent = len(match[1])
         start = i
-        i += 1
+        i = _header_end(lines, start)
         while i < len(lines):
             line = lines[i]
             if line.strip() and len(line) - len(line.lstrip()) <= indent:
@@ -335,17 +510,22 @@ class _Signals:
     json_fallbacks: int = 0
     json_limit_reached: bool = False
 
-    def embedded(self, text: str, depth: int) -> Iterator[str]:
+    def embedded(self, text: str, depth: int, part_attempts: list[int]) -> Iterator[str]:
         # Message text is not the record envelope: malformed tool output stays
-        # searchable as plain text. Bound failed starts as well as nested strings.
+        # searchable as plain text. Bound failed starts per message and per row.
         end = 0
-        for match in re.finditer(r"[{\[]", text):
+        for match in _JSON_START.finditer(text):
             if match.start() < end:
                 continue
-            if depth >= 4 or self.json_attempts >= MAX_JSON_ATTEMPTS:
+            if (
+                depth >= MAX_JSON_DEPTH
+                or part_attempts[0] >= MAX_JSON_ATTEMPTS
+                or self.json_attempts >= MAX_ROW_JSON_ATTEMPTS
+            ):
                 self.json_limit_reached = True
                 self.json_fallbacks += 1
                 return
+            part_attempts[0] += 1
             self.json_attempts += 1
             try:
                 value, end = _DECODER.raw_decode(text, match.start())
@@ -368,11 +548,18 @@ class _Signals:
             else:
                 self.tokens.extend(_TOKEN.findall(line.casefold()))
 
-    def add(self, text: str, source: bool = False, depth: int = 0) -> None:
+    def add(
+        self,
+        text: str,
+        source: bool = False,
+        depth: int = 0,
+        part_attempts: list[int] | None = None,
+    ) -> None:
         self.tokenize(text)
         if not source:
-            for child in self.embedded(text, depth):
-                self.add(child, depth=depth + 1)
+            attempts = [0] if part_attempts is None else part_attempts
+            for child in self.embedded(text, depth, attempts):
+                self.add(child, depth=depth + 1, part_attempts=attempts)
         for code, kind in _python(text, source):
             if kind == "patch":
                 # Retain raw patch evidence too, including removed lines.
@@ -463,7 +650,36 @@ def _entries(path: Path) -> list[Path]:
     return sorted(result)
 
 
-def _task(path: Path, budget: _Budget) -> Iterator[Item]:
+def _lock_inventory(meta: Row) -> dict[str, str]:
+    if not meta:
+        raise ValueError("empty lock file")
+    if set(meta) == {"sha256"} and isinstance(meta["sha256"], dict):
+        raw_map = cast(Row, meta["sha256"])
+    else:
+        raw_map = meta
+    if not raw_map:
+        raise ValueError("empty lock file")
+    inventory: dict[str, str] = {}
+    for rel, digest in raw_map.items():
+        if not rel.strip():
+            raise ValueError("invalid lock entry")
+        rel_path = Path(rel)
+        parts = rel_path.parts
+        if (
+            rel_path.is_absolute()
+            or "\\" in rel
+            or rel == "lock.json"
+            or len(parts) not in (1, 2)
+            or any(part in ("", ".", "..") for part in parts)
+        ):
+            raise ValueError("invalid lock path")
+        inventory[rel] = _string(digest)
+    return inventory
+
+
+def _task(
+    path: Path, budget: _Budget, *, expected_hashes: dict[str, str] | None = None
+) -> Iterator[Item]:
     entries = _entries(path)
     names = {entry.name for entry in entries}
     if "target.py" in names:
@@ -482,6 +698,10 @@ def _task(path: Path, budget: _Budget) -> Iterator[Item]:
         raise ValueError("incomplete task")
     for entry in entries:
         text = _read(entry, budget)
+        if expected_hashes is not None:
+            rel = f"{path.name}/{entry.name}"
+            if hashlib.sha256(text.encode()).hexdigest() != expected_hashes.get(rel):
+                raise ValueError("incomplete pack")
         if entry.suffix == ".json":
             obj = _object(_json(text))
             if entry.name == "ticket.json":
@@ -518,24 +738,63 @@ def _load(path: Path, number: int, budget: _Budget) -> Iterator[Item]:
     tasks = {p for p in entries if p.is_dir()}
     if not tasks:
         raise ValueError("no task directories")
+    names = {t.name for t in tasks}
+    task_file_names = {t.name: {e.name for e in _entries(t)} for t in sorted(tasks)}
+    root_hashes: dict[str, str] = {}
+    lock_hashes: dict[str, str] | None = None
     for p in entries:
         if p in tasks:
             continue
         if p.name not in ("manifest.json", "bases.json", "lock.json", "README.md", "bench.py"):
             raise ValueError("unexpected pack file")
         text = _read(p, budget)
+        if p.name != "lock.json":
+            root_hashes[p.name] = hashlib.sha256(text.encode()).hexdigest()
         if p.suffix == ".json":
             meta = _object(_json(text))
-            names = {t.name for t in tasks}
-            if p.name == "bases.json" and set(meta) != names:
-                raise ValueError("incomplete pack")
-            if (
-                "tasks" in meta
-                and {_string(_object(t)["task_id"]) for t in _array(meta["tasks"])} != names
-            ):
+            if p.name == "bases.json":
+                if set(meta) != names:
+                    raise ValueError("incomplete pack")
+                for digest in meta.values():
+                    _string(digest)
+            elif p.name == "manifest.json":
+                raw_tasks = _array(meta.get("tasks"))
+                manifest_names: set[str] = set()
+                for raw_task in raw_tasks:
+                    task_obj = _object(raw_task)
+                    task_id = _string(task_obj.get("task_id"))
+                    if task_id in manifest_names:
+                        raise ValueError("duplicate task_id in manifest")
+                    manifest_names.add(task_id)
+                    if "sha256" in task_obj:
+                        task_sha = _object(task_obj["sha256"])
+                        if not task_sha:
+                            raise ValueError("incomplete pack")
+                        for fname, digest in task_sha.items():
+                            _string(fname)
+                            _string(digest)
+                        if task_id not in task_file_names or (
+                            set(task_sha) != task_file_names[task_id]
+                        ):
+                            raise ValueError("incomplete pack")
+                if manifest_names != names:
+                    raise ValueError("incomplete pack")
+            elif p.name == "lock.json":
+                lock_hashes = _lock_inventory(meta)
+    if lock_hashes is not None:
+        disk_files = set(root_hashes) | {
+            f"{task_name}/{fname}"
+            for task_name, fnames in task_file_names.items()
+            for fname in fnames
+        }
+        lock_tasks = {Path(rel).parts[0] for rel in lock_hashes if len(Path(rel).parts) == 2}
+        if set(lock_hashes) != disk_files or lock_tasks != names:
+            raise ValueError("incomplete pack")
+        for root_name, root_digest in root_hashes.items():
+            if lock_hashes.get(root_name) != root_digest:
                 raise ValueError("incomplete pack")
     for task in sorted(tasks):
-        yield from _task(task, budget)
+        yield from _task(task, budget, expected_hashes=lock_hashes)
 
 
 def score(left: Features, right: Features) -> dict[str, float]:
@@ -658,16 +917,21 @@ def check(
         if len(hits) >= MAX_HITS:
             raise ValueError("report too large")
         hits.append(hit)
+    embedded_json = {
+        label: dict(
+            fallbacks=sum(cast(int, x.info["embedded_json_fallbacks"]) for x in side),
+            limit_reached=sum(bool(x.info["embedded_json_limit_reached"]) for x in side),
+        )
+        for label, side in zip(("train", "held_out"), sides, strict=True)
+    }
+    incomplete = any(side["limit_reached"] > 0 for side in embedded_json.values())
+    status = "contaminated" if hits else ("incomplete" if incomplete else "clean")
     return dict(
+        status=status,
+        incomplete=incomplete,
         threshold=threshold,
         repeated_systems=repeated,
-        embedded_json={
-            label: dict(
-                fallbacks=sum(cast(int, x.info["embedded_json_fallbacks"]) for x in side),
-                limit_reached=sum(bool(x.info["embedded_json_limit_reached"]) for x in side),
-            )
-            for label, side in zip(("train", "held_out"), sides, strict=True)
-        },
+        embedded_json=embedded_json,
         fallbacks={
             label: _fallbacks(side)
             for label, side in zip(("train", "held_out"), sides, strict=True)

@@ -32,7 +32,11 @@ def main() -> int:
     try:
         report = check(args.train, args.held_out, args.threshold)
         print(json.dumps(report, sort_keys=True, allow_nan=False))
-        return int(bool(report["matches"]))
+        if report["matches"]:
+            return 1
+        if report["status"] != "clean":
+            return 2
+        return 0
     except (ValueError, OSError, KeyError, MemoryError, RecursionError, OverflowError):
         print('{"error":"invalid input or resource limit; audit incomplete"}', file=sys.stderr)
         return 2
