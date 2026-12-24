@@ -38,6 +38,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -70,7 +71,9 @@ from swarmlab.harness.live_agent import (
     edit_text_file,
     openai_tool_schemas,
     parse_json_action,
+    session_affinity_key,
     sha256_utf8,
+    supports_session_affinity,
     truncate_head_tail,
     wire_prompt_token_upper_bound,
 )
@@ -3795,6 +3798,17 @@ class TicketAgent:
             if session.session_id:
                 self._store.bind_remote_session(entry, agent_vm_key, session.session_id)
 
+            # Pin every turn of this attempt to one upstream seat when the client can.
+            client = self._client
+            affinity = session_affinity_key(
+                f"ticket:{ticket.id}", session.session_id or agent_vm_key
+            )
+            complete = (
+                partial(client.complete, session_affinity=affinity)
+                if supports_session_affinity(client)
+                else client.complete
+            )
+
             # 4. Bounded agent tool-use loop.
             submitted = False
             while True:
@@ -3916,9 +3930,7 @@ class TicketAgent:
 
                 # Execute model call and reconcile actual USD & token usage.
                 try:
-                    completion: ChatCompletion = self._client.complete(
-                        messages, tools=tools, budget=None
-                    )
+                    completion: ChatCompletion = complete(messages, tools=tools, budget=None)
                 except BudgetExceededError as exc:
                     budget_meter.release(est_usd)
                     self._store.release_unbilled_model(entry, model_key)

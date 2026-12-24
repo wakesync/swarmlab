@@ -62,10 +62,10 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from http.client import HTTPException, HTTPMessage, IncompleteRead
 from pathlib import Path
-from typing import IO, Any, Literal, Protocol, cast
+from typing import IO, Any, Literal, Protocol, TypeGuard, cast
 
 from swarmlab.contracts import (
     Attempt,
@@ -167,6 +167,7 @@ __all__ = [
     "RepoSource",
     "RunnerReceipt",
     "SensitivePatchError",
+    "SessionAffinityChatClient",
     "SessionInfo",
     "SubmissionGate",
     "ToolResult",
@@ -201,7 +202,9 @@ __all__ = [
     "resolve_effective_baseline",
     "sanitize_untrusted_hint",
     "screen_with_remote_witness",
+    "session_affinity_key",
     "sha256_utf8",
+    "supports_session_affinity",
     "validate_worker_token",
     "verify_ledger_attempt",
     "verify_with_remote_witness",
@@ -211,6 +214,8 @@ __all__ = [
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_LOCAL_GATEWAY_URL = "http://127.0.0.1:18900/v1/chat/completions"
 WORKER_TOKEN_HEADER = "X-Swarmlab-Worker-Token"
+SESSION_AFFINITY_HEADER = "X-Session-Affinity"
+MAX_SESSION_AFFINITY_CHARS = 256
 GUEST_REPO_DIR = "/work/repo"
 TOOL_NAMES: tuple[str, ...] = ("bash", "read_file", "write_file", "edit_file", "search", "finish")
 BOARD_TOOL_NAME = "read_board"
@@ -1738,6 +1743,58 @@ class ChatClient(Protocol):
     ) -> ChatCompletion: ...
 
 
+class SessionAffinityChatClient(ChatClient, Protocol):
+    """A chat client that can pin the calls of one episode to one upstream seat."""
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        budget: BudgetMeter | None = None,
+        session_affinity: str | None = None,
+    ) -> ChatCompletion: ...
+
+
+def supports_session_affinity(client: ChatClient) -> TypeGuard[SessionAffinityChatClient]:
+    """True only if ``client.complete`` names a ``session_affinity`` parameter.
+
+    A bare ``**kwargs`` does not count: such a wrapper may forward to a client
+    that rejects the argument.
+    """
+    try:
+        parameter = inspect.signature(client.complete).parameters.get("session_affinity")
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+
+
+def _clean_session_affinity(value: str) -> str:
+    """Strip outer blanks and reject anything unsafe as a header value."""
+    cleaned = value.strip(" \t")
+    if len(cleaned) > MAX_SESSION_AFFINITY_CHARS or not re.fullmatch(r"[ -~]+", cleaned):
+        raise ValueError(
+            f"session affinity must be 1 to {MAX_SESSION_AFFINITY_CHARS} printable ASCII characters"
+        )
+    return cleaned
+
+
+def session_affinity_key(scope: str, session_id: str) -> str:
+    """Return the stable affinity key of one episode.
+
+    Session ids come from a worker, so an id that is not header-safe is hashed
+    instead of failing the episode.
+    """
+    key = f"swarmlab:{scope}:{session_id}"
+    try:
+        return _clean_session_affinity(key)
+    except ValueError:
+        return f"swarmlab:sha256:{hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()}"
+
+
 def _resolve_completions_url(base_url: str) -> str:
     cleaned = _validate_http_url(base_url, "LLM base URL")
     if cleaned.endswith("/chat/completions"):
@@ -1869,6 +1926,8 @@ class OpenAICompatibleLLMClient:
         for name in headers:
             if name.strip().lower() in {"authorization", "proxy-authorization", "x-api-key"}:
                 raise ValueError("credential headers must be supplied via api_key/api_key_env")
+            if name.strip().lower() == SESSION_AFFINITY_HEADER.lower():
+                headers[name] = _clean_session_affinity(headers[name])
         self._extra_headers = headers
         self._is_openrouter = urllib.parse.urlsplit(self._url).hostname in {
             "openrouter.ai",
@@ -1961,7 +2020,10 @@ class OpenAICompatibleLLMClient:
         *,
         tools: Sequence[Mapping[str, object]] | None = None,
         budget: BudgetMeter | None = None,
+        session_affinity: str | None = None,
     ) -> ChatCompletion:
+        """Send one call. ``session_affinity`` overrides any configured affinity header."""
+        affinity = None if session_affinity is None else _clean_session_affinity(session_affinity)
         body = self._wire_body(messages, tools)
         reserved = self._reservation(body, len(messages))
         if budget is not None and not budget.reserve(reserved):
@@ -1970,7 +2032,7 @@ class OpenAICompatibleLLMClient:
                 f"remaining ${budget.remaining_usd:.6f}"
             )
         try:
-            completion = self._call(body, reserved)
+            completion = self._call(body, reserved, affinity)
         except LLMClientError as exc:
             if budget is not None:
                 if exc.billing == "not_billed":
@@ -1989,9 +2051,15 @@ class OpenAICompatibleLLMClient:
                 budget.settle(reserved, completion.usage.cost_usd)
         return completion
 
-    def _call(self, body: bytes, reserved: float) -> ChatCompletion:
+    def _call(
+        self, body: bytes, reserved: float, session_affinity: str | None = None
+    ) -> ChatCompletion:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         headers.update(self._extra_headers)
+        if session_affinity is not None:
+            configured = SESSION_AFFINITY_HEADER.lower()
+            headers = {k: v for k, v in headers.items() if k.strip().lower() != configured}
+            headers[SESSION_AFFINITY_HEADER] = session_affinity
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
@@ -5169,6 +5237,13 @@ class LiveMicroVMAgent:
             journal=self._journal,
         )
         hinter = _think_hinter(self._worker, session.session_id)
+        llm = self._llm
+        affinity = session_affinity_key(self._problem.problem_id, session.session_id)
+        complete = (
+            partial(llm.complete, session_affinity=affinity)
+            if supports_session_affinity(llm)
+            else llm.complete
+        )
         diff: DiffResult | None = None
         finished = False
         turns_without_edit = 0
@@ -5209,7 +5284,7 @@ class LiveMicroVMAgent:
                     hinter.start(turn + 1)
                 try:
                     try:
-                        completion = self._llm.complete(
+                        completion = complete(
                             request_messages(messages), tools=tools, budget=self._budget
                         )
                     finally:
