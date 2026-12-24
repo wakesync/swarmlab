@@ -124,6 +124,22 @@ def _verify_lean4_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) 
     verifier(lock_obj)
 
 
+def _verify_yukon_commit_golf_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) -> None:
+    _load_json_dict(lock_path, "lock file", root_bound=problems_root)
+    if (pack_dir / "problem.json").exists():
+        raise ValueError(
+            "pinned pack 'yukon-commit-golf' must not include a self-attesting sibling problem.json"
+        )
+    try:
+        mod = importlib.import_module("swarmlab.adapters.yukon_commit_golf")
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"yukon-commit-golf lock present at {lock_path}, but adapter module is missing"
+        ) from exc
+    verifier = cast(Callable[[Path, Path], None], mod.verify_yukon_commit_golf_pack)
+    verifier(pack_dir, lock_path)
+
+
 def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
     try:
         raw = lock_path.read_bytes()
@@ -178,6 +194,9 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "yukon-commit-golf": lambda pdir, lpath: _verify_yukon_commit_golf_pack(
+            pdir, lpath, problems_root=problems_root
+        ),
     }
 
 
@@ -187,6 +206,7 @@ PINNED_PACK_NAMES: tuple[str, ...] = (
     "flashprove",
     "lean4-proof-mini",
     "oss-ticket-pack-v1",
+    "yukon-commit-golf",
     *FP2_PACKS,
 )
 
