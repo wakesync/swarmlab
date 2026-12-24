@@ -101,12 +101,14 @@ from swarmlab.cluster.witness_admission import (
 )
 from swarmlab.contracts import (
     Attempt,
+    CanonicalizationError,
     EvidenceLevel,
     LedgerStore,
     MetricDirection,
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
+    canonical_sha256,
     sha256_text,
 )
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
@@ -2263,6 +2265,7 @@ class FleetRunner:
             return
         status = self.status()
         status["best_scope"] = self._best_scope()
+        status["problem_digest"] = self._problem_digest()
         # Siblings share ``path``, so each generation also keeps its own snapshot.
         own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
         try:
@@ -2274,6 +2277,21 @@ class FleetRunner:
                 self._replace_status(path, status)
         except LedgerUnavailableError as exc:
             logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+
+    def _problem_digest(self) -> str | None:
+        """SHA-256 hex digest of the active problem spec(s), or None if unavailable."""
+        tasks = self._config.tasks
+        if not tasks:
+            return None
+        try:
+            payload: object = (
+                tasks[0].problem.model_dump(mode="json")
+                if len(tasks) == 1
+                else [task.problem.model_dump(mode="json") for task in tasks]
+            )
+            return canonical_sha256(payload)
+        except (AttributeError, CanonicalizationError, TypeError, ValueError):
+            return None
 
     def _best_scope(self) -> str:
         """Bests compare only under one ledger, policy and baseline. Run ids differ per process."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,6 +24,7 @@ from swarmlab.contracts import (
     DEFAULT_HARNESS_POLICY,
     HarnessPolicy,
     ModelInfo,
+    canonical_sha256,
     save_harness_policy_atomic,
 )
 from swarmlab.harness.live_agent import (
@@ -1073,3 +1075,83 @@ def test_fleet_cli_escalation_model_and_runner_wiring(
     summary_off = runner_off.run()
     assert summary_off.submitted == 1
     assert esc_calls_off == []
+
+
+def test_fleet_status_json_emits_problem_digest(tmp_path: Path) -> None:
+    """FleetRunner.write_status() emits problem_digest in status.json for arm parity checks."""
+    problem = _make_problem()
+    expected = canonical_sha256(problem.model_dump(mode="json"))
+    task = FleetTask(
+        problem=problem, source=RepoSource.from_problem(problem), gate=PatchGuardGate()
+    )
+
+    def _make_runner(arm: str, tasks: tuple[FleetTask, ...]) -> tuple[FleetRunner, Path]:
+        status_path = tmp_path / arm / "status.json"
+        work = StubWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF)
+        wit = StubWorker("wit", "d-wit", problem.base_sha, verify_handler=_pass_verify)
+        pool = NodePool(
+            ("http://w1:18910", "http://w2:18910"),
+            client_factory=lambda url: cast(RemoteWorkerClient, work if "w1" in url else wit),
+        )
+        runner = FleetRunner(
+            FleetConfig(
+                worker_urls=("http://w1:18910", "http://w2:18910"),
+                tasks=tasks,
+                ledger_root=tmp_path / arm / "ledger",
+                llm_factory=lambda _i: PolicyAwareClient([]),
+                status_path=status_path,
+                episodes=1,
+                concurrency=1,
+                max_budget_usd=1.0,
+                require_worker_token=False,
+            ),
+            pool=pool,
+        )
+        return runner, status_path
+
+    # Single-problem parity across two A/B arms.
+    runner_a, path_a = _make_runner("arm_a", (task,))
+    runner_b, path_b = _make_runner("arm_b", (task,))
+    assert "problem_digest" not in runner_a.status()
+    runner_a.write_status()
+    runner_b.write_status()
+    status_a = json.loads(path_a.read_text(encoding="utf-8"))
+    status_b = json.loads(path_b.read_text(encoding="utf-8"))
+    assert status_a["problem_digest"] == expected
+    assert status_b["problem_digest"] == expected
+    assert len(status_a["problem_digest"]) == 64
+
+    # Per-generation snapshot also carries problem_digest.
+    own_a = json.loads(
+        (path_a.parent / f"{path_a.name}.runs" / f"{runner_a.generation}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert own_a["problem_digest"] == expected
+
+    # Mutating the active problem spec changes problem_digest.
+    altered_problem = problem.model_copy(update={"base_sha": "b" * 40})
+    altered_task = FleetTask(
+        problem=altered_problem,
+        source=RepoSource.from_problem(altered_problem),
+        gate=PatchGuardGate(),
+    )
+    runner_c, path_c = _make_runner("arm_c", (altered_task,))
+    runner_c.write_status()
+    status_c = json.loads(path_c.read_text(encoding="utf-8"))
+    assert status_c["problem_digest"] == canonical_sha256(altered_problem.model_dump(mode="json"))
+    assert status_c["problem_digest"] != expected
+
+    # Multi-task config emits deterministic list digest; unavailable tasks emit None.
+    runner_multi, path_multi = _make_runner("arm_multi", (task, altered_task))
+    runner_multi.write_status()
+    status_multi = json.loads(path_multi.read_text(encoding="utf-8"))
+    assert status_multi["problem_digest"] == canonical_sha256(
+        [problem.model_dump(mode="json"), altered_problem.model_dump(mode="json")]
+    )
+
+    runner_empty, path_empty = _make_runner("arm_empty", (task,))
+    object.__setattr__(runner_empty._config, "tasks", ())
+    runner_empty.write_status()
+    status_empty = json.loads(path_empty.read_text(encoding="utf-8"))
+    assert status_empty["problem_digest"] is None
