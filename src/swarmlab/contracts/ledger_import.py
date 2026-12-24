@@ -39,6 +39,7 @@ from swarmlab.contracts.ledger_db import (
     LedgerNotMigratedError,
     append_batch,
     has_schema,
+    load_stops,
     transaction,
 )
 from swarmlab.contracts.models import Attempt, ProblemSpec, VerificationReceipt
@@ -248,13 +249,30 @@ def _write_new(out: Path, name: str, body: bytes) -> None:
         handle.write(body)
 
 
-def export_ledger(root: Path, out: Path, *, skip_unsafe_niches: bool = False) -> list[str]:
+def stopped_attempts(root: Path) -> list[str]:
+    """Attempts whose quorum was deliberately stopped, in publication order."""
+    with transaction(root) as db:
+        return _stopped(db)
+
+
+def _stopped(db: sqlite3.Connection) -> list[str]:
+    stops = load_stops(db)
+    rows = db.execute("SELECT seq, attempt_id FROM batches ORDER BY seq").fetchall()
+    return [str(attempt_id) for seq, attempt_id in rows if seq in stops]
+
+
+def export_ledger(
+    root: Path, out: Path, *, skip_unsafe_niches: bool = False, drop_stops: bool = False
+) -> list[str]:
     """Write the one-file-per-record layout to ``out``, which must be new or empty.
 
     Niche archives keep their path relative to the ledger. A key that is unsafe or
     collides, such as the absolute path of an archive outside the ledger, raises
     ``ValueError`` before anything is written. ``skip_unsafe_niches`` leaves those
     archives out instead and returns their keys.
+
+    The file layout cannot hold a stop record, so a reader of the export would let a
+    stopped patch be measured again. That raises too, unless ``drop_stops`` accepts it.
     """
     if out.is_symlink():
         raise ValueError(f"export directory must not be a symlink: {out}")
@@ -264,6 +282,12 @@ def export_ledger(root: Path, out: Path, *, skip_unsafe_niches: bool = False) ->
         records = db.execute("SELECT kind, id, body FROM records").fetchall()
         batches = db.execute("SELECT problem_id, receipt_ids FROM batches ORDER BY seq").fetchall()
         rows = db.execute("SELECT name, body FROM niches ORDER BY name").fetchall()
+        stopped = _stopped(db)
+    if stopped and not drop_stops:
+        raise ValueError(
+            f"cannot export {len(stopped)} stopped quorums: the file layout would let those "
+            "patches be measured again (accept with --drop-stops)"
+        )
     niches = {str(name): bytes(body) for name, body in rows}
     skipped: list[str] = []
     for name in niches:
@@ -316,7 +340,8 @@ def file_view(root: Path) -> Generator[Path]:
         view = Path(tmp) / "ledger"
         try:
             # File readers never open niche archives, so one outside the ledger is no error.
-            export_ledger(root, view, skip_unsafe_niches=True)
+            # They also never decide whether a patch may be measured again.
+            export_ledger(root, view, skip_unsafe_niches=True, drop_stops=True)
         except LedgerNotMigratedError:
             view = root
         yield view

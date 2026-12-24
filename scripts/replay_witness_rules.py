@@ -1,12 +1,21 @@
-"""Replay recorded Witness history under the old and new stopping rules. Read-only.
+"""Replay recorded Witness history under the stopping rules. Read-only.
 
     uv run python -B scripts/replay_witness_rules.py RUN_DIR... --allowance 0.005
 
-Each RUN_DIR holds `ledger/ledger.sqlite3` and `telemetry.sqlite`. The old rule is a
-zero-margin screen, then one verify, then the rest of the quorum if that verify wins.
-Rows that ran under an earlier, looser rule are cut to it first, so its savings are
-not counted. Policy and baseline come from the stored niche archive.
-History is replayed as it happened: once a rule loses a promotion, later rows are only
+Each RUN_DIR holds `ledger/ledger.sqlite3` and `telemetry.sqlite`. Costs are the recorded
+primary VM seconds. Hostile replays are not in them, so receipts that imply one are counted
+as `unmeasured_hostile_receipts` and the true pin time is higher.
+
+A rule is judged against the references of its own stage: the screen event for a screen and
+the receipt time for a replicate. A commit is only known to lie between its last receipt and
+the next verdict event. Where that leaves more than one possible reference, every one is
+tried and the result is a `[low, high]` range. A win counts as lost if any of them loses it.
+
+The baseline is a zero-margin screen, then a quorum only if the first replicate wins. Work
+that looser rules let through is reported under `baseline_exclusions`, with its wins, and
+is not a saving.
+The niche archive is rebuilt from the inserts it recorded, and is assumed to be on for
+every row. History is replayed as it happened: once a rule loses a promotion, later rows are only
 indicative, because the frontier would have moved differently.
 """
 
@@ -15,40 +24,70 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import sqlite3
 import statistics
 import sys
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
 from swarmlab.contracts import EvidenceLevel
+from swarmlab.contracts.ledger_db import load_stops
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
+from swarmlab.harness.live_agent import normalized_patch
 
 Json = dict[str, Any]
+Bar = tuple[float | None, bool]
+Span = tuple[float, float]
+UNKNOWN: Span = (-math.inf, math.inf)
+
+
+@dataclass(frozen=True)
+class State:
+    """The ledger after one commit, which happened somewhere in ``when``."""
+
+    when: Span
+    score: float | None
+    archive: NicheArchive
+    seen: frozenset[str]
+
+    def niche(self, patch: str) -> list[Bar]:
+        target = niche_reference(self.archive, patch)
+        return [] if target is None else [(target.reference, target.allow_equal)]
+
+    def bars(self, patch: str) -> list[Bar]:
+        return [*([] if patch in self.seen else [(self.score, False)]), *self.niche(patch)]
 
 
 @dataclass
 class Batch:
-    """One published quorum, with the state it was judged against."""
+    """One recorded verification, with every state it may have been judged against."""
 
     attempt_id: str
-    values: list[float]
     seconds: list[float]
-    promoted: bool
-    niche_insert: bool
-    old_stop: int
-    stop_after: int
+    values: list[float]
+    promoted: bool = False
+    niche_insert: bool = False
+    # Replicates the plain rules would have run. Looser rules may have recorded more.
+    base: int = 0
+    # Replicates run if the quorum stop had been on, fewest and most.
+    stop: tuple[int, int] = (0, 0)
     screen: float | None = None
-    screen_reference: float | None = None
-    niche: tuple[float | None, bool] | None = None
+    screen_bars: list[list[Bar]] = field(default_factory=list[list[Bar]])
+
+    @property
+    def won(self) -> bool:
+        return self.promoted or self.niche_insert
+
+    def cost(self, replicates: int) -> float:
+        return sum(self.seconds[:replicates])
 
 
 @dataclass
@@ -57,62 +96,91 @@ class Hill:
     policy: relay.Policy
     minimize: bool
     batches: list[Batch] = field(default_factory=list[Batch])
-    mismatches: int = 0
-    attempts: int = 0
-    exact_repeats: int = 0
-    normalized_repeats: int = 0
-
-
-def normalized(patch: str) -> str:
-    """Drop index lines, hunk positions, context and whitespace."""
-    out: list[str] = []
-    for line in patch.splitlines():
-        if line.startswith(("diff ", "+++", "---")):
-            out.append(line)
-        elif line[:1] in ("+", "-") and line[1:].strip():
-            out.append(line[0] + re.sub(r"\s+", " ", line[1:]).strip())
-    return "\n".join(out)
+    counts: Counter[str] = field(default_factory=Counter[str])
+    noise: list[float] = field(default_factory=list[float])
 
 
 def _open(path: Path) -> closing[sqlite3.Connection]:
     return closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
 
 
-def _screens(path: Path) -> dict[str, Json]:
-    found: dict[str, Json] = {}
+def _events(path: Path) -> tuple[dict[str, tuple[Span, Json]], dict[str, float]]:
+    """Measured screens and verdict times by attempt."""
+    screens: dict[str, tuple[Span, Json]] = {}
+    verdicts: dict[str, float] = {}
     with _open(path) as db:
-        for (raw,) in db.execute("SELECT event_json FROM events WHERE kind='metric.sample'"):
-            payload: Json = json.loads(raw)["payload"]
+        for (raw,) in db.execute(
+            "SELECT event_json FROM events WHERE kind IN ('metric.sample', 'oracle.verdict')"
+        ):
+            event: Json = json.loads(raw)
+            payload: Json = event["payload"]
+            seconds = event["ts_ms"] / 1000 if "ts_ms" in event else None
             if payload.get("event") == "witness.screen" and payload.get("metric") is not None:
-                found[payload["attempt_id"]] = payload
-    return found
+                when = UNKNOWN if seconds is None else (seconds, seconds)
+                screens[payload["attempt_id"]] = (when, payload)
+            elif payload.get("event") == "oracle.verdict" and seconds is not None:
+                verdicts[payload["attempt_id"]] = seconds
+    return screens, verdicts
 
 
-def _stops(
+def _possible(states: Sequence[State], when: Span) -> Sequence[State]:
+    """States that may have been current at some time in ``when``."""
+    first = max(i for i, s in enumerate(states) if i == 0 or s.when[1] <= when[0])
+    last = max(i for i, s in enumerate(states) if i == 0 or s.when[0] <= when[1])
+    return states[first : max(first, last) + 1]
+
+
+def _quorum_starts(
     candidate: relay.SeedCandidate,
-    values: list[float],
-    bars: list[tuple[float | None, bool]],
+    first: float,
+    states: Sequence[State],
+    policy: relay.Policy,
+    minimize: bool,
+) -> list[bool]:
+    """Whether the first replicate earns the rest of the quorum, per possible state."""
+    single = relay.Policy(policy.min_delta, policy.noise_floor_ratio)
+    return [
+        candidate.patch_diff not in state.seen
+        and any(
+            relay.quorum_reachable(
+                candidate, [first], reference, single, minimize=minimize, allow_equal=allow_equal
+            )
+            for reference, allow_equal in state.bars(candidate.patch_diff)
+        )
+        for state in states
+    ]
+
+
+def _stop_range(
+    candidate: relay.SeedCandidate,
+    batch: Batch,
+    times: Sequence[Span],
+    states: Sequence[State],
     policy: relay.Policy,
     minimize: bool,
 ) -> tuple[int, int]:
-    """Replicates run under the old rule, then with the futility stop."""
-
-    def reachable(k: int, rule: relay.Policy) -> bool:
-        return any(
-            relay.quorum_reachable(
-                candidate, values[:k], bar, rule, minimize=minimize, allow_equal=allow_equal
+    total = len(batch.seconds)
+    fewest = total
+    for k in range(2, min(len(batch.values) + 1, total, policy.quorum)):
+        lost = [
+            relay.quorum_lost(
+                candidate,
+                batch.values[:k],
+                state.bars(candidate.patch_diff),
+                policy,
+                minimize=minimize,
             )
-            for bar, allow_equal in bars
-        )
-
-    if not reachable(1, relay.Policy(policy.min_delta, policy.noise_floor_ratio)):
-        return 1, 1
-    full = len(values)
-    return full, next((k for k in range(2, full) if not reachable(k, policy)), full)
+            for state in _possible(states, times[k - 1])
+        ]
+        if any(lost):
+            fewest = min(fewest, k)
+        if all(lost):
+            return fewest, k
+    return fewest, total
 
 
 def load(run: Path) -> Hill:
-    screens = _screens(run / "telemetry.sqlite")
+    screens, verdicts = _events(run / "telemetry.sqlite")
     with _open(run / "ledger" / "ledger.sqlite3") as db:
         stored = db.execute("SELECT body FROM niches").fetchall()
         if len(stored) != 1:
@@ -123,9 +191,10 @@ def load(run: Path) -> Hill:
             "SELECT kind, id, body FROM records WHERE kind IN ('attempts', 'receipts')"
         ):
             records[kind][key] = json.loads(body)
-        rows = db.execute("SELECT attempt_id, receipt_ids, decision FROM batches ORDER BY seq")
-        batches: list[tuple[str, list[str], Json]] = [
-            (aid, json.loads(ids), json.loads(decision)) for aid, ids, decision in rows
+        stops = load_stops(db)
+        rows = db.execute("SELECT seq, attempt_id, receipt_ids, decision FROM batches ORDER BY seq")
+        published: list[tuple[int, str, list[str], Json]] = [
+            (seq, aid, json.loads(ids), json.loads(decision)) for seq, aid, ids, decision in rows
         ]
     final = NicheArchive.from_dict(envelope["archive"])
     archive = NicheArchive(final.direction, final.baseline_metric, final.config)
@@ -134,25 +203,72 @@ def load(run: Path) -> Hill:
         final.config.min_delta, final.config.noise_floor_ratio, envelope["min_replicates"]
     )
     minimize = final.direction == "minimize"
-    hill = Hill(run.name, policy, minimize, attempts=len(records["attempts"]))
+    hill = Hill(run.name, policy, minimize)
     patches = [a["patch_diff"] for a in records["attempts"].values()]
-    hill.exact_repeats = len(patches) - len(set(patches))
-    hill.normalized_repeats = len(patches) - len({normalized(p) for p in patches})
-    best = final.baseline_metric
-    seen: set[str] = set()
-    for aid, ids, decision in batches:
-        samples = [records["receipts"][rid] for rid in ids]
-        patch: str = records["attempts"][aid]["patch_diff"]
-        if not all(
-            r["verdict"] == "pass"
-            and r["security_acceptance"]
-            and int(r["evidence_level"]) >= floor
-            and r["metric_value"] is not None
-            and r["environment_digest"] == samples[0]["environment_digest"]
-            for r in samples
-        ):
+    hill.counts.update(
+        attempts=len(patches),
+        exact_repeats=len(patches) - len(set(patches)),
+        normalized_repeats=len(patches) - len({normalized_patch(p) for p in patches}),
+        # An escalated screen without a batch was cancelled or failed. Its cost is unknown.
+        escalated_without_batch=len(
+            {aid for aid, (_, p) in screens.items() if p.get("escalated")}
+            - {aid for _, aid, _, _ in published}
+        ),
+    )
+    latest = [math.inf] * (len(published) + 1)
+    for i in range(len(published) - 1, -1, -1):
+        latest[i] = min(latest[i + 1], verdicts.get(published[i][1], math.inf))
+    states = [State((-math.inf, -math.inf), final.baseline_metric, archive, frozenset())]
+    clock = -math.inf
+    for i, (seq, aid, ids, decision) in enumerate(published):
+        if not ids:
+            hill.counts["empty_batches"] += 1
             continue
-        values = [float(r["metric_value"]) for r in samples]
+        samples = [records["receipts"][rid] for rid in ids]
+        ends = [datetime.fromisoformat(r["verified_at"]).timestamp() for r in samples]
+        clock = max(clock, *ends)
+        committed = (clock, max(clock, latest[i]))
+        # A repeated receipt keeps the time of its first observation.
+        times = [
+            (end, committed[1] if ids.count(rid) > 1 else end)
+            for rid, end in zip(ids, ends, strict=True)
+        ]
+        hill.counts["unmeasured_hostile_receipts"] += sum(
+            int(r["evidence_level"]) >= EvidenceLevel.VERIFIED_ORACLE for r in samples
+        )
+        patch: str = records["attempts"][aid]["patch_diff"]
+        values: list[float] = []
+        for r in samples:
+            if not (
+                r["verdict"] == "pass"
+                and r["security_acceptance"]
+                and int(r["evidence_level"]) >= floor
+                and r["metric_value"] is not None
+                and r["environment_digest"] == samples[0]["environment_digest"]
+            ):
+                break
+            values.append(float(r["metric_value"]))
+        batch = Batch(aid, [float(r["duration_seconds"]) for r in samples], values)
+        batch.base = len(samples)
+        batch.stop = (len(samples), len(samples))
+        hill.batches.append(batch)
+        if aid in screens:
+            when, payload = screens[aid]
+            batch.screen = float(payload["metric"])
+            reference: float | None = payload["reference"]
+            for state in _possible(states, when):
+                niche = state.niche(patch)
+                if niche and payload.get("niche_reference") is not None:
+                    allow_equal = payload.get("niche_allow_equal", niche[0][1])
+                    niche = [(payload["niche_reference"], allow_equal)]
+                batch.screen_bars.append([(reference, False), *niche])
+            if values and reference:
+                hill.noise.append((values[0] - batch.screen) / abs(reference))
+            elif values:
+                hill.counts["noise_pairs_without_reference"] += 1
+        if not values:
+            continue
+        # A failed replicate ends the quorum, but the ones before it could still stop it.
         candidate = relay.SeedCandidate(
             aid,
             envelope["problem_id"],
@@ -164,49 +280,58 @@ def load(run: Path) -> Hill:
             min(int(r["evidence_level"]) for r in samples),
             len(values),
         )
-        target = niche_reference(archive, patch)
-        bars: list[tuple[float | None, bool]] = [] if patch in seen else [(best, False)]
-        if target is not None:
-            bars.append((target.reference, target.allow_equal))
-        old_stop, stop = _stops(candidate, values, bars, policy, minimize)
-        promoted = patch not in seen and policy.accepts(candidate, best, minimize)
-        if "promoted" in decision and decision["promoted"] != promoted:
-            hill.mismatches += 1
-        inserted = False
-        if len(values) >= policy.quorum:
-            seen.add(patch)
+        now = states[-1]
+        measured = len(values) == len(samples)
+        starts = _quorum_starts(candidate, values[0], _possible(states, times[0]), policy, minimize)
+        fewest, most = _stop_range(candidate, batch, times, states, policy, minimize)
+        if not any(starts):
+            batch.base = fewest = most = 1
+        elif not all(starts):
+            # In some orders there was no quorum to stop, so nothing is certainly saved.
+            hill.counts["ambiguous_quorum_starts"] += len(samples) > 1
+            most = len(samples)
+        batch.stop = (fewest, most)
+        batch.promoted = (
+            measured and patch not in now.seen and policy.accepts(candidate, now.score, minimize)
+        )
+        if "promoted" in decision and decision["promoted"] != batch.promoted:
+            hill.counts["replay_mismatches"] += 1
+        if measured and seq in stops:
+            stop: Json = json.loads(stops[seq])
+            if stop["policy"] != asdict(policy) or stop["evidence_floor"] != floor:
+                hill.counts["stops_under_other_rules"] += 1
+                continue
+            hill.counts["recorded_stops"] += 1
+            hill.counts["recorded_replicates_saved"] += policy.quorum - len(values)
+        elif not measured or len(values) < policy.quorum:
+            continue
+        # The archive names every attempt it ever accepted. Some runs had it turned off, so
+        # inserting everything that qualifies would invent niches that never existed.
+        if len(values) >= policy.quorum and aid in final.seen_attempt_ids:
             descriptor = describe_unified_diff(patch, axis=final.config.axis)
-            if target is not None:
-                archive, result = archive.insert(
-                    NicheEntry(
-                        attempt_id=aid,
-                        niche_key=descriptor.niche_key,
-                        metric=candidate.metric,
-                        parent_attempt_id=None,
-                        descriptor=descriptor,
-                        step_added=len(archive.seen_attempt_ids) + 1,
-                    )
+            archive, result = archive.insert(
+                NicheEntry(
+                    attempt_id=aid,
+                    niche_key=descriptor.niche_key,
+                    metric=candidate.metric,
+                    parent_attempt_id=None,
+                    descriptor=descriptor,
+                    step_added=len(archive.seen_attempt_ids) + 1,
                 )
-                inserted = result.accepted
-        seconds = [float(r["duration_seconds"]) for r in samples]
-        batch = Batch(aid, values, seconds, promoted, inserted, old_stop, stop)
-        screen = screens.get(aid)
-        if screen is not None:
-            batch.screen = float(screen["metric"])
-            batch.screen_reference = screen["reference"]
-            batch.niche = (target.reference, target.allow_equal) if target is not None else None
-        hill.batches.append(batch)
-        if promoted:
-            best = candidate.metric
+            )
+            batch.niche_insert = result.accepted
+        score = candidate.metric if batch.promoted else now.score
+        states.append(State(committed, score, archive, now.seen | {patch}))
+    if {e.attempt_id for e in archive.entries.values()} != {
+        e.attempt_id for e in final.entries.values()
+    }:
+        hill.counts["niche_archive_mismatch"] += 1
     return hill
 
 
-def escalates(hill: Hill, batch: Batch, allowance: float | None) -> bool:
-    """Whether the screen earns a full verify, on the frontier or in its niche."""
-    if batch.screen is None:
-        return True
-    targets = [(batch.screen_reference, False), *([batch.niche] if batch.niche else [])]
-    for reference, allow_equal in targets:
+def _escalates(hill: Hill, batch: Batch, bars: Sequence[Bar], allowance: float | None) -> bool:
+    assert batch.screen is not None
+    for reference, allow_equal in bars:
         if reference is None:
             return True
         threshold = relay.screen_threshold(
@@ -221,47 +346,95 @@ def escalates(hill: Hill, batch: Batch, allowance: float | None) -> bool:
 
 
 def report(hill: Hill, allowances: Sequence[float]) -> Json:
-    def ids(rows: Sequence[Batch], won: Callable[[Batch], bool]) -> list[str]:
-        # A win the old rule would itself have cut short is not lost by the new one.
-        return [b.attempt_id for b in rows if won(b) and b.old_stop == len(b.values)]
+    def wins(rows: Sequence[Batch]) -> Json:
+        return {
+            "promotions": [b.attempt_id for b in rows if b.promoted],
+            "niche_inserts": [b.attempt_id for b in rows if b.niche_insert],
+        }
 
     screened = [b for b in hill.batches if b.screen is not None]
-    noise = [math.log(b.values[0] / b.screen) for b in screened if b.screen]
-    # Rows an earlier, looser margin let through are already saved today.
-    current = [b for b in hill.batches if escalates(hill, b, None)]
-    stopped = [b for b in current if b.stop_after < b.old_stop]
+    # Whether the plain screen lets each row through, per possible niche state.
+    plain = {
+        id(b): [_escalates(hill, b, bars, None) for bars in b.screen_bars] or [True]
+        for b in hill.batches
+    }
+    excluded = [b for b in hill.batches if not any(plain[id(b)])]
+    kept = [b for b in hill.batches if any(plain[id(b)])]
+    total = sum(sum(b.seconds) for b in hill.batches)
+    unearned = [b for b in kept if b.base < len(b.seconds)]
     out: Json = {
         "hill": hill.name,
         "batches": len(hill.batches),
+        "measured": sum(bool(b.values) for b in hill.batches),
         "full_quorums": sum(len(b.values) >= hill.policy.quorum for b in hill.batches),
         "promotions": sum(b.promoted for b in hill.batches),
         "niche_inserts": sum(b.niche_insert for b in hill.batches),
-        "replay_mismatches": hill.mismatches,
-        "attempts": hill.attempts,
-        "exact_repeats": hill.exact_repeats,
-        "normalized_repeats": hill.normalized_repeats,
         "screened_and_verified": len(screened),
-        "screen_vs_first_verify_sd": statistics.stdev(noise) if len(noise) > 1 else None,
-        "old_rule_verify_pin_s": round(sum(sum(b.seconds[: b.old_stop]) for b in current)),
+        "screened_promotions": sum(b.promoted for b in screened),
+        **{
+            key: hill.counts[key]
+            for key in (
+                "attempts",
+                "exact_repeats",
+                "normalized_repeats",
+                "replay_mismatches",
+                "niche_archive_mismatch",
+                "empty_batches",
+                "escalated_without_batch",
+                "ambiguous_quorum_starts",
+                "unmeasured_hostile_receipts",
+                "noise_pairs_without_reference",
+                "recorded_stops",
+                "recorded_replicates_saved",
+                "stops_under_other_rules",
+            )
+        },
+        "screen_to_verify_sd_over_reference": (
+            statistics.stdev(hill.noise) if len(hill.noise) > 1 else None
+        ),
+        "verify_vm_s": round(total),
+        "baseline_exclusions": {
+            "batches": len(excluded),
+            "vm_s": round(sum(sum(b.seconds) for b in excluded)),
+            **wins(excluded),
+            # Quorums whose first replicate does not earn the rest under this policy.
+            "unearned_replicates": sum(len(b.seconds) - b.base for b in unearned),
+            "unearned_vm_s": round(sum(sum(b.seconds) - b.cost(b.base) for b in unearned)),
+            "unearned_wins": wins(unearned),
+        },
+        "baseline_vm_s": round(sum(b.cost(b.base) for b in kept)),
         "futility": {
-            "replicates_saved": sum(b.old_stop - b.stop_after for b in stopped),
-            "pin_s_saved": round(sum(sum(b.seconds[b.stop_after : b.old_stop]) for b in stopped)),
-            "lost_promotions": ids(stopped, lambda b: b.promoted),
-            "lost_niche_inserts": ids(stopped, lambda b: b.niche_insert),
+            "replicates_saved": [
+                sum(b.base - b.stop[1] for b in kept),
+                sum(b.base - b.stop[0] for b in kept),
+            ],
+            "vm_s_saved": [
+                round(sum(b.cost(b.base) - b.cost(b.stop[1]) for b in kept)),
+                round(sum(b.cost(b.base) - b.cost(b.stop[0]) for b in kept)),
+            ],
+            "lost": wins([b for b in kept if b.stop[0] < b.base]),
         },
         "screen": [],
     }
     for allowance in allowances:
-        cut = [b for b in current if not escalates(hill, b, allowance)]
+        cut: list[tuple[Batch, bool]] = []
+        for b in screened:
+            missed = [
+                passes and not _escalates(hill, b, bars, allowance)
+                for passes, bars in zip(plain[id(b)], b.screen_bars, strict=True)
+            ]
+            if any(missed):
+                cut.append((b, all(missed)))
         out["screen"].append(
             {
                 "allowance": allowance,
-                "verifies_avoided": len(cut),
+                "verifies_avoided": [sum(certain for _, certain in cut), len(cut)],
                 # Counted after the futility stop, so the two savings add up.
-                "pin_s_saved": round(sum(sum(b.seconds[: b.stop_after]) for b in cut)),
-                "screened_promotions": sum(b.promoted for b in screened),
-                "lost_promotions": ids(cut, lambda b: b.promoted),
-                "lost_niche_inserts": ids(cut, lambda b: b.niche_insert),
+                "vm_s_saved": [
+                    round(sum(b.cost(b.stop[0]) for b, certain in cut if certain)),
+                    round(sum(b.cost(b.stop[1]) for b, _ in cut)),
+                ],
+                "lost": wins([b for b, _ in cut]),
             }
         )
     return out
@@ -276,7 +449,15 @@ def main() -> None:
     print(json.dumps(reports, indent=1))
     totals: Counter[str] = Counter()
     for item in reports:
-        for key in ("batches", "full_quorums", "promotions", "screened_and_verified"):
+        for key in (
+            "batches",
+            "full_quorums",
+            "promotions",
+            "screened_and_verified",
+            "screened_promotions",
+            "verify_vm_s",
+            "baseline_vm_s",
+        ):
             totals[key] += item[key]
     print("sample: " + ", ".join(f"{n} {key}" for key, n in totals.items()))
 

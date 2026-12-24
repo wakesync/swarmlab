@@ -1210,7 +1210,7 @@ class FleetConfig:
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
     witness_admission_group: str | None = None
     witness_screen: WitnessScreenPolicy | None = None
-    witness_futility_stop: bool = True
+    witness_futility_stop: bool = False
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
     niche_archive: bool = False
@@ -2608,7 +2608,7 @@ class FleetRunner:
                         active.phase = RolloutPhase.RECORDED
                         active.last_line = f"verdict={payload.get('verdict')}"
                 extra: dict[str, object] = {}
-                if kind in ("oracle.started", "oracle.verdict", "witness.screen"):
+                if kind in ("oracle.started", "oracle.verdict", "witness.screen", "witness.saved"):
                     # Witness placement is recorded separately from research placement.
                     extra["witness_node_id"] = (
                         witness.node_id if witness is not None else node.node_id
@@ -4212,19 +4212,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--witness-screen-audit-fraction",
         type=float,
         default=0.0,
-        help="Share of would-be noise-allowance rejections verified anyway to estimate missed wins (default: 0.0).",
+        help="Share of patches rejected only by the noise allowance to verify anyway, to estimate missed wins (default: 0.0).",
     )
     parser.add_argument(
         "--witness-screen-audit-seed",
         type=int,
         default=0,
-        help="Seed for the reproducible audit draw (default: 0).",
+        help="Change to draw a new audit sample. The draw is also keyed by a secret in the ledger (default: 0).",
     )
     parser.add_argument(
         "--witness-futility-stop",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Stop a Witness quorum once no remaining replicate could make it promotable (default: on).",
+        default=False,
+        help="Stop a Witness quorum once no remaining replicate could make it promotable. Upgrade every process on the ledger first: older code refuses it after the first stop (default: off).",
     )
     parser.add_argument(
         "--referee-enabled",
@@ -4799,7 +4799,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
         witness_screen=witness_screen,
-        witness_futility_stop=bool(getattr(args, "witness_futility_stop", True)),
+        witness_futility_stop=bool(getattr(args, "witness_futility_stop", False)),
         referee_hook_factory=referee_hook_factory,
         niche_archive=bool(getattr(args, "niche_archive", False)),
         niche_axis=cast(NicheAxis, getattr(args, "niche_axis", "path")),

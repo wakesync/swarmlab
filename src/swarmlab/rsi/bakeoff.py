@@ -61,6 +61,8 @@ RESERVED = [
     "--board-scope",
     "--harness-profile",
     "--allow-same-node-witness",
+    "--witness-futility-stop",
+    "--no-witness-futility-stop",
 ]
 
 

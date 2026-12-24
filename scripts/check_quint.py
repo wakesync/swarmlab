@@ -34,8 +34,16 @@ FIXED = {
             "inv_cumulative_base",
             "inv_ledger_monotone",
             "inv_frontier_monotone",
+            "inv_stop_is_final",
         ),
-        ("promoted", "rejectedQuorum", "notesRead"),
+        (
+            "promoted",
+            "rejectedQuorum",
+            "notesRead",
+            "stopRecorded",
+            "redrawRefused",
+            "interruptedRetryWon",
+        ),
     ),
     GW: (
         ("inv_pin", "inv_fence", "inv_once", "inv_bound", "inv_stop"),
@@ -184,6 +192,7 @@ CONTROLS = (
     ("relay_lineage", "buggyBaseStep", 35, "inv_cumulative_base"),
     ("relay_lineage", "buggyLedgerStep", 35, "inv_ledger_monotone"),
     ("relay_lineage", "buggyFrontierStep", 35, "inv_frontier_monotone"),
+    ("relay_lineage", "buggyRedrawStep", 35, "inv_stop_is_final"),
     *(
         (GW, op, 35, inv)
         for op, inv in zip(

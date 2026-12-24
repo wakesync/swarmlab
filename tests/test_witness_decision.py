@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import runpy
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -18,15 +21,18 @@ from hypothesis import strategies as st
 from swarmlab.cluster.fleet_dvr import FLEET_EVENT_KINDS, project_fleet_payload
 from swarmlab.cluster.fleet_runner import build_parser, config_from_args, niche_reference
 from swarmlab.cluster.live_gate import PatchGuardGate
-from swarmlab.contracts import EvidenceLevel, MetricDirection, ProblemSpec
+from swarmlab.contracts import EvidenceLevel, LedgerStore, MetricDirection, ProblemSpec
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheConfig, NicheEntry, describe_unified_diff
+from swarmlab.harness import live_agent as live
 from swarmlab.harness.live_agent import (
     AgentLimits,
     LiveMicroVMAgent,
     LiveRunOutcome,
     NicheReference,
+    RemoteVerifyResult,
     WitnessScreenPolicy,
+    audit_cohort,
     guarded_frontier,
     sha256_utf8,
 )
@@ -199,6 +205,7 @@ def _run(
     niche: Callable[[str], NicheReference | None] | None = None,
     before_replicate: Callable[[int], None] | None = None,
     futility_stop: bool = True,
+    repeat_run_at: int | None = None,
 ) -> tuple[LiveRunOutcome, Events, int]:
     problem = problem or _make_problem()
     events: Events = []
@@ -213,13 +220,25 @@ def _run(
             before_replicate(calls)
         return 0, json.dumps({"score": scores[calls - 1]}), False, True
 
+    class Witness(StubWorker):
+        """Optionally answers one call with the run ID of the call before it."""
+
+        last: RemoteVerifyResult | None = None
+
+        def verify(self, *args: Any, **kwargs: Any) -> RemoteVerifyResult:
+            result = super().verify(*args, **kwargs)
+            if calls == repeat_run_at and self.last is not None:
+                result = replace(result, runner=replace(result.runner, run_id=self.last.run_id))
+            self.last = result
+            return result
+
     agent = LiveMicroVMAgent(
         problem=problem,
         llm=ScriptedChatClient([_tool_turn("finish", {"summary": "done"})]),
         worker=StubWorker(  # type: ignore[arg-type]
             "work-1", "daemon-work", problem.base_sha, _sample_patch("app.py", patch)
         ),
-        witness=StubWorker(  # type: ignore[arg-type]
+        witness=Witness(  # type: ignore[arg-type]
             "witness-1", "daemon-witness", problem.base_sha, verify_handler=verify
         ),
         gate=PatchGuardGate(),
@@ -292,6 +311,58 @@ def test_reference_moving_mid_quorum_stops_and_blocks_a_redraw(tmp_path: Path) -
     assert _sample_patch("app.py", "2") in seen
     again, _, calls = _run(ledger, [0.1, 0.1, 0.1])
     assert calls == 1 and not again.promoted
+
+
+@pytest.mark.parametrize("futility_stop", [False, True])
+def test_an_interrupted_quorum_can_be_retried(tmp_path: Path, futility_stop: bool) -> None:
+    # The witness repeats a run ID, which ends the quorum without deciding anything.
+    policy = relay.Policy(noise_floor_ratio=0.01, quorum=5)
+    scores = [0.9, 1.1, 0.9, 1.1, 1.1] if futility_stop else [0.9, 1.1, 1.1, 1.1, 1.1]
+    at = 3 if futility_stop else 5
+    out, events, calls = _run(
+        tmp_path, scores, policy=policy, futility_stop=futility_stop, repeat_run_at=at
+    )
+    assert (calls, out.replicates, out.promoted) == (at, at - 1, False)
+    assert not _payloads(events, "witness.saved")
+    again, _, calls = _run(tmp_path, [0.8] * 5, policy=policy, futility_stop=futility_stop)
+    assert calls == 5 and again.promoted
+
+
+def test_an_interrupted_niche_quorum_can_still_enter_its_niche(tmp_path: Path) -> None:
+    policy = relay.Policy(noise_floor_ratio=0.01, quorum=4)
+    assert _run(tmp_path, [0.5] * 4, patch="9", policy=policy)[0].promoted
+
+    def niche(_patch: str) -> NicheReference:
+        return NicheReference(0.95, "app.py")
+
+    out, _, calls = _run(tmp_path, [0.9] * 4, policy=policy, niche=niche, repeat_run_at=3)
+    assert (calls, out.replicates) == (3, 2)
+    again, _, calls = _run(tmp_path, [0.9] * 4, policy=policy, niche=niche)
+    assert (calls, again.replicates) == (4, 4)
+
+
+def test_a_floor_above_one_never_stops() -> None:
+    policy = relay.Policy(noise_floor_ratio=2.0, quorum=4)
+    bars = [(1.0, False)]
+    assert not relay.quorum_lost(_candidate(), [5.0, 5.0, 5.0], bars, policy, minimize=True)
+    capped = replace(policy, noise_floor_ratio=1.0)
+    assert relay.quorum_lost(_candidate(), [5.0, 5.0, 5.0], bars, capped, minimize=True)
+
+
+@pytest.mark.parametrize("equal", [False, True])
+def test_reachability_rejects_untrusted_or_non_finite_input(equal: bool) -> None:
+    policy = relay.Policy(quorum=3)
+
+    def reachable(candidate: relay.SeedCandidate, values: list[float]) -> bool:
+        return relay.quorum_reachable(
+            candidate, values, 1.0, policy, minimize=True, allow_equal=equal
+        )
+
+    good = _candidate()
+    assert reachable(good, [0.5, 0.5])
+    assert not reachable(replace(good, passed=False), [0.5, 0.5])
+    assert not reachable(replace(good, security_accepted=False), [0.5, 0.5])
+    assert not reachable(good, [float("-inf"), 0.5])
 
 
 def test_open_niche_keeps_a_lost_frontier_quorum_running(tmp_path: Path) -> None:
@@ -377,13 +448,64 @@ def test_audits_verify_rejections_and_are_reproducible(tmp_path: Path) -> None:
     assert calls == 0 and out.screen_rejected
     assert _payloads(events, "witness.screen")[0]["audit"] is False
 
-    ids = [f"attempt-{i}" for i in range(4000)]
+    ids = [f"cohort-{i}" for i in range(4000)]
     tenth = _screen(noise_allowance_ratio=0.0, audit_fraction=0.1, audit_seed=7)
-    drawn = [i for i in ids if tenth.audits(i)]
-    assert drawn == [i for i in ids if tenth.audits(i)]
+    drawn = [i for i in ids if tenth.audits(b"k", i)]
     assert 300 < len(drawn) < 500
-    assert drawn != [i for i in ids if replace(tenth, audit_seed=8).audits(i)]
-    assert not any(replace(tenth, audit_fraction=0.0).audits(i) for i in ids)
+    assert drawn != [i for i in ids if replace(tenth, audit_seed=8).audits(b"k", i)]
+    # Without the ledger's key the draw cannot be computed.
+    assert drawn != [i for i in ids if tenth.audits(b"other", i)]
+    assert not any(replace(tenth, audit_fraction=0.0).audits(b"k", i) for i in ids)
+
+
+def test_resubmitting_a_patch_never_redraws_its_audit(tmp_path: Path) -> None:
+    policy = _screen(noise_allowance_ratio=0.0, audit_fraction=0.5)
+    draws: set[bool] = set()
+    for patch in range(12):
+        payloads = [
+            _payloads(
+                _run(tmp_path, [0.999], patch=str(patch), screen=policy, screen_score=0.999)[1],
+                "witness.screen",
+            )[0]
+            for _ in range(3)
+        ]
+        assert len({p["attempt_id"] for p in payloads}) == 3
+        assert len({p["audit_cohort"] for p in payloads}) == 1
+        assert len({p["audit"] for p in payloads}) == 1
+        draws.add(bool(payloads[0]["audit"]))
+    assert draws == {True, False}
+
+
+def test_audit_cohort_ignores_cosmetic_edits_but_not_code_or_policy() -> None:
+    problem, policy = _make_problem(), relay.Policy(noise_floor_ratio=0.01, quorum=3)
+    screen = _screen(noise_allowance_ratio=0.005)
+    patch = _sample_patch("app.py", "2")
+    base = audit_cohort(problem, patch, screen, policy)
+    for same in (
+        patch.replace("index 1111111..2222222", "index 1111111..3333333"),
+        patch.replace("@@ -1 +1 @@", "@@ -7 +7 @@"),
+        patch.replace("VALUE = 2", "VALUE  =  2 "),
+        patch + "+\n",
+    ):
+        assert same != patch and audit_cohort(problem, same, screen, policy) == base
+    others = {
+        audit_cohort(problem, _sample_patch("app.py", "3"), screen, policy),
+        audit_cohort(_make_problem(base_sha="b" * 40), patch, screen, policy),
+        audit_cohort(problem, patch, screen, replace(policy, quorum=5)),
+        audit_cohort(problem, patch, replace(screen, noise_allowance_ratio=0.004), policy),
+        # Known limit: a comment is a real edit, so it does get a new draw.
+        audit_cohort(problem, patch + "+# note\n", screen, policy),
+    }
+    assert len(others) == 5 and base not in others
+
+
+@pytest.mark.parametrize("score", [1.001, 5.0])
+def test_audits_skip_what_the_plain_screen_rejects(tmp_path: Path, score: float) -> None:
+    policy = _screen(noise_allowance_ratio=0.005, audit_fraction=1.0)
+    out, events, calls = _run(tmp_path, [], screen=policy, screen_score=score)
+    payload = _payloads(events, "witness.screen")[0]
+    assert (payload["default_escalated"], payload["audit"]) == (False, False)
+    assert calls == 0 and out.screen_rejected
 
 
 @pytest.mark.parametrize(
@@ -410,16 +532,16 @@ def test_cli_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     base = _base_cli_args(tmp_path)
     screen = ["--witness-screen-cmd", "python3 verify_screen.py"]
     config = config_from_args(build_parser().parse_args([*base, *screen]))
-    assert config.witness_futility_stop is True
+    assert config.witness_futility_stop is False
     assert config.witness_screen is not None
     assert config.witness_screen.noise_allowance_ratio is None
     assert config.witness_screen.audit_fraction == 0.0
     flags = ["--witness-screen-noise-allowance-ratio", "0.005"]
     more = ["--witness-screen-audit-fraction", "0.1", "--witness-screen-audit-seed", "3"]
     config = config_from_args(
-        build_parser().parse_args([*base, *screen, *flags, *more, "--no-witness-futility-stop"])
+        build_parser().parse_args([*base, *screen, *flags, *more, "--witness-futility-stop"])
     )
-    assert config.witness_futility_stop is False
+    assert config.witness_futility_stop is True
     assert config.witness_screen is not None
     assert (
         config.witness_screen.noise_allowance_ratio,
@@ -436,6 +558,156 @@ def test_saved_replicates_are_countable_metric_samples() -> None:
     assert (out["name"], out["value"], out["reason"]) == ("witness_saved", 1.0, "quorum_lost")
 
 
+class ReplayRun:
+    """A small recorded run whose receipt, screen and verdict times are chosen by the test."""
+
+    LEDGER = "ledger/ledger.sqlite3"
+
+    def __init__(self, root: Path, quorum: int = 3) -> None:
+        from swarmlab.cluster.fleet_runner import FleetRunner
+
+        self.root = root
+        self.runner = FleetRunner(
+            _make_config(
+                root / "ledger",
+                min_witness_replicates=quorum,
+                noise_floor_ratio=0.01,
+                baseline_metric=1.0,
+            )
+        )
+        self.sql("telemetry.sqlite", "CREATE TABLE events (kind TEXT, event_json TEXT)")
+        # Applied by ``report``: the ledger rejects edited receipts while still publishing.
+        self.edits: dict[str, dict[str, object]] = {}
+
+    def sql(self, name: str, statement: str, *args: object) -> list[Any]:
+        db = sqlite3.connect(self.root / name)
+        with db:
+            rows = db.execute(statement, args).fetchall()
+        db.close()
+        return rows
+
+    def event(self, kind: str, at: float, **payload: object) -> None:
+        body = json.dumps({"ts_ms": at * 1000, "payload": payload})
+        self.sql("telemetry.sqlite", "INSERT INTO events VALUES (?, ?)", kind, body)
+
+    def add(
+        self,
+        scores: list[float],
+        times: list[float],
+        *,
+        path: str = "a.rs",
+        verdict_at: float | None = None,
+        screen: tuple[float, float, float] | None = None,
+        patch_diff: str | None = None,
+        fail_last: bool = False,
+    ) -> str:
+        """Publish one batch. ``screen`` is (time, metric, reference)."""
+        outcome = _make_outcome(self.runner, path, scores=scores, patch_diff=patch_diff)
+        assert outcome.attempt is not None
+        attempt_id = outcome.attempt.attempt_id
+        ((raw,),) = self.sql(
+            self.LEDGER, "SELECT receipt_ids FROM batches WHERE attempt_id=?", attempt_id
+        )
+        ids: list[str] = json.loads(raw)
+        for receipt_id, at in zip(ids, times, strict=True):
+            self.edits[receipt_id] = {
+                "verified_at": datetime.fromtimestamp(at, UTC).isoformat(),
+                "duration_seconds": 100.0,
+            }
+        if fail_last:
+            self.edits[ids[-1]].update(verdict="fail", metric_value=None)
+        if screen is not None:
+            at, metric, reference = screen
+            self.event(
+                "metric.sample",
+                at,
+                event="witness.screen",
+                attempt_id=attempt_id,
+                metric=metric,
+                reference=reference,
+            )
+        if verdict_at is not None:
+            self.event("oracle.verdict", verdict_at, event="oracle.verdict", attempt_id=attempt_id)
+        return attempt_id
+
+    def report(self, *allowances: float) -> dict[str, Any]:
+        for receipt_id, edit in self.edits.items():
+            ((raw,),) = self.sql(self.LEDGER, "SELECT body FROM records WHERE id=?", receipt_id)
+            body = json.dumps({**json.loads(raw), **edit}).encode()
+            self.sql(self.LEDGER, "UPDATE records SET body=? WHERE id=?", body, receipt_id)
+        script = runpy.run_path("scripts/replay_witness_rules.py")
+        return script["report"](script["load"](self.root), list(allowances))
+
+
+@pytest.mark.parametrize(("verdict_at", "saved"), [(21.0, [1, 1]), (None, [0, 1])])
+def test_replay_judges_a_replicate_at_its_own_time(
+    tmp_path: Path, verdict_at: float | None, saved: list[int]
+) -> None:
+    run = ReplayRun(tmp_path)
+    # The rival lands between the first and second replicate of the batch after it.
+    run.add([2.0, 2.01, 2.02], [5, 6, 20], verdict_at=verdict_at)
+    run.add([1.1, 1.11, 1.12], [10, 30, 50], verdict_at=51)
+    result = run.report()
+    assert (result["promotions"], result["replay_mismatches"]) == (1, 0)
+    assert result["futility"]["replicates_saved"] == saved
+    assert result["futility"]["vm_s_saved"] == [100 * n for n in saved]
+
+
+def test_replay_judges_a_screen_by_the_niche_it_saw(tmp_path: Path) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([1.5, 1.51, 1.52], [1, 2, 3], path="b.rs", verdict_at=4)
+    # Niche a.rs is empty at the screen and filled by a rival before the publication.
+    run.add([1.4, 1.41, 1.42], [11, 12, 13], verdict_at=14)
+    run.add([1.2], [20], screen=(10, 1.2, 1.51), verdict_at=21)
+    result = run.report(0.005)
+    assert result["baseline_exclusions"]["batches"] == 0
+    assert result["baseline_vm_s"] == 700
+
+
+def test_replay_handles_signed_zero_empty_and_failed_rows(tmp_path: Path) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([-1.0], [1], screen=(0.5, 2.0, 1.0), verdict_at=2)
+    run.add([0.0], [3], screen=(2.5, 2.0, 1.0), verdict_at=4)
+    run.add([3.0], [5], screen=(4.5, 2.0, 0.0), verdict_at=6)
+    run.add([2.0, 2.01, 2.02], [7, 8, 9], verdict_at=10, fail_last=True)
+    empty = run.add([4.0], [11], verdict_at=12)
+    run.sql(
+        "ledger/ledger.sqlite3", "UPDATE batches SET receipt_ids='[]' WHERE attempt_id=?", empty
+    )
+    result = run.report(0.005)
+    assert result["empty_batches"] == 1 and result["batches"] == 4
+    # (-1 - 2) / 1 and (0 - 2) / 1. A zero reference has no scale, so it is only counted.
+    assert math.isclose(result["screen_to_verify_sd_over_reference"], 0.5**0.5)
+    assert result["noise_pairs_without_reference"] == 1
+    # The failed quorum still cost three replicates.
+    assert result["verify_vm_s"] == 600
+
+
+def test_replay_treats_a_recorded_stop_as_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = ReplayRun(tmp_path, quorum=4)
+    patch = _niche_patch("a.rs")
+    publish = live.record_live_attempt
+    with monkeypatch.context() as context:
+        context.setattr(live, "record_live_attempt", partial(publish, lost=live.LostQuorum(None)))
+        run.add([1.1, 0.9, 0.91], [1, 2, 3], patch_diff=patch, verdict_at=4)
+    run.add([2.0, 2.01, 2.02, 2.03], [5, 6, 7, 8], patch_diff=patch, verdict_at=9)
+    result = run.report()
+    assert (result["recorded_stops"], result["recorded_replicates_saved"]) == (1, 1)
+    assert (result["promotions"], result["replay_mismatches"]) == (0, 0)
+
+
+def test_replay_does_not_count_a_quorum_the_first_replicate_did_not_earn(tmp_path: Path) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    run.add([1.1, 1.11, 1.12], [10, 11, 12], verdict_at=13)
+    result = run.report()
+    assert result["futility"]["replicates_saved"] == [0, 0]
+    assert result["baseline_exclusions"]["unearned_replicates"] == 2
+    assert result["baseline_vm_s"] == 400
+
+
 def test_replay_script_reports_savings_and_lost_wins(tmp_path: Path) -> None:
     from swarmlab.cluster.fleet_runner import FleetRunner
 
@@ -450,26 +722,37 @@ def test_replay_script_reports_savings_and_lost_wins(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "telemetry.sqlite") as db:
         db.execute("CREATE TABLE events (kind TEXT, event_json TEXT)")
         for outcome, metric, reference in screens:
-            assert outcome.attempt is not None
-            payload = {
+            assert outcome.attempt is not None and outcome.receipt is not None
+            attempt_id = outcome.attempt.attempt_id
+            ends = [
+                r.verified_at.timestamp() * 1000
+                for r in LedgerStore(tmp_path / "ledger").list_receipts()
+                if r.attempt_id == attempt_id
+            ]
+            screen = {
                 "event": "witness.screen",
-                "attempt_id": outcome.attempt.attempt_id,
+                "attempt_id": attempt_id,
                 "metric": metric,
                 "reference": reference,
             }
-            db.execute(
-                "INSERT INTO events VALUES ('metric.sample', ?)",
-                (json.dumps({"payload": payload}),),
-            )
+            verdict = {"event": "oracle.verdict", "attempt_id": attempt_id}
+            for kind, ts_ms, payload in (
+                ("metric.sample", min(ends), screen),
+                ("oracle.verdict", max(ends), verdict),
+            ):
+                db.execute(
+                    "INSERT INTO events VALUES (?, ?)",
+                    (kind, json.dumps({"ts_ms": ts_ms, "payload": payload})),
+                )
     db.close()
     script = runpy.run_path("scripts/replay_witness_rules.py")
     hill = script["load"](tmp_path)
     result = script["report"](hill, [0.0, 0.0099])
     assert (result["promotions"], result["replay_mismatches"]) == (2, 0)
-    assert result["futility"]["replicates_saved"] == 1
-    assert result["futility"]["lost_promotions"] == []
+    assert result["futility"]["replicates_saved"] == [1, 1]
+    assert result["futility"]["lost"]["promotions"] == []
     strict, loose = result["screen"]
     assert small.attempt is not None
     # A bar this strict drops a real win, and the script has to say so.
-    assert strict["lost_promotions"] == [small.attempt.attempt_id]
-    assert loose["lost_promotions"] == []
+    assert strict["lost"]["promotions"] == [small.attempt.attempt_id]
+    assert loose["lost"]["promotions"] == []

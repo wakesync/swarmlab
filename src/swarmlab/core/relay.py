@@ -157,9 +157,36 @@ def quorum_reachable(
     """
     best = nextafter(-inf if minimize else inf, 0.0)
     filled = [*values, *[best] * (policy.quorum - len(values))]
+    if not filled or not all(isfinite(v) for v in values):
+        return False
     median = witnessed_median(filled, minimize=minimize)
+    complete = replace(candidate, metric=median, witness_replicates=len(filled))
     if allow_equal and current is not None:
-        return isfinite(current) and (median <= current if minimize else median >= current)
-    return policy.accepts(
-        replace(candidate, metric=median, witness_replicates=len(filled)), current, minimize
+        # Without a reference, ``accepts`` checks only the evidence and the policy.
+        return (
+            policy.accepts(complete, None, minimize)
+            and isfinite(current)
+            and (median <= current if minimize else median >= current)
+        )
+    return policy.accepts(complete, current, minimize)
+
+
+def quorum_lost(
+    candidate: SeedCandidate,
+    values: Sequence[float],
+    bars: Sequence[tuple[float | None, bool]],
+    policy: Policy,
+    *,
+    minimize: bool,
+) -> bool:
+    """Whether the quorum can no longer meet any ``(reference, allow_equal)`` bar.
+
+    References only improve, so a lost quorum stays lost. The exception is a noise
+    floor above 100%, where a better reference can have an easier bar.
+    """
+    return policy.noise_floor_ratio <= 1 and not any(
+        quorum_reachable(
+            candidate, values, reference, policy, minimize=minimize, allow_equal=allow_equal
+        )
+        for reference, allow_equal in bars
     )

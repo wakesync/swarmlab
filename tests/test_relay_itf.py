@@ -26,6 +26,7 @@ from swarmlab.core import relay
 from swarmlab.harness.live_agent import (
     DiffResult,
     FrontierHint,
+    LostQuorum,
     build_live_attempt,
     build_live_task_prompt,
     guarded_frontier,
@@ -36,9 +37,20 @@ SPEC = Path("specs/quint/relay_lineage.qnt")
 pytestmark = pytest.mark.skipif(not shutil.which("quint"), reason="requires quint")
 
 
+def patch_text(number: int) -> str:
+    return f"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-base\n+{number}\n"
+
+
 def advance(
-    root: Path, state: relay.RelayState, ledger: int, fault: int, gain: int, mode: int
+    root: Path,
+    state: relay.RelayState,
+    ledger: int,
+    fault: int,
+    gain: int,
+    mode: int,
+    partial: int = 0,
 ) -> tuple[relay.RelayState, int, str]:
+    """Run one leg. ``partial`` is the patch that fault 12 submits again."""
     score = state.incumbent.metric if state.incumbent else 0
     seed = state.incumbent if mode != 2 else None
     if seed:
@@ -89,12 +101,12 @@ def advance(
         str(ledger + 1),
         "2" if fault == 4 else "1",
         "8" if fault == 5 else "7",
-        f"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-base\n+{ledger + 1}\n",
+        patch_text(partial if fault == 12 and partial else ledger + 1),
         score + gain,
         fault != 1,
         fault != 2,
         1 if fault == 3 else 2,
-        2 if fault == 7 else 3,
+        2 if fault in (7, 11) else 3,
     )
     eligible = relay.select_seed(candidate, "1", "7", 2)
     policy = relay.Policy(min_delta=1, quorum=3)
@@ -143,9 +155,12 @@ def advance(
             policy=policy,
             additional=samples[1:],
             evidence_floor=EvidenceLevel.LIMITED,
+            lost=LostQuorum() if fault == 11 else None,
         )
         assert recorded.reference_best == score
-        current, _, _, _ = guarded_frontier(root, problem, EvidenceLevel.LIMITED, policy)
+        current, _, _, seen = guarded_frontier(root, problem, EvidenceLevel.LIMITED, policy)
+        # Judged: a full quorum, or a stop that its two samples (gain, gain + 1) support.
+        assert (candidate.patch_diff in seen) == (fault != 7 and (fault != 11 or gain <= 0))
         if recorded.promoted:
             assert (
                 current
@@ -186,7 +201,7 @@ def test_quint_to_python(tmp_path: Path) -> None:
     assert len(paths) == 20
     for path in paths:
         state = relay.RelayState()
-        ledger = 0
+        ledger = partial = 0
         for row in json.loads(path.read_text(), object_hook=decode)["states"][1:]:
             s = row["s"]
             assert s["tier"] == relay.select_stretch_tier(2, state.stalls)
@@ -196,8 +211,15 @@ def test_quint_to_python(tmp_path: Path) -> None:
             assert s["board"] == (s["inputMode"] == 1)
             assert s["parent"] == (int(seed.attempt_id) if seed else 0)
             state, ledger, _ = advance(
-                path.with_suffix(""), state, ledger, s["inputFault"], s["inputGain"], s["inputMode"]
+                path.with_suffix(""),
+                state,
+                ledger,
+                s["inputFault"],
+                s["inputGain"],
+                s["inputMode"],
+                partial,
             )
+            partial = s["partial"]
             assert (s["ledger"], s["stalls"]) == (ledger, state.stalls)
             assert s["score"] == (state.incumbent.metric if state.incumbent else 0)
             assert s["best"]["id"] == (int(state.incumbent.attempt_id) if state.incumbent else 0)
@@ -205,7 +227,8 @@ def test_quint_to_python(tmp_path: Path) -> None:
 
 def test_python_to_quint(tmp_path: Path) -> None:
     state = relay.RelayState()
-    ledger = 0
+    ledger = partial = 0
+    final = False
     run = "run pythonTraceTest = init"
     for fault, gain, mode in [
         (0, 3, 0),
@@ -217,8 +240,22 @@ def test_python_to_quint(tmp_path: Path) -> None:
         (0, 2, 2),
         (3, 3, 0),
         (0, 3, 1),
+        # A recorded stop refuses the redraw. An interrupted or unsupported one does not.
+        (11, 0, 0),
+        (12, 3, 0),
+        (7, 0, 0),
+        (12, 2, 0),
+        (11, 1, 0),
+        (12, 3, 0),
     ]:
-        state, ledger, checks = advance(tmp_path, state, ledger, fault, gain, mode)
+        promoted = state.incumbent
+        state, ledger, checks = advance(tmp_path, state, ledger, fault, gain, mode, partial)
+        if fault in (7, 11):
+            partial, final = ledger, fault == 11 and gain <= 0
+        elif fault == 12:
+            assert (state.incumbent == promoted) == final
+            partial, final = 0, False
+        checks += f" and s.partial == {partial} and s.final == {str(final).lower()}"
         score = state.incumbent.metric if state.incumbent else 0
         run += f".then(advance({fault},{gain},{mode})).expect({checks} and s.score == {score} and s.stalls == {state.stalls} and s.ledger == {ledger} and safety)"
     spec = tmp_path / SPEC.name

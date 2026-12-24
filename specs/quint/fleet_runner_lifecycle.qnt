@@ -1,8 +1,9 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: e2702edd3e4996b15b5c98944965b69c7cc35a13bc7d47dd2a0fd372a92c6bc7
+// last_checked_digest: d025deeb0e371a2380adc581f22e808b82ca7ceec2bcedcae1f8a2c418591f1a
 // One accepted episode. A deadline and a second signal share the force edge.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
-// COMMIT makes both visible. "uncertain" is a COMMIT that landed but reported an
+// COMMIT makes both visible. A quorum stop record commits with the receipts and is
+// part of them here. What it means for a later draw is in relay_lineage. "uncertain" is a COMMIT that landed but reported an
 // error; the publication ID lookup resolves it. Busy retries are stutters.
 module fleet_runner_lifecycle {
   type Fleet = { phase: str, reason: str, grace: bool, overridden: bool, fatal: bool, code: int, work: str,

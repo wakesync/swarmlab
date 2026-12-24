@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import random
+import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -19,6 +20,10 @@ from pathlib import Path
 
 DB_NAME = "ledger.sqlite3"
 SCHEMA_VERSION = "1"
+# Version 1 plus the ``stops`` table. Older code would hand a stopped patch another
+# draw, and it refuses this version. A ledger moves here with its first stop.
+STOP_SCHEMA_VERSION = "2"
+_AUDIT_KEY = "secret:audit"
 SNAPSHOT_LOCK_TIMEOUT_REASON = "snapshot_lock_timeout"
 LEDGER_UNAVAILABLE_REASON = "ledger_unavailable"
 DEFAULT_LOCK_TIMEOUT_S = 15.0
@@ -76,6 +81,11 @@ def _translate(exc: sqlite3.Error) -> Exception:
 
 def has_schema(db: sqlite3.Connection) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone() is not None
+
+
+def _meta(db: sqlite3.Connection, key: str) -> str | None:
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return None if row is None else str(row[0])
 
 
 def connect(path: Path, *, create: bool = False) -> sqlite3.Connection:
@@ -145,8 +155,7 @@ def transaction(
                 check_journal()  # An existing empty WAL database must not get a schema.
                 return
             raise LedgerNotMigratedError(f"no ledger schema in {root / DB_NAME}")
-        row = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-        if row is None or row[0] != SCHEMA_VERSION:
+        if _meta(db, "schema") not in (SCHEMA_VERSION, STOP_SCHEMA_VERSION):
             raise LedgerDatabaseError(f"unsupported ledger schema in {root / DB_NAME}")
         check_journal()
 
@@ -182,13 +191,49 @@ def append_batch(
     attempt_id: str,
     receipt_ids: Sequence[str],
     decision: str = "{}",
-) -> None:
-    """Append one ordered batch. ``decision`` is an audit label, never an input."""
-    db.execute(
+) -> int:
+    """Append one ordered batch and return its position.
+
+    ``decision`` is an audit label, never an input.
+    """
+    cursor = db.execute(
         "INSERT INTO batches (publication_id, problem_id, attempt_id, receipt_ids, decision) "
         "VALUES (?, ?, ?, ?, ?)",
         (publication_id, problem_id, attempt_id, json.dumps(list(receipt_ids)), decision),
     )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def save_stop(db: sqlite3.Connection, seq: int, body: bytes) -> None:
+    """Mark batch ``seq`` as deliberately stopped, in the transaction that appends it."""
+    if _meta(db, "schema") == SCHEMA_VERSION:
+        db.execute("CREATE TABLE stops (seq INTEGER PRIMARY KEY, body BLOB NOT NULL)")
+        db.execute("UPDATE meta SET value=? WHERE key='schema'", (STOP_SCHEMA_VERSION,))
+    db.execute("INSERT INTO stops VALUES (?, ?)", (seq, body))
+
+
+def load_stops(db: sqlite3.Connection, after: int = 0) -> dict[int, bytes]:
+    """Stop records by batch position."""
+    if _meta(db, "schema") == SCHEMA_VERSION:
+        return {}
+    rows = db.execute("SELECT seq, body FROM stops WHERE seq>?", (after,)).fetchall()
+    return {int(seq): bytes(body) for seq, body in rows}
+
+
+def audit_key(root: Path, *, check: Callable[[], None] | None = None) -> bytes:
+    """Random key shared by every coordinator on this ledger. Never log or export it."""
+    with transaction(root, check=check, timeout=PUBLICATION_LOCK_TIMEOUT_S) as db:
+        found = _meta(db, _AUDIT_KEY)
+    if found is None:
+        with transaction(root, write=True, check=check, timeout=PUBLICATION_LOCK_TIMEOUT_S) as db:
+            # A racing coordinator may have stored one first.
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES (?, ?)", (_AUDIT_KEY, secrets.token_hex(32))
+            )
+            found = _meta(db, _AUDIT_KEY)
+    assert found is not None
+    return bytes.fromhex(found)
 
 
 def load_niche(db: sqlite3.Connection, name: str) -> bytes | None:

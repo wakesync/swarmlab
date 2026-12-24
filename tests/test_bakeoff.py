@@ -71,6 +71,8 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for change in [
         dict(holdout_packs=["two"]),
         dict(extra_args=["--max-budget=5"]),
+        dict(extra_args=["--witness-futility-stop"]),
+        dict(extra_args=["--no-witness-futility-stop"]),
         dict(seeds=[1] * 8),
     ]:
         with pytest.raises(ValueError):
