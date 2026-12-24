@@ -45,6 +45,7 @@ from swarmlab.contracts.work_ticket import (
     WorkTicket,
 )
 from swarmlab.harness.live_agent import (
+    BudgetExceededError,
     BudgetMeter,
     ChatCompletion,
     ChatToolCall,
@@ -3798,3 +3799,57 @@ def test_r6_import_error_exemption_blocks_forced_shadow_and_format_spec_secret(
                 ticket,
             )
             assert msg is not None, f"{label} bypassed shadow check on {ticket.kind.value}"
+
+
+def test_cached_calls_fit_four_dollars(mini_repo: tuple[Path, str], tmp_path: Path) -> None:
+    repo, sha = mini_repo
+    store, entry = _prepare_store(tmp_path, _make_t01_ticket(sha, turns=16), run_cents=400)
+    read = _completion(("read_file", {"path": "src/board.py"}))
+    llm = FakeChatClient([read] * 16)
+    cfg = _local_config(
+        tmp_path,
+        pricing=ModelPricing(prompt_usd_per_mtok=150, completion_usd_per_mtok=150),
+        max_completion_tokens=1000,
+        token_estimator=_const_tokens(1000),
+    )
+    TicketAgent(
+        store, repo, llm, _local_factory(repo), ScriptedCheckBackend([]), config=cfg
+    ).run_attempt(entry)
+    assert llm.calls == 16
+    assert [c.cents for c in store.charges()] == [1] * 16
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        (LLMClientError("no", billing="not_billed"), 0),
+        (BudgetExceededError("no"), 0),
+        (LLMClientError("unknown", billing="ambiguous"), 30),
+        ("held", 30),
+        (float("nan"), 30),
+        (-1.0, 30),
+        (0.0, 0),
+        (1e-16, 1),
+    ],
+)
+def test_writer_reservation_outcomes(
+    mini_repo: tuple[Path, str], tmp_path: Path, step: Exception | str | float, expected: int
+) -> None:
+    repo, sha = mini_repo
+    store, entry = _prepare_store(tmp_path, _make_t01_ticket(sha, turns=1))
+    reply = _completion(("finish", {"summary": "done"}))
+    if isinstance(step, str):
+        reply = replace(reply, usage=replace(reply.usage, cost_source="held"))
+    elif isinstance(step, float):
+        reply = replace(reply, usage=replace(reply.usage, cost_usd=step))
+    llm = FakeChatClient([step if isinstance(step, Exception) else reply])
+    cfg = _local_config(
+        tmp_path,
+        pricing=ModelPricing(prompt_usd_per_mtok=150, completion_usd_per_mtok=150),
+        max_completion_tokens=1000,
+        token_estimator=_const_tokens(1000),
+    )
+    TicketAgent(
+        store, repo, llm, _local_factory(repo), ScriptedCheckBackend([]), config=cfg
+    ).run_attempt(entry)
+    assert [c.cents for c in store.charges()] == [expected]

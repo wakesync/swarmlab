@@ -504,3 +504,34 @@ def test_r4_record_late_model_cost_persists_without_state_transition(tmp_path: P
         store.retry(entry, "still stale")
     with pytest.raises(ValueError, match="stale entry"):
         store.advance(entry, State.CHECKING, patch=SHA)
+
+
+def test_model_settlement_seals_refunds(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run", run_cents=40)
+    prepare(store, TICKETS[:1])
+    e = take(store)
+    assert store.intent(e, "a", "model", cents=30)
+    assert not store.intent(e, "b", "model", cents=20)
+    assert store.reconcile_model_cost(e, "a", 2)
+    assert store.intent(e, "b", "model", cents=20)
+    assert store.reconcile_model_cost(e, "b", 20)
+    for key in ("a", "b"):
+        assert store.reconcile_model_cost(e, key, 0)
+    assert [c.cents for c in store.charges()] == [2, 20]
+    assert not store.reconcile_model_cost(e, "b", 41)
+    assert store.charges()[1].cents == 41
+
+
+def test_crashed_model_reservation_survives_recovery(tmp_path: Path) -> None:
+    path = tmp_path / "run"
+    store = TicketStore(path, clock=lambda: 1000.0)
+    prepare(store, TICKETS[:1])
+    e = take(store)
+    assert store.intent(e, "m", "model", cents=30)
+    reopened = TicketStore(path, clock=lambda: e.expires + 1)
+    with pytest.raises(ValueError, match="stale entry"):
+        reopened.reconcile_model_cost(e, "m", 0)
+    reopened.recover()
+    reopened.release_unbilled_model(e, "m")
+    assert reopened.record_late_model_cost(e, "m", 1)
+    assert reopened.charges()[0].cents == 30
