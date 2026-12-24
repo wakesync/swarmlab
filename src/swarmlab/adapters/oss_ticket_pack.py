@@ -171,6 +171,26 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         )
 
 
+def visible_failures(
+    ticket_id: str, source: str, *, allow_held_out: bool = False
+) -> tuple[dict[str, object], ...]:
+    """Failing public and regression cases, which the worker checkout already shows.
+
+    Never reports the hidden suite. This executes code, not a sandbox.
+    """
+    _check_ticket(ticket_id, allow_held_out)
+    cases = json.loads(_load(ticket_id)["cases.json"])
+    with TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        (repo / f"{ticket_id}.py").write_text(source, encoding="utf-8")
+        return tuple(
+            {"suite": suite, "inputs": case["inputs"], "expected": case["expected"]}
+            for suite in ("public", "regression")
+            for case in cases[suite]
+            if not _matches(repo, ticket_id, case)
+        )
+
+
 def verify_ticket_patch(ticket_id: str, patch_diff: str, *, allow_held_out: bool = False) -> bool:
     """Grade a unified diff in a fresh repo. This executes code, not a sandbox."""
     _check_ticket(ticket_id, allow_held_out)

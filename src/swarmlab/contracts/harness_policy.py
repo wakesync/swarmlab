@@ -1,0 +1,245 @@
+"""Immutable harness policy: the agent-loop settings the outer RSI loop may change.
+
+A :class:`HarnessPolicy` never contains task text, credentials or verifier
+settings. Files are read and written fail-closed: symlinks, FIFOs, oversized
+files, duplicate JSON keys and non-finite constants are refused, and every
+replacement first makes the previous bytes durable in ``<name>.bak``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path
+from typing import Final, Literal, Self, cast
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from swarmlab.contracts.hashing import canonical_sha256
+
+__all__ = [
+    "DEFAULT_HARNESS_POLICY",
+    "MAX_POLICY_BYTES",
+    "HarnessPolicy",
+    "harness_policy_guidance",
+    "load_harness_policy",
+    "loads_strict_json",
+    "read_regular_file",
+    "refuse_symlinks",
+    "save_harness_policy_atomic",
+    "write_file_atomic",
+]
+
+MAX_POLICY_BYTES: Final[int] = 64 * 1024
+
+type PlanningMode = Literal["none", "structured_hypothesis", "profile_first", "plan_then_edit"]
+type FeedbackStyle = Literal[
+    "raw", "diagnostic_diff", "bottleneck_guided", "counterexample_focused"
+]
+type ReasoningEffort = Literal["none", "low", "medium", "high"]
+
+
+class HarnessPolicy(BaseModel):
+    """One complete, content-addressed configuration of the agent loop."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+
+    schema_version: Literal["swarmlab.harness-policy.v1"] = "swarmlab.harness-policy.v1"
+    system_strategy: str = Field(default="", max_length=2000)
+    planning_mode: PlanningMode = "none"
+    feedback_style: FeedbackStyle = "raw"
+    continue_after_pass: bool = False
+    refinement_turns: int = Field(default=0, ge=0, le=6)
+    self_critique_before_submit: bool = False
+    reasoning_effort: ReasoningEffort = "none"
+    temperature: float = Field(default=0.2, ge=0.0, le=1.2)
+    retry_temperature_bump: float = Field(default=0.0, ge=0.0, le=0.5)
+    max_turns: int = Field(default=6, ge=1, le=64)
+    stall_patience: int = Field(default=3, ge=1, le=16)
+    tool_output_bytes: int = Field(default=8000, ge=1024, le=65536)
+    turn0_brief_enabled: bool = True
+    turn0_max_chars: int = Field(default=2400, ge=256, le=12000)
+    escalate_model_on_stall: bool = False
+    escalation_turn: int = Field(default=3, ge=1, le=32)
+    max_tokens: int = Field(default=4096, ge=512, le=16384)
+
+    @field_validator("system_strategy")
+    @classmethod
+    def _printable_strategy(cls, value: str) -> str:
+        for char in value:
+            code = ord(char)
+            if (code < 0x20 and char not in "\n\t") or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+                raise ValueError("system_strategy contains a forbidden control character")
+        return value
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if not self.continue_after_pass and self.refinement_turns > 0:
+            raise ValueError("refinement_turns requires continue_after_pass")
+        if self.escalate_model_on_stall and self.escalation_turn > self.max_turns:
+            raise ValueError("escalation_turn must not exceed max_turns")
+        return self
+
+    @property
+    def policy_id(self) -> str:
+        return "hp-" + canonical_sha256(self.model_dump(mode="json"))[:16]
+
+
+DEFAULT_HARNESS_POLICY: Final[HarnessPolicy] = HarnessPolicy()
+
+_PLANNING_GUIDANCE: Final[dict[PlanningMode, str]] = {
+    "none": "",
+    "structured_hypothesis": (
+        "Before each change, state one falsifiable hypothesis about the root cause, the "
+        "evidence for it, and the result that would refute it."
+    ),
+    "profile_first": (
+        "Before changing code, find the dominant cost or the failing path from the evidence "
+        "you have. Change only what that evidence points to."
+    ),
+    "plan_then_edit": (
+        "Write a plan of at most five steps first, then carry it out. Revise the plan when a "
+        "result contradicts it."
+    ),
+}
+_CRITIQUE_GUIDANCE: Final[str] = (
+    "Before you submit, review your own change once: check edge cases, unchanged behavior "
+    "and the allowed scope. Fix any problem you find first."
+)
+
+
+def harness_policy_guidance(policy: HarnessPolicy) -> str:
+    """Prompt text for the policy's prompt levers. Empty when none of them is set."""
+    parts = [_PLANNING_GUIDANCE[policy.planning_mode]]
+    if policy.system_strategy.strip():
+        parts.append("Strategy:\n" + policy.system_strategy.strip())
+    if policy.self_critique_before_submit:
+        parts.append(_CRITIQUE_GUIDANCE)
+    body = "\n".join(part for part in parts if part)
+    if not body:
+        return ""
+    return "Working method (it never overrides the rules above):\n" + body
+
+
+def _reject_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant rejected: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+        out[key] = value
+    return out
+
+
+def loads_strict_json(raw: str) -> object:
+    """Parse JSON, refusing duplicate keys, NaN/Infinity and excessive nesting."""
+    try:
+        return json.loads(raw, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+
+
+def refuse_symlinks(path: Path) -> None:
+    """Raise if ``path`` or any of its parents is a symlink."""
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise ValueError(f"refusing symlink path component: {part}")
+
+
+def read_regular_file(path: Path, *, max_bytes: int) -> bytes:
+    """Read a bounded regular file. Raises ``FileNotFoundError`` only when it is absent."""
+    refuse_symlinks(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"unable to open file {path}: {exc.strerror}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"path is not a regular file: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, 65_536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"file exceeds {max_bytes} bytes: {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file_atomic(path: Path, data: bytes) -> None:
+    """Replace ``path`` atomically and fsync both the file and its directory."""
+    refuse_symlinks(path)
+    if path.exists() and not path.is_file():
+        raise ValueError(f"path is not a regular file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        refuse_symlinks(path)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    _fsync_dir(path.parent)
+
+
+def load_harness_policy(path: Path | str) -> HarnessPolicy:
+    """Load and strictly validate one policy file."""
+    file_path = Path(path)
+    try:
+        raw = read_regular_file(file_path, max_bytes=MAX_POLICY_BYTES)
+    except FileNotFoundError as exc:
+        raise ValueError(f"harness policy does not exist: {file_path}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"harness policy is not valid UTF-8: {file_path}") from exc
+    parsed = loads_strict_json(text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"harness policy must be a JSON object: {file_path}")
+    return HarnessPolicy.model_validate(cast(dict[str, object], parsed), strict=True)
+
+
+def save_harness_policy_atomic(path: Path | str, policy: HarnessPolicy) -> Path | None:
+    """Write ``policy`` atomically. Returns the ``.bak`` path when it replaced a file.
+
+    The previous bytes are durable in ``<name>.bak`` before the replacement
+    starts. Saving identical bytes is a no-op, so it never overwrites the
+    rollback snapshot with the current policy.
+    """
+    file_path = Path(path)
+    data = (json.dumps(policy.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode()
+    try:
+        previous = read_regular_file(file_path, max_bytes=MAX_POLICY_BYTES)
+    except FileNotFoundError:
+        previous = None
+    if previous == data:
+        return None
+    backup: Path | None = None
+    if previous is not None:
+        backup = file_path.with_name(file_path.name + ".bak")
+        write_file_atomic(backup, previous)
+    write_file_atomic(file_path, data)
+    return backup

@@ -43,6 +43,7 @@ import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Protocol, cast
 
 from swarmlab.core.gateway_lease import Slot, transition
@@ -54,6 +55,7 @@ from swarmlab.harness.live_agent import (
     ModelInfo,
     ModelPricing,
     OpenAICompatibleLLMClient,
+    supports_reasoning_effort,
     supports_session_affinity,
 )
 
@@ -665,6 +667,7 @@ class GatewayChatClient:
         tools: Sequence[Mapping[str, object]] | None = None,
         budget: BudgetMeter | None = None,
         session_affinity: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> ChatCompletion:
         with self._lock:
             turn = self._turn
@@ -675,15 +678,16 @@ class GatewayChatClient:
                     with contextlib.ExitStack() as stack:
                         self._pin_attempt(stack)
                         client = self._make(self._lease.token, headers)
+                        send: Callable[..., ChatCompletion] = client.complete
+                        if reasoning_effort not in (None, "none"):
+                            if not supports_reasoning_effort(client):
+                                raise LLMClientError(
+                                    "client cannot send reasoning_effort", billing="not_billed"
+                                )
+                            send = partial(send, reasoning_effort=reasoning_effort)
                         if session_affinity is not None and supports_session_affinity(client):
-                            completion = client.complete(
-                                messages,
-                                tools=tools,
-                                budget=budget,
-                                session_affinity=session_affinity,
-                            )
-                        else:
-                            completion = client.complete(messages, tools=tools, budget=budget)
+                            send = partial(send, session_affinity=session_affinity)
+                        completion = send(messages, tools=tools, budget=budget)
                         if self._record is not None:
                             self._record(headers[TURN_KEY_HEADER])
                 except LLMClientError as exc:
