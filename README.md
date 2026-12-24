@@ -195,6 +195,7 @@ Additional repository scripts under `scripts/`:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): four-layer architecture, module boundaries, and CLI verbs.
 - [docs/MCP_PROTOTYPE.md](docs/MCP_PROTOTYPE.md): run the MCP server, submit a patch, and verify a signed receipt.
+- [docs/TURN0_BRIEF.md](docs/TURN0_BRIEF.md): prepare bounded workspace, failure and profiler context before turn 1.
 - [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): operating guide and 10 engineering principles for autonomous coding agents.
 - [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and marginal frontier attribution.
 - [docs/TRAJECTORY_FLYWHEEL.md](docs/TRAJECTORY_FLYWHEEL.md): trajectory schema, scrubbing, and RLVR/GRPO + DPO export pipeline.
