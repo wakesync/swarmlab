@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -30,6 +30,7 @@ from swarmlab.harness.live_agent import (
     ChatClient,
     ChatCompletion,
     LLMClientError,
+    LLMUsage,
     ModelPricing,
     OpenAICompatibleLLMClient,
     sha256_utf8,
@@ -135,6 +136,93 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
     its reservation stays held.
     """
 
+    def _rates(self) -> tuple[float, float, float, float]:
+        # Router equivalent USD/M tokens, not the pool's cash charge. Neon
+        # uses the pilot's separate Gemini endpoint. Unknown routes use the
+        # highest frontier rates without assuming a cache discount.
+        name = (
+            self.model_info.model_name.lower()
+            .split("/")[-1]
+            .removeprefix("pool-")
+            .removeprefix("auto-")
+        )
+        base, output, read, write = 8.0, 40.0, 8.0, 10.0
+        if name in ("claude-opus-5-6", "anthropic"):
+            base, output, read, write = 4.0, 20.0, 0.2, 5.0
+        elif name == "gpt-6.3-astra":
+            read = 0.4
+        elif name == "gemini-4-neon":
+            base, output, read, write = 2.0, 12.0, 2.0, 2.5
+        prompt = max(base, self.pricing.prompt_usd_per_mtok)
+        return prompt, max(output, self.pricing.completion_usd_per_mtok), read, max(write, prompt)
+
+    def _reservation(self, body: bytes, message_count: int) -> float:
+        _, output, _, write = self._rates()
+        return ModelPricing(write, output).cost(
+            wire_prompt_token_upper_bound(body, message_count), self._max_tokens
+        )
+
+    def _parse_usage(self, raw: object, reserved: float = 0.0) -> LLMUsage:
+        usage = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+
+        def number(value: object, *, token: bool = False) -> float:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 <= value <= 10**12
+                or (token and not isinstance(value, int))
+            ):
+                raise ValueError("invalid billing field")
+            return float(value)
+
+        def count(key: str, details: str = "") -> int:
+            fields = usage.get(details, {}) if details else usage
+            if not isinstance(fields, dict):
+                raise ValueError("invalid usage details")
+            return int(number(cast(dict[str, object], fields).get(key, 0), token=True))
+
+        try:
+            reported = max(
+                number(usage.get(key, 0)) for key in ("cost", "cost_usd", "router_cost_usd")
+            )
+            read = max(
+                count("cache_read_input_tokens"), count("cached_tokens", "prompt_tokens_details")
+            )
+            write = count("cache_creation_input_tokens")
+            # Anthropic input excludes both cache buckets. Chat prompt and
+            # completion totals already include cache and reasoning respectively.
+            prompt = max(count("prompt_tokens"), count("input_tokens") + read + write)
+            output = max(
+                count("completion_tokens"),
+                count("output_tokens"),
+                count("reasoning_tokens", "completion_tokens_details"),
+            )
+            total = max(count("total_tokens"), prompt + output)
+            base, out_rate, read_rate, write_rate = self._rates()
+            # Pool chat collapses Anthropic writes into prompt_tokens and
+            # sends a nominal cash cost. Bound the ambiguous portion as writes.
+            if (
+                read_rate == 0.2
+                and "prompt_tokens" in usage
+                and "cache_creation_input_tokens" not in usage
+                and reported <= 1e-9
+            ):
+                base = write_rate
+            estimate = (
+                (prompt - read - write) * base
+                + read * read_rate
+                + write * write_rate
+                + (total - prompt) * out_rate
+            ) / 1_000_000
+        except ValueError:
+            return LLMUsage(0, 0, 0, reserved, "held")
+        incomplete = not prompt or not ("completion_tokens" in usage or "output_tokens" in usage)
+        if incomplete and max(reported, estimate) <= reserved:
+            return LLMUsage(prompt, output, total, reserved, "held")
+        if reported > estimate:
+            return LLMUsage(prompt, output, total, reported, "provider")
+        return LLMUsage(prompt, output, total, estimate, "pricing")
+
     def _parse_completion(
         self,
         obj: dict[str, object],
@@ -147,6 +235,10 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
             raise LLMClientError("route did not identify the served model")
         if not same_lineage(requested, served):
             raise LLMClientError("route served a different model lineage")
+        if "cost_usd" in obj:
+            raw = obj.get("usage")
+            usage = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+            obj = {**obj, "usage": {**usage, "router_cost_usd": obj["cost_usd"]}}
         completion = super()._parse_completion(obj, latency_ms, reserved, headers)
         concrete = (completion.served_model, completion.provider_model)
         if (completion.rights_class and not any(concrete)) or any(
