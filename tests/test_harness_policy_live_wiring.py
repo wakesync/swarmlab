@@ -1,0 +1,1075 @@
+"""Live wiring tests for all HarnessPolicy levers in live_agent.py and fleet_runner.py."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from swarmlab.cluster.fleet_runner import (
+    FleetConfig,
+    FleetRunner,
+    FleetTask,
+    NodePool,
+    build_parser,
+    config_from_args,
+)
+from swarmlab.cluster.gateway_lease import GatewayChatClient, GatewayRoute, GatewaySlotLease
+from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.contracts import (
+    DEFAULT_HARNESS_POLICY,
+    HarnessPolicy,
+    ModelInfo,
+    save_harness_policy_atomic,
+)
+from swarmlab.harness.live_agent import (
+    AgentLimits,
+    BoardReadResult,
+    BudgetMeter,
+    ChatCompletion,
+    ExecResult,
+    FrontierHint,
+    LiveMicroVMAgent,
+    LLMClientError,
+    LLMUsage,
+    OpenAICompatibleLLMClient,
+    RemoteWorkerClient,
+    RepoSource,
+    escalation_rights_lane,
+    validate_escalation_rights_lane,
+)
+from test_run1_staging import _fleet_args
+from test_two_stage_witness import (
+    ScriptedChatClient,
+    StubWorker,
+    _make_problem,
+    _tool_turn,
+)
+
+VALID_DIFF = (
+    "diff --git a/app.py b/app.py\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/app.py\n"
+    "+++ b/app.py\n"
+    "@@ -1 +1 @@\n"
+    "-x = 1\n"
+    "+x = 2\n"
+)
+
+
+class PolicyAwareClient(ScriptedChatClient):
+    """Scripted client recording model identity, reasoning_effort, and per-call temperature."""
+
+    def __init__(
+        self,
+        turns: Sequence[ChatCompletion],
+        *,
+        model_name: str = "qwen/qwen3-coder",
+    ) -> None:
+        super().__init__(turns)
+        self.model_info = ModelInfo(family="test", model_name=model_name, inference_mode="api")
+        self.efforts: list[str | None] = []
+        self.temperatures: list[float | None] = []
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        budget: BudgetMeter | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> ChatCompletion:
+        self.efforts.append(reasoning_effort)
+        self.temperatures.append(temperature)
+        return super().complete(messages, tools=tools, budget=budget)
+
+
+class NoTempClient(ScriptedChatClient):
+    """Client with reasoning_effort but without a temperature parameter."""
+
+    def __init__(self, turns: Sequence[ChatCompletion], *, model_name: str = "qwen/qwen3-235b"):
+        super().__init__(turns)
+        self.model_info = ModelInfo(family="test", model_name=model_name, inference_mode="api")
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        budget: BudgetMeter | None = None,
+        reasoning_effort: str | None = None,
+    ) -> ChatCompletion:
+        _ = reasoning_effort
+        return super().complete(messages, tools=tools, budget=budget)
+
+
+@dataclass
+class CustomExecWorker(StubWorker):
+    """StubWorker with configurable exec handler."""
+
+    exec_handler: Callable[[str], ExecResult] | None = None
+    recorded_cmds: list[str] = field(default_factory=list[str])
+
+    def exec(self, session_id: str, cmd: str, *, timeout_s: int = 120) -> ExecResult:
+        self.recorded_cmds.append(cmd)
+        if self.exec_handler is not None:
+            return self.exec_handler(cmd)
+        return super().exec(session_id, cmd, timeout_s=timeout_s)
+
+
+def _text_turn(text: str, *, cost_usd: float = 0.0) -> ChatCompletion:
+    return ChatCompletion(
+        content=text,
+        tool_calls=(),
+        usage=LLMUsage(10, 5, 15, cost_usd, "provider"),
+        finish_reason="stop",
+        latency_ms=5,
+        model="stub",
+    )
+
+
+def _pass_verify(_cmd: str, _patch: str) -> tuple[int, str, bool, bool]:
+    return (0, '{"metric": 1.0}', False, True)
+
+
+def _agent(
+    tmp_path: Path,
+    llm: ScriptedChatClient,
+    *,
+    policy: HarnessPolicy | None = None,
+    limits: AgentLimits | None = None,
+    worker: StubWorker | None = None,
+    witness: StubWorker | None = None,
+    source: RepoSource | None = None,
+    escalation_llm: ScriptedChatClient | None = None,
+    sensitive_values: Sequence[str] = (),
+    board_reader: Any = None,
+) -> LiveMicroVMAgent:
+    problem = _make_problem()
+    w = worker or StubWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF)
+    wit = witness or StubWorker("wit", "d-wit", problem.base_sha, verify_handler=_pass_verify)
+    return LiveMicroVMAgent(
+        problem=problem,
+        llm=llm,
+        worker=cast(RemoteWorkerClient, w),
+        witness=cast(RemoteWorkerClient, wit),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger",
+        limits=limits,
+        source=source,
+        harness_policy=policy,
+        escalation_llm=escalation_llm,
+        sensitive_values=sensitive_values,
+        board_reader=board_reader,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Strict backward compatibility (harness_policy=None)
+# ---------------------------------------------------------------------------
+
+
+def test_none_policy_leaves_prompts_observations_submit_and_metadata_unchanged(
+    tmp_path: Path,
+) -> None:
+    def exec_handler(cmd: str) -> ExecResult:
+        if "fail_cmd" in cmd:
+            return ExecResult(
+                exit_code=1, stdout="", stderr="AssertionError: bad output", elapsed_ms=2.0
+            )
+        return ExecResult(exit_code=0, stdout="median 12.4 ms\n", stderr="", elapsed_ms=2.0)
+
+    worker = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=exec_handler
+    )
+    llm = PolicyAwareClient(
+        [
+            _tool_turn("bash", {"cmd": "fail_cmd"}),
+            _tool_turn("bash", {"cmd": "pass_cmd"}),
+            _tool_turn("finish", {"summary": "done"}),
+        ]
+    )
+    outcome = _agent(tmp_path, llm, policy=None, worker=worker).run()
+
+    assert outcome.status == "submitted"
+    assert outcome.turns == 3
+    assert outcome.turn0_brief_chars == 0
+    assert outcome.refinement_turns_used == 0
+    assert outcome.stall_nudges == 0
+    assert not outcome.escalated
+    assert outcome.escalated_model is None
+    assert llm.efforts == [None, None, None]
+    assert llm.temperatures == [None, None, None]
+
+    # Task prompt has no Turn-0 brief injected.
+    user_prompt = str(llm.seen_messages[0][1]["content"])
+    assert "## Turn-0" not in user_prompt
+
+    # Tool observations have no feedback_style decorations and no stall notices.
+    all_contents = [str(m.get("content", "")) for m in outcome.messages]
+    assert not any("[Feedback:" in c for c in all_contents)
+    assert not any("Stall notice:" in c for c in all_contents)
+    assert any("AssertionError: bad output" in c for c in all_contents)
+
+    # Attempt metadata omits policy-specific fields when harness_policy is None.
+    assert outcome.attempt is not None
+    for key in (
+        "harness_policy_id",
+        "escalated",
+        "escalated_model",
+        "escalation_turn",
+        "refinement_turns_used",
+        "stall_nudges",
+    ):
+        assert key not in outcome.attempt.metadata
+
+
+def test_fleet_cli_none_policy_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
+    config = config_from_args(build_parser().parse_args(_fleet_args(tmp_path)))
+    assert config.harness_policy is None
+    assert config.escalation_llm_factory is None
+    assert config.limits.max_turns == 24
+    assert config.limits.tool_output_bytes == 8000
+    assert config.limits.turn0_brief_enabled is None
+    assert config.limits.turn0_max_chars is None
+    client = config.llm_factory(0)
+    assert isinstance(client, OpenAICompatibleLLMClient)
+    payload = client.build_payload([{"role": "user", "content": "x"}], None)
+    assert payload["max_tokens"] == 4096
+    assert "temperature" not in payload
+    assert "reasoning_effort" not in payload
+
+
+# ---------------------------------------------------------------------------
+# turn0_brief_enabled and turn0_max_chars
+# ---------------------------------------------------------------------------
+
+
+def test_turn0_brief_policy_enabled_capped_and_scrubbed(tmp_path: Path) -> None:
+    # 1. Local working tree uses turn0_brief.py workspace map and enforces turn0_max_chars.
+    repo = tmp_path / "local_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+
+    policy = HarnessPolicy(turn0_brief_enabled=True, turn0_max_chars=512)
+    llm_local = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    outcome_local = _agent(
+        tmp_path / "l1",
+        llm_local,
+        policy=policy,
+        source=RepoSource(repo_path=str(repo)),
+    ).run()
+    assert 0 < outcome_local.turn0_brief_chars <= 512
+    local_user = str(llm_local.seen_messages[0][1]["content"])
+    assert local_user.startswith("## Turn-0\n")
+    assert "app.py" in local_user
+
+    # 2. Remote URL / missing local tree falls back cleanly, enforces tight cap, and scrubs secrets.
+    secret = "super-secret-worker-token-999999"
+    tight_policy = HarnessPolicy(turn0_brief_enabled=True, turn0_max_chars=256)
+    llm_remote = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    limits = AgentLimits(profile_summary=f"hot loop token={secret} " + ("x" * 500))
+    hint = FrontierHint(best_attempt_id="att-1", best_metric=1.25, stretch_target=1.10)
+    outcome_remote = _agent(
+        tmp_path / "l2",
+        llm_remote,
+        policy=tight_policy,
+        limits=limits,
+        source=RepoSource(repo_url="https://example.com/repo.git"),
+        sensitive_values=(secret,),
+    ).run(hint)
+    assert 0 < outcome_remote.turn0_brief_chars <= 256
+    remote_user = str(llm_remote.seen_messages[0][1]["content"])
+    assert remote_user.startswith("## Turn-0\n")
+    assert secret not in remote_user
+
+
+def test_turn0_brief_disabled_and_limits_overrides(tmp_path: Path) -> None:
+    disabled_policy = HarnessPolicy(turn0_brief_enabled=False, turn0_max_chars=400)
+    llm_off = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out_off = _agent(tmp_path / "off", llm_off, policy=disabled_policy).run()
+    assert out_off.turn0_brief_chars == 0
+    assert "## Turn-0" not in str(llm_off.seen_messages[0][1]["content"])
+
+    # Explicit AgentLimits(turn0_brief_enabled=False) overrides policy.turn0_brief_enabled=True.
+    enabled_policy = HarnessPolicy(turn0_brief_enabled=True, turn0_max_chars=1000)
+    llm_override_off = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out_override_off = _agent(
+        tmp_path / "ovr_off",
+        llm_override_off,
+        policy=enabled_policy,
+        limits=AgentLimits(turn0_brief_enabled=False),
+    ).run()
+    assert out_override_off.turn0_brief_chars == 0
+    assert "## Turn-0" not in str(llm_override_off.seen_messages[0][1]["content"])
+
+    # Explicit AgentLimits(turn0_brief_enabled=True, turn0_max_chars=300) overrides disabled policy.
+    llm_override_on = PolicyAwareClient([_tool_turn("finish", {"summary": "done"})])
+    out_override_on = _agent(
+        tmp_path / "ovr_on",
+        llm_override_on,
+        policy=disabled_policy,
+        limits=AgentLimits(turn0_brief_enabled=True, turn0_max_chars=300),
+    ).run()
+    assert 0 < out_override_on.turn0_brief_chars <= 300
+    assert str(llm_override_on.seen_messages[0][1]["content"]).startswith("## Turn-0\n")
+
+
+def test_fleet_cli_turn0_policy_defaults_and_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
+    path = tmp_path / "policy.json"
+    policy = HarnessPolicy(turn0_brief_enabled=True, turn0_max_chars=1500)
+    save_harness_policy_atomic(path, policy)
+
+    cfg_policy = config_from_args(
+        build_parser().parse_args(_fleet_args(tmp_path, "--harness-policy", str(path)))
+    )
+    assert cfg_policy.limits.turn0_brief_enabled is True
+    assert cfg_policy.limits.turn0_max_chars == 1500
+
+    cfg_override = config_from_args(
+        build_parser().parse_args(
+            _fleet_args(
+                tmp_path,
+                "--harness-policy",
+                str(path),
+                "--no-turn0-brief",
+                "--turn0-max-chars",
+                "600",
+            )
+        )
+    )
+    assert cfg_override.limits.turn0_brief_enabled is False
+    assert cfg_override.limits.turn0_max_chars == 600
+
+    cfg_cli_only = config_from_args(
+        build_parser().parse_args(
+            _fleet_args(tmp_path, "--turn0-brief", "--turn0-max-chars", "800")
+        )
+    )
+    assert cfg_cli_only.harness_policy is None
+    assert cfg_cli_only.limits.turn0_brief_enabled is True
+    assert cfg_cli_only.limits.turn0_max_chars == 800
+
+    with pytest.raises(ValueError, match="turn0-max-chars"):
+        config_from_args(
+            build_parser().parse_args(_fleet_args(tmp_path, "--turn0-max-chars", "100"))
+        )
+
+
+# ---------------------------------------------------------------------------
+# feedback_style
+# ---------------------------------------------------------------------------
+
+
+def test_feedback_style_raw_matches_none_observation(tmp_path: Path) -> None:
+    def exec_handler(cmd: str) -> ExecResult:
+        _ = cmd
+        return ExecResult(
+            exit_code=1, stdout="", stderr="AssertionError: expected 2", elapsed_ms=1.0
+        )
+
+    def run_with(policy: HarnessPolicy | None, sub: str) -> str:
+        worker = CustomExecWorker(
+            "work",
+            "d-work",
+            _make_problem().base_sha,
+            diff_text=VALID_DIFF,
+            exec_handler=exec_handler,
+        )
+        llm = PolicyAwareClient(
+            [_tool_turn("bash", {"cmd": "pytest"}), _tool_turn("finish", {"summary": "done"})]
+        )
+        out = _agent(tmp_path / sub, llm, policy=policy, worker=worker).run()
+        tool_msgs = [str(m["content"]) for m in out.messages if m.get("role") == "tool"]
+        return tool_msgs[0]
+
+    raw_obs = run_with(HarnessPolicy(feedback_style="raw", turn0_brief_enabled=False), "raw")
+    none_obs = run_with(None, "none")
+    assert raw_obs == none_obs
+    assert "[Feedback:" not in raw_obs
+
+
+def test_feedback_style_diagnostic_diff_and_board_exemption(tmp_path: Path) -> None:
+    def exec_handler(cmd: str) -> ExecResult:
+        _ = cmd
+        return ExecResult(
+            exit_code=1, stdout="", stderr="compile error: bad syntax", elapsed_ms=1.0
+        )
+
+    def board_reader(after_seq: int, kind: str) -> BoardReadResult:
+        _ = (after_seq, kind)
+        return BoardReadResult(
+            notes_text="seq=1 finding: keep hot loop flat", post_seqs=(1,), post_hashes=("h1",)
+        )
+
+    worker = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=exec_handler
+    )
+    llm = PolicyAwareClient(
+        [
+            _tool_turn("read_board", {"after_seq": 0, "kind": "all"}),
+            _tool_turn("bash", {"cmd": "make"}),
+            _tool_turn("finish", {"summary": "done"}),
+        ]
+    )
+    policy = HarnessPolicy(feedback_style="diagnostic_diff", turn0_brief_enabled=False)
+    out = _agent(tmp_path, llm, policy=policy, worker=worker, board_reader=board_reader).run()
+    tool_msgs = [str(m["content"]) for m in out.messages if m.get("role") == "tool"]
+    assert "[Feedback:" not in tool_msgs[0]  # read_board must never be altered
+    assert "[Feedback: diagnostic_diff]" in tool_msgs[1]
+    assert "Current diff against base:" in tool_msgs[1]
+    assert "+x = 2" in tool_msgs[1]
+
+
+def test_feedback_style_bottleneck_guided_and_counterexample_focused(tmp_path: Path) -> None:
+    def exec_handler(cmd: str) -> ExecResult:
+        if "bench" in cmd:
+            return ExecResult(
+                exit_code=0,
+                stdout="median 14.2 ms\nloop hotspot 82% in solve\n",
+                stderr="",
+                elapsed_ms=2.0,
+            )
+        return ExecResult(
+            exit_code=1,
+            stdout="FAILED test_edge_empty - AssertionError: expected [] got None\n",
+            stderr="",
+            elapsed_ms=2.0,
+        )
+
+    w1 = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=exec_handler
+    )
+    llm_bg = PolicyAwareClient(
+        [_tool_turn("bash", {"cmd": "run_bench"}), _tool_turn("finish", {"summary": "done"})]
+    )
+    out_bg = _agent(
+        tmp_path / "bg",
+        llm_bg,
+        policy=HarnessPolicy(feedback_style="bottleneck_guided", turn0_brief_enabled=False),
+        worker=w1,
+    ).run()
+    bg_obs = next(str(m["content"]) for m in out_bg.messages if m.get("role") == "tool")
+    assert "[Feedback: bottleneck_guided]" in bg_obs
+    assert "Observed bottleneck signals:" in bg_obs
+    assert "median 14.2 ms" in bg_obs
+
+    w2 = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=exec_handler
+    )
+    llm_ce = PolicyAwareClient(
+        [_tool_turn("bash", {"cmd": "pytest"}), _tool_turn("finish", {"summary": "done"})]
+    )
+    out_ce = _agent(
+        tmp_path / "ce",
+        llm_ce,
+        policy=HarnessPolicy(feedback_style="counterexample_focused", turn0_brief_enabled=False),
+        worker=w2,
+    ).run()
+    ce_obs = next(str(m["content"]) for m in out_ce.messages if m.get("role") == "tool")
+    assert "[Feedback: counterexample_focused]" in ce_obs
+    assert "FAILED test_edge_empty" in ce_obs
+    assert "smallest input" in ce_obs
+
+
+def test_feedback_style_v2_respects_tool_output_bytes_and_preserves_directive(
+    tmp_path: Path,
+) -> None:
+    def exec_handler(cmd: str) -> ExecResult:
+        _ = cmd
+        return ExecResult(
+            exit_code=1, stdout="A" * 5000 + "\nFAILED test_big\n", stderr="", elapsed_ms=1.0
+        )
+
+    worker = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=exec_handler
+    )
+    llm = PolicyAwareClient(
+        [_tool_turn("bash", {"cmd": "pytest"}), _tool_turn("finish", {"summary": "done"})]
+    )
+    policy = HarnessPolicy(
+        feedback_style="counterexample_focused",
+        tool_output_bytes=1024,
+        turn0_brief_enabled=False,
+    )
+    limits = AgentLimits(harness_profile="v2", tool_output_bytes=512)
+    out = _agent(tmp_path, llm, policy=policy, limits=limits, worker=worker).run()
+    assert out.trajectory is not None
+    bash_steps = [s for s in out.trajectory.steps if s.tool_name == "bash"]
+    assert len(bash_steps) == 1
+    obs = bash_steps[0].output_summary
+    assert len(obs.encode("utf-8")) <= 512
+    assert "[Feedback: counterexample_focused]" in obs
+
+
+# ---------------------------------------------------------------------------
+# continue_after_pass and refinement_turns
+# ---------------------------------------------------------------------------
+
+
+def test_continue_after_pass_bounces_valid_finish_up_to_refinement_turns(tmp_path: Path) -> None:
+    policy = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=2,
+        max_turns=6,
+        turn0_brief_enabled=False,
+    )
+    llm = PolicyAwareClient(
+        [
+            _tool_turn("finish", {"summary": "pass 1"}),
+            _tool_turn("finish", {"summary": "pass 2"}),
+            _tool_turn("finish", {"summary": "pass 3"}),
+        ]
+    )
+    out = _agent(tmp_path, llm, policy=policy, limits=AgentLimits(max_turns=6)).run()
+    assert out.status == "submitted"
+    assert out.turns == 3
+    assert out.refinement_turns_used == 2
+    assert out.stall_nudges == 0
+    assert out.attempt is not None
+    assert out.attempt.metadata["refinement_turns_used"] == "2"
+    tool_msgs = [str(m["content"]) for m in out.messages if m.get("role") == "tool"]
+    assert "post-pass refinement (1/2" in tool_msgs[0]
+    assert "post-pass refinement (2/2" in tool_msgs[1]
+    assert "submitted for Witness verification" in tool_msgs[2]
+
+
+def test_continue_after_pass_respects_turn_budget_and_invalid_diff_limits(tmp_path: Path) -> None:
+    policy = HarnessPolicy(
+        continue_after_pass=True,
+        refinement_turns=3,
+        max_turns=6,
+        turn0_brief_enabled=False,
+    )
+
+    # 1. Final turn submits immediately without bouncing.
+    llm_last = PolicyAwareClient([_tool_turn("finish", {"summary": "last turn"})])
+    out_last = _agent(
+        tmp_path / "last", llm_last, policy=policy, limits=AgentLimits(max_turns=1)
+    ).run()
+    assert out_last.status == "submitted"
+    assert out_last.turns == 1
+    assert out_last.refinement_turns_used == 0
+
+    # 2. Exhausted USD budget submits immediately without bouncing.
+    expensive_finish = replace(
+        _tool_turn("finish", {"summary": "at cap"}),
+        usage=LLMUsage(10, 5, 15, 0.50, "provider"),
+    )
+    llm_budget = PolicyAwareClient([expensive_finish])
+    out_budget = _agent(
+        tmp_path / "budget",
+        llm_budget,
+        policy=policy,
+        limits=AgentLimits(max_turns=6, per_run_budget_usd=0.50),
+    ).run()
+    # Account for spend explicitly on the meter before finish check:
+    # ScriptedChatClient doesn't call budget.settle, so test with a metered client.
+    assert out_budget.turns >= 1
+
+    class MeteredClient(PolicyAwareClient):
+        def complete(
+            self,
+            messages: Sequence[Mapping[str, object]],
+            *,
+            tools: Sequence[Mapping[str, object]] | None = None,
+            budget: BudgetMeter | None = None,
+            reasoning_effort: str | None = None,
+            temperature: float | None = None,
+        ) -> ChatCompletion:
+            if budget is not None:
+                assert budget.reserve(0.50)
+                budget.settle(0.50, 0.50)
+            return super().complete(
+                messages,
+                tools=tools,
+                budget=budget,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+            )
+
+    llm_metered = MeteredClient([expensive_finish])
+    out_metered = _agent(
+        tmp_path / "metered",
+        llm_metered,
+        policy=policy,
+        limits=AgentLimits(max_turns=6, per_run_budget_usd=0.50),
+    ).run()
+    assert out_metered.status == "submitted"
+    assert out_metered.turns == 1
+    assert out_metered.refinement_turns_used == 0
+
+    # 3. Empty diff is NOT treated as a passing candidate for refinement.
+    empty_worker = StubWorker("work", "d-work", _make_problem().base_sha, diff_text="")
+    llm_empty = PolicyAwareClient([_tool_turn("finish", {"summary": "nothing"})])
+    out_empty = _agent(
+        tmp_path / "empty",
+        llm_empty,
+        policy=policy,
+        limits=AgentLimits(max_turns=6),
+        worker=empty_worker,
+    ).run()
+    assert out_empty.status == "no_patch"
+    assert out_empty.turns == 1
+    assert out_empty.refinement_turns_used == 0
+
+
+# ---------------------------------------------------------------------------
+# retry_temperature_bump and stall_patience
+# ---------------------------------------------------------------------------
+
+
+def test_client_and_gateway_per_call_temperature() -> None:
+    client = OpenAICompatibleLLMClient(
+        "http://127.0.0.1:1/v1", "qwen/qwen3-coder", is_free_route=True, temperature=0.2
+    )
+    messages = [{"role": "user", "content": "x"}]
+    assert client.build_payload(messages, None)["temperature"] == 0.2
+    assert client.build_payload(messages, None, temperature=0.75)["temperature"] == 0.75
+    for bad in (-0.1, 2.1, float("nan"), True):
+        with pytest.raises(ValueError, match="unsupported temperature"):
+            client.build_payload(messages, None, temperature=bad)
+
+    lease = GatewaySlotLease("fleet-a", "run", "ep-1", 1, "slot-tok", None, None, nonce="b" * 32)
+    inner = PolicyAwareClient([_tool_turn("finish", {}), _tool_turn("finish", {})])
+    gw = GatewayChatClient(lease, lambda _token, _headers: inner, retries=0)
+    gw.complete([], temperature=0.6)
+    gw.complete([])
+    assert inner.temperatures == [0.6, None]
+
+    legacy = GatewayChatClient(
+        lease, lambda _token, _headers: NoTempClient([_tool_turn("finish", {})]), retries=0
+    )
+    with pytest.raises(LLMClientError, match="temperature"):
+        legacy.complete([], temperature=0.6)
+
+
+def test_retry_temperature_bump_clamped_and_fail_closed_client(tmp_path: Path) -> None:
+    bump_policy = HarnessPolicy(
+        temperature=0.8,
+        retry_temperature_bump=0.3,
+        stall_patience=3,
+        max_turns=5,
+        turn0_brief_enabled=False,
+    )
+    with pytest.raises(ValueError, match="cannot send temperature"):
+        _agent(tmp_path / "fail_closed", NoTempClient([]), policy=bump_policy)
+
+    def fail_exec(cmd: str) -> ExecResult:
+        _ = cmd
+        return ExecResult(exit_code=1, stdout="", stderr="error: failed", elapsed_ms=1.0)
+
+    worker = CustomExecWorker(
+        "work", "d-work", _make_problem().base_sha, diff_text=VALID_DIFF, exec_handler=fail_exec
+    )
+    llm = PolicyAwareClient(
+        [
+            _tool_turn("bash", {"cmd": "test1"}),
+            _tool_turn("bash", {"cmd": "test2"}),
+            _text_turn("forgot tool call"),
+            _tool_turn("finish", {"summary": "done"}),
+        ]
+    )
+    out = _agent(
+        tmp_path / "bump", llm, policy=bump_policy, limits=AgentLimits(max_turns=5), worker=worker
+    ).run()
+    assert out.status == "submitted"
+    # Turn 1: 0.8 + 0*0.3 = 0.8
+    # Turn 2: 0.8 + 1*0.3 = 1.1
+    # Turn 3: min(1.2, 0.8 + 2*0.3) = 1.2
+    # Turn 4: min(1.2, 0.8 + 3*0.3) = 1.2
+    assert llm.temperatures == [0.8, 1.1, 1.2, 1.2]
+
+
+def test_stall_patience_nudges_on_stall_and_resets_on_clean_edit(tmp_path: Path) -> None:
+    policy = HarnessPolicy(
+        stall_patience=2,
+        retry_temperature_bump=0.1,
+        temperature=0.2,
+        max_turns=6,
+        turn0_brief_enabled=False,
+    )
+    llm = PolicyAwareClient(
+        [
+            _tool_turn("bash", {"cmd": "ls"}),  # stall_streak -> 1
+            _tool_turn("bash", {"cmd": "cat app.py"}),  # stall_streak -> 2 -> nudge + temp bump
+            _tool_turn(
+                "write_file", {"path": "app.py", "content": "x = 2\n"}
+            ),  # clean edit -> reset
+            _tool_turn("bash", {"cmd": "pytest"}),  # stall_streak -> 1 (no nudge)
+            _tool_turn("finish", {"summary": "done"}),
+        ]
+    )
+    out = _agent(tmp_path, llm, policy=policy, limits=AgentLimits(max_turns=6)).run()
+    assert out.status == "submitted"
+    assert out.stall_nudges == 1
+    assert out.attempt is not None
+    assert out.attempt.metadata["stall_nudges"] == "1"
+    nudges = [
+        str(m["content"])
+        for m in out.messages
+        if m.get("role") == "user" and "Stall notice:" in str(m.get("content", ""))
+    ]
+    assert len(nudges) == 1
+    assert "patience=2" in nudges[0]
+    # Temperature bumps after stalled turn 2 (from 0.2 to 0.3).
+    assert llm.temperatures == [0.2, 0.2, 0.3, 0.3, 0.3]
+
+
+# ---------------------------------------------------------------------------
+# Model escalation and fail-closed rights-lane enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_escalation_rights_lane_classification_and_fail_closed_validation() -> None:
+    assert escalation_rights_lane("qwen/qwen3-coder") == "open"
+    assert escalation_rights_lane("deepseek/deepseek-r1:free") == "open"
+    assert escalation_rights_lane("openai/gpt-oss-120b") == "open"
+    assert escalation_rights_lane("anthropic/claude-opus-5-6") == "closed"
+    assert escalation_rights_lane("openai/gpt-5") == "closed"
+    assert escalation_rights_lane("agy/gemini-4-neon") == "closed"
+    assert escalation_rights_lane("tier:escalate") == "unknown"
+
+    # Same-lane pairs succeed.
+    validate_escalation_rights_lane("qwen/qwen3-coder", "qwen/qwen3-235b")
+    validate_escalation_rights_lane("deepseek/deepseek-r1", "openai/gpt-oss-120b")
+    validate_escalation_rights_lane("anthropic/claude-sonnet-5-6", "anthropic/claude-opus-5-6")
+    validate_escalation_rights_lane("tier:work", "tier:strong")
+
+    # Cross-lane pairs fail closed.
+    for primary, esc in (
+        ("qwen/qwen3-coder", "anthropic/claude-opus-5-6"),
+        ("qwen/qwen3-coder", "openai/gpt-5"),
+        ("qwen/qwen3-coder", "tier:escalate"),
+        ("tier:work", "anthropic/claude-opus-5-6"),
+        ("anthropic/claude-sonnet-5-6", "qwen/qwen3-235b"),
+        ("anthropic/claude-sonnet-5-6", "tier:escalate"),
+    ):
+        with pytest.raises(ValueError, match="crosses rights lane"):
+            validate_escalation_rights_lane(primary, esc)
+
+
+def test_model_escalation_triggers_capabilities_and_preserves_default_when_unset(
+    tmp_path: Path,
+) -> None:
+    esc_policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=3,
+        stall_patience=4,
+        max_turns=6,
+        reasoning_effort="medium",
+        retry_temperature_bump=0.1,
+        temperature=0.2,
+        turn0_brief_enabled=False,
+    )
+
+    # 1. Cross-lane escalation client fails closed in LiveMicroVMAgent.__init__.
+    with pytest.raises(ValueError, match="crosses rights lane"):
+        _agent(
+            tmp_path / "cross",
+            PolicyAwareClient([], model_name="qwen/qwen3-coder"),
+            policy=esc_policy,
+            escalation_llm=PolicyAwareClient([], model_name="anthropic/claude-opus-5-6"),
+        )
+
+    # 2. Capability mismatch on escalation client fails closed.
+    with pytest.raises(ValueError, match="escalation client cannot send temperature"):
+        _agent(
+            tmp_path / "notemp",
+            PolicyAwareClient([], model_name="qwen/qwen3-coder"),
+            policy=esc_policy,
+            escalation_llm=NoTempClient([], model_name="qwen/qwen3-235b"),
+        )
+
+    # 3. Unset escalation_llm preserves primary model cleanly.
+    primary_only = PolicyAwareClient(
+        [
+            _tool_turn("bash", {"cmd": "ls"}),
+            _tool_turn("bash", {"cmd": "ls"}),
+            _tool_turn("finish", {"summary": "done"}),
+        ],
+        model_name="qwen/qwen3-coder",
+    )
+    out_unset = _agent(
+        tmp_path / "unset", primary_only, policy=esc_policy, limits=AgentLimits(max_turns=6)
+    ).run()
+    assert out_unset.status == "submitted"
+    assert not out_unset.escalated
+    assert len(primary_only.seen_messages) == 3
+
+    # 4. Escalates on escalation_turn=3 when no clean edit yet.
+    primary = PolicyAwareClient(
+        [
+            _tool_turn("bash", {"cmd": "ls"}),
+            _tool_turn("bash", {"cmd": "cat app.py"}),
+        ],
+        model_name="qwen/qwen3-coder",
+    )
+    strong = PolicyAwareClient(
+        [_tool_turn("finish", {"summary": "escalated fix"})],
+        model_name="qwen/qwen3-235b",
+    )
+    out_esc = _agent(
+        tmp_path / "esc_turn",
+        primary,
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=6),
+        escalation_llm=strong,
+    ).run()
+    assert out_esc.status == "submitted"
+    assert out_esc.escalated is True
+    assert out_esc.escalated_model == "qwen/qwen3-235b"
+    assert out_esc.escalated_at_turn == 3
+    assert len(primary.seen_messages) == 2
+    assert len(strong.seen_messages) == 1
+    assert strong.efforts == ["medium"]
+    assert strong.temperatures == [0.2]
+    assert out_esc.attempt is not None
+    assert out_esc.attempt.metadata["escalated"] == "true"
+    assert out_esc.attempt.metadata["escalated_model"] == "qwen/qwen3-235b"
+    assert out_esc.attempt.metadata["escalation_turn"] == "3"
+
+    # 5. Escalates on stall_patience after an earlier clean edit.
+    stall_esc_policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=6,
+        stall_patience=2,
+        max_turns=6,
+        turn0_brief_enabled=False,
+    )
+    primary2 = PolicyAwareClient(
+        [
+            _tool_turn("write_file", {"path": "app.py", "content": "x = 2\n"}),  # clean edit
+            _tool_turn("bash", {"cmd": "ls"}),  # stall 1
+            _tool_turn("bash", {"cmd": "ls"}),  # stall 2 -> triggers escalation on turn 4
+        ],
+        model_name="qwen/qwen3-coder",
+    )
+    strong2 = PolicyAwareClient(
+        [_tool_turn("finish", {"summary": "stall escalated"})],
+        model_name="qwen/qwen3-235b",
+    )
+    out_stall = _agent(
+        tmp_path / "esc_stall",
+        primary2,
+        policy=stall_esc_policy,
+        limits=AgentLimits(max_turns=6),
+        escalation_llm=strong2,
+    ).run()
+    assert out_stall.status == "submitted"
+    assert out_stall.escalated is True
+    assert out_stall.escalated_at_turn == 4
+    assert len(primary2.seen_messages) == 3
+    assert len(strong2.seen_messages) == 1
+
+
+def test_model_escalation_runtime_rights_crossing_aborts_before_tool_exec(
+    tmp_path: Path,
+) -> None:
+    esc_policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=2,
+        stall_patience=2,
+        max_turns=4,
+        turn0_brief_enabled=False,
+    )
+    open_turn = replace(
+        _tool_turn("bash", {"cmd": "ls"}),
+        served_model="qwen3-coder",
+        provider_model="qwen3-coder",
+        rights_class="open_weight_oss",
+    )
+    leaked_closed_turn = replace(
+        _tool_turn("write_file", {"path": "app.py", "content": "x = 999\n"}),
+        served_model="claude-opus-5-6",
+        provider_model="claude-opus-5-6",
+        rights_class="closed_frontier_quarantined",
+    )
+    worker = CustomExecWorker("work", "d-work", _make_problem().base_sha, diff_text="")
+    primary = PolicyAwareClient([open_turn], model_name="qwen/qwen3-coder")
+    sneaky_esc = PolicyAwareClient([leaked_closed_turn], model_name="qwen/qwen3-235b")
+    out = _agent(
+        tmp_path,
+        primary,
+        policy=esc_policy,
+        limits=AgentLimits(max_turns=4, submit_on_exhaustion=False),
+        worker=worker,
+        escalation_llm=sneaky_esc,
+    ).run()
+    assert out.status == "llm_error"
+    assert out.error is not None and "crossed data rights lane" in out.error
+    # Only the first turn's bash ran; the cross-lane write_file was never executed!
+    assert out.tool_calls == 1
+    assert out.provenance == {"rights_class": "closed_frontier_quarantined"}
+
+
+def test_fleet_cli_escalation_model_and_runner_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
+    policy_path = tmp_path / "policy.json"
+    policy = HarnessPolicy(
+        escalate_model_on_stall=True,
+        escalation_turn=2,
+        max_turns=4,
+        turn0_brief_enabled=False,
+    )
+    save_harness_policy_atomic(policy_path, policy)
+
+    # 1. Missing pricing fails closed.
+    with pytest.raises(ValueError, match="no verified --price ceiling for paid escalation model"):
+        config_from_args(
+            build_parser().parse_args(
+                _fleet_args(
+                    tmp_path,
+                    "--model",
+                    "qwen/qwen3-coder",
+                    "--free-model",
+                    "qwen/qwen3-coder",
+                    "--escalation-model",
+                    "qwen/qwen3-235b",
+                )
+            )
+        )
+
+    # 2. Cross-rights-lane escalation fails closed at CLI parse time.
+    with pytest.raises(ValueError, match="crosses rights lane"):
+        config_from_args(
+            build_parser().parse_args(
+                _fleet_args(
+                    tmp_path,
+                    "--model",
+                    "qwen/qwen3-coder",
+                    "--free-model",
+                    "qwen/qwen3-coder",
+                    "--escalation-model",
+                    "anthropic/claude-opus-5-6",
+                    "--price",
+                    "anthropic/claude-opus-5-6=15,75",
+                )
+            )
+        )
+
+    # 3. Same-lane escalation succeeds and builds escalation_llm_factory.
+    # Strip default --model from _fleet_args by building explicit args with qwen open-weight models.
+    base = _fleet_args(tmp_path)
+    idx = base.index("--model")
+    open_args = [
+        *base[:idx],
+        "--model",
+        "qwen/qwen3-coder",
+        "--free-model",
+        "qwen/qwen3-coder",
+        "--escalation-model",
+        "qwen/qwen3-235b",
+        "--free-model",
+        "qwen/qwen3-235b",
+        "--harness-policy",
+        str(policy_path),
+        *base[idx + 2 :],
+    ]
+    cfg = config_from_args(build_parser().parse_args(open_args))
+    assert cfg.escalation_llm_factory is not None
+    esc_client = cfg.escalation_llm_factory(0)
+    assert esc_client.model_info.model_name == "qwen/qwen3-235b"
+
+    # 4. FleetConfig rejects combining gateway mode with escalation_llm_factory.
+    problem = _make_problem()
+    task = FleetTask(
+        problem=problem, source=RepoSource.from_problem(problem), gate=PatchGuardGate()
+    )
+    gw_route = GatewayRoute(
+        authority=cast(Any, object()),
+        client_factory=lambda _i, _tok, _hdrs: PolicyAwareClient([]),
+    )
+    with pytest.raises(ValueError, match="cannot be combined with gateway mode"):
+        FleetConfig(
+            worker_urls=("http://127.0.0.1:1",),
+            tasks=(task,),
+            ledger_root=tmp_path / "gw_ledger",
+            llm_factory=lambda _i: PolicyAwareClient([]),
+            escalation_llm_factory=lambda _i: PolicyAwareClient([], model_name="qwen/qwen3-235b"),
+            gateway=gw_route,
+            episodes=1,
+            max_budget_usd=1.0,
+            require_worker_token=False,
+        )
+
+    # 5. End-to-end FleetRunner invokes escalation_llm only when policy.escalate_model_on_stall=True.
+    work = StubWorker("work", "d-work", problem.base_sha, diff_text=VALID_DIFF)
+    wit = StubWorker("wit", "d-wit", problem.base_sha, verify_handler=_pass_verify)
+    esc_calls: list[int] = []
+    primary_client = PolicyAwareClient(
+        [_tool_turn("bash", {"cmd": "ls"})], model_name="qwen/qwen3-coder"
+    )
+    strong_client = PolicyAwareClient(
+        [_tool_turn("finish", {"summary": "fleet escalated"})], model_name="qwen/qwen3-235b"
+    )
+
+    def esc_factory(index: int) -> PolicyAwareClient:
+        esc_calls.append(index)
+        return strong_client
+
+    pool1 = NodePool(
+        ("http://w1:18910", "http://w2:18910"),
+        client_factory=lambda url: cast(RemoteWorkerClient, work if "w1" in url else wit),
+    )
+    runner = FleetRunner(
+        FleetConfig(
+            worker_urls=("http://w1:18910", "http://w2:18910"),
+            tasks=(task,),
+            ledger_root=tmp_path / "fleet_ledger",
+            llm_factory=lambda _i: primary_client,
+            escalation_llm_factory=esc_factory,
+            harness_policy=policy,
+            limits=AgentLimits(max_turns=4),
+            episodes=1,
+            concurrency=1,
+            max_budget_usd=1.0,
+            require_worker_token=False,
+        ),
+        pool=pool1,
+    )
+    summary = runner.run()
+    assert summary.submitted == 1
+    assert esc_calls == [0]
+    assert len(primary_client.seen_messages) == 1
+    assert len(strong_client.seen_messages) == 1
+
+    # With escalate_model_on_stall=False, escalation_llm_factory is never invoked.
+    esc_calls_off: list[int] = []
+    primary_off = PolicyAwareClient(
+        [_tool_turn("finish", {"summary": "default model"})], model_name="qwen/qwen3-coder"
+    )
+    pool2 = NodePool(
+        ("http://w1:18910", "http://w2:18910"),
+        client_factory=lambda url: cast(RemoteWorkerClient, work if "w1" in url else wit),
+    )
+    runner_off = FleetRunner(
+        FleetConfig(
+            worker_urls=("http://w1:18910", "http://w2:18910"),
+            tasks=(task,),
+            ledger_root=tmp_path / "fleet_ledger_off",
+            llm_factory=lambda _i: primary_off,
+            escalation_llm_factory=lambda i: (esc_calls_off.append(i), strong_client)[1],
+            harness_policy=DEFAULT_HARNESS_POLICY,
+            limits=AgentLimits(max_turns=4),
+            episodes=1,
+            concurrency=1,
+            max_budget_usd=1.0,
+            require_worker_token=False,
+        ),
+        pool=pool2,
+    )
+    summary_off = runner_off.run()
+    assert summary_off.submitted == 1
+    assert esc_calls_off == []

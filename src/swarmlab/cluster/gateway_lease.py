@@ -57,6 +57,7 @@ from swarmlab.harness.live_agent import (
     OpenAICompatibleLLMClient,
     supports_reasoning_effort,
     supports_session_affinity,
+    supports_temperature,
 )
 
 __all__ = [
@@ -668,6 +669,7 @@ class GatewayChatClient:
         budget: BudgetMeter | None = None,
         session_affinity: str | None = None,
         reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> ChatCompletion:
         with self._lock:
             turn = self._turn
@@ -685,6 +687,12 @@ class GatewayChatClient:
                                     "client cannot send reasoning_effort", billing="not_billed"
                                 )
                             send = partial(send, reasoning_effort=reasoning_effort)
+                        if temperature is not None:
+                            if not supports_temperature(client):
+                                raise LLMClientError(
+                                    "client cannot send temperature", billing="not_billed"
+                                )
+                            send = partial(send, temperature=temperature)
                         if session_affinity is not None and supports_session_affinity(client):
                             send = partial(send, session_affinity=session_affinity)
                         completion = send(messages, tools=tools, budget=budget)
