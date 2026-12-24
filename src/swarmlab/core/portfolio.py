@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cmp_to_key
 from math import lcm
 from typing import Literal, cast
@@ -103,6 +103,78 @@ def _require_inference_tier(value: object, name: str) -> InferenceTier:
     return cast(InferenceTier, value)
 
 
+HIBERNATION_PRESSURE_MODES: frozenset[str] = frozenset(
+    {"normal", "mem_pressure", "io_throttle", "io_freeze", "hard_freeze"}
+)
+_MAX_WIRE_SLOTS = 1 << 20
+_MAX_WIRE_INT = (1 << 53) - 1
+
+
+@dataclass(frozen=True)
+class HibernationCapacity:
+    """Capacity a worker advertises in ``hibernation_v1``.
+
+    Active slots are physical reservations, including boots, thaws and unsafe teardown.
+    A logical session counts once, whether it is resident, moving or asleep.
+    """
+
+    worker_epoch: int
+    max_active_exec_slots: int
+    active_exec_slots: int
+    max_hibernated_session_slots: int
+    hibernated_session_slots: int
+    max_logical_sessions: int
+    logical_sessions: int
+    wake_queue_depth: int
+    admissible_new: int
+    pressure_mode: str = "normal"
+
+    def __post_init__(self) -> None:
+        _require_int(self.worker_epoch, "worker_epoch", minimum=1, maximum=_MAX_WIRE_INT)
+        for name in (
+            "max_active_exec_slots",
+            "active_exec_slots",
+            "max_hibernated_session_slots",
+            "hibernated_session_slots",
+            "max_logical_sessions",
+            "logical_sessions",
+            "wake_queue_depth",
+            "admissible_new",
+        ):
+            _require_int(getattr(self, name), name, maximum=_MAX_WIRE_SLOTS)
+        for used, limit in (
+            ("active_exec_slots", "max_active_exec_slots"),
+            ("hibernated_session_slots", "max_hibernated_session_slots"),
+            ("logical_sessions", "max_logical_sessions"),
+            ("wake_queue_depth", "hibernated_session_slots"),
+        ):
+            if getattr(self, used) > getattr(self, limit):
+                raise ValueError(f"{used} must be <= {limit}")
+        if self.max_logical_sessions > (
+            self.max_active_exec_slots + self.max_hibernated_session_slots
+        ):
+            raise ValueError("max_logical_sessions exceeds active plus hibernated capacity")
+        if self.pressure_mode not in HIBERNATION_PRESSURE_MODES:
+            raise ValueError("unknown pressure_mode")
+
+    @property
+    def free_slots(self) -> int:
+        """New starts that fit both limits without taking the last wake headroom."""
+        if self.pressure_mode == "hard_freeze":
+            return 0
+        # A one-slot worker cannot both share its slot and hold it back.
+        headroom = int(self.hibernated_session_slots > 0 and self.max_active_exec_slots > 1)
+        active_room = self.max_active_exec_slots - self.active_exec_slots
+        return max(
+            0,
+            min(
+                self.admissible_new,
+                active_room - max(headroom, self.wake_queue_depth),
+                self.max_logical_sessions - self.logical_sessions,
+            ),
+        )
+
+
 @dataclass(frozen=True)
 class WorkerCapability:
     """Compute capacity and eligibility snapshot for a single cluster worker."""
@@ -117,6 +189,7 @@ class WorkerCapability:
     witness_only: bool = False
     pressure_bps: int = 0
     pressure_saturated: bool = False
+    hibernation: HibernationCapacity | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.worker_id, "worker_id")
@@ -131,10 +204,35 @@ class WorkerCapability:
         _require_bool(self.witness_only, "witness_only")
         _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=10000)
         _require_bool(self.pressure_saturated, "pressure_saturated")
+        if self.hibernation is not None:
+            _require_instance(self.hibernation, HibernationCapacity, "hibernation")
 
     @property
     def free_slots(self) -> int:
-        return self.max_slots - self.active_slots
+        free = self.max_slots - self.active_slots
+        return free if self.hibernation is None else min(free, self.hibernation.free_slots)
+
+    def with_tracked(self, tracked: int) -> WorkerCapability:
+        """Account for rollouts already dispatched here that the worker may not show yet.
+
+        Without hibernation every rollout occupies a slot. With it, a tracked rollout may
+        be asleep, so only those missing from the worker's logical count are added.
+        """
+        _require_int(tracked, "tracked")
+        hib = self.hibernation
+        if hib is None:
+            return replace(self, active_slots=min(self.max_slots, max(self.active_slots, tracked)))
+        unseen = max(0, tracked - hib.logical_sessions)
+        return replace(
+            self,
+            active_slots=min(self.max_slots, self.active_slots + unseen),
+            hibernation=replace(
+                hib,
+                active_exec_slots=min(hib.max_active_exec_slots, hib.active_exec_slots + unseen),
+                logical_sessions=min(hib.max_logical_sessions, hib.logical_sessions + unseen),
+                admissible_new=max(0, hib.admissible_new - unseen),
+            ),
+        )
 
     @property
     def is_rollout_eligible(self) -> bool:

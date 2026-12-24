@@ -424,27 +424,27 @@ def _read_bounded(response: IO[bytes], limit: int) -> bytes:
     return data
 
 
-def _error_body_message(exc: urllib.error.HTTPError) -> str:
+def _error_body(exc: urllib.error.HTTPError) -> tuple[str, str | None]:
+    """Read an error reply once. Return its message and the worker's ``error_code``."""
     try:
         raw = exc.read(_MAX_ERROR_BODY_BYTES)
     except (OSError, HTTPException):
-        return ""
+        return "", None
     finally:
         exc.close()
     try:
         parsed: object = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError:
-        return raw.decode("utf-8", errors="replace")
-    if isinstance(parsed, dict):
-        parsed_map = cast(dict[str, object], parsed)
-        error = parsed_map.get("error")
-        if isinstance(error, str):
-            return error
-        if isinstance(error, dict):
-            message = cast(dict[str, object], error).get("message")
-            if isinstance(message, str):
-                return message
-    return ""
+        return raw.decode("utf-8", errors="replace"), None
+    if not isinstance(parsed, dict):
+        return "", None
+    parsed_map = cast(dict[str, object], parsed)
+    raw_code = parsed_map.get("error_code")
+    code = raw_code if isinstance(raw_code, str) else None
+    error = parsed_map.get("error")
+    if isinstance(error, dict):
+        error = cast(dict[str, object], error).get("message")
+    return (error if isinstance(error, str) else ""), code
 
 
 # ---------------------------------------------------------------------------
@@ -455,9 +455,18 @@ def _error_body_message(exc: urllib.error.HTTPError) -> str:
 class WorkerError(RuntimeError):
     """Raised when the worker daemon is unreachable or rejects a request."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        *,
+        retry_after_s: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after_s = retry_after_s
+        self.error_code = error_code
 
 
 class WorkerProtocolError(WorkerError):
@@ -1142,6 +1151,17 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
     )
 
 
+WAKE_RETRY_BUDGET_S = 120.0
+
+
+def _retry_after_s(headers: object) -> int | None:
+    """Parse a delta-seconds Retry-After, clamped to 1..30. Dates are ignored."""
+    raw = headers.get("Retry-After") if isinstance(headers, HTTPMessage) else None
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,6}", raw, re.ASCII):
+        return None
+    return max(1, min(30, int(raw)))
+
+
 class RemoteWorkerClient:
     """Stdlib client for one cluster worker daemon (``http://10.77.0.X:18910``)."""
 
@@ -1161,6 +1181,10 @@ class RemoteWorkerClient:
         self._token = token if token else None
         self._timeout_s = timeout_s
         self._max_response_bytes = max_response_bytes
+        # Session lease epochs, present only for workers with hibernation enabled.
+        # The think-hint thread reads and updates them concurrently with the agent.
+        self._leases: dict[str, int] = {}
+        self._lease_lock = threading.Lock()
         # Workers live on a private mesh: never route through environment proxies.
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirectHandler()
@@ -1198,11 +1222,14 @@ class RemoteWorkerClient:
             with self._opener.open(request, timeout=timeout_s or self._timeout_s) as response:
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
-            detail = _diagnostic(_error_body_message(exc), secrets)
+            message, error_code = _error_body(exc)
+            detail = _diagnostic(message, secrets)
             raise WorkerError(
                 f"worker {method} {path.split('?', 1)[0]} returned HTTP {exc.code}"
                 + (f": {detail}" if detail else ""),
                 status=exc.code,
+                retry_after_s=_retry_after_s(exc.headers),
+                error_code=error_code,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as exc:
             # A reply cut short is a transport outage, like a reset connection.
@@ -1287,6 +1314,8 @@ class RemoteWorkerClient:
                 frozen_paths=frozen_paths,
             )
         obj = self._request("POST", "/v1/sessions", payload, timeout_s=self._timeout_s + 180)
+        if isinstance(created := obj.get("session_id"), str):
+            self._note_lease(created, obj.get("hibernation"), created=True)
         return self._parse(
             lambda: SessionInfo(
                 session_id=_get_str(obj, "session_id"),
@@ -1304,12 +1333,80 @@ class RemoteWorkerClient:
             raise WorkerProtocolError("invalid session id")
         return f"/v1/sessions/{session_id}{suffix}"
 
+    def _note_lease(self, session_id: str, view: object, *, created: bool = False) -> None:
+        """Advance a lease epoch. Late replies never lower one or revive a deleted session."""
+        if isinstance(view, dict):
+            epoch = cast(dict[object, object], view).get("lease_epoch")
+            if type(epoch) is int and epoch >= 0:
+                with self._lease_lock:
+                    if created or session_id in self._leases:
+                        self._leases[session_id] = max(epoch, self._leases.get(session_id, 0))
+
+    def _guest_request(
+        self, session_id: str, suffix: str, payload: Mapping[str, object], *, timeout_s: float
+    ) -> dict[str, object]:
+        """Send one guest operation, waiting while its session is busy or queued to wake.
+
+        Only a 429, or a 409 marked ``session_busy``, is resent, and only with Retry-After.
+        The worker sends those before the guest sees the operation, so the unchanged request
+        cannot run twice. Any other 409, such as a stale epoch, is final.
+        """
+        deadline = time.monotonic() + WAKE_RETRY_BUDGET_S
+        while True:
+            try:
+                obj = self._request(
+                    "POST", self._session_path(session_id, suffix), payload, timeout_s=timeout_s
+                )
+            except WorkerError as exc:
+                delay = exc.retry_after_s
+                refused = exc.status == 429 or (
+                    exc.status == 409 and exc.error_code == "session_busy"
+                )
+                if not refused or delay is None or time.monotonic() + delay > deadline:
+                    raise
+                time.sleep(delay)
+                continue
+            self._note_lease(session_id, obj.get("hibernation"))
+            return obj
+
+    def supports_think_hints(self, session_id: str) -> bool:
+        with self._lease_lock:
+            return session_id in self._leases
+
+    def think(
+        self,
+        session_id: str,
+        *,
+        phase: Literal["start", "end"],
+        turn_seq: int,
+        expected_wait_ms: int = 0,
+        timeout_s: float = 2.0,
+    ) -> None:
+        """Send one advisory think hint. Raises ``WorkerError`` like any other request."""
+        with self._lease_lock:
+            epoch = self._leases.get(session_id)
+        if epoch is None:
+            return
+        obj = self._request(
+            "POST",
+            self._session_path(session_id, "/think"),
+            {
+                "phase": phase,
+                "turn_seq": turn_seq,
+                "lease_epoch": epoch,
+                "request_id": uuid.uuid4().hex,
+                "expected_wait_ms": expected_wait_ms,
+            },
+            timeout_s=timeout_s,
+        )
+        self._note_lease(session_id, obj)
+
     def exec(
         self, session_id: str, cmd: str, *, cwd: str = GUEST_REPO_DIR, timeout_s: int = 120
     ) -> ExecResult:
-        obj = self._request(
-            "POST",
-            self._session_path(session_id, "/exec"),
+        obj = self._guest_request(
+            session_id,
+            "/exec",
             {"cmd": cmd, "cwd": cwd, "timeout_s": timeout_s},
             timeout_s=timeout_s + 15,
         )
@@ -1323,9 +1420,7 @@ class RemoteWorkerClient:
         )
 
     def diff(self, session_id: str) -> DiffResult:
-        obj = self._request(
-            "POST", self._session_path(session_id, "/diff"), {}, timeout_s=self._timeout_s + 60
-        )
+        obj = self._guest_request(session_id, "/diff", {}, timeout_s=self._timeout_s + 60)
         return self._parse(
             lambda: DiffResult(
                 diff=_get_str(obj, "diff"),
@@ -1335,6 +1430,8 @@ class RemoteWorkerClient:
         )
 
     def delete_session(self, session_id: str) -> bool:
+        with self._lease_lock:
+            self._leases.pop(session_id, None)
         obj = self._request("DELETE", self._session_path(session_id))
         return obj.get("ok") is True
 
@@ -1840,7 +1937,7 @@ class OpenAICompatibleLLMClient:
             with self._opener.open(request, timeout=self._timeout_s) as response:
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
-            detail = _diagnostic(_error_body_message(exc), secrets)
+            detail = _diagnostic(_error_body(exc)[0], secrets)
             definite = 400 <= exc.code < 500 and exc.code not in (408, 499)
             raise LLMClientError(
                 f"chat completions returned HTTP {exc.code}" + (f": {detail}" if detail else ""),
@@ -2231,7 +2328,7 @@ UNKNOWN_OUTCOME = (
 )
 
 # Worker statuses that prove the command never started inside the guest.
-_EXEC_NOT_STARTED = frozenset({400, 401, 403, 404, 409, 413, 429})
+_EXEC_NOT_STARTED = frozenset({400, 401, 403, 404, 409, 410, 413, 429})
 
 
 class MicroVMToolbox:
@@ -4454,6 +4551,76 @@ def _contributor_slug(text: str) -> str:
     return slug[:120]
 
 
+class ThinkHinter:
+    """Send think hints from one background thread. The agent never waits on or sees them.
+
+    When the worker is slow, only the newest hints are kept. A new ``end`` replaces all that
+    is queued and a new ``start`` replaces a queued ``start``, so at most two hints wait and
+    the latest ``end`` is never dropped for a stale ``start``. ``close`` returns at once, and
+    the thread still sends a queued ``end`` before it exits.
+    """
+
+    def __init__(self, send: Callable[..., object], session_id: str) -> None:
+        self._send = send
+        self._session_id = session_id
+        self._pending: list[tuple[Literal["start", "end"], int, int]] = []
+        self._ready = threading.Condition()
+        self._closed = False
+        self._last_wait_ms = 0
+        self._started_at = 0.0
+        self._thread = threading.Thread(target=self._run, name="think-hints", daemon=True)
+        self._thread.start()
+
+    def start(self, turn_seq: int) -> None:
+        self._started_at = time.monotonic()
+        # Predict from the previous turn; the first turn makes no claim.
+        with self._ready:
+            if not self._closed:
+                ends = [hint for hint in self._pending if hint[0] == "end"]
+                self._pending = [*ends, ("start", turn_seq, self._last_wait_ms)]
+                self._ready.notify()
+
+    def end(self, turn_seq: int) -> None:
+        elapsed = int((time.monotonic() - self._started_at) * 1000)
+        self._last_wait_ms = max(0, min(3_600_000, elapsed))
+        with self._ready:
+            if not self._closed:
+                self._pending = [("end", turn_seq, 0)]
+                self._ready.notify()
+
+    def close(self) -> None:
+        with self._ready:
+            self._closed = True
+            self._pending = [hint for hint in self._pending if hint[0] == "end"]
+            self._ready.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: bool(self._pending) or self._closed)
+                if not self._pending:
+                    return
+                phase, turn_seq, wait_ms = self._pending.pop(0)
+            try:
+                self._send(
+                    self._session_id, phase=phase, turn_seq=turn_seq, expected_wait_ms=wait_ms
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).debug("think hint dropped: %s", type(exc).__name__)
+
+
+def _think_hinter(worker: object, session_id: str) -> ThinkHinter | None:
+    """Return a hinter only for a worker client that supports hints for this session."""
+    try:
+        supports = getattr(worker, "supports_think_hints", None)
+        send = getattr(worker, "think", None)
+        if callable(supports) and callable(send) and supports(session_id) is True:
+            return ThinkHinter(send, session_id)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("think hints disabled: %s", type(exc).__name__)
+    return None
+
+
 class LiveMicroVMAgent:
     """Multi-turn tool-using agent bound to one live worker microVM session.
 
@@ -4743,6 +4910,7 @@ class LiveMicroVMAgent:
             max_write_bytes=limits.max_write_bytes,
             journal=self._journal,
         )
+        hinter = _think_hinter(self._worker, session.session_id)
         diff: DiffResult | None = None
         finished = False
         turns_without_edit = 0
@@ -4779,8 +4947,14 @@ class LiveMicroVMAgent:
                         f"tool output cap per call: {limits.tool_output_bytes} bytes."
                     )
                     messages[-1]["content"] = str(messages[-1]["content"]) + tail
+                if hinter:
+                    hinter.start(turn + 1)
                 try:
-                    completion = self._llm.complete(messages, tools=tools, budget=self._budget)
+                    try:
+                        completion = self._llm.complete(messages, tools=tools, budget=self._budget)
+                    finally:
+                        if hinter:
+                            hinter.end(turn + 1)
                 except BudgetExceededError as exc:
                     outcome.status, outcome.error = "budget_exhausted", str(exc)
                     outcome.turns = turn
@@ -4881,6 +5055,8 @@ class LiveMicroVMAgent:
         except WorkerError as exc:
             outcome.status, outcome.error = "worker_error", str(exc)
         finally:
+            if hinter:
+                hinter.close()
             outcome.messages = messages
             outcome.observed_board_seqs = tuple(board_state.observed_posts.keys())
             outcome.observed_board_hashes = tuple(board_state.observed_posts.values())

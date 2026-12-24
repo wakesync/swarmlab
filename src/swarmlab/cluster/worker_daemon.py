@@ -39,7 +39,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -48,8 +48,10 @@ from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_P
 from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
 from swarmlab.contracts.fp2 import fp2_screen_command_allowed
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.core.hibernation import EventSink, SessionCapabilities, ThinkPhase
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
+from swarmlab.sandbox.checkpoint import CheckpointEngine, Image
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
@@ -63,6 +65,7 @@ from swarmlab.sandbox.firecracker import (
     RunReceipt,
     _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
+    reclaim_vm,
 )
 from swarmlab.sandbox.flashprove_mirror import build_narrow_mirror, fp2_budget
 from swarmlab.sandbox.gpu_slot_pool import (
@@ -82,6 +85,16 @@ from swarmlab.sandbox.storage_hygiene import (
 )
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
+from .hibernation import (
+    GuestAdapter,
+    GuestReadiness,
+    HibernationConfig,
+    HibernationController,
+    HibernationRejected,
+    PressureSampler,
+    make_host_sampler,
+    monotonic_ms,
+)
 from .host_pressure import HostPressureSnapshot, sample_host_pressure
 from .worker_ticket import TicketEnforcer
 
@@ -485,6 +498,15 @@ class _Exec(BaseModel):
     timeout_s: int = Field(default=120, ge=1, le=1800)
 
 
+class _Think(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    phase: Literal["start", "end"]
+    turn_seq: int = Field(ge=1, lt=1 << 53)
+    lease_epoch: int = Field(ge=0, lt=1 << 53)
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    expected_wait_ms: int = Field(ge=0, le=3_600_000)
+
+
 class _Gc(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -513,6 +535,54 @@ class _Slot:
     lock: threading.Lock = field(default_factory=threading.Lock)
     gpu: GpuLease | None = None
     touched: float = field(default_factory=time.monotonic)
+
+
+class ResidentOnlyAdapter:
+    """Teardown for real VMs. It cannot checkpoint, so it is only valid without an engine."""
+
+    def idle_barrier(self, vm: FirecrackerInteractiveSession) -> bool:
+        return False
+
+    def pause(self, vm: FirecrackerInteractiveSession) -> None:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def seal(self, vm: FirecrackerInteractiveSession, epoch: int) -> Image:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def resume(self, vm: FirecrackerInteractiveSession) -> None:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def new_jail(self, template: FirecrackerInteractiveSession) -> FirecrackerInteractiveSession:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def load_paused(self, vm: FirecrackerInteractiveSession, image: Image) -> None:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def resume_ready(self, vm: FirecrackerInteractiveSession) -> GuestReadiness:
+        raise NotImplementedError("no checkpoint adapter configured")
+
+    def teardown(self, vm: FirecrackerInteractiveSession) -> bool:
+        vm.close()
+        if vm.teardown_clean:
+            return True
+        # close() runs once. A later sweep must check the cgroup itself.
+        return vm.cgroup_dir is not None and reclaim_vm(vm.cgroup_root, vm.parent_cgroup, vm.vm_id)
+
+
+@dataclass(frozen=True)
+class HibernationDeps:
+    """Injected runtime for hibernation. Sessions can only sleep when ``engine`` is set."""
+
+    engine: CheckpointEngine | None = None
+    adapter: GuestAdapter[FirecrackerInteractiveSession] | None = None
+    sampler: PressureSampler | None = None
+    sink: EventSink | None = None
+    now_ms: Callable[[], int] = monotonic_ms
+    nvme_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.engine is not None and self.adapter is None:
+            raise ValueError("a checkpoint engine requires a guest adapter")
 
 
 class _Server(ThreadingHTTPServer):
@@ -890,9 +960,15 @@ class ClusterWorkerDaemon:
         verify_slots: int | None = None,
         build_sha: str | None = None,
         enable_pmu: bool = False,
+        hibernation_config: HibernationConfig | None = None,
+        hibernation_deps: HibernationDeps | None = None,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
+        if hibernation_config is not None and (exclusive_verify or ticket_enforcer is not None):
+            raise ValueError("hibernation cannot be enabled on a witness or ticketed worker")
+        if hibernation_config is None and hibernation_deps is not None:
+            raise ValueError("hibernation_deps requires hibernation_config")
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
             ip in ipaddress.IPv4Network(net)
@@ -901,6 +977,8 @@ class ClusterWorkerDaemon:
         if not private and not (ip.is_unspecified and allow_insecure_wildcard):
             raise ValueError("bind to private IPv4 or loopback")
         self.token = _validate_token(token)
+        # One bearer token is one tenant. Derive it from the credential, never from a request.
+        self._tenant = hashlib.sha256(b"swarmlab-tenant\0" + self.token).hexdigest()[:32]
         if max_sessions < 1 or idle_seconds <= 0:
             raise ValueError("invalid worker limits")
         if (
@@ -987,11 +1065,30 @@ class ClusterWorkerDaemon:
         self._close_started = threading.Lock()
         self._drain_thread: threading.Thread | None = None
         self._drain_errors: list[Exception] = []
+        self._thaws: dict[str, tuple[int, int]] = {}
+        self.hibernation: HibernationController[FirecrackerInteractiveSession] | None = None
+        self._nvme_root: Path | None = None
+        if hibernation_config is not None:
+            deps = hibernation_deps or HibernationDeps()
+            self._nvme_root = deps.nvme_root
+            self.hibernation = HibernationController(
+                replace(hibernation_config, idle_ttl_ms=max(1, int(idle_seconds * 1000))),
+                active_capacity=max_sessions,
+                adapter=deps.adapter or ResidentOnlyAdapter(),
+                host=_SessionHost(self),
+                sampler=deps.sampler or make_host_sampler(self.pool.ramdisk),
+                engine=deps.engine,
+                now_ms=deps.now_ms,
+                sink=deps.sink,
+                foreign_slots=lambda: self.active_verifies,
+            )
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
-        self.server = _Server(
-            (host, port), self._handler(), 2 * max(max_sessions, verify_slots or 1) + 8
+        # Sleeping sessions send hints and queue wakes too, so they need connections.
+        clients = max(
+            max_sessions, verify_slots or 1, self.hibernation.max_logical if self.hibernation else 0
         )
+        self.server = _Server((host, port), self._handler(), 2 * clients + 8)
         if ticket_enforcer and ticket_enforcer.tls:
             self.server.socket = ticket_enforcer.tls.wrap_socket(
                 self.server.socket, server_side=True, do_handshake_on_connect=False
@@ -1059,12 +1156,16 @@ class ClusterWorkerDaemon:
             if self.cores:
                 # HTTP and reaper threads inherit the housekeeping core.
                 os.sched_setaffinity(0, self.cores[0])
+            if self.hibernation is not None:
+                self.hibernation.start()
             self.thread.start()
             self.reaper.start()
             if self.thin:
                 self.maintenance.start()
                 self.thin[0].set_maintenance_thread(self.maintenance.ident)
         except BaseException:
+            if self.hibernation is not None:
+                self.hibernation.close()
             if self.thin is not None:
                 self.thin[0].close()
                 self.thin = None
@@ -1080,6 +1181,8 @@ class ClusterWorkerDaemon:
         if not self._close_started.acquire(blocking=False):
             return
         self.stop_event.set()
+        if self.hibernation is not None:
+            self.hibernation.stop_admission()
 
         # Even HTTP shutdown and VM close can block. Transfer ownership to one
         # finisher and bound only the caller's wait, never the owners' lifetime.
@@ -1091,7 +1194,7 @@ class ClusterWorkerDaemon:
                         for sock in self.handshakes:
                             with contextlib.suppress(OSError):
                                 sock.shutdown(socket.SHUT_RDWR)
-                        for sid in reversed(self.sessions):
+                        for sid in reversed(self.sessions) if self.hibernation is None else ():
                             cleanup.callback(self._delete, sid, idle_only=True)
             except Exception as exc:
                 logging.getLogger(__name__).exception("worker shutdown failed")
@@ -1134,8 +1237,11 @@ class ClusterWorkerDaemon:
             if self.thin is not None:
                 cleanup.callback(setattr, self, "thin", None)
                 cleanup.callback(self._drain_thin, self.thin[0], deadline)
-            for sid in reversed(list(self.sessions)):
-                cleanup.callback(self._delete, sid)
+            if self.hibernation is not None:
+                cleanup.callback(self.hibernation.close)
+            else:
+                for sid in reversed(list(self.sessions)):
+                    cleanup.callback(self._delete, sid)
 
     def _acquire(self, *, verify: bool, vcpus: int = 1) -> int | None:
         # Publish admission before dropping the lock, including the VM boot window.
@@ -1168,6 +1274,44 @@ class ClusterWorkerDaemon:
         with self.lock:
             self._admitted_sessions -= 1
             self.capacity.release()
+
+    def reserve_thaw(self, sid: str, template: FirecrackerInteractiveSession) -> None:
+        try:
+            self._acquire(verify=False)
+            try:
+                held = self._reserve_resources(
+                    template.mem_mib, template.work_mib, include_snapshot_cache=False
+                )
+            except BaseException:
+                self._release_session()
+                raise
+        except _HTTPError as exc:
+            raise HibernationRejected(exc.code, str(exc)) from exc
+        with self.lock:
+            self._thaws[sid] = held
+
+    def attach_thaw(self, sid: str, vm: FirecrackerInteractiveSession) -> None:
+        with self.lock:
+            req_mem, req_disk = self._thaws.pop(sid)
+            self._reserved_mem_mib -= req_mem
+            self._reserved_ramdisk_mib -= req_disk
+            self.sessions[sid] = _Slot(vm, mem_mib=vm.mem_mib, work_mib=vm.work_mib)
+
+    def cancel_thaw(self, sid: str) -> None:
+        with self.lock:
+            req_mem, req_disk = self._thaws.pop(sid)
+        self._release_resources(req_mem, req_disk)
+        self._release_session()
+
+    def release_resident(self, sid: str) -> None:
+        with self.lock:
+            slot = self.sessions.pop(sid)
+        # A late sweep can confirm the cgroup is gone, but not that the GPU was left clean.
+        fault = None if slot.vm.teardown_clean else "VM teardown failed"
+        try:
+            self._release_gpu(slot.gpu, fault)
+        finally:
+            self._release_session()
 
     def _needs_staging_tmpfs(self, *, has_repo: bool) -> bool:
         return has_repo and (
@@ -1931,14 +2075,55 @@ class ClusterWorkerDaemon:
         finally:
             self._release_gpu(gpu, fault)
 
+    def _publish_slot(
+        self,
+        sid: str,
+        req: _Create,
+        vm: FirecrackerInteractiveSession,
+        gpu: GpuLease | None,
+        held: tuple[int, int],
+    ) -> None:
+        """Move boot-time reservations onto a session slot. Caller holds ``lock``."""
+        req_mem, req_disk = held
+        assert self._reserved_mem_mib >= req_mem >= 0
+        assert self._reserved_ramdisk_mib >= req_disk >= 0
+        self._reserved_mem_mib -= req_mem
+        self._reserved_ramdisk_mib -= req_disk
+        self.sessions[sid] = _Slot(
+            vm,
+            gpu=gpu,
+            mem_mib=req.mem_mib,
+            work_mib=req.work_mib if self.thin is None else 0,
+        )
+
     def _create(self, req: _Create) -> dict[str, object]:
-        self._acquire(verify=False)
+        try:
+            self._acquire(verify=False)
+        except _HTTPError:
+            if self.hibernation is not None:
+                self.hibernation.note_backlog()
+            raise
+        sid = uuid.uuid4().hex
+        registered = False
         gpu = None
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
         try:
             gpu = self._reserve_gpu("session")
+            if self.hibernation is not None:
+                self.hibernation.register(
+                    sid,
+                    tenant=self._tenant,
+                    capabilities=SessionCapabilities(
+                        has_gpu=gpu is not None,
+                        quiesceable=self.hibernation.engine is not None,
+                        has_external_drive=self.thin_config is not None,
+                        has_network=req.bridge_gateway,
+                    ),
+                    resident_bytes=req.mem_mib << 20,
+                )
+                registered = True
             if (
                 req.seed_patch
                 and not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok
@@ -2002,7 +2187,6 @@ class ClusterWorkerDaemon:
                     )
             if req.seed_patch:
                 self._seed_guest(vm, req.seed_patch)
-            sid = uuid.uuid4().hex
             response: dict[str, object] = {
                 "session_id": sid,
                 "node": self.node,
@@ -2014,27 +2198,29 @@ class ClusterWorkerDaemon:
             with self.lock:
                 if self.stop_event.is_set():
                     raise _HTTPError(503, "worker stopping")
-                slot = _Slot(
-                    vm,
-                    gpu=gpu,
-                    mem_mib=req.mem_mib,
-                    work_mib=req.work_mib if self.thin is None else 0,
-                )
-                assert self._reserved_mem_mib >= req_mem >= 0
-                assert self._reserved_ramdisk_mib >= req_disk >= 0
-                self._reserved_mem_mib -= req_mem
-                self._reserved_ramdisk_mib -= req_disk
+                self._publish_slot(sid, req, vm, gpu, (req_mem, req_disk))
                 req_mem = 0
                 req_disk = 0
-                self.sessions[sid] = slot
+            if self.hibernation is not None:
+                response["hibernation"] = self.hibernation.activate(sid, vm)
             return response
         except BaseException as error:
-            try:
-                self._close_gpu_vm(vm, gpu)
-            finally:
-                if req_mem or req_disk:
-                    self._release_resources(req_mem, req_disk)
-                self._release_session()
+            if self.hibernation is not None and registered and vm is not None:
+                # The slot, memory and GPU stay charged until the controller confirms the
+                # jail is gone. It then frees them once, through release_resident.
+                with self.lock:
+                    if sid not in self.sessions:
+                        self._publish_slot(sid, req, vm, gpu, (req_mem, req_disk))
+                self.hibernation.abort_boot(sid, vm)
+            else:
+                try:
+                    if self.hibernation is not None and registered:
+                        self.hibernation.abort_boot(sid, None)
+                    self._close_gpu_vm(vm, gpu)
+                finally:
+                    if req_mem or req_disk:
+                        self._release_resources(req_mem, req_disk)
+                    self._release_session()
             if isinstance(error, ThinPressure):
                 raise _HTTPError(429, "thin pool high watermark") from error
             if isinstance(error, ThinUnavailable):
@@ -2349,6 +2535,36 @@ class ClusterWorkerDaemon:
             raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
         return remaining
 
+    def _guest_op(self, sid: str, action: str, raw: bytes) -> dict[str, object]:
+        """Run exec or diff through the controller, waking the session first if needed."""
+        controller = self.hibernation
+        assert controller is not None
+        # Reject a bad request before it can wake anything.
+        req = _Exec.model_validate_json(raw) if action == "exec" else None
+        vm = controller.begin_op(sid)
+        lost = False
+        gpu: GpuLease | None = None
+        try:
+            with self.lock:
+                slot = self.sessions.get(sid)
+                gpu = slot.gpu if slot else None
+            if req is None:
+                payload = vm.git_diff()
+            else:
+                start = time.monotonic()
+                result = vm.exec(self._gpu_command(gpu, req.cmd), req.cwd, req.timeout_s)
+                if gpu and _guest_timed_out(
+                    result, req.timeout_s, (time.monotonic() - start) * 1000
+                ):
+                    raise GuestTimeoutError("GPU session timed out")
+                payload = cast(dict[str, object], result.model_dump())
+        except BaseException as exc:
+            lost = isinstance(exc, GuestTimeoutError) or gpu is not None
+            raise
+        finally:
+            controller.end_op(sid, lost=lost)
+        return {**payload, "hibernation": controller.session_view(sid)}
+
     def _delete(self, sid: str, *, expired: bool = False, idle_only: bool = False) -> None:
         with self.lock:
             slot = self.sessions.get(sid)
@@ -2380,7 +2596,8 @@ class ClusterWorkerDaemon:
 
     def _reap_once(self) -> None:
         with self.lock:
-            ids = list(self.sessions)
+            # The hibernation controller expires its own sessions.
+            ids = list(self.sessions) if self.hibernation is None else []
         for sid in ids:
             try:
                 self._delete(sid, expired=True)
@@ -2570,6 +2787,12 @@ class ClusterWorkerDaemon:
                 "host pressure sampling failed: %s", type(exc).__name__
             )
             host_pressure = HostPressureSnapshot(available=False).to_dict()
+        hibernation: dict[str, object] = {}
+        if self.hibernation is not None:
+            capacity = self._hibernation_health(self.hibernation, verifies, free_cap)
+            hibernation = {"hibernation_v1": capacity}
+            # Old coordinators see only starts this worker would admit right now.
+            active = maximum - min(maximum - active, cast(int, capacity["admissible_new"]))
         return {
             **gpu,
             "hardware": self.hardware,
@@ -2598,7 +2821,31 @@ class ClusterWorkerDaemon:
             "snapshots_cached": snapshots_cached,
             "host_pressure": host_pressure,
             "storage_health": self._storage_health(),
+            **hibernation,
         }
+
+    def _hibernation_health(
+        self,
+        controller: HibernationController[FirecrackerInteractiveSession],
+        verifies: int,
+        free_cap: int,
+    ) -> dict[str, object]:
+        tiers: dict[str, int] = {}
+        for name, root in (("ram_tmpfs", self.pool.ramdisk), ("nvme", self._nvme_root)):
+            if root is not None:
+                try:
+                    st = os.statvfs(root)
+                    tiers[name] = st.f_bavail * st.f_frsize
+                except OSError:
+                    tiers[name] = 0
+        capacity = controller.health(tiers)
+        # Verifies share the physical slots but never belong to the controller. It already
+        # subtracts them from admissible_new, after holding back slots for wakes.
+        capacity["active_exec_slots"] = min(
+            self.max_sessions, cast(int, capacity["active_exec_slots"]) + verifies
+        )
+        capacity["admissible_new"] = min(cast(int, capacity["admissible_new"]), free_cap)
+        return capacity
 
     def _route(self, method: str, path: str, raw: bytes) -> dict[str, object]:
         if (method, path) == ("GET", "/v1/health"):
@@ -2621,10 +2868,29 @@ class ClusterWorkerDaemon:
             return self._verify(_Verify.model_validate_json(raw))
         if (method, path) == ("POST", "/v1/gc"):
             return self._gc(_Gc.model_validate_json(raw or b"{}"))
-        match = re.fullmatch(r"/v1/sessions/([0-9a-f]{32})(?:/(exec|diff))?", path)
+        actions = "exec|diff" if self.hibernation is None else "exec|diff|think"
+        match = re.fullmatch(rf"/v1/sessions/([0-9a-f]{{32}})(?:/({actions}))?", path)
         if not match:
             raise _HTTPError(404, "unknown endpoint")
         sid, action = match.groups()
+        if self.hibernation is not None:
+            if method == "DELETE" and not action:
+                self.hibernation.delete(sid)
+                return {"ok": True, "session_id": sid}
+            if method != "POST" or not action:
+                raise _HTTPError(404, "unknown endpoint")
+            if action != "think":
+                return self._guest_op(sid, action, raw)
+            hint = _Think.model_validate_json(raw)
+            return self.hibernation.think(
+                sid,
+                tenant=self._tenant,
+                phase=ThinkPhase(hint.phase),
+                turn_seq=hint.turn_seq,
+                lease_epoch=hint.lease_epoch,
+                request_id=hint.request_id,
+                expected_wait_ms=hint.expected_wait_ms,
+            )
         if method == "DELETE" and not action:
             self._delete(sid)
             return {"ok": True, "session_id": sid}
@@ -2708,6 +2974,7 @@ class ClusterWorkerDaemon:
 
             def respond(self) -> None:
                 code = 200
+                retry_after: int | None = None
                 try:
                     if not hmac.compare_digest(
                         self.headers.get("X-Swarmlab-Worker-Token", "").encode("utf-8"),
@@ -2742,6 +3009,11 @@ class ClusterWorkerDaemon:
                         payload = owner._route(self.command, self.path, body)
                 except _HTTPError as exc:
                     code, payload = exc.code, {"error": str(exc)}
+                except HibernationRejected as exc:
+                    code, payload = exc.code, {"error": exc.reason}
+                    if exc.error_code is not None:
+                        payload["error_code"] = exc.error_code
+                    retry_after = exc.retry_after_s
                 except GuestTimeoutError:
                     logging.getLogger(__name__).exception(
                         "worker 504 %s %s", self.command, self.path.partition("?")[0]
@@ -2763,12 +3035,33 @@ class ClusterWorkerDaemon:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                if retry_after is not None:
+                    self.send_header("Retry-After", str(retry_after))
                 self.end_headers()
                 self.wfile.write(data)
 
             do_GET = do_POST = do_DELETE = respond
 
         return Handler
+
+
+class _SessionHost:
+    """Charge thawed sessions against the same slot and memory limits as new ones."""
+
+    def __init__(self, daemon: ClusterWorkerDaemon) -> None:
+        self._daemon = daemon
+
+    def reserve(self, sid: str, template: FirecrackerInteractiveSession) -> None:
+        self._daemon.reserve_thaw(sid, template)
+
+    def attach(self, sid: str, vm: FirecrackerInteractiveSession) -> None:
+        self._daemon.attach_thaw(sid, vm)
+
+    def cancel(self, sid: str) -> None:
+        self._daemon.cancel_thaw(sid)
+
+    def release(self, sid: str) -> None:
+        self._daemon.release_resident(sid)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2852,6 +3145,12 @@ def main(argv: list[str] | None = None) -> int:
         "scored verifies avoid 1 ms counter multiplexing overhead; cgroup and PSI telemetry "
         "remains active.",
     )
+    parser.add_argument(
+        "--enable-hibernation",
+        action="store_true",
+        help="Accept think hints and report hibernation_v1. This CLI configures no checkpoint "
+        "engine, so sessions stay resident and no extra capacity is advertised.",
+    )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
     parser.add_argument("--thin-pool")
@@ -2896,6 +3195,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
     if args.mem_overhead_mib < 0:
         parser.error("--mem-overhead-mib must be nonnegative")
+    if args.enable_hibernation and (args.exclusive_verify or args.require_ticket):
+        parser.error("--enable-hibernation cannot be used on a witness or ticketed worker")
     enforcer = None
     if args.require_ticket and args.jailed_verify:
         parser.error("--jailed-verify cannot be combined with --require-ticket")
@@ -2969,6 +3270,7 @@ def main(argv: list[str] | None = None) -> int:
         exclusive_verify=args.exclusive_verify,
         verify_slots=args.verify_slots,
         enable_pmu=bool(args.enable_pmu),
+        hibernation_config=HibernationConfig() if args.enable_hibernation else None,
     )
     stopped = threading.Event()
 
