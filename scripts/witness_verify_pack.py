@@ -37,7 +37,9 @@ if sys.argv[2]=='cpu':
     passed=result.verdict=='pass' and result.improved
 else:
     import oss_ticket_pack as oss
-    passed=oss.verify_ticket_patch(task,diff)
+    result=oss.verify_ticket_patch(task,diff)
+    passed=bool(result)
+if getattr(result,'infra_error',None): raise RuntimeError(result.infra_error)
 print(json.dumps(passed))
 """
 

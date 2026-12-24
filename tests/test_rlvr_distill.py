@@ -1117,3 +1117,27 @@ def test_cpu_guest(tmp_path: Path, verdict: str, improved: bool, expected: bool)
         check=True,
     )
     assert json.loads(result.stdout) is expected
+
+
+@pytest.mark.parametrize("pack", ["cpu", "oss"])
+def test_guest_infra_error_emits_no_verdict(tmp_path: Path, pack: str) -> None:
+    import runpy
+
+    guest = runpy.run_path("scripts/witness_verify_pack.py")["_GUEST"]
+    stub = (
+        "from types import SimpleNamespace\n"
+        "def materialize_task(*args): return None\n"
+        "def verify(*args, **kwargs):\n"
+        "    return SimpleNamespace(verdict='pass', improved=True, infra_error='verifier broke')\n"
+        "verify_candidate = verify_ticket_patch = verify\n"
+    )
+    for module in ("cpu_perf_regression", "oss_ticket_pack"):
+        (tmp_path / f"{module}.py").write_text(stub)
+    result = subprocess.run(
+        [sys.executable, "-IBS", "-c", guest, str(tmp_path), pack],
+        input=json.dumps(["task", PATCH]),
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0 and result.stdout == ""
+    assert "verifier broke" in result.stderr
