@@ -7,7 +7,11 @@ import sys
 from pathlib import Path
 from typing import Never
 
-from swarmlab.cluster.replay_drift_audit import Limits, audit
+_SRC = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from swarmlab.cluster.replay_drift_audit import Limits, audit  # noqa: E402
 
 
 class _Parser(argparse.ArgumentParser):
