@@ -204,11 +204,16 @@ CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, body TEXT, admitted REAL
     reserve INTEGER DEFAULT 0, premium INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS intents(key TEXT PRIMARY KEY, id TEXT, generation INTEGER,
     kind TEXT, branch TEXT, sha TEXT, cents INTEGER, strong INTEGER, status TEXT,
-    remote_id TEXT DEFAULT '');
+    remote_id TEXT DEFAULT '', settled INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL,
     kind TEXT, id TEXT, generation INTEGER, body TEXT);
 CREATE TABLE IF NOT EXISTS review_owners(id TEXT PRIMARY KEY, owner TEXT);
 """
+
+
+def model_cents(usd: float) -> int:
+    """Round confirmed nonnegative spend up, including sub-cent calls."""
+    return 0 if usd == 0 else max(1, math.ceil(usd * 100 - 1e-12))
 
 
 class TicketStore:
@@ -248,6 +253,11 @@ class TicketStore:
                         r[1] == "remote_id" for r in db.execute("PRAGMA table_info(intents)")
                     ):
                         db.execute("ALTER TABLE intents ADD COLUMN remote_id TEXT DEFAULT ''")
+                    # Legacy rows may already be settled. Never refund them on replay.
+                    if not any(r[1] == "settled" for r in db.execute("PRAGMA table_info(intents)")):
+                        db.execute(
+                            "ALTER TABLE intents ADD COLUMN settled INTEGER NOT NULL DEFAULT 1"
+                        )
                     db.execute(
                         "INSERT INTO run SELECT 0,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM run)",
                         caps,
@@ -642,11 +652,20 @@ class TicketStore:
             db.execute("UPDATE tickets SET expires=? WHERE id=?", (new_expires, e.ticket.id))
             return next(x for x in self._entries(db) if x.ticket.id == e.ticket.id)
 
+    def release_unbilled_model(self, e: Entry, key: str) -> None:
+        """Refund cents only, retaining the call and phase for quota accounting."""
+        try:
+            self.reconcile_model_cost(e, key, 0)
+        except ValueError as exc:
+            if str(exc) != "stale entry":
+                raise
+            # Expiry wins the race: only a current caller may release funds.
+
     def reconcile_model_cost(self, e: Entry, key: str, actual_cents: int) -> bool:
-        """Reconcile actual integer-cent spend upward for a recorded model intent.
+        """Replace a current model reservation once, then accept only increases.
 
         Returns True when both run-level and ticket-level cent caps still hold.
-        Never reduces a previously reserved charge or adds an extra turn row.
+        Even equal settlement seals the reservation against a later refund.
         Enforces strict generation, state, and lease fencing via ``_current``.
         """
         if type(actual_cents) is not int or actual_cents < 0:
@@ -656,13 +675,15 @@ class TicketStore:
             if e.state not in (State.LEASED, State.REVIEW):
                 raise ValueError("stale entry")
             row = db.execute(
-                "SELECT cents FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
+                "SELECT cents,settled,status FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
                 (key, e.ticket.id, e.generation),
             ).fetchone()
             if row is None:
                 raise ValueError("unknown model intent")
-            if actual_cents > row["cents"]:
-                db.execute("UPDATE intents SET cents=? WHERE key=?", (actual_cents, key))
+            if row["status"] != e.state:
+                raise ValueError("stale entry")
+            if not row["settled"] or actual_cents > row["cents"]:
+                db.execute("UPDATE intents SET cents=?,settled=1 WHERE key=?", (actual_cents, key))
             run = db.execute("SELECT * FROM run").fetchone()
             spent, local = db.execute(
                 "SELECT total(cents), total(cents) FILTER (WHERE id=?) "
@@ -687,13 +708,15 @@ class TicketStore:
             raise ValueError("unknown model intent")
         with self._transaction() as db:
             row = db.execute(
-                "SELECT cents FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
+                "SELECT cents,settled,status FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
                 (key, e.ticket.id, e.generation),
             ).fetchone()
             if row is None:
                 raise ValueError("unknown model intent")
-            if actual_cents > row["cents"]:
-                db.execute("UPDATE intents SET cents=? WHERE key=?", (actual_cents, key))
+            # A late response cannot free capacity, even if it races a live settlement.
+            db.execute(
+                "UPDATE intents SET cents=max(cents,?),settled=1 WHERE key=?", (actual_cents, key)
+            )
             run = db.execute("SELECT * FROM run").fetchone()
             spent, local = db.execute(
                 "SELECT total(cents), total(cents) FILTER (WHERE id=?) "
@@ -834,7 +857,7 @@ class TicketStore:
                 raise ValueError("unknown action")
             inserted = db.execute(
                 "INSERT INTO intents(key,id,generation,kind,branch,sha,cents,strong,status,"
-                "remote_id) VALUES(?,?,?,?,?,?,?,?,?,'') ON CONFLICT DO NOTHING",
+                "remote_id,settled) VALUES(?,?,?,?,?,?,?,?,?,'',0) ON CONFLICT DO NOTHING",
                 (
                     key,
                     e.ticket.id,

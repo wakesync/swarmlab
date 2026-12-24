@@ -40,7 +40,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, cast
 
-from swarmlab.cluster.ticket_store import Entry, State, TicketStore
+from swarmlab.cluster.ticket_store import Entry, State, TicketStore, model_cents
 from swarmlab.contracts.models import SandboxKind
 from swarmlab.contracts.work_ticket import (
     FROZEN_PATHS,
@@ -3856,6 +3856,7 @@ class TicketAgent:
                     )
                 except BudgetExceededError as exc:
                     budget_meter.release(est_usd)
+                    self._store.release_unbilled_model(entry, model_key)
                     close_session()
                     reason = f"budget exceeded: usd ({exc})"
                     state = self._safe_retry(entry, reason, infrastructure=False)
@@ -3869,6 +3870,7 @@ class TicketAgent:
                 except LLMClientError as exc:
                     if exc.billing == "not_billed":
                         budget_meter.release(est_usd)
+                        self._store.release_unbilled_model(entry, model_key)
                     else:
                         budget_meter.hold(est_usd)
                     close_session()
@@ -3882,6 +3884,7 @@ class TicketAgent:
 
                 if completion.model not in served_models:
                     served_models.append(completion.model)
+                actual_cents = charge_cents
                 meter_cost_ok = True
                 if completion.usage.cost_source == "held":
                     budget_meter.hold(est_usd)
@@ -3890,6 +3893,7 @@ class TicketAgent:
                     reported_usd = completion.usage.cost_usd
                     if math.isfinite(reported_usd) and reported_usd >= 0.0:
                         actual_usd = reported_usd
+                        actual_cents = model_cents(actual_usd)
                         if actual_usd > est_usd:
                             delta_usd = actual_usd - est_usd
                             if budget_meter.reserve(delta_usd):
@@ -3903,7 +3907,6 @@ class TicketAgent:
                         budget_meter.hold(est_usd)
                         actual_usd = est_usd
 
-                actual_cents = max(charge_cents, math.ceil(actual_usd * 100.0 - 1e-12))
                 try:
                     store_cost_ok = self._store.reconcile_model_cost(entry, model_key, actual_cents)
                 except ValueError as exc:

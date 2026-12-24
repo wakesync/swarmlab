@@ -1366,3 +1366,12 @@ def test_retry_atomic_record_blocked_by_stop(lab: Lab) -> None:
         )
     assert lab.entry("T1").state is State.CHECKING
     assert lab.store.records("recheck_failed") == ()
+
+
+def test_review_releases_confirmed_zero_and_unbilled(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.write("T1")
+    client = FakeClient(OPUS, LLMClientError("no", billing="not_billed"), APPROVE, usd=0.0)
+    assert lab.review("T1", client).status is ReviewStatus.UNAVAILABLE
+    assert lab.review("T1", client).status is ReviewStatus.APPROVED
+    assert [c.cents for c in lab.store.charges()] == [0, 0]

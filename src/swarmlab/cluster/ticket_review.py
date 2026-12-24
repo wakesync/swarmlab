@@ -22,10 +22,11 @@ from pydantic import BaseModel, ValidationError
 
 from swarmlab.cluster.ticket_agent import safe_scrub, validate_candidate_patch
 from swarmlab.cluster.ticket_git import GitError, run_git
-from swarmlab.cluster.ticket_store import Entry, State, TicketStore
+from swarmlab.cluster.ticket_store import Entry, State, TicketStore, model_cents
 from swarmlab.contracts.hashing import canonical_json
 from swarmlab.contracts.work_ticket import TicketRisk, WorkTicket, is_repository_path
 from swarmlab.harness.live_agent import (
+    BudgetExceededError,
     ChatClient,
     ChatCompletion,
     LLMClientError,
@@ -703,8 +704,11 @@ class TicketReviewer:
 
         try:
             completion = reviewer.client.complete(messages)
-        except (LLMClientError, OSError) as exc:
-            # The provider may have billed, so the reservation stays charged.
+        except (BudgetExceededError, LLMClientError, OSError) as exc:
+            if isinstance(exc, BudgetExceededError) or (
+                isinstance(exc, LLMClientError) and exc.billing == "not_billed"
+            ):
+                store.release_unbilled_model(entry, key)
             return self._outcome(ReviewStatus.UNAVAILABLE, entry, f"reviewer call failed: {exc}")
         actual = self._cents(completion, cents)
         try:
@@ -763,4 +767,4 @@ class TicketReviewer:
         usd = completion.usage.cost_usd
         if completion.usage.cost_source == "held" or not math.isfinite(usd) or usd < 0:
             return reserved
-        return max(reserved, math.ceil(usd * 100 - 1e-9))
+        return model_cents(usd)
