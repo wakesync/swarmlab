@@ -2637,7 +2637,8 @@ class MicroVMToolbox:
                 payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
                 encoded = base64.b64encode(payload).decode("ascii")
                 # Keep the complete file in the VM and stream the payload on stdin so
-                # large edits never hit MAX_ARG_STRLEN or truncated exec observations.
+                # edits avoid argv length limits while staying within worker_daemon's
+                # 65,535-char exec cmd cap.
                 script = (
                     "from __future__ import annotations\n"
                     "import base64, json, os, sys\n"
@@ -2654,6 +2655,10 @@ class MicroVMToolbox:
                     f"{encoded}\n"
                     "__SWARMLAB_EDIT__"
                 )
+                if len(cmd) > 65535:
+                    raise ValueError(
+                        "edit command exceeds 65535 characters; narrow old_text/new_text or use write_file"
+                    )
                 result = self._run(name, cmd)
                 return replace(result, ok=result.ok and result.exit_code == 0)
             if name == "write_file":
@@ -2671,6 +2676,8 @@ class MicroVMToolbox:
                     f"mkdir -p -- {parent} && printf '%s' '{encoded}' | base64 -d > {quoted}"
                     f" && printf 'wrote %s bytes to %s' \"$(wc -c < {quoted})\" {quoted}"
                 )
+                if len(cmd) > 65535:
+                    raise ValueError("write command exceeds 65535 characters")
                 return self._run(name, cmd)
             if name == "search":
                 pattern = args.get("pattern")

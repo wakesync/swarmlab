@@ -5241,3 +5241,57 @@ def test_v2_frozen_finish(
     assert outcome.frozen_finish_bounced is (turns >= 4)
     assert outcome.submitted_reason == ("first" if turns == 3 else "second")
     assert bool(workers[1].verifies) is repair
+
+
+def test_guest_edit_cmd_length_cap_is_recoverable(
+    tmp_path: Path, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.cluster.fleet_dvr import _TOOL_CATEGORY
+    from swarmlab.harness.live_agent import WorkerError
+
+    assert _TOOL_CATEGORY["edit_file"] == "editor"
+
+    sid = "b" * 32
+    workers[0].sessions[sid] = tmp_path
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/big.py").write_text("x = 1\n")
+
+    real_exec = RemoteWorkerClient.exec
+
+    def capped_exec(
+        self: RemoteWorkerClient,
+        session_id: str,
+        cmd: str,
+        *,
+        cwd: str = "/work/repo",
+        timeout_s: int = 120,
+    ) -> Any:
+        if len(cmd) > 65535:
+            raise WorkerError("cmd exceeds 65535 chars", status=400)
+        return real_exec(self, session_id, cmd, cwd=cwd, timeout_s=timeout_s)
+
+    monkeypatch.setattr(RemoteWorkerClient, "exec", capped_exec)
+    box = MicroVMToolbox(RemoteWorkerClient(workers[0].url), sid, allowed_paths=("src",))
+    try:
+        # Both inputs are under default max_write_bytes (40_000), yet base64+wrapper
+        # exceeds worker_daemon's 65,535-char cmd limit.
+        too_wide = box.execute(
+            "edit_file",
+            {"path": "src/big.py", "old_text": "a" * 25000, "new_text": "b" * 25000},
+        )
+        assert not too_wide.ok and "65535" in too_wide.observation
+
+        # Quote/newline JSON escaping inflates payload even further.
+        escaped = box.execute(
+            "edit_file",
+            {"path": "src/big.py", "old_text": '"\n' * 15000, "new_text": '"\n' * 15000},
+        )
+        assert not escaped.ok and "65535" in escaped.observation
+
+        # Small valid edit still passes through cleanly.
+        ok = box.execute(
+            "edit_file", {"path": "src/big.py", "old_text": "x = 1", "new_text": "x = 2"}
+        )
+        assert ok.ok and (tmp_path / "src/big.py").read_text() == "x = 2\n"
+    finally:
+        workers[0].sessions.pop(sid)
