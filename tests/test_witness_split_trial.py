@@ -2,10 +2,12 @@ import csv
 from pathlib import Path
 
 import pytest
-from scripts.witness_split_trial import EXTRA, FIELDS, analyze, schedule
 
 
-def test_trial(tmp_path: Path) -> None:
+def test_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.witness_split_trial import EXTRA, FIELDS, analyze, schedule
+
     path = tmp_path / "trial.csv"
     plan = schedule(1224)
     rows: list[list[str]] = []
