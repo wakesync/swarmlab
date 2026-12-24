@@ -402,6 +402,7 @@ def verify_attempt(
     if output is not None and verdict is Verdict.PASS and problem.problem_id in FP2_IDS:
         timing_samples_s, warmup_samples_s = fp2_extract_timing_samples(output.stdout)
     receipt = VerificationReceipt(
+        patch_sha256=_sha(attempt.patch_diff),
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=problem.problem_id,

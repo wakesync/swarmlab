@@ -16,7 +16,7 @@ from collections.abc import Collection, Mapping
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from functools import lru_cache
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -572,6 +572,7 @@ class SandboxKind(StrEnum):
 
     OPENSWARM_FIRECRACKER = "openswarm_firecracker"
     DOCKER = "docker"
+    BWRAP = "bwrap"
     LOCAL_PROCESS = "local_process"
 
 
@@ -738,6 +739,10 @@ class VerificationReceipt(BaseModel):
     attempt_id: str = Field(min_length=16, max_length=128)
     problem_id: str = Field(min_length=1)
     verdict: Verdict
+    metadata: dict[
+        Literal["messages_sha256", "trajectory_sha256"],
+        Annotated[str, Field(pattern="^[a-f0-9]{64}$")],
+    ] = Field(default_factory=lambda: {})
     metric_value: float | None = None
     metrics: dict[str, float] = Field(default_factory=dict)
     evidence_level: EvidenceLevel = EvidenceLevel.UNTESTED
@@ -843,6 +848,8 @@ class VerificationReceipt(BaseModel):
         # Keep v1 ledger bytes and content IDs unchanged when additive binding,
         # signature, and raw timing sample fields are absent (None).
         data: dict[str, object] = handler(self)
+        if not self.metadata:
+            data.pop("metadata", None)
         for key in _RECEIPT_EXTENSION_FIELDS:
             if data.get(key) is None:
                 data.pop(key, None)
