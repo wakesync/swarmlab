@@ -1981,11 +1981,19 @@ def _counted(keys: Iterable[Callable[[], str]], limit: int | None) -> Counter[st
     return found
 
 
-def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[], str]]:
+def _binding_items(code: str, protected: set[str]) -> Iterator[re.Match[str]]:
+    for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(\w+)", code):
+        if m[1] in protected:
+            yield m
+    yield from re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)\$", code)
+    yield from re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code)
+
+
+def _binding_keys(
+    view: _RustView, protected: set[str], matches: Iterator[re.Match[str]]
+) -> Iterator[Callable[[], str]]:
     source, code = view.source, view.code
     head_ends: list[int] = []
-
-    items: list[re.Match[str]] = []
 
     def scoped(m: re.Match[str]) -> str:
         return view.key(view.item_start(m.start()), m.end())
@@ -1998,11 +2006,6 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
     def text(m: re.Match[str]) -> str:
         return source[m.start() : m.end()]
 
-    for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(\w+)", code):
-        if m[1] in protected:
-            items.append(m)
-    for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)\$", code):
-        items.append(m)
     for m in _USE_DECL.finditer(code):
         if protected.intersection(_WORD.findall(m[0])) or re.search(r"\bas\s+(?:std|core)\b", m[0]):
             # Include attributes and enclosing items: a cfg on either removes the import.
@@ -2019,8 +2022,7 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
         code,
     ):
         yield partial(text, m)
-    for m in re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code):
-        items.append(m)
+    items = list(matches)
     if items:
         ends: dict[int, int | None] = {}
         reverse: _RangeDigests | None = None
@@ -2042,7 +2044,12 @@ def _bindings(
     view: _RustView, protected: set[str], *, limit: int | None = None
 ) -> Counter[str] | None:
     """Count exact definitions/imports, not just names, to detect replacements."""
-    return _counted(_binding_keys(view, protected), limit)
+    matches = _binding_items(view.code, protected)
+    # Diff-only checks need one witness, not a sorted list of every match.
+    # If exhausted, still check imports and attributes through the usual path.
+    if limit == 0 and next(matches, None) is not None:
+        return None
+    return _counted(_binding_keys(view, protected, matches), limit)
 
 
 def _forbidden_test_attrs(view: _RustView, *, limit: int | None = None) -> Counter[str] | None:

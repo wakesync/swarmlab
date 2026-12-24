@@ -1,6 +1,7 @@
 import os
 import time
 from pathlib import Path
+from statistics import median
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_shared_items(prefix: str, unit: str, suffix: str, n: int) -> None:
     ("prefix", "unit", "suffix", "n"),
     [
         ("{ ", "mod core ", "", 6000),
-        ("", "mod std ", "{", 4000),
+        ("", "mod std ", "{", 16000),
         (") ", "mod std ", "", 4000),
         ("", "macro_rules! assert ", "{", 4000),
         ("(" * 300, "mod core ", ")" * 300, 4000),
@@ -54,8 +55,11 @@ def test_partial_items(prefix: str, unit: str, suffix: str, n: int) -> None:
         assert inline_tests_changed(FP2_INDEX, diff)
         return time.process_time() - start
 
-    small, large = cpu(n // 4), cpu(n)
-    assert large < 9 * small + 0.02
+    # Filter isolated CPU spikes (including cyclic GC) without an additive
+    # allowance that can hide quadratic growth on fast machines.
+    small = median(cpu(n // 4) for _ in range(3))
+    large = median(cpu(n) for _ in range(3))
+    assert large < 9 * small
 
 
 def test_scan_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
