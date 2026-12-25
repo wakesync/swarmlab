@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -9,6 +10,11 @@ import pytest
 
 from swarmlab.rlvr import distill as d
 from swarmlab.rlvr import gym_eval as g
+from swarmlab.rlvr import heldout_eval_packs as h
+
+ROOT = Path(__file__).resolve().parents[1]
+ALGO, CPU, OSS = "algo-opt-pack-v1", "cpu-perf-regression-v1", "oss-ticket-pack-v1"
+MARKER = "UNTRUSTED\x1b[31mTEXT"
 
 
 def export(path: Path, rows: list[g.Row]) -> None:
@@ -254,3 +260,423 @@ def test_teacher_tags_and_family_casefold(tmp_path: Path) -> None:
         family_fn={"unverified": _upper_first},
     )
     assert g.preflight(tagged_cd).budget == 320 * 32
+
+
+# The 24-task, three-pack held-out bundle. Model answers and grades are synthetic.
+
+type Splits = dict[str, list[g.Row]]
+
+
+def _write_bundle(root: Path, files: dict[str, bytes]) -> Path:
+    root.mkdir()
+    root.chmod(0o755)
+    for name, data in files.items():
+        (root / name).write_bytes(data)
+        (root / name).chmod(0o644)
+    return root
+
+
+def _bundle_rows() -> Splits:
+    files = h.render_bundle(h.load_gym_tasks())
+    return {
+        split: [json.loads(line) for line in files[name].splitlines()]
+        for split, name in h.SPLIT_FILES.items()
+    }
+
+
+def _bundle_ablation(root: Path, held: Splits, turns: Splits | None = None) -> Path:
+    """Answer every held-out row and run the real ablation builder.
+
+    ``turns`` replaces the answer to the first row of a split.
+    """
+    source = root / "source"
+    source.mkdir(parents=True)
+    events: list[g.Row] = []
+
+    def answered(key: str, model: str, prompt: list[g.Row], fields: g.Row) -> g.Row:
+        common = dict(
+            served_model=model,
+            provider_model=model,
+            rights_class="open_weight_oss",
+            provider_model_verified=True,
+            attempt_id=key,
+            episode_id=key,
+            request_id="swr-" + key,
+        )
+        events.append(dict(http=200, **common))
+        answer = dict(role="assistant", content=key, reasoning_content="plan")
+        return {**fields, **common, "root_attempt_id": key, "messages": [*prompt, answer]}
+
+    for name in ("openfrontier", "unverified", "sft_train"):
+        arm: list[g.Row] = []
+        for i in range(320):
+            family = f"train-{i // 20}"
+            fields: g.Row = dict(
+                problem_id=f"{CPU}:{family}",
+                problem_family=family,
+                repo_id="train",
+                harness_id="train",
+                token_count=32,
+                witness_verified=name != "unverified",
+            )
+            model = "deepseek-r1" if name == "openfrontier" else "qwen"
+            arm.append(answered(f"{name}-{i}", model, [dict(role="user", content=family)], fields))
+        export(source / f"{name}.jsonl", arm)
+    for split, rows in held.items():
+        done = [
+            answered(f"{split}-{i}", "qwen", h.evaluation_messages(row), row)
+            for i, row in enumerate(rows)
+        ]
+        if turns and split in turns:
+            # The builder requires one router request for each assistant turn.
+            first = done[0]
+            event = next(e for e in events if e["request_id"] == first["request_id"])
+            replies = sum(turn["role"] == "assistant" for turn in turns[split])
+            extra = [f"{first['request_id']}-turn-{n}" for n in range(1, replies)]
+            events += [{**event, "request_id": request} for request in extra]
+            first["request_ids"] = [first["request_id"], *extra]
+            first["messages"][2:] = turns[split]
+        export(source / h.SPLIT_FILES[split], done)
+    export(root / "events", events)
+    d.build_ablation(source, root / "events", root / "built", g.STUDENT)
+    for path in (root / "built").iterdir():
+        path.chmod(0o644)
+    return root / "built" / "manifest.json"
+
+
+@pytest.fixture(scope="module")
+def full(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A 24-task ablation manifest and the bundle it answers."""
+    root = tmp_path_factory.mktemp("full")
+    bundle = _write_bundle(root / "bundle", h.render_bundle(h.load_gym_tasks()))
+    return _bundle_ablation(root / "ablation", _bundle_rows()), bundle
+
+
+@pytest.fixture(scope="module")
+def full_gym(full: tuple[Path, Path]) -> g.Gym:
+    return g.preflight(*full)
+
+
+def _cli(*args: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/eval_gym_student.py"), *map(str, args)],
+        cwd="/",
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+
+
+def test_bundle_splits_are_scored_separately(full_gym: g.Gym) -> None:
+    gym = full_gym
+    assert gym.splits is not None and set(gym.splits) == {h.REPO, h.HARNESS}
+    assert f"{OSS}:ledger" in gym.tasks and f"{CPU}:ledger" not in gym.tasks
+    rows = predictions(gym)
+    report = g.evaluate_splits(gym, rows)
+    assert report == g.evaluate_splits(gym, rows[::-1])
+    assert set(report) == {
+        "manifest_sha256",
+        "heldout_manifest_sha256",
+        "grades_sha256",
+        "receipt_ids",
+        "splits",
+    }
+    for split, result in report["splits"].items():
+        tasks = gym.splits[split]
+        assert result["tasks"] == tasks and len(tasks) == 12
+        packs = [t.partition(":")[0] for t in tasks]
+        assert [packs.count(p) for p in (ALGO, CPU, OSS)] == [8, 2, 2]
+        # 22 of 32 passes against 11, over 12 tasks and 3 seeds.
+        assert result["D_vs"]["A"] == dict(lift=11 / 32, p=1 / 4096, task_delta_96=[33] * 12)
+        assert result["pack_delta_counts"] == {ALGO: 264, CPU: 66, OSS: 66}
+        assert result["seed_delta_counts"] == [132] * 3
+        assert (result["verdict"], result["claim"]) == ("PASS", "verification")
+    with pytest.raises(ValueError, match="never pooled"):
+        g.evaluate(gym, rows)
+    with pytest.raises(ValueError, match="bound to a held-out bundle"):
+        g.evaluate_splits(replace(gym, splits=None), rows)
+
+
+@pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
+def test_algo_regression_fails_only_its_own_split(full_gym: g.Gym, split: str) -> None:
+    assert full_gym.splits is not None
+    rows = predictions(full_gym)
+    before = g.evaluate_splits(full_gym, rows)["splits"]
+    algo = {t for t in full_gym.splits[split] if t.startswith(ALGO + ":")}
+    for r in rows:
+        if r["arm"] == "D" and r["task_id"] in algo:
+            r["passed"] = r["sample"] < 10
+    after = g.evaluate_splits(full_gym, rows)["splits"]
+    (other,) = {h.REPO, h.HARNESS} - {split}
+    assert after[other] == before[other]
+    assert after[split]["verdict"] == "FAIL"
+    assert after[split]["pack_delta_counts"] == {ALGO: -24, CPU: 66, OSS: 66}
+
+
+@pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
+def test_headroom_is_checked_for_each_split(full_gym: g.Gym, split: str) -> None:
+    """The pooled base rate stays inside the limits, so only a split check can object."""
+    assert full_gym.splits is not None
+    rows = predictions(full_gym)
+    for r in rows:
+        if r["arm"] == "A" and r["task_id"] in full_gym.splits[split]:
+            r["passed"] = False
+    with pytest.raises(ValueError, match=f"{split} base headroom stop"):
+        g.evaluate_splits(full_gym, rows)
+
+
+@pytest.mark.parametrize(
+    "task",
+    ["ledger", f"{CPU}:ledger", f"{ALGO}:inversion_rank", f"{OSS}:query", f"{ALGO}:{MARKER}"],
+)
+def test_grade_outside_the_held_out_tasks_is_refused(full_gym: g.Gym, task: str) -> None:
+    rows = predictions(full_gym)
+    extra = {**rows[0], "task_id": task}
+    for changed in ([*rows, extra], [extra, *rows[1:]]):
+        with pytest.raises(ValueError, match="invalid, duplicate or unbound grade"):
+            g.evaluate_splits(full_gym, changed)
+
+
+@pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
+def test_missing_or_duplicate_grade_is_refused(full_gym: g.Gym, split: str) -> None:
+    assert full_gym.splits is not None
+    rows = predictions(full_gym)
+    tasks = full_gym.splits[split]
+    first = next(r for r in rows if r["task_id"] == tasks[0])
+    with pytest.raises(ValueError, match="duplicate"):
+        g.evaluate_splits(full_gym, [*rows, first])
+    for rest in (
+        [r for r in rows if r is not first],
+        [r for r in rows if r["task_id"] != tasks[0]],
+        [r for r in rows if r["task_id"] not in tasks],
+    ):
+        with pytest.raises(ValueError, match="incomplete grades"):
+            g.evaluate_splits(full_gym, rest)
+    with pytest.raises(ValueError, match="unbound"):
+        g.evaluate_splits(full_gym, [{**rows[0], "manifest_sha256": "other"}, *rows[1:]])
+
+
+@pytest.mark.parametrize("fault", ["split", "manifest", "missing", "symlink", "absent"])
+def test_unverified_bundle_is_refused(full: tuple[Path, Path], tmp_path: Path, fault: str) -> None:
+    manifest, bundle = full
+    files = {p.name: p.read_bytes() for p in bundle.iterdir()}
+    if fault == "split":
+        files[h.HARNESS_FILE] = files[h.HARNESS_FILE].replace(b"solve", b"s0lve", 1)
+    elif fault == "manifest":
+        files[h.MANIFEST] = files[h.MANIFEST].replace(b'"overlap":0', b'"overlap":1')
+    elif fault == "missing":
+        del files[h.REPO_FILE]
+    copy = _write_bundle(tmp_path / "copy", files)
+    if fault == "symlink":
+        (tmp_path / "link").symlink_to(copy)
+        copy = tmp_path / "link"
+    elif fault == "absent":
+        copy = tmp_path / "absent"
+    verdict = "INCOMPLETE" if fault in ("missing", "absent") else "REFUSED"
+    with pytest.raises(ValueError, match=f"held-out bundle {verdict}"):
+        g.preflight(manifest, copy)
+
+
+def _train_row(split: str) -> g.Row:
+    (task,) = [t for t in h.load_gym_tasks() if t.problem_id == f"{CPU}:ledger"]
+    return h.render_row(replace(task, held_out=True), split)
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("train", "train or unknown Gym task"),
+        ("unknown", "train or unknown Gym task"),
+        ("bare", "without a pack"),
+        ("missing", "tasks differ"),
+        ("duplicate", "tasks differ"),
+        ("swapped", "tasks differ"),
+        ("edited", "row differs"),
+        ("contract", "row differs"),
+    ],
+)
+def test_ablation_must_answer_the_bundle(
+    full: tuple[Path, Path], tmp_path: Path, fault: str, reason: str
+) -> None:
+    held = _bundle_rows()
+    repo, harness = held[h.REPO], held[h.HARNESS]
+    if fault == "train":
+        repo.append(_train_row(h.REPO))
+    elif fault == "unknown":
+        repo[0].update(problem_id=f"{ALGO}:nonexistent", task_id="nonexistent")
+    elif fault == "bare":
+        repo[0]["problem_id"] = repo[0]["task_id"]
+        del repo[0]["pack_id"]
+    elif fault == "missing":
+        harness.pop()
+    elif fault == "duplicate":
+        repo.append(repo[0])
+    elif fault == "swapped":
+        # Whole splits trade places, so the set of 24 tasks is unchanged.
+        held = {h.REPO: harness, h.HARNESS: repo}
+    elif fault == "edited":
+        repo[0]["prompt"] += "\nHint."
+    else:
+        harness[0]["expected_verifier_contract"]["accept"] = "True"
+    manifest = _bundle_ablation(tmp_path / "changed", held)
+    with pytest.raises(ValueError, match=reason):
+        g.preflight(manifest, full[1])
+
+
+def test_messages_must_start_with_the_bundle_prompt(
+    full: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unedited row fields cannot hide that the student saw another prompt."""
+    with monkeypatch.context() as patch:
+        original = h.evaluation_messages
+
+        def hinted(row: g.Row) -> list[g.Row]:
+            system, user = original(row)
+            return [system, {**user, "content": user["content"] + "\nHint."}]
+
+        patch.setattr(h, "evaluation_messages", hinted)
+        manifest = _bundle_ablation(tmp_path / "hinted", _bundle_rows())
+    with pytest.raises(ValueError, match="row differs"):
+        g.preflight(manifest, full[1])
+
+
+REPLY: g.Row = dict(role="assistant", content="patch", reasoning_content="plan")
+HINT: g.Row = dict(role="user", content="Hint.")
+TOOL: g.Row = dict(role="tool", content="output", tool_call_id="c1")
+CALL: g.Row = dict(name="bash", arguments="{}")
+CALLS: list[g.Row] = [dict(id="c1", type="function", function=CALL)]
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        pytest.param([HINT, REPLY], id="user-before-reply"),
+        pytest.param([REPLY, HINT], id="user-after-reply"),
+        pytest.param([REPLY, REPLY], id="second-reply"),
+        pytest.param([TOOL, REPLY], id="tool-before-reply"),
+        pytest.param([{**REPLY, "tool_calls": CALLS}, TOOL, REPLY], id="tool-loop"),
+        pytest.param([{**REPLY, "tool_calls": CALLS}], id="tool-calls"),
+        pytest.param([{**REPLY, "content": "", "tool_calls": CALLS}], id="only-tool-calls"),
+        pytest.param([{**REPLY, "tool_calls": CALLS[:0]}], id="empty-tool-calls"),
+        pytest.param([{**REPLY, "function_call": CALL}], id="function-call"),
+        pytest.param([{**REPLY, "tools": CALLS}], id="tools"),
+        pytest.param([{**REPLY, "content": [dict(type="text", text="patch")]}], id="parts"),
+        pytest.param([{**REPLY, "reasoning_content": CALLS}], id="reasoning-not-text"),
+    ],
+)
+def test_single_shot_row_holds_one_plain_reply(
+    full: tuple[Path, Path], tmp_path: Path, turns: list[g.Row]
+) -> None:
+    manifest = _bundle_ablation(tmp_path / "changed", _bundle_rows(), {h.HARNESS: turns})
+    with pytest.raises(ValueError, match=f"{h.HARNESS}: expected one assistant reply"):
+        g.preflight(manifest, full[1])
+
+
+def test_repo_row_may_hold_a_multi_turn_tool_session(
+    full: tuple[Path, Path], tmp_path: Path
+) -> None:
+    turns = [{**REPLY, "tool_calls": CALLS}, TOOL, HINT, {**REPLY, "content": "finished"}]
+    manifest = _bundle_ablation(tmp_path / "session", _bundle_rows(), {h.REPO: turns})
+    gym = g.preflight(manifest, full[1])
+    assert gym.arms["repo"][0]["messages"][2:] == turns
+    assert gym.splits is not None and len(gym.splits[h.REPO]) == 12
+
+
+def test_each_held_out_set_needs_its_own_mode(full: tuple[Path, Path], manifest: Path) -> None:
+    """Callers that pool eight tasks, such as the eval card, never see the 24-task set."""
+    with pytest.raises(ValueError, match="expected eight"):
+        g.preflight(full[0])
+    with pytest.raises(ValueError, match="tasks differ"):
+        g.preflight(manifest, full[1])
+    legacy = g.preflight(manifest)
+    assert (len(legacy.tasks), legacy.splits, legacy.heldout_sha) == (8, None, None)
+    assert set(g.evaluate(legacy, predictions(legacy))) == {
+        "manifest_sha256",
+        "grades_sha256",
+        "receipt_ids",
+        "tasks",
+        "pass_counts_96",
+        "D_vs",
+        "seed_delta_counts",
+        "pack_delta_counts",
+        "verdict",
+        "claim",
+    }
+
+
+def test_eight_task_set_also_refuses_a_train_task(tmp_path: Path) -> None:
+    held = {
+        split: [row for row in rows if row["pack_id"] != ALGO]
+        for split, rows in _bundle_rows().items()
+    }
+    gym = g.preflight(_bundle_ablation(tmp_path / "valid", held))
+    assert g.evaluate(gym, predictions(gym))["D_vs"]["A"]["p"] == 1 / 256
+    index = next(i for i, row in enumerate(held[h.REPO]) if row["pack_id"] == CPU)
+    held[h.REPO][index] = _train_row(h.REPO)
+    with pytest.raises(ValueError, match="train or unknown Gym task"):
+        g.preflight(_bundle_ablation(tmp_path / "train", held))
+
+
+def test_cli_scores_a_bundle_from_root(
+    full: tuple[Path, Path], full_gym: g.Gym, tmp_path: Path
+) -> None:
+    manifest, bundle = full
+    common = ("--manifest", manifest, "--heldout-bundle", bundle)
+    rows = predictions(full_gym)
+    graded = tmp_path / "graded"
+    export(graded, rows)
+    out = tmp_path / "out"
+    done = _cli(*common, "--predictions", graded, "--out", out)
+    assert (done.returncode, done.stderr) == (0, "")
+    report = json.loads((out / "report.json").read_text())
+    assert report == json.loads(done.stdout)
+    assert report == {**g.evaluate_splits(full_gym, rows), "synthetic": False}
+    text = (out / "report.md").read_text()
+    assert all(f"## {split}: PASS: verification" in text for split in (h.REPO, h.HARNESS))
+    again = _cli(*common, "--predictions", graded, "--out", out)
+    assert (again.returncode, again.stderr) == (2, "Error: output already exists.\n")
+
+    assert full_gym.splits is not None
+    for r in rows:
+        if r["arm"] == "D" and r["task_id"] in full_gym.splits[h.HARNESS]:
+            r["passed"] = r["sample"] < 11
+    export(graded, rows)
+    mixed = _cli(*common, "--predictions", graded, "--out", tmp_path / "mixed")
+    assert mixed.returncode == 1
+    verdicts = {k: v["verdict"] for k, v in json.loads(mixed.stdout)["splits"].items()}
+    assert verdicts == {h.REPO: "PASS", h.HARNESS: "FAIL"}
+
+    export(graded, rows[1:])
+    short = _cli(*common, "--predictions", graded, "--out", tmp_path / "short")
+    assert (short.returncode, short.stderr) == (2, "Error: incomplete grades.\n")
+    assert not (tmp_path / "short").exists()
+    dry = _cli(*common, "--dry-run", "--out", tmp_path / "dry")
+    assert dry.returncode == 0 and json.loads(dry.stdout)["synthetic"] is True
+    assert "SYNTHETIC" in (tmp_path / "dry" / "report.md").read_text()
+
+
+def test_cli_help_and_sanitized_errors(manifest: Path, tmp_path: Path) -> None:
+    shown = _cli("--help")
+    assert shown.returncode == 0 and "--heldout-bundle" in shown.stdout
+    bad = tmp_path / "bad"
+    out = ("--out", tmp_path / "out")
+    source = ("--manifest", manifest)
+    missing = tmp_path / MARKER
+    cases: list[tuple[object, ...]] = [
+        (MARKER,),
+        (*source, *out, "--dry-run", MARKER),
+        ("--manifest", missing, *out, "--dry-run"),
+        (*source, *out, "--dry-run", "--heldout-bundle", missing),
+        (*source, *out, "--predictions", missing),
+        (*source, *out, "--predictions", bad),
+    ]
+    for content in (MARKER, g.canonical({MARKER: 1}), g.canonical([MARKER])):
+        bad.write_text(content)
+        for args in cases:
+            result = _cli(*args)
+            assert result.returncode == 2 and result.stderr
+            output = result.stdout + result.stderr
+            assert "UNTRUSTED" not in output and "\x1b" not in output
+            assert "Traceback" not in output and str(tmp_path) not in output
+    assert not (tmp_path / "out").exists()

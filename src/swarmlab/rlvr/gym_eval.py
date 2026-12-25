@@ -2,6 +2,11 @@
 
 Hashes detect changes, not authorship. Receipt IDs are references, not signature checks.
 One base checkpoint (seed 0), three adapters per arm (seeds 1..3).
+
+Two held-out sets are accepted. ``preflight(manifest)`` takes the eight-task, two-pack set,
+which ``evaluate`` scores as one group. ``preflight(manifest, bundle)`` takes the 24-task,
+three-pack set of a ``heldout_eval_packs`` bundle, which ``evaluate_splits`` scores as two
+separate groups of 12. The repo and harness splits of a bundle are never pooled.
 """
 
 import hashlib
@@ -27,6 +32,7 @@ FILES = dict(
 )
 SEEDS = (1, 2, 3)
 STUDENT = "Qwen/Qwen3.5-4B"
+SAMPLES = 32
 
 
 def canonical(value: object) -> str:
@@ -45,9 +51,82 @@ class Gym:
     arms: dict[str, list[Row]]
     tasks: list[str]
     budget: int
+    # Set only for a verified bundle: its manifest digest and the tasks of each split.
+    heldout_sha: str | None = None
+    splits: dict[str, list[str]] | None = None
 
 
-def preflight(path: Path) -> Gym:
+def _refuse_train_tasks(tasks: list[str]) -> None:
+    """Refuse any task of a real Gym pack that the pack does not hold out."""
+    # Imported here because heldout_eval_packs imports this module.
+    from swarmlab.rlvr import heldout_eval_packs as h
+
+    ours = {t for t in tasks if t.partition(":")[0] in h.PACKS}
+    if not ours:
+        return
+    try:
+        held = {t.problem_id for t in h.load_gym_tasks() if t.held_out}
+    except h.HeldoutError as exc:
+        raise ValueError(f"Gym packs: {exc}") from None
+    if ours - held:
+        raise ValueError("train or unknown Gym task in a held-out split")
+
+
+def _is_single_shot(messages: list[Row]) -> bool:
+    """True if one plain assistant reply, with no tool call, follows the two prompt turns."""
+    if len(messages) != 3:
+        return False
+    reply = messages[2]
+    content: object = reply.get("content")
+    return (
+        reply.get("role") == "assistant"
+        and isinstance(content, str)
+        and bool(content.strip())
+        and set(reply) <= {"role", "content", "reasoning_content"}
+        and isinstance(reply.get("reasoning_content"), str | None)
+    )
+
+
+def _bind_bundle(bundle: Path, arms: dict[str, list[Row]]) -> tuple[str, dict[str, list[str]]]:
+    """Verify a bundle and require one unedited held-out row for each of its rows."""
+    from swarmlab.rlvr import heldout_eval_packs as h
+
+    try:
+        found = h.verify_heldout_bundle(bundle)
+        if found.verdict != "VERIFIED":
+            raise ValueError(f"held-out bundle {found.verdict}: {found.reason}")
+        # Verified bytes equal this rendering, so the bundle need not be read again.
+        files = h.render_bundle(h.load_gym_tasks())
+    except h.HeldoutError as exc:
+        raise ValueError(f"held-out bundle: {exc}") from None
+    sha: str = json.loads(files[h.MANIFEST])["sha256"]
+    if found.manifest_sha256 != sha:
+        raise ValueError("held-out bundle: packs changed during verification")
+    splits: dict[str, list[str]] = {}
+    for role, split in (("repo", h.REPO), ("harness", h.HARNESS)):
+        wanted: dict[str, Row] = {}
+        for line in files[h.SPLIT_FILES[split]].splitlines():
+            row: Row = json.loads(line)
+            wanted[row["problem_id"]] = row
+        rows = arms[role]
+        if sorted(str(r.get("problem_id")) for r in rows) != sorted(wanted):
+            raise ValueError(f"{split}: tasks differ from the held-out bundle")
+        for row in rows:
+            want = wanted[row["problem_id"]]
+            if canonical({key: row.get(key) for key in want}) != canonical(want) or row["messages"][
+                :2
+            ] != h.evaluation_messages(want):
+                raise ValueError(f"{split}: row differs from the held-out bundle")
+            # Multi-turn rows may continue after the prompt. Single-shot rows may not.
+            interaction = want["expected_verifier_contract"]["interaction"]
+            if interaction == h.SINGLE_SHOT.interaction and not _is_single_shot(row["messages"]):
+                raise ValueError(f"{split}: expected one assistant reply without tools")
+        splits[split] = sorted(wanted)
+    return sha, splits
+
+
+def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
+    """Check an ablation. The 24-task set is accepted only with its held-out bundle."""
     (manifest,) = d.read_rows(path)
     sha = manifest.pop("sha256")
     if digest(canonical(manifest)) != sha or manifest["student"] != STUDENT:
@@ -96,18 +175,25 @@ def preflight(path: Path) -> Gym:
         if arm != "B" and any(r["witness_verified"] is not (arm == "D") for r in rows):
             raise ValueError("incorrect Witness lane")
     tasks = sorted({d.canonical_problem_id(r) or "" for r in arms["repo"] + arms["harness"]})
+    if heldout_bundle is not None:
+        if any(":" not in t for t in tasks):
+            raise ValueError("held-out task without a pack")
+        _refuse_train_tasks(tasks)
+        heldout_sha, held = _bind_bundle(heldout_bundle, arms)
+        return Gym(sha, arms, tasks, budget, heldout_sha, held)
     if (
         len(tasks) != 8
         or any(":" not in t for t in tasks)
         or len({t.split(":")[0] for t in tasks}) != 2
     ):
         raise ValueError("expected eight pack-qualified tasks across two packs")
+    _refuse_train_tasks(tasks)
     return Gym(sha, arms, tasks, budget)
 
 
-def headroom(rate: float) -> None:
+def headroom(rate: float, scope: str = "base") -> None:
     if not 0.05 <= rate <= 0.60:
-        raise ValueError(f"base headroom stop: {rate:.2%} outside 5% to 60%")
+        raise ValueError(f"{scope} headroom stop: {rate:.2%} outside 5% to 60%")
 
 
 def sign_flip(delta: list[int]) -> Fraction:
@@ -125,7 +211,7 @@ def grades(
         for a in ("A" if base_only else "ABCD")
         for s in ((0,) if a == "A" else SEEDS)
         for t in gym.tasks
-        for i in range(32)
+        for i in range(SAMPLES)
     }
     result: dict[tuple[str, int, str], int] = {}
     for r in rows:
@@ -143,30 +229,35 @@ def grades(
         result[a, s, t] = result.get((a, s, t), 0) + int(r["passed"])
     if expected:
         raise ValueError("incomplete grades")
-    headroom(sum(result["A", 0, t] for t in gym.tasks) / 256)
+    groups = {"base": gym.tasks}
+    if gym.splits is not None:
+        groups = {f"{split} base": tasks for split, tasks in gym.splits.items()}
+    for scope, tasks in groups.items():
+        headroom(sum(result["A", 0, t] for t in tasks) / (len(tasks) * SAMPLES), scope)
     return result
 
 
-def evaluate(gym: Gym, rows: list[Row]) -> Row:
-    scores = grades(gym, rows)
+def _compare(scores: dict[tuple[str, int, str], int], tasks: list[str]) -> Row:
+    """Compare the arms over one group of tasks."""
+    runs = len(tasks) * SAMPLES * len(SEEDS)
 
     def score(a: str, s: int, t: str) -> int:
         return scores[a, 0 if a == "A" else s, t]
 
-    totals = {a: [sum(score(a, s, t) for s in SEEDS) for t in gym.tasks] for a in "ABCD"}
+    totals = {a: [sum(score(a, s, t) for s in SEEDS) for t in tasks] for a in "ABCD"}
     comparisons: Row = {}
     for a in "ABC":
         delta = [x - y for x, y in zip(totals["D"], totals[a], strict=True)]
-        comparisons[a] = dict(lift=sum(delta) / 768, p=float(sign_flip(delta)), task_delta_96=delta)
+        comparisons[a] = dict(
+            lift=sum(delta) / runs, p=float(sign_flip(delta)), task_delta_96=delta
+        )
     base = comparisons["A"]
     control = comparisons["C"]
-    seed_delta = [sum(score("D", s, t) - score("A", s, t) for t in gym.tasks) for s in SEEDS]
-    packs = {t.split(":")[0] for t in gym.tasks}
+    seed_delta = [sum(score("D", s, t) - score("A", s, t) for t in tasks) for s in SEEDS]
+    packs = {t.split(":")[0] for t in tasks}
     pack_delta = {
         p: sum(
-            v
-            for t, v in zip(gym.tasks, base["task_delta_96"], strict=True)
-            if t.startswith(p + ":")
+            v for t, v in zip(tasks, base["task_delta_96"], strict=True) if t.startswith(p + ":")
         )
         for p in packs
     }
@@ -178,14 +269,39 @@ def evaluate(gym: Gym, rows: list[Row]) -> Row:
     )
     verified = passed and control["lift"] >= 0.10 and control["p"] <= 0.05
     return dict(
-        manifest_sha256=gym.sha,
-        grades_sha256=digest(canonical(sorted(map(canonical, rows)))),
-        receipt_ids=sorted({r["receipt_id"] for r in rows if r.get("receipt_id")}),
-        tasks=gym.tasks,
+        tasks=tasks,
         pass_counts_96=totals,
         D_vs=comparisons,
         seed_delta_counts=seed_delta,
         pack_delta_counts=pack_delta,
         verdict="PASS" if passed else "FAIL",
         claim="verification" if verified else "distillation-lift-only" if passed else "none",
+    )
+
+
+def _binding(gym: Gym, rows: list[Row]) -> Row:
+    return dict(
+        manifest_sha256=gym.sha,
+        grades_sha256=digest(canonical(sorted(map(canonical, rows)))),
+        receipt_ids=sorted({r["receipt_id"] for r in rows if r.get("receipt_id")}),
+    )
+
+
+def evaluate(gym: Gym, rows: list[Row]) -> Row:
+    """Score the eight-task set as one group."""
+    if gym.splits is not None:
+        raise ValueError("bundle splits are never pooled, use evaluate_splits")
+    scores = grades(gym, rows)
+    return {**_binding(gym, rows), **_compare(scores, gym.tasks)}
+
+
+def evaluate_splits(gym: Gym, rows: list[Row]) -> Row:
+    """Score each split of a bundle alone. The report holds no combined score or verdict."""
+    if gym.splits is None or gym.heldout_sha is None:
+        raise ValueError("expected a gym bound to a held-out bundle")
+    scores = grades(gym, rows)
+    return dict(
+        **_binding(gym, rows),
+        heldout_manifest_sha256=gym.heldout_sha,
+        splits={split: _compare(scores, tasks) for split, tasks in gym.splits.items()},
     )
