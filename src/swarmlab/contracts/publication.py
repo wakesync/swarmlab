@@ -793,9 +793,9 @@ def _views(value: Any) -> list[str]:
 
 
 # DerivedCoreProperties: Default_Ignorable_Code_Point outside Cf, plus
-# Braille blank and Cc controls other than tab, LF and CR.
+# Braille blank and non-whitespace Cc controls.
 _INVISIBLE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u034f\u115f-\u1160\u17b4-\u17b5"
+    r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u034f\u115f-\u1160\u17b4-\u17b5"
     r"\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8\U000e0000-\U000e0fff]"
 )
 
