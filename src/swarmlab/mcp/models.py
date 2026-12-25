@@ -51,6 +51,7 @@ class Limits:
     workers: int = 4
     max_queued: int = 100
     max_witness_attempts: int = 3
+    running_lease_ttl_s: int = 120
 
     def __post_init__(self) -> None:
         if min(vars(self).values()) < 1:
@@ -77,6 +78,8 @@ class BountySpec(BaseModel):
         baseline = self.problem.baseline_metric
         if baseline is None or not math.isfinite(baseline) or baseline <= 0.0:
             raise ValueError("log-improvement scoring needs a finite baseline_metric > 0")
+        if not math.isfinite(self.noise_floor_ratio):
+            raise ValueError("noise_floor_ratio must be finite")
         if self.problem.base_sha != canonical_sha256(self.base_files):
             raise ValueError("base_sha must be the canonical digest of base_files")
         return self

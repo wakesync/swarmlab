@@ -11,16 +11,17 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Buffer, Callable
+from collections.abc import Buffer, Callable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, cast
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from swarmlab.mcp.models import (
     ClaimLeaseArgs,
     CommitPatchArgs,
+    ContributorId,
     GetReceiptArgs,
     LeaderboardArgs,
     ListBountiesArgs,
@@ -138,7 +139,7 @@ class McpSession:
         self._service = service
         self._ready = not require_initialize
 
-    def handle(self, raw: bytes) -> Reply | None:
+    def handle(self, raw: bytes, *, identity: str | None = None) -> Reply | None:
         """Handle one message. Returns None when no reply is due."""
         try:
             message: object = json.loads(
@@ -166,7 +167,8 @@ class McpSession:
         try:
             if not isinstance(params, dict):
                 raise RpcError(INVALID_PARAMS, "params must be an object")
-            result = self._dispatch(method, cast(dict[str, object], params))
+            effective = self._identity if identity is None else identity
+            result = self._dispatch(method, cast(dict[str, object], params), effective)
         except RpcError as exc:
             return _error(request_id, exc.code, exc.message)
         except Exception as exc:
@@ -174,7 +176,9 @@ class McpSession:
             return _error(request_id, INTERNAL_ERROR, "internal error")
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def _dispatch(self, method: str, params: dict[str, object]) -> dict[str, object]:
+    def _dispatch(
+        self, method: str, params: dict[str, object], identity: str | None
+    ) -> dict[str, object]:
         if method == "ping":
             return {}
         if method == "initialize":
@@ -204,9 +208,9 @@ class McpSession:
                     for name, tool in self._tools.items()
                 ]
             }
-        return self._call(params)
+        return self._call(params, identity)
 
-    def _call(self, params: dict[str, object]) -> dict[str, object]:
+    def _call(self, params: dict[str, object], identity: str | None) -> dict[str, object]:
         name = params.get("name")
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
@@ -218,12 +222,12 @@ class McpSession:
         failed = False
         try:
             if (
-                self._identity is not None
+                identity is not None
                 and isinstance(args, (ClaimLeaseArgs, CommitPatchArgs, SubmitPatchArgs))
-                and args.contributor_id != self._identity
+                and args.contributor_id != identity
             ):
                 raise McpError("unauthorized", "contributor not registered for this bearer")
-            if self._identity is not None and isinstance(args, SubmitPatchArgs):
+            if identity is not None and isinstance(args, SubmitPatchArgs):
                 payload = self._service.submit_patch(args, background=True)
             else:
                 payload = tool.run(args)
@@ -280,14 +284,30 @@ class McpHttpServer(ThreadingHTTPServer):
         token: str | None,
         *,
         contributor_id: str = "operator",
+        token_contributors: Mapping[str, str] | None = None,
         request_timeout_s: float = 15.0,
     ) -> None:
         self.request_timeout_s = request_timeout_s
-        if token is not None and len(token) < 16:
-            raise ValueError("the HTTP token must have at least 16 characters")
-        if token is None and not is_loopback(address[0]):
+        if token is not None and token_contributors is not None:
+            raise ValueError("pass either token or token_contributors, not both")
+        contributor_adapter: TypeAdapter[str] = TypeAdapter(ContributorId)
+        token_map: dict[bytes, str] = {}
+        if token is not None:
+            if len(token) < 16:
+                raise ValueError("the HTTP token must have at least 16 characters")
+            token_map[f"Bearer {token}".encode()] = contributor_id
+        elif token_contributors is not None:
+            if not token_contributors:
+                raise ValueError("token_contributors must not be empty")
+            for tok, cid in token_contributors.items():
+                if len(tok) < 16:
+                    raise ValueError("the HTTP token must have at least 16 characters")
+                contributor_adapter.validate_python(cid)
+                token_map[f"Bearer {tok}".encode()] = cid
+        if not token_map and not is_loopback(address[0]):
             raise ValueError("a non-loopback bind requires a bearer token")
         self.service = service
+        self._token_map = token_map
         self.session = McpSession(
             service, require_initialize=False, http_identity=contributor_id if token else ""
         )
@@ -298,6 +318,18 @@ class McpHttpServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         super().server_close()
         self.service.close()
+
+    @property
+    def requires_auth(self) -> bool:
+        return bool(self._token_map)
+
+    def authenticate_bearer(self, header_value: str) -> str | None:
+        sent = header_value.encode("utf-8", "replace")
+        matched: str | None = None
+        for expected, contributor in self._token_map.items():
+            if hmac.compare_digest(sent, expected):
+                matched = contributor
+        return matched
 
     def process_request(self, request: Connection, client_address: object) -> None:
         if not self._slots.acquire(blocking=False):
@@ -372,29 +404,31 @@ class _HttpHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
-    def _refusal(self) -> int | None:
+    def _authenticate(self) -> tuple[int | None, str]:
         server = cast(McpHttpServer, self.server)
         if self.path != "/mcp":
-            return 404
-        if server.token is None:
+            return 404, ""
+        matched_identity = ""
+        if not server.requires_auth:
             # Without a token, a web page must not reach us through DNS rebinding.
             host = urllib.parse.urlsplit(f"//{self.headers.get('Host', '')}").hostname
             if host is None or not is_loopback(host):
-                return 403
+                return 403, ""
         else:
-            sent = self.headers.get("Authorization", "").encode("utf-8", "replace")
-            if not hmac.compare_digest(sent, f"Bearer {server.token}".encode()):
-                return 401
+            matched = server.authenticate_bearer(self.headers.get("Authorization", ""))
+            if matched is None:
+                return 401, ""
+            matched_identity = matched
         origin = self.headers.get("Origin")
         if origin is not None and not is_loopback(urllib.parse.urlsplit(origin).hostname or ""):
-            return 403
+            return 403, ""
         if self.headers.get_content_type() != "application/json":
-            return 415
-        return None
+            return 415, ""
+        return None, matched_identity
 
     def do_POST(self) -> None:
         try:
-            refusal = self._refusal()
+            refusal, identity = self._authenticate()
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             self._send(400)
@@ -413,7 +447,7 @@ class _HttpHandler(BaseHTTPRequestHandler):
         if len(body) != length:
             self._send(400)
             return
-        reply = cast(McpHttpServer, self.server).session.handle(body)
+        reply = cast(McpHttpServer, self.server).session.handle(body, identity=identity)
         if reply is None:
             self._send(202)
         else:

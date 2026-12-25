@@ -11,14 +11,22 @@ import contextlib
 import hmac
 import os
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
-from swarmlab.contracts import Verdict, canonical_json, canonical_sha256, is_strict_improvement
+from swarmlab.contracts import (
+    Verdict,
+    canonical_json,
+    canonical_sha256,
+    compute_marginal_delta,
+    is_strict_improvement,
+)
 from swarmlab.mcp.models import BountySpec, Limits, McpError, SubmissionState
 from swarmlab.mcp.receipts import McpReceipt, load_receipt
+
+ClaimResult = Literal["started", "busy", "not_queued"]
 
 SCHEMA_VERSION = 2
 _HOUR = 3600.0
@@ -53,8 +61,9 @@ _WRITE_ACTIONS = frozenset(
 )
 _SUBMISSION_SQL = (
     "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
-    " l.pending_json,l.worker_id,l.heartbeat_at,s.witness_attempts, l.bounty_id, l.contributor_id, l.state, c.commit_hash,"
-    " r.receipt_json FROM submissions s JOIN leases l USING (lease_id)"
+    " l.pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
+    " l.bounty_id, l.contributor_id, l.state, c.commit_hash, r.receipt_json"
+    " FROM submissions s JOIN leases l USING (lease_id)"
     " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id) WHERE "
 )
 
@@ -95,6 +104,7 @@ class Submission:
     receipt: McpReceipt | None
     worker_id: str | None
     heartbeat_at: float | None
+    running_lease_expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +131,9 @@ def _submission(row: sqlite3.Row) -> Submission:
         witness_attempts=int(row["witness_attempts"]),
         worker_id=row["worker_id"],
         heartbeat_at=row["heartbeat_at"],
+        running_lease_expires_at=(
+            float(row["expires_at"]) if str(row["state"]) == "running" else None
+        ),
         receipt=None if raw is None else load_receipt(str(raw)),
     )
 
@@ -194,17 +207,23 @@ class McpStore:
             rows = conn.execute("SELECT bounty_id, current_best FROM bounties").fetchall()
         return {str(row[0]): float(row[1]) for row in rows}
 
+    @staticmethod
+    def _charge_quota(
+        conn: sqlite3.Connection, contributor_id: str, kind: str, limit: int, now: float
+    ) -> None:
+        conn.execute("DELETE FROM quota_events WHERE at <= ?", (now - _HOUR,))
+        used = conn.execute(
+            "SELECT COUNT(*) FROM quota_events WHERE contributor_id = ? AND kind = ?",
+            (contributor_id, kind),
+        ).fetchone()[0]
+        if int(used) >= limit:
+            raise McpError("rate_limited", f"hourly {kind} limit reached")
+        conn.execute("INSERT INTO quota_events VALUES (?, ?, ?)", (contributor_id, kind, now))
+
     def charge_quota(self, contributor_id: str, kind: str, limit: int, now: float) -> None:
         """Count one call against an hourly limit, whether or not the call later succeeds."""
         with self._tx() as conn:
-            conn.execute("DELETE FROM quota_events WHERE at <= ?", (now - _HOUR,))
-            used = conn.execute(
-                "SELECT COUNT(*) FROM quota_events WHERE contributor_id = ? AND kind = ?",
-                (contributor_id, kind),
-            ).fetchone()[0]
-            if int(used) >= limit:
-                raise McpError("rate_limited", f"hourly {kind} limit reached")
-            conn.execute("INSERT INTO quota_events VALUES (?, ?, ?)", (contributor_id, kind, now))
+            self._charge_quota(conn, contributor_id, kind, limit, now)
 
     def claim(self, lease: Lease, now: float, limits: Limits) -> None:
         with self._tx() as conn:
@@ -281,6 +300,8 @@ class McpStore:
         patch_sha256: str,
         submission_id: str,
         now: float,
+        *,
+        hourly_limit: int | None = None,
     ) -> Submission:
         """Open the commitment. A retry of the same reveal returns the same submission."""
         with self._tx() as conn:
@@ -293,6 +314,8 @@ class McpStore:
             if not hmac.compare_digest(str(row[0]), commit_hash):
                 raise McpError("commitment_mismatch", "patch and nonce do not match the commitment")
             if lease.state == "committed":
+                if hourly_limit is not None:
+                    self._charge_quota(conn, contributor_id, "submission", hourly_limit, now)
                 conn.execute(
                     "INSERT INTO submissions (submission_id, lease_id, patch_sha256, revealed_at)"
                     " VALUES (?, ?, ?, ?)",
@@ -325,23 +348,112 @@ class McpStore:
             )
             return True
 
-    def start(self, sub: Submission, worker: str, now: float, ttl: int) -> bool:
+    def claim_submission(
+        self,
+        sub: Submission,
+        worker: str,
+        now: float,
+        ttl: int,
+        *,
+        max_running: int | None = None,
+    ) -> ClaimResult:
+        """Atomically transition one queued submission to ``running`` under an optional cap."""
         with self._tx() as conn:
-            return (
-                conn.execute(
-                    "UPDATE leases SET state='running',worker_id=?,heartbeat_at=?,expires_at=? WHERE lease_id=? AND state='queued'"
-                    " AND (SELECT witness_attempts FROM submissions WHERE lease_id=leases.lease_id)=?",
-                    (worker, now, now + ttl, sub.lease_id, sub.witness_attempts),
-                ).rowcount
-                == 1
-            )
+            row = conn.execute(
+                "SELECT l.state, s.witness_attempts FROM leases l"
+                " JOIN submissions s USING (lease_id) WHERE l.lease_id = ?",
+                (sub.lease_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["state"]) != "queued"
+                or int(row["witness_attempts"]) != sub.witness_attempts
+            ):
+                return "not_queued"
+            if max_running is not None:
+                running = int(
+                    conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'running'").fetchone()[
+                        0
+                    ]
+                )
+                if running >= max_running:
+                    return "busy"
+            updated = conn.execute(
+                "UPDATE leases SET state='running', worker_id=?, heartbeat_at=?, expires_at=?"
+                " WHERE lease_id=? AND state='queued'",
+                (worker, now, now + ttl, sub.lease_id),
+            ).rowcount
+            return "started" if updated == 1 else "not_queued"
 
-    def heartbeat(self, lease: str, worker: str, now: float) -> None:
+    def claim_next_submission(
+        self,
+        worker: str,
+        now: float,
+        bounties: Mapping[str, BountySpec],
+        *,
+        max_running: int | None = None,
+    ) -> Submission | None:
+        """Atomically claim the oldest queued submission for an offered bounty."""
         with self._tx() as conn:
-            conn.execute(
-                "UPDATE leases SET heartbeat_at=? WHERE lease_id=? AND state='running' AND worker_id=? AND expires_at>?",
+            if max_running is not None:
+                running = int(
+                    conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'running'").fetchone()[
+                        0
+                    ]
+                )
+                if running >= max_running:
+                    return None
+            rows = conn.execute(
+                "SELECT s.lease_id, l.bounty_id FROM submissions s"
+                " JOIN leases l USING (lease_id)"
+                " WHERE l.state = 'queued' ORDER BY s.revealed_at, s.submission_id"
+            ).fetchall()
+            for row in rows:
+                bounty_id = str(row["bounty_id"])
+                if bounty_id not in bounties:
+                    continue
+                lease_id = str(row["lease_id"])
+                ttl = bounties[bounty_id].verification_seconds
+                updated = conn.execute(
+                    "UPDATE leases SET state='running', worker_id=?, heartbeat_at=?, expires_at=?"
+                    " WHERE lease_id=? AND state='queued'",
+                    (worker, now, now + ttl, lease_id),
+                ).rowcount
+                if updated == 1:
+                    found = conn.execute(_SUBMISSION_SQL + "s.lease_id = ?", (lease_id,)).fetchone()
+                    return _submission(found)
+            return None
+
+    def start(
+        self,
+        sub: Submission,
+        worker: str,
+        now: float,
+        ttl: int,
+        *,
+        max_running: int | None = None,
+    ) -> bool:
+        return self.claim_submission(sub, worker, now, ttl, max_running=max_running) == "started"
+
+    def heartbeat(self, lease: str, worker: str, now: float) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE leases SET heartbeat_at=? WHERE lease_id=? AND state='running'"
+                " AND worker_id=? AND expires_at>?",
                 (now, lease, worker, now),
             )
+            return cur.rowcount == 1
+
+    def heartbeat_submission(self, submission_id: str, worker_id: str, now: float) -> bool:
+        """Refresh liveness for an actively running submission owned by ``worker_id``."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE leases SET heartbeat_at=? WHERE lease_id = ("
+                " SELECT lease_id FROM submissions WHERE submission_id = ?"
+                ") AND state='running' AND worker_id=? AND expires_at>?",
+                (now, submission_id, worker_id, now),
+            )
+            return cur.rowcount == 1
 
     def requeue(self, sub: Submission) -> None:
         with self._tx() as conn:
@@ -394,8 +506,10 @@ class McpStore:
                 old_state != "running" or row["worker_id"] == submission.worker_id
             ):
                 best = float(row["current_best"])
-                # Opaque earlier commitments can still prove priority. Never sign a
-                # provisional award: wait for their reveal, failure or expiry.
+                # Earliest-commitment priority: commitments are serialized under BEGIN IMMEDIATE
+                # (monotonic commitments.rowid). Opaque or same-patch earlier commitments can still
+                # claim priority, so never sign a provisional award before they reveal, fail or
+                # expire; park the later verified result in 'pending' and settle in commit order.
                 blocked = (
                     evidence is not None
                     and conn.execute(
@@ -405,7 +519,8 @@ class McpStore:
                 )
                 if blocked:
                     conn.execute(
-                        "UPDATE leases SET state='pending',pending_json=? WHERE lease_id=?",
+                        "UPDATE leases SET state='pending', pending_json=?, worker_id=NULL,"
+                        " heartbeat_at=NULL WHERE lease_id=?",
                         (evidence, submission.lease_id),
                     )
                     return _submission(
@@ -419,6 +534,21 @@ class McpStore:
                 ).fetchone()
                 receipt = build(best, duplicate is None)
                 passed = receipt.verdict is Verdict.PASS
+                if (
+                    spec.executes_code
+                    and not receipt.security_acceptance
+                    and (passed or receipt.log_improvement_score > 0 or receipt.marginal_delta > 0)
+                ):
+                    raise McpError(
+                        "sandbox_not_accepted",
+                        "code-execution bounty requires security_acceptance=True",
+                    )
+                if duplicate is not None and (
+                    receipt.log_improvement_score > 0 or receipt.marginal_delta > 0
+                ):
+                    raise McpError(
+                        "duplicate_credit", "duplicate patch cannot earn frontier credit"
+                    )
                 conn.execute(
                     "INSERT INTO receipts VALUES (?, ?, ?)",
                     (receipt.receipt_id, submission.submission_id, receipt.model_dump_json()),
@@ -435,14 +565,28 @@ class McpStore:
                             int(receipt.security_acceptance),
                         ),
                     )
-                    if receipt.log_improvement_score > 0 and is_strict_improvement(
-                        spec.direction, best, metric
+                    above_noise = (
+                        not spec.timed
+                        or compute_marginal_delta(spec.direction, best, metric)
+                        > best * spec.noise_floor_ratio
+                    )
+                    if (
+                        duplicate is None
+                        and receipt.log_improvement_score > 0
+                        and (not spec.executes_code or receipt.security_acceptance)
+                        and above_noise
+                        and is_strict_improvement(spec.direction, best, metric)
                     ):
                         conn.execute(
                             "UPDATE bounties SET current_best = ? WHERE bounty_id = ?",
                             (metric, spec.bounty_id),
                         )
                 _cas(conn, submission.lease_id, old_state, "verified" if passed else "rejected")
+                conn.execute(
+                    "UPDATE leases SET worker_id=NULL, heartbeat_at=NULL, pending_json=NULL"
+                    " WHERE lease_id=?",
+                    (submission.lease_id,),
+                )
             found = conn.execute(
                 _SUBMISSION_SQL + "s.submission_id = ?", (submission.submission_id,)
             ).fetchone()
@@ -461,7 +605,12 @@ class McpStore:
         return None if row is None else _submission(row)
 
     def reclaim(
-        self, now: float, *, active_worker_ids: set[str], bounties: dict[str, BountySpec]
+        self,
+        now: float,
+        *,
+        active_worker_ids: set[str],
+        bounties: Mapping[str, BountySpec],
+        running_lease_ttl_s: int = 120,
     ) -> list[Submission]:
         """Fence orphaned workers and charge each crash exactly once."""
         reclaimed: list[Submission] = []
@@ -474,7 +623,7 @@ class McpStore:
                     continue
                 pid, sep, _ = (token or "").partition(":")
                 ttl = bounties[bounty_id].verification_seconds
-                fresh = beat is not None and now - beat < min(ttl, 120)
+                fresh = beat is not None and now - beat < min(ttl, running_lease_ttl_s)
                 if deadline > now and fresh and pid != str(os.getpid()):
                     if not sep or not pid.isdecimal() or os.name != "posix":
                         continue

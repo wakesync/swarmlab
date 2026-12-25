@@ -91,6 +91,7 @@ class BountyService:
     # Shared by all service instances in this process. Serialize registration
     # with reclamation so a snapshot cannot miss a newly started worker.
     _workers_lock = threading.Lock()
+    _slot_cond = threading.Condition(_workers_lock)
     _active_workers: ClassVar[set[str]] = set()
 
     def __init__(
@@ -142,7 +143,10 @@ class BountyService:
         self.store.expire(now)
         with self._workers_lock:
             reclaimed = self.store.reclaim(
-                now, active_worker_ids=self._active_workers, bounties=self._bounties
+                now,
+                active_worker_ids=self._active_workers,
+                bounties=self._bounties,
+                running_lease_ttl_s=self._limits.running_lease_ttl_s,
             )
         for sub in reclaimed:
             if sub.witness_attempts >= self._limits.max_witness_attempts:
@@ -160,8 +164,14 @@ class BountyService:
         self._settle()
         return len(pending)
 
-    def _allow(self, contributor_id: str, action: str, hourly: int) -> None:
+    def _check_contributor_policy(self, contributor_id: str, action: str) -> None:
         # The ID is published on the leaderboard, so it must not carry a credential.
+        if detect_credential(contributor_id):
+            raise McpError("invalid_contributor", "contributor_id looks like a credential")
+        if self._deposits.refusal(contributor_id, action) is not None:
+            raise McpError("deposit_required", f"the deposit ledger refused this {action}")
+
+    def _allow(self, contributor_id: str, action: str, hourly: int) -> None:
         if detect_credential(contributor_id):
             raise McpError("invalid_contributor", "contributor_id looks like a credential")
         self.store.charge_quota(contributor_id, action, hourly, self._clock())
@@ -242,7 +252,7 @@ class BountyService:
         # Check ownership first, so a stranger cannot use up someone else's quota here.
         lease = self.store.require_lease(args.lease_id, args.contributor_id, self._clock())
         if lease.state in ("leased", "committed"):
-            self._allow(args.contributor_id, "submission", self._limits.submissions_per_hour)
+            self._check_contributor_policy(args.contributor_id, "submission")
         patch = canonical_patch(args.patch_diff)
         submission = self.store.reveal(
             args.lease_id,
@@ -251,6 +261,7 @@ class BountyService:
             patch_sha256(patch),
             f"sub_{secrets.token_hex(24)}",
             self._clock(),
+            hourly_limit=self._limits.submissions_per_hour,
         )
         bounty = self._bounties.get(submission.bounty_id)
         if bounty is None:
@@ -358,19 +369,30 @@ class BountyService:
             return self._finalize(
                 submission, "queued", Verdict.ERROR, None, "Witness crash limit reached"
             )
-        with self._workers_lock:
-            self._active_workers.add(worker)
+        spec = self._bounties[submission.bounty_id]
+        ttl = spec.verification_seconds
+        while True:
+            with self._workers_lock:
+                self._active_workers.add(worker)
+                outcome = self.store.claim_submission(
+                    submission, worker, self._clock(), ttl, max_running=self._limits.workers
+                )
+                if outcome == "started":
+                    break
+                self._active_workers.discard(worker)
+                if outcome == "not_queued" or not self._active_workers:
+                    return self._reload(submission)
+                self._slot_cond.wait(timeout=0.05)
         try:
-            return self._run_registered(submission, worker)
+            return self._run_registered(submission, spec, worker, ttl)
         finally:
             with self._workers_lock:
                 self._active_workers.discard(worker)
+                self._slot_cond.notify_all()
 
-    def _run_registered(self, submission: Submission, worker: str) -> Submission:
-        spec = self._bounties[submission.bounty_id]
-        ttl = spec.verification_seconds
-        if not self.store.start(submission, worker, self._clock(), ttl):
-            return self._reload(submission)
+    def _run_registered(
+        self, submission: Submission, spec: BountySpec, worker: str, ttl: int
+    ) -> Submission:
         submission = self._reload(submission)
         if submission.worker_id != worker:
             return submission
@@ -380,9 +402,10 @@ class BountyService:
             )
         deadline = time.monotonic() + ttl
         stop = threading.Event()
+        beat_interval = min(30.0, self._limits.running_lease_ttl_s / 3, ttl / 3)
 
         def beat() -> None:
-            while not stop.wait(min(30, ttl / 3)):
+            while not stop.wait(beat_interval):
                 if time.monotonic() >= deadline:
                     return
                 try:
@@ -401,17 +424,22 @@ class BountyService:
 
     def _settle(self) -> None:
         for sub, raw in self.store.pending():
-            if sub.bounty_id in self._bounties:
-                self._finalize(
-                    sub, "pending", Verdict.PASS, VerificationReceipt.model_validate_json(raw), None
-                )
+            bounty = self._bounties.get(sub.bounty_id)
+            if bounty is None:
+                continue
+            witnessed = VerificationReceipt.model_validate_json(raw)
+            if bounty.executes_code and not witnessed.security_acceptance:
+                self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
+            else:
+                self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
 
     def _verify(self, submission: Submission, bounty: BountySpec, deadline: float) -> Submission:
         assert submission.attempt_json is not None
         attempt = Attempt.model_validate_json(submission.attempt_json)
         problem = bounty.verification_problem
+        required = bounty.min_replicates if bounty.timed else 1
         samples: list[VerificationReceipt] = []
-        for _ in range(bounty.min_replicates if bounty.timed else 1):
+        for _ in range(required):
             # Only the pool worker may mutate the ledger. A backend ignoring its
             # timeout cannot hold the slot or publish a late result.
             result: Future[VerificationReceipt] = Future()
@@ -457,6 +485,10 @@ class BountyService:
                     submission, "running", Verdict.ERROR, witnessed, "sandbox not accepted"
                 )
             samples.append(witnessed)
+        if len(samples) < required:
+            return self._finalize(
+                submission, "running", Verdict.ERROR, None, "insufficient Witness quorum replicates"
+            )
         samples.sort(
             key=lambda r: r.metric_value or 0, reverse=bounty.direction.value == "maximize"
         )
@@ -499,11 +531,21 @@ class BountyService:
 
         def build(best: float, eligible: bool) -> McpReceipt:
             metric = witnessed.metric_value if witnessed is not None else None
+            delta = (
+                compute_marginal_delta(bounty.direction, best, metric)
+                if metric is not None
+                else 0.0
+            )
             scored = (
                 eligible
                 and metric is not None
                 and verdict is Verdict.PASS
-                and (not bounty.timed or abs(best - metric) > best * bounty.noise_floor_ratio)
+                and delta > 0.0
+                and (
+                    not bounty.executes_code
+                    or (witnessed is not None and witnessed.security_acceptance)
+                )
+                and (not bounty.timed or delta > best * bounty.noise_floor_ratio)
             )
             return seal_receipt(
                 McpReceipt(
@@ -519,11 +561,7 @@ class BountyService:
                     verdict=verdict,
                     baseline_metric=best,
                     candidate_metric=metric,
-                    marginal_delta=(
-                        compute_marginal_delta(bounty.direction, best, metric)
-                        if scored and metric is not None
-                        else 0.0
-                    ),
+                    marginal_delta=delta if scored else 0.0,
                     log_improvement_score=(
                         log_improvement(bounty.direction, best, metric)
                         if scored and metric is not None
