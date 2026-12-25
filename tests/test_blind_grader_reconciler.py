@@ -54,6 +54,7 @@ ALL_CODES = {
     "PINNED_GRADER_MISSING": "INCOMPLETE",
     "PINNED_SIGNATURE_MISSING": "INCOMPLETE",
     "FAMILY_UNRESOLVED": "INCOMPLETE",
+    "GRADER_MENTION_AMBIGUOUS": "INCOMPLETE",
     "INVALID_INPUT": "REFUSED",
     "SECRET_DETECTED": "REFUSED",
     "COMMITMENT_INVALID": "REFUSED",
@@ -588,6 +589,114 @@ def test_a_submission_is_not_ambiguous_with_its_own_pin(case: Case) -> None:
     case.replace(1, seal(draft("grader-02") | {"grader_id": "grader-01"}, key="grader-02"))
     found = reasons(case.report([]))
     assert ("SAME_FAMILY_SELF_GRADING", "grader_id_collision") in found and AMBIGUOUS not in found
+
+
+UNCLEAR = ("GRADER_MENTION_AMBIGUOUS", "mention_fits_self_and_other_grader")
+LEAK = ("SAME_FAMILY_SELF_GRADING", "leaks_other_grader_id")
+
+
+@pytest.mark.parametrize(
+    "names, text",
+    [
+        (("grader01", "grader-01-b"), "As grader\u200b01-b says."),
+        (("grader01", "grader-01-b"), "As gra\u00adder\u200d01\u2011b says."),
+        (("grader01", "grader-01-b"), "As grader\u200b01\u200bb says."),
+        (("grader01-b", "grader-01"), "As grader\u200b01-b says."),
+        # The invisible character stands for the hyphen, or ends or starts the shorter ID.
+        (("grader-01", "grader-01-b"), "As grader-01\u200bb says."),
+        (("grader-01", "lab-grader-01"), "As lab\u200bgrader-01 says."),
+        (("grader-01", "grader-012"), "As grader-01\u200b2 says."),
+        # Neither ID contains the other.
+        (("alpha-graders", "graders-01"), "As alpha\u200bgraders-01 says."),
+    ],
+)
+@pytest.mark.parametrize("writer", [0, 1])
+def test_mention_that_fits_self_and_another_grader_is_incomplete(
+    case: Case, names: tuple[str, str], text: str, writer: int
+) -> None:
+    pins = rename(case, names, (text, "") if writer == 0 else ("", text))
+    report = case.report(pins)
+    expect(report, "INCOMPLETE", UNCLEAR)
+    assert [row["grader_id"] for row in report["findings"]] == [names[writer]]
+    # The comparison is published, but no claim may be taken from it.
+    assert not any(row["consensus_eligible"] for row in report["comparison"]["claims"])
+    grades = report["comparison"]["claims"][0]["grades"]
+    signed = next(row for row in grades if row["grader_id"] == names[writer])
+    assert signed["rationale_original_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    case.paths.reverse()
+    assert render(case.report(pins[::-1])) == render(report)
+
+
+@pytest.mark.parametrize(
+    "names, text, leaks",
+    [
+        (("grader01", "grader-01-b"), "", (False, False)),
+        (("grader01", "grader-01-b"), "As grader01 says.", (False, True)),
+        (("grader01", "grader-01-b"), "As grader-01-b says.", (True, False)),
+        (("grader01", "grader-01-b"), "As grader\u201101\u2011b says.", (True, False)),
+        # Visible text decides without an invisible character.
+        (("grader01", "grader-01-b"), "As grader01-b says.", (False, True)),
+        # An invisible character that only one ID explains.
+        (("grader01", "grader-01-b"), "As grader\u200b01 says.", (False, True)),
+        (("grader01", "grader-01-b"), "As gra\u200bder-01-b says.", (True, False)),
+        (("grader01", "grader-01-b"), "As\u200bgrader-01-b\u200bsays.", (True, False)),
+        # The longer ID reads the shorter one the same way, and its rest is visible.
+        (("grader-01", "grader-01-b"), "As grader-01\u200b-b says.", (True, False)),
+        (("grader-01", "grader-01-b"), "As grader\u200b01-b says.", (True, False)),
+        (("grader-01", "grader-01.b"), "As grader\u200b01\u200b.b says.", (True, False)),
+        (("grader-01", "grader-012"), "As grader\u200b012 says.", (True, False)),
+        # Overlapping IDs in visible text: the first one counts, as before.
+        (("alpha-graders", "graders-01"), "As alpha-graders-01 says.", (False, True)),
+        (("grader-01", "lab-grader-01"), "As lab-\u200bgrader-01 says.", (True, False)),
+    ],
+)
+@pytest.mark.parametrize("writer", [0, 1])
+def test_overlapping_ids_with_a_clear_mention(
+    case: Case, names: tuple[str, str], text: str, leaks: tuple[bool, bool], writer: int
+) -> None:
+    pins = rename(case, names, (text, "") if writer == 0 else ("", text))
+    if leaks[writer]:
+        expect(case.report(pins), "REFUSED", LEAK)
+    else:
+        expect(case.report(pins), "RECONCILED")
+
+
+def test_ambiguous_mention_keeps_the_verdict_order(case: Case) -> None:
+    names, unclear = ("grader01", "grader-01-b"), "As grader\u200b01-b says."
+    # A clear mention next to it still refuses.
+    pins = rename(case, names, ("", f"{unclear} As grader01 says."))
+    expect(case.report(pins), "REFUSED", UNCLEAR, LEAK)
+    # An open disagreement does not hide the ambiguity.
+    pins = rename(case, names, ("", unclear))
+    grades = [grade("claim-a", certainty="low"), grade("claim-b")]
+    body = seal(draft("grader-01", grades) | {"grader_id": "grader01"}, key="grader-01")
+    case.replace(0, body)
+    expect(case.report(pins), "INCOMPLETE", UNCLEAR)
+    # Any other refusal still wins.
+    case.replace(0, body | {"nonce_hex": "ab" * 32})
+    report = case.report(pins)
+    assert report["verdict"] == "REFUSED" and UNCLEAR in reasons(report)
+
+
+def test_mention_of_one_of_two_other_graders_is_a_leak(case: Case) -> None:
+    # Which one is unclear, but it is not the writer.
+    pins = rename(case, ("grader01", "grader-01-b"))
+    grades = [grade("claim-a", rationale="As grader\u200b01-b says."), grade("claim-b")]
+    case.add(seal(draft("grader-03", grades)))
+    expect(case.report([*pins, pin("grader-03")]), "REFUSED", LEAK)
+
+
+def test_ambiguous_mention_of_a_pinned_grader_without_submission(case: Case) -> None:
+    grades = [grade("claim-a", rationale="I am grader\u200b02-b."), grade("claim-b")]
+    case.replace(1, seal(draft("grader-02", grades) | {"grader_id": "grader-02-b"}, "grader-02"))
+    second, third = pin("grader-02"), pin("grader-03")
+    pins = [
+        PINS[0],
+        GraderPin("grader-02-b", second.family, second.pubkey_hex),
+        GraderPin("grader02", third.family, third.pubkey_hex),
+    ]
+    missing = ("PINNED_GRADER_MISSING", "no_validated_submission_for_pin")
+    expect(case.report(pins), "INCOMPLETE", UNCLEAR, missing)
 
 
 def test_search_does_not_change_the_published_text(case: Case) -> None:

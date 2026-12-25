@@ -27,8 +27,9 @@ arguments are valid; a malformed pin raises ``ValueError`` before that, and ther
   from submissions and pins together, that differ only in hyphens or case are refused too: a
   mention with an invisible character would fit both.
 - ``INCOMPLETE``: a file, the claim set, a signature under a caller-pinned key, a pinned grader or
-  a recognisable model family is missing. Unsigned submissions never get further than this, but
-  their comparison is still published.
+  a recognisable model family is missing, or a mention with an invisible character fits both its
+  writer and another grader (``GRADER_MENTION_AMBIGUOUS``). Unsigned submissions never get
+  further than this. The comparison is still published.
 - ``DISAGREEMENT_OPEN``: any two graders differ on the tier or certainty of any claim, also when
   both belong to one family.
 - ``RECONCILED``: all graders agree on the tier and certainty of every claim.
@@ -49,11 +50,12 @@ What this cannot show:
 
 - That graders did not talk to each other. Files alone never prove it. Only the ID, key or a
   digest of another grader is found, also of a pinned one without a submission. Typographic
-  dashes and invisible characters do not hide an ID, with one exception: if ``grader01`` and
-  ``grader-01-b`` both take part, ``grader01-b`` with an invisible character before ``01`` is
-  read as the longer ID. Paraphrases, copied reasoning and look-alike
-  letters are not found. Visible separators that leave fewer than 12 hex digits of a digest in a
-  row may prevent its detection.
+  dashes and invisible characters do not hide an ID, but they can leave open whose it is: if
+  ``grader01`` and ``grader-01-b`` both take part, ``grader01-b`` with an invisible character
+  before ``01`` may name either. Written by one of these two, it is reported as ambiguous.
+  Written by a third grader, it is a leak. Such IDs alone are no finding.
+  Paraphrases, copied reasoning and look-alike letters are not found. Visible separators that
+  leave fewer than 12 hex digits of a digest in a row may prevent its detection.
 - When a commitment was made. Collect the commitments before any grades are revealed and compare
   them with the ones in the report.
 - That a grade is right, or that the named model produced it. A signature shows who signed. The
@@ -74,6 +76,7 @@ import re
 import secrets
 import stat
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -179,6 +182,7 @@ _INCOMPLETE_CODES: Final = frozenset(
         "PINNED_GRADER_MISSING",
         "PINNED_SIGNATURE_MISSING",
         "FAMILY_UNRESOLVED",
+        "GRADER_MENTION_AMBIGUOUS",
     }
 )
 
@@ -188,6 +192,7 @@ NOTES: Final = (
     "Model families come from name patterns and are not verified. An unknown or ambiguous name leaves the result at most INCOMPLETE.",
     "Files alone cannot prove that graders did not talk to each other. Only the ID, key or digest of another grader is searched for, not a paraphrase or look-alike letters.",
     "Grader IDs that differ only in hyphens or case, such as grader01 and grader-01, are refused as ambiguous. Submissions and pins are compared together.",
+    "A mention with an invisible character that fits both its writer and another grader leaves the result at most INCOMPLETE.",
     "The tool cannot tell when a commitment was made. Compare the commitments below with the ones collected before the grades were revealed.",
     "A signature shows who signed, not that a grade is right. A family is vouched for only by the caller's pin, a served model only by the signer.",
     "Kappa over few claims says little. It never decides the verdict.",
@@ -571,6 +576,100 @@ def _bare(name: str) -> str:
     return name.replace("-", "")
 
 
+class _Mention(NamedTuple):
+    start: int
+    end: int
+    name: str
+
+
+# IDs are ASCII, so only ASCII letters and digits continue one. Chinese or Japanese text puts no
+# space around an ID.
+_ID_START: Final = r"(?a)(?<![^\W_])"
+_ID_END: Final = r"(?![^\W_])"
+# An ID has at most 64 characters, with at most one mark between two of them.
+_MAX_MENTION: Final = 127
+
+
+def _surroundings(names: Sequence[str]) -> dict[str, list[tuple[str, str, str]]]:
+    """For each ID, the longer IDs that contain it between separators, with what is around it."""
+    return {
+        inner: [
+            (outer, outer[: at.start()], outer[at.start() + len(inner) :])
+            for outer in names
+            if outer != inner
+            for at in re.finditer(f"{_ID_START}(?={re.escape(inner)}{_ID_END})", outer)
+        ]
+        for inner in names
+    }
+
+
+def _only_part(every: Sequence[_Mention], text: str, names: Sequence[str]) -> Generator[_Mention]:
+    """Mentions inside a longer ID that reads them the same way and whose rest is visible.
+
+    There the longest ID wins, as in visible text. The work per mention does not depend on how
+    many others are near, because the text is untrusted.
+    """
+    around = _surroundings(names)
+    if not any(around.values()):
+        return
+    places = [at for at, ch in enumerate(text) if ch != _HIDDEN]
+    visible = text.replace(_HIDDEN, "")
+    found = {(mention.start, mention.name) for mention in every}
+    for mention in every:
+        start, end = bisect_left(places, mention.start), bisect_left(places, mention.end)
+        for outer, before, after in around[mention.name]:
+            begin = start - len(before)
+            if (
+                begin >= 0
+                and visible.startswith(before, begin)
+                and visible.startswith(after, end)
+                and (places[begin], outer) in found
+            ):
+                yield mention
+                break
+
+
+def _mentions(text: str, names: Sequence[str]) -> list[set[str]]:
+    """For each mention in a searchable text, every ID it can stand for.
+
+    The first ID from the left counts, and the longest one there. Another ID is possible only if
+    it overlaps and there is an invisible character, which can stand for a hyphen, for nothing or
+    for a gap between words.
+    """
+    patterns = "|".join(f"({_id_pattern(name)})" for name in names)
+    first = [
+        _Mention(*match.span(), names[(match.lastindex or 1) - 1])
+        for match in re.finditer(f"{_ID_START}(?:{patterns}){_ID_END}", text)
+    ]
+    if _HIDDEN not in text or not first:
+        return [{mention.name} for mention in first]
+    # A lookahead, so that overlapping mentions are found as well.
+    every = sorted(
+        _Mention(*match.span(1), name)
+        for name in names
+        for match in re.finditer(f"{_ID_START}(?=({_id_pattern(name)}){_ID_END})", text)
+    )
+    dropped = set(_only_part(every, text, names))
+    every = [mention for mention in every if mention not in dropped]
+    starts = [mention.start for mention in every]
+
+    def near(mention: _Mention) -> list[_Mention]:
+        low = bisect_left(starts, mention.start - _MAX_MENTION)
+        high = bisect_left(starts, mention.end)
+        return [other for other in every[low:high] if other.end > mention.start]
+
+    return [
+        {mention.name}
+        | {
+            other.name
+            for other in near(mention)
+            if other.name != mention.name
+            and _HIDDEN in text[min(mention.start, other.start) : max(mention.end, other.end)]
+        }
+        for mention in first
+    ]
+
+
 def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> list[Finding]:
     """Find the ID, key or a digest of another grader in what a grader wrote.
 
@@ -581,10 +680,6 @@ def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> li
     names = sorted({entry.key for entry in entries} | set(pins), key=lambda n: (-len(n), n))
     if not names:
         return findings
-    # IDs are ASCII, so only ASCII letters and digits continue one. Chinese or Japanese text
-    # puts no space around an ID.
-    patterns = "|".join(f"({_id_pattern(name)})" for name in names)
-    mention = re.compile(rf"(?a)(?<![^\W_])(?:{patterns})(?![^\W_])")
     known = [(entry.key, value) for entry in entries for value in _hex_values(entry)]
     known += [(name, pin.pubkey_hex) for name, pin in pins.items()]
     for entry in entries:
@@ -594,11 +689,23 @@ def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> li
             window for name, value in known if name != entry.key for window in _windows(value)
         }
         texts = [_searchable(text) for text in written]
-        found = {match.lastindex or 0 for text in texts for match in mention.finditer(text)}
         # An ambiguous roster is refused as such. A grader's own ID is not called a leak for it.
-        if any(_bare(names[index - 1]) != _bare(entry.key) for index in found):
+        own = [
+            {_bare(name) == _bare(entry.key) for name in possible}
+            for text in texts
+            for possible in _mentions(text, names)
+        ]
+        if {False} in own:
             findings.append(
                 Finding("SAME_FAMILY_SELF_GRADING", "leaks_other_grader_id", entry.grader_id)
+            )
+        if {True, False} in own:
+            findings.append(
+                Finding(
+                    "GRADER_MENTION_AMBIGUOUS",
+                    "mention_fits_self_and_other_grader",
+                    entry.grader_id,
+                )
             )
         # Digests have no hyphens, and windows need no word boundary: dropping the marks is enough.
         joined = [text.replace(_HIDDEN, "") for text in texts]
