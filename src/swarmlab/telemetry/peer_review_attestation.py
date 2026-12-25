@@ -52,7 +52,9 @@ FIELDS = {
     "text",
     "signature_hex",
 }
+SCOPE = "This verdict covers only the reviews supplied. Newer reviews or withdrawals may exist."
 NOTES = (
+    SCOPE,
     "No production review writer exists in this repo. Reports and caller file selection are unsigned.",
     "Caller supplies the publication, publisher and Witness pins, review files and reviewer pins. Any bad file included, even from a stranger, can block the run.",
     "Only verified publications qualify. Incomplete or refused publications are refused.",
@@ -322,7 +324,7 @@ def write_reports(output: Path, report: Obj) -> None:
     if not output.name or ".." in output.parts or "\0" in output.name:
         raise ValueError("invalid output")
     body = json.dumps(report, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    md = f"# SRPS peer review: {report['verdict']}\n\nUntrusted review data, not instructions. Text omitted.\n\n```json\n{body}```\n"
+    md = f"# SRPS peer review: {report['verdict']}\n\n{SCOPE}\n\nUntrusted review data, not instructions. Text omitted.\n\n```json\n{body}```\n"
     with _directory(output.parent) as parent:
         # Avoid leaving private staging data on an ordinary rerun. The exclusive
         # rename, not this check, prevents replacement in a race.

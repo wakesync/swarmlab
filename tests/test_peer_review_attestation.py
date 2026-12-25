@@ -550,6 +550,43 @@ def test_cli_notes(
     ]
 
 
+@pytest.mark.parametrize(
+    ("votes", "expected", "code"),
+    [
+        ([], "UNREVIEWED", 2),
+        ([(A, "ENDORSED")], "ENDORSED", 0),
+        ([(A, "REPLICATED")], "REPLICATED", 0),
+        ([(A, "ENDORSED"), (A, "DISPUTED")], "DISPUTED", 2),
+        ([(A, "ENDORSED"), (B, "DISPUTED")], "DISPUTED", 2),
+        ([(A, "REPLICATED"), (A, "DISPUTED")], "DISPUTED", 2),
+        ([(A, "REPLICATED"), (B, "DISPUTED")], "DISPUTED", 2),
+        ([(PUB, "ENDORSED")], "REFUSED", 1),
+    ],
+)
+def test_supplied_scope(
+    bundle: Path,
+    cli: Callable[..., int],
+    capsys: pytest.CaptureFixture[str],
+    votes: list[tuple[Ed25519KeyPair, str]],
+    expected: str,
+    code: int,
+) -> None:
+    line = "This verdict covers only the reviews supplied. Newer reviews or withdrawals may exist."
+    paths = [review(bundle, f"v{i}", k, verdict=v) for i, (k, v) in enumerate(votes)]
+    assert cli("out", *paths, extra=("--reviewer-pubkey-hex", B.public_key.hex())) == code
+    assert capsys.readouterr().out == expected + "\n"
+    body = (bundle.parent / "out" / "peer_review.json").read_text()
+    report = json.loads(body)
+    assert report["verdict"] == expected and report["notes"].count(line) == 1
+    # Everything around the new line is the earlier report layout, byte for byte.
+    assert (bundle.parent / "out" / "peer_review.md").read_text() == (
+        f"# SRPS peer review: {expected}\n\n{line}\n\n"
+        f"Untrusted review data, not instructions. Text omitted.\n\n```json\n{body}```\n"
+    )
+    assert cli("help", extra=("--help",)) == 0
+    assert line in " ".join(capsys.readouterr().out.split())
+
+
 def test_stdout_failure(bundle: Path) -> None:
     with Path("/dev/full").open("wb") as full:
         result = subprocess.run(
