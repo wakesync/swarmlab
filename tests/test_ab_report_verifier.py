@@ -1036,65 +1036,6 @@ def test_turns_must_explain_leg_spend(
 
 @pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
 @pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
-@pytest.mark.parametrize("stored", [False, True], ids=["raw", "metric_sample"])
-@pytest.mark.parametrize(
-    ("case", "issues", "flags"),
-    [
-        ("priced", [], []),
-        ("free", [], []),
-        ("unpriced", ["unexplained_leg_spend", "unpriced_referee_spend"], []),
-        ("short", ["unexplained_leg_spend"], []),
-        ("excess", [], ["turn_spend_mismatch"]),
-        ("wrong_leg", ["unexplained_leg_spend"], ["turn_spend_mismatch"]),
-    ],
-)
-def test_referee_spend_needs_a_price(
-    tmp_path: Path,
-    tied: bool,
-    ids: bool,
-    stored: bool,
-    case: str,
-    issues: list[str],
-    flags: list[str],
-) -> None:
-    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
-    # Gate 1 is free. Only Gate 2 adds spend to a leg beyond its turns.
-    _turns(roots, (0.1, 0.2 if case == "free" else 0.02), ids=ids)
-    charge = {"priced": 0.18, "short": 0.1, "excess": 0.3, "wrong_leg": 0.18}.get(case)
-    for folder in (root / arm for root in roots for arm in ARMS):
-        rows = _events(folder / "ledger.jsonl")
-        legs = [i for i, row in enumerate(rows) if "kind" not in row]
-        at = legs[0 if case == "wrong_leg" else 1]
-        payload: Row = dict(event="referee.verdict", turn=1, gate="gate2", stop=False)
-        if charge is not None:
-            payload["cost_usd"] = charge
-        if ids:
-            payload["rollout_id"] = rows[at]["payload"]["leg_id"]
-        kind = "metric.sample" if stored else "referee.verdict"
-        rows.insert(at, dict(kind=kind, ts_ms=rows[at]["ts_ms"], payload=payload))
-        _save(folder / "ledger.jsonl", rows)
-    result = check(roots)
-    certified = "TIE" if tied else "VERIFIED_WIN"
-    assert result["verdict"] == ("INCONCLUSIVE" if issues or flags else certified)
-    assert result["flags"] == flags
-    assert all(arm["model_issues"] == issues for block in result["blocks"] for arm in block)
-
-
-def test_referee_after_its_leg_explains_nothing(tmp_path: Path) -> None:
-    roots = fixture(tmp_path, 6, (7, 7, 6))
-    _turns(roots, (0.05, 0.2))
-    for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
-        rows = _events(path)
-        late = dict(rollout_id="0", cost_usd=0.05)
-        rows.append(dict(kind="referee.verdict", ts_ms=rows[-1]["ts_ms"], payload=late))
-        _save(path, rows)
-    result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
-    assert "unexplained_leg_spend" in result["blocks"][0][0]["model_issues"]
-
-
-@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
-@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
 @pytest.mark.parametrize("other", ["sibling", "unknown", None, 7])
 def test_turn_payload_from_another_run(
     tmp_path: Path, tied: bool, ids: bool, other: str | int | None
@@ -2461,7 +2402,10 @@ def test_model_evidence_cli(tmp_path: Path) -> None:
     ).stdout
     assert all(term in help_text for term in ("served_model", "llm.turn", "FleetRunner", "Referee"))
     assert "provider_model" in help_text and "equivalent" in help_text
-    assert "Writer prerequisite" in help_text and "does not yet write" in help_text
+    # argparse wraps the description at any space.
+    flat = " ".join(help_text.split())
+    assert "Writer prerequisite" in flat and "does not yet write" in flat
+    assert "judge_calls, cost_usd and cost_source" in flat and "confirmed invoice" in flat
     roots = fixture(tmp_path, 6)
     out = tmp_path / "out"
     run = subprocess.run(
@@ -2557,7 +2501,6 @@ def test_tie_requires_comparable_models(
         ("late", "ambiguous_turn_assignment"),
         ("pending", "missing_leg_turns"),
         ("cheap", "missing_leg_turns"),
-        ("event", "ambiguous_turn_assignment"),
         ("provider", "ambiguous_model_provenance"),
         ("closed", "ambiguous_model_provenance"),
     ],
@@ -2585,8 +2528,6 @@ def test_turn_assignment_and_provenance(tmp_path: Path, case: str, issue: str) -
         elif case in ("pending", "cheap"):
             # The second turn cannot cover a cheap first leg, even if already pending.
             rows = [second, a, b] if case == "pending" else [a, dict(second, ts_ms=a["ts_ms"]), b]
-        elif case == "event":
-            first["payload"]["event"] = "tool.exec"
         elif case == "provider":
             a["payload"]["provider_model"] = "other"
         elif case == "closed":

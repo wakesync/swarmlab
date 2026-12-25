@@ -1,0 +1,470 @@
+"""Referee charges, event labels and leg hints in the Phase 1 A/B audit."""
+
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from swarmlab.cluster.fleet_dvr import FLEET_EVENT_KINDS, project_fleet_payload
+from swarmlab.core.referee import RefereeConfig
+from swarmlab.harness.live_agent import BudgetMeter, TurnRefereeInput
+from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
+from swarmlab.rsi.ab_report_verifier import ARMS, REFEREE
+from swarmlab.telemetry.store import TelemetryStore
+from test_ab_report_verifier import Row, _events, _save, _turns, check, fixture, get
+
+
+def _judge(reply: str) -> Callable[[list[dict[str, object]]], str]:
+    def ask(messages: list[dict[str, object]]) -> str:
+        if reply == "raise":
+            raise RuntimeError("offline")
+        return reply
+
+    return ask
+
+
+def _verdict(case: str) -> Row:
+    """Run the shipped referee after turn 2 and return the fields the agent writes."""
+    replies = {
+        "gate2_stop": '{"action": "stop_plateau", "confidence": 95, "reason": "stuck"}',
+        "gate2_continue": '{"action": "continue", "confidence": 60, "reason": "wait"}',
+        "gate2_invalid": "not json",
+        "gate2_raised": "raise",
+        "gate2_throttled": "not json",
+    }
+    config = RefereeConfig(
+        enabled=case != "disabled",
+        min_tool_calls=1,
+        min_turns=1,
+        stall_window=2,
+        check_interval_turns=2,
+        gate1_only=case == "gate1_stop",
+    )
+    judge = _judge(replies[case]) if case in replies else None
+    hook = make_two_gate_referee_factory(config, llm_client=judge)()
+    seen = TurnRefereeInput(
+        turn=2,
+        max_turns=12,
+        tool_calls=2,
+        steps=(),
+        turns_without_edit=0 if case == "gate1_pass" else 2,
+        baseline_metric=None,
+        incumbent_metric=None,
+        problem_id="p",
+        budget=BudgetMeter(1.0),
+    )
+    result = hook(seen)
+    if case == "gate2_throttled":
+        result = hook(seen)
+    return dict(
+        turn=2,
+        max_turns=12,
+        tool_calls=2,
+        turns_without_edit=seen.turns_without_edit,
+        stop=result.stop,
+        action=result.action,
+        gate=result.gate,
+        confidence=result.confidence,
+        reason=result.reason,
+    )
+
+
+def _event(payload: Row, stored: bool, kind: str = "referee.verdict") -> Row:
+    """Shape an event as the agent emits it, or as the event store keeps it."""
+    if stored:
+        body = {"event": kind, **project_fleet_payload(kind, payload)}
+        return dict(kind="metric.sample", payload=body)
+    return dict(kind=kind, payload=dict(payload))
+
+
+def _with_referee(
+    root: Path, tied: bool, turn_usd: float, events: Sequence[Row], *, at: int = 1
+) -> list[Path]:
+    """Legs book 0.10 and 0.20. Leg 1 gets two turns totalling turn_usd, then events.
+
+    at is the leg that the events precede and name. at=2 puts them after the last
+    completion, naming leg 1.
+    """
+    roots = fixture(root, 6, (6, 6, 6) if tied else (7, 7, 6), report=True)
+    _turns(roots, (0.1, turn_usd / 2))
+    for path in (block / arm / "ledger.jsonl" for block in roots for arm in ARMS):
+        rows = _events(path)
+        first = [i for i, row in enumerate(rows) if row.get("kind") == "llm.turn"][1]
+        rows.insert(first + 1, dict(rows[first], payload=dict(rows[first]["payload"], turn=1)))
+        legs = [i for i, row in enumerate(rows) if "kind" not in row]
+        place = legs[at] if at < 2 else len(rows)
+        ts_ms = rows[min(place, len(rows) - 1)]["ts_ms"]
+        name = dict(rollout_id=str(min(at, 1)))
+        extra = [dict(event, ts_ms=ts_ms, payload=name | event["payload"]) for event in events]
+        _save(path, rows[:place] + extra + rows[place:])
+    return roots
+
+
+def _expect(
+    roots: list[Path], tied: bool, issues: Sequence[str], flags: Sequence[str] = ()
+) -> None:
+    result = check(roots)
+    certified = "TIE" if tied else "VERIFIED_WIN"
+    assert result["verdict"] == ("INCONCLUSIVE" if issues or flags else certified)
+    assert result["flags"] == list(flags) and not result["report_disagreements"]
+    assert all(arm["model_issues"] == list(issues) for block in result["blocks"] for arm in block)
+
+
+def _refused(roots: list[Path], reason: str, block: int = 6, arm: str = ARMS[2]) -> None:
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(arm=arm, block=block, file="ledger.jsonl", reason=reason)
+
+
+def _bill(calls: object, cost: object, source: object) -> Row:
+    return dict(judge_calls=calls, cost_usd=cost, cost_source=source)
+
+
+PAID = _bill(1, 0.18, "pricing")
+NO_CALL = _bill(0, 0, "no_call")
+INVALID = "invalid_referee_evidence"
+MISPLACED = "ambiguous_referee_assignment"
+UNPRICED = "unpriced_referee_spend"
+GAP = "unexplained_leg_spend"
+_CALLED = ("gate2_stop", "gate2_continue", "gate2_invalid", "gate2_raised")
+_SILENT = ("disabled", "gate1_pass", "gate2_throttled")
+both_verdicts = pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+both_shapes = pytest.mark.parametrize("stored", [False, True], ids=["raw", "metric_sample"])
+
+
+def test_referee_cases_reach_the_named_gates() -> None:
+    cases = (*_CALLED, *_SILENT, "gate1_stop", "gate2_unavailable")
+    fallback = ("gate2_invalid", "gate2_raised", "gate2_unavailable")
+    for case in cases:
+        assert _verdict(case)["gate"] == ("gate2_fallback" if case in fallback else case)
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("case", [*_CALLED, "error"])
+@pytest.mark.parametrize("source", ["provider", "pricing", "free", "not_billed"])
+def test_one_judge_call(tmp_path: Path, tied: bool, stored: bool, case: str, source: str) -> None:
+    paid = source in ("provider", "pricing")
+    bill = _bill(1, 0.18 if paid else 0, source)
+    if case == "error":
+        event = _event(dict(turn=2, error="RuntimeError", detail="x") | bill, stored, REFEREE[1])
+    else:
+        event = _event(_verdict(case) | bill, stored)
+    _expect(_with_referee(tmp_path, tied, 0.02 if paid else 0.2, [event]), tied, [])
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("case", ["gate1_stop", "gate2_unavailable", "error"])
+def test_no_judge_call(tmp_path: Path, tied: bool, stored: bool, case: str) -> None:
+    kind = REFEREE[case == "error"]
+    payload = dict(turn=2, error="TypeError") if case == "error" else _verdict(case)
+    event = _event(payload | NO_CALL, stored, kind)
+    _expect(_with_referee(tmp_path / "honest", tied, 0.2, [event]), tied, [])
+    paid = _event(payload | dict(NO_CALL, cost_usd=0.18), stored, kind)
+    _expect(_with_referee(tmp_path / "masked", tied, 0.02, [paid]), tied, sorted([INVALID, GAP]))
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize(
+    ("case", "change"),
+    [
+        ("gate1_stop", {}),
+        *((case, {}) for case in _SILENT),
+        ("gate2_continue", {"gate": "gate2"}),
+        ("gate2_continue", {"gate": None}),
+        ("gate2_continue", {"gate": "adapter_error"}),
+        ("gate2_continue", {"gate": "gate2_stop"}),
+        ("gate2_continue", {"stop": True}),
+        ("gate2_continue", {"action": "stop_plateau"}),
+        ("gate2_continue", {"step": 1}),
+        ("gate2_continue", {"judge_calls": None}),
+        ("gate2_continue", {"judge_calls": True}),
+        ("gate2_continue", {"judge_calls": 1.0}),
+        ("gate2_continue", {"judge_calls": "1"}),
+        ("gate2_continue", {"judge_calls": 2}),
+        ("gate2_continue", {"judge_calls": -1}),
+        ("gate2_continue", {"judge_calls": 0}),
+        ("gate2_invalid", {"judge_calls": 0}),
+        ("gate2_continue", {"cost_source": None}),
+        *(
+            ("gate2_continue", {"cost_source": source})
+            for source in ("free", "not_billed", "no_call", "held")
+        ),
+    ],
+)
+def test_unsupported_charge(
+    tmp_path: Path, tied: bool, stored: bool, case: str, change: Row
+) -> None:
+    event = _event(_verdict(case) | PAID | change, stored)
+    # The charge neither fills a gap nor is ignored when the leg already balances.
+    _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [INVALID, GAP])
+    _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [INVALID])
+
+
+@both_verdicts
+@pytest.mark.parametrize(
+    ("case", "bill"),
+    [
+        *((case, NO_CALL) for case in _SILENT),
+        ("gate2_stop", NO_CALL),
+        ("gate2_continue", NO_CALL),
+        ("gate2_continue", _bill(1, 0, "provider")),
+        ("gate2_continue", _bill(1, 0, "no_call")),
+        ("gate2_invalid", _bill(0, 0, "free")),
+        ("gate2_invalid", _bill(0, None, "no_call")),
+        ("gate1_stop", _bill(1, 0, "free")),
+    ],
+)
+def test_zero_cost_still_needs_a_valid_record(
+    tmp_path: Path, tied: bool, case: str, bill: Row
+) -> None:
+    event = _event(_verdict(case) | bill, True)
+    _expect(_with_referee(tmp_path, tied, 0.2, [event]), tied, [INVALID])
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("case", ["gate2_continue", "gate2_invalid", "error"])
+@pytest.mark.parametrize("bill", [{"judge_calls": 1}, _bill(1, None, "pricing"), {}])
+def test_unknown_cost_withholds_even_if_balanced(
+    tmp_path: Path, tied: bool, stored: bool, case: str, bill: Row
+) -> None:
+    payload = dict(turn=2, error="RuntimeError") if case == "error" else _verdict(case)
+    event = _event(payload | bill, stored, REFEREE[case == "error"])
+    _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [UNPRICED])
+    _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [GAP, UNPRICED])
+
+
+@both_verdicts
+@pytest.mark.parametrize("cost", [-0.18, True, "0.18", float("nan"), float("inf")])
+def test_malformed_cost_is_refused(tmp_path: Path, tied: bool, cost: object) -> None:
+    event = _event(_verdict("gate2_continue") | _bill(1, cost, "pricing"), True)
+    assert check(_with_referee(tmp_path, tied, 0.02, [event]))["verdict"] == "REFUSED"
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize(
+    ("cost", "at", "issues", "flags"),
+    [
+        (0.1, 1, [GAP], []),
+        (0.3, 1, [], ["turn_spend_mismatch"]),
+        (0.18, 0, [MISPLACED, GAP], []),
+        (0.18, 2, [MISPLACED, GAP], []),
+    ],
+    ids=["short", "excess", "wrong_leg", "late"],
+)
+def test_charge_must_fit_its_leg(
+    tmp_path: Path,
+    tied: bool,
+    stored: bool,
+    cost: float,
+    at: int,
+    issues: list[str],
+    flags: list[str],
+) -> None:
+    event = _event(_verdict("gate2_continue") | dict(PAID, cost_usd=cost), stored)
+    _expect(_with_referee(tmp_path, tied, 0.02, [event], at=at), tied, issues, flags)
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("bill", [dict(PAID, cost_usd=5), dict(PAID, cost_usd=0.2), NO_CALL])
+def test_event_after_a_balanced_leg(tmp_path: Path, tied: bool, stored: bool, bill: Row) -> None:
+    case = "gate2_continue" if bill["judge_calls"] else "gate2_unavailable"
+    event = _event(_verdict(case) | bill, stored)
+    _expect(_with_referee(tmp_path, tied, 0.2, [event], at=2), tied, [MISPLACED])
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("turn", [None, True, 0, 1, 3, "2"])
+def test_event_follows_its_model_turn(
+    tmp_path: Path, tied: bool, stored: bool, turn: object
+) -> None:
+    event = _event(_verdict("gate2_continue") | PAID | dict(turn=turn), stored)
+    _expect(_with_referee(tmp_path, tied, 0.02, [event]), tied, [MISPLACED, GAP])
+
+
+@both_verdicts
+@pytest.mark.parametrize("name", [None, "unknown"])
+def test_event_must_name_its_rollout(tmp_path: Path, tied: bool, name: str | None) -> None:
+    event = _event(_verdict("gate2_continue") | PAID, True)
+    roots = _with_referee(tmp_path, tied, 0.02, [event])
+    for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
+        rows = _events(path)
+        payload = next(row["payload"] for row in rows if "gate" in row["payload"])
+        del payload["rollout_id"]
+        if name is not None:
+            payload["rollout_id"] = name
+        _save(path, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    for arm in (arm for block in result["blocks"] for arm in block):
+        assert {MISPLACED, GAP} <= set(arm["model_issues"])
+
+
+@both_verdicts
+@pytest.mark.parametrize("shapes", [(False, True), (True, False), (False, False), (True, True)])
+def test_copies_of_one_call(tmp_path: Path, tied: bool, shapes: tuple[bool, bool]) -> None:
+    payload = _verdict("gate2_continue") | PAID
+    pair = [_event(payload, stored) for stored in shapes]
+    _expect(_with_referee(tmp_path / "same", tied, 0.02, pair), tied, [])
+    half = [_event(dict(payload, cost_usd=0.09), stored) for stored in shapes]
+    _expect(_with_referee(tmp_path / "half", tied, 0.02, half), tied, [GAP])
+    # Two invalid copies agree with each other but not with the contract.
+    bad = [_event(dict(payload, judge_calls=0), stored) for stored in shapes]
+    _expect(_with_referee(tmp_path / "bad", tied, 0.02, bad), tied, [INVALID, GAP])
+    changes: list[Row] = [
+        {"cost_usd": 0.05},
+        {"cost_usd": None},
+        {"judge_calls": True},
+        {"cost_source": "provider"},
+        {"gate": "gate2_fallback"},
+        {"reason": "other"},
+        {"step": 1},
+    ]
+    for i, change in enumerate(changes):
+        for order in (1, -1):
+            events = [_event(payload, shapes[0]), _event(payload | change, shapes[1])][::order]
+            roots = _with_referee(tmp_path / f"{i}{order}", tied, 0.02, events)
+            _refused(roots, "conflicting_referee_copies", 1, ARMS[0])
+    error = _event(dict(turn=2, error="RuntimeError") | PAID, shapes[1], REFEREE[1])
+    roots = _with_referee(tmp_path / "kind", tied, 0.02, [_event(payload, shapes[0]), error])
+    _refused(roots, "conflicting_referee_copies", 1, ARMS[0])
+
+
+@both_verdicts
+def test_late_copy_is_validated(tmp_path: Path, tied: bool) -> None:
+    payload = _verdict("gate2_continue") | PAID
+    roots = _with_referee(tmp_path, tied, 0.02, [_event(payload, False)])
+    for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
+        rows = _events(path)
+        copy = _event(dict(payload, rollout_id="1"), True)
+        _save(path, [*rows, dict(copy, ts_ms=rows[-1]["ts_ms"])])
+    _expect(roots, tied, [MISPLACED])
+
+
+@both_verdicts
+@both_shapes
+def test_two_judge_calls_on_two_turns(tmp_path: Path, tied: bool, stored: bool) -> None:
+    payload = _verdict("gate2_continue") | dict(PAID, cost_usd=0.09)
+    roots = _with_referee(tmp_path, tied, 0.02, [_event(payload, stored)])
+    for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
+        rows = _events(path)
+        at = [i for i, row in enumerate(rows) if row.get("kind") == "llm.turn"][-1]
+        first = _event(dict(payload, turn=1, rollout_id="1"), stored)
+        rows.insert(at, dict(first, ts_ms=rows[at]["ts_ms"]))
+        _save(path, rows)
+    _expect(roots, tied, [])
+
+
+@both_verdicts
+def test_real_event_store(tmp_path: Path, tied: bool) -> None:
+    events = [_event(_verdict("gate2_stop") | PAID, False)]
+    roots = _with_referee(tmp_path, tied, 0.02, events)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        ledger.unlink()
+        with closing(TelemetryStore(folder / "telemetry.sqlite")) as store:
+            for row in rows:
+                kind = row.get("kind", "leg.completed")
+                store.append(
+                    get(folder / "meta.json")["run_id"],
+                    kind=FLEET_EVENT_KINDS[kind],
+                    tick=0,
+                    ts_ms=row["ts_ms"],
+                    payload={"event": kind, **project_fleet_payload(kind, row["payload"])},
+                )
+    _expect(roots, tied, [])
+
+
+@both_verdicts
+@pytest.mark.parametrize(
+    ("kind", "label"),
+    [
+        ("referee.verdict", "llm.turn"),
+        ("referee.verdict", "referee.error"),
+        ("referee.verdict", None),
+        ("llm.turn", "referee.verdict"),
+        ("llm.turn", "tool.exec"),
+        ("metric.sample", "llm.turn"),
+        ("metric.sample", "leg.completed"),
+        ("tool.exec", "referee.verdict"),
+        ("leg.completed", "llm.turn"),
+    ],
+)
+def test_event_label_must_match_kind(
+    tmp_path: Path, tied: bool, kind: str, label: str | None
+) -> None:
+    event = _event(_verdict("gate2_continue") | PAID, False)
+    roots = _with_referee(tmp_path, tied, 0.02, [event])
+    path = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(path)
+    for row in rows:
+        row["payload"]["event"] = row.get("kind", "leg.completed")
+    at = next(i for i, row in enumerate(rows) if row.get("kind") == "referee.verdict")
+    # Labels of events that this audit does not count are left alone.
+    for other, name in (("vm.lifecycle", "vm.session"), ("metric.sample", "oracle.started")):
+        rows.insert(at, dict(kind=other, ts_ms=rows[at]["ts_ms"], payload=dict(event=name)))
+    _save(path, rows)
+    _expect(roots, tied, [])
+    target = next(row for row in rows if row["payload"]["event"] == "referee.verdict")
+    if kind == "leg.completed":
+        target = rows[-1]
+    else:
+        target["kind"] = kind
+    target["payload"]["event"] = label
+    _save(path, rows)
+    _refused(roots, "conflicting_event_kind")
+
+
+@both_verdicts
+@pytest.mark.parametrize("source", ["serial", "llm.turn", "referee.verdict", "metric.sample"])
+@pytest.mark.parametrize("hint", ["0", "unknown", None, 1])
+def test_leg_hint_must_match_assignment(
+    tmp_path: Path, tied: bool, source: str, hint: str | int | None
+) -> None:
+    if source == "serial":
+        roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+        _turns(roots, (0.1, 0.2), ids=False)
+    else:
+        event = _event(_verdict("gate2_continue") | PAID, source == "metric.sample")
+        roots = _with_referee(tmp_path, tied, 0.02, [event])
+
+    def name_leg(leg: str | int | None) -> None:
+        kind = "llm.turn" if source == "serial" else source
+        for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
+            rows = _events(path)
+            [row for row in rows if row.get("kind") == kind][-1]["payload"]["leg_id"] = leg
+            _save(path, rows)
+
+    name_leg("1")
+    _expect(roots, tied, [])
+    name_leg(hint)
+    _expect(roots, tied, ["conflicting_leg_id"])
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("other", ["sibling", "unknown", None, 7])
+def test_referee_payload_from_another_run(
+    tmp_path: Path, tied: bool, stored: bool, other: str | int | None
+) -> None:
+    event = _event(_verdict("gate2_continue") | PAID, stored)
+    roots = _with_referee(tmp_path, tied, 0.02, [event])
+    folder = roots[-1] / ARMS[2]
+    rows = _events(folder / "ledger.jsonl")
+    referee = next(row for row in rows if "gate" in row["payload"])
+    referee["payload"]["run_id"] = get(folder / "meta.json")["run_id"]
+    _save(folder / "ledger.jsonl", rows)
+    _expect(roots, tied, [])
+    if other == "sibling":
+        other = get(roots[-1] / ARMS[0] / "meta.json")["run_id"]
+    referee["payload"]["run_id"] = other
+    _save(folder / "ledger.jsonl", rows)
+    _refused(roots, "conflicting_turn_run_id")

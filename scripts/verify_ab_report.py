@@ -7,8 +7,13 @@ verdict. The closed_frontier_quarantined rights label remains unchanged;
 identity checks give no permission for training, export or reuse.
 Turn costs plus priced referee events must explain each leg's booked spend
 within 1e-7 USD. Any larger gap is reported and withholds either verdict.
+Each referee event needs judge_calls, cost_usd and cost_source that agree with
+its gate, and must precede the completion of the leg named by its rollout_id.
+Otherwise it withholds either verdict. Matching copies count once. Differing
+copies, and events whose payload.event contradicts their kind, are refused.
+A pricing cost is derived from tokens, not a confirmed invoice.
 Writer prerequisite: FleetRunner does not yet write served_model or
-provider_model on llm.turn, or cost_usd on referee.verdict and referee.error.
+provider_model on llm.turn, or judge_calls, cost_usd and cost_source on referee events.
 Until a writer change adds the names, its recordings are INCONCLUSIVE at best.
 Legs with paid Referee calls also need the referee cost. Existing recordings
 cannot be upgraded, and this command does not add missing fields.
