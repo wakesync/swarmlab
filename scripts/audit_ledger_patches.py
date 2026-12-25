@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         "--fp2-problem",
         choices=sorted(FP2_IDS),
         default=None,
-        help="Optional FP2 problem policy override to enforce on all audited patches",
+        help="Optional additive FP2 problem policy to enforce alongside each attempt's native problem policy",
     )
     parser.add_argument(
         "--out",

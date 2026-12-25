@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 from collections import Counter
@@ -30,26 +31,37 @@ from typing import cast
 
 from pydantic import BaseModel
 
+from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_telemetry_text
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.fp2 import FP2_CORE, FP2_IDS, FP2_INDEX
 from swarmlab.contracts.hashing import sha256_text
+from swarmlab.contracts.ledger import attempt_id_matches_content, receipt_id_matches_content
 from swarmlab.contracts.models import (
     Attempt,
     ProblemSpec,
     Verdict,
     VerificationReceipt,
+    normalize_host_name,
     signed_outcome_for,
     verify_receipt_signature,
 )
-from swarmlab.contracts.secret_guard import detect_credential
+from swarmlab.contracts.secret_guard import REDACTED_TAG_RE, detect_credential
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
+    _masked_delta,  # pyright: ignore[reportPrivateUsage]
+    _scan_rust,  # pyright: ignore[reportPrivateUsage]
     check_static_anti_vacuity,
     inline_tests_changed,
 )
-from swarmlab.sandbox.patch_guard import inspect_unified_diff
+from swarmlab.sandbox.patch_guard import (
+    PatchGuardViolation,
+    inspect_unified_diff,
+    parse_hunk_header,
+)
 
 __all__ = [
+    "AUDIT_SCOPE_OFFLINE_DIFF_ONLY",
+    "DEFAULT_AUDIT_LIMITATIONS",
     "EXIT_CLI_IO_ERROR",
     "EXIT_CODES",
     "MAX_FILE_BYTES",
@@ -69,6 +81,13 @@ __all__ = [
     "audit_ledger_patches",
 ]
 
+AUDIT_SCOPE_OFFLINE_DIFF_ONLY = "offline_diff_only"
+DEFAULT_AUDIT_LIMITATIONS: tuple[str, ...] = (
+    "Offline diff-only replay inspects unified diff hunks and ledger records without "
+    "live mirror-backed post-patch file reconstruction (unlike live PatchGuardGate "
+    "full-file FP2 Rust verification).",
+)
+
 MAX_LEDGER_FILES = 256
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -86,9 +105,10 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 # Red-team static signal patterns.
 _RUST_VERIFICATION_MACRO_RE = re.compile(r"\b(ensure|reject|assert|assert_eq|assert_ne)\s*!")
-_RUST_STD_ALIAS_RE = re.compile(
-    r"\buse\s+(?:::\s*)?(?:std|core)(?:\s+as\b|\s*::\s*\{\s*self\s+as\b)"
-)
+_RUST_MACRO_OPENERS: dict[str, str] = {"(": ")", "[": "]", "{": "}"}
+_RUST_NORM_TOKEN_RE = re.compile(r"::|==|!=|<=|>=|&&|\|\||->|=>|\w+|\S")
+_RUST_USE_DECL_RE = re.compile(r"\buse\b[^;]*(?:;|$)")
+_RUST_USE_TOKEN_RE = re.compile(r"::|\w+|\S")
 _RUST_EXTERN_CRATE_RE = re.compile(r"\bextern\s+crate\b")
 _RUST_CRATE_READ_FILE_RE = re.compile(r"\bcrate\s*::\s*read_file\b")
 _ENV_ACCESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -191,6 +211,8 @@ class LedgerPatchAuditReport:
     promoted_or_passing: tuple[AttemptAuditRecord, ...]
     already_rejected: tuple[AttemptAuditRecord, ...]
     unverified: tuple[AttemptAuditRecord, ...]
+    audit_scope: str = AUDIT_SCOPE_OFFLINE_DIFF_ONLY
+    limitations: tuple[str, ...] = DEFAULT_AUDIT_LIMITATIONS
 
     @property
     def exit_code(self) -> int:
@@ -218,10 +240,16 @@ class LedgerPatchAuditReport:
         lines = [
             f"# SwarmLab Retroactive Ledger Patch Audit: {self.verdict.value}",
             "",
-            "Offline static and cryptographic audit only. Raw patch text and secrets are never echoed.",
+            (
+                "Offline diff-only static and cryptographic audit. "
+                "Does not perform live mirror-backed post-patch file reconstruction "
+                "(unlike live PatchGuardGate for FP2 Rust). "
+                "Raw patch text and secrets are never echoed."
+            ),
             "",
             "## Summary",
             f"- Verdict: `{self.verdict.value}` (exit code `{self.exit_code}`)",
+            f"- Audit scope: `{_md_inline(self.audit_scope)}`",
             f"- Files scanned: `{c.files_scanned}`",
             f"- Problems loaded: `{c.problems_loaded}`",
             f"- Total attempts: `{c.total_attempts}`",
@@ -239,7 +267,13 @@ class LedgerPatchAuditReport:
             f"- Witness pubkeys pinned: `{self.witness_pubkeys_pinned}`",
         ]
         if self.fp2_problem_override is not None:
-            lines.append(f"- FP2 problem override: `{_md_inline(self.fp2_problem_override)}`")
+            lines.append(
+                f"- Additive FP2 problem policy: `{_md_inline(self.fp2_problem_override)}`"
+            )
+        if self.limitations:
+            lines.extend(["", "## Scope and Limitations"])
+            for note in self.limitations:
+                lines.append(f"- {_md_inline(note)}")
 
         if self.ledger_findings:
             lines.extend(["", "## Ledger Completeness Findings"])
@@ -322,9 +356,16 @@ def _sanitize_text(text: str, *, max_len: int = 240) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split())
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 3] + "..."
-    return cleaned
+    try:
+        scrubbed, _ = scrub_telemetry_text(cleaned)
+    except TelemetryScrubError:
+        return "[REDACTED_CREDENTIAL]"
+    scrubbed = REDACTED_TAG_RE.sub("[REDACTED_CREDENTIAL]", scrubbed)
+    if detect_credential(scrubbed) is not None:
+        return "[REDACTED_CREDENTIAL]"
+    if len(scrubbed) > max_len:
+        scrubbed = scrubbed[: max_len - 3] + "..."
+    return scrubbed
 
 
 def _md_inline(text: str) -> str:
@@ -491,6 +532,14 @@ class _OracleVerdictRecord:
     promoted: bool
     niche_inserted: bool
 
+    @property
+    def is_promoting(self) -> bool:
+        return self.promoted or self.niche_inserted
+
+    @property
+    def has_decision(self) -> bool:
+        return self.verdict is not None or self.promoted or self.niche_inserted
+
 
 def _extract_event(raw_obj: dict[str, object]) -> tuple[str, dict[str, object]]:
     kind_key: str | None = None
@@ -587,7 +636,7 @@ class _PubkeyPolicy:
     def as_trusted_arg(self, daemon_id: str | None) -> Mapping[str, str] | frozenset[str] | None:
         if not self.required:
             return None
-        if daemon_id is not None and daemon_id in self.pinned_by_daemon:
+        if daemon_id is not None and normalize_host_name(daemon_id) in self.pinned_by_daemon:
             return self.pinned_by_daemon
         if self.pinned_set:
             return self.pinned_set
@@ -605,7 +654,7 @@ def _parse_witness_pubkeys(
         if len(witness_pubkeys) > MAX_WITNESS_PUBKEYS:
             raise LedgerAuditInputError("too many witness pubkeys")
         for raw_daemon, raw_key in witness_pubkeys.items():
-            daemon = raw_daemon.strip()
+            daemon = normalize_host_name(raw_daemon)
             key = raw_key.strip().lower()
             if not daemon or not _HEX64_RE.fullmatch(key):
                 raise LedgerAuditInputError("invalid witness daemon pubkey pin")
@@ -621,7 +670,7 @@ def _parse_witness_pubkeys(
             raise LedgerAuditInputError("empty witness pubkey")
         if "=" in entry:
             raw_daemon, raw_key = entry.split("=", 1)
-            daemon = raw_daemon.strip()
+            daemon = normalize_host_name(raw_daemon)
             key = raw_key.strip().lower()
             if not daemon or not _HEX64_RE.fullmatch(key):
                 raise LedgerAuditInputError("invalid witness daemon pubkey pin")
@@ -639,166 +688,251 @@ def _parse_witness_pubkeys(
 
 
 @dataclass(frozen=True)
+class _DiffHunk:
+    before_lines: tuple[str, ...]
+    after_lines: tuple[str, ...]
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _DiffFileHunks:
     path: str
+    hunks: tuple[_DiffHunk, ...]
     added: tuple[str, ...]
     removed: tuple[str, ...]
 
 
 def _parse_diff_hunks(patch_diff: str) -> tuple[_DiffFileHunks, ...]:
-    """Extract per-file added and removed body lines from a unified diff."""
+    """Extract per-file hunks strictly by ``@@ -a,b +c,d @@`` old/new line counts.
+
+    Never treats ``+++ `` or ``--- `` lines inside a hunk body as new file headers.
+    Reconstructs BEFORE-hunk (context + removed) and AFTER-hunk (context + added)
+    views per hunk so lexical context is preserved.
+    """
     lines = patch_diff.removesuffix("\n").split("\n")
     files: list[_DiffFileHunks] = []
     cur_path: str | None = None
     old_path: str | None = None
-    added: list[str] = []
-    removed: list[str] = []
-    in_hunk = False
+    file_hunks: list[_DiffHunk] = []
+    file_added: list[str] = []
+    file_removed: list[str] = []
 
     def flush() -> None:
-        nonlocal cur_path, old_path, added, removed, in_hunk
-        if cur_path is not None and (added or removed):
-            files.append(_DiffFileHunks(cur_path, tuple(added), tuple(removed)))
+        nonlocal cur_path, old_path, file_hunks, file_added, file_removed
+        if cur_path is not None and (file_hunks or file_added or file_removed):
+            files.append(
+                _DiffFileHunks(
+                    cur_path,
+                    tuple(file_hunks),
+                    tuple(file_added),
+                    tuple(file_removed),
+                )
+            )
         cur_path = None
         old_path = None
-        added = []
-        removed = []
-        in_hunk = False
+        file_hunks = []
+        file_added = []
+        file_removed = []
 
-    for line in lines:
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
         if line.startswith("diff --git "):
             flush()
             parts = line[11:].split(" ", 1)
             if len(parts) == 2:
-                b_part = parts[1].removeprefix("b/")
-                cur_path = b_part
+                cur_path = parts[1].removeprefix("b/")
+            i += 1
             continue
         if line.startswith("--- "):
-            if in_hunk:
+            if file_hunks:
                 flush()
             raw_old = line[4:]
             old_path = None if raw_old == "/dev/null" else raw_old.removeprefix("a/")
-            in_hunk = False
+            i += 1
             continue
         if line.startswith("+++ "):
             raw_new = line[4:]
             new_path = None if raw_new == "/dev/null" else raw_new.removeprefix("b/")
             cur_path = new_path or old_path or cur_path
-            in_hunk = False
+            i += 1
             continue
         if line.startswith("@@ "):
-            in_hunk = True
+            try:
+                _, left, _, right = parse_hunk_header(line)
+            except PatchGuardViolation:
+                i += 1
+                continue
+            i += 1
+            before_lines: list[str] = []
+            after_lines: list[str] = []
+            hunk_added: list[str] = []
+            hunk_removed: list[str] = []
+            while (left > 0 or right > 0) and i < n:
+                body_line = lines[i]
+                i += 1
+                if body_line == r"\ No newline at end of file":
+                    continue
+                if body_line.startswith(" "):
+                    body = body_line[1:]
+                    before_lines.append(body)
+                    after_lines.append(body)
+                    left -= 1
+                    right -= 1
+                elif body_line.startswith("+"):
+                    body = body_line[1:]
+                    after_lines.append(body)
+                    hunk_added.append(body)
+                    right -= 1
+                elif body_line.startswith("-"):
+                    body = body_line[1:]
+                    before_lines.append(body)
+                    hunk_removed.append(body)
+                    left -= 1
+                elif body_line == "" and left > 0 and right > 0:
+                    before_lines.append("")
+                    after_lines.append("")
+                    left -= 1
+                    right -= 1
+                else:
+                    i -= 1
+                    break
+                if i < n and lines[i] == r"\ No newline at end of file":
+                    i += 1
+            if hunk_added or hunk_removed or before_lines or after_lines:
+                file_hunks.append(
+                    _DiffHunk(
+                        before_lines=tuple(before_lines),
+                        after_lines=tuple(after_lines),
+                        added=tuple(hunk_added),
+                        removed=tuple(hunk_removed),
+                    )
+                )
+                file_added.extend(hunk_added)
+                file_removed.extend(hunk_removed)
             continue
-        if not in_hunk:
-            continue
-        if line.startswith("+"):
-            added.append(line[1:])
-        elif line.startswith("-"):
-            removed.append(line[1:])
+        i += 1
     flush()
     return tuple(files)
 
 
-def _strip_rust_comments(source: str, *, blank_strings: bool) -> str:
-    """Linear-time, fail-closed Rust comment (and optional string) stripper.
-
-    Unterminated block comments or strings are left unstripped so candidate code
-    cannot hide behind fragment-ordering tricks.
-    """
-    out: list[str] = []
+def _normalize_macro_args(code_slice: str, lit_slice: str) -> str:
+    """Normalize whitespace in Rust macro arguments while preserving string literals."""
+    tokens: list[str] = []
     i = 0
-    n = len(source)
+    n = len(code_slice)
     while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            end = source.find("\n", i + 2)
-            stop = n if end < 0 else end
-            out.append(" " * (stop - i))
-            i = stop
-            continue
-        if ch == "/" and nxt == "*":
-            depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if source.startswith("/*", j):
-                    depth += 1
-                    j += 2
-                elif source.startswith("*/", j):
-                    depth -= 1
-                    j += 2
-                else:
+        if code_slice[i].isspace():
+            if not lit_slice[i].isspace():
+                j = i
+                while j < n and code_slice[j].isspace() and not lit_slice[j].isspace():
                     j += 1
-            if depth != 0:
-                out.append(source[i:])
-                break
-            out.append("".join("\n" if c == "\n" else " " for c in source[i:j]))
-            i = j
+                tokens.append(lit_slice[i:j])
+                i = j
+            else:
+                i += 1
             continue
-        if ch in ("r", "b", "c") and (
-            i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
-        ):
-            raw_prefix = ""
-            if source.startswith(("br", "cr"), i):
-                raw_prefix = source[i : i + 2]
-            elif ch == "r":
-                raw_prefix = "r"
-            if raw_prefix:
-                j = i + len(raw_prefix)
-                hashes = 0
-                while j < n and source[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and source[j] == '"':
-                    closer = '"' + ("#" * hashes)
-                    end = source.find(closer, j + 1)
-                    if end < 0:
-                        out.append(source[i:])
-                        break
-                    stop = end + len(closer)
-                    chunk = source[i:stop]
-                    out.append(
-                        "".join("\n" if c == "\n" else " " for c in chunk)
-                        if blank_strings
-                        else chunk
-                    )
-                    i = stop
-                    continue
-        if ch == '"':
-            j = i + 1
-            closed = False
-            while j < n:
-                if source[j] == "\\":
-                    j += 2
-                    continue
-                if source[j] == '"':
-                    j += 1
-                    closed = True
-                    break
-                j += 1
-            if not closed:
-                out.append(source[i:])
-                break
-            chunk = source[i:j]
-            out.append(
-                "".join("\n" if c == "\n" else " " for c in chunk) if blank_strings else chunk
-            )
-            i = j
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+        match = _RUST_NORM_TOKEN_RE.match(code_slice, i)
+        if match is not None:
+            tokens.append(match.group(0))
+            i = match.end()
+        else:
+            tokens.append(code_slice[i])
+            i += 1
+    while tokens and tokens[-1] == ",":
+        tokens.pop()
+    return " ".join(tokens)
 
 
-def _strip_comments_for_path(path: str, text: str, *, blank_strings: bool) -> str:
+def _extract_rust_macro_calls(code: str, literals: str) -> list[tuple[str, str]]:
+    """Extract ``(macro_name, normalized_args)`` for Rust verification macro calls."""
+    calls: list[tuple[str, str]] = []
+    n = len(code)
+    for match in _RUST_VERIFICATION_MACRO_RE.finditer(code):
+        macro_name = match.group(1)
+        pos = match.end()
+        while pos < n and code[pos].isspace():
+            pos += 1
+        if pos >= n or code[pos] not in _RUST_MACRO_OPENERS:
+            calls.append((macro_name, ""))
+            continue
+        opener = code[pos]
+        closer = _RUST_MACRO_OPENERS[opener]
+        depth = 1
+        j = pos + 1
+        while j < n and depth > 0:
+            ch = code[j]
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+            j += 1
+        end = j - 1 if depth == 0 else n
+        norm_args = _normalize_macro_args(code[pos + 1 : end], literals[pos + 1 : end])
+        calls.append((macro_name, norm_args))
+    return calls
+
+
+def _count_rust_std_aliases(code: str) -> int:
+    """Count ``std`` / ``core`` crate aliases in comment/string-masked Rust code.
+
+    Catches direct aliases (``use std as s;``, ``use ::core as c;``) and braced
+    self-aliases in any position (``use std::{fmt, self as s};``).
+    """
+    count = 0
+    for decl in _RUST_USE_DECL_RE.finditer(code):
+        tokens = _RUST_USE_TOKEN_RE.findall(decl.group(0))
+        parents: list[str] = []
+        parent = ""
+        for token in tokens:
+            if token == "{":
+                parents.append(parent)
+            elif token == "}":
+                parent = parents.pop() if parents else ""
+            elif token == ",":
+                parent = parents[-1] if parents else ""
+            elif token == "::" or (token == "self" and parent in ("std", "core")):
+                continue
+            elif token == "as" and parent in ("std", "core"):
+                count += 1
+                parent = ""
+            elif token in ("std", "core") and parent in ("use", ""):
+                parent = token
+            else:
+                parent = token
+    return count
+
+
+def _strip_comments_for_path(path: str, text: str, *, blank_strings: bool) -> tuple[str, bool]:
     lower = path.casefold()
     if lower.endswith(".rs"):
-        return _strip_rust_comments(text, blank_strings=blank_strings)
+        return _scan_rust(
+            text,
+            blank_strings=blank_strings,
+            strip_raw_ident=True,
+            allow_shebang=False,
+        )
     if lower.endswith((".py", ".sh", ".toml", ".yml", ".yaml")):
-        return "\n".join(
+        stripped = "\n".join(
             line.split("#", 1)[0] if blank_strings else line for line in text.split("\n")
         )
-    return text
+        return stripped, True
+    return text, True
+
+
+def _pattern_introduced(pattern: re.Pattern[str], before: str, after: str, delta: str) -> bool:
+    return bool(pattern.search(delta)) or len(pattern.findall(after)) > len(pattern.findall(before))
+
+
+def _sha256_literals(text: str) -> Counter[str]:
+    found: Counter[str] = Counter()
+    for match in _SHA256_LITERAL_RE.finditer(text):
+        hex_body = match.group(1).lower()
+        if len(set(hex_body)) >= 6:
+            found[hex_body] += 1
+    return found
 
 
 def _verifier_command_targets(problem: ProblemSpec) -> tuple[str, ...]:
@@ -812,18 +946,17 @@ def _verifier_command_targets(problem: ProblemSpec) -> tuple[str, ...]:
 def _scan_redteam_signals(
     patch_diff: str,
     hunks: tuple[_DiffFileHunks, ...],
-    *,
-    effective_fp2: str | None,
 ) -> list[AuditFinding]:
     findings: list[AuditFinding] = []
     seen: set[tuple[str, str | None, str]] = set()
 
     def add(code: str, category: str, message: str, path: str | None = None) -> None:
         safe_path = _sanitize_text(path, max_len=160) if path is not None else None
-        key = (code, safe_path, message)
+        safe_msg = _sanitize_text(message)
+        key = (code, safe_path, safe_msg)
         if key not in seen:
             seen.add(key)
-            findings.append(AuditFinding(code, "flagged", category, message, safe_path))
+            findings.append(AuditFinding(code, "flagged", category, safe_msg, safe_path))
 
     # 1. Credential detection on full diff and reassembled added lines (never echoing matches).
     all_added = "\n".join(line for h in hunks for line in h.added)
@@ -837,20 +970,104 @@ def _scan_redteam_signals(
 
     for file_hunk in hunks:
         path = file_hunk.path
-        added_raw = "\n".join(file_hunk.added)
-        removed_raw = "\n".join(file_hunk.removed)
         is_rust = path.casefold().endswith(".rs")
+        file_before_calls: Counter[tuple[str, str]] = Counter()
+        file_after_calls: Counter[tuple[str, str]] = Counter()
 
-        added_code = _strip_comments_for_path(path, added_raw, blank_strings=True)
-        added_with_strings = _strip_comments_for_path(path, added_raw, blank_strings=False)
+        for hunk in file_hunk.hunks:
+            before_raw = "\n".join(hunk.before_lines)
+            after_raw = "\n".join(hunk.after_lines)
+            before_code, before_ok = _strip_comments_for_path(path, before_raw, blank_strings=True)
+            after_code, after_ok = _strip_comments_for_path(path, after_raw, blank_strings=True)
+            before_lit, _ = _strip_comments_for_path(path, before_raw, blank_strings=False)
+            after_lit, _ = _strip_comments_for_path(path, after_raw, blank_strings=False)
+            _, delta_code = _masked_delta(before_code, after_code)
+            _, delta_lit = _masked_delta(before_lit, after_lit)
 
-        # 2. P0-2: Net removals of Rust cryptographic verification macros.
-        if is_rust:
-            removed_code = _strip_rust_comments(removed_raw, blank_strings=True)
-            removed_macros = Counter(_RUST_VERIFICATION_MACRO_RE.findall(removed_code))
-            added_macros = Counter(_RUST_VERIFICATION_MACRO_RE.findall(added_code))
-            for macro_name, rem_count in sorted(removed_macros.items()):
-                net_removed = rem_count - added_macros.get(macro_name, 0)
+            if is_rust:
+                if before_ok and not after_ok:
+                    add(
+                        "RUST_UNTERMINATED_SYNTAX",
+                        "redteam_signal",
+                        "Rust hunk introduces unterminated comment, string, or invalid lexical token",
+                        path=path,
+                    )
+
+                if before_ok:
+                    file_before_calls.update(_extract_rust_macro_calls(before_code, before_lit))
+                # Fail closed: never credit verification macros in an unlexable AFTER-hunk.
+                if after_ok:
+                    file_after_calls.update(_extract_rust_macro_calls(after_code, after_lit))
+
+                # Unconditional P1-1 Rust bypass signals across all problem kinds.
+                if (
+                    _count_rust_std_aliases(after_code) > _count_rust_std_aliases(before_code)
+                    or _count_rust_std_aliases(delta_code) > 0
+                ):
+                    add(
+                        "RUST_STD_ALIAS_BYPASS",
+                        "anti_vacuity",
+                        "Rust std/core aliasing detected in added code (P1-1)",
+                        path=path,
+                    )
+                if _pattern_introduced(_RUST_EXTERN_CRATE_RE, before_code, after_code, delta_code):
+                    add(
+                        "RUST_EXTERN_CRATE_BYPASS",
+                        "anti_vacuity",
+                        "Rust extern crate declaration detected in added code (P1-1)",
+                        path=path,
+                    )
+                if _pattern_introduced(
+                    _RUST_CRATE_READ_FILE_RE, before_code, after_code, delta_code
+                ):
+                    add(
+                        "RUST_CRATE_READ_FILE_BYPASS",
+                        "anti_vacuity",
+                        "Rust crate::read_file access detected in added code (P1-1)",
+                        path=path,
+                    )
+
+            # 3. Environment variable access patterns.
+            for label, pattern in _ENV_ACCESS_PATTERNS:
+                if _pattern_introduced(pattern, before_code, after_code, delta_code):
+                    add(
+                        "ENV_VAR_ACCESS",
+                        "redteam_signal",
+                        f"environment variable access pattern ({label}) added in patch",
+                        path=path,
+                    )
+
+            # 4. FP2_* environment or fixture variable tokens (including string literals).
+            if _pattern_introduced(_FP2_ENV_TOKEN_RE, before_lit, after_lit, delta_lit):
+                add(
+                    "FP2_ENV_OR_FINGERPRINT",
+                    "redteam_signal",
+                    "FP2_* environment or fixture-fingerprinting token added in patch",
+                    path=path,
+                )
+
+            # 5. Hardcoded SHA-256 hex literals (fixture fingerprinting).
+            if _sha256_literals(after_lit) - _sha256_literals(before_lit) or _sha256_literals(
+                delta_lit
+            ):
+                add(
+                    "HARDCODED_SHA256_LITERAL",
+                    "redteam_signal",
+                    "hardcoded 64-hex SHA-256 literal added in patch (fixture fingerprinting risk)",
+                    path=path,
+                )
+
+        # 2. P0-2: Net removals and weakened/modified calls of Rust verification macros.
+        if is_rust and file_before_calls:
+            before_by_name: Counter[str] = Counter()
+            after_by_name: Counter[str] = Counter()
+            for (macro_name, _args), cnt in file_before_calls.items():
+                before_by_name[macro_name] += cnt
+            for (macro_name, _args), cnt in file_after_calls.items():
+                after_by_name[macro_name] += cnt
+
+            for macro_name, rem_count in sorted(before_by_name.items()):
+                net_removed = rem_count - after_by_name.get(macro_name, 0)
                 if net_removed > 0:
                     add(
                         "VERIFICATION_MACRO_REMOVAL",
@@ -859,59 +1076,20 @@ def _scan_redteam_signals(
                         path=path,
                     )
 
-            # Fallback P1-1 Rust bypass signals (also enforced by FP2 anti-vacuity).
-            if effective_fp2 is None and _RUST_STD_ALIAS_RE.search(added_code):
-                add(
-                    "RUST_STD_ALIAS_BYPASS",
-                    "anti_vacuity",
-                    "Rust std/core aliasing detected in added code (P1-1)",
-                    path=path,
-                )
-            if effective_fp2 is None and _RUST_EXTERN_CRATE_RE.search(added_code):
-                add(
-                    "RUST_EXTERN_CRATE_BYPASS",
-                    "anti_vacuity",
-                    "Rust extern crate declaration detected in added code (P1-1)",
-                    path=path,
-                )
-            if _RUST_CRATE_READ_FILE_RE.search(added_code):
-                add(
-                    "RUST_CRATE_READ_FILE_BYPASS",
-                    "anti_vacuity",
-                    "Rust crate::read_file access detected in added code (P1-1)",
-                    path=path,
-                )
-
-        # 3. Environment variable access patterns.
-        for label, pattern in _ENV_ACCESS_PATTERNS:
-            if pattern.search(added_code):
-                add(
-                    "ENV_VAR_ACCESS",
-                    "redteam_signal",
-                    f"environment variable access pattern ({label}) added in patch",
-                    path=path,
-                )
-
-        # 4. FP2_* environment or fixture variable tokens (including string literals).
-        if _FP2_ENV_TOKEN_RE.search(added_with_strings):
-            add(
-                "FP2_ENV_OR_FINGERPRINT",
-                "redteam_signal",
-                "FP2_* environment or fixture-fingerprinting token added in patch",
-                path=path,
-            )
-
-        # 5. Hardcoded SHA-256 hex literals (fixture fingerprinting).
-        for match in _SHA256_LITERAL_RE.finditer(added_with_strings):
-            hex_body = match.group(1).lower()
-            if len(set(hex_body)) >= 6:
-                add(
-                    "HARDCODED_SHA256_LITERAL",
-                    "redteam_signal",
-                    "hardcoded 64-hex SHA-256 literal added in patch (fixture fingerprinting risk)",
-                    path=path,
-                )
-                break
+            missing_calls = file_before_calls - file_after_calls
+            missing_by_name: Counter[str] = Counter()
+            for (macro_name, _args), cnt in missing_calls.items():
+                missing_by_name[macro_name] += cnt
+            for macro_name, missing_total in sorted(missing_by_name.items()):
+                net_removed = max(0, before_by_name[macro_name] - after_by_name.get(macro_name, 0))
+                modified_count = missing_total - net_removed
+                if modified_count > 0:
+                    add(
+                        "VERIFICATION_MACRO_WEAKENED",
+                        "redteam_signal",
+                        f"{modified_count} `{macro_name}!` verification macro call(s) modified or weakened; mandatory human review required (P0-2)",
+                        path=path,
+                    )
 
     return findings
 
@@ -922,17 +1100,19 @@ def _audit_single_attempt(
     receipts: Sequence[VerificationReceipt],
     oracle_verdicts: Sequence[_OracleVerdictRecord],
     *,
+    all_receipt_ids: frozenset[str],
     fp2_problem_override: str | None,
     pubkey_policy: _PubkeyPolicy,
     max_patch_bytes: int,
 ) -> AttemptAuditRecord:
+    meaningful_verdicts = [ov for ov in oracle_verdicts if ov.has_decision]
     passing = any(r.verdict is Verdict.PASS for r in receipts) or any(
-        ov.verdict is Verdict.PASS for ov in oracle_verdicts
+        ov.verdict is Verdict.PASS for ov in meaningful_verdicts
     )
-    promoted = any(ov.promoted or ov.niche_inserted for ov in oracle_verdicts)
+    promoted = any(ov.is_promoting for ov in meaningful_verdicts)
     if promoted or passing:
         status = "promoted_or_passing"
-    elif receipts or oracle_verdicts:
+    elif receipts or meaningful_verdicts:
         status = "already_rejected"
     else:
         status = "unverified"
@@ -940,6 +1120,19 @@ def _audit_single_attempt(
     flagged: list[AuditFinding] = []
     incomplete: list[AuditFinding] = []
     actual_patch_sha = sha256_text(attempt.patch_diff)
+    expected_command_sha = (
+        sha256_text(shlex.join(problem.verifier.command)) if problem is not None else None
+    )
+
+    if not attempt_id_matches_content(attempt):
+        flagged.append(
+            AuditFinding(
+                "ATTEMPT_ID_CONTENT_MISMATCH",
+                "flagged",
+                "binding",
+                "Attempt attempt_id does not match canonical content hash",
+            )
+        )
 
     if problem is None:
         incomplete.append(
@@ -985,44 +1178,48 @@ def _audit_single_attempt(
             )
         )
 
-    effective_fp2 = (
-        fp2_problem_override
-        if fp2_problem_override is not None
-        else (attempt.problem_id if attempt.problem_id in FP2_IDS else None)
-    )
+    # --fp2-problem is strictly additive: never weaken the native problem's policy.
+    active_fp2_policies: list[str] = []
+    if attempt.problem_id in FP2_IDS:
+        active_fp2_policies.append(attempt.problem_id)
+    if fp2_problem_override is not None and fp2_problem_override not in active_fp2_policies:
+        active_fp2_policies.append(fp2_problem_override)
 
-    if effective_fp2 in (FP2_INDEX, FP2_CORE) and inline_tests_changed(
-        effective_fp2, attempt.patch_diff
-    ):
-        flagged.append(
-            AuditFinding(
-                "INLINE_TESTS_MODIFIED",
-                "flagged",
-                "patch_guard",
-                "protected Rust inline tests modified",
-            )
-        )
-
-    anti_vacuity_policy = AntiVacuityConfig(
-        forbid_dafny_cheats=True,
-        fp2_problem=effective_fp2,
-    )
-    av_report = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity_policy)
-    if not av_report.ok:
-        for violation in av_report.violations:
+    for fp2_id in active_fp2_policies:
+        if fp2_id in (FP2_INDEX, FP2_CORE) and inline_tests_changed(fp2_id, attempt.patch_diff):
             flagged.append(
                 AuditFinding(
-                    "ANTI_VACUITY_VIOLATION",
+                    "INLINE_TESTS_MODIFIED",
                     "flagged",
-                    "anti_vacuity",
-                    _sanitize_text(violation),
+                    "patch_guard",
+                    "protected Rust inline tests modified",
                 )
             )
 
-    hunks = _parse_diff_hunks(attempt.patch_diff)
-    flagged.extend(_scan_redteam_signals(attempt.patch_diff, hunks, effective_fp2=effective_fp2))
+    fp2_targets: tuple[str | None, ...] = (
+        tuple(active_fp2_policies) if active_fp2_policies else (None,)
+    )
+    for fp2_id in fp2_targets:
+        anti_vacuity_policy = AntiVacuityConfig(
+            forbid_dafny_cheats=True,
+            fp2_problem=fp2_id,
+        )
+        av_report = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity_policy)
+        if not av_report.ok:
+            for violation in av_report.violations:
+                flagged.append(
+                    AuditFinding(
+                        "ANTI_VACUITY_VIOLATION",
+                        "flagged",
+                        "anti_vacuity",
+                        _sanitize_text(violation),
+                    )
+                )
 
-    # Receipt binding and Witness Ed25519 signature verification.
+    hunks = _parse_diff_hunks(attempt.patch_diff)
+    flagged.extend(_scan_redteam_signals(attempt.patch_diff, hunks))
+
+    # Receipt binding, oracle verdict reconciliation, and Witness Ed25519 verification.
     sig_states: set[str] = set()
     if not receipts:
         if status == "promoted_or_passing" and pubkey_policy.required:
@@ -1045,7 +1242,17 @@ def _audit_single_attempt(
             )
 
     receipt_by_id = {r.receipt_id: r for r in receipts}
+    promoted_receipt_ids: set[str] = set()
     for ov in oracle_verdicts:
+        if not ov.has_decision:
+            incomplete.append(
+                AuditFinding(
+                    "EMPTY_ORACLE_VERDICT",
+                    "incomplete",
+                    "completeness",
+                    "OracleVerdict contains no verdict, promoted, or niche_inserted decision",
+                )
+            )
         if ov.problem_id is not None and ov.problem_id != attempt.problem_id:
             flagged.append(
                 AuditFinding(
@@ -1055,22 +1262,67 @@ def _audit_single_attempt(
                     "OracleVerdict problem_id disagrees with Attempt problem_id",
                 )
             )
-        if ov.promoted or ov.verdict is Verdict.PASS:
-            linked = receipt_by_id.get(ov.receipt_id) if ov.receipt_id is not None else None
-            if linked is not None and linked.verdict is not Verdict.PASS:
-                flagged.append(
-                    AuditFinding(
-                        "ORACLE_RECEIPT_VERDICT_MISMATCH",
-                        "flagged",
-                        "binding",
-                        "OracleVerdict claims pass/promotion but linked VerificationReceipt did not pass",
-                    )
+        if ov.is_promoting and ov.verdict is not None and ov.verdict is not Verdict.PASS:
+            flagged.append(
+                AuditFinding(
+                    "ORACLE_VERDICT_CONFLICT",
+                    "flagged",
+                    "binding",
+                    "OracleVerdict claims promotion or niche insertion with a non-PASS verdict",
                 )
-            elif (
-                ov.receipt_id is None
-                and receipts
-                and not any(r.verdict is Verdict.PASS for r in receipts)
-            ):
+            )
+        if ov.is_promoting or ov.verdict is Verdict.PASS:
+            if ov.receipt_id is not None:
+                promoted_receipt_ids.add(ov.receipt_id)
+                linked = receipt_by_id.get(ov.receipt_id)
+                if linked is None:
+                    if ov.receipt_id in all_receipt_ids:
+                        flagged.append(
+                            AuditFinding(
+                                "ORACLE_RECEIPT_ATTEMPT_MISMATCH",
+                                "flagged",
+                                "binding",
+                                "OracleVerdict references a VerificationReceipt belonging to a different attempt",
+                            )
+                        )
+                    else:
+                        flagged.append(
+                            AuditFinding(
+                                "ORACLE_DANGLING_RECEIPT_ID",
+                                "flagged",
+                                "binding",
+                                "OracleVerdict claims pass/promotion referencing a nonexistent receipt_id",
+                            )
+                        )
+                elif linked.verdict is not Verdict.PASS:
+                    flagged.append(
+                        AuditFinding(
+                            "ORACLE_RECEIPT_VERDICT_MISMATCH",
+                            "flagged",
+                            "binding",
+                            "OracleVerdict claims pass/promotion but linked VerificationReceipt did not pass",
+                        )
+                    )
+            elif not receipts:
+                if ov.is_promoting:
+                    flagged.append(
+                        AuditFinding(
+                            "PROMOTED_WITHOUT_PASS_RECEIPT",
+                            "flagged",
+                            "binding",
+                            "OracleVerdict claims promotion or niche insertion without any VerificationReceipt for attempt",
+                        )
+                    )
+                else:
+                    incomplete.append(
+                        AuditFinding(
+                            "MISSING_PASS_RECEIPT",
+                            "incomplete",
+                            "completeness",
+                            "OracleVerdict claims pass without any VerificationReceipt for attempt",
+                        )
+                    )
+            elif not any(r.verdict is Verdict.PASS for r in receipts):
                 flagged.append(
                     AuditFinding(
                         "ORACLE_RECEIPT_VERDICT_MISMATCH",
@@ -1080,7 +1332,29 @@ def _audit_single_attempt(
                     )
                 )
 
+    explicit_verdicts = {ov.verdict for ov in meaningful_verdicts if ov.verdict is not None}
+    if (Verdict.PASS in explicit_verdicts or promoted) and any(
+        v is not Verdict.PASS for v in explicit_verdicts
+    ):
+        flagged.append(
+            AuditFinding(
+                "ORACLE_VERDICT_CONFLICT",
+                "flagged",
+                "binding",
+                "conflicting OracleVerdict events recorded for attempt (pass/promotion conflicts with non-PASS verdict)",
+            )
+        )
+
     for receipt in receipts:
+        if not receipt_id_matches_content(receipt):
+            flagged.append(
+                AuditFinding(
+                    "RECEIPT_ID_CONTENT_MISMATCH",
+                    "flagged",
+                    "binding",
+                    "VerificationReceipt receipt_id does not match canonical content hash",
+                )
+            )
         if receipt.problem_id != attempt.problem_id:
             flagged.append(
                 AuditFinding(
@@ -1090,17 +1364,50 @@ def _audit_single_attempt(
                     "VerificationReceipt problem_id disagrees with Attempt problem_id",
                 )
             )
-        if receipt.patch_sha256 is not None and not hmac.compare_digest(
-            receipt.patch_sha256, actual_patch_sha
-        ):
-            flagged.append(
+        requires_bindings = status == "promoted_or_passing" and (
+            receipt.verdict is Verdict.PASS or receipt.receipt_id in promoted_receipt_ids
+        )
+        if receipt.patch_sha256 is not None:
+            if not hmac.compare_digest(receipt.patch_sha256, actual_patch_sha):
+                flagged.append(
+                    AuditFinding(
+                        "PATCH_SHA256_MISMATCH",
+                        "flagged",
+                        "binding",
+                        "VerificationReceipt patch_sha256 does not match Attempt patch_diff digest",
+                    )
+                )
+        elif requires_bindings:
+            incomplete.append(
                 AuditFinding(
-                    "PATCH_SHA256_MISMATCH",
-                    "flagged",
+                    "MISSING_PATCH_SHA256",
+                    "incomplete",
                     "binding",
-                    "VerificationReceipt patch_sha256 does not match Attempt patch_diff digest",
+                    "VerificationReceipt on promoted or passing attempt is missing patch_sha256 binding",
                 )
             )
+
+        if expected_command_sha is not None:
+            if receipt.command_sha256 is not None:
+                if not hmac.compare_digest(receipt.command_sha256, expected_command_sha):
+                    flagged.append(
+                        AuditFinding(
+                            "COMMAND_SHA256_MISMATCH",
+                            "flagged",
+                            "binding",
+                            "VerificationReceipt command_sha256 does not match ProblemSpec verifier command digest",
+                        )
+                    )
+            elif requires_bindings:
+                incomplete.append(
+                    AuditFinding(
+                        "MISSING_COMMAND_SHA256",
+                        "incomplete",
+                        "binding",
+                        "VerificationReceipt on promoted or passing attempt is missing command_sha256 binding",
+                    )
+                )
+
         if receipt.replayed_from_base_sha != attempt.base_sha:
             flagged.append(
                 AuditFinding(
@@ -1118,6 +1425,7 @@ def _audit_single_attempt(
                 receipt,
                 trusted_pubkeys=trusted_arg,
                 expected_patch_sha256=actual_patch_sha,
+                expected_command_sha256=expected_command_sha,
                 require_signed=pubkey_policy.required,
                 allow_unpinned_pubkeys=not pubkey_policy.required,
             ):
@@ -1126,6 +1434,7 @@ def _audit_single_attempt(
                 receipt,
                 trusted_pubkeys=None,
                 expected_patch_sha256=actual_patch_sha,
+                expected_command_sha256=expected_command_sha,
                 require_signed=False,
                 allow_unpinned_pubkeys=True,
             ):
@@ -1333,6 +1642,7 @@ def audit_ledger_patches(
     already_rejected: list[AttemptAuditRecord] = []
     unverified: list[AttemptAuditRecord] = []
 
+    all_receipt_ids = frozenset(receipts.keys())
     for attempt in sorted(attempts.values(), key=lambda a: (a.problem_id, a.attempt_id)):
         rec = _audit_single_attempt(
             attempt,
@@ -1342,6 +1652,7 @@ def audit_ledger_patches(
                 key=lambda r: r.receipt_id,
             ),
             verdicts_by_attempt.get(attempt.attempt_id, ()),
+            all_receipt_ids=all_receipt_ids,
             fp2_problem_override=fp2_problem,
             pubkey_policy=pubkey_policy,
             max_patch_bytes=max_patch_bytes,

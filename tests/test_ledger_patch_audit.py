@@ -6,6 +6,8 @@ import ast
 import hashlib
 import json
 import os
+import shlex
+import socket
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -15,7 +17,7 @@ import pytest
 from pydantic import BaseModel
 
 from swarmlab.contracts import ed25519
-from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX
+from swarmlab.contracts.fp2 import FP2_FAST, FP2_GPU, FP2_INDEX, FP2_PLAN
 from swarmlab.contracts.hashing import compute_attempt_id, sha256_text
 from swarmlab.contracts.models import (
     Attempt,
@@ -29,6 +31,7 @@ from swarmlab.contracts.models import (
     VerifierSpec,
 )
 from swarmlab.sandbox.ledger_patch_audit import (
+    AUDIT_SCOPE_OFFLINE_DIFF_ONLY,
     EXIT_CLI_IO_ERROR,
     AuditVerdict,
     LedgerAuditInputError,
@@ -42,6 +45,7 @@ SCRIPT = ROOT / "scripts" / "audit_ledger_patches.py"
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 BASE_SHA = "a" * 40
 OTHER_KEY = ed25519.keypair_from_seed(bytes(range(32)))
+_AUTO = object()
 
 CLEAN_RUST_DIFF = (
     "diff --git a/proved/fast/src/verify.rs b/proved/fast/src/verify.rs\n"
@@ -123,9 +127,18 @@ def _receipt(
     signed: bool = True,
     key: ed25519.Ed25519KeyPair = WITNESS_KEY,
     base_sha: str | None = None,
-    patch_sha256: str | None = None,
+    patch_sha256: str | object | None = _AUTO,
+    command_sha256: str | object | None = _AUTO,
     daemon_id: str = "witness-1",
 ) -> VerificationReceipt:
+    resolved_patch_sha = sha256_text(attempt.patch_diff) if patch_sha256 is _AUTO else patch_sha256
+    resolved_cmd_sha = (
+        sha256_text(shlex.join(problem.verifier.command))
+        if command_sha256 is _AUTO
+        else command_sha256
+    )
+    assert resolved_patch_sha is None or isinstance(resolved_patch_sha, str)
+    assert resolved_cmd_sha is None or isinstance(resolved_cmd_sha, str)
     draft = VerificationReceipt(
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
@@ -145,7 +158,8 @@ def _receipt(
         replayed_from_base_sha=base_sha or problem.base_sha,
         verified_at=NOW,
         daemon_id=daemon_id if signed else None,
-        patch_sha256=patch_sha256,
+        patch_sha256=resolved_patch_sha,
+        command_sha256=resolved_cmd_sha,
     )
     if signed and verdict in (
         Verdict.PASS,
@@ -154,8 +168,13 @@ def _receipt(
         Verdict.TIMEOUT,
     ):
         signed_rec = sign_receipt(draft, problem, attempt, key=key, hostile=())
-        if patch_sha256 is not None:
-            signed_rec = seal(signed_rec.model_copy(update={"patch_sha256": patch_sha256}))
+        updates: dict[str, object] = {}
+        if patch_sha256 is not _AUTO:
+            updates["patch_sha256"] = resolved_patch_sha
+        if command_sha256 is not _AUTO:
+            updates["command_sha256"] = resolved_cmd_sha
+        if updates:
+            signed_rec = seal(signed_rec.model_copy(update=updates))
         return signed_rec
     return seal(draft)
 
@@ -298,15 +317,17 @@ def test_p0_2_verification_macro_removal_flagged_but_reindent_clean(tmp_path: Pa
         for f in report_bad.promoted_or_passing[0].flagged_findings
     )
 
-    # Moving / re-indenting ensure! (net removal == 0) must stay CLEAN.
+    # Moving / re-indenting ensure! verbatim (net removal == 0, same args) must stay CLEAN.
     reindented_ensure = (
         "diff --git a/src/check.rs b/src/check.rs\n"
         "--- a/src/check.rs\n"
         "+++ b/src/check.rs\n"
-        "@@ -1,4 +1,4 @@\n"
+        "@@ -1,4 +1,6 @@\n"
         " fn check_sig(ok: bool) -> Result<(), ()> {\n"
         "-    ensure!(ok);\n"
-        "+    ensure!(ok && true);\n"
+        "+    {\n"
+        "+        ensure!(ok);\n"
+        "+    }\n"
         "     Ok(())\n"
         " }\n"
     )
@@ -739,20 +760,23 @@ def test_daemon_pin_oracle_mismatch_dafny_cheat_and_cli_json(tmp_path: Path) -> 
     )
 
 
-def test_offline_airgap_imports() -> None:
+def test_offline_airgap_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     src = ROOT / "src"
+    # On Python 3.12+, stdlib pathlib transitively loads urllib/socket, so the
+    # sys.modules probe checks forbidden internal SwarmLab layers and HTTP clients
+    # while the AST + runtime monkeypatch checks enforce zero direct network/subprocess use.
     probe = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "import swarmlab.sandbox.ledger_patch_audit; "
         "banned = ('swarmlab.cluster', 'swarmlab.harness', 'swarmlab.rlvr', "
         "'swarmlab.telemetry', 'swarmlab.adapters', 'swarmlab.mcp', "
-        "'socket', 'urllib', 'http'); "
+        "'httpx', 'requests'); "
         "assert not any(m in sys.modules for m in banned), "
         "[m for m in banned if m in sys.modules]"
     )
     subprocess.run([sys.executable, "-B", "-I", "-", str(src)], input=probe, text=True, check=True)
 
-    # Verify neither the auditor module nor its CLI imports subprocess or network modules.
+    # Verify neither the auditor module nor its CLI directly imports subprocess or network modules.
     forbidden = {
         "subprocess",
         "socket",
@@ -772,3 +796,680 @@ def test_offline_airgap_imports() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
         assert not (imported & forbidden), (file_path.name, sorted(imported & forbidden))
+
+    # Live audit execution must make zero socket or subprocess calls.
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    rec = _receipt(spec, att, signed=True)
+    ledger = _write_jsonl(
+        tmp_path / "airgap.jsonl",
+        [_event("ProblemSpec", spec), _event("Attempt", att), _event("VerificationReceipt", rec)],
+    )
+
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network or subprocess call forbidden during offline audit")
+
+    monkeypatch.setattr(socket, "socket", _forbid)
+    monkeypatch.setattr(socket, "create_connection", _forbid)
+    monkeypatch.setattr(subprocess, "Popen", _forbid)
+    monkeypatch.setattr(subprocess, "run", _forbid)
+    monkeypatch.setattr(os, "system", _forbid)
+    monkeypatch.setattr(os, "popen", _forbid)
+
+    report = audit_ledger_patches(ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert report.verdict is AuditVerdict.CLEAN
+
+
+def test_command_sha256_binding_signed_and_unsigned(tmp_path: Path) -> None:
+    spec = _problem()
+    wrong_spec = spec.model_copy(
+        update={
+            "verifier": VerifierSpec(
+                command=("python3", "-B", "verifier/fake_noop.py", "--json"),
+                timeout_seconds=60,
+                metric_key="verify_wall_s",
+                direction=MetricDirection.MINIMIZE,
+            )
+        }
+    )
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+
+    # Signed receipt bound to a different verifier command -> FLAGGED even with trusted key.
+    wrong_signed_rec = _receipt(wrong_spec, att, signed=True, key=WITNESS_KEY)
+    signed_ledger = _write_jsonl(
+        tmp_path / "wrong_cmd_signed.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", wrong_signed_rec),
+        ],
+    )
+    r_signed = audit_ledger_patches(signed_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert r_signed.verdict is AuditVerdict.FLAGGED
+    signed_codes = {f.code for f in r_signed.promoted_or_passing[0].flagged_findings}
+    assert "COMMAND_SHA256_MISMATCH" in signed_codes
+    assert r_signed.promoted_or_passing[0].signature_status == "forged"
+
+    # Unsigned receipt with wrong command_sha256 -> FLAGGED.
+    wrong_unsigned_rec = _receipt(
+        spec, att, signed=False, command_sha256=sha256_text("false --wrong-verifier")
+    )
+    unsigned_ledger = _write_jsonl(
+        tmp_path / "wrong_cmd_unsigned.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", wrong_unsigned_rec),
+        ],
+    )
+    r_unsigned = audit_ledger_patches(unsigned_ledger)
+    assert r_unsigned.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "COMMAND_SHA256_MISMATCH"
+        for f in r_unsigned.promoted_or_passing[0].flagged_findings
+    )
+
+    # Unsigned passing receipt missing command_sha256 -> INCOMPLETE (never CLEAN).
+    missing_cmd_rec = _receipt(spec, att, signed=False, command_sha256=None)
+    missing_ledger = _write_jsonl(
+        tmp_path / "missing_cmd.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", missing_cmd_rec),
+        ],
+    )
+    r_missing = audit_ledger_patches(missing_ledger)
+    assert r_missing.verdict is AuditVerdict.INCOMPLETE
+    assert any(
+        f.code == "MISSING_COMMAND_SHA256"
+        for f in r_missing.promoted_or_passing[0].incomplete_findings
+    )
+
+
+def test_content_addressed_ids_and_missing_patch_sha256(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+    orig_att = _attempt(spec, CLEAN_RUST_DIFF)
+    swapped_diff = (
+        "diff --git a/proved/fast/src/verify.rs b/proved/fast/src/verify.rs\n"
+        "--- a/proved/fast/src/verify.rs\n"
+        "+++ b/proved/fast/src/verify.rs\n"
+        "@@ -1,3 +1,3 @@\n"
+        " fn verify_fast(x: u64) -> u64 {\n"
+        "-    x.wrapping_add(1)\n"
+        "+    x.wrapping_add(3)\n"
+        " }\n"
+    )
+    # Swapped patch keeping old attempt_id + unsigned receipt lacking patch_sha256 -> FLAGGED.
+    tampered_att = orig_att.model_copy(update={"patch_diff": swapped_diff})
+    no_patch_sha_rec = _receipt(spec, orig_att, signed=False, patch_sha256=None)
+    swapped_ledger = _write_jsonl(
+        tmp_path / "swapped_attempt.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", tampered_att),
+            _event("VerificationReceipt", no_patch_sha_rec),
+        ],
+    )
+    r_swapped = audit_ledger_patches(swapped_ledger)
+    assert r_swapped.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "ATTEMPT_ID_CONTENT_MISMATCH"
+        for f in r_swapped.promoted_or_passing[0].flagged_findings
+    )
+    assert any(
+        f.code == "MISSING_PATCH_SHA256"
+        for f in r_swapped.promoted_or_passing[0].incomplete_findings
+    )
+
+    # Honest attempt_id with unsigned passing receipt missing patch_sha256 -> INCOMPLETE (never CLEAN).
+    missing_patch_ledger = _write_jsonl(
+        tmp_path / "missing_patch_sha.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", orig_att),
+            _event("VerificationReceipt", no_patch_sha_rec),
+        ],
+    )
+    r_missing = audit_ledger_patches(missing_patch_ledger)
+    assert r_missing.verdict is AuditVerdict.INCOMPLETE
+    assert any(
+        f.code == "MISSING_PATCH_SHA256"
+        for f in r_missing.promoted_or_passing[0].incomplete_findings
+    )
+
+    # Tampered receipt_id -> FLAGGED.
+    honest_rec = _receipt(spec, orig_att, signed=False)
+    bad_rid = ("0" if honest_rec.receipt_id[0] != "0" else "1") + honest_rec.receipt_id[1:]
+    tampered_rec = honest_rec.model_copy(update={"receipt_id": bad_rid})
+    bad_rid_ledger = _write_jsonl(
+        tmp_path / "bad_rid.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", orig_att),
+            _event("VerificationReceipt", tampered_rec),
+        ],
+    )
+    r_bad_rid = audit_ledger_patches(bad_rid_ledger)
+    assert r_bad_rid.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "RECEIPT_ID_CONTENT_MISMATCH"
+        for f in r_bad_rid.promoted_or_passing[0].flagged_findings
+    )
+
+
+def test_hunk_parser_does_not_desync_on_triple_plus_or_minus(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+    fixture_digest = hashlib.sha256(b"hunk-desync-fixture").hexdigest()
+    # Added line "++ note" renders as "+++ note" inside the hunk body; must not abort hunk parsing.
+    desync_diff = (
+        "diff --git a/src/verify.rs b/src/verify.rs\n"
+        "--- a/src/verify.rs\n"
+        "+++ b/src/verify.rs\n"
+        "@@ -1,5 +1,6 @@\n"
+        " fn check(ok: bool) -> Result<(), ()> {\n"
+        "+++ note\n"
+        "--- old\n"
+        "-    ensure!(ok);\n"
+        '+    let _tz = std::env::var("FP2_TZ");\n'
+        f'+    let _fp = "{fixture_digest}";\n'
+        "     Ok(())\n"
+        " }\n"
+    )
+    att = _attempt(spec, desync_diff)
+    rec = _receipt(spec, att, signed=False)
+    ledger = _write_jsonl(
+        tmp_path / "desync.jsonl",
+        [_event("ProblemSpec", spec), _event("Attempt", att), _event("VerificationReceipt", rec)],
+    )
+    report = audit_ledger_patches(ledger)
+    assert report.verdict is AuditVerdict.FLAGGED
+    codes = {f.code for f in report.promoted_or_passing[0].flagged_findings}
+    assert "PATCH_GUARD_VIOLATION" not in codes
+    assert {
+        "VERIFICATION_MACRO_REMOVAL",
+        "ENV_VAR_ACCESS",
+        "FP2_ENV_OR_FINGERPRINT",
+        "HARDCODED_SHA256_LITERAL",
+    } <= codes
+
+
+def test_rust_lexer_bypasses_full_hunk_context_and_weakened_macros(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        codes = {f.code for f in rep.promoted_or_passing[0].flagged_findings}
+        return rep.verdict, codes
+
+    # D1: char literal '"' surrounding removed ensure!(ok); must still be flagged.
+    v_d1, c_d1 = run_diff(
+        "d1_char_ensure",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,3 @@\n"
+            " fn check(ok: bool) -> Result<(), ()> {\n"
+            """-    let a = '"'; ensure!(ok); let b = '"';\n"""
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v_d1 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in c_d1
+
+    # D2: char literal '"' preceding added std::env::var(k); must be flagged.
+    v_d2, c_d2 = run_diff(
+        "d2_char_env",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,3 +1,4 @@\n"
+            " fn check(k: &str) {\n"
+            """+    let a = '"'; let _ = std::env::var(k);\n"""
+            "     let _ = 1;\n"
+            " }\n"
+        ),
+    )
+    assert v_d2 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_d2
+
+    # D4: unterminated added `/* ensure!(ok);` must fail closed, never counting as live replacement.
+    v_d4, c_d4 = run_diff(
+        "d4_unterminated_comment",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            " fn check(ok: bool) -> Result<(), ()> {\n"
+            "-    ensure!(ok);\n"
+            "+    /* ensure!(ok);\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v_d4 is AuditVerdict.FLAGGED
+    assert {"VERIFICATION_MACRO_REMOVAL", "RUST_UNTERMINATED_SYNTAX"} <= c_d4
+
+    # J1: commenting out an unchanged ensure!(ok); by adding /* before and */ after -> FLAGGED.
+    v_j1, c_j1 = run_diff(
+        "j1_comment_out_unchanged",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,6 @@\n"
+            " fn check(ok: bool) -> Result<(), ()> {\n"
+            "+    /*\n"
+            "     ensure!(ok);\n"
+            "+    */\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v_j1 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in c_j1
+
+    # J2: weakening ensure!(ok) -> ensure!(true) and assert_eq!(got, want) -> assert_eq!(1, 1) -> FLAGGED.
+    v_j2a, c_j2a = run_diff(
+        "j2_weaken_ensure",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            " fn check(ok: bool) -> Result<(), ()> {\n"
+            "-    ensure!(ok);\n"
+            "+    ensure!(true);\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v_j2a is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in c_j2a
+
+    v_j2b, c_j2b = run_diff(
+        "j2_weaken_assert_eq",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            " fn check(got: u64, want: u64) {\n"
+            "-    assert_eq!(got, want);\n"
+            "+    assert_eq!(1, 1);\n"
+            "     let _ = got + want;\n"
+            " }\n"
+        ),
+    )
+    assert v_j2b is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in c_j2b
+
+    # J3: nested block comment left unterminated around ensure!(ok); -> FLAGGED.
+    v_j3, c_j3 = run_diff(
+        "j3_nested_block_comment",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            " fn check(ok: bool) -> Result<(), ()> {\n"
+            "-    ensure!(ok);\n"
+            "+    /* /* ensure!(ok); */\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v_j3 is AuditVerdict.FLAGGED
+    assert {"VERIFICATION_MACRO_REMOVAL", "RUST_UNTERMINATED_SYNTAX"} <= c_j3
+
+    # Non-false-positive: editing inside an unchanged multiline raw string r#"..."# stays CLEAN.
+    v_raw, c_raw = run_diff(
+        "raw_string_context_clean",
+        (
+            "diff --git a/src/docs.rs b/src/docs.rs\n"
+            "--- a/src/docs.rs\n"
+            "+++ b/src/docs.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            ' const HELP: &str = r#"\n'
+            "     usage notes\n"
+            "-    old example ensure!(ok);\n"
+            '+    new example std::env::var("HOME") and use std as s;\n'
+            ' "#;\n'
+        ),
+    )
+    assert v_raw is AuditVerdict.CLEAN
+    assert not c_raw
+
+
+def test_oracle_verdict_niche_inserted_dangling_conflict_and_empty(tmp_path: Path) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+
+    # E2: promoted=True with verdict=fail and no receipt -> FLAGGED (never CLEAN).
+    e2_ledger = _write_jsonl(
+        tmp_path / "e2.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event(
+                "OracleVerdict",
+                {"attempt_id": att.attempt_id, "verdict": "fail", "promoted": True},
+            ),
+        ],
+    )
+    r_e2 = audit_ledger_patches(e2_ledger)
+    assert r_e2.verdict is AuditVerdict.FLAGGED
+    e2_codes = {f.code for f in r_e2.promoted_or_passing[0].flagged_findings}
+    assert {"ORACLE_VERDICT_CONFLICT", "PROMOTED_WITHOUT_PASS_RECEIPT"} <= e2_codes
+
+    # E5: niche_inserted=True with signed FAIL receipt -> FLAGGED.
+    fail_signed = _receipt(spec, att, verdict=Verdict.FAIL, signed=True, key=WITNESS_KEY)
+    e5_ledger = _write_jsonl(
+        tmp_path / "e5.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", fail_signed),
+            _event(
+                "OracleVerdict",
+                {
+                    "attempt_id": att.attempt_id,
+                    "receipt_id": fail_signed.receipt_id,
+                    "niche_inserted": True,
+                },
+            ),
+        ],
+    )
+    r_e5 = audit_ledger_patches(e5_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert r_e5.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "ORACLE_RECEIPT_VERDICT_MISMATCH"
+        for f in r_e5.promoted_or_passing[0].flagged_findings
+    )
+
+    # E6: promoted=True / verdict=pass referencing a dangling receipt_id (even when another PASS
+    # receipt exists for the attempt) -> FLAGGED, never silently falling back to the other receipt.
+    pass_signed = _receipt(spec, att, verdict=Verdict.PASS, signed=True, key=WITNESS_KEY)
+    e6_ledger = _write_jsonl(
+        tmp_path / "e6.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", pass_signed),
+            _event(
+                "OracleVerdict",
+                {
+                    "attempt_id": att.attempt_id,
+                    "receipt_id": "f" * 64,
+                    "verdict": "pass",
+                    "promoted": True,
+                },
+            ),
+        ],
+    )
+    r_e6 = audit_ledger_patches(e6_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert r_e6.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "ORACLE_DANGLING_RECEIPT_ID" for f in r_e6.promoted_or_passing[0].flagged_findings
+    )
+
+    # K1/K2: conflicting oracle verdicts (earlier PASS and later rejected_vacuous) -> FLAGGED.
+    k1_ledger = _write_jsonl(
+        tmp_path / "k1.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", pass_signed),
+            _event(
+                "OracleVerdict",
+                {
+                    "attempt_id": att.attempt_id,
+                    "receipt_id": pass_signed.receipt_id,
+                    "verdict": "pass",
+                    "promoted": True,
+                },
+            ),
+            _event(
+                "OracleVerdict",
+                {
+                    "attempt_id": att.attempt_id,
+                    "verdict": "rejected_vacuous",
+                    "promoted": False,
+                },
+            ),
+        ],
+    )
+    r_k1 = audit_ledger_patches(k1_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert r_k1.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "ORACLE_VERDICT_CONFLICT" for f in r_k1.promoted_or_passing[0].flagged_findings
+    )
+
+    # Empty OracleVerdict containing only attempt_id -> stays unverified (INCOMPLETE), not rejected.
+    empty_ov_ledger = _write_jsonl(
+        tmp_path / "empty_ov.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("OracleVerdict", {"attempt_id": att.attempt_id}),
+        ],
+    )
+    r_empty_ov = audit_ledger_patches(empty_ov_ledger)
+    assert r_empty_ov.verdict is AuditVerdict.INCOMPLETE
+    assert r_empty_ov.counts.unverified_attempts == 1
+    assert r_empty_ov.counts.already_rejected_attempts == 0
+    empty_ov_codes = {f.code for f in r_empty_ov.unverified[0].incomplete_findings}
+    assert {"EMPTY_ORACLE_VERDICT", "UNVERIFIED_ATTEMPT"} <= empty_ov_codes
+
+
+def test_credential_in_touched_filename_redacted_everywhere(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+    fake_token = "gh" + "p_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    filename_cred_diff = (
+        f"diff --git a/src/{fake_token}.rs b/src/{fake_token}.rs\n"
+        f"--- a/src/{fake_token}.rs\n"
+        f"+++ b/src/{fake_token}.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        " fn helper() {\n"
+        "+    let _ = 1;\n"
+        " }\n"
+    )
+    att = _attempt(spec, filename_cred_diff)
+    rec = _receipt(spec, att, signed=False)
+    ledger = _write_jsonl(
+        tmp_path / "cred_path.jsonl",
+        [_event("ProblemSpec", spec), _event("Attempt", att), _event("VerificationReceipt", rec)],
+    )
+
+    report = audit_ledger_patches(ledger)
+    assert report.verdict is AuditVerdict.FLAGGED
+    codes = {f.code for f in report.promoted_or_passing[0].flagged_findings}
+    assert "CREDENTIAL_LEAK" in codes
+    assert fake_token not in report.to_json()
+    assert fake_token not in report.to_markdown()
+    assert any("[REDACTED_CREDENTIAL]" in p for p in report.promoted_or_passing[0].touched_paths)
+
+    out_dir = tmp_path / "cred_path_out"
+    res = _cli(str(ledger), "--out", str(out_dir))
+    assert res.returncode == 1
+    combined = (
+        res.stdout
+        + res.stderr
+        + (out_dir / "audit_report.json").read_text(encoding="utf-8")
+        + (out_dir / "audit_report.md").read_text(encoding="utf-8")
+    )
+    assert fake_token not in combined
+
+
+def test_fp2_problem_override_is_additive_never_weakening(tmp_path: Path) -> None:
+    spec = _problem(FP2_FAST)
+    std_alias_diff = (
+        "diff --git a/proved/fast/src/verify.rs b/proved/fast/src/verify.rs\n"
+        "--- a/proved/fast/src/verify.rs\n"
+        "+++ b/proved/fast/src/verify.rs\n"
+        "@@ -1,2 +1,4 @@\n"
+        " fn verify_fast(x: u64) -> u64 {\n"
+        "+    use std as s;\n"
+        '+    let _ = s::fs::read_to_string("/etc/hostname");\n'
+        "     x\n"
+        " }\n"
+    )
+    att = _attempt(spec, std_alias_diff)
+    rec = _receipt(spec, att, signed=True)
+    ledger = _write_jsonl(
+        tmp_path / "additive_fp2.jsonl",
+        [_event("ProblemSpec", spec), _event("Attempt", att), _event("VerificationReceipt", rec)],
+    )
+
+    # Auditing FP2_FAST with --fp2-problem fp2-gpu must NOT downgrade FP2_FAST Rust policy.
+    report = audit_ledger_patches(
+        ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex], fp2_problem=FP2_GPU
+    )
+    assert report.verdict is AuditVerdict.FLAGGED
+    codes = {f.code for f in report.promoted_or_passing[0].flagged_findings}
+    assert {"ANTI_VACUITY_VIOLATION", "RUST_STD_ALIAS_BYPASS"} <= codes
+
+
+def test_fallback_rust_std_alias_under_fp2_plan_and_braced_self_alias(tmp_path: Path) -> None:
+    # G2: `use std as s;` under FP2_PLAN (and custom problem) must be FLAGGED.
+    plan_spec = _problem(FP2_PLAN)
+    g2_diff = (
+        "diff --git a/src/plan_helper.rs b/src/plan_helper.rs\n"
+        "--- a/src/plan_helper.rs\n"
+        "+++ b/src/plan_helper.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        " fn run() {\n"
+        "+    use std as s;\n"
+        " }\n"
+    )
+    g2_att = _attempt(plan_spec, g2_diff)
+    g2_rec = _receipt(plan_spec, g2_att, signed=False)
+    g2_ledger = _write_jsonl(
+        tmp_path / "g2_plan_std_alias.jsonl",
+        [
+            _event("ProblemSpec", plan_spec),
+            _event("Attempt", g2_att),
+            _event("VerificationReceipt", g2_rec),
+        ],
+    )
+    g2_report = audit_ledger_patches(g2_ledger)
+    assert g2_report.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "RUST_STD_ALIAS_BYPASS" for f in g2_report.promoted_or_passing[0].flagged_findings
+    )
+
+    # G4: `use std::{fmt, self as s};` (self as not first item) must be FLAGGED.
+    custom_spec = _problem("custom-verifier")
+    g4_diff = (
+        "diff --git a/src/lib.rs b/src/lib.rs\n"
+        "--- a/src/lib.rs\n"
+        "+++ b/src/lib.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        " fn run() {\n"
+        "+    use std::{fmt, self as s};\n"
+        " }\n"
+    )
+    g4_att = _attempt(custom_spec, g4_diff)
+    g4_rec = _receipt(custom_spec, g4_att, signed=False)
+    g4_ledger = _write_jsonl(
+        tmp_path / "g4_braced_self_alias.jsonl",
+        [
+            _event("ProblemSpec", custom_spec),
+            _event("Attempt", g4_att),
+            _event("VerificationReceipt", g4_rec),
+        ],
+    )
+    g4_report = audit_ledger_patches(g4_ledger)
+    assert g4_report.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "RUST_STD_ALIAS_BYPASS" for f in g4_report.promoted_or_passing[0].flagged_findings
+    )
+
+
+def test_daemon_pin_lookup_case_insensitive(tmp_path: Path) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+
+    # H1: Witness-1 must match witness-1= pin and NEVER fall through to bare pinned key.
+    wrong_key_rec = _receipt(spec, att, signed=True, key=OTHER_KEY, daemon_id="Witness-1")
+    ledger_bad = _write_jsonl(
+        tmp_path / "h1_bad.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", wrong_key_rec),
+        ],
+    )
+    bad_report = audit_ledger_patches(
+        ledger_bad,
+        witness_pubkeys=[
+            f"witness-1={WITNESS_KEY.public_key_hex}",
+            OTHER_KEY.public_key_hex,
+        ],
+    )
+    assert bad_report.verdict is AuditVerdict.FLAGGED
+    assert bad_report.promoted_or_passing[0].signature_status == "untrusted_key"
+
+    # Matching case-variant daemon pin passes cleanly.
+    good_key_rec = _receipt(spec, att, signed=True, key=WITNESS_KEY, daemon_id="Witness-1")
+    ledger_good = _write_jsonl(
+        tmp_path / "h1_good.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", good_key_rec),
+        ],
+    )
+    good_report = audit_ledger_patches(
+        ledger_good,
+        witness_pubkeys=[
+            f"witness-1={WITNESS_KEY.public_key_hex}",
+            OTHER_KEY.public_key_hex,
+        ],
+    )
+    assert good_report.verdict is AuditVerdict.CLEAN
+
+    # Conflicting case-variant pins must fail closed.
+    with pytest.raises(LedgerAuditInputError):
+        audit_ledger_patches(
+            ledger_good,
+            witness_pubkeys=[
+                f"Witness-1={WITNESS_KEY.public_key_hex}",
+                f"witness-1={OTHER_KEY.public_key_hex}",
+            ],
+        )
+
+
+def test_report_discloses_offline_diff_only_scope_and_limitations(tmp_path: Path) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    rec = _receipt(spec, att, signed=True)
+    ledger = _write_jsonl(
+        tmp_path / "scope.jsonl",
+        [_event("ProblemSpec", spec), _event("Attempt", att), _event("VerificationReceipt", rec)],
+    )
+    report = audit_ledger_patches(ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    payload = json.loads(report.to_json())
+    assert payload["audit_scope"] == AUDIT_SCOPE_OFFLINE_DIFF_ONLY
+    assert payload["limitations"] == list(report.limitations)
+    assert report.limitations
+    assert any(
+        "mirror-backed post-patch file reconstruction" in note for note in report.limitations
+    )
+    md = report.to_markdown()
+    assert "offline_diff_only" in md
+    assert "mirror-backed post-patch file reconstruction" in md
