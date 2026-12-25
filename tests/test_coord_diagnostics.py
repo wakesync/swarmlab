@@ -2950,6 +2950,46 @@ def test_non_finite_and_oversized_inputs(tmp_path: Path, monkeypatch: pytest.Mon
     assert "telemetry: database is over the size limit" in solo.warnings
 
 
+def test_sqlite_without_deserialize_is_missing_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    opened: list[Connection] = []
+
+    class Connection:
+        """What the analyzer needs of a connection from a build without deserialize."""
+
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    def connect(*_: object, **__: object) -> Connection:
+        opened.append(Connection())
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    report = analyze(inputs)
+    for arm in ARMS:
+        warnings = run_of(report, arm).warnings
+        assert "ledger: sqlite3 build lacks deserialize support" in warnings
+        assert "telemetry: sqlite3 build lacks deserialize support" in warnings
+    assert comparison(report, "best_score").pairs == 0 and report.winner is None
+    assert opened and all(db.closed for db in opened)
+
+
+def test_directory_listing_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("c", "a", "b"):
+        (tmp_path / name).touch()
+    with cd._open_dir(tmp_path) as directory:
+        monkeypatch.setattr(cd, "MAX_ENTRIES", 2)
+        with pytest.raises(ValueError, match="too many entries"):
+            cd._entries(directory)
+        # Stopping early does not leave the shared descriptor part way through.
+        monkeypatch.setattr(cd, "MAX_ENTRIES", 3)
+        assert cd._entries(directory) == (["a", "b", "c"], 0)
+
+
 def test_symlinks_are_refused(tmp_path: Path) -> None:
     root = tmp_path / "solo-vs-swarm-1"
     inputs = study(tmp_path / "data", lambda _a, _b: Plan())
@@ -3283,6 +3323,47 @@ def test_failed_write_leaves_no_output(
     assert script.main(args) == 0
     assert sorted(os.listdir(out)) == ["a.json", "a.md"]
     assert all(path.stat().st_mode & 0o777 == 0o644 for path in out.iterdir())
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_interrupt_right_after_a_link_leaves_no_output(
+    tmp_path: Path, script: Any, monkeypatch: pytest.MonkeyPatch, nth: int
+) -> None:
+    study(tmp_path / "data", lambda _a, _b: Plan())
+    out = tmp_path / "out"
+    out.mkdir()
+    link, calls = os.link, count(1)
+    seen: list[bool] = []
+
+    def link_then_interrupt(src: str, dst: str, **kwargs: Any) -> None:
+        link(src, dst, **kwargs)
+        if next(calls) == nth:
+            seen.append((out / dst).exists())
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "link", link_then_interrupt)
+    args = ["--json", str(out / "a.json"), "--markdown", str(out / "a.md")]
+    with pytest.raises(KeyboardInterrupt):
+        script.main([str(tmp_path / "data" / "b0"), *args])
+    assert seen == [True]
+    assert os.listdir(out) == []  # Neither outputs nor temporary files.
+
+
+def test_rollback_keeps_a_file_it_did_not_write(
+    tmp_path: Path, script: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    study(tmp_path / "data", lambda _a, _b: Plan())
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def interrupted(_src: str, dst: str, **_: Any) -> None:
+        (out / dst).write_text("theirs")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "link", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        script.main([str(tmp_path / "data" / "b0"), "--json", str(out / "a.json")])
+    assert os.listdir(out) == ["a.json"] and (out / "a.json").read_text() == "theirs"
 
 
 def test_output_that_appears_late_is_not_overwritten(

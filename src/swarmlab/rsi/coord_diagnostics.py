@@ -815,7 +815,11 @@ def _database(run: int, name: str, tables: Sequence[str]) -> Generator[sqlite3.C
     if image.startswith(b"SQLite format 3\0") and image.startswith(b"\2\2", 18):
         image[18:20] = b"\1\1"
     with closing(sqlite3.connect(":memory:")) as db:
-        db.deserialize(image)
+        # SQLite can be built without it, and then the method does not exist.
+        deserialize = getattr(db, "deserialize", None)
+        if not callable(deserialize):
+            raise _Unavailable("sqlite3 build lacks deserialize support")
+        deserialize(image)
         del image
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
@@ -1505,9 +1509,13 @@ def _journal_episodes(run: int) -> set[str]:
 
 def _entries(directory: int) -> tuple[list[str], int]:
     """Sorted visible names without symlinks, and how many symlinks were ignored."""
-    found = sorted(os.listdir(directory))
-    if len(found) > MAX_ENTRIES:
-        raise _Unavailable("directory has too many entries")
+    found: list[str] = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(found) >= MAX_ENTRIES:
+                raise _Unavailable("directory has too many entries")
+            found.append(entry.name)
+    found.sort()
     links = {name for name in found if stat.S_ISLNK(_mode(name, directory))}
     return [n for n in found if n not in links and not n.startswith(".")], len(links)
 

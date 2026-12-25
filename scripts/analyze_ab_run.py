@@ -7,9 +7,11 @@ Each ROOT holds one directory per arm: ``ROOT/ARM`` or ``ROOT/ARM/REPLICATE``. A
 root and replicate name. A ROOT without any run artifacts still counts as a block, so no winner
 is named. For any other layout name every run: ``--run BLOCK ARM PATH``.
 Without an output option the Markdown report goes to stdout. Output files must be new and
-outside the run directories, on a path without symlinks or ``..``. They appear complete or not
-at all, and with two of them both or neither. Exit status is 0 for any completed report,
-including one without a conclusion, and 2 when the inputs cannot be compared.
+outside the run directories, on a path without symlinks or ``..``. Each appears complete or not
+at all. If writing fails or is interrupted, outputs already in place are removed on a best-effort
+basis. Two outputs are two separate links, so a SIGKILL or power loss can leave only one of them,
+or a temporary ``.ab-report-*`` file. Exit status is 0 for any completed report, including one
+without a conclusion, and 2 when the inputs cannot be compared.
 
 Records are cross-checked, not authenticated: a forgery that changes every record of a run
 consistently is not detected. swarmlab.rsi.coord_diagnostics lists what is and is not checked.
@@ -96,10 +98,20 @@ def _pin_output(path: Path, protected: Sequence[Path]) -> Generator[tuple[int, s
         os.close(fd)
 
 
+def _unlink_own(parent: int, name: str, own: tuple[int, int]) -> None:
+    """Remove a name only if it is a link to the file this process wrote."""
+    if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) == own:
+        os.unlink(name, dir_fd=parent)
+
+
 def _publish(outputs: Sequence[tuple[int, str, str]]) -> None:
-    """Put every (directory, name, text) in place complete, or none, and never overwrite."""
+    """Link every (directory, name, text) in place complete, and never overwrite.
+
+    Errors and interrupts roll back all outputs, best effort. A crash between two links does not.
+    """
     temps: list[tuple[int, str]] = []
-    placed: list[tuple[int, str]] = []
+    written: list[tuple[int, int]] = []
+    attempted: list[tuple[int, str, tuple[int, int]]] = []
     try:
         for parent, _, text in outputs:
             temp = f".ab-report-{secrets.token_hex(16)}"
@@ -110,9 +122,15 @@ def _publish(outputs: Sequence[tuple[int, str, str]]) -> None:
                 stream.flush()
                 os.fchmod(stream.fileno(), 0o644)
                 os.fsync(stream.fileno())
-        for (parent, name, _), (_, temp) in zip(outputs, tuple(temps), strict=True):
-            os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-            placed.append((parent, name))
+                written.append(_identity(os.fstat(stream.fileno())))
+        for (parent, name, _), (_, temp), own in zip(outputs, tuple(temps), written, strict=True):
+            # Recorded first, because an interrupt can arrive right after the link is made.
+            attempted.append((parent, name, own))
+            try:
+                os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                attempted.pop()  # The name belongs to someone else.
+                raise
         while temps:
             parent, temp = temps[-1]
             os.unlink(temp, dir_fd=parent)
@@ -120,9 +138,13 @@ def _publish(outputs: Sequence[tuple[int, str, str]]) -> None:
         for parent, _, _ in outputs:
             os.fsync(parent)
     except BaseException as exc:
-        for parent, name in (*placed, *temps):
+        # Temporary files go last: while they exist, their inode numbers cannot be reused.
+        for parent, name, own in attempted:
             with suppress(OSError):
-                os.unlink(name, dir_fd=parent)
+                _unlink_own(parent, name, own)
+        for parent, temp in temps:
+            with suppress(OSError):
+                os.unlink(temp, dir_fd=parent)
         if isinstance(exc, FileExistsError):
             raise AnalysisInputError("output file already exists") from None
         raise
