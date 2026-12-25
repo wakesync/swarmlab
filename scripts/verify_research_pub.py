@@ -23,7 +23,11 @@ def key(value: str) -> bytes:
 
 def main() -> int:
     parser = Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("bundle", type=Path)
+    parser.add_argument(
+        "bundle",
+        type=Path,
+        help="Existing publication directory (missing root exits 4 without a certificate)",
+    )
     parser.add_argument("--publisher-pubkey-hex", required=True, type=key)
     parser.add_argument(
         "--witness-pubkey-hex",

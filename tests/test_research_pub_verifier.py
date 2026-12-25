@@ -4,13 +4,14 @@ import hashlib
 import json
 import os
 import runpy
+import socket
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from swarmlab.contracts import canonical_json_bytes
+from swarmlab.contracts import EvidenceLevel, canonical_json_bytes
 from swarmlab.contracts.ed25519 import keypair_from_seed
 from swarmlab.telemetry.research_pub_verifier import (
     MANIFEST,
@@ -91,7 +92,7 @@ def build(root: Path, data: Obj, track: str = "empirical", model: str = "gpt-oss
         files=files,
         models=[model],
     )
-    m["signature_hex"] = PUB.sign(canonical_json_bytes(m)).hex()
+    m["signature_hex"] = PUB.sign(b"swarmlab.research_pub.v1\n" + canonical_json_bytes(m)).hex()
     (root / MANIFEST).write_bytes(canonical_json_bytes(m))
 
 
@@ -146,6 +147,7 @@ def test_records(tmp_path: Path, data: Obj, file: str, field: str, value: Any) -
 def test_contradiction(tmp_path: Path, data: Obj) -> None:
     for name in ("corpus_manifest.json", "anti_slop_audit.json"):
         data[name].append(dict(data[name][0], source_id="other"))
+    data["corpus_manifest.json"][1].update(content_sha256="b" * 64, canonical_locator="doi:other")
     claim = data["claim_graph.json"][0]
     claim["contradicting_source_ids"] = ["other"]
     build(tmp_path, data)
@@ -220,6 +222,8 @@ def test_cli(
     build(root, data)
     out = tmp_path / "out"
     args = (str(root), "--publisher-pubkey-hex", PUB.public_key.hex(), "--output", str(out))
+    assert run(str(tmp_path / "nonexistent"), *args[1:]) == 4
+    assert not out.exists()
     assert run(*args) == 0
     cert = out / "certificate.json"
     original = cert.read_bytes()
@@ -236,3 +240,97 @@ def test_cli(
     assert run(*args[:-1], str(tmp_path / "bad")) == 1
     (root / "report.md").unlink()
     assert run(*args[:-1], str(tmp_path / "missing")) == 2
+    (root / "report.md").mkdir()
+    assert run(*args[:-1], str(tmp_path / "directory")) == 1
+    assert check(root)["findings"][0]["code"] == "unsafe_file"
+
+
+@pytest.mark.parametrize("level", list(EvidenceLevel))
+def test_no_hostile(tmp_path: Path, data: Obj, level: EvidenceLevel) -> None:
+    receipt = _entry(level=level, hostile=(), metrics={})["receipt"]
+    data[WITNESS] = [receipt]
+    data["claim_graph.json"][0]["witness_receipt_ids"] = [receipt["receipt_id"]]
+    build(tmp_path, data, "executable")
+    assert check(tmp_path)["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize("reuse", ["run_id", "request_nonce"])
+def test_replay(tmp_path: Path, data: Obj, reuse: str) -> None:
+    first = _entry(metrics={})["receipt"]
+    second = _entry(
+        2,
+        metrics={},
+        run_id=first["run_id"] if reuse == "run_id" else None,
+        nonce=first["request_nonce"] if reuse == "request_nonce" else None,
+    )["receipt"]
+    assert first["attempt_id"] != second["attempt_id"]
+    data[WITNESS] = [first, second]
+    build(tmp_path, data)
+    assert check(tmp_path)["findings"][0]["code"] == "duplicate_execution"
+
+
+@pytest.mark.parametrize("verdict", ["pass", "warn"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(phantom_citations_found=50),
+        dict(stat_inconsistency_flags=["p-value impossible"]),
+        dict(replication_status="failed_replication"),
+    ],
+)
+def test_audit(tmp_path: Path, data: Obj, verdict: str, changes: Obj) -> None:
+    data["anti_slop_audit.json"][0].update(changes, slop_verdict=verdict)
+    build(tmp_path, data)
+    assert check(tmp_path)["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize("field", ["canonical_locator", "content_sha256"])
+def test_alias(tmp_path: Path, data: Obj, field: str) -> None:
+    sources = data["corpus_manifest.json"]
+    audits = data["anti_slop_audit.json"]
+    alias = dict(
+        sources[0], source_id="alias", canonical_locator="doi:other", content_sha256="b" * 64
+    )
+    alias[field] = sources[0][field]
+    sources.append(alias)
+    audits.append(dict(audits[0], source_id="alias"))
+    audits[0]["slop_verdict"] = "reject"
+    data["claim_graph.json"][0]["supporting_source_ids"] = ["alias"]
+    build(tmp_path, data)
+    assert check(tmp_path)["findings"][0]["code"] == "duplicate_source"
+
+
+@pytest.mark.parametrize("status", ["provisional", "contested", "refuted"])
+@pytest.mark.parametrize("citation", ["support", "contra", "none"])
+def test_ceiling(tmp_path: Path, data: Obj, status: str, citation: str) -> None:
+    data["claim_graph.json"][0].update(
+        status=status,
+        highest_evidence_tier="meta_analysis",
+        supporting_source_ids=["s"] if citation == "support" else [],
+        contradicting_source_ids=["s"] if citation == "contra" else [],
+    )
+    build(tmp_path, data)
+    assert check(tmp_path)["findings"][0]["code"] == "tier_inflation"
+
+
+def test_hybrid(tmp_path: Path, data: Obj) -> None:
+    data["claim_graph.json"][0]["track_class"] = "empirical"
+    build(tmp_path, data, "hybrid")
+    assert check(tmp_path)["findings"][0]["code"] == "invalid_track"
+
+
+def test_precedence(tmp_path: Path, data: Obj) -> None:
+    build(tmp_path, data)
+    extra = tmp_path / "extra.txt"
+    extra.touch()
+    finding = check(tmp_path)["findings"][0]
+    assert (finding["code"], finding["target_id"]) == ("unexpected_file", "bundle")
+    extra.unlink()
+    (tmp_path / "anti_slop_audit.json").unlink()
+    report = tmp_path / "report.md"
+    report.write_text("altered")
+    assert check(tmp_path)["verdict"] == "REFUSED"
+    report.unlink()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(report))
+        assert check(tmp_path)["findings"][0]["code"] == "unsafe_file"
