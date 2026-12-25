@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -865,3 +866,285 @@ def test_visible_scripts_accepted(tmp_path: Path, delta: str) -> None:
     result = check(tmp_path, [signed()], [proposal(boundary_condition_delta=delta)])
     assert result["verdict"] == "CLEAR" and result["matches"][0]["blocked"] is False
     assert audit.fingerprint(delta)
+
+
+# Accepted in a delta, ignored when it is compared: ZWNJ, ZWJ, null notehead.
+IGNORED = ["\u200c", "\u200d", "\U0001d159"]
+PERSIAN = "فقط بیمارانی که دارو مصرف نمی\u200cکنند"
+
+
+def screen_cli(root: Path, ledger: object, candidates: object) -> tuple[int, Row]:
+    """Judge proposals through the real command line."""
+    root.mkdir()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            str(write(root / "ledger", ledger)),
+            "--ledger-pubkey-hex",
+            PIN.hex(),
+            "--out-dir",
+            str(root / "out"),
+            "--proposals",
+            str(write(root / "proposals", candidates)),
+        ],
+        cwd="/",
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    report: Row = json.loads((root / "out" / REPORT).read_bytes())
+    assert proc.stdout.startswith(report["verdict"] + "\n") and not proc.stderr
+    return proc.returncode, report
+
+
+def deltas(values: list[str]) -> list[Row]:
+    return [
+        proposal(hypothesis_id=f"p{i}", boundary_condition_delta=value)
+        for i, value in enumerate(values, 1)
+    ]
+
+
+def blocked(report: Row) -> list[bool]:
+    assert [m["proposal_index"] for m in report["matches"]] == list(
+        range(1, report["proposal_count"] + 1)
+    )
+    return [m["blocked"] for m in report["matches"]]
+
+
+def test_joiner_row_does_not_refuse_the_file(tmp_path: Path) -> None:
+    ledger = [signed(boundary_condition_delta="New population")]
+    rows = deltas([PERSIAN, "Children under five", "new population"])
+    code, report = screen_cli(tmp_path / "mixed", ledger, rows)
+    assert code == 1 and report["findings"] == ["zombie_blocked"]
+    assert blocked(report) == [False, False, True]
+    code, report = screen_cli(tmp_path / "clear", ledger, rows[:2])
+    assert code == 0 and report["verdict"] == "CLEAR" and blocked(report) == [False, False]
+
+
+def test_disguised_copies_blocked(tmp_path: Path) -> None:
+    copies = [
+        form.replace("*", mark)
+        for mark in [*IGNORED, "".join(IGNORED), "\U0001d159 \u200d"]
+        for form in (
+            "*New population",
+            "New popu*lation",
+            "New* population",
+            "New *population",
+            "New population*",
+            "N**ew **popul**ation**",
+            "*(*New population*)*.*",
+            "*- *New_*population",
+            # A copied label of the killed claim is no new condition either.
+            "Sha*red board",
+            "wider*-*search",
+        )
+        # The mark that contains a space may only stand where a space is ignored.
+        if " " not in mark or "**" not in form
+    ]
+    ledger = [signed(boundary_condition_delta="New population")]
+    code, report = screen_cli(tmp_path / "copies", ledger, deltas(copies))
+    assert code == 1 and report["findings"] == ["zombie_blocked"]
+    assert blocked(report) == [True] * len(copies)
+    # The same holds when the signed text carries the ignored characters.
+    ledger = [signed(boundary_condition_delta=copies[1])]
+    code, report = screen_cli(tmp_path / "signed", ledger, deltas(["New population", *copies]))
+    assert code == 1 and blocked(report) == [True] * (len(copies) + 1)
+
+
+@pytest.mark.parametrize("mark", IGNORED, ids=ascii)
+@pytest.mark.parametrize(
+    ("old", "copy"),
+    [
+        ("caf\u00e9 only", "cafe*\u0301 only"),  # Composition.
+        ("\u1100\u1161 only", "\u1100*\u1161 only"),
+        ("n=-5", "n=*-*5"),  # Signs, decimals and percent.
+        ("n=1.5", "n=1*.*5"),
+        ("5%", "5*%*"),
+        ("'New population'", "*'*New population*'*"),  # Quotes and edges.
+        ("New-population", "New*-*population"),  # Word breaks.
+    ],
+)
+def test_ignored_characters_removed_first(tmp_path: Path, mark: str, old: str, copy: str) -> None:
+    ledger = [signed(boundary_condition_delta=old)]
+    result = check(tmp_path, ledger, deltas([copy.replace("*", mark)]))
+    assert result["findings"] == ["zombie_blocked"]
+
+
+def test_ignored_characters_keep_distinctions(tmp_path: Path) -> None:
+    for i, (old, new) in enumerate((("n=-5", "n=\u200d5"), ("n=1.5", "n=1\u200c5"))):
+        root = tmp_path / str(i)
+        root.mkdir()
+        result = check(root, [signed(boundary_condition_delta=old)], deltas([new]))
+        assert result["verdict"] == "CLEAR" and blocked(result) == [False]
+
+
+def test_no_character_folds_to_an_ignored_one() -> None:
+    # Removing them once, before folding, is enough only while this holds.
+    for char in map(chr, range(sys.maxunicode + 1)):
+        if char not in IGNORED:
+            nfkc = unicodedata.normalize("NFKC", char)
+            assert not set(IGNORED) & set(unicodedata.normalize("NFKC", nfkc.casefold()) + nfkc)
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        "\u200c",
+        "\u200d",
+        "\U0001d159",
+        "\u200c\u200c\u200d",
+        " \u200c \u200d ",
+        " \U0001d159 \u200c\U0001d159\u200d ",
+        "\u200c...\u200d",
+        "   ",
+        "\u3164",
+        "\u200d\u2800\u200c",
+        " \u115f\U0001d159",
+        # Letters only after casefold.
+        "\u0345",
+        "\u037a",
+        "\u200c\u0345\U0001d159",
+    ],
+    ids=ascii,
+)
+def test_delta_without_content_refused(tmp_path: Path, delta: str) -> None:
+    code, report = screen_cli(tmp_path / "proposal", [signed()], deltas([delta]))
+    assert code == 1 and report["findings"] == ["proposals_invalid_delta"]
+    root = tmp_path / "signed"
+    root.mkdir()
+    result = check(root, [signed(boundary_condition_delta=delta)])
+    assert result["findings"] == ["ledger_invalid_delta"] and not result["srps_exported"]
+
+
+@pytest.mark.parametrize(
+    "delta", ["\u2122", "\u2103", "\u24b6", "\u0345x", "x\U0001d159"], ids=ascii
+)
+def test_compatibility_symbols_still_accepted(tmp_path: Path, delta: str) -> None:
+    result = check(tmp_path, [signed()], deltas([delta]))
+    assert result["verdict"] == "CLEAR" and blocked(result) == [False]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (PERSIAN, "فقط بیمارانی که دارو مصرف می\u200cکنند"),
+        ("केवल श्रीमान्\u200cजी के समूह में", "केवल श्रीमान्\u200cजी के परिवार में"),
+        ("केवल क्\u200dष रूप वाले नमूनों में", "केवल क्\u200dष रूप रहित नमूनों में"),
+        ("ශ්\u200dරී ලංකාවේ රෝගීන් පමණි", "ශ්\u200dරී ලංකාවේ ළමයින් පමණි"),
+        ("المرضى البالغون فقط", "المرضى الأطفال فقط"),
+        (
+            "Only \U0001f469\u200d\U0001f4bb users",
+            "Only \U0001f469\u200d\U0001f52c users",
+        ),
+    ],
+    ids=["persian", "hindi-zwnj", "hindi-zwj", "sinhala", "arabic", "emoji"],
+)
+def test_real_edits_accepted_and_copies_blocked(tmp_path: Path, old: str, new: str) -> None:
+    ledger = [signed(boundary_condition_delta=old)]
+    code, report = screen_cli(tmp_path / "edit", ledger, deltas([new]))
+    assert code == 0 and report["verdict"] == "CLEAR" and blocked(report) == [False]
+    bare = old.replace("\u200c", "").replace("\u200d", "")
+    joined = "\u200c".join(old)
+    code, report = screen_cli(tmp_path / "copy", ledger, deltas([old, bare, joined]))
+    assert code == 1 and blocked(report) == [True] * 3
+    code, report = screen_cli(
+        tmp_path / "bare", [signed(boundary_condition_delta=bare)], deltas([old, new])
+    )
+    assert code == 1 and blocked(report) == [True, False]
+
+
+def test_words_differing_only_by_a_joiner_compare_equal(tmp_path: Path) -> None:
+    # Persian "alone" and "bodies": documented in _condition as the safe direction.
+    ledger = [signed(boundary_condition_delta="\u062a\u0646\u0647\u0627")]
+    assert blocked(check(tmp_path, ledger, deltas(["\u062a\u0646\u200c\u0647\u0627"]))) == [True]
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u200b",
+        "\u200e",
+        "\u200f",
+        "\u2060",
+        "\ufeff",
+        "\ufe0f",
+        "\u00a0",
+        "\u3000",
+        "\u00ad",
+        "\u202e",
+        "\n",
+        "\x00",
+    ],
+    ids=ascii,
+)
+def test_other_invisible_characters_still_refused(tmp_path: Path, char: str) -> None:
+    ledger = [signed(boundary_condition_delta="New population")]
+    cases = [char, f"Other {char}group", f"\u200c{char}\u200dOther group", f"Other group{char}"]
+    for i, delta in enumerate(cases):
+        root = tmp_path / str(i)
+        root.mkdir()
+        result = check(root, ledger, deltas([delta]))
+        assert result["findings"] == ["proposals_invalid_delta"] and not result["matches"]
+
+
+@pytest.mark.parametrize("mark", IGNORED, ids=ascii)
+def test_ignored_characters_refused_outside_delta(tmp_path: Path, mark: str) -> None:
+    cases: list[tuple[str, Row]] = [
+        ("invalid_fingerprint", dict(topic=f"Shared{mark} board", claim_sha256="b" * 64)),
+        ("invalid_fingerprint", dict(topic=mark)),
+        ("invalid_fingerprint", dict(mechanism_key=f"wider{mark}-search", claim_sha256="b" * 64)),
+        ("invalid_id", dict(hypothesis_id=f"ne{mark}w")),
+        ("invalid_claim", dict(claim_sha256="a" * 63 + mark)),
+    ]
+    for i, (finding, changes) in enumerate(cases):
+        code, report = screen_cli(tmp_path / f"p{i}", [signed()], [proposal(**changes)])
+        assert code == 1 and report["findings"] == ["proposals_" + finding]
+        root = tmp_path / f"s{i}"
+        root.mkdir()
+        assert check(root, [signed(**changes)])["findings"] == ["ledger_" + finding]
+    root = tmp_path / "source"
+    root.mkdir()
+    assert check(root, [signed(source_ids=["s" + mark])])["findings"] == ["ledger_invalid_id"]
+
+
+def test_delta_limit_counts_original_text(tmp_path: Path) -> None:
+    for size, finding in ((256, []), (257, ["proposals_invalid_delta"])):
+        root = tmp_path / str(size)
+        root.mkdir()
+        delta = "x" + "\u200c" * (size - 1)
+        assert check(root, [signed()], deltas([delta]))["findings"] == finding
+
+
+@pytest.mark.parametrize("mark", IGNORED, ids=ascii)
+def test_ignored_characters_do_not_hide_credentials(tmp_path: Path, mark: str) -> None:
+    delta = "pass" + mark + "word=" + CANARY
+    result = check(tmp_path, [signed(boundary_condition_delta=delta)], deltas([delta]))
+    assert result["findings"] == ["ledger_credential_detected", "proposals_credential_detected"]
+    assert CANARY not in str(result)
+
+
+def test_signed_joiner_keeps_original_text(tmp_path: Path) -> None:
+    row = signed(boundary_condition_delta=PERSIAN)
+    body = {k: v for k, v in row.items() if k not in ("entry_sha256", "signature_hex")}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert "نمی\u200cکنند".encode() in raw
+    code, report = screen_cli(tmp_path / "good", [row], [])
+    assert code == 0 and report["verified_head"] == hashlib.sha256(raw).hexdigest()
+    # The export identifies the entry; no output shows a delta, whole or in part.
+    out = tmp_path / "good" / "out"
+    assert json.loads((out / EXPORT).read_bytes()) == [
+        dict(hypothesis_id="h1", reason_killed="ab_null_result", source_ids=["s"], receipt_ids=[])
+    ]
+    for name in (EXPORT, REPORT, MD):
+        text = (out / name).read_text()
+        assert "\u200c" not in text and "\\u200c" not in text and "بیمارانی" not in text
+    # Text that compares equal is still not the signed text.
+    bare = dict(row, boundary_condition_delta=PERSIAN.replace("\u200c", ""))
+    code, report = screen_cli(tmp_path / "bare", [bare], [])
+    assert code == 1 and report["findings"] == ["ledger_hash_mismatch"]
+    rehashed = signed(boundary_condition_delta=bare["boundary_condition_delta"])
+    forged = dict(rehashed, signature_hex=row["signature_hex"])
+    code, report = screen_cli(tmp_path / "forged", [forged], [])
+    assert code == 1 and report["findings"] == ["ledger_invalid_signature"]

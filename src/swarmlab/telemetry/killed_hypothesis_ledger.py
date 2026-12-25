@@ -18,7 +18,12 @@ seq, not from the recorded times, which may run backwards.
 
 Topic and mechanism (1..128 code points) and delta (1..256) accept printable
 Unicode: no category C or Z except ASCII space, and no INVISIBLE filler, joiner
-or variation selector (even inside visible text). Fold by NFKC, casefold, then
+or variation selector (even inside visible text). Only a delta may also contain
+the IGNORED characters: the joiners U+200C and U+200D, which ordinary Persian,
+Hindi and Sinhala need, and U+1D159, a symbol that shows nothing. They count
+toward the length and are hashed and signed as supplied, but are removed before
+a delta is folded, compared or checked for content; credentials are sought both
+with and without them. No output shows a delta. Fold by NFKC, casefold, then
 NFKC. Then map U+2010 through U+2015 and U+2212 to ASCII hyphen-minus,
 U+2018 and U+2019 to ASCII apostrophe, U+201C and U+201D to ASCII double
 quote. In topic and mechanism collapse each run of ASCII spaces, dots, hyphens
@@ -26,7 +31,8 @@ or underscores to one hyphen and strip edge hyphens. Require an alphanumeric
 and a result of at most 128 code points. Signed mechanism keys must already
 be canonical. Look-alike letters from different alphabets can stay distinct.
 Delta comparison uses the same folding but retains operators and decimals;
-see _condition for its punctuation rules. It too must fold to an alphanumeric.
+see _condition for its punctuation rules. It must contain an alphanumeric after
+the first NFKC: casefold would turn the lone combining mark U+0345 into a letter.
 
 Supply a dedicated pinned ledger public key. Without its secret an editor can
 change JSON presentation, withhold data, alter unsigned proposals or replace
@@ -54,7 +60,7 @@ from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ed25519 import verify
 from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.hashing import canonical_json_bytes, canonical_sha256
-from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.contracts.secret_guard import detect_credential, detect_in_object
 
 type Row = dict[str, Any]
 DOMAIN = b"swarmlab.killed_hypothesis.v1\n"
@@ -126,10 +132,14 @@ TYPOGRAPHIC = str.maketrans(
 
 # Blank or default-ignorable characters outside categories C and Z. Some are
 # letters to str.isalnum, so they could pass as a visible label or condition.
+# A delta may contain U+1D159, because _delta removes IGNORED before this check.
 INVISIBLE = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
-    "\U00013441\U00013442\U00016fe4\U000e0100-\U000e01ef]"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
 )
+
+# Accepted in a delta but never a difference: ZWNJ, ZWJ and the null notehead.
+IGNORED: dict[int, None] = dict.fromkeys((0x200C, 0x200D, 0x1D159))
 
 
 def _fold(value: str) -> str:
@@ -164,11 +174,14 @@ def _condition(value: str) -> str:
     word-separating underscores or hyphens. Preserve signs before numbers,
     internal decimal points and mathematical symbols such as <, >, + and =.
     Ignore surrounding quotes, backticks and asterisks and opening brackets
-    or bullets before words. Some real changes still compare equal: [0,1)
-    and [0,1], 10 mW and 10 MW, n=10² and n=102. Reword such conditions to
-    make the distinction explicit.
+    or bullets before words. Ignore IGNORED characters anywhere. Some real
+    changes still compare equal: [0,1) and [0,1], 10 mW and 10 MW, n=10² and
+    n=102, and words or emoji that differ only by a joiner, such as Persian
+    "alone" and "bodies" (with U+200C). Reword such conditions to make the
+    distinction explicit.
     """
-    text = "".join(_fold(value).split())
+    # Remove first, so that they cannot affect composition, words, signs or edges.
+    text = "".join(_fold(value.translate(IGNORED)).split())
     # Leading quotes and Markdown marks, or a bracket or bullet before a word.
     wrappers = "\"'`*"
     text = text.lstrip(wrappers)
@@ -189,10 +202,13 @@ def _delta(row: Row) -> str | None:
     if DELTA not in row:
         return None
     value = row[DELTA]
-    _require(_printable(value, 256), "invalid_delta")
-    condition = _condition(value)
-    _require(any(c.isalnum() for c in condition), "invalid_delta")
-    return condition
+    # The limit counts the original text; every other rule sees it without IGNORED.
+    _require(type(value) is str and len(value) <= 256, "invalid_delta")
+    text = value.translate(IGNORED)
+    _require(_printable(text, 256), "invalid_delta")
+    # Before casefold, which turns the combining mark U+0345 into a letter.
+    _require(any(c.isalnum() for c in unicodedata.normalize("NFKC", text)), "invalid_delta")
+    return _condition(value)
 
 
 def _validate(rows: list[Row], ledger: bool) -> None:
@@ -232,6 +248,10 @@ def _validate(rows: list[Row], ledger: bool) -> None:
             for field in ("prev_entry_sha256", "entry_sha256"):
                 _require(_matches(row[field], r"[a-f0-9]{64}"), "invalid_hash")
         _require(detect_in_object(row) is None, "credential_detected")
+        # An ignored character must not hide a credential by splitting it.
+        _require(
+            detect_credential(row.get(DELTA, "").translate(IGNORED)) is None, "credential_detected"
+        )
 
 
 def _chain(rows: list[Row], public_key: bytes, head: str | None, count: int | None) -> None:
@@ -433,7 +453,8 @@ def run(
 
     Proposals require exactly hypothesis_id, topic, mechanism_key, claim_sha256;
     either format may also declare boundary_condition_delta (printable Unicode
-    containing an alphanumeric). After _condition normalization it must differ
+    containing an alphanumeric; U+200C, U+200D and U+1D159 are accepted but
+    ignored). After _condition normalization it must differ
     from every matched signed delta and identifying label to unblock.
     Missing files or an empty ledger are incomplete unless a refusal is known.
     A missing, empty or refused ledger produces JSON null instead of an SRPS array.
