@@ -492,6 +492,12 @@ _Node = tuple[str, str]
 
 
 _IDENTITY_FIELDS = ("served_model", "provider_model", "rights_class")
+_ANCESTRY_FIELDS = (
+    "parent_attempt_id",
+    "root_attempt_id",
+    "seed_attempt_id",
+    "lineage_attempt_ids",
+)
 
 
 @dataclass
@@ -615,8 +621,11 @@ class _Quarantine:
         self.incomplete_ancestors: set[str] = set()
         self.projections: dict[str, list[Mapping[str, object]]] = {}
         self.attempt_metadata: dict[str, list[Mapping[str, object]]] = {}
-        # Prior rows without attempt_id: (record_id, witness, dropped, ancestor loss).
-        self.unowned: list[tuple[str, Mapping[str, object], bool, bool]] = []
+        # Prior rows without attempt_id:
+        # (record_id, witness, dropped, ancestor loss, ancestry fields, source).
+        self.unowned: list[
+            tuple[str, Mapping[str, object], bool, bool, dict[str, object], str]
+        ] = []
 
     def note_steps(
         self,
@@ -678,8 +687,10 @@ class _Quarantine:
         return exact or owners
 
     def adopt_unowned(self) -> None:
-        for rid, witness, dropped, incomplete in self.unowned:
+        for rid, witness, dropped, incomplete, ancestry, source in self.unowned:
             for aid in self.record_owners(rid):
+                # The ledger that names the owner may not repeat its ancestors.
+                self.lineage.observe({**ancestry, "attempt_id": aid}, source=source)
                 self.projections.setdefault(aid, []).append(witness)
                 if dropped:
                     self.dropped.add(aid)
@@ -832,7 +843,8 @@ class _Quarantine:
                     self.incomplete_ancestors.add(aid.strip())
             else:
                 # The owner may only be known once every ledger is loaded.
-                self.unowned.append((record, witness, dropped, incomplete))
+                ancestry = {key: obj[key] for key in _ANCESTRY_FIELDS if key in obj}
+                self.unowned.append((record, witness, dropped, incomplete, ancestry, source))
         if marked or is_gym_quarantined(obj) or (payload and is_gym_quarantined(payload)):
             self.blocked.update(nodes)
             if record:
@@ -847,10 +859,19 @@ class _Quarantine:
     def resolve(self, extras: Sequence[str]) -> None:
         # An owner or seed may exist only in a previous output/index. Its ID
         # there can be the raw or exported spelling. Count the raw owner once.
+        # A row without attempt_id can be the only one that names an ancestor.
+        named = {
+            item.strip()
+            for *_, ancestry, _ in self.unowned
+            for value in ancestry.values()
+            for item in _as_list(value) or [value]
+            if isinstance(item, str) and item.strip()
+        }
         for aid in (
             self.attempts
             | self.lineage.children.keys()
             | self.lineage.present
+            | named
             | {aid for kind, aid in self.blocked if kind == "attempt"}
             | {aid for kind, aid in self.edges if kind == "attempt"}
         ):

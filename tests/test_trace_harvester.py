@@ -4653,6 +4653,82 @@ def test_evidence_ownerless_row_ancestor_backfill(tmp_path: Path, gated: bool) -
     assert "attempt_id" not in kept and kept["ancestor_evidence_incomplete"] is True
 
 
+@pytest.mark.parametrize("where", ["append", "index"])
+@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"parent_attempt_id": "old"},
+        {"root_attempt_id": "old"},
+        {"lineage_attempt_ids": ["middle", "old"]},
+    ],
+)
+def test_evidence_ownerless_row_keeps_its_ancestry(
+    tmp_path: Path, where: str, damaged: bool, links: dict[str, object]
+) -> None:
+    run, prior = tmp_path / "run", tmp_path / "prior"
+    cfg = HarvestConfig(min_replicates=1)
+    _evidence_episode(run)
+    _add_child(run)
+    harvest_to_jsonl([run], prior, cfg)
+    row = json.loads(prior.read_text().splitlines()[0])
+    assert row["attempt_id"] == "leaf"
+    for key in (
+        "attempt_id",
+        "parent_attempt_id",
+        "root_attempt_id",
+        "lineage_attempt_ids",
+        "ancestor_evidence_incomplete",
+    ):
+        row.pop(key)
+    _write_json(prior, {**row, **links})
+    # The ledger supplies the owner through the receipt, but not its parent.
+    _make_attempt(run, attempt_id="leaf")
+    _make_attempt(run, attempt_id="grandchild", parent_attempt_id="leaf")
+    _make_receipt(run, attempt_id="grandchild", receipt_id="grandproof")
+    if damaged:
+        _write_json(run / "ledger/trajectories/extra.jsonl", {"attempt_id": "old"})
+    out = prior if where == "append" else tmp_path / "out"
+    harvest_to_jsonl(
+        [run],
+        out,
+        cfg,
+        append_dedup=where == "append",
+        existing_index=prior if where == "index" else None,
+    )
+    rows = {item["receipt_id"]: item for item in map(json.loads, out.read_text().splitlines())}
+    assert rows["grandproof"]["ancestor_evidence_incomplete"] is damaged
+    if where == "append":
+        kept = rows["childproof"]
+        assert "attempt_id" not in kept
+        # A legacy row never gains a false flag.
+        assert kept.get("ancestor_evidence_incomplete") is (True if damaged else None)
+
+
+def test_evidence_ownerless_row_names_raw_id_of_masked_parent(tmp_path: Path) -> None:
+    run, child, out = tmp_path / "run", tmp_path / "child", tmp_path / "out"
+    cfg = HarvestConfig(min_replicates=1)
+    _evidence_episode(run)
+    _add_child(run)
+    harvest_to_jsonl([run], out, cfg)
+    leaf, old = map(json.loads, out.read_text().splitlines())
+    assert leaf.pop("attempt_id") == "leaf" and leaf["parent_attempt_id"] == "old"
+    leaf.pop("ancestor_evidence_incomplete")
+    # The damaged parent row has the masked ID. Only the older row has the raw one.
+    old.pop("root_attempt_id")
+    old.update(attempt_id=redact_secrets("old", ("old",)), trajectory_steps_dropped=True)
+    out.write_text(json.dumps(leaf) + "\n" + json.dumps(old) + "\n")
+    _make_problem(child)
+    _make_attempt(child, attempt_id="leaf")
+    _make_receipt(child, attempt_id="leaf", receipt_id="childproof")
+    _make_attempt(child, attempt_id="grandchild", parent_attempt_id="leaf")
+    _make_receipt(child, attempt_id="grandchild", receipt_id="grandproof")
+    harvest_to_jsonl([child], out, replace(cfg, extra_secrets=("old",)), append_dedup=True)
+    rows = {item["receipt_id"]: item for item in map(json.loads, out.read_text().splitlines())}
+    assert rows["childproof"].get("ancestor_evidence_incomplete") is True
+    assert rows["grandproof"]["ancestor_evidence_incomplete"] is True
+
+
 @pytest.mark.parametrize("extra", [False, True])
 def test_evidence_ownerless_row_covers_gated_steps(tmp_path: Path, extra: bool) -> None:
     run, out = tmp_path / "run", tmp_path / "out"
