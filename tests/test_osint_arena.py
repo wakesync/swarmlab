@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import contextlib
 import hashlib
 import http.server
 import io
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import struct
@@ -39,6 +41,7 @@ from swarmlab.adapters.osint import (
     CohortCitationStats,
     EgressBudgetExceeded,
     EgressBudgetTracker,
+    EgressCharsetError,
     EgressConnectError,
     EgressIncompleteBodyError,
     EgressPolicy,
@@ -3011,6 +3014,380 @@ class TestSafeEgressClientAndReceipts:
         assert log.verify_integrity() is False
         with pytest.raises(ReceiptLogTamperedError):
             log.verify_chain_or_raise()
+
+
+# Written out in full so that adding or dropping a supported label has to be a visible decision.
+_LABEL_TEXT = """
+utf-8 utf8 utf-16 utf-16le utf-16be ansi_x3.4-1968 ascii us-ascii
+cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 iso_8859-1 iso_8859-1:1987 l1 latin1
+csisolatin2 iso-8859-2 iso-ir-101 iso8859-2 iso_8859-2 iso_8859-2:1987 l2 latin2
+csisolatin3 iso-8859-3 iso-ir-109 iso8859-3 iso_8859-3 iso_8859-3:1988 l3 latin3
+csisolatin4 iso-8859-4 iso-ir-110 iso8859-4 iso_8859-4 iso_8859-4:1988 l4 latin4
+csisolatincyrillic cyrillic iso-8859-5 iso-ir-144 iso8859-5 iso_8859-5 iso_8859-5:1988
+arabic asmo-708 csisolatinarabic ecma-114 iso-8859-6 iso-ir-127 iso8859-6 iso_8859-6
+iso_8859-6:1987 csisolatingreek ecma-118 elot_928 greek greek8 iso-8859-7 iso-ir-126 iso8859-7
+iso_8859-7 iso_8859-7:1987 csisolatinhebrew hebrew iso-8859-8 iso-ir-138 iso8859-8 iso_8859-8
+iso_8859-8:1988 csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso_8859-9 iso_8859-9:1989 l5 latin5
+csisolatin6 iso-8859-10 iso-ir-157 iso8859-10 l6 latin6 iso-8859-11 iso8859-11 tis-620
+iso-8859-13 iso8859-13 iso-8859-14 iso8859-14 iso-8859-15 iso8859-15 iso_8859-15 l9 iso-8859-16
+866 cp866 csibm866 ibm866 cp1250 windows-1250 cp1251 windows-1251 cp1252 windows-1252
+cp1253 windows-1253 cp1254 windows-1254 cp1255 windows-1255 cp1256 windows-1256
+cp1257 windows-1257 cp1258 windows-1258 cskoi8r koi8-r koi8_r koi8-u macintosh
+chinese csiso58gb231280 gb2312 iso-ir-58 gbk gb18030 big5 csbig5 big5-hkscs euc-jp
+csiso2022jp iso-2022-jp csshiftjis shift-jis shift_jis sjis ms932 ms_kanji
+euc-kr korean ks_c_5601-1987 ksc5601
+"""
+PAGE_CHARSET_LABELS = _LABEL_TEXT.split()
+
+# Tells apart every supported codec: BOM, all byte values, a GB18030 four-byte form, an ISO-2022-JP
+# escape and double-byte rows.
+CHARSET_PROBE = (
+    b"\xff\xfe"
+    + bytes(range(256))
+    + b"\x81\x30\x81\x30 \x1b$B8&\x1b(B "
+    + b"".join(bytes((lead, 0xA1, lead, 0x40)) for lead in range(0x81, 0xFF))
+)
+
+REFUSED_CHARSETS = {
+    "unknown": ["unknown-test-codec", "utf-9", "x-user-defined", "replacement"],
+    "text_rewriting": [
+        *("punycode", "unicode_escape", "Unicode-Escape", "raw_unicode_escape"),
+        *("utf-7", "UTF7", "unicode-1-1-utf-7", "idna", "undefined"),
+    ],
+    "non_text": ["rot13", "base64", "hex", "zlib", "bz2", "uu", "quopri"],
+    # Python knows these, but they are not web charset labels.
+    "python_only": ["utf_8", "utf-8-sig", "utf-32", "cp037", "cp437", "latin_1", "hz", "mbcs"],
+    "empty": ["", " ", '""', "''", '" "'],
+    "malformed": [
+        *('"utf-8', 'utf-8"', "'utf-8", "\"utf-8'", '" utf-8"', "utf-8 x", "utf-8, text/html"),
+        *("utf-8\n", "=utf-8", "utf\x008", "\uff55tf-8", "\u212aoi8-r", "../utf-8"),
+        *("utf-8; charset=utf-8", "utf-8; charset=punycode", "utf-8; charset", "a=charset=utf-8"),
+    ],
+}
+
+
+# Content-Type value and the codec it selects, or None if it is refused.
+CONTENT_TYPE_FORMS: list[tuple[str, str | None]] = [
+    # No parameter is named charset, so the default applies.
+    *(
+        (f"text/html; {name}={value}", "utf-8")
+        for name, value in (
+            ("title", "charset"),
+            ("title", "nocharset"),
+            ("title", '"charset"'),
+            ("title", ' "charset"'),
+            ("title", '\t"charset"'),
+            ("title", '"a; charset=latin1"'),
+            ("title", '"a charset=latin1"'),
+            ("title", "my charset page"),
+            ("a b", '"charset=latin1"'),
+            ("charset-hint", "x"),
+            ("charset_x", "latin1"),
+            ("x-charset", "latin1"),
+            ("X-Charset", "punycode"),
+            ("mycharset", "punycode"),
+            ("x.charset", "latin1"),
+            ("x*charset", "latin1"),
+        )
+    ),
+    ("text/charset", "utf-8"),
+    ("xcharset=latin1", "utf-8"),
+    ("text/html; title=charset; a char\u017fet=x", "utf-8"),
+    ("text/charset; x=y", "utf-8"),
+    ("charset", "utf-8"),
+    # The charset parameter decides, whatever its neighbours contain.
+    ("text/html; title=charset; charset=latin1", "latin1"),
+    ("text/html; charset=latin1; title=charset", "latin1"),
+    ('text/html; title="charset"; charset=latin1', "latin1"),
+    ('text/html; title="a; charset=gbk"; charset=latin1', "latin1"),
+    ("text/html; x-charset=gbk; charset=latin1; charset-hint=gbk", "latin1"),
+    ("text/charset;charset=latin1;", "latin1"),
+    ('text/html; charset= "latin1"', "latin1"),
+    ("text/html; flag; charset=latin1", "latin1"),
+    ("; charset=latin1", "latin1"),
+    ("text/html; a=b=c; charset=latin1", "latin1"),
+    ('text/html; a="b"=c; charset=latin1', "latin1"),
+    ("text/html; =a; charset=latin1", "latin1"),
+    # Malformed or repeated charset.
+    ("text/html; title=charset; charset=", None),
+    ("text/html; title=charset; charset=punycode", None),
+    ("text/html; charset=latin1; charset=latin1", None),
+    ("text/html; charset=latin1; title=charset; charset=utf-8", None),
+    ("text/html; charset=utf-8, text/html", None),
+    ("text/html; charset*=utf-8", None),
+    ("text/html; charset*0=utf-8", None),
+    ("text/html; charset*", None),
+    ("text/html; charset\u00a0=latin1", None),
+    ("text/html; charset", None),
+    ("text/html; charset utf-8", None),
+    # Unclear: wrong or missing separator before "charset=".
+    ("charset=latin1", None),
+    ("text/html charset=latin1", None),
+    ("text/html CHARSET=latin1", None),
+    ("text/html;\u00a0charset=latin1", None),
+    ("text/html, charset = latin1", None),
+    ("text/html; title=a charset=latin1", None),
+    ("text/html; title=charset=latin1", None),
+    ("text/html; title=a charset*=latin1", None),
+    ("text/html; title=a charset*0*=latin1", None),
+    ('text/html; title="a"charset=latin1', None),
+    # Unclear: a quote that is open, stray or read differently by other parsers.
+    ('text/html; title="charset', None),
+    ('text/html; charset=latin1; title="a', None),
+    ('text/html; title="a\\"; charset=latin1', None),
+    ('text/html; x=a"b; charset=latin1; y=c"d', None),
+    ('text/html; title= "a; charset=latin1; b"', None),
+    ('text/html; title= "a\\"; charset=latin1; b="', None),
+    ('text/html; title= "a\\"; charset=latin1; b=" x"', None),
+    # Unclear: a quote that does not directly follow the first "=" of a named parameter.
+    ('text/html; title=abc="a; charset=latin1; b="', None),
+    ('text/html; a=b="; charset=latin1; x="', None),
+    ('text/html; a=="; charset=latin1; x="', None),
+    ('text/html; a=="; charset=latin1"', None),
+    ('text/html; a=b="; charset=latin1"', None),
+    ('text/html; ="; charset=latin1"', None),
+    ('text/html; \t="; charset=latin1"', None),
+    ('text/html; a= ="; charset=latin1"', None),
+    ('text/html; a="b"="; charset=latin1"', None),
+    ('text/html; a="b""; charset=latin1"', None),
+    ('text/html="; charset=latin1"', None),
+    ('text/html; "charset"=latin1', None),
+    ('text/html; a=="charset"', None),
+]
+
+
+class TestPageCharsets:
+    """Only listed web charsets are decoded; every other explicit charset is refused."""
+
+    @staticmethod
+    def _record(log: ProxyReceiptLog, content_type: str, body: bytes) -> str:
+        receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/a",
+            final_url="https://example.com/a",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=1000,
+            content_type=content_type,
+            body=body,
+        )
+        assert receipt.content_type == content_type
+        text = log.get_text(receipt.receipt_id)
+        assert text is not None
+        assert receipt.raw_text_sha256 == hashlib.sha256(text.encode()).hexdigest()
+        return text
+
+    def test_label_list_is_exact(self) -> None:
+        assert sorted(framing._PAGE_CODECS) == sorted(PAGE_CHARSET_LABELS)
+
+    def test_error_is_public_and_caught_by_live_and_offline_handlers(self) -> None:
+        assert "EgressCharsetError" in framing.__all__
+        assert issubclass(EgressCharsetError, framing.EgressError)
+        assert issubclass(EgressCharsetError, ValueError)
+
+    @pytest.mark.parametrize("label", PAGE_CHARSET_LABELS)
+    def test_supported_label_case_and_quotes(self, label: str) -> None:
+        log = ProxyReceiptLog("run-charset")
+        # Same text as before this list existed, when Python resolved the label itself.
+        expected = CHARSET_PROBE.decode(codecs.lookup(label).name, errors="replace")
+        for content_type in (
+            f"text/html; charset={label}",
+            f"text/html;CHARSET={label.upper()}",
+            f'text/html; Charset="{label.title()}"',
+            f"text/html; charset='{label}'; x=y",
+            f'text/html; p="a;\\"b"; \t charset \t = \t {label} \t ; q="z"',
+        ):
+            assert self._record(log, content_type, CHARSET_PROBE) == expected
+        assert log.verify_integrity() is True
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            *("", "text/html", "text/html;", "application/pdf", "text/html; x=utf-16"),
+            *('text/html; a=="x"', 'text/html; ="x"', 'text/html; a=b"; c="'),
+            *('text/html; x="', 'text/html; p="charset"', 'text/html; p="a; charset=punycode"'),
+            'text/html; p="\\"; charset=punycode"',
+        ],
+    )
+    def test_missing_charset_is_utf8(self, content_type: str) -> None:
+        text = self._record(ProxyReceiptLog("run-charset"), content_type, b"caf\xc3\xa9 \xff")
+        assert text == "caf\u00e9 \ufffd"
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            *(
+                pytest.param(f"text/html; charset={value}", id=f"{group}-{index}")
+                for group, values in REFUSED_CHARSETS.items()
+                for index, value in enumerate(values)
+            ),
+            *("text/html; charset", "text/html; charset: utf-8", "text/html; charset*=utf-8''x"),
+            *("charset=utf-8", "text/html charset=utf-8", "text/html, charset=utf-8"),
+            *('text/html; p="a; charset=utf-8', 'text/html; p="a\\"b"; charset=punycode; q="c"'),
+            'text/html; x=a"b; charset=punycode; y=c"d',
+        ],
+    )
+    @pytest.mark.parametrize("body", [b"", b"page-canary"])
+    def test_refused_charset_records_nothing(self, content_type: str, body: bytes) -> None:
+        log = ProxyReceiptLog("run-charset")
+        self._record(log, "text/plain", b"first")
+        head = log.head_chain_sha256
+        with pytest.raises(EgressCharsetError) as caught:
+            self._record(log, content_type, body)
+        assert str(caught.value) == "response charset is malformed or not supported"
+        assert isinstance(caught.value, ValueError)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        assert len(log) == 1 and log.head_chain_sha256 == head
+        assert log.verify_integrity(expected_head_sha256=head) is True
+
+    @pytest.mark.parametrize(("content_type", "codec"), CONTENT_TYPE_FORMS)
+    def test_only_a_parameter_named_charset_declares_one(
+        self, content_type: str, codec: str | None
+    ) -> None:
+        body = b"caf\xc3\xa9"
+        log = ProxyReceiptLog("run-charset-forms")
+        with SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_static_stream_transport(200, (("Content-Type", content_type),), body),
+        ) as client:
+            if codec is None:
+                with pytest.raises(EgressCharsetError):
+                    client.fetch("https://example.com/a", agent_id="agent-1")
+                with pytest.raises(EgressCharsetError):
+                    self._record(ProxyReceiptLog("run-replay"), content_type, body)
+                assert len(log) == 0 and client.total_bytes == len(body)
+                return
+            result = client.fetch("https://example.com/a", agent_id="agent-1")
+        assert result.text == body.decode(codec)
+        assert result.receipt.content_type == content_type
+        # An offline replay of the stored bytes gives the text the receipt commits to.
+        assert self._record(ProxyReceiptLog("run-replay"), content_type, body) == result.text
+
+    def test_rule_applies_to_the_first_content_type_line(self) -> None:
+        lines = (
+            ("Content-Type", "text/plain; charset=latin1"),
+            ("Content-Type", "text/plain; charset=unknown-test-codec"),
+        )
+        for headers, count in ((lines, 1), (lines[::-1], 0)):
+            log = ProxyReceiptLog(f"run-charset-lines-{count}")
+            with SafeEgressClient(
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=_static_stream_transport(200, headers, b"\xe9"),
+            ) as client:
+                refusal = contextlib.nullcontext() if count else pytest.raises(EgressCharsetError)
+                with refusal:
+                    assert (
+                        client.fetch("https://example.com/a", agent_id="agent-1").text == "\u00e9"
+                    )
+            assert len(log) == count
+
+    def test_long_content_type_is_read_in_linear_time(self) -> None:
+        n = 100_000
+        start = time.process_time()
+        for content_type, codec in (
+            ("text/html" + ';a="x"' * n + "; charset=latin1", "iso8859-1"),
+            ("text/html" + ";a=charset" * n + "; charset=latin1", "iso8859-1"),
+            ("text/html; a" + " " * n + '= "x"; charset=latin1', "iso8859-1"),
+            ("text/html; " + "charse" * n + "=x", "utf-8"),
+            ("text/html; a=" + "charset " * n, "utf-8"),
+            ("text/html; a=charset" + " " * n, "utf-8"),
+            ("text/html; a" + "=" * n + "; charset=latin1", "iso8859-1"),
+            ("text/html; a" + "=" * n + '"charset', None),
+            ("text/html; a" + '="' * n + "charset", None),
+            ("text/html; a=" + '"' * n + "charset", None),
+            ('text/html; a="' + "\\" * n + "charset", None),
+            ('text/html; a="' + '\\"' * n + "charset", None),
+            ("text/html" + ';a="\\"' * n + "charset", None),
+            ("text/html" + ';a="\\\\"' * n + ";charset=latin1", "iso8859-1"),
+            ("text/html" + '= "' * (n + 1) + "charset", None),
+            ("text/html; charset=latin1" + ";" * n + "charset", None),
+            ("text/html; charset=" + "a" * n + "!", None),
+        ):
+            if codec is None:
+                with pytest.raises(EgressCharsetError):
+                    framing._page_codec(content_type)
+            else:
+                assert framing._page_codec(content_type) == codec
+        # Quadratic work on inputs this long would take minutes.
+        assert time.process_time() - start < 10
+
+    @pytest.mark.parametrize("status_code", [200, 404])
+    @pytest.mark.parametrize(
+        ("charset", "body"),
+        [
+            ("punycode", b"The drug works-!!! Bearer " + b"synthetic-canary" * 3),
+            ("unicode_escape", rb"path \d"),
+            ("unknown-test-codec", b"page"),
+        ],
+    )
+    def test_live_fetch_refusal_leaves_no_receipt_but_stays_debited(
+        self, charset: str, body: bytes, status_code: int
+    ) -> None:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
+            if req.url.endswith("/good"):
+                return 200, (("Content-Type", "text/plain; charset=latin1"),), b"\xe9"
+            return status_code, (("Content-Type", f"text/plain; charset={charset}"),), body
+
+        log = ProxyReceiptLog("run-charset-live")
+        with SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_OfflineStreamTransport(transport),
+        ) as client:
+            with pytest.raises(EgressCharsetError) as caught:
+                client.fetch("https://example.com/bad", agent_id="agent-1")
+            assert str(caught.value) == "response charset is malformed or not supported"
+            assert len(log) == 0 and log.head_chain_sha256 == GENESIS_CHAIN_SHA256
+            assert (client.total_requests, client.total_bytes) == (1, len(body))
+            assert client.active_fetch_count == 0
+            assert client.fetch("https://example.com/good", agent_id="agent-1").text == "\u00e9"
+        assert len(log) == 1 and log.verify_integrity() is True
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        ("flags", "env"),
+        [
+            ((), {}),
+            (("-W", "error"), {}),
+            ((), {"PYTHONWARNINGS": "error"}),
+            (("-X", "dev"), {}),
+        ],
+        ids=["normal", "w_error", "pythonwarnings", "x_dev"],
+    )
+    def test_same_refusal_in_every_interpreter_mode(
+        self, flags: tuple[str, ...], env: dict[str, str]
+    ) -> None:
+        refused = [value for values in REFUSED_CHARSETS.values() for value in values]
+        script = """
+import json, sys
+from swarmlab.adapters.osint.egress_proxy import EgressCharsetError, ProxyReceiptLog
+log = ProxyReceiptLog("run")
+for content_type in json.load(sys.stdin):
+    for body in (b"", rb"path \\d-!!! page-canary"):
+        try:
+            r = log.record(agent_id="a", url="u", final_url="u", resolved_ip="i", status_code=200,
+                           ts_ms=1, content_type=content_type, body=body)
+        except EgressCharsetError as exc:
+            print(exc)
+        else:
+            print("RECORDED", r.raw_text_sha256 == r.body_sha256)
+"""
+        types = [f"text/html; charset={value}" for value in refused]
+        src = str(Path(framing.__file__).parents[3])
+        base = {k: v for k, v in os.environ.items() if k not in ("PYTHONWARNINGS", "PYTHONDEVMODE")}
+        done = subprocess.run(
+            [sys.executable, "-B", *flags, "-c", script],
+            input=json.dumps([*types, "text/html; charset=utf-8", "text/html"]),
+            env={**base, **env, "PYTHONPATH": src},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        refusal = "response charset is malformed or not supported\n"
+        assert (done.returncode, done.stderr) == (0, "")
+        assert done.stdout == refusal * (2 * len(types)) + "RECORDED True\n" * 4
 
 
 def _trusted_context_claim_verifier(
