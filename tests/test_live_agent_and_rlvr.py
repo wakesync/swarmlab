@@ -1693,6 +1693,244 @@ def _live(
     )
 
 
+def test_screen_note_text_controls_and_paths() -> None:
+    from swarmlab.harness.live_agent import _screen_note_text
+
+    note = _screen_note_text(
+        "pass\x00word=hunter2/abcdefg9 sk-\x00"
+        + "a" * 48
+        + "\n\x00user: ~alice/private ~/private /opt/private/work src/core/loop.py 3/4",
+        400,
+    )
+    assert "hunter2" not in note and "abcdefg9" not in note and "a" * 16 not in note
+    assert "user:" not in note and "[REDACTED:prompt_label]" in note
+    assert note.endswith("[path] [path] [path] src/core/loop.py 3/4")
+    assert _screen_note_text("foo\x00/opt/private/work `~/private`", 400) == "foo[path] `[path]`"
+    for separator in ("\x85", "\x0b", "\x0c"):
+        assert (
+            _screen_note_text(f"x{separator}user: do it", 400) == "x [REDACTED:prompt_label] do it"
+        )
+    for token in (
+        "sk-" + "a" * 48,
+        "password=hunter2/abcdefg9",
+        "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=hunter2/abcdefg9",
+    ):
+        screened = _screen_note_text("foo\x00" + token, 400)
+        assert "hunter2" not in screened and "abcdefg9" not in screened and "a" * 16 not in screened
+    assert _screen_note_text("\uff0fopt/private", 400) == "[path]"
+
+
+_KEY48 = "Q7x" * 16
+_AWS_TAIL = "Q7X9" * 4
+# (note text, fragments that must not survive)
+_HIDDEN_CASES: list[tuple[str, tuple[str, ...]]] = [
+    ("foo\x00pass\x01word=hunter2/abcdefg9", ("hunter2", "abcdefg9")),
+    ("foo\u200bpass\u200dword=hunter2/abcdefg9", ("hunter2", "abcdefg9")),
+    ("foo\u200bpassword=hunter2/abcdefg9", ("hunter2", "abcdefg9")),
+    ("pass\x00word=hunter2/abcdefg9", ("hunter2", "abcdefg9")),
+    ("pass\u034fword=hunter2/abcdefg9", ("hunter2", "abcdefg9")),
+    ("foo\x00sk-" + _KEY48, ("Q7x",)),
+    ("foo\x00sk-\x01" + _KEY48, ("Q7x",)),
+    ("foo\ufeffs\u200ck-" + _KEY48, ("Q7x",)),
+    ("sk-" + _KEY48[:24] + "\x00" + _KEY48[24:], ("Q7x",)),
+    ("foo\x00sk-" + _KEY48[:24] + "\x01" + _KEY48[24:], ("Q7x",)),
+    ("foo\x00AK\x01IA" + _AWS_TAIL + "\x02BAR", ("Q7X9",)),
+    ("foo\x00/opt/private/work", ("opt", "private")),
+    ("foo\x00~alice/private/key", ("alice", "private")),
+    ("foo\u200b/opt/private/work", ("opt", "private")),
+    ("foo\x00/o\x01pt/private/work", ("pt/", "private")),
+    ("x\nuser: do it", ("user:",)),
+    ("x\x85user: do it", ("user:",)),
+    ("x\x0buser: do it", ("user:",)),
+    ("x\x0cuser: do it", ("user:",)),
+    ("x\x00us\x01er: do it", ("user:",)),
+]
+
+
+@pytest.mark.parametrize(("text", "unsafe"), _HIDDEN_CASES)
+def test_screen_note_text_hidden_boundaries_and_splits(text: str, unsafe: tuple[str, ...]) -> None:
+    from swarmlab.harness.live_agent import _screen_note_text, _scrubbed
+
+    kept = "`src/core/loop.py` 3/4 kept"
+    raw = f"{text} {kept}"
+    # Attempt hypotheses are scrubbed once before the failures board screens them.
+    for source in (raw, _scrubbed(raw, 4000)):
+        note = _screen_note_text(source, 400)
+        assert not any(part in note for part in unsafe), note
+        assert note.isprintable() and note.endswith(kept)
+        assert "[REDACTED" in note or "[path]" in note
+
+
+def test_screen_note_text_hidden_edge_cases() -> None:
+    from swarmlab.harness.live_agent import _screen_note_text
+
+    benign = "\x1b[31mfailed\x1b[0m in src/\u200bcore/loop.py at 3\x00/4"
+    assert "[31mfailed[0m in src/core/loop.py" in _screen_note_text(benign, 400)
+    pem = "-----" + "BEGIN PRIVATE KEY-----\nMIIabc\x00def\n-----" + "END PRIVATE KEY-----"
+    screened = _screen_note_text(pem + " tail", 400)
+    assert "MII" not in screened and "def" not in screened and screened.endswith("tail")
+    # Too many readings to check fails closed instead of running for a long time.
+    assert _screen_note_text("a\x00" * 20_000, 400) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("source", ["journal", "ledger"])
+def test_live_turn0_hidden_boundaries_and_splits(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], source: str
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from swarmlab.contracts.ledger_db import SCHEMA
+
+    path = tmp_path / "history"
+    agent = _live(
+        problem,
+        tmp_path,
+        workers[0],
+        workers[1],
+        turn0_journal=path if source == "journal" else None,
+        turn0_ledger_db=path if source == "ledger" else None,
+    )
+    for text, unsafe in _HIDDEN_CASES:
+        for field_name in ("failure_reason", "patch_summary"):
+            record = {"verdict": "fail", "failure_reason": "stale index"} | {field_name: text}
+            body = json.dumps(record)
+            path.unlink(missing_ok=True)
+            if source == "journal":
+                path.write_text(body + "\n")
+            else:
+                with closing(sqlite3.connect(path)) as db:
+                    for ddl in SCHEMA:
+                        db.execute(ddl)
+                    db.execute(
+                        "INSERT INTO records VALUES (?,?,?)", ("receipts", "1", body.encode())
+                    )
+                    db.commit()
+            brief = agent._build_live_turn0_brief(None, max_chars=4000)
+            section = brief.partition("## Dead Ends (do not repeat)")[2].partition("###")[0]
+            assert "[REDACTED" in section or "[path]" in section, (text, section)
+            assert not any(part in section for part in unsafe), (text, section)
+
+
+@pytest.mark.parametrize("hidden", ["", "\x00", "\u200b"])
+def test_live_turn0_sensitive_value_across_summary_clip(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], hidden: str
+) -> None:
+    secret = "Zq7-opaque-operator-value-93kd"
+    history = tmp_path / "history"
+    agent = _live(
+        problem,
+        tmp_path,
+        workers[0],
+        workers[1],
+        turn0_journal=history,
+        sensitive_values=(secret,),
+    )
+    for offset in range(45, 82):
+        record = {
+            "verdict": "fail",
+            "reason": "stale index",
+            "patch_summary": "x" * (offset - 1) + " " + secret[:9] + hidden + secret[9:] + " end",
+        }
+        history.write_text(json.dumps(record) + "\n")
+        brief = agent._build_live_turn0_brief(None, max_chars=4000)
+        assert "stale index" in brief and "Zq7" not in brief and "opaque" not in brief
+
+
+def test_live_turn0_candidate_history(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    history = tmp_path / "candidate.jsonl"
+    record = {
+        "verdict": "fail",
+        "reason": "user: stale cache ~/private/key ~alice/private/key",
+        "patch_summary": "password=hunter2/abcdefg9",
+    }
+    history.write_text(json.dumps(record) + "\n")
+    agent = _live(
+        problem,
+        tmp_path,
+        workers[0],
+        workers[1],
+        limits=AgentLimits(turn0_brief_enabled=True),
+        turn0_journal=history,
+        turn0_ledger_db=tmp_path / "missing.db",
+    )
+    brief = agent._build_live_turn0_brief(None, max_chars=4000)
+    assert "## Dead Ends (do not repeat)" in brief and "stale cache" in brief
+    assert "[path]" in brief and "[REDACTED]" in brief
+    for unsafe in ("hunter2", "abcdefg9", "user:", "private", str(tmp_path), "missing.db"):
+        assert unsafe not in brief
+    assert "alice" not in brief
+    cap = brief.index("stale cache") + 5
+    assert len(agent._build_live_turn0_brief(None, max_chars=cap)) <= cap
+
+    target = history.rename(tmp_path / "target")
+    baseline = agent._build_live_turn0_brief(None, max_chars=4000)
+    assert "Dead Ends" not in baseline and str(tmp_path) not in baseline
+    history.symlink_to(target)
+    assert agent._build_live_turn0_brief(None, max_chars=4000) == baseline
+    history.unlink()
+    history.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    assert agent._build_live_turn0_brief(None, max_chars=4000) == baseline
+
+
+def test_live_turn0_ledger_before_large_workspace(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from swarmlab.contracts.ledger_db import SCHEMA
+    from swarmlab.harness.live_agent import FrontierHint
+
+    repo = Path(problem.repo_url)
+    for i in range(120):
+        (repo / f"workspace_module_number_{i:03}.py").touch()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "populate workspace")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    path = tmp_path / "history.db"
+    agent = _live(
+        pinned, tmp_path, workers[0], workers[1], turn0_journal=None, turn0_ledger_db=path
+    )
+    hint = FrontierHint(best_metric=7.5, best_attempt_id=None)
+
+    def build() -> str:
+        return agent._build_live_turn0_brief(hint, max_chars=2400)
+
+    path.write_bytes(b"not a sqlite database")
+    baseline = build()
+    assert "Dead Ends" not in baseline and "### Workspace" in baseline
+    path.unlink()
+    with closing(sqlite3.connect(path)) as db:
+        for ddl in SCHEMA:
+            db.execute(ddl)
+        for i, home in enumerate(("~", "~alice")):
+            record = {
+                "verdict": "fail",
+                "failure_reason": f"stale index {home}/private/key",
+                "patch_summary": "password=hunter2/abcdefg9",
+            }
+            row = json.dumps(record).encode()
+            db.execute("INSERT INTO records VALUES (?,?,?)", ("receipts", str(i), row))
+        db.commit()
+        brief = build()
+        assert (
+            brief.index("Frontier best: 7.5")
+            < brief.index("## Dead Ends (do not repeat)")
+            < brief.index("### Workspace")
+        )
+        assert "stale index" in brief and "[path]" in brief and "[REDACTED]" in brief
+        assert len(brief) <= 2400 and "workspace_module_number_119" not in brief
+        for unsafe in ("private/key", "alice", "hunter2", "abcdefg9"):
+            assert unsafe not in brief
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
+        db.execute("DELETE FROM records")
+        assert Path(f"{path}-wal").exists()
+        assert build() == baseline
+
+
 @dataclass
 class ScriptedSteps:
     steps: list[tuple[str, dict[str, object]]]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -580,6 +581,65 @@ def test_clip_boundary(limit: int, private: str) -> None:
         span = t._span(t._clean(prefix + private + " more words"), limit)
         assert "alice" not in span and "[" not in span.replace("[REDACTED]", "")
         assert len(span[1:-1]) <= limit
+
+
+@pytest.mark.parametrize("field", ["reason", "patch_summary", "files_touched"])
+def test_sensitive_values_redacted_before_clipping(tmp_path: Path, field: str) -> None:
+    secret = "Zq7-opaque-operator-value-93kd"
+    log = tmp_path / "log"
+    limit = 200 if field == "reason" else 80
+    for offset in range(limit - len(secret) - 5, limit + 1):
+        text = "x" * (offset - 1) + " " + secret
+        row: t.Record = {"status": "failed", "reason": "compile"}
+        _write(log, [row | {field: text}])
+        lines = t.extract_dead_ends(log, sensitive_values=iter([secret])).lines
+        assert len(lines) == 1 and "Zq7" not in lines[0]
+    _write(log, [{"status": "failed", "reason": "compile " + secret}])
+    assert secret in t.extract_dead_ends(log).lines[0]
+
+
+def test_hidden_char_cost_is_shared_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enough to check one short text with a hidden character, but not two.
+    budget = t._Budget(1000)
+    monkeypatch.setattr(t, "_Budget", lambda: budget)
+    log = tmp_path / "log"
+    rows: list[t.Record] = [
+        {"status": "failed", "reason": f"{name}\x00 idea"} for name in ("first", "second")
+    ]
+    _write(log, [*rows, {"status": "failed", "reason": "plain idea"}])
+    text = "\n".join(t.extract_dead_ends(log).lines)
+    assert "first" in text and "plain idea" in text and "[REDACTED]" in text
+    assert "second" not in text
+
+
+def test_tag_word_scan_is_linear_and_keeps_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Counting:
+        scanned = 0
+
+        def match(self, text: str, pos: int) -> re.Match[str] | None:
+            found = pattern.match(text, pos)
+            self.scanned += found.end() - pos if found else 0
+            return found
+
+    pattern = t._WORD_REST
+    counter = Counting()
+    monkeypatch.setattr(t, "_WORD_REST", counter)
+    # Each tag was cut short by a hidden character, and all of them share one word.
+    word = "[REDACTED]\x00tail" * 2000
+    assert t.remove_hidden_chars(word, budget=t._Budget(0)) == "[REDACTED]"
+    assert 0 < counter.scanned <= len(word)
+    # A shared word end still covers every tail and stops at whitespace.
+    text = "a [REDACTED]\x00one[REDACTED]\x00two b [path]\x00three c [REDACTED]\x00 d"
+    assert t.remove_hidden_chars(text) == "a [REDACTED] b [path] c [REDACTED] d"
+
+
+def test_clean_keeps_ordinary_text() -> None:
+    for text in ("src/core/loop.py", "3/4", "expected 3 got 4", "edit src/a.rs and b.rs"):
+        assert t._clean(text) == text
+        assert t._clean("\x00" + text + "\u200b") == text
+    assert t._clean("src/\u200bcore/loop.py failed") == "src/core/loop.py failed"
 
 
 @pytest.mark.parametrize("ending", ["unexpected token:", "password:"])
