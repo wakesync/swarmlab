@@ -1,7 +1,7 @@
 """Offline checkpoint comparison, not a rerun of the four-arm Gym protocol.
 
 Neither gym_eval (all arms together) nor eval_card (eight tasks) writes one
-checkpoint. Supply two NEW unsigned JSON objects (8 MiB each), with these fields:
+checkpoint. Supply two NEW JSON objects (8 MiB each), with these fields:
 
 * format: "checkpoint-eval/v1". Digests are 64 lowercase hex characters.
 
@@ -20,31 +20,41 @@ checkpoint. Supply two NEW unsigned JSON objects (8 MiB each), with these fields
   Include role, content (blank only on failure) and optionally reasoning_content
   (text or null). Each text is limited to 65,536 characters; the 8 MiB limit
   covers the entire file, so omit optional reasoning if necessary.
+* signature_hex (optional): Ed25519 signature, 128 lowercase hex characters, over
+  SIGNING_DOMAIN followed by the canonical JSON of the object without this field.
+
+PROMOTE_CHECKPOINT requires both files to be signed by a key the caller pins with
+--trusted-eval-key. With a pin, an unsigned or forged file is REFUSED. Without
+one, an unsigned or unchecked comparison is at best HOLD.
 
 Reply text is code: only token patterns are scanned, not assignments such as
 ``password = ...``. Reply text never reaches a report or error.
 
-The caller must check provenance, receipts and completeness independently.
-Digests cannot authenticate grades or establish what model, prompts, tools or
-seeds were actually used. Errors disguised as false grades are undetectable.
+A valid signature shows only that a pinned key signed this JSON content. The
+caller must check receipts and completeness independently. Neither signatures
+nor digests establish what model, prompts, tools or seeds were actually used.
+Errors disguised as false grades are undetectable.
 """
 
 import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts.atomic import atomic_place_new
+from swarmlab.contracts.ed25519 import verify
 from swarmlab.contracts.harness_policy import loads_strict_json
+from swarmlab.contracts.hashing import canonical_json_bytes
 from swarmlab.contracts.open_weight import open_identity
 from swarmlab.contracts.secret_guard import detect_credential, detect_in_object
 from swarmlab.rlvr import gym_eval as g
@@ -52,8 +62,9 @@ from swarmlab.rlvr import heldout_eval_packs as h
 
 LIMITS = (
     "Offline evaluation only. Never authorizes GPU spend or live rollout.",
-    "Supply unsigned checkpoint-eval/v1 projections and independently check grades, provenance and Witness receipts. The report is unsigned too.",
-    "Pins bind split assignments, contracts and pack locks, not authorship. We do not read weights, the ablation, or repo transcripts, or verify signatures.",
+    "PROMOTE_CHECKPOINT requires both checkpoint-eval/v1 files to carry an Ed25519 signature that verifies against a pinned --trusted-eval-key. Without a pinned key the verdict is at best HOLD.",
+    "A signature shows that a pinned key signed the file, not that the grades are true. Independently check grades and Witness receipts. This report is unsigned.",
+    "The held-out pin binds split assignments, contracts and pack locks, not authorship. We do not read weights, the ablation, or repo transcripts, or verify receipt signatures.",
     "Reply text is scanned for credential tokens, not assignments, and never reported.",
     "Cannot detect invented grades, errors recorded as failures, hidden tools, omitted turns, contamination, or false seed, model and prompt claims.",
 )
@@ -67,6 +78,9 @@ METHOD = (
 )
 MAX_BYTES = 8 << 20
 ALPHA = Fraction(1, 20)
+SIGNING_DOMAIN = b"swarmlab:checkpoint-eval-grade:v1\x00"
+UNVERIFIED = "unverified_eval_provenance"
+BAD_SIGNATURE = "unsigned_or_forged_eval_signature"
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -112,6 +126,7 @@ class Evaluation(_Strict):
     single_shot_replies: dict[
         str, Annotated[list[Reply], Field(min_length=g.SAMPLES, max_length=g.SAMPLES)]
     ] = Field(min_length=12, max_length=12)
+    signature_hex: Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")] | None = None
 
     def panel(self, base: bool, splits: dict[str, list[str]], pin: str) -> Panel:
         if (
@@ -151,6 +166,38 @@ class Evaluation(_Strict):
                     if text and detect_credential(text, tokens_only=True):
                         raise _Refusal("credential")
         return panel
+
+
+def signing_bytes(payload: g.Row) -> bytes:
+    """Message signed for one grade file: every field except ``signature_hex``."""
+    unsigned = {k: v for k, v in payload.items() if k != "signature_hex"}
+    return SIGNING_DOMAIN + canonical_json_bytes(unsigned)
+
+
+def _pinned_keys(keys: Sequence[str] | None) -> tuple[str, ...] | None:
+    if keys is None:
+        return None
+    # A bare string is a sequence of characters, and an empty pin list trusts nobody.
+    if (
+        isinstance(keys, str)
+        or not keys
+        or any(type(k) is not str or not re.fullmatch(r"[0-9a-fA-F]{64}", k) for k in keys)
+    ):
+        raise ValueError("invalid trusted evaluation keys")
+    return tuple(sorted({k.lower() for k in keys}))
+
+
+def _signer(obj: object, keys: tuple[str, ...]) -> str:
+    """Return the pinned key that signed the decoded file, or refuse it."""
+    if isinstance(obj, dict):
+        payload = cast(g.Row, obj)
+        signature = payload.get("signature_hex")
+        if isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{128}", signature):
+            message = signing_bytes(payload)
+            for key in keys:
+                if verify(bytes.fromhex(key), message, bytes.fromhex(signature)):
+                    return key
+    raise _Refusal(BAD_SIGNATURE)
 
 
 @contextmanager
@@ -252,8 +299,13 @@ def compare(
     manifest: Path | None = None,
     min_net_gain: int = 0,
     max_split_regressions: int | None = None,
+    trusted_eval_keys: Sequence[str] | None = None,
 ) -> g.Row:
-    """Judge both inputs before deciding. Missing files never mask known violations."""
+    """Judge both inputs before deciding. Missing files never mask known violations.
+
+    Only files signed by one of ``trusted_eval_keys`` can earn PROMOTE_CHECKPOINT.
+    """
+    keys = _pinned_keys(trusted_eval_keys)
     if (
         type(min_net_gain) is not int
         or not 0 <= min_net_gain <= 12 * g.SAMPLES
@@ -264,6 +316,7 @@ def compare(
     ):
         raise ValueError("invalid policy")
     findings: list[str] = []
+    signers: dict[str, str] = {}
     cap = "off" if max_split_regressions is None else str(max_split_regressions)
     report: g.Row = dict(
         policy=f"Per split: base pass rate 5% to 60% inclusive; p <= 1/20; minimum net gain in passed samples: {min_net_gain}; losing-task limit: {cap}.",
@@ -274,6 +327,7 @@ def compare(
         min_net_gain=min_net_gain,
         max_split_regressions=max_split_regressions,
         inputs_sha256={},
+        eval_provenance=dict(verified=False, trusted_eval_keys=list(keys or ()), signed_by=signers),
     )
     try:
         tasks = h.load_gym_tasks()
@@ -302,6 +356,8 @@ def compare(
                     raise _Refusal("wrong pin")
                 continue
             obj = loads_strict_json(raw.decode())
+            if keys is not None:
+                signers[role] = _signer(obj, keys)
             run = Evaluation.model_validate(obj)
             panel = run.panel(role == "base", splits, pin)
             g.canonical(obj).encode()  # Reject lone surrogates.
@@ -345,6 +401,9 @@ def compare(
             for k, v in runs.items()
         },
     )
+    report["eval_provenance"]["verified"] = signers.keys() == runs.keys()
+    if not report["eval_provenance"]["verified"]:
+        findings.append(UNVERIFIED)
     _score(report, panels["base"], panels["candidate"], splits, min_net_gain, max_split_regressions)
     return report
 
@@ -358,6 +417,9 @@ def markdown(report: g.Row) -> str:
         *METHOD,
         "",
         report["policy"],
+        "",
+        "Signed evaluation provenance: "
+        + ("verified." if report["eval_provenance"]["verified"] else "NOT verified."),
         "",
         *report["findings"],
     ]

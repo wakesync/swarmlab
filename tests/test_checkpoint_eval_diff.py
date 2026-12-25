@@ -5,10 +5,13 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+from swarmlab.contracts.ed25519 import Ed25519KeyPair, keypair_from_seed
+from swarmlab.contracts.hashing import canonical_json_bytes
 from swarmlab.rlvr import checkpoint_eval_diff as diff
 from swarmlab.rlvr import gym_eval as g
 from swarmlab.rlvr import heldout_eval_packs as h
@@ -16,6 +19,9 @@ from test_gym_eval import _bundle_ablation, _bundle_rows, _write_bundle, predict
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/diff_checkpoint_evals.py"
 SEED = 2**53 + 1
+SIGNER = keypair_from_seed(b"\x01" * 32)
+OTHER = keypair_from_seed(b"\x02" * 32)
+check = partial(diff.compare, trusted_eval_keys=[SIGNER.public_key_hex])
 
 
 def write(path: Path, data: bytes) -> Path:
@@ -26,6 +32,16 @@ def write(path: Path, data: bytes) -> Path:
 
 def dump(path: Path, obj: object) -> Path:
     return write(path, g.canonical(obj).encode())
+
+
+def signed(path: Path, obj: g.Row, key: Ed25519KeyPair = SIGNER) -> Path:
+    return dump(path, {**obj, "signature_hex": key.sign(diff.signing_bytes(obj)).hex()})
+
+
+def unsigned(path: Path, source: Path) -> Path:
+    obj = json.loads(source.read_text())
+    del obj["signature_hex"]
+    return dump(path, obj)
 
 
 @pytest.fixture(scope="module")
@@ -40,7 +56,7 @@ def pair(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
     assert gym.splits and all(s["D_vs"]["A"]["p"] == 1 / 4096 for s in report["splits"].values())
     for arm, seed in [("A", 0), ("D", 2)]:
         grades = [row for row in rows if row["arm"] == arm and row["seed"] == seed]
-        dump(
+        signed(
             root / arm,
             dict(
                 format="checkpoint-eval/v1",
@@ -64,7 +80,7 @@ type Pair = tuple[Path, Path, Path]
 
 def test_real_grades(pair: Pair, tmp_path: Path) -> None:
     a, b, m = pair
-    report = diff.compare(a, b, manifest=m)
+    report = check(a, b, manifest=m)
     assert report["verdict"] == "PROMOTE_CHECKPOINT", report
     assert report["eval_seed"] == SEED
     assert report["overall_descriptive"]["gain"] == 264
@@ -92,7 +108,7 @@ def changed(pair: Pair, path: Path, split: str, deltas: list[int]) -> Path:
         if row["task_id"] in impact:
             row["passed"] = row["sample"] < 11 + impact[row["task_id"]]
     obj["grades"].reverse()
-    return dump(path, obj)
+    return signed(path, obj)
 
 
 @pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
@@ -109,7 +125,7 @@ def test_split_alone(
     pair: Pair, tmp_path: Path, split: str, delta: list[int], p: str, verdict: str
 ) -> None:
     path = changed(pair, tmp_path / "candidate", split, delta)
-    r = diff.compare(pair[0], path, min_net_gain=0, max_split_regressions=12)
+    r = check(pair[0], path, min_net_gain=0, max_split_regressions=12)
     assert r["verdict"] == verdict
     assert r["splits"][split]["p"] == p
     assert r["splits"][split]["tasks_tied"] == 12 - len(delta)
@@ -120,9 +136,9 @@ def test_smallest_default_and_policy(pair: Pair, tmp_path: Path) -> None:
     a, _, m = pair
     repo = changed(pair, tmp_path / "repo", h.REPO, [1] * 5)
     candidate = changed((a, repo, m), tmp_path / "both", h.HARNESS, [1] * 5)
-    assert diff.compare(a, candidate)["verdict"] == "PROMOTE_CHECKPOINT"
-    assert diff.compare(a, candidate, min_net_gain=5)["verdict"] == "PROMOTE_CHECKPOINT"
-    assert diff.compare(a, candidate, min_net_gain=6)["verdict"] == "HOLD"
+    assert check(a, candidate)["verdict"] == "PROMOTE_CHECKPOINT"
+    assert check(a, candidate, min_net_gain=5)["verdict"] == "PROMOTE_CHECKPOINT"
+    assert check(a, candidate, min_net_gain=6)["verdict"] == "HOLD"
 
 
 @pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
@@ -130,7 +146,7 @@ def test_split_policy(pair: Pair, tmp_path: Path, split: str) -> None:
     a = pair[0]
     # Five +2 tasks and one -1: only the all-positive and -1 assignments qualify.
     candidate = changed(pair, tmp_path / "loss", split, [2] * 5 + [-1])
-    r = diff.compare(a, candidate)
+    r = check(a, candidate)
     assert r["verdict"] == "PROMOTE_CHECKPOINT"
     assert r["min_net_gain"] == 0 and r["max_split_regressions"] is None
     assert (
@@ -141,21 +157,21 @@ def test_split_policy(pair: Pair, tmp_path: Path, split: str) -> None:
     result = r["splits"][split]
     assert result["p"] == "1/32" and result["tasks_worse"] == 1
     assert (result["gain"], result["regression"], result["net_gain"]) == (10, 1, 9)
-    assert diff.compare(a, candidate, min_net_gain=9)["verdict"] == "PROMOTE_CHECKPOINT"
-    strict = diff.compare(a, candidate, min_net_gain=10)
+    assert check(a, candidate, min_net_gain=9)["verdict"] == "PROMOTE_CHECKPOINT"
+    strict = check(a, candidate, min_net_gain=10)
     assert strict["verdict"] == "HOLD" and strict["findings"] == [
         f"{split}: below minimum net gain"
     ]
-    capped = diff.compare(a, candidate, max_split_regressions=0)
+    capped = check(a, candidate, max_split_regressions=0)
     assert capped["verdict"] == "HOLD" and capped["findings"] == [
         f"{split}: too many regressing tasks"
     ]
     assert "losing-task limit: 0." in diff.markdown(capped)
-    assert diff.compare(a, candidate, max_split_regressions=1)["verdict"] == "PROMOTE_CHECKPOINT"
+    assert check(a, candidate, max_split_regressions=1)["verdict"] == "PROMOTE_CHECKPOINT"
     candidate = changed(pair, tmp_path / "loss2", split, [2] * 6 + [-1, -1])
-    assert diff.compare(a, candidate, max_split_regressions=1)["verdict"] == "HOLD"
-    assert diff.compare(a, candidate, max_split_regressions=2)["verdict"] == "PROMOTE_CHECKPOINT"
-    loss = diff.compare(a, changed(pair, tmp_path / "negative", split, [-1]))
+    assert check(a, candidate, max_split_regressions=1)["verdict"] == "HOLD"
+    assert check(a, candidate, max_split_regressions=2)["verdict"] == "PROMOTE_CHECKPOINT"
+    loss = check(a, changed(pair, tmp_path / "negative", split, [-1]))
     assert loss["verdict"] == "HOLD" and f"{split}: below minimum net gain" in loss["findings"]
 
 
@@ -174,7 +190,7 @@ def test_headroom(pair: Pair, tmp_path: Path, split: str, passes: int, ok: bool)
     for row in obj["grades"]:
         if row["task_id"] in tasks:
             row["passed"] = row["sample"] * len(tasks) + tasks.index(row["task_id"]) < passes
-    report = diff.compare(dump(tmp_path / "base", obj), b)
+    report = check(signed(tmp_path / "base", obj), b)
     assert report["splits"][split]["base_pass"] == passes
     assert report["verdict"] == ("PROMOTE_CHECKPOINT" if ok else "HOLD")
     assert report["findings"] == ([] if ok else [f"{split}: base headroom outside 5% to 60%"])
@@ -199,14 +215,14 @@ def test_pointer_and_blank(pair: Pair, tmp_path: Path) -> None:
     replies = obj["single_shot_replies"][task]
     replies[0].update(content=patch, reasoning_content="Each token: decode ~1 first, then ~0.")
     obj["grades"].reverse()
-    candidate = dump(tmp_path / "candidate", obj)
-    report = diff.compare(a, candidate)
+    candidate = signed(tmp_path / "candidate", obj)
+    report = check(a, candidate)
     assert report["verdict"] == "PROMOTE_CHECKPOINT"
     assert "token.replace" not in diff.markdown(report) + g.canonical(report)
     replies[22]["content"] = ""
-    assert diff.compare(a, dump(candidate, obj))["verdict"] == "PROMOTE_CHECKPOINT"
+    assert check(a, signed(candidate, obj))["verdict"] == "PROMOTE_CHECKPOINT"
     replies[21]["content"] = ""
-    assert diff.compare(a, dump(candidate, obj))["verdict"] == "REFUSED"
+    assert check(a, signed(candidate, obj))["verdict"] == "REFUSED"
 
 
 @pytest.mark.parametrize("field", ["content", "reasoning_content"])
@@ -216,14 +232,14 @@ def test_reply_credential(pair: Pair, tmp_path: Path, field: str, index: int) ->
     obj = json.loads(b.read_text())
     replies = next(iter(obj["single_shot_replies"].values()))
     replies[index][field] = "Authorization: Bearer " + "X" * 40
-    report = diff.compare(a, dump(tmp_path / "candidate", obj))
+    report = check(a, signed(tmp_path / "candidate", obj))
     assert report["verdict"] == "REFUSED" and report["findings"] == ["candidate: credential"]
 
 
 @pytest.mark.parametrize("split", [h.REPO, h.HARNESS])
 def test_cap_counts_tasks(pair: Pair, tmp_path: Path, split: str) -> None:
     candidate = changed(pair, tmp_path / "candidate", split, [5] * 6 + [-3])
-    report = diff.compare(pair[0], candidate, max_split_regressions=1, min_net_gain=2)
+    report = check(pair[0], candidate, max_split_regressions=1, min_net_gain=2)
     result = report["splits"][split]
     assert (result["regression"], result["tasks_worse"]) == (3, 1)
     assert report["verdict"] == "PROMOTE_CHECKPOINT"
@@ -242,7 +258,7 @@ def test_receipts(pair: Pair, tmp_path: Path) -> None:
     obj = json.loads(b.read_text())
     for row in obj["grades"]:
         row["receipt_id"] = g.digest("shared")
-    r = diff.compare(a, dump(tmp_path / "candidate", obj))
+    r = check(a, signed(tmp_path / "candidate", obj))
     assert r["distinct_receipt_ids"] == 1 and r["missing_receipt_ids"] == 768
     assert "1 distinct, 768 missing" in diff.markdown(r)
 
@@ -252,7 +268,7 @@ def test_equal_totals_different_samples(pair: Pair, tmp_path: Path) -> None:
     obj = json.loads(b.read_text())
     for row in obj["grades"]:
         row["passed"] = row["sample"] >= 21
-    r = diff.compare(a, dump(tmp_path / "swap", obj))
+    r = check(a, signed(tmp_path / "swap", obj))
     assert r["verdict"] == "HOLD"
     s = r["splits"][h.REPO]
     assert s["p"] == s["minimum_p"] == "1"
@@ -375,9 +391,139 @@ def test_refusals(pair: Pair, tmp_path: Path, fault: str) -> None:
             replies[repo_task] = replies.pop(key)
         case _:
             raise AssertionError
-    result = diff.compare(a, dump(tmp_path / "bad", obj), manifest=m)
-    assert result["verdict"] == "REFUSED" and "splits" not in result
-    assert "XXXXX" not in g.canonical(result)
+    # A valid signature never excuses an integrity fault, and neither does a missing pin.
+    bad = signed(tmp_path / "bad", obj)
+    for result in (check(a, bad, manifest=m), diff.compare(a, bad, manifest=m)):
+        assert result["verdict"] == "REFUSED" and "splits" not in result
+        assert diff.BAD_SIGNATURE not in g.canonical(result)
+        assert "XXXXX" not in g.canonical(result)
+
+
+def test_unverified_provenance_is_held(pair: Pair, tmp_path: Path) -> None:
+    a, b, m = pair
+    bare = unsigned(tmp_path / "a", a), unsigned(tmp_path / "b", b)
+    # Signatures that nobody pinned a key for are no better than none.
+    for base, candidate in (bare, (a, b)):
+        report = diff.compare(base, candidate, manifest=m)
+        assert report["verdict"] == "HOLD"
+        assert report["findings"] == ["unverified_eval_provenance"]
+        assert report["eval_provenance"] == dict(verified=False, trusted_eval_keys=[], signed_by={})
+        assert all(s["p"] == "1/4096" for s in report["splits"].values())
+        for text in (g.canonical(report), diff.markdown(report)):
+            assert "unverified_eval_provenance" in text
+            assert "PROMOTE_CHECKPOINT requires" in text and "--trusted-eval-key" in text
+        assert "NOT verified" in diff.markdown(report)
+    held = diff.compare(*bare, min_net_gain=133)
+    assert held["verdict"] == "HOLD" and len(held["findings"]) == 3
+
+
+def test_pinned_signers(pair: Pair, tmp_path: Path) -> None:
+    a, b, _ = pair
+    other = signed(tmp_path / "other", json.loads(b.read_text()), OTHER)
+    keys = [OTHER.public_key_hex.upper(), SIGNER.public_key_hex, SIGNER.public_key_hex]
+    report = diff.compare(a, other, trusted_eval_keys=keys)
+    assert report["verdict"] == "PROMOTE_CHECKPOINT"
+    assert report["eval_provenance"] == dict(
+        verified=True,
+        trusted_eval_keys=sorted([SIGNER.public_key_hex, OTHER.public_key_hex]),
+        signed_by=dict(base=SIGNER.public_key_hex, candidate=OTHER.public_key_hex),
+    )
+    assert "provenance: verified." in diff.markdown(report)
+
+
+@pytest.mark.parametrize("role", ["base", "candidate"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "null",
+        "uppercase",
+        "short",
+        "forged",
+        "wrong key",
+        "no domain",
+        "grade",
+        "checkpoint",
+        "seed",
+        "ablation",
+        "pin",
+        "reply",
+    ],
+)
+def test_bad_signature(pair: Pair, tmp_path: Path, role: str, fault: str) -> None:
+    paths = dict(base=pair[0], candidate=pair[1])
+    obj = json.loads(paths[role].read_text())
+    signature: str = obj["signature_hex"]
+
+    def flip(text: str) -> str:
+        return ("0" if text[0] != "0" else "1") + text[1:]
+
+    match fault:
+        case "missing":
+            del obj["signature_hex"]
+        case "null":
+            obj["signature_hex"] = None
+        case "uppercase":
+            assert signature.upper() != signature
+            obj["signature_hex"] = signature.upper()
+        case "short":
+            obj["signature_hex"] = signature[:-2]
+        case "forged":
+            obj["signature_hex"] = flip(signature)
+        case "wrong key":
+            obj["signature_hex"] = OTHER.sign(diff.signing_bytes(obj)).hex()
+        case "no domain":
+            del obj["signature_hex"]
+            obj["signature_hex"] = SIGNER.sign(canonical_json_bytes(obj)).hex()
+        case "grade":
+            obj["grades"][0]["passed"] = not obj["grades"][0]["passed"]
+        case "checkpoint":
+            obj["checkpoint_sha256"] = flip(obj["checkpoint_sha256"])
+        case "seed":
+            obj["eval_seed"] += 1
+        case "ablation":
+            obj["grades"][0]["manifest_sha256"] = flip(obj["grades"][0]["manifest_sha256"])
+        case "pin":
+            obj["heldout_manifest_sha256"] = flip(obj["heldout_manifest_sha256"])
+        case "reply":
+            next(iter(obj["single_shot_replies"].values()))[0]["content"] += "x"
+        case _:
+            raise AssertionError
+    paths[role] = dump(tmp_path / "bad", obj)
+    report = check(paths["base"], paths["candidate"])
+    assert report["verdict"] == "REFUSED" and "splits" not in report
+    assert report["findings"] == [f"{role}: unsigned_or_forged_eval_signature"]
+    assert report["eval_provenance"]["verified"] is False
+    # A missing counterpart must not soften the refusal.
+    paths["candidate" if role == "base" else "base"] = tmp_path / "absent"
+    assert check(paths["base"], paths["candidate"])["verdict"] == "REFUSED"
+
+
+def test_malformed_trusted_keys(pair: Pair) -> None:
+    key = SIGNER.public_key_hex
+    for keys in (key, [], [key[:-1]], [key + "\n"], ["g" * 64], [key, ""]):
+        with pytest.raises(ValueError, match=r"^invalid trusted evaluation keys$"):
+            diff.compare(*pair[:2], trusted_eval_keys=keys)
+
+
+def test_cli_trusted_keys(pair: Pair, tmp_path: Path) -> None:
+    a, b, _ = pair
+    key = SIGNER.public_key_hex
+    args = ["--base-eval", a, "--candidate-eval", b, "--out-dir"]
+    held = cli(*args, tmp_path / "held")
+    assert (held.returncode, held.stdout) == (2, "HOLD\n")
+    assert "unverified_eval_provenance" in (tmp_path / "held/diff.md").read_text()
+    other = ["--trusted-eval-key", OTHER.public_key_hex]
+    wrong = cli(*args, tmp_path / "wrong", *other)
+    assert (wrong.returncode, wrong.stdout) == (1, "REFUSED\n")
+    both = cli(*args, tmp_path / "both", *other, "--trusted-eval-key", key.upper())
+    assert (both.returncode, both.stdout) == (0, "PROMOTE_CHECKPOINT\n")
+    for bad in ("PRIVATE", "", key + "0", "-PRIVATE"):
+        result = cli(*args, tmp_path / "bad", "--trusted-eval-key", key, "--trusted-eval-key", bad)
+        assert result.returncode == 4 and result.stdout == ""
+        for leak in ("PRIVATE", key, str(tmp_path), str(a), "Traceback"):
+            assert leak not in result.stderr
+        assert not (tmp_path / "bad").exists()
 
 
 @pytest.mark.parametrize("fault", ["lock", "split", "contract"])
@@ -515,11 +661,12 @@ def test_cli(pair: Pair, tmp_path: Path) -> None:
     assert invalid.returncode == 4 and "PRIVATE" not in invalid.stderr
     a, b, m = pair
     out = tmp_path / "report"
-    args = ["--base-eval", a, "--candidate-eval", b, "--manifest", m, "--out-dir", out]
+    pin = ["--trusted-eval-key", SIGNER.public_key_hex]
+    args = ["--base-eval", a, "--candidate-eval", b, "--manifest", m, *pin, "--out-dir", out]
     ok = cli(*args)
     assert ok.returncode == 0 and ok.stdout == "PROMOTE_CHECKPOINT\n"
     original = (out / "diff.json").read_bytes()
-    assert json.loads(original) == diff.compare(a, b, manifest=m)
+    assert json.loads(original) == check(a, b, manifest=m)
     original_md = (out / "diff.md").read_bytes()
     assert cli(*args).returncode == 4 and (out / "diff.json").read_bytes() == original
     assert (out / "diff.md").read_bytes() == original_md

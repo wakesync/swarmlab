@@ -33,6 +33,12 @@ def main() -> int:
     parser.add_argument("--candidate-eval", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, help="Optional original heldout_manifest.json")
     parser.add_argument(
+        "--trusted-eval-key",
+        action="append",
+        metavar="HEX",
+        help="Pinned Ed25519 public key (64 hex, repeatable). Required to promote",
+    )
+    parser.add_argument(
         "--min-net-gain",
         type=int,
         default=0,
@@ -57,6 +63,7 @@ def main() -> int:
             manifest=args.manifest,
             min_net_gain=args.min_net_gain,
             max_split_regressions=args.max_split_regressions,
+            trusted_eval_keys=args.trusted_eval_key,
         )
         diff.publish(report, args.out_dir)
     except diff.UnsafeParent:
