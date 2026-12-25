@@ -21,9 +21,9 @@ CPU and isolation conditions. Both arms use identical rlib flags and 64-byte
 function and loop alignment (tested with `rustc` 1.98.0 with LLVM). The adapter
 probes both alignment flags before compiling submissions. A given seed fixes inputs,
 order and correctness, but not wall time. Each ABBA row sums 28 individual
-call durations per arm, excluding output checks and deallocation. The batch
-uses a fixed odd stride between seeds to vary the first input word across
-calls. Both arms see the same batch. Improvement requires at least five
+call durations per arm, excluding output checks and deallocation. Each half-row
+uses a fresh batch from a domain-separated SipHash-2-4 stream. The driver
+rejects repeated first words across batches. Both arms share each batch. Improvement requires at least five
 rows, median paired speedup >= 1.15 and lower quartile > 1.05. Short smoke
 runs never confer improvement. The tree mixers are noncryptographic toys.
 

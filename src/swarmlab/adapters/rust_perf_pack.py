@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 
 _PACK = Path(__file__).resolve().parents[3] / "problems" / "rust-perf-pack-v1"
-_LOCK = "9619f0554b11052c6f039bb2f12eb58c87672c26bbf7f4eedca18b9af9d67ab5"
+_LOCK = "2beec431a14081f9ae9377d29005eba6d4c9f006c61a7acdda3d7c10da74a3fb"
 _LIMIT = 32768
 CALIBRATION_SEED = 0x76BE1234
 Split = Literal["train", "held_out"]

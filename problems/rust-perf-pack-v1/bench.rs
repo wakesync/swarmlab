@@ -29,16 +29,17 @@ fn stream(seed: u32, domain: &str, rep: usize, half: usize, item: usize, retry: 
     h.finish() as u32
 }
 
-fn measure(kernel: Kernel, inputs: &[Vec<u32>]) -> (u128, Vec<Vec<u32>>) {
+fn measure(kernel: Kernel, inputs: &[Vec<u32>], expected: &[Vec<u32>]) -> Option<u128> {
     let mut elapsed = 0;
-    let mut outputs = Vec::with_capacity(inputs.len());
-    for a in inputs {
+    for (a, answer) in inputs.iter().zip(expected) {
         let start = Instant::now();
         let output = black_box(black_box(kernel)(black_box(a)));
         elapsed += start.elapsed().as_nanos();
-        outputs.push(output);
+        if output.as_slice() != answer.as_slice() {
+            return None;
+        }
     }
-    (elapsed, outputs)
+    Some(elapsed)
 }
 
 fn main() {
@@ -286,12 +287,15 @@ fn main() {
                     words(state, 3072 + i)
                 })
                 .collect();
-            let (t1, left) = measure(first, &inputs);
-            let (t2, right) = measure(second, &inputs);
-            if left != right {
+            let expected: Vec<Vec<u32>> = inputs.iter().map(|a| baseline::solve(a)).collect();
+            let Some(t1) = measure(first, &inputs, &expected) else {
                 println!("workload");
                 return;
-            }
+            };
+            let Some(t2) = measure(second, &inputs, &expected) else {
+                println!("workload");
+                return;
+            };
             times.extend([t1, t2]);
         }
     }
