@@ -1102,3 +1102,55 @@ def test_keys_paths(tmp_path: Path) -> None:
     link = tmp_path / "link"
     link.symlink_to(path)
     assert verify(link).codes == [p.MISMATCH]
+
+
+@pytest.mark.parametrize("location", ["report", "value", "key"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk\u200b-ant-1234567890abcdef",
+        "ghp\u200b_1234567890123456",
+        "pass\u200bword=hunter2secret",
+        "\uff50assword=hunter2secret",
+        "Bearer\u200b abcdef1234567890",
+        "-----BEGIN PRI\u200bVATE KEY-----",
+    ],
+)
+def test_unicode_credentials(tmp_path: Path, location: str, text: str) -> None:
+    obj = fixture()
+    if location == "report":
+        obj["report"] = f"{text} [c]"
+    elif location == "value":
+        obj["audit"]["prompts"] = [text]
+    else:
+        obj["corpus"]["registry"][text] = "title"
+    result = checked(tmp_path, obj)
+    assert result.verdict == "REFUSED" and "SENSITIVE_CONTENT" in result.codes
+
+
+@pytest.mark.parametrize("key", ["\uff50assword", "pass\u200bword"])
+def test_unicode_credential_field(tmp_path: Path, key: str) -> None:
+    obj = fixture()
+    obj["corpus"]["registry"][key] = "hunter2"
+    result = checked(tmp_path, obj)
+    assert result.verdict == "REFUSED" and "SENSITIVE_CONTENT" in result.codes
+
+
+def test_single_witness_pin(tmp_path: Path) -> None:
+    path = tmp_path / "out"
+    build(path, fixture(True))
+    result = p.verify_srps_bundle(
+        path,
+        trusted_publisher_keys=[PUB.public_key_hex],
+        trusted_witness_keys=WITNESS_KEY.public_key_hex,
+    )
+    assert result.verdict == "VALID"
+
+
+def test_hyphenated_disclosure(tmp_path: Path) -> None:
+    obj = fixture(True)
+    obj["audit"]["checks"]["p-value"] = dict(
+        version="1", inputs=[D], result="fail", affected_claims=["c"]
+    )
+    obj["graph"]["claims"]["c"]["disclosures"] = ["p-value"]
+    assert checked(tmp_path, obj).verdict == "VALID"

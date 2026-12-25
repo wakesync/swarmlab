@@ -46,7 +46,7 @@ from .models import (
     hostile_set_digest,
     verify_receipt_signature,
 )
-from .secret_guard import detect_in_object, normalize_for_detection
+from .secret_guard import detect_credential, detect_in_object, normalize_for_detection
 
 ID_DOMAIN = b"swarmlab:srps-publication-id:v0.1\0"
 SIGN_DOMAIN = b"swarmlab:srps-publication:v0.1\0"
@@ -699,7 +699,9 @@ def _audit(
                 codes.add(UNSUPPORTED)
             for cid in check.affected_claims:
                 claim = b.graph.claims.get(cid)
-                if not claim or kind not in {d.casefold() for d in claim.disclosures}:
+                if not claim or kind not in {
+                    d.casefold().replace("-", "_") for d in claim.disclosures
+                }:
                     codes.add(UNSUPPORTED)
         elif check.result == "fail":
             codes.add("PHANTOM_CITATION" if kind == "citations" else UNSUPPORTED)
@@ -873,11 +875,34 @@ def _email(text: str) -> bool:
     return False
 
 
+def _visible_object(value: object, depth: int = 0) -> object:
+    if depth > 64:
+        raise ValueError("Bundle exceeds scan depth")
+    if isinstance(value, str):
+        return _visible(value)
+    if isinstance(value, list):
+        return [_visible_object(item, depth + 1) for item in cast(list[object], value)]
+    if isinstance(value, dict):
+        items = [
+            (_visible(str(key)), _visible_object(child, depth + 1))
+            for key, child in cast(dict[object, object], value).items()
+        ]
+        normalized = dict(items)
+        # Never let a normalized key collision hide an earlier value.
+        if len(normalized) != len(items):
+            return [{key: child} for key, child in items]
+        return normalized
+    return value
+
+
 def _sensitive(b: Bundle) -> bool:
     data = b.model_dump(mode="json")
-    if detect_in_object(data):
+    if detect_in_object(data) or detect_in_object(_visible_object(data)):
         return True
-    if any(_email(text) or _PATH.search(_URL.sub(" ", text)) for text in _views(data)):
+    if any(
+        detect_credential(text) or _email(text) or _PATH.search(_URL.sub(" ", text))
+        for text in _views(data)
+    ):
         return True
     # There is no consent trust root in v0.1, so self-asserted consent never helps.
     # Quotes are checked against their source, so they are read there with their context.
@@ -1162,7 +1187,8 @@ def _verify(
         )
     )
     digests = {name: _sha(data) for name, data in files.items() if name != ROOTS["audit"]}
-    valid = _receipts(b, witnesses, codes)
+    pins = [witnesses] if isinstance(witnesses, str) else witnesses
+    valid = _receipts(b, pins, codes)
     _ledger(b, codes)
     _audit(b, valid, digests, codes)
     _claims(b, valid, quorum_audit, codes)
