@@ -63,7 +63,7 @@ def fixture(
                 status="done",
                 returncode=0,
                 router_before=dict(requests=4, equiv_cost_usd=9),
-                router_after=dict(requests=9, equiv_cost_usd=13),
+                router_after=dict(requests=9, equiv_cost_usd=9.25),
             )
             put(folder / "meta.json", meta)
             summary: Row = dict(episodes_finished=2, promoted=1, best={"p": score}, cost_usd=0.3)
@@ -122,8 +122,8 @@ def fixture(
                     improvement_s=10 - score,
                     speedup_x=round(10 / score, 4),
                     router_requests=5,
-                    router_equiv_usd=4,
-                    delta_s_per_equiv_usd=(10 - score) / 4,
+                    router_equiv_usd=0.25,
+                    delta_s_per_equiv_usd=(10 - score) / 0.25,
                     niche_count=1,
                     board_posts=0,
                     board_reads=0,
@@ -723,6 +723,43 @@ def _save(path: Path, rows: list[Row]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
+@pytest.mark.parametrize("cost", [0, 1e-9, 1e-7])
+@pytest.mark.parametrize("all_arms", [False, True])
+def test_unmetered_spend_quarantines_wins(tmp_path: Path, cost: float, all_arms: bool) -> None:
+    roots = fixture(tmp_path, 6)
+    arms = ARMS if all_arms else ARMS[2:]
+    for root in roots:
+        for arm in arms:
+            folder = root / arm
+            meta = get(folder / "meta.json")
+            del meta["router_before"], meta["router_after"]
+            put(folder / "meta.json", meta)
+            rows = _events(folder / "ledger.jsonl")
+            status = get(folder / "status.json")
+            for row, leg in zip(rows, status["summary"]["legs"], strict=True):
+                row["payload"]["spent_usd"] = leg["spent_usd"] = cost
+            _save(folder / "ledger.jsonl", rows)
+            status["summary"]["cost_usd"] = 2 * cost
+            status["budget"].update(spent_usd=2 * cost, remaining_usd=1 - 2 * cost)
+            put(folder / "status.json", status)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    for block in result["blocks"]:
+        for name, arm_result in zip(ARMS, block, strict=True):
+            assert ("unmetered_spend" in arm_result["flags"]) == (name in arms)
+
+
+def test_router_spend_mismatch_on_one_control(tmp_path: Path) -> None:
+    roots = fixture(tmp_path, 6)
+    path = roots[0] / ARMS[0] / "meta.json"
+    meta = get(path)
+    meta["router_after"]["equiv_cost_usd"] = 13
+    put(path, meta)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "router_spend_mismatch" in result["blocks"][0][0]["flags"]
+
+
 def test_primary_endpoint_and_final_gain_both_required(tmp_path: Path) -> None:
     blocks = fixture(tmp_path, 6, (7, 7, 7))
     assert check(blocks[:5])["verdict"] == "INCONCLUSIVE"
@@ -929,9 +966,9 @@ def test_descriptive_differences_and_partial_claims(tmp_path: Path) -> None:
     result = check(roots)
     assert result["verdict"] == "INCONCLUSIVE"
     c = result["blocks"][0][2]
-    assert (c["speedup_x"], c["delta_s"], c["delta_s_per_equiv_usd"]) == ("2", "5", "5/4")
+    assert (c["speedup_x"], c["delta_s"], c["delta_s_per_equiv_usd"]) == ("2", "5", "20")
     assert c["against"][ARMS[0]]["speedup_x"] == "8/5"
-    assert c["against"][ARMS[1]]["delta_s_per_equiv_usd"] == "1/2"
+    assert c["against"][ARMS[1]]["delta_s_per_equiv_usd"] == "8"
     emit(tmp_path / "out", result)
     assert "mean best gain 3" in (tmp_path / "out/audit.md").read_text()
     (roots[0] / ARMS[1] / "ledger.jsonl").unlink()
@@ -941,6 +978,7 @@ def test_descriptive_differences_and_partial_claims(tmp_path: Path) -> None:
     (roots[0] / "report.json").unlink()
     path = roots[0] / ARMS[2] / "meta.json"
     m = get(path)
+    # A zero router denominator does not invalidate metered leg costs.
     m["router_after"] = m["router_before"]
     put(path, m)
     c = check(roots)["blocks"][0][2]
@@ -1394,13 +1432,13 @@ def test_directional_descriptions_and_markdown(tmp_path: Path) -> None:
     roots = fixture(tmp_path, scores=(12, 13, 15))
     path = roots[0] / ARMS[2] / "meta.json"
     m = get(path)
-    m["router_after"]["equiv_cost_usd"] = 15
+    m["router_after"]["equiv_cost_usd"] = 9.5
     put(path, m)
     result = audit(roots, direction="maximize")
     assert result["conditions"]["evidence_floor"] == "not recorded"
     c = result["blocks"][0][2]
     assert c["delta_s"] == "5" and c["speedup_x"] == "3/2"
-    assert c["against"][ARMS[0]]["delta_s_per_equiv_usd"] == "1/2"
+    assert c["against"][ARMS[0]]["delta_s_per_equiv_usd"] == "6"
     emit(tmp_path / "out", result)
     assert "1 wins, 0 losses" in (tmp_path / "out/audit.md").read_text()
     roots = fixture(tmp_path / "failure", failure="infra_error")
@@ -1520,7 +1558,7 @@ def test_cost_nudge_cannot_break_sixth_tie(tmp_path: Path) -> None:
     report["verdict"] = "TIE"
     claim = report["arms"][2]
     claim.update(
-        best_verified_s=7, improvement_s=3, speedup_x=round(10 / 7, 4), delta_s_per_equiv_usd=0.75
+        best_verified_s=7, improvement_s=3, speedup_x=round(10 / 7, 4), delta_s_per_equiv_usd=12
     )
     claim["curve"][1].update(metric=7, best_so_far=7)
     put(folder.parent / "report.json", report)

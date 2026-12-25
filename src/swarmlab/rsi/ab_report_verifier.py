@@ -585,6 +585,9 @@ def _compute(
             flags.add("witness_contention")
         cost = _number(leg["spent_usd"])
         _require(0 <= cost <= config.get("per_run_budget_usd", cost) + COST_EPS)
+        # Free and nominal pooled charges cannot locate a score on the cost axis.
+        if cost <= COST_EPS and (score is not None or reason in ("verified", "submitted")):
+            flags.add("unmetered_spend")
         if incumbent is not None:
             width = cost if cap is None else min(cost, max(Fraction(), cap - spend))
             area += width * incumbent
@@ -1047,6 +1050,9 @@ def _block(
         baseline = config.get("baseline_metric")
         best = result["best_verified_s"]
         usd = aux.get("router_equiv_usd")
+        # Allow shared traffic up to the arm's own spend, but quarantine larger gaps.
+        if usd is not None and usd > max(2 * result["spend_usd"], COST_EPS):
+            local.add("router_spend_mismatch")
         desc = _differences(baseline, best, usd, up)
         if report is not None:
             context["file"] = "report.json"
