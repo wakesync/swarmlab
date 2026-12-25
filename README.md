@@ -1,12 +1,18 @@
 # SwarmLab
 
-**How much can agents learn with fixed model weights?**
+**SwarmLab is an open-source autonomous research engine.**
 
-SwarmLab is an open-source research harness for testing how the system around a model changes what it can do. Agents propose solutions in isolated environments. An independent verifier checks their work against fixed tests and records the results for replay.
+Coordinated AI agents investigate questions, test competing hypotheses and build on verified results. The swarm can also study its own methods: if one team finds a better way to run an experiment, can another team use it on a different problem?
 
 [Quickstart](#quickstart) | [Use Cases & Arenas](#use-cases--arenas) | [Hardness & Defenses](#what-an-agent-tries-and-what-stops-it) | [Status](#status) | [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY_MODEL.md) | [Trajectory Flywheel](docs/TRAJECTORY_FLYWHEEL.md) | [Contributing](CONTRIBUTING.md)
 
-## Research goal
+## How research works
+
+Start with a question and a way to check the answer. For example, can we make a program faster without changing its output? Agents try different approaches in isolation. An independent verifier checks correctness and measures performance against a fixed baseline. Other agents can inspect the evidence, build on a faster version or see why an attempted shortcut failed.
+
+The longer-term goal is to improve the engine itself. We want to test changes to how agents conduct research, then carry the ones that hold up into future investigations.
+
+## Flagship research program: intelligence beyond model weights
 
 If one agent spends an hour on a dead end, can the next one solve a *new* problem faster? We want to measure that effect across tasks without changing a single model weight.
 
@@ -17,7 +23,7 @@ If one agent spends an hour on a dead end, can the next one solve a *new* proble
 
 Our experimental standard is to pin the model version, match task assignments and budgets, and vary one mechanism at a time. For example, compare agents starting fresh with agents given notes from prior runs. Score both groups on unseen tasks, report repeat-task gains separately, and count the time and cost of creating the notes. Publish regressions and null results alongside improvements.
 
-These are research questions, not claims of demonstrated gains. Training on exported trajectories is a separate experiment from measuring what improves with fixed weights.
+These are open questions. Holding weights fixed lets us isolate gains from the system around the model. In a separate line of research, we can use [recorded attempts](docs/TRAJECTORY_FLYWHEEL.md) for reinforcement learning and distillation, then test whether the trained models improve on unseen tasks.
 
 ## How the harness works
 
@@ -28,9 +34,7 @@ These are research questions, not claims of demonstrated gains. Training on expo
 
 > **Development status.** SwarmLab is under active development and has not undergone a third-party security audit. The core contracts, Witness replay, anti-vacuity gates, multi-model arena, RLVR/GRPO pilot pipeline, cluster coordinator/inference gateway, and static frontier explorer are implemented and tested on `main`. Native `dmarzzz/OpenSwarm` Firecracker alignment, tick-by-tick R2 DVR replay, and v2 arenas are in active buildout. See [Status](#status) for an exact component-by-component breakdown.
 
-## What is SwarmLab?
-
-SwarmLab is an open-source product and verification harness for running many autonomous agents against hard, mechanically checked environments and turning every run into auditable evidence and training data.
+## What the harness provides
 
 Instead of grading agent runs with another LLM or trusting self-reported benchmark screenshots, SwarmLab separates **proposal** (any model, CLI coding agent, or external contributor) from **verification** (a frozen oracle running inside an independent Witness over a pinned base commit) and **attribution** (an append-only content-addressed ledger that replays receipts deterministically).
 
