@@ -1975,6 +1975,7 @@ class BillingLLM:
 
     mode: str = "ok"
     usage: dict[str, Any] = field(default_factory=dict[str, Any])
+    headers: dict[str, str] = field(default_factory=dict[str, str])
     requests: int = 0
     httpd: ThreadingHTTPServer | None = None
 
@@ -2009,6 +2010,8 @@ class BillingLLM:
                         }
                     ).encode()
                 self.send_response(200)
+                for name, value in owner.headers.items():
+                    self.send_header(name, value)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -2152,6 +2155,12 @@ _POOLED = {"prompt_tokens": 100_000, "completion_tokens": 5_000}
     ("usage", "expected"),
     [
         ({**_POOLED, "cost": 1e-9}, (0.11, "pricing")),
+        # Summed, rounded and boundary placeholders are still nominal.
+        ({**_POOLED, "cost": 2e-9}, (0.11, "pricing")),
+        ({**_POOLED, "cost": 1e-8}, (0.11, "pricing")),
+        ({**_POOLED, "cost": 1e-7}, (0.11, "pricing")),
+        ({**_POOLED, "cost": 2e-7}, (2e-7, "provider")),
+        ({**_POOLED, "cost": 1e-5}, (1e-5, "provider")),
         ({**_POOLED, "cost": 0.0}, (0.11, "pricing")),
         (_POOLED, (0.11, "pricing")),
         ({**_POOLED, "cost": 0.42}, (0.42, "provider")),
@@ -2182,6 +2191,82 @@ def test_nominal_cost_uses_served_model_price(reply: dict[str, Any], usd: float)
     usage = {**_POOLED, "cost": 1e-9}
     assert _settle("tier:frontier", usage, **reply) == (usd, "pricing")
     assert _settle("tier:frontier", {**usage, "cost": 0.42}, **reply) == (0.42, "provider")
+
+
+@pytest.mark.parametrize("cost", [-1.0, float("nan"), float("inf"), True, False])
+@pytest.mark.parametrize(
+    ("tokens", "source"),
+    [
+        ({"prompt_tokens": 10, "completion_tokens": 5}, "pricing"),
+        ({}, "held"),
+        ({"prompt_tokens": 10}, "held"),
+        ({"completion_tokens": 5}, "held"),
+    ],
+)
+def test_invalid_provider_cost_never_reaches_settle(
+    cost: float, tokens: dict[str, int], source: str
+) -> None:
+    server = BillingLLM(usage={**tokens, "cost": cost}).start()
+    meter = BudgetMeter(1.0)
+    try:
+        client = OpenAICompatibleLLMClient(server.url, "m", pricing=ModelPricing(1.0, 2.0))
+        messages = [{"role": "user", "content": "x"}]
+        reserved = client.estimate_max_cost(messages)
+        with patch.object(meter, "settle", wraps=meter.settle) as settle:
+            usage = client.complete(messages, budget=meter).usage
+    finally:
+        server.stop()
+    assert usage.cost_source == source
+    if source == "pricing":
+        settle.assert_called_once_with(reserved, usage.cost_usd)
+        assert _close(meter.spent_usd, 0.00002) and meter.held_calls == 0
+    else:
+        settle.assert_not_called()
+        assert _close(meter.spent_usd, reserved) and meter.held_calls == 1
+    assert meter.reserved_usd == 0.0 and meter.overrun_usd == 0.0
+
+
+@pytest.mark.parametrize("header", ["x-swarmlab-served-model", "X-SwarmLab-Provider-Model"])
+@pytest.mark.parametrize(("served", "usd"), [("claude-opus-5-6", 0.5), ("gpt-6.3-astra", 1.0)])
+def test_nominal_cost_uses_served_model_header(header: str, served: str, usd: float) -> None:
+    client = OpenAICompatibleLLMClient(
+        "http://127.0.0.1:1/v1", "tier:frontier", pricing=ModelPricing(1.0, 2.0)
+    )
+    body: dict[str, object] = {
+        "model": "tier:frontier",
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {**_POOLED, "cost": 1e-9},
+    }
+    usage = client._parse_completion(body, 1, 0.5, [(header, served)]).usage
+    assert _close(usage.cost_usd, usd) and usage.cost_source == "pricing"
+
+
+def test_served_model_overrun_blocks_child_and_parent_budgets() -> None:
+    server = BillingLLM(
+        usage={"prompt_tokens": 10, "completion_tokens": 50_000, "cost": 1e-9},
+        headers={"x-swarmlab-served-model": "gpt-6.3-astra"},
+    ).start()
+    # Caps far above the charge, so only the overrun can block later calls.
+    parent = BudgetMeter(100.0)
+    child = BudgetMeter(50.0, parent=parent)
+    sibling = BudgetMeter(50.0, parent=parent)
+    try:
+        client = OpenAICompatibleLLMClient(
+            server.url, "tier:frontier", pricing=ModelPricing(1.0, 2.0), max_tokens=50_000
+        )
+        messages = [{"role": "user", "content": "x"}]
+        reserved = client.estimate_max_cost(messages)
+        actual = client.complete(messages, budget=child).usage.cost_usd
+        assert _close(actual, 2.00008) and actual > reserved
+        for meter in (child, parent):
+            assert _close(meter.spent_usd, actual) and meter.reserved_usd == 0.0
+            assert _close(meter.overrun_usd, actual - reserved) and meter.exhausted
+        for meter in (child, parent, sibling):
+            with pytest.raises(BudgetExceededError):
+                client.complete(messages, budget=meter)
+        assert server.requests == 1
+    finally:
+        server.stop()
 
 
 def test_served_model_price_never_lowers_the_operator_ceiling() -> None:

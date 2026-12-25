@@ -1946,8 +1946,9 @@ class ModelPricing:
         ) / 1_000_000
 
 
-# Pooled routes report this placeholder instead of a real charge.
-NOMINAL_COST_USD = 1e-9
+# Pooled routes report about 1e-9 instead of a real charge. The bound also covers
+# summed or rounded placeholders and matches the A/B and AUPC report audits.
+NOMINAL_COST_USD = 1e-7
 
 # Equivalent USD per 1M tokens: prompt, completion, cache read, cache write.
 _ROUTER_RATES: dict[str, tuple[float, float, float, float]] = {
