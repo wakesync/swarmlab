@@ -648,6 +648,11 @@ def test_mention_that_fits_self_and_another_grader_is_incomplete(
         # Overlapping IDs in visible text: the first one counts, as before.
         (("alpha-graders", "graders-01"), "As alpha-graders-01 says.", (False, True)),
         (("grader-01", "lab-grader-01"), "As lab-\u200bgrader-01 says.", (True, False)),
+        # The first ID is visible and counts in every reading. The mark is only in the other one.
+        (("alpha-graders", "graders-01"), "alpha-graders-0\u200b1", (False, True)),
+        (("alpha-graders", "graders-01"), "alpha-graders-\u200b01", (False, True)),
+        (("alpha-graders", "graders-01"), "alpha-gra\u200bders-01", (False, True)),
+        (("alpha-graders", "graders-01-b"), "alpha-graders-01\u200bb", (False, True)),
     ],
 )
 @pytest.mark.parametrize("writer", [0, 1])
@@ -659,6 +664,39 @@ def test_overlapping_ids_with_a_clear_mention(
         expect(case.report(pins), "REFUSED", LEAK)
     else:
         expect(case.report(pins), "RECONCILED")
+
+
+def test_clear_mention_that_overlaps_keeps_the_signed_text(case: Case) -> None:
+    names, text = ("alpha-graders", "graders-01"), "alpha-graders-0\u200b1"
+    report = case.report(rename(case, names, (text, "")))
+    expect(report, "RECONCILED")
+    row = report["comparison"]["claims"][0]["grades"][0]
+    assert row["rationale"] == "alpha-graders-0[U+200B]1"
+    assert row["rationale_original_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    # It does not hide an unclear mention, and for the other writer it still refuses.
+    both = f"{text} alpha\u200bgraders-01"
+    expect(case.report(rename(case, names, (both, ""))), "INCOMPLETE", UNCLEAR)
+    expect(case.report(rename(case, names, ("", both))), "REFUSED", UNCLEAR, LEAK)
+
+
+@pytest.mark.parametrize("bridge", [False, True])
+def test_clear_self_mention_does_not_excuse_a_leak_after_it(case: Case, bridge: bool) -> None:
+    # The third ID overlaps both mentions, but it changes neither of them.
+    text = "grader-01-b-grader\u200b02"
+    pins = rename(case, ("grader-01-b", "grader02"), (text, ""))
+    if bridge:
+        third = draft("grader-03") | {"grader_id": "b-grader-02"}
+        case.add(seal(third, key="grader-03"))
+        pins.append(GraderPin("b-grader-02", MODELS["grader-03"][0], pin("grader-03").pubkey_hex))
+    expect(case.report(pins), "REFUSED", LEAK)
+
+
+def test_thousands_of_marks_are_read_side_by_side(case: Case) -> None:
+    # There are far too many readings to try them one by one.
+    names, text = ("aaaaaaa-a", "aaaaaaa-a-a"), "aaaaaaa" + "\u200ba" * 3996
+    assert 7990 < len(text) <= mod.MAX_TEXT
+    for texts in ((text, ""), ("", text)):
+        expect(case.report(rename(case, names, texts)), "INCOMPLETE", UNCLEAR)
 
 
 def test_ambiguous_mention_keeps_the_verdict_order(case: Case) -> None:

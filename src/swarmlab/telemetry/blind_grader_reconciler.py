@@ -53,7 +53,8 @@ What this cannot show:
   dashes and invisible characters do not hide an ID, but they can leave open whose it is: if
   ``grader01`` and ``grader-01-b`` both take part, ``grader01-b`` with an invisible character
   before ``01`` may name either. Written by one of these two, it is reported as ambiguous.
-  Written by a third grader, it is a leak. Such IDs alone are no finding.
+  Written by a third grader, it is a leak. Such IDs alone are no finding. An ID that counts
+  however the invisible characters are read is never ambiguous.
   Paraphrases, copied reasoning and look-alike letters are not found. Visible separators that
   leave fewer than 12 hex digits of a digest in a row may prevent its detection.
 - When a commitment was made. Collect the commitments before any grades are revealed and compare
@@ -76,12 +77,12 @@ import re
 import secrets
 import stat
 import unicodedata
-from bisect import bisect_left
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, NamedTuple, cast, get_args
@@ -586,88 +587,180 @@ class _Mention(NamedTuple):
 # space around an ID.
 _ID_START: Final = r"(?a)(?<![^\W_])"
 _ID_END: Final = r"(?![^\W_])"
-# An ID has at most 64 characters, with at most one mark between two of them.
-_MAX_MENTION: Final = 127
 
 
-def _surroundings(names: Sequence[str]) -> dict[str, list[tuple[str, str, str]]]:
-    """For each ID, the longer IDs that contain it between separators, with what is around it."""
-    return {
-        inner: [
-            (outer, outer[: at.start()], outer[at.start() + len(inner) :])
-            for outer in names
-            if outer != inner
-            for at in re.finditer(f"{_ID_START}(?={re.escape(inner)}{_ID_END})", outer)
+def _in_word(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+class _Step(NamedTuple):
+    in_word: bool
+    tail: str
+    names: tuple[str, ...]
+
+
+class _State(NamedTuple):
+    """Where a reading of the marks stands, and whom it has named since the last judgement."""
+
+    in_word: bool
+    tail: str
+    writer: bool
+    other: bool
+
+
+type _States = frozenset[_State]
+
+
+class _Roster:
+    """All known IDs, the longest first, with what every text of one reconciliation shares."""
+
+    def __init__(self, names: Sequence[str]) -> None:
+        self.names = names
+        exact = "|".join(map(re.escape, names))
+        self.visible = re.compile(f"{_ID_START}(?:{exact}){_ID_END}")
+        # A lookahead, so that overlapping mentions are found as well.
+        self.possible = [
+            (name, re.compile(f"{_ID_START}(?=({_id_pattern(name)}){_ID_END})")) for name in names
         ]
-        for inner in names
-    }
+        self.prefixes = {name[:end] for name in names for end in range(1, len(name) + 1)}
+        self.steps: dict[tuple[bool, str, str], _Step] = {}
+
+    def step(self, in_word: bool, tail: str, ch: str) -> _Step:
+        """Read one more character by the rule for visible text.
+
+        ``tail`` is the end of the text so far that may still become an ID, and ``in_word`` says
+        whether a letter or digit is before it. The result has the IDs that are now certain.
+        """
+        key = in_word, tail, ch
+        if (known := self.steps.get(key)) is not None:
+            return known
+        tail += ch
+        names: list[str] = []
+        while tail and (in_word or tail not in self.prefixes):
+            name = "" if in_word else self._leading(tail)
+            if name:
+                names.append(name)
+            size = len(name) or 1
+            in_word, tail = _in_word(tail[size - 1]), tail[size:]
+        result = self.steps[key] = _Step(in_word, tail, tuple(names))
+        return result
+
+    def _leading(self, tail: str) -> str:
+        for name in self.names:
+            if tail.startswith(name) and not _in_word(tail[len(name)]):
+                return name
+        return ""
 
 
-def _only_part(every: Sequence[_Mention], text: str, names: Sequence[str]) -> Generator[_Mention]:
-    """Mentions inside a longer ID that reads them the same way and whose rest is visible.
-
-    There the longest ID wins, as in visible text. The work per mention does not depend on how
-    many others are near, because the text is untrusted.
-    """
-    around = _surroundings(names)
-    if not any(around.values()):
-        return
-    places = [at for at, ch in enumerate(text) if ch != _HIDDEN]
-    visible = text.replace(_HIDDEN, "")
-    found = {(mention.start, mention.name) for mention in every}
-    for mention in every:
-        start, end = bisect_left(places, mention.start), bisect_left(places, mention.end)
-        for outer, before, after in around[mention.name]:
-            begin = start - len(before)
-            if (
-                begin >= 0
-                and visible.startswith(before, begin)
-                and visible.startswith(after, end)
-                and (places[begin], outer) in found
-            ):
-                yield mention
-                break
-
-
-def _mentions(text: str, names: Sequence[str]) -> list[set[str]]:
-    """For each mention in a searchable text, every ID it can stand for.
-
-    The first ID from the left counts, and the longest one there. Another ID is possible only if
-    it overlaps and there is an invisible character, which can stand for a hyphen, for nothing or
-    for a gap between words.
-    """
-    patterns = "|".join(f"({_id_pattern(name)})" for name in names)
-    first = [
-        _Mention(*match.span(), names[(match.lastindex or 1) - 1])
-        for match in re.finditer(f"{_ID_START}(?:{patterns}){_ID_END}", text)
-    ]
-    if _HIDDEN not in text or not first:
-        return [{mention.name} for mention in first]
-    # A lookahead, so that overlapping mentions are found as well.
-    every = sorted(
+def _regions(text: str, roster: _Roster) -> Generator[list[_Mention]]:
+    """Every mention that the marks allow, those that overlap together."""
+    region: list[_Mention] = []
+    end = 0
+    for mention in sorted(
         _Mention(*match.span(1), name)
-        for name in names
-        for match in re.finditer(f"{_ID_START}(?=({_id_pattern(name)}){_ID_END})", text)
-    )
-    dropped = set(_only_part(every, text, names))
-    every = [mention for mention in every if mention not in dropped]
-    starts = [mention.start for mention in every]
+        for name, pattern in roster.possible
+        for match in pattern.finditer(text)
+    ):
+        if region and mention.start >= end:
+            yield region
+            region = []
+        region.append(mention)
+        end = max(end, mention.end)
+    if region:
+        yield region
 
-    def near(mention: _Mention) -> list[_Mention]:
-        low = bisect_left(starts, mention.start - _MAX_MENTION)
-        high = bisect_left(starts, mention.end)
-        return [other for other in every[low:high] if other.end > mention.start]
 
-    return [
-        {mention.name}
-        | {
-            other.name
-            for other in near(mention)
-            if other.name != mention.name
-            and _HIDDEN in text[min(mention.start, other.start) : max(mention.end, other.end)]
-        }
-        for mention in first
-    ]
+@lru_cache(maxsize=4096)
+def _inner_readings(written: str, name: str) -> tuple[tuple[int, str], ...]:
+    """What each mark inside a mention stands for: a hyphen that is missing there, or nothing."""
+    readings: list[tuple[int, str]] = []
+    at = 0
+    for part in re.finditer(f"[-{_HIDDEN}]+|[^-{_HIDDEN}]+", written):
+        run = part.group()
+        if run[0] not in f"-{_HIDDEN}":
+            at += len(run)
+            continue
+        hyphens = len(name) - at - len(name[at:].lstrip("-"))
+        at += hyphens
+        missing = hyphens - run.count("-")
+        for offset, ch in enumerate(run, part.start()):
+            if ch == _HIDDEN:
+                readings.append((offset, "-" if missing > 0 else ""))
+                missing -= 1
+    return tuple(readings)
+
+
+def _readings(text: str, region: Sequence[_Mention]) -> dict[int, set[str]]:
+    """What each mark can stand for: whatever a possible mention around or next to it needs.
+
+    At its start or end, a mention needs a gap. A visible separator there is one already.
+    """
+    readings: dict[int, set[str]] = {}
+    for start, end, name in region:
+        for offset, reading in _inner_readings(text[start:end], name):
+            readings.setdefault(start + offset, set()).add(reading)
+        if text.startswith(_HIDDEN, end):
+            gap = " " if _in_word(text[end + 1 : end + 2]) else ""
+            readings.setdefault(end, set()).add(gap)
+        if start and text[start - 1] == _HIDDEN:
+            gap = " " if start > 1 and _in_word(text[start - 2]) else ""
+            readings.setdefault(start - 1, set()).add(gap)
+    return readings
+
+
+def _named(text: str, roster: _Roster, own: set[str]) -> set[bool | None]:
+    """Whom the IDs in a searchable text name: True the writer, False another, None unclear.
+
+    In visible text the first ID from the left counts, and the longest one there. With marks,
+    that rule is applied to every reading of them, side by side. Where all readings leave the
+    same tail, they go on as one, and the IDs up to there are judged: unclear only if some
+    readings name another grader and some only the writer. An ID that counts in all of them stays
+    clear, and a reading without any ID does not excuse a leak.
+    """
+    if _HIDDEN not in text:
+        return {match.group() in own for match in roster.visible.finditer(text)}
+    result: set[bool | None] = set()
+    # Dense text repeats itself, so each step is worked out once.
+    known: dict[tuple[_States, frozenset[str]], _States] = {}
+
+    def advance(states: _States, readings: frozenset[str]) -> _States:
+        following: set[_State] = set()
+        for reading in readings:
+            if not reading:
+                following |= states
+                continue
+            for state in states:
+                step = roster.step(state.in_word, state.tail, reading)
+                sides = {name in own for name in step.names}
+                following.add(
+                    _State(
+                        step.in_word,
+                        step.tail,
+                        state.writer or True in sides,
+                        state.other or False in sides,
+                    )
+                )
+        if len({(state.in_word, state.tail) for state in following}) > 1:
+            return frozenset(following)
+        others = {state.other for state in following if state.writer or state.other}
+        if others:
+            result.add(None if len(others) == 2 else others == {False})
+        return frozenset(state._replace(writer=False, other=False) for state in following)
+
+    for region in _regions(text, roster):
+        if len(region) == 1:
+            result.add(region[0].name in own)
+            continue
+        marks = _readings(text, region)
+        begin, end = region[0].start, max(mention.end for mention in region)
+        states: _States = frozenset({_State(False, "", False, False)})
+        # The space ends the last ID.
+        for at, ch in enumerate(text[begin:end] + " ", begin):
+            key = states, frozenset(marks[at] if ch == _HIDDEN else ch)
+            if key not in known:
+                known[key] = advance(*key)
+            states = known[key]
+    return result
 
 
 def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> list[Finding]:
@@ -680,6 +773,7 @@ def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> li
     names = sorted({entry.key for entry in entries} | set(pins), key=lambda n: (-len(n), n))
     if not names:
         return findings
+    roster = _Roster(names)
     known = [(entry.key, value) for entry in entries for value in _hex_values(entry)]
     known += [(name, pin.pubkey_hex) for name, pin in pins.items()]
     for entry in entries:
@@ -690,16 +784,13 @@ def _check_leaks(entries: Sequence[_Entry], pins: Mapping[str, GraderPin]) -> li
         }
         texts = [_searchable(text) for text in written]
         # An ambiguous roster is refused as such. A grader's own ID is not called a leak for it.
-        own = [
-            {_bare(name) == _bare(entry.key) for name in possible}
-            for text in texts
-            for possible in _mentions(text, names)
-        ]
-        if {False} in own:
+        own = {name for name in names if _bare(name) == _bare(entry.key)}
+        named = {side for text in texts for side in _named(text, roster, own)}
+        if False in named:
             findings.append(
                 Finding("SAME_FAMILY_SELF_GRADING", "leaks_other_grader_id", entry.grader_id)
             )
-        if {True, False} in own:
+        if None in named:
             findings.append(
                 Finding(
                     "GRADER_MENTION_AMBIGUOUS",
