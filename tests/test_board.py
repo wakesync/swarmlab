@@ -645,6 +645,55 @@ def test_cross_run_tampered_row_fails_closed(
         board.close()
 
 
+@pytest.mark.parametrize("tags_json", ["{}", "not-json", "[1]", '["finding",null]'])
+def test_cross_run_malformed_tags_never_shorten_a_page(tmp_path: Path, tags_json: str) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    finding, failure = _one_episode_run(path, "run-old", key, "old")
+    _sql(path, "UPDATE posts SET tags_json=? WHERE seq=?", (tags_json, finding.seq))
+    board = _fleet(path, "run-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        own = board.store.post_message(episode.token, "own", channel="findings")
+        # The malformed row fills the one-row page, so skipping it would look like the end.
+        with pytest.raises(BoardIntegrityError):
+            board.store.read_posts(
+                episode.token, since_seq=0, limit=1, cross_run=True, cohort_id="alpha"
+            )
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes_since(episode, limit=1)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+        # Pages that do not select the malformed row still read normally.
+        assert board.read_notes_since(episode, finding.seq, limit=1) == (failure,)
+        assert board.read_notes_since(episode, failure.seq, limit=1) == (own,)
+    finally:
+        board.close()
+
+
+@pytest.mark.parametrize("assignment", ["body='forged'", "tags_json='{}'"])
+def test_cross_run_tampering_in_one_cohort_leaves_others_readable(
+    tmp_path: Path, assignment: str
+) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    kept = _one_episode_run(path, "run-alpha", key, "alpha")
+    tampered, _ = _one_episode_run(path, "run-beta", key, "beta", cohort="beta")
+    _sql(path, f"UPDATE posts SET {assignment} WHERE seq=?", (tampered.seq,))
+    board = _fleet(path, "run-alpha-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        assert board.read_notes(episode) == kept
+        assert board.read_notes_since(episode) == kept
+    finally:
+        board.close()
+    board = _fleet(path, "run-beta-new", key, cohort="beta", cross_run=True)
+    try:
+        episode = _episode(board)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+    finally:
+        board.close()
+
+
 def test_cross_run_foreign_post_cannot_claim_the_trusted_key(tmp_path: Path) -> None:
     path, key = tmp_path / "board.db", generate_keypair()
     finding, _ = _one_episode_run(path, "run-foreign", generate_keypair(), "foreign")

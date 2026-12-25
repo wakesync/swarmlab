@@ -949,13 +949,22 @@ class BoardStore:
 
         results: list[BoardPost] = []
         for row in rows:
-            parsed_tags_obj: object = json.loads(str(row["tags_json"]))
-            if not isinstance(parsed_tags_obj, list):
-                continue
-            parsed_tags = tuple(str(item) for item in cast(list[object], parsed_tags_obj))
+            seq = int(row["seq"])
+            # Skipping a selected row would shorten the page, which callers read as the end.
+            try:
+                raw_tags: object = json.loads(str(row["tags_json"]))
+            except (ValueError, RecursionError) as exc:
+                raise BoardIntegrityError(f"board post seq {seq} has malformed tags") from exc
+            if not isinstance(raw_tags, list):
+                raise BoardIntegrityError(f"board post seq {seq} has malformed tags")
+            parsed_tags: list[str] = []
+            for item in cast(list[object], raw_tags):
+                if not isinstance(item, str):
+                    raise BoardIntegrityError(f"board post seq {seq} has malformed tags")
+                parsed_tags.append(item)
             results.append(
                 BoardPost(
-                    seq=int(row["seq"]),
+                    seq=seq,
                     prev_post_sha256=str(row["prev_post_sha256"]),
                     run_id=str(row["run_id"]),
                     created_at=str(row["created_at"]),
@@ -966,7 +975,7 @@ class BoardStore:
                     role=cast(CohortRole, str(row["role"])),
                     board_scope=cast(BoardScope, str(row["board_scope"])),
                     channel=str(row["channel"]),
-                    tags=parsed_tags,
+                    tags=tuple(parsed_tags),
                     body=str(row["body"]),
                     pinned=bool(row["pinned"]),
                     sig_hex=str(row["sig_hex"]),
