@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -26,6 +28,10 @@ from swarmlab.cluster import (
     verify_page,
     verify_post,
 )
+from swarmlab.cluster.board import BoardIntegrityError, BoardPost, verify_cross_run_page
+from swarmlab.cluster.ed25519 import Ed25519KeyPair
+from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig
+from swarmlab.contracts.cohort import BoardScope
 
 
 def _shard(run: str, node: str, cohort: str, index: int, count: int = 1) -> ShardPlacement:
@@ -459,3 +465,386 @@ def test_moving_shard_retires_displaced_board_generation(
             board.post_message(old, "stale write")
         second_post = board.post_message(new, "after move")
         assert board.read_posts(new) == (first_post, second_post)
+
+
+# -- cross-run cohort memory ----------------------------------------------
+
+# Schema of board databases written before cross-run reads existed.
+_EXISTING_SCHEMA = f"""
+CREATE TABLE board_meta (run_id TEXT PRIMARY KEY, pubkey_hex TEXT NOT NULL,
+  post_count INTEGER NOT NULL DEFAULT 0, head_sha256 TEXT NOT NULL DEFAULT '{"0" * 64}');
+CREATE TABLE posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  created_at TEXT NOT NULL, event_ts REAL NOT NULL, agent_id TEXT NOT NULL,
+  vm_id TEXT NOT NULL, cohort_id TEXT NOT NULL, node_id TEXT NOT NULL,
+  role TEXT NOT NULL, board_scope TEXT NOT NULL, channel TEXT NOT NULL,
+  tags_json TEXT NOT NULL, body TEXT NOT NULL, body_norm_sha256 TEXT NOT NULL,
+  prev_post_sha256 TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+  sig_hex TEXT NOT NULL, pubkey_hex TEXT NOT NULL);
+CREATE TABLE post_tags (seq INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (seq, tag));
+"""
+
+
+def _clip(text: str, limit: int) -> str:
+    return text[:limit]
+
+
+def _fleet(
+    path: Path,
+    run: str,
+    key: Ed25519KeyPair,
+    *,
+    cohort: str = "alpha",
+    scope: BoardScope = "shared",
+    cross_run: bool = False,
+    read_limit: int = 12,
+) -> FleetBoard:
+    config = FleetBoardConfig(
+        db_path=path,
+        keypair=key,
+        cohort_id=cohort,
+        board_scope=scope,
+        cross_run=cross_run,
+        read_limit=read_limit,
+    )
+    return FleetBoard(config, run, _clip)
+
+
+def _episode(board: FleetBoard, slot: int = 0) -> BoardEpisode:
+    name = f"{board.run_id}-{slot}"
+    return board.open_episode(
+        lease_id=name, agent_id=name, vm_id=name, node_id="node", slot_index=slot
+    )
+
+
+def _one_episode_run(
+    path: Path, run: str, key: Ed25519KeyPair, body: str, **config: Any
+) -> tuple[BoardPost, BoardPost]:
+    """One short-lived process: an agent finding plus a coordinator dead end."""
+    board = _fleet(path, run, key, **config)
+    try:
+        episode = _episode(board)
+        finding = board.store.post_message(
+            episode.token, f"{body} finding", channel="findings", tags=("finding",)
+        )
+        failure = board.store.post_coordinator_note(
+            f"{body} dead end",
+            channel="dead-ends",
+            tags=("failure",),
+            cohort_id=episode.cohort_id,
+            board_scope=config.get("scope", "shared"),
+        )
+        board.close_episode(episode)
+    finally:
+        board.close()
+    return finding, failure
+
+
+def _sql(path: Path, statement: str, params: tuple[object, ...] = ()) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            assert conn.execute(statement, params).rowcount == 1
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("scope", ["shared", "cohort_only"])
+def test_cross_run_reads_earlier_cohort_posts_only_when_enabled(
+    tmp_path: Path, scope: BoardScope
+) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    first = _one_episode_run(path, "run-1", key, "one", scope=scope)
+    second = _one_episode_run(path, "run-2", key, "two", scope=scope)
+
+    board = _fleet(path, "run-3", key, scope=scope)
+    try:
+        episode = _episode(board)
+        assert board.read_notes(episode) == ()
+        assert board.read_notes_since(episode) == ()
+        assert board.store.read_posts(episode.token) == ()
+    finally:
+        board.close()
+
+    board = _fleet(path, "run-4", key, scope=scope, cross_run=True)
+    try:
+        episode = _episode(board)
+        assert board.read_notes(episode) == (*first, *second)
+        assert board.read_notes_since(episode, kind="failure") == (first[1], second[1])
+        assert board.read_notes_since(episode, after_seq=first[1].seq) == second
+        own = board.store.post_message(episode.token, "own", channel="findings")
+        pin = board.store.post_milestone("current milestone")
+        page = board.read_notes(episode)
+        assert page == (*first, *second, own, pin)
+        assert "one dead end" in board.notes_text(page)
+        # The default store read of the same slot stays inside its run.
+        assert board.store.read_posts(episode.token) == (own, pin)
+    finally:
+        board.close()
+
+
+def test_cross_run_excludes_other_cohorts_scopes_keys_and_milestones(tmp_path: Path) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    kept = _one_episode_run(path, "run-kept", key, "kept")
+    _one_episode_run(path, "run-beta", key, "beta", cohort="beta")
+    _one_episode_run(path, "run-private", key, "private", scope="cohort_only")
+    _one_episode_run(path, "run-isolated", key, "isolated", scope="isolated")
+    _one_episode_run(path, "run-foreign", generate_keypair(), "foreign")
+    board = _fleet(path, "run-pin", key)
+    try:
+        board.store.post_milestone("old milestone")
+    finally:
+        board.close()
+
+    board = _fleet(path, "run-new", key, cross_run=True, read_limit=100)
+    try:
+        episode = _episode(board)
+        assert board.read_notes(episode) == kept
+        assert board.read_notes_since(episode) == kept
+    finally:
+        board.close()
+
+
+def test_cross_run_isolated_reader_gets_nothing(tmp_path: Path) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    for scope in ("shared", "cohort_only", "isolated"):
+        _one_episode_run(path, f"run-{scope.replace('_', '-')}", key, scope, scope=scope)
+    board = _fleet(path, "run-control", key, scope="isolated", cross_run=True)
+    try:
+        episode = _episode(board)
+        board.store.post_message(episode.token, "own note")
+        assert board.read_notes(episode) == ()
+        assert board.read_notes_since(episode) == ()
+        assert board.store.read_posts(episode.token, cross_run=True, cohort_id="alpha") == ()
+    finally:
+        board.close()
+
+
+@pytest.mark.parametrize(
+    ("source", "assignment"),
+    [
+        ({"cohort": "beta"}, "cohort_id='alpha'"),
+        ({"scope": "isolated"}, "board_scope='shared'"),
+        ({}, "body='forged'"),
+        ({}, "run_id='run-other'"),
+    ],
+)
+def test_cross_run_tampered_row_fails_closed(
+    tmp_path: Path, source: dict[str, Any], assignment: str
+) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    finding, _ = _one_episode_run(path, "run-old", key, "old", **source)
+    _sql(path, f"UPDATE posts SET {assignment} WHERE seq=?", (finding.seq,))
+    board = _fleet(path, "run-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes_since(episode)
+    finally:
+        board.close()
+
+
+@pytest.mark.parametrize("tags_json", ["{}", "not-json", "[1]", '["finding",null]'])
+def test_cross_run_malformed_tags_never_shorten_a_page(tmp_path: Path, tags_json: str) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    finding, failure = _one_episode_run(path, "run-old", key, "old")
+    _sql(path, "UPDATE posts SET tags_json=? WHERE seq=?", (tags_json, finding.seq))
+    board = _fleet(path, "run-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        own = board.store.post_message(episode.token, "own", channel="findings")
+        # The malformed row fills the one-row page, so skipping it would look like the end.
+        with pytest.raises(BoardIntegrityError):
+            board.store.read_posts(
+                episode.token, since_seq=0, limit=1, cross_run=True, cohort_id="alpha"
+            )
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes_since(episode, limit=1)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+        # Pages that do not select the malformed row still read normally.
+        assert board.read_notes_since(episode, finding.seq, limit=1) == (failure,)
+        assert board.read_notes_since(episode, failure.seq, limit=1) == (own,)
+    finally:
+        board.close()
+
+
+@pytest.mark.parametrize("assignment", ["body='forged'", "tags_json='{}'"])
+def test_cross_run_tampering_in_one_cohort_leaves_others_readable(
+    tmp_path: Path, assignment: str
+) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    kept = _one_episode_run(path, "run-alpha", key, "alpha")
+    tampered, _ = _one_episode_run(path, "run-beta", key, "beta", cohort="beta")
+    _sql(path, f"UPDATE posts SET {assignment} WHERE seq=?", (tampered.seq,))
+    board = _fleet(path, "run-alpha-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        assert board.read_notes(episode) == kept
+        assert board.read_notes_since(episode) == kept
+    finally:
+        board.close()
+    board = _fleet(path, "run-beta-new", key, cohort="beta", cross_run=True)
+    try:
+        episode = _episode(board)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+    finally:
+        board.close()
+
+
+def test_cross_run_foreign_post_cannot_claim_the_trusted_key(tmp_path: Path) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    finding, _ = _one_episode_run(path, "run-foreign", generate_keypair(), "foreign")
+    _sql(path, "UPDATE posts SET pubkey_hex=? WHERE seq=?", (key.public_key_hex, finding.seq))
+    board = _fleet(path, "run-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        with pytest.raises(BoardIntegrityError):
+            board.read_notes(episode)
+    finally:
+        board.close()
+
+
+def test_cross_run_request_is_bound_to_the_slot_cohort(tmp_path: Path) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    _one_episode_run(path, "run-beta", key, "beta", cohort="beta")
+    board = _fleet(path, "run-new", key)
+    try:
+        token = _episode(board).token
+        with pytest.raises(BoardAuthError):
+            board.store.read_posts(token, cross_run=True, cohort_id="beta")
+        for blank in (None, "", "  "):
+            with pytest.raises(BoardValidationError):
+                board.store.read_posts(token, cross_run=True, cohort_id=blank)
+        with pytest.raises(BoardValidationError):
+            board.store.read_posts(token, cohort_id="alpha")
+        with pytest.raises(BoardAuthError):
+            board.store.read_posts("unknown", cross_run=True, cohort_id="alpha")
+    finally:
+        board.close()
+    with (
+        BoardStore(path, run_id="run-ops", keypair=key, spectator_token="ops") as store,
+        pytest.raises(BoardAuthError),
+    ):
+        store.read_posts("ops", cross_run=True, cohort_id="beta")
+
+
+def test_cross_run_adapter_rechecks_store_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    good = _one_episode_run(path, "run-good", key, "good")
+    beta = _one_episode_run(path, "run-beta", key, "beta", cohort="beta")
+    private = _one_episode_run(path, "run-private", key, "private", scope="cohort_only")
+    foreign = _one_episode_run(path, "run-foreign", generate_keypair(), "foreign")
+    assert verify_cross_run_page(good, key.public_key_hex, run_id="run-new", cohort_id="alpha")
+    board = _fleet(path, "run-new", key, cross_run=True)
+    try:
+        episode = _episode(board)
+        for page in (beta, private, foreign, good[::-1], (good[0], good[0])):
+
+            def substitute(
+                *_args: object, _page: tuple[BoardPost, ...] = page, **_kwargs: object
+            ) -> tuple[BoardPost, ...]:
+                return _page
+
+            monkeypatch.setattr(board.store, "read_posts", substitute)
+            with pytest.raises(BoardIntegrityError):
+                board.read_notes(episode)
+    finally:
+        board.close()
+
+
+def test_cross_run_pages_are_bounded_ordered_and_leave_live_slots_valid(tmp_path: Path) -> None:
+    path, key = tmp_path / "board.db", generate_keypair()
+    live = _fleet(path, "run-live", key, cross_run=True, read_limit=5)
+    try:
+        episode = _episode(live)
+        posts: list[BoardPost] = []
+        # A second run's BoardStore opens and posts while the first run's slot is live.
+        # (Opening another CoordinatorStateStore still retires every lease in the database.)
+        with BoardStore(path, run_id="run-peer", keypair=key) as peer:
+            for index in range(6):
+                posts.append(live.store.post_message(episode.token, f"live {index}"))
+                posts.append(
+                    peer.post_coordinator_note(
+                        f"peer {index}", channel="dead-ends", tags=("failure",), cohort_id="alpha"
+                    )
+                )
+            assert live.store.resolve_slot(episode.token) is not None
+            assert live.read_notes(episode) == tuple(posts[-5:])
+            assert live.read_notes(episode) == live.read_notes(episode)
+            paged: list[BoardPost] = []
+            while page := live.read_notes_since(episode, paged[-1].seq if paged else 0):
+                assert len(page) <= 5
+                paged.extend(page)
+            assert paged == posts
+            text = live.notes_text(live.read_notes(episode))
+            assert [line.split("] ")[1] for line in text.splitlines()] == [
+                post.body for post in posts[-5:]
+            ]
+        # Per-run hash chains are unaffected by cross-run reads.
+        history = tuple(post for post in posts if post.run_id == "run-live")
+        assert verify_chain(history, key.public_key_hex, live.store.checkpoint())
+    finally:
+        live.close()
+
+
+def test_cross_run_reads_existing_database_without_migration(tmp_path: Path) -> None:
+    """Posts signed before this feature verify as is: the cohort was always signed."""
+    path, key = tmp_path / "board.db", generate_keypair()
+    payload: dict[str, object] = {
+        "seq": 1,
+        "prev_post_sha256": "0" * 64,
+        "run_id": "run-old",
+        "created_at": "2026-12-24T00:00:00Z",
+        "agent_id": "agent-old",
+        "vm_id": "vm-old",
+        "cohort_id": "alpha",
+        "node_id": "node",
+        "role": "researcher",
+        "board_scope": "shared",
+        "channel": "findings",
+        "tags": ["finding"],
+        "body": "old finding",
+        "pinned": False,
+    }
+    message = json.dumps(
+        {**payload, "domain": "swarmlab:board-post:v2"}, sort_keys=True, separators=(",", ":")
+    ).encode()
+    signature = key.sign(message).hex()
+    row = {name: value for name, value in payload.items() if name != "tags"} | {
+        "tags_json": '["finding"]',
+        "event_ts": 1.0,
+        "body_norm_sha256": hashlib.sha256(b"old finding").hexdigest(),
+        "sig_hex": signature,
+        "pubkey_hex": key.public_key_hex,
+    }
+
+    def columns(conn: sqlite3.Connection) -> list[tuple[object, ...]]:
+        return conn.execute("PRAGMA table_info(posts)").fetchall()
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(_EXISTING_SCHEMA)
+        with conn:
+            conn.execute(
+                f"INSERT INTO posts ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                tuple(row.values()),
+            )
+            conn.execute("INSERT INTO post_tags VALUES (1, 'finding')")
+        before = columns(conn)
+        board = _fleet(path, "run-new", key, cross_run=True)
+        try:
+            episode = _episode(board)
+            (post,) = board.read_notes(episode)
+            assert (post.run_id, post.body, post.sig_hex) == ("run-old", "old finding", signature)
+            assert board.read_notes_since(episode, kind="finding") == (post,)
+            assert board.store.read_posts(episode.token) == ()
+        finally:
+            board.close()
+        assert columns(conn) == before
+    finally:
+        conn.close()

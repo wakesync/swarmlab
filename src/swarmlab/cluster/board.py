@@ -1,4 +1,9 @@
-"""Run-scoped SQLite WAL signed agent message board and slot registry."""
+"""Run-scoped SQLite WAL signed agent message board and slot registry.
+
+Reads stay inside one ``run_id`` unless a caller opts in with ``cross_run=True``
+and its own ``cohort_id``. The signed payload of every post already binds its
+cohort, so cross-run reads need no schema or signature change.
+"""
 
 from __future__ import annotations
 
@@ -173,6 +178,27 @@ def verify_page(posts: Sequence[BoardPost], pubkey_hex: str) -> bool:
         if post.seq <= prev_seq:
             return False
         if post.run_id != expected_run_id:
+            return False
+        if not verify_post(post, pubkey_hex):
+            return False
+        prev_seq = post.seq
+    return True
+
+
+def verify_cross_run_page(
+    posts: Sequence[BoardPost], pubkey_hex: str, *, run_id: str, cohort_id: str
+) -> bool:
+    """Verify an ordered page of ``run_id`` posts plus other runs' posts from ``cohort_id``.
+
+    Every post must carry a valid signature by ``pubkey_hex``. A post from another run
+    must also be an unpinned post of the same signed cohort. Like :func:`verify_page`,
+    this does not prove completeness.
+    """
+    prev_seq = 0
+    for post in posts:
+        if post.seq <= prev_seq:
+            return False
+        if post.run_id != run_id and (post.cohort_id != cohort_id or post.pinned):
             return False
         if not verify_post(post, pubkey_hex):
             return False
@@ -781,16 +807,43 @@ class BoardStore:
         since_seq: int | None = None,
         limit: int = 25,
         include_pinned: bool = True,
+        cross_run: bool = False,
+        cohort_id: str | None = None,
     ) -> tuple[BoardPost, ...]:
-        """Latest ordinary posts plus matching milestones, ascending; explicit cursors page forward."""
+        """Latest ordinary posts plus matching milestones, ascending; explicit cursors page forward.
+
+        ``cross_run=True`` also returns unpinned posts from other runs in this database that
+        share the reader's cohort, board scope and signing key. ``cohort_id`` is then required
+        and must equal the slot's own cohort. ``limit`` bounds both sources together. Isolated
+        readers get an empty page and spectator tokens are refused.
+        """
+        if type(cross_run) is not bool:
+            raise BoardValidationError("cross_run must be a bool")
+        if cross_run and (cohort_id is None or not cohort_id.strip()):
+            raise BoardValidationError("cross_run requires a non-blank cohort_id")
+        if not cross_run and cohort_id is not None:
+            raise BoardValidationError("cohort_id requires cross_run=True")
+        memory_cohort = cohort_id if cross_run else None
         # Authorize and read in one snapshot, including concurrent lease transitions.
         with self._transaction(write=False):
             posts = self._read_posts(
-                slot_token_or_spectator, channel, tag, since_seq, limit, include_pinned
+                slot_token_or_spectator,
+                channel,
+                tag,
+                since_seq,
+                limit,
+                include_pinned,
+                memory_cohort,
             )
         # No unsigned read path: every returned post must verify against the run key.
         # Verification runs outside the snapshot so it never blocks writers.
         pubkey = self.pubkey_hex
+        if memory_cohort is not None:
+            if not verify_cross_run_page(
+                posts, pubkey, run_id=self.run_id, cohort_id=memory_cohort
+            ):
+                raise BoardIntegrityError("cross-run board page failed verification")
+            return posts
         for post in posts:
             if post.run_id != self.run_id or not verify_post(post, pubkey):
                 raise BoardIntegrityError(f"board post seq {post.seq} failed signature check")
@@ -804,6 +857,7 @@ class BoardStore:
         since_seq: int | None,
         limit: int,
         include_pinned: bool,
+        memory_cohort: str | None,
     ) -> tuple[BoardPost, ...]:
         if since_seq is not None and (
             type(since_seq) is not int or not 0 <= since_seq <= _MAX_SQLITE_INT
@@ -824,9 +878,16 @@ class BoardStore:
             identity = self.resolve_slot(slot_token_or_spectator)
             if identity is None:
                 raise BoardAuthError("invalid or unknown slot_token")
+        if memory_cohort is not None:
+            if identity is None:
+                raise BoardAuthError("cross_run requires an agent slot_token")
+            if identity.cohort_id != memory_cohort:
+                raise BoardAuthError("cohort_id does not match the slot's cohort")
+            if identity.board_scope == "isolated":
+                return ()
 
-        clauses: list[str] = ["p.run_id = ?", "p.seq > ?"]
-        params: list[object] = [self.run_id, since_seq or 0]
+        clauses: list[str] = ["p.seq > ?"]
+        params: list[object] = [since_seq or 0]
         join_sql = ""
         if tag is not None:
             join_sql = " INNER JOIN post_tags pt ON pt.seq = p.seq"
@@ -838,27 +899,39 @@ class BoardStore:
         if not include_pinned:
             clauses.append("p.pinned = 0")
 
-        if not is_spectator:
-            assert identity is not None
+        run_clauses: list[str] = ["p.run_id = ?"]
+        params.append(self.run_id)
+        if identity is not None:
             if identity.board_scope == "isolated":
                 if include_pinned:
-                    clauses.append("(p.agent_id = ? OR p.pinned = 1)")
+                    run_clauses.append("(p.agent_id = ? OR p.pinned = 1)")
                 else:
-                    clauses.append("p.agent_id = ?")
+                    run_clauses.append("p.agent_id = ?")
                 params.append(identity.agent_id)
             elif identity.board_scope == "cohort_only":
                 if include_pinned:
-                    clauses.append(
+                    run_clauses.append(
                         "((p.cohort_id = ? AND p.board_scope = 'cohort_only') OR p.pinned = 1)"
                     )
                 else:
-                    clauses.append("(p.cohort_id = ? AND p.board_scope = 'cohort_only')")
+                    run_clauses.append("(p.cohort_id = ? AND p.board_scope = 'cohort_only')")
                 params.append(identity.cohort_id)
             else:
                 if include_pinned:
-                    clauses.append("(p.board_scope = 'shared' OR p.pinned = 1)")
+                    run_clauses.append("(p.board_scope = 'shared' OR p.pinned = 1)")
                 else:
-                    clauses.append("p.board_scope = 'shared'")
+                    run_clauses.append("p.board_scope = 'shared'")
+        run_sql = " AND ".join(run_clauses)
+        if memory_cohort is not None and identity is not None:
+            # Other runs contribute only unpinned posts, so the read limit bounds them.
+            # Foreign-key rows are ordinary (runs with other keys) and are skipped here;
+            # rows that claim the trusted key must then pass signature verification.
+            run_sql = (
+                f"(({run_sql}) OR (p.run_id != ? AND p.pinned = 0 AND p.cohort_id = ? "
+                "AND p.board_scope = ? AND p.pubkey_hex = ?))"
+            )
+            params.extend((self.run_id, memory_cohort, identity.board_scope, self.pubkey_hex))
+        clauses.append(run_sql)
 
         visible = "SELECT p.* FROM posts p" + join_sql + " WHERE " + " AND ".join(clauses)
         if since_seq is not None:
@@ -876,13 +949,22 @@ class BoardStore:
 
         results: list[BoardPost] = []
         for row in rows:
-            parsed_tags_obj: object = json.loads(str(row["tags_json"]))
-            if not isinstance(parsed_tags_obj, list):
-                continue
-            parsed_tags = tuple(str(item) for item in cast(list[object], parsed_tags_obj))
+            seq = int(row["seq"])
+            # Skipping a selected row would shorten the page, which callers read as the end.
+            try:
+                raw_tags: object = json.loads(str(row["tags_json"]))
+            except (ValueError, RecursionError) as exc:
+                raise BoardIntegrityError(f"board post seq {seq} has malformed tags") from exc
+            if not isinstance(raw_tags, list):
+                raise BoardIntegrityError(f"board post seq {seq} has malformed tags")
+            parsed_tags: list[str] = []
+            for item in cast(list[object], raw_tags):
+                if not isinstance(item, str):
+                    raise BoardIntegrityError(f"board post seq {seq} has malformed tags")
+                parsed_tags.append(item)
             results.append(
                 BoardPost(
-                    seq=int(row["seq"]),
+                    seq=seq,
                     prev_post_sha256=str(row["prev_post_sha256"]),
                     run_id=str(row["run_id"]),
                     created_at=str(row["created_at"]),
@@ -893,7 +975,7 @@ class BoardStore:
                     role=cast(CohortRole, str(row["role"])),
                     board_scope=cast(BoardScope, str(row["board_scope"])),
                     channel=str(row["channel"]),
-                    tags=parsed_tags,
+                    tags=tuple(parsed_tags),
                     body=str(row["body"]),
                     pinned=bool(row["pinned"]),
                     sig_hex=str(row["sig_hex"]),
@@ -919,6 +1001,7 @@ __all__ = [
     "SlotIdentity",
     "post_digest",
     "verify_chain",
+    "verify_cross_run_page",
     "verify_page",
     "verify_post",
 ]
