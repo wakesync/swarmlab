@@ -51,6 +51,7 @@ CANCEL_POLL_SECONDS = 0.2
 
 # Hosted runner seconds (run 51710094212): sum JUnit testcase times per file
 # across junit-shard-*.xml, rounded to tenths with a positive floor.
+# Recipe lock: 51713409008; scorecard and heldout packs: 51716751319.
 DEFAULT_TEST_SECONDS = 3
 TEST_SECONDS: dict[str, float] = {
     "tests/test_algo_opt_pack.py": 67.5,
@@ -100,6 +101,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_freehand_harness.py": 0.1,
     "tests/test_frontier_eval_harness.py": 2.7,
     "tests/test_frontier_properties.py": 3.2,
+    "tests/test_frontier_scorecard.py": 18.5,
     "tests/test_frontier_static.py": 1.7,
     "tests/test_gate_shards.py": 2.4,
     "tests/test_gateway_idempotency.py": 5.3,
@@ -110,6 +112,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_harness_policy_live_wiring.py": 41.5,
     "tests/test_harness_rsi.py": 10.8,
     "tests/test_harness_trajectories.py": 6.7,
+    "tests/test_heldout_eval_packs.py": 18.6,
     "tests/test_host_pressure_scheduling.py": 0.1,
     "tests/test_host_telemetry.py": 0.1,
     "tests/test_hostile_sandbox.py": 5.0,
@@ -139,6 +142,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_live_cluster_integration.py": 11.8,
     "tests/test_loop2_gym_sweep.py": 3.8,
     "tests/test_loop2_readiness.py": 6.3,
+    "tests/test_lora_recipe_lock.py": 203.3,
     "tests/test_map_elites.py": 0.6,
     "tests/test_map_elites_fleet.py": 4.3,
     "tests/test_mcp_airgap.py": 4.0,
@@ -400,7 +404,7 @@ def _discover_test_files(root: Path = ROOT) -> list[str]:
 
 
 def _partition_tests(files: list[str], total: int) -> list[list[str]]:
-    """Assign each file to exactly one shard, heaviest first onto the lightest shard."""
+    """Spread unmeasured files first, then assign known files heaviest first to the lightest shard."""
     shards: list[list[str]] = [[] for _ in range(total)]
     loads = [0.0] * total
     # Spread unmeasured files evenly before fitting known costs around them.

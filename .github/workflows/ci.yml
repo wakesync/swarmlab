@@ -26,21 +26,25 @@ jobs:
           - name: static
             args: static
           - name: test-1
-            args: test --shard 1/8
+            args: test --shard 1/10
           - name: test-2
-            args: test --shard 2/8
+            args: test --shard 2/10
           - name: test-3
-            args: test --shard 3/8
+            args: test --shard 3/10
           - name: test-4
-            args: test --shard 4/8
+            args: test --shard 4/10
           - name: test-5
-            args: test --shard 5/8
+            args: test --shard 5/10
           - name: test-6
-            args: test --shard 6/8
+            args: test --shard 6/10
           - name: test-7
-            args: test --shard 7/8
+            args: test --shard 7/10
           - name: test-8
-            args: test --shard 8/8
+            args: test --shard 8/10
+          - name: test-9
+            args: test --shard 9/10
+          - name: test-10
+            args: test --shard 10/10
     steps:
       - uses: actions/checkout@v4
         with:
