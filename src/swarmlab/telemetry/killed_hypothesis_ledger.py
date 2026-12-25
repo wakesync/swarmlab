@@ -17,7 +17,8 @@ field, as supplied, before any screening normalization. Order comes from
 seq, not from the recorded times, which may run backwards.
 
 Topic and mechanism (1..128 code points) and delta (1..256) accept printable
-Unicode: no category C or Z except ASCII space. Fold by NFKC, casefold, then
+Unicode: no category C or Z except ASCII space, and no INVISIBLE filler, joiner
+or variation selector (even inside visible text). Fold by NFKC, casefold, then
 NFKC. Then map U+2010 through U+2015 and U+2212 to ASCII hyphen-minus,
 U+2018 and U+2019 to ASCII apostrophe, U+201C and U+201D to ASCII double
 quote. In topic and mechanism collapse each run of ASCII spaces, dots, hyphens
@@ -25,7 +26,7 @@ or underscores to one hyphen and strip edge hyphens. Require an alphanumeric
 and a result of at most 128 code points. Signed mechanism keys must already
 be canonical. Look-alike letters from different alphabets can stay distinct.
 Delta comparison uses the same folding but retains operators and decimals;
-see _condition for its punctuation rules.
+see _condition for its punctuation rules. It too must fold to an alphanumeric.
 
 Supply a dedicated pinned ledger public key. Without its secret an editor can
 change JSON presentation, withhold data, alter unsigned proposals or replace
@@ -123,17 +124,26 @@ TYPOGRAPHIC = str.maketrans(
 )
 
 
+# Blank or default-ignorable characters outside categories C and Z. Some are
+# letters to str.isalnum, so they could pass as a visible label or condition.
+INVISIBLE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U000e0100-\U000e01ef]"
+)
+
+
 def _fold(value: str) -> str:
     text = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", value).casefold())
     return text.translate(TYPOGRAPHIC)
 
 
 def _printable(value: Any, limit: int) -> bool:
-    # No control, format, surrogate, private-use or unassigned characters, no line breaks.
+    # No control, format, surrogate, private-use, unassigned or invisible characters, no line breaks.
     return (
         type(value) is str
         and 0 < len(value) <= limit
         and all(c == " " or unicodedata.category(c)[0] not in "CZ" for c in value)
+        and INVISIBLE.search(value) is None
     )
 
 
@@ -179,8 +189,10 @@ def _delta(row: Row) -> str | None:
     if DELTA not in row:
         return None
     value = row[DELTA]
-    _require(_printable(value, 256) and any(c.isalnum() for c in value), "invalid_delta")
-    return _condition(value)
+    _require(_printable(value, 256), "invalid_delta")
+    condition = _condition(value)
+    _require(any(c.isalnum() for c in condition), "invalid_delta")
+    return condition
 
 
 def _validate(rows: list[Row], ledger: bool) -> None:

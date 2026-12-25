@@ -793,3 +793,75 @@ def test_distinct_typographic_controls(tmp_path: Path) -> None:
     ]
     result = check(tmp_path, [row], candidates)
     assert result["verdict"] == "CLEAR" and [m["proposal_index"] for m in result["matches"]] == [3]
+
+
+@pytest.mark.parametrize(
+    "filler",
+    [
+        "\u3164",
+        "\u1160",
+        "\u115f",
+        "\uffa0",
+        "\u2800",
+        "\u17b4",
+        "\u17b5",
+        "\u034f",
+        "\u180b",
+        "\ufe0f",
+        "\U00013441",
+        "\U00013442",
+        "\U00016fe4",
+        "\U000e0100",
+    ],
+    ids=ascii,
+)
+def test_invisible_fillers_refused(tmp_path: Path, filler: str) -> None:
+    ledger = [signed(boundary_condition_delta="New population")]
+    cases = [
+        ("invalid_delta", dict(boundary_condition_delta=filler)),
+        ("invalid_delta", dict(boundary_condition_delta=f" {filler}{filler} ")),
+        # Hidden inside a copied condition, it must not make the copy look new.
+        ("invalid_delta", dict(boundary_condition_delta=f"New {filler}population")),
+        ("invalid_fingerprint", dict(topic=filler)),
+        ("invalid_fingerprint", dict(topic=f"Shared{filler} board")),
+        ("invalid_fingerprint", dict(mechanism_key=filler)),
+        ("invalid_fingerprint", dict(mechanism_key=f"wider{filler}-search")),
+    ]
+    for i, (code, changes) in enumerate(cases):
+        root = tmp_path / str(i)
+        root.mkdir()
+        result = check(root, ledger, [proposal(**changes)])
+        assert result["verdict"] == "REFUSED"
+        assert result["findings"] == ["proposals_" + code]
+    root = tmp_path / "signed"
+    root.mkdir()
+    result = check(root, [signed(boundary_condition_delta=filler)])
+    assert result["findings"] == ["ledger_invalid_delta"] and not result["srps_exported"]
+
+
+def test_delta_must_stay_alphanumeric_after_folding(tmp_path: Path) -> None:
+    # A letter by itself, but NFKC leaves only a space and a combining mark.
+    assert "\ufe70".isalnum()
+    result = check(tmp_path, [signed()], [proposal(boundary_condition_delta="\ufe70")])
+    assert result["findings"] == ["proposals_invalid_delta"]
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        "Children",
+        "β > \u03b1",
+        "注意力",
+        "한글",
+        "\u1112\u1161\u11ab",
+        "ខ្មែរ",
+        "हिन्दी",
+        "العربية",
+        "42",
+        "∑x ≤ 3",
+    ],
+)
+def test_visible_scripts_accepted(tmp_path: Path, delta: str) -> None:
+    result = check(tmp_path, [signed()], [proposal(boundary_condition_delta=delta)])
+    assert result["verdict"] == "CLEAR" and result["matches"][0]["blocked"] is False
+    assert audit.fingerprint(delta)
