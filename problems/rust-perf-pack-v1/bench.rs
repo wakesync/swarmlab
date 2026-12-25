@@ -19,16 +19,26 @@ fn check(a: &[u32]) -> bool {
     candidate::solve(a) == baseline::solve(a)
 }
 
-fn measure(kernel: Kernel, inputs: &[Vec<u32>], expected: &[Vec<u32>]) -> u128 {
+// Explicit SipHash-2-4 for reproducible, domain-separated streams without Cargo.
+// The replay seed is only 32 bits; derivation does not add entropy.
+#[allow(deprecated)]
+fn stream(seed: u32, domain: &str, rep: usize, half: usize, item: usize, retry: u32) -> u32 {
+    use std::hash::{Hash, Hasher, SipHasher};
+    let mut h = SipHasher::new_with_keys(seed.into(), 0x727573745f763100);
+    (domain, rep, half, item, retry).hash(&mut h);
+    h.finish() as u32
+}
+
+fn measure(kernel: Kernel, inputs: &[Vec<u32>]) -> (u128, Vec<Vec<u32>>) {
     let mut elapsed = 0;
-    for (a, answer) in inputs.iter().zip(expected) {
+    let mut outputs = Vec::with_capacity(inputs.len());
+    for a in inputs {
         let start = Instant::now();
         let output = black_box(black_box(kernel)(black_box(a)));
         elapsed += start.elapsed().as_nanos();
-        // Check even the timed calls. Do not charge equality or drop to the kernel.
-        assert!(output.as_slice() == answer.as_slice());
+        outputs.push(output);
     }
-    elapsed
+    (elapsed, outputs)
 }
 
 fn main() {
@@ -154,10 +164,13 @@ fn main() {
         println!("hidden");
         return;
     }
+    let mut used = std::collections::BTreeSet::from([0, 0xa347124b]);
     for n in [4095, 4096, 4097, 65535] {
+        let state = stream(seed, "check", 0, 0, n, 0).max(1);
+        used.insert(state);
         let mut repeated: Vec<_> = edges.iter().copied().cycle().take(n).collect();
         repeated[n - 1] = u32::MAX;
-        if !check(&words(seed, n)) || !check(&repeated) || !check(&vec![u32::MAX; n]) {
+        if !check(&words(state, n)) || !check(&repeated) || !check(&vec![u32::MAX; n]) {
             println!("hidden");
             return;
         }
@@ -257,28 +270,32 @@ fn main() {
             return;
         }
     }
-    // Spread the seeds: consecutive xorshift states can give a whole batch
-    // the same high bit in its first word (the divisor in quotients).
-    let inputs: Vec<_> = (0..28u32)
-        .map(|i| {
-            let state = seed.wrapping_add(i.wrapping_mul(2_654_435_769)).max(1);
-            words(state, 3072 + i as usize)
-        })
-        .collect();
-    let expected: Vec<_> = inputs.iter().map(|a| baseline::solve(a)).collect();
-    if inputs
-        .iter()
-        .zip(&expected)
-        .any(|(a, b)| candidate::solve(a) != *b)
-    {
-        println!("workload");
-        return;
-    }
     let a: Kernel = baseline::solve;
     let b: Kernel = candidate::solve;
-    for _ in 0..reps {
-        for f in [a, b, b, a] {
-            println!("{}", measure(f, &inputs, &expected));
+    let mut times = Vec::with_capacity(4 * reps);
+    for rep in 0..reps {
+        for (half, (first, second)) in [(a, b), (b, a)].into_iter().enumerate() {
+            // Reject truncated hash collisions: distinct xorshift states give
+            // distinct first words. Only the two arms of this pair share data.
+            let inputs: Vec<_> = (0..28)
+                .map(|i| {
+                    let state = (0..=u32::MAX)
+                        .map(|retry| stream(seed, "timed", rep, half, i, retry))
+                        .find(|&s| used.insert(s))
+                        .unwrap();
+                    words(state, 3072 + i)
+                })
+                .collect();
+            let (t1, left) = measure(first, &inputs);
+            let (t2, right) = measure(second, &inputs);
+            if left != right {
+                println!("workload");
+                return;
+            }
+            times.extend([t1, t2]);
         }
+    }
+    for t in times {
+        println!("{t}");
     }
 }

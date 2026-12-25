@@ -176,6 +176,37 @@ def test_failures(tmp_path: Path) -> None:
     assert grade(base).verdict == "fail"
 
 
+def test_timed_calls_never_hit_candidate_cache() -> None:
+    # Trusted probe below the submission filter: observe cache hits directly
+    # without relying on allocator behavior or inferring reuse from timing.
+    code = (PACK / "dot/target.rs").read_text()
+    probe = (
+        code.replace("fn solve", "fn compute")
+        + """
+use std::collections::HashMap;
+use std::sync::Mutex;
+pub fn solve(a: &[u32]) -> Vec<u32> {
+    static CACHE: Mutex<Option<HashMap<Vec<u32>, Vec<u32>>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let timed = (3072..3100).contains(&a.len());
+    if let Some(answer) = cache.get(a) {
+        if timed { println!("hit"); }
+        return answer.clone();
+    }
+    if timed { println!("miss"); }
+    let answer = compute(a);
+    cache.insert(a.to_vec(), answer.clone());
+    answer
+}
+"""
+    )
+    output = pack._run(pack._source(code), probe, 5, 497)
+    assert "hit" not in output and output.splitlines().count("miss") == 5 * 2 * 28
+    result = pack._score(output.replace("miss\n", ""), 5, changed=True, seed=497)
+    assert result.verdict == "pass" and not result.improved
+
+
 def test_noise_floor() -> None:
     row = "200\n100\n100\n200\n"
     noisy = "100\n100\n100\n100\n"
