@@ -1824,22 +1824,14 @@ def build_corpus(
     Failed parents are often not exported; use the harvester count to check
     ledger coverage. Chains sharing a fully redacted ID may be dropped together.
 
-    Preflight failures (including decoder and inspection limits) leave the
-    previous corpus untouched. Do not train from it after a failed build.
+    Starting a rebuild invalidates the previous manifest even on preflight failure.
     Publication invalidates the manifest first and writes it last. A process
     killed during deletion can leave stale rows without a manifest. Readers
     must require a complete manifest and verify the file digests before use,
     including before invoking ``distill.py``, which reads SFT files directly.
     """
     cfg = config or BridgeConfig()
-    effective_extras: tuple[str, ...] = (
-        (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
-        if cfg.extra_secrets_files
-        else cfg.extra_secrets
-    )
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
-    if not input_paths:
-        raise ValueError("at least one input JSONL file is required")
 
     target_dir = Path(out_dir)
     _refuse_symlinks_in_path(target_dir)
@@ -1865,7 +1857,6 @@ def build_corpus(
 
     # Reject any path collision between input files and output directory/artifacts before reading/writing.
     for input_path in input_paths:
-        _refuse_symlinks_in_path(input_path)
         if _paths_collide(input_path, target_dir):
             raise ValueError(f"input path collides with output directory: {input_path}")
         for out_target in output_targets:
@@ -1873,6 +1864,27 @@ def build_corpus(
                 raise ValueError(
                     f"input path {input_path} collides with output artifact {out_target}"
                 )
+
+    # Invalidate manifest first, then all directly trainable files.
+    failure: OSError | None = None
+    for stale in reversed(output_targets):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
+
+    if not input_paths:
+        raise ValueError("at least one input JSONL file is required")
+    for input_path in input_paths:
+        _refuse_symlinks_in_path(input_path)
+    effective_extras = (
+        (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
+        if cfg.extra_secrets_files
+        else cfg.extra_secrets
+    )
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
@@ -1900,7 +1912,7 @@ def build_corpus(
             }
         )
 
-        for line_no, raw_line in enumerate(raw_bytes.splitlines(), 1):
+        for line_no, raw_line in enumerate(raw_bytes.split(b"\n"), 1):
             if not raw_line.strip():
                 continue
             records_read += 1
@@ -1920,7 +1932,7 @@ def build_corpus(
                 )
                 if marked is not None:
                     if cfg.strict:
-                        raise ValueError("quarantined Gym record")
+                        raise ValueError("quarantined Gym record (rights_class or marker)")
                     # Multiple receipts can describe one restricted episode. Match
                     # against the same exported identities as validated traces.
                     for key, blocked in (
@@ -1948,7 +1960,9 @@ def build_corpus(
                 raise ValueError(
                     f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
                 ) from exc
-            except (UnicodeDecodeError, ValueError, OverflowError) as exc:
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{input_path.name}:{line_no}: invalid UTF-8") from exc
+            except (ValueError, OverflowError) as exc:
                 if cfg.strict:
                     raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
                 skipped_invalid += 1
@@ -1968,11 +1982,11 @@ def build_corpus(
 
     unknown_parents = len(lineage.children.keys() - lineage.present)
     blocked_attempts.update(lineage.recover_owners())
-    if blocked_ids or blocked_attempts:
+    if blocked_ids or blocked_attempts or lineage.uncertain:
         blocked_attempts.update(
             trace.attempt_id.strip() for trace in parsed_traces if trace.record_id in blocked_ids
         )
-        inherited = lineage.descendants(blocked_attempts)
+        inherited = lineage.descendants(blocked_attempts) | lineage.uncertain_descendants()
         retained: list[_ParsedTrace] = []
         for trace in parsed_traces:
             copies = valid_copies[trace.record_id]
@@ -2477,7 +2491,9 @@ def build_corpus(
     # Final pre-publication verification over exact bytes of all 6 artifacts
     # (including manifest.json) before writing a single file.
     for payload, _ in artifacts.values():
-        for line in payload.splitlines():
+        for line in payload.split(b"\n"):
+            if not line:
+                continue
             if len(line) > DEFAULT_MAX_LINE_BYTES:
                 raise ValueError("training record exceeds line limit")
             row = _loads_strict_json(line.decode("utf-8"))
@@ -2487,18 +2503,6 @@ def build_corpus(
     if _unsafe_artifact(parsed_manifest, effective_extras):
         raise ValueError("unsafe serialized training artifact")
 
-    # Remove every stale file we can, even if one is immutable. Do not start
-    # a new generation if invalidation was incomplete.
-    _refuse_symlinks_in_path(target_dir)
-    failure: OSError | None = None
-    for stale in reversed(output_targets):  # manifest first
-        try:
-            stale.unlink(missing_ok=True)
-        except OSError as exc:
-            if failure is None:
-                failure = exc
-    if failure is not None:
-        raise failure
     for filename, (payload, _) in artifacts.items():
         _atomic_write_bytes(target_dir / filename, payload)
     manifest_path = target_dir / "manifest.json"

@@ -4186,7 +4186,7 @@ def test_r6_generated_variants_e2e_all_positions_and_dpo(tmp_path: Path) -> None
             expected_sft_surviving += 1
 
     harvest_out = tmp_path / "r6_harvest.jsonl"
-    harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(include_negatives=True))
+    harvested = harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(include_negatives=True))
     corpus_dir = tmp_path / "r6_corpus"
     rep = build_corpus(harvest_out, corpus_dir, BridgeConfig(val_ratio=0.0, include_dpo=True))
 
@@ -4206,6 +4206,9 @@ def test_r6_generated_variants_e2e_all_positions_and_dpo(tmp_path: Path) -> None
 
     assert rep.dropped_unsafe_rows == 0
     assert rep.chat_drops_by_reason.get("redacted_target") == expected_target_drops
+    # Two metadata probes name model-api_key, classified as closed by open_weight.
+    assert harvested.quarantined == 2
+    expected_sft_surviving -= harvested.quarantined
     assert rep.sft_train_count >= expected_sft_surviving - len(explicit_pairs) // 7
 
 
@@ -4796,6 +4799,12 @@ def test_r7_prompt_split_index_trust_and_strict_validation(
     assert legit_rep.skipped_invalid == 0
 
 
+def _make_open_trace(**kwargs: Any) -> dict[str, object]:
+    row = _make_trace_dict(**kwargs)
+    row.update(rights_class="open_weight_oss", served_model="qwen", provider_model="qwen")
+    return row
+
+
 def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: Path) -> None:
     """R8 Blocker 1a: lineage union prevents parent/child train/val leaks across SFT, DPO, RLVR."""
     # Repro of real case: parent (train) -> child (val) -> grandchild (train).
@@ -4822,7 +4831,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
 
     rows: list[dict[str, object]] = [
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_lin",
                 attempt_id=parent_aid,
                 receipt_id="r_p",
@@ -4836,7 +4845,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
             "lineage_attempt_ids": [],
         },
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_lin",
                 attempt_id=child_aid,
                 receipt_id="r_c",
@@ -4850,7 +4859,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
             "lineage_attempt_ids": [parent_aid],
         },
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_lin",
                 attempt_id=grandchild_aid,
                 receipt_id="r_gc",
@@ -4864,7 +4873,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
             "lineage_attempt_ids": [child_aid, parent_aid],
         },
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_lin",
                 attempt_id=neg_aid,
                 receipt_id="r_neg",
@@ -4883,7 +4892,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
             "lineage_attempt_ids": [parent_aid],
         },
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_sib",
                 attempt_id=sib_train_aid,
                 receipt_id="r_st",
@@ -4897,7 +4906,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
             "lineage_attempt_ids": [unexported_root],
         },
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_sib",
                 attempt_id=sib_val_aid,
                 receipt_id="r_sv",
@@ -4919,7 +4928,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
     rows.extend(
         [
             {
-                **_make_trace_dict(
+                **_make_open_trace(
                     problem_id="p_rlvr_iso",
                     attempt_id=rlvr_train_aid,
                     receipt_id="r_rt",
@@ -4933,7 +4942,7 @@ def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: 
                 "lineage_attempt_ids": [],
             },
             {
-                **_make_trace_dict(
+                **_make_open_trace(
                     problem_id="p_rlvr_iso",
                     attempt_id=rlvr_val_aid,
                     receipt_id="r_rv",
@@ -5032,7 +5041,7 @@ def test_r8_same_patch_different_tool_output_transitivity_order_and_legacy(tmp_p
 
     # Notice: C and D omit lineage fields to also verify legacy records without lineage!
     rec_a: dict[str, object] = {
-        **_make_trace_dict(
+        **_make_open_trace(
             problem_id="p_patch",
             attempt_id=aid_a,
             receipt_id="ra",
@@ -5044,7 +5053,7 @@ def test_r8_same_patch_different_tool_output_transitivity_order_and_legacy(tmp_p
         "lineage_attempt_ids": [],
     }
     rec_b: dict[str, object] = {
-        **_make_trace_dict(
+        **_make_open_trace(
             problem_id="p_patch",
             attempt_id=aid_b,
             receipt_id="rb",
@@ -5106,7 +5115,7 @@ def test_r8_empty_val_reports_no_validation_split_in_manifest_and_cli(
     # Give children lexicographically larger IDs so canonical split key == root_aid (hashes to train).
     rows: list[dict[str, object]] = [
         {
-            **_make_trace_dict(
+            **_make_open_trace(
                 problem_id="p_single",
                 attempt_id=root_aid,
                 receipt_id="r_0",
@@ -5124,7 +5133,7 @@ def test_r8_empty_val_reports_no_validation_split_in_manifest_and_cli(
         aid = f"zzz_child_{idx:02d}"
         rows.append(
             {
-                **_make_trace_dict(
+                **_make_open_trace(
                     problem_id="p_single",
                     attempt_id=aid,
                     receipt_id=f"r_{idx}",
@@ -5328,7 +5337,7 @@ def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
         witness_meta={
             "security_acceptance": True,
             "served_model": "actual",
-            "rights_class": "internal",
+            "rights_class": "open_weight_oss",
         },
     )
     if mode == "legacy":
@@ -5347,7 +5356,7 @@ def test_reference_bench_replay(tmp_path: Path, mode: str) -> None:
     assert (meta["model_id"], meta["served_model"], meta["rights_class"]) == (
         "tier:frontier",
         "actual",
-        "internal",
+        "open_weight_oss",
     )
     assert json.loads((out / "manifest.json").read_text())["counts"]["by_model"] == {"actual": 1}
 
@@ -5374,7 +5383,7 @@ def test_metadata_conflicts(tmp_path: Path, key: str) -> None:
 @pytest.mark.parametrize("served", ["  ", "[REDACTED]", "model-[REDACTED:credential]"])
 def test_duplicate_provenance(tmp_path: Path, reverse: bool, served: str) -> None:
     first = _make_trace_dict(
-        witness_meta={"security_acceptance": True, "rights_class": "restricted"}
+        witness_meta={"security_acceptance": True, "rights_class": "open_weight_oss"}
     )
     first["rights_class"] = None
     other = _make_trace_dict()
@@ -5386,12 +5395,12 @@ def test_duplicate_provenance(tmp_path: Path, reverse: bool, served: str) -> Non
     build_corpus(path, out, BridgeConfig(val_ratio=0, strict=True))
     meta = json.loads((out / "sft_train.jsonl").read_text())["metadata"]
     assert "served_model" not in meta
-    assert meta["rights_class"] == "restricted"
+    assert meta["rights_class"] == "open_weight_oss"
     assert json.loads((out / "manifest.json").read_text())["counts"]["by_model"] == {"actual": 1}
     other["rights_class"] = "public"
     path.write_text("\n".join(map(json.dumps, rows)))
-    with pytest.raises(ValueError, match="contradictory rights_class"):
-        build_corpus(path, tmp_path / "bad", BridgeConfig())
+    with pytest.raises(ValueError, match="quarantined"):
+        build_corpus(path, tmp_path / "bad", BridgeConfig(strict=True))
 
 
 @pytest.mark.parametrize(
@@ -5659,6 +5668,7 @@ def test_quarantine_directed_lineage(
     tagged.update(metadata={"rights_class": "unverified_quarantined"}, parent_attempt_id="root")
     del tagged["record_id"]
     root = _make_trace_dict(attempt_id="root")
+    root.update(rights_class="open_weight_oss", served_model="qwen", provider_model="qwen")
     sibling = _make_trace_dict(attempt_id="sibling")
     sibling["parent_attempt_id"] = "root"
     child = _make_trace_dict(attempt_id="bad_child", tool_trace=_episode("forbiddenbody"))
@@ -5823,7 +5833,10 @@ def test_quarantine_identity_recovery(tmp_path: Path, case: str) -> None:
 
 
 def test_quarantine_cycle_terminates() -> None:
+    import os
     import sys
+
+    from swarmlab.rlvr import trace_harvester
 
     subprocess.run(
         [
@@ -5831,6 +5844,7 @@ def test_quarantine_cycle_terminates() -> None:
             "-c",
             'from swarmlab.rlvr.trace_harvester import QuarantineLineage as Q; q=Q(); q.add("a",("T","b")); q.add("b",("a",)); assert q.descendants({"T"})=={"a","b"}',
         ],
+        env={**os.environ, "PYTHONPATH": str(Path(trace_harvester.__file__).resolve().parents[2])},
         check=True,
         timeout=8,
     )
@@ -5856,7 +5870,6 @@ def test_quarantine_inspection_limits_abort(tmp_path: Path, case: str) -> None:
     path = tmp_path / "rows"
     path.write_text(json.dumps(_make_trace_dict(attempt_id="old")))
     build_corpus(path, out)
-    before = {file.name: file.read_bytes() for file in out.iterdir()}
     if case.startswith("recovery"):
         row = _make_trace_dict(attempt_id="T")
         row["lineage_attempt_ids"] = [f"a{i}" for i in range(1000)]
@@ -5876,7 +5889,7 @@ def test_quarantine_inspection_limits_abort(tmp_path: Path, case: str) -> None:
     line_no = len(rows)
     assert f"rows:{line_no}:" in str(error.value)
     assert "closed_model_non_gym" not in str(error.value)
-    assert {file.name: file.read_bytes() for file in out.iterdir()} == before
+    assert {file.name: file.read_bytes() for file in out.iterdir()} == {}
 
 
 def test_quarantine_orphan_owner_known_only_as_parent(tmp_path: Path) -> None:
@@ -5925,3 +5938,36 @@ def test_quarantine_failed_deletion_removes_the_rest(tmp_path: Path, stuck: str)
     assert str(error.value) == failures[0]
     assert attempted[0] == "manifest.json" and len(attempted) == 6
     assert sorted(file.name for file in out.iterdir()) == sorted(failures)
+
+
+@pytest.mark.parametrize("case", ["missing", "closed", "unknown", "orphan"])
+def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
+    parent = _make_trace_dict(attempt_id="parent")
+    child = _make_open_trace(attempt_id="child")
+    child.update(parent_attempt_id="parent", provider_model_verified=True)
+    if case == "closed":
+        parent.update(rights_class="open_weight_oss", served_models=["qwen", "claude"])
+    if case == "unknown":
+        parent.update(rights_class="unrecognized")
+    if case == "orphan":
+        del parent["attempt_id"]
+        parent.update(model="claude")
+    raw = json.dumps(parent)
+    if case == "orphan":
+        raw = raw[:-1] + ',"record_id":"other","receipt_id":"other"}'
+    path = tmp_path / "rows"
+    path.write_text(raw + "\n" + json.dumps(child))
+    report = build_corpus(path, tmp_path / "out")
+    assert report.quarantined_descendants == 1
+    assert report.records_valid == int(case == "missing")
+
+
+def test_utf8_preflight_invalidates_stale_corpus(tmp_path: Path) -> None:
+    path = tmp_path / "rows"
+    out = tmp_path / "out"
+    path.write_text(json.dumps(_make_trace_dict()))
+    build_corpus(path, out)
+    path.write_bytes(path.read_bytes() + b"\n\xff")
+    with pytest.raises(ValueError, match="UTF-8"):
+        build_corpus(path, out)
+    assert not list(out.iterdir())

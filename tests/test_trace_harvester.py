@@ -150,7 +150,7 @@ def _make_attempt(
     parent_attempt_id: str | None = None,
     problem_id: str = "fp2-proved-fast-cpu",
     patch_diff: str = "diff --git a/src/fast.rs b/src/fast.rs\n--- a/src/fast.rs\n+++ b/src/fast.rs\n@@ -1 +1 @@\n-old\n+new\n",
-    model_name: str = "auto-gpt-6.3-astra",
+    model_name: str = "qwen3-coder",
     base_sha: str = "9ceee97713fe8b4602481994976cd52176591d5b",
     metadata: dict[str, str] | None = None,
 ) -> None:
@@ -171,7 +171,18 @@ def _make_attempt(
             },
             "patch_diff": patch_diff,
             "changed_paths": ["src/fast.rs"],
-            "metadata": metadata or {"run_status": "submitted"},
+            "metadata": {
+                **(
+                    {
+                        "rights_class": "open_weight_oss",
+                        "served_model": "qwen",
+                        "provider_model": "qwen",
+                    }
+                    if model_name
+                    else {}
+                ),
+                **(metadata or {"run_status": "submitted"}),
+            },
         },
     )
 
@@ -235,7 +246,7 @@ def _make_trajectory(
         "receipt_id": receipt_id,
         "model": {
             "family": "openai-compatible",
-            "model_name": "auto-gpt-6.3-astra",
+            "model_name": "qwen3-coder",
             "inference_mode": "api",
         },
         "steps": steps,
@@ -373,7 +384,7 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
                     "seq": 1,
                     "ts_ms": 1000,
                     "kind": "tool.exec",
-                    "model_id": "auto-gpt-6.3-astra",
+                    "model_id": "qwen3-coder",
                     "payload": {
                         "rollout_id": win_leg,
                         "tool": "bench",
@@ -413,7 +424,7 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
                     "seq": 3,
                     "ts_ms": 2000,
                     "kind": "oracle.verdict",
-                    "model_id": "auto-gpt-6.3-astra",
+                    "model_id": "qwen3-coder",
                     "payload": {
                         "attempt_id": win_id,
                         "receipt_id": "2" * 32,
@@ -489,6 +500,9 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
     assert win.delta_pct is not None and win.delta_pct > 5.0
     assert 0.0 < win.reward <= 1.0
     assert win.witness_meta == {
+        "served_model": "qwen",
+        "provider_model": "qwen",
+        "rights_class": "open_weight_oss",
         "witness_node": "robot-swarm-6",
         "witness_daemon_id": "daemon-witness-06",
         "security_acceptance": True,
@@ -875,7 +889,7 @@ def test_incremental_dedup_corrupt_resilience_and_symlink_refusal(tmp_path: Path
     )
 
     # Inject corrupt/truncated lines in journal + corrupt receipt JSON.
-    journal_path = run_dir / "journals" / f"{leg_id}.jsonl"
+    journal_path = run_dir / "journals" / "unrelated.jsonl"
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal_path.write_text(
         json.dumps({"event": "exec_started", "turn": 0})
@@ -1070,8 +1084,11 @@ def test_mixed_receipts_bounds_and_corrupt_sqlite(tmp_path: Path) -> None:
     run_id = "run-edge-001"
     _make_problem(run_dir, direction="minimize", baseline_metric=None)
 
-    # Corrupt telemetry.sqlite file should increment skipped_corrupt, not crash.
+    # Unreadable telemetry cannot be ignored.
     (run_dir / "telemetry.sqlite").write_bytes(b"not-a-valid-sqlite-database")
+    with pytest.raises(ValueError, match="telemetry"):
+        harvest_run(run_dir, HarvestConfig())
+    (run_dir / "telemetry.sqlite").unlink()
 
     # Flaky attempt: 3 passes + 1 attested fail -> fails closed out of positive splits.
     flaky_id = "1" * 32
@@ -1144,7 +1161,7 @@ def test_mixed_receipts_bounds_and_corrupt_sqlite(tmp_path: Path) -> None:
             max_trace_events=4,
         ),
     )
-    assert report.skipped_corrupt == 1
+    assert report.skipped_corrupt == 0
     assert report.records_written == 1
     assert report.sft_positive == 1
     assert traces[0].attempt_id == big_id
@@ -1194,7 +1211,7 @@ def _build_real_attempt(
         contributor_id="fleet-real-test",
         model=ModelInfo(
             family="openai-compatible",
-            model_name="auto-gpt-6.3-astra",
+            model_name="qwen3-coder",
             inference_mode="api",
         ),
         hypothesis="real-writer integration patch",
@@ -1279,7 +1296,7 @@ def test_real_writers_deterministic_replicates_relay_and_telemetry(tmp_path: Pat
             kind=EventKind.ORACLE_VERDICT,
             tick=1,
             ts_ms=1000,
-            model_id="auto-gpt-6.3-astra",
+            model_id="qwen3-coder",
             payload={
                 "attempt_id": attempt.attempt_id,
                 "receipt_id": r1.receipt_id,
@@ -1298,7 +1315,7 @@ def test_real_writers_deterministic_replicates_relay_and_telemetry(tmp_path: Pat
             kind=EventKind.LEG_COMPLETED,
             tick=2,
             ts_ms=2000,
-            model_id="auto-gpt-6.3-astra",
+            model_id="qwen3-coder",
             payload={
                 "attempt_id": attempt.attempt_id,
                 "leg_id": f"{run_id}-leg-000",
@@ -2357,6 +2374,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
     _make_attempt(
         run_dir,
         attempt_id=attempt_id,
+        metadata={"served_model": "actual"},
         problem_id=problem_id,
         model_name="",
         patch_diff="diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
@@ -2385,7 +2403,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
                 "served_model": "actual",
                 "rights_class": None,
                 "provenance": "first",
-                "metadata": {"rights_class": "internal", "provenance": "second"},
+                "metadata": {"rights_class": "open_weight_oss", "provenance": "second"},
                 "verdict": "pass",
                 "metric_value": 0.80,
                 "replicates": 3,
@@ -2440,7 +2458,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
     assert traces[0].model_id == "tier:frontier"
     assert "provenance" not in traces[0].witness_meta
     assert traces[0].witness_meta["served_model"] == "actual"
-    assert traces[0].witness_meta["rights_class"] == "internal"
+    assert traces[0].witness_meta["rights_class"] == "open_weight_oss"
 
 
 def test_r5_ancestor_symlink_output_and_secrets_file_refusal(tmp_path: Path) -> None:
@@ -2862,10 +2880,10 @@ def test_harvest_quarantine_clean_bytes(tmp_path: Path) -> None:
     out = tmp_path / "out"
     cfg = HarvestConfig(min_replicates=1)
     harvest_to_jsonl([run], out, cfg)
-    # Clean-only fixture bytes at 0801e14.
+    # Clean-only open checkpoint fixture bytes.
     assert (
         _sha256(out.read_text())
-        == "548b008fa4ed4e551f1eb75a21663db6818cf714159ad30f2708142d6dc5860d"
+        == "6d4d3106a5555fc4c61248cae99f7083a5ecaa70f9e7aafeca4087c1a971a17b"
     )
     _write_json(
         run / "journals/winner.jsonl",
@@ -3324,3 +3342,100 @@ def test_quarantine_index_recovery_limit_location(tmp_path: Path) -> None:
     assert (
         str(error.value) == "index.jsonl:1002: quarantine owner recovery exceeds inspection limit"
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "claude",
+        "missing",
+        "truncated",
+        "symlink",
+        "journal",
+        "trajectory",
+        "top",
+        "turn",
+        "duplicate",
+    ],
+)
+def test_quarantine_evidence_without_valid_trajectory(tmp_path: Path, case: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="parent")
+    _make_attempt(run, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(run, attempt_id="child", receipt_id="proof")
+    ledger = run / "ledger"
+    parent = ledger / "attempts/parent.json"
+    doc = json.loads(parent.read_text())
+    marker = {"attempt_id": "parent", "model": "claude-3"}
+    if case in ("missing", "claude"):
+        doc["metadata"] = {}
+        doc["model"] = "claude-3" if case == "claude" else None
+        _write_json(parent, doc)
+    elif case == "truncated":
+        parent.write_text("{")
+    elif case == "symlink":
+        parent.unlink()
+        parent.symlink_to(tmp_path / "missing")
+    elif case == "journal":
+        (run / "journals").mkdir()
+        (run / "journals/parent.jsonl").write_text("{")
+    elif case == "trajectory":
+        path = ledger / "trajectories/any.jsonl"
+        path.parent.mkdir()
+        path.write_text(json.dumps({**marker, "text": "x\u2028y\u0085z"}, ensure_ascii=False))
+    else:
+        path = ledger / "transcripts" / ("a" * 64 + ".json")
+        _write_json(
+            path,
+            marker
+            if case == "top"
+            else {
+                "attempt_id": "parent",
+                "transcript": {"turn_provenance": [{"provider_model": "claude"}]},
+            },
+        )
+        if case == "duplicate":
+            path.write_text('{"x":1,"x":2}')
+            with pytest.raises(ValueError, match="duplicate field"):
+                harvest_run(run, HarvestConfig(min_replicates=1))
+            return
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert not traces and report.quarantined_descendants == 1
+
+
+@pytest.mark.parametrize("source", ["status", "receipt", "telemetry", "journal"])
+def test_quarantine_alias_only_in_evidence(tmp_path: Path, source: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    marker = {"attempt_id": "private", "model": "claude"}
+    if source == "status":
+        _write_json(run / "status.json", {"summary": {"legs": [marker]}})
+    elif source == "receipt":
+        _write_json(run / "ledger/receipts/r.json", marker)
+    elif source == "telemetry":
+        _create_telemetry_db(
+            run / "telemetry.sqlite",
+            run_id="run",
+            events=[(1, "metric.sample", {"payload": marker})],
+        )
+    else:
+        _write_json(run / "journals/j.jsonl", marker)
+    out = tmp_path / "out"
+    _write_json(
+        out, {"attempt_id": "[REDACTED]", "record_id": compute_record_id("[REDACTED]", None)}
+    )
+    harvest_to_jsonl([run], out, HarvestConfig(extra_secrets=("private",)), append_dedup=True)
+    assert not out.read_bytes()
+
+
+def test_quarantine_append_receipt_only_descendant(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="parent", model_name="claude")
+    _make_attempt(run, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(run, attempt_id="child", receipt_id="proof")
+    out = tmp_path / "out"
+    _write_json(out, {"receipt_id": "proof", "record_id": compute_record_id("child", "proof")})
+    harvest_to_jsonl([run], out, HarvestConfig(min_replicates=1), append_dedup=True)
+    assert not out.read_bytes()

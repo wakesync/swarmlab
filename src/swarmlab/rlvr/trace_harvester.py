@@ -71,6 +71,7 @@ from typing import Final, Literal, cast
 
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
 from swarmlab.contracts.ledger_import import file_view
+from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.core.relay import witnessed_median
 from swarmlab.harness.reasoning import safe_reasoning
 from swarmlab.rlvr._secret_guard import (
@@ -269,6 +270,20 @@ _GYM_MARKERS = frozenset(
 )
 
 
+def _open_parent(obj: Mapping[str, object]) -> bool:
+    fields = {
+        **(_as_dict(obj.get("witness_meta")) or {}),
+        **(_as_dict(obj.get("metadata")) or {}),
+        **obj,
+    }
+    served = open_identity(fields.get("served_model"))
+    return (
+        fields.get("rights_class") == "open_weight_oss"
+        and served is not None
+        and served == open_identity(fields.get("provider_model"))
+    )
+
+
 def is_gym_quarantined(source: dict[str, object]) -> bool:
     """Inspect raw labels before projection. Only JSON false negates a marker key.
 
@@ -295,6 +310,21 @@ def is_gym_quarantined(source: dict[str, object]) -> bool:
                 return True
             for raw_key, item in mapping.items():
                 key = raw_key.strip().casefold()
+                if key == "rights_class" and item is not None and item != "open_weight_oss":
+                    return True
+                if key in {
+                    "model",
+                    "model_id",
+                    "model_name",
+                    "served_model",
+                    "provider_model",
+                    "served_models",
+                    "provider_models",
+                }:
+                    for model in _as_list(item) or [item]:
+                        name = (_as_dict(model) or {}).get("model_name", model)
+                        if isinstance(name, str) and is_closed_model(name):
+                            return True
                 if key in _GYM_MARKERS and item is not False:
                     return True
                 if key in _LABEL_KEYS and isinstance(item, str):
@@ -312,7 +342,7 @@ def is_gym_quarantined(source: dict[str, object]) -> bool:
                     or isinstance(item, str)
                     or "rights" in key
                     or key in _LABEL_KEYS
-                    or key in {"metadata", "witness_meta", "provenance"}
+                    or key in {"metadata", "witness_meta", "provenance", "turn_provenance"}
                 ) and tagged(item, depth + 1):
                     return True
         return False
@@ -334,6 +364,7 @@ class QuarantineLineage:
     def __init__(self) -> None:
         self.children: dict[str, set[str]] = {}
         self.present: set[str] = set()
+        self.uncertain: set[str] = set()
         self.orphans: dict[str | None, set[str]] = {}
         self.last_orphan_source = ""
         self.aliases: dict[str, str] = {}
@@ -366,6 +397,8 @@ class QuarantineLineage:
 
         children = ids("attempt_id")
         self.present.update(children)
+        if redact_with is not None and not _open_parent(obj):
+            self.uncertain.update(children)
         chain = ids("lineage_attempt_ids")
         # The harvester writes nearest parent first. This also recovers
         # edges for ancestors whose own rows predate lineage export.
@@ -378,14 +411,20 @@ class QuarantineLineage:
             self.add(child, parents)
 
     def note_orphan(self, obj: Mapping[str, object], source: str) -> None:
-        """Retain a tagged record digest when the attempt ID is missing."""
-        if _as_nonempty_str(obj.get("attempt_id")):
+        attempts = obj.get("attempt_id")
+        if all(_as_nonempty_str(a) for a in _as_list(attempts) or [attempts]):
             return
-        rid = _as_nonempty_str(obj.get("record_id"))
-        receipt = _as_nonempty_str(obj.get("receipt_id"))
-        if rid and _RECORD_ID_RE.fullmatch(rid.strip()):
-            self.orphans.setdefault(receipt, set()).add(rid.strip())
-            self.last_orphan_source = source
+        records, receipts = obj.get("record_id"), obj.get("receipt_id")
+        ids = _as_list(records) or [records]
+        owners = _as_list(receipts) or [receipts]
+        if len(ids) * len(owners) > 100_000:
+            raise QuarantineLimitError(f"{source}: ambiguous orphan")
+        for value in ids:
+            rid = _as_nonempty_str(value)
+            if rid and _RECORD_ID_RE.fullmatch(rid.strip()):
+                for owner in owners:
+                    self.orphans.setdefault(_as_nonempty_str(owner), set()).add(rid.strip())
+                self.last_orphan_source = source
 
     def recover_owners(self) -> set[str]:
         """Match missing owners against known IDs without unbounded pair scans."""
@@ -407,6 +446,15 @@ class QuarantineLineage:
             for aid in candidates
             if compute_record_id(aid, receipt) in digests
         }
+
+    def uncertain_descendants(self) -> set[str]:
+        seeds = {
+            child
+            for aid in self.uncertain
+            for child in self.children.get(aid, ())
+            if self.aliases.get(child, child) != self.aliases.get(aid, aid)
+        }
+        return seeds | self.descendants(seeds)
 
     def descendants(self, direct: set[str]) -> set[str]:
         """Iterative closure handles cross-file chains, duplicate edges and cycles."""
@@ -439,6 +487,8 @@ class _Quarantine:
     def register_attempt(self, aid: str, obj: Mapping[str, object]) -> None:
         aid = aid.strip()
         self.attempts.add(aid)
+        if not _open_parent(obj):
+            self.lineage.uncertain.add(aid)
         problem = _as_nonempty_str(obj.get("problem_id"))
         if problem and self.problems.setdefault(aid, problem) != problem:
             self.problems[aid] = "unknown"
@@ -460,6 +510,8 @@ class _Quarantine:
                 self.lineage.observe(part, source=source)
             if receipt := _as_nonempty_str(part.get("receipt_id")):
                 nodes.append(("receipt", receipt))
+            if tid := _as_nonempty_str(part.get("trajectory_id")):
+                nodes.append((f"transcript:{self.run}", tid))
             for fields in (part, _as_dict(part.get("metadata")) or {}):
                 for key in ("rollout_id", "leg_id"):
                     if rid := _as_nonempty_str(fields.get(key)):
@@ -482,18 +534,25 @@ class _Quarantine:
         self.edges.setdefault(second, set()).add(first)
 
     def resolve(self, extras: Sequence[str]) -> None:
-        if not self.blocked:
+        if not self.blocked and not self.lineage.uncertain:
             return
         # An owner or seed may exist only in a previous output/index. Its ID
         # there can be the raw or exported spelling. Count the raw owner once.
-        for aid in self.attempts.union(self.lineage.children):
+        for aid in (
+            self.attempts
+            | self.lineage.children.keys()
+            | self.lineage.present
+            | {aid for kind, aid in self.blocked if kind == "attempt"}
+            | {aid for kind, aid in self.edges if kind == "attempt"}
+        ):
             safe_id = redact_secrets(aid, extras)
             if safe_id != aid:
                 # Prior record IDs hash the exported spelling. Check both
                 # spellings without an extra redaction pass over the ledger.
-                if self.lineage.orphans:
-                    self.lineage.aliases.setdefault(safe_id, aid)
                 self.link(("attempt", aid), ("attempt", safe_id))
+                self.lineage.aliases[aid] = safe_id
+                if aid in self.lineage.uncertain or safe_id in self.lineage.uncertain:
+                    self.lineage.uncertain.update((aid, safe_id))
                 self.lineage.add(aid, (safe_id,))
                 self.lineage.add(safe_id, (aid,))
                 if aid in self.attempts:
@@ -896,7 +955,7 @@ def _read_text_nofollow(path: Path, *, max_bytes: int = _MAX_READ_FILE_BYTES) ->
             if total > max_bytes:
                 raise ValueError(f"file exceeds maximum read size ({max_bytes} bytes): {path}")
             chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        return b"".join(chunks).decode("utf-8")
     finally:
         os.close(fd)
 
@@ -1017,11 +1076,14 @@ def _load_problems(
 def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _ParsedAttempt]:
     attempts: dict[str, _ParsedAttempt] = {}
     attempts_dir = ledger_dir / "attempts"
-    if attempts_dir.is_symlink() or not attempts_dir.is_dir():
+    if attempts_dir.is_symlink():
+        raise ValueError("symlink attempts directory")
+    if not attempts_dir.is_dir():
         return attempts
     for entry in sorted(attempts_dir.glob("*.json")):
         obj = _load_json_object(entry, counters)
         if obj is None:
+            counters.quarantine.blocked.add(("attempt", entry.stem))
             continue
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
         counters.quarantine.observe(obj, source=f"{entry.name}:1")
@@ -1096,14 +1158,15 @@ def _resolve_attempt_lineage(
 def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
     index = _ReceiptIndex()
     receipts_dir = ledger_dir / "receipts"
-    if receipts_dir.is_symlink() or not receipts_dir.is_dir():
+    if receipts_dir.is_symlink():
+        raise ValueError("symlink receipts directory")
+    if not receipts_dir.is_dir():
         return index
 
     for entry in sorted(receipts_dir.glob("*.json")):
-        if entry.is_symlink() or not entry.is_file():
-            continue
         obj = _load_json_object(entry, counters)
         if obj is None:
+            counters.quarantine.blocked.add(("receipt", entry.stem))
             index.tainted_receipt_ids.add(entry.stem)
             continue
 
@@ -1275,8 +1338,26 @@ def _visible(summary: object, content: object, turn: int) -> str:
     return content
 
 
+def _observe_transcript(
+    doc: dict[str, object],
+    counters: _MutableCounters,
+    source: str,
+    trajectory: dict[str, object] | None = None,
+) -> None:
+    transcript = _as_dict(doc.get("transcript")) or {}
+    counters.quarantine.observe(
+        doc, source=source, payload=trajectory, marked=is_gym_quarantined(transcript)
+    )
+    for value in _as_list(transcript.get("turn_provenance")) or ():
+        if turn := _as_dict(value):
+            counters.quarantine.observe(doc, source=source, payload=turn)
+
+
 def _verify_transcript(
-    ledger: Path, trajectory: dict[str, object], steps: list[dict[str, object]]
+    ledger: Path,
+    trajectory: dict[str, object],
+    steps: list[dict[str, object]],
+    counters: _MutableCounters,
 ) -> str:
     tid = _as_str(trajectory.get("trajectory_id")) or ""
     directory = ledger / "transcripts"
@@ -1290,10 +1371,13 @@ def _verify_transcript(
         if "\ufffd" in raw:
             raise ValueError
         doc = _as_dict(json.loads(raw, object_pairs_hook=_unique_fields)) or {}
+        _observe_transcript(doc, counters, path.name, trajectory)
         messages = _as_list((_as_dict(doc.get("transcript")) or {}).get("messages"))
         if not messages or len(messages) < 3:
             raise ValueError
-    except (ValueError, OSError, RecursionError):
+    except (_DuplicateField, RecursionError):
+        raise
+    except (ValueError, OSError):
         return "invalid_transcript"
     if any(
         doc.get(key) != trajectory.get(key) for key in ("trajectory_id", "attempt_id", "problem_id")
@@ -1377,7 +1461,7 @@ def _verify_transcript(
                 j += 1
         if any(s["tool"] not in ("witness.verify", "witness.screen") for s in steps[i:]):
             raise ValueError
-    except (IndexError, KeyError, ValueError, RecursionError):
+    except (IndexError, KeyError, ValueError):
         return "transcript_mismatch"
     steps[0].update(
         input_summary=prompt,
@@ -1393,18 +1477,25 @@ def _load_trajectory_steps(
     ledger_dir: Path, counters: _MutableCounters
 ) -> dict[tuple[str, str], list[dict[str, object]]]:
     steps_by_key: dict[tuple[str, str], list[dict[str, object]]] = {}
+    directory = ledger_dir / "transcripts"
+    if directory.is_symlink():
+        raise ValueError("symlink transcript directory")
+    for path in sorted(directory.glob("*.json")):
+        doc = _load_json_object(path, counters)
+        if not doc:
+            counters.quarantine.blocked.add((f"transcript:{counters.quarantine.run}", path.stem))
+        else:
+            _observe_transcript(doc, counters, path.name, {"trajectory_id": path.stem})
     traj_dir = ledger_dir / "trajectories"
-    if traj_dir.is_symlink() or not traj_dir.is_dir():
+    if traj_dir.is_symlink():
+        raise ValueError("symlink trajectories directory")
+    if not traj_dir.is_dir():
         return steps_by_key
     for entry in sorted(traj_dir.glob("*.jsonl")):
         if entry.is_symlink() or not entry.is_file():
-            continue
-        try:
-            text = _read_text_nofollow(entry)
-        except (OSError, ValueError):
-            counters.skipped_corrupt += 1
-            continue
-        for line_no, raw_line in enumerate(text.splitlines(), 1):
+            raise ValueError(f"unreadable trajectory: {entry.name}")
+        text = _read_text_nofollow(entry)
+        for line_no, raw_line in enumerate(text.split("\n"), 1):
             line = raw_line.strip()
             if not line:
                 continue
@@ -1412,9 +1503,8 @@ def _load_trajectory_steps(
                 parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
             except _DuplicateField as exc:
                 raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
-            except (ValueError, RecursionError):
-                counters.skipped_corrupt += 1
-                continue
+            except ValueError as exc:
+                raise ValueError(f"{entry.name}:{line_no}: unreadable trajectory") from exc
             obj = _as_dict(parsed)
             if obj is None:
                 counters.skipped_corrupt += 1
@@ -1460,11 +1550,9 @@ def _load_trajectory_steps(
             traj_rid_valid = raw_traj_rid is None or (
                 isinstance(raw_traj_rid, str) and bool(raw_traj_rid.strip())
             )
-            reason = (
-                _verify_transcript(ledger_dir, obj, segment)
-                if len(segment) == len(steps_raw) and traj_rid_valid
-                else "transcript_mismatch"
-            )
+            reason = _verify_transcript(ledger_dir, obj, segment, counters)
+            if len(segment) != len(steps_raw) or not traj_rid_valid:
+                reason = "transcript_mismatch"
             if isinstance(raw_traj_rid, str) and raw_traj_rid.strip():
                 for record in segment:
                     record["_trajectory_receipt_id"] = raw_traj_rid
@@ -1482,8 +1570,9 @@ def _load_status_metadata(run_dir: Path, counters: _MutableCounters) -> _StatusM
         return _StatusMetadata(None, {}, set(), set(), set())
     obj = _load_json_object(status_path, counters)
     if obj is None:
-        return _StatusMetadata(None, {}, set(), set(), set())
+        raise ValueError("unreadable status.json")
 
+    counters.quarantine.observe(obj, source="status.json:1")
     run_id = _as_nonempty_str(obj.get("run_id"))
     leg_by_attempt: dict[str, dict[str, object]] = {}
     rollout_to_attempts: dict[str, set[str]] = {}
@@ -1738,9 +1827,8 @@ def _load_telemetry(
                     "SELECT seq, kind, event_json FROM events ORDER BY seq ASC"
                 ).fetchall()
                 rows = [(None, r[0], r[1], r[2]) for r in raw_rows]
-    except sqlite3.DatabaseError:
-        counters.skipped_corrupt += 1
-        return index
+    except sqlite3.DatabaseError as exc:
+        raise ValueError("unreadable telemetry database") from exc
 
     rollout_to_attempts: dict[str, set[str]] = {}
     attempt_to_rollouts: dict[str, set[str]] = {}
@@ -1756,15 +1844,13 @@ def _load_telemetry(
             continue
         row_run_raw, seq_raw, kind_raw, event_json_raw = row
         if not isinstance(kind_raw, str) or not isinstance(event_json_raw, str):
-            counters.skipped_corrupt += 1
-            continue
+            raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event")
         try:
             parsed: object = json.loads(event_json_raw, object_pairs_hook=_unique_fields)
         except _DuplicateField as exc:
             raise _DuplicateField(f"{db_path.name}:{row_no}: duplicate field") from exc
-        except ValueError:
-            counters.skipped_corrupt += 1
-            continue
+        except ValueError as exc:
+            raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event") from exc
         event_obj = _as_dict(parsed)
         if event_obj is None:
             counters.skipped_corrupt += 1
@@ -1950,18 +2036,22 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
     """Read ``journals/*.jsonl`` keyed by filename stem (rollout_id or attempt_id)."""
     journals: dict[str, list[_JournalEntry]] = {}
     journals_dir = run_dir / "journals"
-    if journals_dir.is_symlink() or not journals_dir.is_dir():
+    if journals_dir.is_symlink():
+        raise ValueError("symlink journals directory")
+    if not journals_dir.is_dir():
         return journals
     for entry in sorted(journals_dir.glob("*.jsonl")):
         if entry.is_symlink() or not entry.is_file():
+            counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
             continue
         try:
             text = _read_text_nofollow(entry)
         except (OSError, ValueError):
+            counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
             counters.skipped_corrupt += 1
             continue
         events: list[_JournalEntry] = []
-        for line_no, raw_line in enumerate(text.splitlines(), 1):
+        for line_no, raw_line in enumerate(text.split("\n"), 1):
             line = raw_line.strip()
             if not line:
                 continue
@@ -1970,10 +2060,12 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             except _DuplicateField as exc:
                 raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
             except ValueError:
+                counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
                 counters.skipped_corrupt += 1
                 continue
             obj = _as_dict(parsed)
             if obj is None:
+                counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
                 counters.skipped_corrupt += 1
                 continue
             counters.quarantine.observe(obj, journal=entry.stem, source=f"{entry.name}:{line_no}")
@@ -3138,10 +3230,12 @@ def _finish_harvest(
     direct = {identity for kind, identity in quarantine.blocked if kind == "attempt"}
     # Ownership is symmetric; ancestry is not. Resolve them separately so a
     # marked child cannot taint its ancestors or their other descendants.
-    if direct:
+    if direct or quarantine.lineage.uncertain:
         for trace in traces:
             quarantine.lineage.add(trace.attempt_id, trace.lineage_attempt_ids)
-    inherited = quarantine.lineage.descendants(direct)
+    inherited = quarantine.lineage.descendants(direct) | (
+        quarantine.lineage.uncertain_descendants() - direct
+    )
     counters.quarantined = len(direct & quarantine.attempts)
     counted = inherited & quarantine.attempts
     counters.quarantined_descendants = len(counted)
@@ -3149,12 +3243,16 @@ def _finish_harvest(
         redact_secrets(quarantine.problems.get(aid, "unknown"), extras) for aid in counted
     )
     counters.quarantined_descendants_by_problem = dict(sorted(losses.items()))
-    for aid in inherited:
-        node = ("attempt", aid)
-        quarantine.blocked.add(node)
-        quarantine.blocked.update(
-            edge for edge in quarantine.edges.get(node, ()) if edge[0] == "record"
-        )
+    pending: list[_Node] = [("attempt", aid) for aid in inherited]
+    seen = set(pending)
+    quarantine.blocked.update(pending)
+    while pending:
+        for edge in quarantine.edges.get(pending.pop(), ()):
+            if edge not in seen:
+                seen.add(edge)
+                pending.append(edge)
+                if edge[0] == "record":
+                    quarantine.blocked.add(edge)
     kept: list[HarvestedTrace] = []
     for trace in traces:
         if ("attempt", trace.attempt_id.strip()) in quarantine.blocked:
@@ -3230,7 +3328,7 @@ def _load_record_index_file(
     valid_lines: list[str] = []
     skipped_corrupt = 0
 
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+    for line_no, raw_line in enumerate(text.split("\n"), start=1):
         line = raw_line.strip()
         if not line:
             continue
