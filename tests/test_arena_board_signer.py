@@ -42,6 +42,7 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.models import HostTelemetry
 from swarmlab.mcp import board_signer as bs
+from swarmlab.mcp import join_cli
 from swarmlab.telemetry import arena_board_verifier as reader
 from witness_signing import WITNESS_KEY, seal, sign_receipt
 
@@ -233,11 +234,7 @@ def test_registry_matches_the_real_packs() -> None:
     assert set(bs.PUBLIC_PACKS) == {path.name for path in PROBLEMS.iterdir()}
 
 
-def _wire_safe(pack: str) -> bool:
-    return not any(":" in name for name in bs.PUBLIC_PACKS[pack])
-
-
-@pytest.mark.parametrize("pack", sorted(filter(_wire_safe, bs.PUBLIC_PACKS)))
+@pytest.mark.parametrize("pack", sorted(bs.PUBLIC_PACKS))
 def test_signed_snapshot_passes_the_offline_verifier(pack: str, tmp_path: Path) -> None:
     """End to end: sign_snapshot, write_snapshot, then the merged verify_board."""
     problem_id, public = next(iter(bs.PUBLIC_PACKS[pack].items()))
@@ -269,19 +266,206 @@ def test_signed_snapshot_passes_the_offline_verifier(pack: str, tmp_path: Path) 
     assert {row["contributor"] for row in public_board["rows"]} == {"Player-1"}
 
 
-@pytest.mark.parametrize("pack", sorted(p for p in bs.PUBLIC_PACKS if not _wire_safe(p)))
-def test_problem_ids_the_verifier_cannot_pin_are_refused(
-    pack: str, fast: ProblemSpec, good: VerificationReceipt
+@pytest.mark.parametrize(
+    "bad_problem_id",
+    [
+        "",
+        ":",
+        ":a",
+        "a:",
+        "a::b",
+        "a:../b",
+        "a:..:b",
+        "..:a",
+        "a:..",
+        "a..b",
+        ".a",
+        "a.",
+        "a:.b",
+        "a.:b",
+        "a/b",
+        "a:b/c",
+        "a\\b",
+        "a: b",
+        "a:b\n",
+        "a:\x00b",
+        "a:\x1b[31m",
+        "Algo:Task",
+        "a:" + "x" * 127,
+    ],
+)
+def test_malformed_problem_ids_are_refused_by_signer_and_verifier(
+    bad_problem_id: str, fast: ProblemSpec, good: VerificationReceipt
 ) -> None:
-    for problem_id, public in bs.PUBLIC_PACKS[pack].items():
-        with pytest.raises(ValueError, match="problem_id"):
-            _reader_pins(pack, problem_id)
-        pin = _pin(fast).model_copy(
-            update={"problem_id": problem_id, "direction": public.direction}
+    lock = hashlib.sha256((PROBLEMS / FAST / "lock.json").read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        reader.Pin(
+            pack_id=FAST,
+            problem_id=bad_problem_id,
+            pack_sha256=lock,
+            lock_sha256=lock,
+            direction=MetricDirection.MAXIMIZE,
         )
-        receipt = seal(good.model_copy(update={"problem_id": problem_id}))
-        with pytest.raises(bs.BoardSignerError, match="cannot carry"):
-            _board(pack, receipt, problem_pins=[pin])
+    with pytest.raises(ValueError):
+        bs.ProblemPin(
+            problem_id=bad_problem_id,
+            direction=MetricDirection.MAXIMIZE,
+            command_sha256=sha256_text(shlex.join(fast.verifier.command)),
+            base_sha=fast.base_sha,
+        )
+    assert not bs._is_valid_wire_problem_id(bad_problem_id)
+    if bad_problem_id:
+        receipt = seal(good.model_copy(update={"problem_id": bad_problem_id}))
+        with pytest.raises(bs.BoardSignerError, match="cannot carry") as caught:
+            _board(FAST, receipt)
+        assert str(caught.value).isprintable()
+        assert bad_problem_id not in str(caught.value)
+    assert (
+        len(bad_problem_id) == 0
+        or len(bad_problem_id) > 128
+        or join_cli._BOARD_PROBLEM_ID_RE.fullmatch(bad_problem_id) is None
+    )
+
+
+def test_colon_problem_id_length_boundary(fast: ProblemSpec) -> None:
+    at_cap = "a:" + "x" * 126
+    assert len(at_cap) == 128
+    assert bs._is_valid_wire_problem_id(at_cap)
+    bs.ProblemPin(
+        problem_id=at_cap,
+        direction=MetricDirection.MAXIMIZE,
+        command_sha256=sha256_text(shlex.join(fast.verifier.command)),
+        base_sha=fast.base_sha,
+    )
+    lock = hashlib.sha256((PROBLEMS / FAST / "lock.json").read_bytes()).hexdigest()
+    reader.Pin(
+        pack_id=FAST,
+        problem_id=at_cap,
+        pack_sha256=lock,
+        lock_sha256=lock,
+        direction=MetricDirection.MAXIMIZE,
+    )
+    assert join_cli._BOARD_PROBLEM_ID_RE.fullmatch(at_cap) is not None
+
+
+@pytest.mark.parametrize(
+    ("pack", "primary_id", "secondary_id"),
+    [
+        (
+            "cpu-perf-regression-v1",
+            "cpu-perf-regression-v1:ledger",
+            "cpu-perf-regression-v1:postings",
+        ),
+        ("algo-opt-pack-v1", "algo-opt-pack-v1:suffix_match", "algo-opt-pack-v1:graph_scc"),
+        ("oss-ticket-pack-v1", "oss-ticket-pack-v1:query", "oss-ticket-pack-v1:release"),
+    ],
+)
+def test_colon_packs_end_to_end_signer_verifier_and_join_cli(
+    pack: str,
+    primary_id: str,
+    secondary_id: str,
+    fast: ProblemSpec,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Full 3-layer interop: board_signer -> verify_board -> join_cli status --problem-pin."""
+    primary_spec = fast.model_copy(
+        update={
+            "problem_id": primary_id,
+            "verifier": fast.verifier.model_copy(update={"direction": MetricDirection.MAXIMIZE}),
+        }
+    )
+    secondary_spec = fast.model_copy(
+        update={
+            "problem_id": secondary_id,
+            "verifier": fast.verifier.model_copy(update={"direction": MetricDirection.MAXIMIZE}),
+        }
+    )
+    rows = [
+        bs.ArenaRow(_receipt(primary_spec, 1.5, "p1"), "Player-1"),
+        bs.ArenaRow(_receipt(primary_spec, 4.25, "p2"), "Player-2"),
+        bs.ArenaRow(_receipt(secondary_spec, 9.0, "s1"), "Player-3"),
+    ]
+    pins = [_pin(primary_spec), _pin(secondary_spec)]
+    snapshot = _board(pack, *rows, problem_pins=pins)
+    assert _ok(snapshot, expected_pins=bs.load_pack_pins(PROBLEMS / pack), problem_pins=pins)
+
+    out = tmp_path / f"{pack}-board.json"
+    bs.write_snapshot(out, snapshot)
+
+    # Layer 2: offline verifier accepts the signed board with colon-ID pins.
+    public_board = _read(out.read_bytes(), pack, primary_id, secondary_id)
+    assert public_board["version"] == "arena-board-v1"
+    assert public_board["count"] == 3
+    primary_rows = [row for row in public_board["rows"] if row["problem_id"] == primary_id]
+    assert [(row["rank"], row["metric"], row["contributor"]) for row in primary_rows] == [
+        (1, 4.25, "Player-2"),
+        (2, 1.5, "Player-1"),
+    ]
+
+    # Layer 3: join_cli status verifies the signed board and filters by --problem-pin.
+    rc = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(out),
+            "--board-pubkey",
+            BOARD_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            primary_id,
+            "--json",
+        ]
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0, data
+    assert data["ok"] is True
+    assert data["hill_id"] == primary_id
+    assert data["pack_id"] == pack
+    assert data["direction"] == "maximize"
+    assert data["active_frontier_score"] == 4.25
+    assert data["verified_receipt_count"] == 2
+    assert data["signature_verified"] is True
+    assert data["min_evidence_level"] == "verified_oracle"
+    assert data["snapshot_sha256"] == public_board["snapshot_sha256"]
+
+    # Pinning the secondary colon problem_id selects its receipt; omitting --problem-pin refuses.
+    rc_sec = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(out),
+            "--board-pubkey",
+            BOARD_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--problem-pin",
+            secondary_id,
+            "--json",
+        ]
+    )
+    sec_data = json.loads(capsys.readouterr().out)
+    assert rc_sec == 0, sec_data
+    assert sec_data["hill_id"] == secondary_id
+    assert sec_data["active_frontier_score"] == 9.0
+    assert sec_data["verified_receipt_count"] == 1
+
+    rc_unpinned = join_cli.main(
+        [
+            "status",
+            "--snapshot",
+            str(out),
+            "--board-pubkey",
+            BOARD_KEY.public_key_hex,
+            "--witness-pubkey",
+            WITNESS_KEY.public_key_hex,
+            "--json",
+        ]
+    )
+    unpinned_data = json.loads(capsys.readouterr().out)
+    assert rc_unpinned == 1
+    assert unpinned_data["ok"] is False
 
 
 def test_wire_format(board: dict[str, Any]) -> None:
@@ -307,6 +491,8 @@ def test_wire_format(board: dict[str, Any]) -> None:
     assert (reader.MAX_BYTES, reader.MAX_ENTRIES) == (bs.MAX_SNAPSHOT_BYTES, bs.MAX_ENTRIES)
     assert reader._RESTRICTED.pattern == bs._MARKER_RE.pattern
     assert reader._COUNTERS == bs._POOL_COUNTERS
+    assert bs._WIRE_PROBLEM_ID_RE.pattern == reader.PROBLEM_ID_PATTERN
+    assert join_cli._BOARD_PROBLEM_ID_RE.pattern == reader.PROBLEM_ID_PATTERN
 
 
 def test_pack_pins_refuse_unknown_missing_or_linked_files(tmp_path: Path) -> None:
@@ -980,6 +1166,52 @@ def test_cli_problem_pin_and_bad_arguments(tmp_path: Path) -> None:
     assert _run(*verify).returncode == 1
     assert _run(*verify, "--problem-pin", good_pin).returncode == 0
     assert _run(*args, "--signing-seed", SEED.hex()).returncode == 2
+
+    # Colon-scoped problem IDs also round-trip through sign_arena_board.py --problem-pin.
+    colon_id = "cpu-perf-regression-v1:ledger"
+    colon_problem = build_fp2_problem(FAST).model_copy(
+        update={
+            "problem_id": colon_id,
+            "verifier": build_fp2_problem(FAST).verifier.model_copy(
+                update={"direction": MetricDirection.MAXIMIZE}
+            ),
+        }
+    )
+    colon_receipts = tmp_path / "colon_receipts.json"
+    colon_receipts.write_text(json.dumps(_row(_receipt(colon_problem, 3.5, "c1"))))
+    colon_pin = _pin(colon_problem)
+    colon_out = tmp_path / "colon_board.json"
+    colon_args: list[str | Path] = [
+        "sign-snapshot",
+        "--pack-dir",
+        PROBLEMS / "cpu-perf-regression-v1",
+        "--receipts",
+        colon_receipts,
+        "--signing-key",
+        _key_file(tmp_path),
+        "--witness-public-key",
+        WITNESS[0],
+        "--out",
+        colon_out,
+        "--snapshot-time",
+        str(NOW),
+    ]
+    colon_pin_arg = f"{colon_id}={colon_pin.command_sha256}:{colon_pin.base_sha}"
+    done = _run(*colon_args, "--problem-pin", colon_pin_arg)
+    assert done.returncode == 0, done.stderr
+    colon_verify = [
+        "verify-snapshot",
+        "--snapshot",
+        colon_out,
+        "--public-key",
+        BOARD_KEY.public_key_hex,
+        "--witness-public-key",
+        WITNESS[0],
+        "--problem-pin",
+        colon_pin_arg,
+    ]
+    assert _run(*colon_verify).returncode == 0
+    assert _read(colon_out.read_bytes(), "cpu-perf-regression-v1", colon_id)["count"] == 1
 
 
 @pytest.mark.slow

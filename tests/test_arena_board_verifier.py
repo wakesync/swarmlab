@@ -31,7 +31,13 @@ from swarmlab.contracts import (
     canonical_json_bytes,
     compute_attempt_id,
 )
-from swarmlab.contracts.models import HostTelemetry
+from swarmlab.contracts.models import (
+    HostileAttestation,
+    HostTelemetry,
+    hostile_set_digest,
+    signed_outcome_for,
+    witness_receipt_signing_payload,
+)
 from swarmlab.mcp.receipts import McpReceipt, seal_receipt, verify_receipt
 from swarmlab.sandbox.witness import _metrics
 from swarmlab.telemetry.arena_board_verifier import (
@@ -543,7 +549,7 @@ def test_word_boundaries_and_problem_pattern(name: str) -> None:
     entry = _entry(pin=pin, metrics={"energy_mj": 5.0})
     entry["contributor"] = name
     assert json.loads(_check(_snapshot(entry), pins=(pin,)))["rows"][0]["contributor"] == name
-    for bad in (problem + "z", "Dafny", "a:b"):
+    for bad in (problem + "z", "Dafny", ":foo", "foo:", "a::b", "a/b", "a..b"):
         with pytest.raises(ValueError):
             Pin.model_validate(dict(PIN.model_dump(), problem_id=bad))
 
@@ -715,3 +721,212 @@ def test_mcp_server_receipt_is_not_witness_execution() -> None:
     entry["receipt"] = mcp.model_dump(mode="json")
     with pytest.raises(Refused, match="entry 1: invalid data"):
         _check(_snapshot(entry))
+
+
+def _colon_entry(
+    i: int,
+    metric: float,
+    pin: Pin,
+    metrics: dict[str, float],
+    *,
+    key: Ed25519KeyPair = KEY,
+) -> Obj:
+    """Build a real signed VerificationReceipt for pack-scoped colon problem IDs."""
+    base_sha = "4" * 40
+    patch_diff = f"test patch {i}"
+    patch_sha = hashlib.sha256(patch_diff.encode()).hexdigest()
+    command_sha = hashlib.sha256(b"verify").hexdigest()
+    hostile_cmd_sha = hashlib.sha256(b"false").hexdigest()
+    hostile_set = hostile_set_digest([hostile_cmd_sha])
+    nonce = f"{i:032x}"
+    run_id = f"run-colon-{i}"
+    daemon_id = "d" * 32
+    env_digest = "3" * 64
+    stdout_sha = "1" * 64
+    stderr_sha = "2" * 64
+    empty_sha = hashlib.sha256(b"").hexdigest()
+
+    attempt = Attempt(
+        attempt_id="0" * 64,
+        problem_id=pin.problem_id,
+        base_sha=base_sha,
+        contributor_id=f"Player-{i}",
+        model=ModelInfo(family="fixture", model_name="test"),
+        hypothesis=MARK,
+        patch_diff=patch_diff,
+        created_at=datetime.fromtimestamp(NOW - 10, UTC),
+    )
+    attempt = attempt.model_copy(update={"attempt_id": compute_attempt_id(attempt)})
+
+    outcome = signed_outcome_for(Verdict.PASS)
+    assert outcome is not None
+    shared: dict[str, Any] = {
+        "daemon_id": daemon_id,
+        "base_sha": base_sha,
+        "patch_sha256": patch_sha,
+        "environment_digest": env_digest,
+        "security_acceptance": True,
+        "problem_id": pin.problem_id,
+        "hostile_set_sha256": hostile_set,
+    }
+    primary_sig = key.sign(
+        witness_receipt_signing_payload(
+            run_id=run_id,
+            request_nonce=nonce,
+            command_sha256=command_sha,
+            stdout_sha256=stdout_sha,
+            stderr_sha256=stderr_sha,
+            witness_outcome=outcome,
+            metric_value=metric,
+            metrics=metrics,
+            timing_samples_s=None,
+            warmup_samples_s=None,
+            **shared,
+        )
+    ).hex()
+    mutant_nonce = f"{10000 + i:032x}"
+    mutant_run_id = f"{run_id}-hostile-0"
+    mutant_sig = key.sign(
+        witness_receipt_signing_payload(
+            run_id=mutant_run_id,
+            request_nonce=mutant_nonce,
+            command_sha256=hostile_cmd_sha,
+            stdout_sha256=empty_sha,
+            stderr_sha256=empty_sha,
+            witness_outcome="fail",
+            hostile_parent_nonce=nonce,
+            **shared,
+        )
+    ).hex()
+    mutant = HostileAttestation(
+        command_sha256=hostile_cmd_sha,
+        run_id=mutant_run_id,
+        request_nonce=mutant_nonce,
+        stdout_sha256=empty_sha,
+        stderr_sha256=empty_sha,
+        signature_hex=mutant_sig,
+    )
+    receipt = seal(
+        VerificationReceipt(
+            receipt_id="0" * 64,
+            attempt_id=attempt.attempt_id,
+            problem_id=pin.problem_id,
+            verdict=Verdict.PASS,
+            metric_value=metric,
+            metrics=metrics,
+            evidence_level=EvidenceLevel.VERIFIED_ORACLE,
+            sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+            security_acceptance=True,
+            stdout_sha256=stdout_sha,
+            stderr_sha256=stderr_sha,
+            duration_seconds=1.5,
+            host_telemetry=HostTelemetry(anomalies=(MARK,)),
+            environment_digest=env_digest,
+            replayed_from_base_sha=base_sha,
+            verified_at=datetime.fromtimestamp(NOW - 5, UTC),
+            daemon_id=daemon_id,
+            patch_sha256=patch_sha,
+            command_sha256=command_sha,
+            run_id=run_id,
+            request_nonce=nonce,
+            hostile_set_sha256=hostile_set,
+            hostile_attestations=(mutant,),
+            signature_hex=primary_sig,
+            signer_pubkey_hex=key.public_key_hex,
+        )
+    )
+    return {
+        "track": "open_arena",
+        "pack_id": pin.pack_id,
+        "pack_sha256": pin.pack_sha256,
+        "lock_sha256": pin.lock_sha256,
+        "direction": pin.direction.value,
+        "contributor": f"Player-{i}",
+        "receipt": receipt.model_dump(mode="json"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("pack_name", "problem_id", "direction"),
+    [
+        ("algo-opt-pack-v1", "algo-opt-pack-v1:suffix_match", MetricDirection.MAXIMIZE),
+        ("cpu-perf-regression-v1", "cpu-perf-regression-v1:postings", MetricDirection.MAXIMIZE),
+        ("oss-ticket-pack-v1", "oss-ticket-pack-v1:query", MetricDirection.MAXIMIZE),
+    ],
+)
+def test_colon_problem_ids_from_real_packs_verify_end_to_end(
+    pack_name: str, problem_id: str, direction: MetricDirection
+) -> None:
+    pack_dir = ROOT / "problems" / pack_name
+    lock_bytes = (pack_dir / "lock.json").read_bytes()
+    manifest_path = pack_dir / "manifest.json"
+    pack_bytes = manifest_path.read_bytes() if manifest_path.exists() else lock_bytes
+    pin = Pin(
+        pack_id=pack_name,
+        problem_id=problem_id,
+        pack_sha256=hashlib.sha256(pack_bytes).hexdigest(),
+        lock_sha256=hashlib.sha256(lock_bytes).hexdigest(),
+        direction=direction,
+    )
+    e1 = _colon_entry(1, metric=3.25, pin=pin, metrics={"speedup": 3.25})
+    e2 = _colon_entry(2, metric=4.5, pin=pin, metrics={"speedup": 4.5})
+    out = json.loads(_check(_snapshot(e1, e2), pins=(pin,)))
+    assert out["version"] == "arena-board-v1"
+    assert out["count"] == 2
+    assert [row["problem_id"] for row in out["rows"]] == [problem_id, problem_id]
+    assert [row["metric"] for row in out["rows"]] == [4.5, 3.25]
+    assert [row["rank"] for row in out["rows"]] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "bad_problem_id",
+    [
+        "",
+        ":",
+        ":foo",
+        "foo:",
+        "a::b",
+        "a:..:b",
+        "..:a",
+        "a:..",
+        "a..b",
+        ".foo",
+        "foo.",
+        "a:.b",
+        "a.:b",
+        "a/b",
+        "/a",
+        "a/",
+        "a:b/c",
+        "a\\b",
+        "a:b\\c",
+        "foo:\x1b[31m",
+        "foo:\x00bar",
+        "foo:bar\n",
+        "foo: bar",
+        "foo:\tbar",
+        "foo:\u200bbar",
+        "foo:\u202ebar",
+        "Algo:Task",
+        "algo-opt-pack-v1:held_out",
+        "algo-opt-pack-v1:holdout_task",
+        "algo-opt-pack-v1:gym_task",
+        "gym:task",
+        "algo-opt-pack-v1:never_train",
+        "algo-opt-pack-v1:quarantined",
+        "algo-opt-pack-v1:eval_only",
+        "algo-opt-pack-v1:do_not_train",
+        ("a:" + "x" * 127),
+    ],
+)
+def test_pin_rejects_hostile_colon_path_control_and_restricted_problem_ids(
+    bad_problem_id: str,
+) -> None:
+    with pytest.raises(ValueError):
+        Pin.model_validate(dict(PIN.model_dump(), problem_id=bad_problem_id))
+
+
+@pytest.mark.parametrize("bad_pack_id", ["gym-pack", "held-out-pack", "never-train-v1"])
+def test_pin_rejects_restricted_pack_id(bad_pack_id: str) -> None:
+    with pytest.raises(ValueError):
+        Pin.model_validate(dict(PIN.model_dump(), pack_id=bad_pack_id))
