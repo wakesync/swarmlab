@@ -48,6 +48,7 @@ from typing import Final, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from swarmlab.contracts import EvidenceLevel, VerificationReceipt
+from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ed25519 import keypair_from_seed
 from swarmlab.contracts.models import verify_receipt_signature
 from swarmlab.mcp.board_signer import (
@@ -777,40 +778,71 @@ def render_json(report: Report) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
-def _place_new(directory: int, name: str, data: bytes) -> None:
-    temp = f".{name}.{secrets.token_hex(16)}"
+_FOLDER_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _stage(parent: int, staging: str, documents: dict[str, bytes]) -> None:
+    """Write every document to a new private directory and flush it to disk."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(temp, flags, 0o644, dir_fd=directory)
+    os.mkdir(staging, 0o700, dir_fd=parent)
+    folder = os.open(staging, _FOLDER_FLAGS, dir_fd=parent)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        # A link, unlike a rename, fails when the name is taken.
-        os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        for name, data in documents.items():
+            with os.fdopen(os.open(name, flags, 0o644, dir_fd=folder), "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.fsync(folder)
     finally:
-        # A leftover temporary file is harmless and must not hide that the link was made.
-        with suppress(OSError):
-            os.unlink(temp, dir_fd=directory)
+        os.close(folder)
 
 
-def publish(report: Report, directory: Path) -> None:
-    """Write the Markdown, then the JSON that completes it. Never replaces a file."""
-    documents = ((REPORT_MARKDOWN, render_markdown(report)), (REPORT_JSON, render_json(report)))
-    placed: list[str] = []
+def _discard(parent: int, staging: str, names: Iterable[str]) -> None:
+    """Remove a staging directory. Does nothing once it has been renamed to the output."""
+    with suppress(OSError):
+        folder = os.open(staging, _FOLDER_FLAGS, dir_fd=parent)
+        try:
+            for name in names:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=folder)
+        finally:
+            os.close(folder)
+        os.rmdir(staging, dir_fd=parent)
+
+
+def publish(report: Report, output: Path) -> None:
+    """Publish both documents as the new directory ``output``, in one exclusive rename.
+
+    ``output`` never exists with only one document in it. A failure before the rename leaves no
+    ``output``; a killed process can leave only a hidden private staging directory next to it,
+    which does not block a retry. The new directory has mode 0700.
+    """
+    documents = {
+        REPORT_MARKDOWN: render_markdown(report).encode("utf-8"),
+        REPORT_JSON: render_json(report).encode("utf-8"),
+    }
+    full = output.absolute()
+    if full.name in ("", "..") or "\0" in full.name:
+        raise BundleInputError("the output directory has no usable name")
+    staging = f".arena-submission-verdict.{secrets.token_hex(16)}"
     try:
-        with _directory(directory) as parent:
-            if {name for name, _ in documents} & set(os.listdir(parent)):
-                raise BundleInputError("the output directory already holds a verdict")
+        with _directory(full.parent) as parent:
             try:
-                for name, text in documents:
-                    _place_new(parent, name, text.encode("utf-8"))
-                    placed.append(name)
-                    os.fsync(parent)
+                _stage(parent, staging, documents)
+                # Naming the parent by its open handle keeps a swapped path out of the rename.
+                handle = Path(f"/proc/self/fd/{parent}")
+                base = handle if handle.is_dir() else full.parent
+                atomic_place_new(base / staging, base / full.name)
             except BaseException:
-                for name in reversed(placed):
-                    with suppress(OSError):
-                        os.unlink(name, dir_fd=parent)
+                _discard(parent, staging, documents)
                 raise
+            try:
+                os.fsync(parent)
+            except OSError:
+                raise BundleInputError(
+                    "the verdict was published, but may not survive a system crash"
+                ) from None
+    except FileExistsError:
+        raise BundleInputError("the output directory already exists") from None
     except OSError:
         raise BundleInputError("the verdict could not be written") from None

@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -1195,16 +1196,14 @@ def test_a_report_without_every_check_is_never_admitted() -> None:
     assert sbv.Report(trusted={}, checks={}).verdict == "INCOMPLETE"
 
 
-def test_output_is_deterministic_private_and_never_overwritten(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_output_is_deterministic_private_and_never_overwritten(tmp_path: Path) -> None:
     root = _bundle(FAST, FAST).write(tmp_path / "bundle")
     outputs: list[tuple[bytes, bytes]] = []
     for name in ("one", "two"):
         out = tmp_path / name
-        out.mkdir()
         sbv.publish(sbv.verify_bundle(root, _trust(FAST, FAST)), out)
         assert {path.name for path in out.iterdir()} == {sbv.REPORT_JSON, sbv.REPORT_MARKDOWN}
+        assert out.stat().st_mode & 0o777 == 0o700
         pair = (out / sbv.REPORT_JSON).read_bytes(), (out / sbv.REPORT_MARKDOWN).read_bytes()
         assert json.loads(pair[0])["markdown_sha256"] == hashlib.sha256(pair[1]).hexdigest()
         outputs.append(pair)
@@ -1222,23 +1221,171 @@ def test_output_is_deterministic_private_and_never_overwritten(
         assert [(p.name, p.read_bytes()) for p in out.iterdir()] == [(name, b"old")]
     linked = tmp_path / "linked"
     linked.symlink_to(tmp_path / "one")
-    for bad in (linked, tmp_path / "missing", root / sbv.PATCH_FILE):
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "nowhere")
+    before = sorted(path.name for path in tmp_path.iterdir())
+    for bad in (
+        linked,
+        linked / "new",
+        dangling,
+        tmp_path / "missing" / "new",
+        root / sbv.PATCH_FILE,
+        root / sbv.PATCH_FILE / "new",
+        tmp_path / "one" / "..",
+        tmp_path / "one" / ".." / "new",
+        tmp_path / "cut\0short",
+        Path("/"),
+    ):
         with pytest.raises(sbv.BundleInputError):
             sbv.publish(report, bad)
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
 
-    real_link = os.link
-    empty = tmp_path / "empty"
-    empty.mkdir()
 
-    def fail_on_json(src: str, dst: str, **options: Any) -> None:
-        if dst == sbv.REPORT_JSON:
-            raise OSError(28, "disk full")
-        real_link(src, dst, **options)
+def _assert_pair(out: Path) -> None:
+    assert {path.name for path in out.iterdir()} == {sbv.REPORT_JSON, sbv.REPORT_MARKDOWN}
+    digest = hashlib.sha256((out / sbv.REPORT_MARKDOWN).read_bytes()).hexdigest()
+    assert json.loads((out / sbv.REPORT_JSON).read_text())["markdown_sha256"] == digest
 
-    monkeypatch.setattr(os, "link", fail_on_json)
-    with pytest.raises(sbv.BundleInputError, match="could not be written"):
-        sbv.publish(report, empty)
-    assert list(empty.iterdir()) == []
+
+# publish() flushes the Markdown, the JSON and the staging directory, renames, then flushes the
+# parent directory.
+BEFORE_COMMIT = ("fsync-1", "fsync-2", "fsync-3", "rename")
+
+
+@pytest.mark.parametrize("error", [OSError(28, "disk full"), KeyboardInterrupt()])
+@pytest.mark.parametrize("step", BEFORE_COMMIT)
+def test_a_failure_before_the_rename_exposes_nothing(
+    step: str, error: BaseException, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report, out = sbv.Report(trusted={}), tmp_path / "out"
+    real_fsync, real_place = os.fsync, sbv.atomic_place_new
+    seen: list[str] = []
+
+    def reach(name: str) -> None:
+        seen.append(name)
+        # What a concurrent reader can see: no output, only one private staging directory.
+        assert not os.path.lexists(out)
+        (staging,) = tmp_path.iterdir()
+        assert staging.name.startswith(".") and staging.stat().st_mode & 0o777 == 0o700
+        if name == step:
+            raise error
+
+    def fsync(fd: int) -> None:
+        reach(f"fsync-{len(seen) + 1}")
+        real_fsync(fd)
+
+    def place(staging: Path, output: Path) -> None:
+        _assert_pair(staging)
+        reach("rename")
+        real_place(staging, output)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fsync)
+        patch.setattr(sbv, "atomic_place_new", place)
+        expected = sbv.BundleInputError if isinstance(error, OSError) else KeyboardInterrupt
+        with pytest.raises(expected):
+            sbv.publish(report, out)
+    assert seen == list(BEFORE_COMMIT[: BEFORE_COMMIT.index(step) + 1])
+    assert list(tmp_path.iterdir()) == []
+    sbv.publish(report, out)
+    _assert_pair(out)
+    assert list(tmp_path.iterdir()) == [out]
+
+
+KILLED_PUBLISH = """
+import os
+import signal
+import sys
+from pathlib import Path
+source, out, step = sys.argv[1:]
+sys.path.insert(0, source)
+from swarmlab.mcp import submission_bundle_verifier as sbv
+real_fsync = os.fsync
+count = 0
+def kill(*_):
+    os.kill(os.getpid(), signal.SIGKILL)
+def fsync(fd):
+    global count
+    count += 1
+    if step == f'fsync-{count}':
+        kill()
+    real_fsync(fd)
+os.fsync = fsync
+if step == 'rename':
+    sbv.atomic_place_new = kill
+sbv.publish(sbv.Report(trusted={}), Path(out))
+"""
+
+
+@pytest.mark.parametrize("step", [*BEFORE_COMMIT, "fsync-4"])
+def test_a_killed_process_never_leaves_half_a_verdict(step: str, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    done = subprocess.run(
+        [sys.executable, "-B", "-I", "-", str(ROOT / "src"), str(out), step],
+        input=KILLED_PUBLISH,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == -signal.SIGKILL, done.stderr
+    if step == "fsync-4":  # After the rename: the pair is complete.
+        assert list(tmp_path.iterdir()) == [out]
+    else:
+        (staging,) = tmp_path.iterdir()
+        assert staging.name.startswith(".") and staging.stat().st_mode & 0o777 == 0o700
+        sbv.publish(sbv.Report(trusted={}), out)
+    _assert_pair(out)
+
+
+def test_the_rename_never_replaces_a_directory_made_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, real_place = tmp_path / "out", sbv.atomic_place_new
+
+    def race(staging: Path, output: Path) -> None:
+        out.mkdir()  # A plain rename would replace this empty directory.
+        real_place(staging, output)
+
+    monkeypatch.setattr(sbv, "atomic_place_new", race)
+    with pytest.raises(sbv.BundleInputError, match="already exists"):
+        sbv.publish(sbv.Report(trusted={}), out)
+    assert (list(tmp_path.iterdir()), list(out.iterdir())) == ([out], [])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc/self/fd")
+def test_a_swapped_parent_does_not_redirect_the_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, moved, real_place = tmp_path / "parent", tmp_path / "moved", sbv.atomic_place_new
+    parent.mkdir()
+
+    def swap(staging: Path, output: Path) -> None:
+        parent.rename(moved)
+        parent.mkdir()
+        real_place(staging, output)
+
+    monkeypatch.setattr(sbv, "atomic_place_new", swap)
+    sbv.publish(sbv.Report(trusted={}), parent / "out")
+    assert list(parent.iterdir()) == []
+    _assert_pair(moved / "out")
+
+
+def test_a_failed_flush_after_the_rename_keeps_the_complete_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, real_fsync = tmp_path / "out", os.fsync
+
+    def fsync(fd: int) -> None:
+        if out.exists():
+            raise OSError(5, "input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with pytest.raises(sbv.BundleInputError, match="was published, but"):
+        sbv.publish(sbv.Report(trusted={}), out)
+    assert list(tmp_path.iterdir()) == [out]
+    _assert_pair(out)
 
 
 # --- layer isolation --------------------------------------------------------
@@ -1290,7 +1437,6 @@ def test_cli_never_loads_the_cluster_or_harness(tmp_path: Path) -> None:
     _probe(SCRIPT, "--help")
     root = _bundle(FAST, FAST, board=True).write(tmp_path / "bundle")
     out = tmp_path / "out"
-    out.mkdir()
     args: list[str | Path] = ["--bundle", root, "--out-dir", out, "--as-of", str(NOW)]
     args += ["--witness-public-key", WITNESS_KEY.public_key_hex]
     args += ["--board-public-key", BOARD_KEY.public_key_hex]
@@ -1336,7 +1482,6 @@ def test_cli_from_another_directory(tmp_path: Path) -> None:
         ]
     ):
         out = tmp_path / f"out{index}"
-        out.mkdir()
         done = _run(*args, "--out-dir", out)
         assert (done.returncode, done.stdout.split("\n")[0]) == (code, verdict), done.stderr
         assert json.loads((out / sbv.REPORT_JSON).read_text())["verdict"] == verdict
@@ -1394,7 +1539,6 @@ def test_every_cli_option_decides(tmp_path: Path) -> None:
     codes = {"ADMITTED": 0, "REFUSED": 1, "INCOMPLETE": 2}
     for index, (change, verdict, check) in enumerate(cases):
         out = tmp_path / f"out{index}"
-        out.mkdir()
         options = {**good, **change}
         args = [part for name, values in options.items() for v in values for part in (name, v)]
         done = _run(*args, "--out-dir", out)
@@ -1414,7 +1558,6 @@ def test_every_cli_option_decides(tmp_path: Path) -> None:
 def test_cli_never_quotes_bad_arguments(tmp_path: Path) -> None:
     root = _bundle(FAST, FAST).write(tmp_path / "bundle")
     out = tmp_path / "out"
-    out.mkdir()
     good: list[str | Path] = ["--bundle", root, "--out-dir", out, "--as-of", str(NOW)]
     for args in (
         [],
@@ -1428,12 +1571,13 @@ def test_cli_never_quotes_bad_arguments(tmp_path: Path) -> None:
         [*good, "--witness-public-key", HOSTILE],
         [*good, "--bundle", tmp_path / HOSTILE],
         [*good, "--out-dir", root],
-        [*good, "--out-dir", tmp_path / HOSTILE],
+        [*good, "--out-dir", root / "new"],
+        [*good, "--out-dir", tmp_path / HOSTILE / "new"],
     ):
         done = _run(*args)
         assert (done.returncode, done.stdout) == (4, ""), args
         assert done.stderr.startswith("error: ")
-    assert list(out.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [root]
     assert sorted(path.name for path in root.iterdir()) == [
         "bundle.json",
         "patch.diff",
@@ -1450,12 +1594,10 @@ def test_cli_refuses_a_checkout_whose_locks_do_not_verify(tmp_path: Path) -> Non
     args: list[str | Path] = ["--bundle", root, "--as-of", str(NOW)]
     args += ["--witness-public-key", WITNESS_KEY.public_key_hex, "--out-dir"]
     outs = [tmp_path / "clean", tmp_path / "drifted"]
-    for out in outs:
-        out.mkdir()
     script = checkout / "scripts" / SCRIPT.name
     assert _run(*args, outs[0], script=script).returncode == 0
     # Drift in another pack: the bundle's own pins still match.
     _put(checkout / "problems" / "flashprove" / "lock.json", b"{}")
     done = _run(*args, outs[1], script=script)
     assert (done.returncode, "locks do not verify" in done.stderr) == (4, True)
-    assert list(outs[1].iterdir()) == []
+    assert not outs[1].exists()

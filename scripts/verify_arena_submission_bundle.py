@@ -7,6 +7,9 @@ checkout, never from the bundle. Nothing is submitted and no bundle code runs.
 A receipt may spell verified_at in any way that gives the same instant, to the microsecond.
 A board must pass as a whole: a missing pin for another problem on it is REFUSED.
 
+The output directory must not exist yet. It appears in one step with both files in it, so a
+reader never sees one without the other.
+
 Exit codes:
     0  ADMITTED
     1  REFUSED
@@ -74,7 +77,10 @@ def _parser() -> argparse.ArgumentParser:
     pin = "PROBLEM_ID=COMMAND_SHA256:BASE_SHA"
     parser.add_argument("--bundle", type=Path, required=True, help="bundle directory")
     parser.add_argument(
-        "--out-dir", type=Path, required=True, help="existing directory outside the bundle"
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="new directory outside the bundle; its parent must exist",
     )
     parser.add_argument(
         "--as-of",
