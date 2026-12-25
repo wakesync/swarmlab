@@ -8,7 +8,10 @@ import argparse
 import json
 import os
 import stat
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarmlab.rsi.rollback_guard import Evidence, Result, evaluate
 
@@ -24,9 +27,18 @@ def _unique(items: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _read(path: Path) -> Evidence:
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise ValueError("symlink")
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dir_fd = os.open(path.anchor or ".", directory_flags)
+    try:
+        for part in path.parts[1 if path.anchor else 0 : -1]:
+            child_fd = os.open(part, directory_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child_fd
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(path.name, flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
             raise ValueError("invalid file")

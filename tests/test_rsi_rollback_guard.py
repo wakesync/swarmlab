@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -244,14 +245,38 @@ def test_window_validation_and_determinism() -> None:
         Evidence.model_validate_json(data.model_dump_json().replace('"alpha":0.05', '"alpha":NaN'))
 
 
-def _cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_rsi_rollback.py"
     return subprocess.run(
-        [sys.executable, "scripts/check_rsi_rollback.py", *args],
+        [sys.executable, script, *args],
+        cwd=cwd,
         text=True,
         capture_output=True,
         check=False,
         timeout=15,
     )
+
+
+def test_cli_outside_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTHONVERBOSE", "1")
+    help_run = _cli("--help", cwd=tmp_path)
+    assert help_run.returncode == 0, help_run.stderr
+    source = Path(__file__).resolve().parents[1] / "src" / "swarmlab" / "rsi"
+    assert str(source / "rollback_guard.py") in help_run.stderr
+    monkeypatch.delenv("PYTHONVERBOSE")
+    data = _data("fail")
+    (tmp_path / "input").write_text(data.model_dump_json())
+    (tmp_path / "sub").mkdir()
+    run = _cli("sub/../input", "--look", "1", "--trusted-head", data.plan.head(), cwd=tmp_path)
+    assert run.returncode == 0 and run.stdout == _run(data).render(), run.stderr
+
+
+def test_cli_refuses_nonregular_files(tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    for path in (fifo, tmp_path, Path("/dev/null")):
+        run = _cli(str(path), "--look", "1", "--trusted-head", _data().plan.head())
+        assert run.returncode == 4 and json.loads(run.stdout)["verdict"] == "REFUSED"
 
 
 def test_cli(tmp_path: Path) -> None:
