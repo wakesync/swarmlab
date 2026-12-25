@@ -792,12 +792,23 @@ def _views(value: Any) -> list[str]:
     ]
 
 
-def _visible(text: str) -> str:
+# DerivedCoreProperties: Default_Ignorable_Code_Point outside Cf, plus
+# Braille blank and Cc controls other than tab, LF and CR.
+_INVISIBLE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u034f\u115f-\u1160\u17b4-\u17b5"
+    r"\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+
+
+def _strip_invisible(text: str) -> str:
+    text = _INVISIBLE.sub("", text)
     if text.isascii():
         return text
-    return "".join(
-        ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf"
-    )
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def _visible(text: str) -> str:
+    return _strip_invisible(unicodedata.normalize("NFKC", _strip_invisible(text)))
 
 
 def _fold(text: str) -> str:
@@ -875,16 +886,27 @@ def _email(text: str) -> bool:
     return False
 
 
+class _EscapeDepthExceeded(ValueError):
+    pass
+
+
+def _decoded_visible(text: str) -> str:
+    decoded, too_deep = normalize_for_detection(text)
+    if too_deep:
+        raise _EscapeDepthExceeded
+    return _visible(decoded)
+
+
 def _visible_object(value: object, depth: int = 0) -> object:
     if depth > 64:
         raise ValueError("Bundle exceeds scan depth")
     if isinstance(value, str):
-        return _visible(value)
+        return _decoded_visible(value)
     if isinstance(value, list):
         return [_visible_object(item, depth + 1) for item in cast(list[object], value)]
     if isinstance(value, dict):
         items = [
-            (_visible(str(key)), _visible_object(child, depth + 1))
+            (_decoded_visible(str(key)), _visible_object(child, depth + 1))
             for key, child in cast(dict[object, object], value).items()
         ]
         normalized = dict(items)
@@ -897,7 +919,10 @@ def _visible_object(value: object, depth: int = 0) -> object:
 
 def _sensitive(b: Bundle) -> bool:
     data = b.model_dump(mode="json")
-    if detect_in_object(data) or detect_in_object(_visible_object(data)):
+    try:
+        if detect_in_object(data) or detect_in_object(_visible_object(data)):
+            return True
+    except _EscapeDepthExceeded:
         return True
     if any(
         detect_credential(text) or _email(text) or _PATH.search(_URL.sub(" ", text))

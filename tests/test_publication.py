@@ -636,6 +636,7 @@ def test_sealed_scope(tmp_path: Path, change: dict[str, Any]) -> None:
     "item,text",
     [
         ("hidden-42", "see hid\u200bden-42."),
+        ("hidden-42", "hid\ufe0fden-42"),
         ("item.42", "saw item.42, ok"),
         ("item/42", '{"id":"item/42"}'),
         ("what is the capital", "Q: What is\nthe  capital of X"),
@@ -649,7 +650,8 @@ def test_sealed_leak(tmp_path: Path, item: str, text: str, surface: str) -> None
         obj["corpus"]["registry"][text] = "Unused"
     else:
         obj["audit"][surface] = ["public", text]
-    assert checked(tmp_path, obj).codes == ["HELDOUT_LEAK"]
+    result = checked(tmp_path, obj)
+    assert result.verdict == "REFUSED" and result.codes == ["HELDOUT_LEAK"]
 
 
 @pytest.mark.parametrize("text", ["see hid\u200bden-42.", '{"id":"hidden-42"}', "at hidden-42, ok"])
@@ -1108,6 +1110,11 @@ def test_keys_paths(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        "pass\ufe0fword=hunter2secret",
+        "sk\u034f-ant-1234567890abcdef",
+        "ghp\u3164_1234567890123456",
+        "pass\x00word=hunter2secret",
+        "bob@\ufe0fexample.org",
         "sk\u200b-ant-1234567890abcdef",
         "ghp\u200b_1234567890123456",
         "pass\u200bword=hunter2secret",
@@ -1128,9 +1135,13 @@ def test_unicode_credentials(tmp_path: Path, location: str, text: str) -> None:
     assert result.verdict == "REFUSED" and "SENSITIVE_CONTENT" in result.codes
 
 
-@pytest.mark.parametrize("key", ["\uff50assword", "pass\u200bword"])
-def test_unicode_credential_field(tmp_path: Path, key: str) -> None:
-    obj = fixture()
+@pytest.mark.parametrize("executable", [False, True])
+@pytest.mark.parametrize(
+    "key",
+    ["\uff50assword", "pass\u200bword", r"pass\u0077ord", r"pass\u200bword", "\\" * 512 + "u0077"],
+)
+def test_unicode_credential_field(tmp_path: Path, key: str, executable: bool) -> None:
+    obj = fixture(executable)
     obj["corpus"]["registry"][key] = "hunter2"
     result = checked(tmp_path, obj)
     assert result.verdict == "REFUSED" and "SENSITIVE_CONTENT" in result.codes
