@@ -22,7 +22,7 @@ import zlib
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import given
@@ -2561,6 +2561,20 @@ class TestSafeEgressClientAndReceipts:
         sock.recv.side_effect = io.BytesIO(data).read
         return framing._BoundedSocketReader(sock)
 
+    def test_wire_content_type_lines_keep_order_and_non_http_whitespace(self) -> None:
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type:\t text/plain \r\n"
+            b"content-TYPE: \xa0text/plain\t\r\nContent-Type:\r\n\r\n"
+        )
+        _, headers = framing._read_strict_response_head(
+            self._wire_reader(wire), deadline=2, monotonic=lambda: 1
+        )
+        assert headers == (
+            ("Content-Type", "text/plain"),
+            ("content-TYPE", "\xa0text/plain"),
+            ("Content-Type", ""),
+        )
+
     def test_shared_head_budget_across_interim_responses(self) -> None:
         interim = b"HTTP/1.1 103 Hints\r\n" + (b"X: " + b"a" * 6000 + b"\r\n") * 4 + b"\r\n"
         final = b"HTTP/1.1 200 OK\r\n\r\n"
@@ -3264,24 +3278,122 @@ class TestPageCharsets:
         # An offline replay of the stored bytes gives the text the receipt commits to.
         assert self._record(ProxyReceiptLog("run-replay"), content_type, body) == result.text
 
-    def test_rule_applies_to_the_first_content_type_line(self) -> None:
-        lines = (
-            ("Content-Type", "text/plain; charset=latin1"),
-            ("Content-Type", "text/plain; charset=unknown-test-codec"),
-        )
-        for headers, count in ((lines, 1), (lines[::-1], 0)):
-            log = ProxyReceiptLog(f"run-charset-lines-{count}")
-            with SafeEgressClient(
-                receipt_log=log,
-                resolver=_public_resolver,
-                transport=_static_stream_transport(200, headers, b"\xe9"),
-            ) as client:
-                refusal = contextlib.nullcontext() if count else pytest.raises(EgressCharsetError)
-                with refusal:
-                    assert (
-                        client.fetch("https://example.com/a", agent_id="agent-1").text == "\u00e9"
-                    )
-            assert len(log) == count
+    @pytest.mark.parametrize("status_code", [200, 404])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "lines",
+        [
+            ("text/plain; charset=latin1", "text/plain; charset=unknown-test-codec"),
+            ("text/plain; charset=utf-8", "text/plain; charset="),
+            ("text/plain; charset=utf-8", "text/plain; charset=latin1"),
+            ("text/plain; charset=utf-8", "text/plain; charset=UTF-8"),
+            ("text/plain; charset=utf-8", "text/plain; charset=utf8"),
+            ("text/plain; charset=utf-8", "text/plain;charset=utf-8"),
+            ("text/plain; charset=utf-8", "text/plain"),
+            ("text/plain", "text/html"),
+            ("text/plain", ""),
+            ("text/plain", "text/html", "text/plain"),
+            ("text/plain", "text/plain", "text/html"),
+            ("text/plain; charset=",) * 2,
+            ("text/plain; charset=punycode",) * 2,
+            *(("text/plain", pad + "text/plain") for pad in "\xa0\f\v"),
+            *(("text/plain", "text/plain" + pad) for pad in "\xa0\f\v"),
+        ],
+    )
+    def test_refused_content_type_lines(
+        self, lines: tuple[str, ...], reverse: bool, status_code: int
+    ) -> None:
+        values = lines[::-1] if reverse else lines
+        headers = (("Content-Type", values[0]), *(("cOnTent-TYPE", v) for v in values[1:]))
+        body = b"page-canary\xe9"
+
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
+            if req.url.endswith("/good"):
+                return 200, (), b"ok"
+            return status_code, headers, body
+
+        log = ProxyReceiptLog("run-charset-lines")
+        with SafeEgressClient(
+            receipt_log=log, resolver=_public_resolver, transport=_OfflineStreamTransport(transport)
+        ) as client:
+            client.fetch("https://example.com/good", agent_id="agent-1")
+            head = log.head_chain_sha256
+            with (
+                patch.object(log, "record", wraps=log.record) as record,
+                pytest.raises(EgressCharsetError) as caught,
+            ):
+                client.fetch("https://example.com/bad", agent_id="agent-1")
+            if len(set(values)) > 1:
+                record.assert_not_called()
+                assert str(caught.value) == "conflicting Content-Type headers"
+            else:
+                assert str(caught.value) == "response charset is malformed or not supported"
+            assert len(log) == 1 and log.head_chain_sha256 == head
+            assert (client.total_requests, client.total_bytes) == (2, 2 + len(body))
+            assert client.active_fetch_count == 0
+            assert client.fetch("https://example.com/good", agent_id="agent-1").text == "ok"
+        assert len(log) == 2 and log.verify_integrity()
+
+    @pytest.mark.parametrize(
+        "lines",
+        [
+            (),
+            ("",),
+            ("", ""),
+            ("", " \t"),
+            ("text/plain",) * 3,
+            ("text/plain; charset=latin1",) * 2,
+            (
+                "\t text/plain; charset=latin1 \t",
+                "text/plain; charset=latin1",
+                " text/plain; charset=latin1\t",
+            ),
+        ],
+    )
+    def test_agreeing_content_type_lines(self, lines: tuple[str, ...]) -> None:
+        headers = (("X-Other", "ignored"), *(("CONTENT-type", v) for v in lines))
+        log = ProxyReceiptLog("run-agreeing-lines")
+        with SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_static_stream_transport(200, headers, b"\xe9"),
+        ) as client:
+            result = client.fetch("https://example.com/a", agent_id="agent-1")
+        first = lines[0] if lines else ""
+        assert result.receipt.content_type == first
+        assert result.text == ("\xe9" if "latin1" in first else "\ufffd")
+        assert result.headers == headers
+        assert len(log) == 1 and log.verify_integrity()
+
+    @pytest.mark.parametrize("follow", [False, True])
+    def test_content_type_lines_only_on_final_response(self, follow: bool) -> None:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
+            if req.url.endswith("/good"):
+                return 200, (), b"ok"
+            return (
+                302,
+                (
+                    ("Location", "/good"),
+                    ("Location", "/bad"),
+                    ("Content-Type", "text/html"),
+                    ("Content-Type", "text/plain"),
+                ),
+                b"redirect",
+            )
+
+        log = ProxyReceiptLog("run-redirect-lines")
+        with SafeEgressClient(
+            policy=EgressPolicy(follow_redirects=follow),
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_OfflineStreamTransport(transport),
+        ) as client:
+            if follow:
+                assert client.fetch("https://example.com/bad", agent_id="agent-1").text == "ok"
+            else:
+                with pytest.raises(EgressCharsetError, match="conflicting Content-Type headers"):
+                    client.fetch("https://example.com/bad", agent_id="agent-1")
+        assert len(log) == int(follow)
 
     def test_long_content_type_is_read_in_linear_time(self) -> None:
         n = 100_000
