@@ -2130,6 +2130,92 @@ def test_definite_rejection_refunds_and_positive_cost_settles() -> None:
     assert usage.cost_source == "provider" and _close(meter.spent_usd, 0.00001)
 
 
+def _settle(
+    model: str, usage: dict[str, Any], /, *, free: bool = False, **reply: Any
+) -> tuple[float, str]:
+    client = OpenAICompatibleLLMClient(
+        "http://127.0.0.1:1/v1", model, pricing=ModelPricing(1.0, 2.0), is_free_route=free
+    )
+    body: dict[str, object] = {
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": usage,
+        **reply,
+    }
+    result = client._parse_completion(body, 1, 0.5).usage
+    return round(result.cost_usd, 12), result.cost_source
+
+
+_POOLED = {"prompt_tokens": 100_000, "completion_tokens": 5_000}
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({**_POOLED, "cost": 1e-9}, (0.11, "pricing")),
+        ({**_POOLED, "cost": 0.0}, (0.11, "pricing")),
+        (_POOLED, (0.11, "pricing")),
+        ({**_POOLED, "cost": 0.42}, (0.42, "provider")),
+        # A real charge below the ceiling is kept.
+        ({**_POOLED, "cost": 0.01}, (0.01, "provider")),
+        # Nothing to price, so the reservation stays booked.
+        ({"cost": 1e-9}, (0.5, "held")),
+        ({"prompt_tokens": 100_000, "cost": 1e-9}, (0.5, "held")),
+    ],
+)
+def test_nominal_provider_cost_settles_at_ceiling(
+    usage: dict[str, Any], expected: tuple[float, str]
+) -> None:
+    assert _settle("unknown-model", usage) == expected
+
+
+@pytest.mark.parametrize(
+    ("reply", "usd"),
+    [
+        ({"model": "claude-opus-5-6"}, 0.5),
+        ({"model": "pool-gpt-6.3-astra"}, 1.0),
+        ({"model": "tier:frontier", "swarmlab_meta": {"served_model": "claude-opus-5-6"}}, 0.5),
+        ({"model": "unknown-model"}, 0.11),
+        ({}, 0.11),
+    ],
+)
+def test_nominal_cost_uses_served_model_price(reply: dict[str, Any], usd: float) -> None:
+    usage = {**_POOLED, "cost": 1e-9}
+    assert _settle("tier:frontier", usage, **reply) == (usd, "pricing")
+    assert _settle("tier:frontier", {**usage, "cost": 0.42}, **reply) == (0.42, "provider")
+
+
+def test_served_model_price_never_lowers_the_operator_ceiling() -> None:
+    client = OpenAICompatibleLLMClient(
+        "http://127.0.0.1:1/v1", "tier:frontier", pricing=ModelPricing(8.0, 40.0)
+    )
+    usage = client._parse_usage({**_POOLED, "cost": 1e-9}, models=["claude-opus-5-6"])
+    assert _close(usage.cost_usd, 1.0)
+
+
+@pytest.mark.parametrize(("model", "free"), [("vendor/model:free", False), ("local", True)])
+def test_free_route_ignores_served_price(model: str, free: bool) -> None:
+    usage = {**_POOLED, "cost": 1e-9}
+    assert _settle(model, usage, free=free, model="claude-opus-5-6") == (0.0, "free")
+
+
+def test_nominal_pool_cost_exhausts_the_budget() -> None:
+    usage = {"prompt_tokens": 10, "completion_tokens": 50_000, "cost": 1e-9}
+    server = BillingLLM(usage=usage).start()
+    meter = BudgetMeter(0.25)
+    try:
+        client = OpenAICompatibleLLMClient(
+            server.url, "tier:frontier", pricing=ModelPricing(1.0, 2.0), max_tokens=50_000
+        )
+        messages = [{"role": "user", "content": "x"}]
+        client.complete(messages, budget=meter)
+        client.complete(messages, budget=meter)
+        assert _close(meter.spent_usd, 0.20002) and meter.overrun_usd == 0.0
+        with pytest.raises(BudgetExceededError):
+            client.complete(messages, budget=meter)
+    finally:
+        server.stop()
+
+
 def test_concurrent_reservations_never_exceed_cap() -> None:
     parent = BudgetMeter(1.0)
     children = [BudgetMeter(10.0, parent=parent) for _ in range(16)]
