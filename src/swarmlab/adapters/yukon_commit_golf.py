@@ -29,6 +29,7 @@ import stat
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -159,7 +160,7 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 )
 
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-PINNED_WRAPPER_SHA256 = "1954709b0dbd8dbbfd21f09276df902a8c082b4c5b8fe96d08d5aa01d4616f10"
+PINNED_WRAPPER_SHA256 = "9d9ddc5bad529bee2548dff7219fdaa21107aafa14d076c2ba4b068735ac9375"
 PINNED_README_SHA256 = "9f1d7557d418bb71150cc0f807e1eecdfd340234336e5dc99f8a23d9221cd61b"
 PINNED_ROOTFS_BAKE_SHA256 = "d9d77e3292baba1374655e2a8e0a6550b977560f155f227c8cf7e24fde15ebc8"
 
@@ -238,14 +239,25 @@ _RAW_TAIL_RE = re.compile(r'#*"')
 _ID_FIRST_RE = re.compile(rf"[{_LEAN_ID_FIRST}]")
 _LEX_INTEREST_RE = re.compile(_LEAN_TOKENS + r"""|[/"'\-]""")
 _LEX_INTEREST_BRACE_RE = re.compile(_LEAN_TOKENS + r"""|[/"'{}\-]""")
+# No word boundaries: Lean also starts a command directly after a number.
+_CUSTOM_SYNTAX_RE = re.compile(
+    r"infix|prefix|postfix|notation|syntax|macro|elab|binder_predicate|"
+    r"leading_parser|trailing_parser|[sS]ymbol|ParserDescr|addToken|addParserTokens"
+)
+_LEAN_ESCAPE_RE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|\r?\n\s*|(.))")
+# A token with one of these shapes can swallow a literal or comment opener.
+_UNSAFE_ATOM_RE = re.compile(r"""["']|/-|--|[/\-]\Z""")
+_LITERAL_PREFIX_ATOM_RE = re.compile(r"(?:r#*|[smf]!)\Z")
+_LEAN_IDENT_RE = re.compile(_LEAN_IDENT)
 _ALTERNATE_HEADER_RE = re.compile(r"^(?:prelude|module|public|private|meta)\b")
 _BANNED_SET_OPTION_RE = re.compile(
     r"(?<![A-Za-z0-9_'])set_option\s+"
     r"(?:debug\.skipKernelTC|skipKernelTC|debug\.byAsSorry|byAsSorry|trustCompiler)"
     r"(?![A-Za-z0-9_'])"
 )
-# Check the option itself, independent of nesting and speculative join windows.
-_BANNED_DECIDE_NATIVE_RE = re.compile(r"\+native\b|\bnative\s*:=(?!\s*false(?![\w'!?]))")
+# Only an explicit false field is safe. This also covers +native, typed fields,
+# field punning and expressions that merely start with false. -native disables it.
+_BANNED_DECIDE_NATIVE_RE = re.compile(r"\+?(?<!-)\bnative(?![\w'!?])(?!\s*:=\s*false\s*[,})])")
 _BANNED_INITIALIZE_DECL_RE = re.compile(
     # Avoid repeatedly rescanning multiline whitespace, attributes and
     # modifiers from each line start. Keep qualified field names legal.
@@ -919,6 +931,34 @@ def _append_join_overlap(
         out.append(piece)
 
 
+def _has_unsafe_atom(literals: list[str]) -> bool:
+    """Whether any literal, declared as a Lean token, could hide a boundary."""
+    for literal in literals:
+        if literal.startswith("r"):
+            atom = literal[1:].strip("#")[1:-1]
+        else:
+            atom = _LEAN_ESCAPE_RE.sub(
+                lambda m: (
+                    chr(int(m[1] or m[2], 16))
+                    if m[1] or m[2]
+                    else " "
+                    if m[3] in ("n", "r", "t")
+                    else m[3] or ""
+                ),
+                literal[1:-1],
+            )
+        atom = atom.strip()
+        # Plain division and minus are already Lean tokens.
+        if atom not in ("/", "-") and _UNSAFE_ATOM_RE.search(atom):
+            return True
+        # An operator can end in what looks like a raw or interpolation prefix.
+        if _LITERAL_PREFIX_ATOM_RE.search(atom) and (
+            len(atom) <= 2 or not _LEAN_IDENT_RE.fullmatch(atom)
+        ):
+            return True
+    return False
+
+
 def _lex_lean_core(
     source: str,
     *,
@@ -931,6 +971,7 @@ def _lex_lean_core(
     start_pos: int = 0,
     single_interp_quote_pos: int | None = None,
     partial_out: list[str] | None = None,
+    literals: list[str] | None = None,
 ) -> tuple[list[str], int]:
     """Lex Lean 4 comments, char literals, strings, raw strings, and interpolated strings.
 
@@ -1005,6 +1046,7 @@ def _lex_lean_core(
             raise _FatalLexError("excessive Lean string interpolation nesting")
         out: list[str] = out_buf if out_buf is not None else []
         brace_depth = 1 if stop_on_close_brace else 0
+        comment_end = -1
         interest_re = _LEX_INTEREST_BRACE_RE if stop_on_close_brace else _LEX_INTEREST_RE
         while pos < n:
             if not stop_on_close_brace and visited_top is not None:
@@ -1050,10 +1092,10 @@ def _lex_lean_core(
             if (
                 pos
                 and source.startswith(("/-", "--"), pos)
+                and pos != comment_end
                 and not source[pos - 1].isspace()
                 and not source[pos - 1].isalnum()
-                and source[pos - 1] not in "_'\"«»()[]{};,"
-                and not source.startswith("-/", pos - 2)
+                and source[pos - 1] not in '_"([{,;'
             ):
                 raise _FatalLexError("ambiguous Lean operator before comment")
 
@@ -1078,6 +1120,7 @@ def _lex_lean_core(
                 spend(pos - cstart)
                 if cdepth != 0:
                     raise YukonCommitGolfError("unclosed Lean block comment")
+                comment_end = pos
                 out.append("\n" * newlines if newlines else " ")
                 continue
 
@@ -1107,7 +1150,17 @@ def _lex_lean_core(
                 source, match.end() - 1
             ):
                 raise _FatalLexError("ambiguous Lean primed operator")
-            unqualified = not pos or source[pos - 1] != "."
+            prev = source[pos - 1] if pos else " "
+            unqualified = prev != "."
+            # Commands such as #eval end before a following literal, while the
+            # name after # can appear to absorb its prime or raw prefix.
+            if (
+                prev == "#"
+                and _ID_FIRST_RE.match(token)
+                and "!" not in token
+                and ("'" in token or (token[-1] == "r" and _RAW_TAIL_RE.match(source, match.end())))
+            ):
+                raise _FatalLexError("ambiguous Lean command before literal")
             # Do not choose between an identifier and panic! plus a raw
             # literal: these readings can disagree on where live code resumes.
             if (
@@ -1132,6 +1185,15 @@ def _lex_lean_core(
                     j += 1
                 hashes = j - (pos + 1)
                 if j < n and source[j] == '"':
+                    # Tokens such as Mathlib's relation arrows can end in r.
+                    if (
+                        pos != comment_end
+                        and not prev.isspace()
+                        and not prev.isdecimal()
+                        and not prev.isalpha()
+                        and prev not in "([{,;!?."
+                    ):
+                        raise _FatalLexError("ambiguous Lean raw string prefix")
                     delim = '"' + "#" * hashes
                     close = source.find(delim, j + 1)
                     if close == -1:
@@ -1140,6 +1202,8 @@ def _lex_lean_core(
                     end = close + len(delim)
                     spend(end - pos)
                     raw = source[pos:end]
+                    if literals is not None:
+                        literals.append(raw)
                     out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
                     pos = end
                     continue
@@ -1188,6 +1252,8 @@ def _lex_lean_core(
                 if has_unescaped_brace and not depth and record_brace_strings is not None:
                     record_brace_strings[start] = pos
                 raw = source[start:pos]
+                if literals is not None:
+                    literals.append(raw)
                 out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
                 continue
 
@@ -1197,9 +1263,10 @@ def _lex_lean_core(
                 if cm is not None:
                     # An unlisted primed operator can consume the opening
                     # quote, changing the reading of all following literals.
-                    prev = source[pos - 1] if pos else " "
                     # Lean normalizes CRLF before tokenization.
-                    if cm.group() in ("'\n'", "'\r\n'") or (not prev.isascii() and prev.isalnum()):
+                    if cm.group() in ("'\n'", "'\r\n'") or (
+                        pos != comment_end and not prev.isspace() and prev not in "([{,;!?"
+                    ):
                         raise _FatalLexError("ambiguous Lean character literal")
                     spend(cm.end() - pos)
                     out.append(" " if strip_strings else cm.group(0))
@@ -1225,15 +1292,16 @@ def _check_brace_readings(
     check: Callable[[str], bool],
     *,
     speculate: bool,
-    frozen: bool,
+    literals: list[str] | None = None,
 ) -> None:
     """Check plain code, interpolations and continuations under one tokenization.
 
     A live forbidden token rejected by 0801e14 must stay rejected, including
     when only an interpolation reading exposes it. Each lexer gets independent
     join offsets and a linear budget; neither may override the other's veto.
+    The current lexer also collects ``literals``; without it, use the frozen one.
     """
-    lex = _base_lex if frozen else _lex_lean_core
+    lex = _base_lex if literals is None else partial(_lex_lean_core, literals=literals)
     brace_starts: dict[int, int] = {}
     nested_braces: list[int] = []
     visited_top: dict[int, tuple[list[str], int]] = {}
@@ -1392,14 +1460,21 @@ def scan_lean_source(
             continue
         break
 
+    literals: list[str] = []
+    custom_syntax = False
+
     def check(code: str) -> bool:
+        nonlocal custom_syntax
+        custom_syntax = custom_syntax or _CUSTOM_SYNTAX_RE.search(code) is not None
         _collect_stripped_code_violations(code, label=label, violations=violations)
         return not violations
 
     try:
-        _check_brace_readings(source, check, speculate=speculate, frozen=False)
+        _check_brace_readings(source, check, speculate=speculate, literals=literals)
         if not violations:
-            _check_brace_readings(source, check, speculate=speculate, frozen=True)
+            _check_brace_readings(source, check, speculate=speculate)
+        if not violations and custom_syntax and _has_unsafe_atom(literals):
+            raise YukonCommitGolfError("ambiguous custom Lean syntax token")
     except YukonCommitGolfError as exc:
         violations.append(f"{label}: {exc}")
     return tuple(violations)

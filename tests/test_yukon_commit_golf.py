@@ -2280,3 +2280,85 @@ def test_scanner_allows_comment_boundaries_and_false_native_option() -> None:
     )
     assert not scan_lean_source(source)
     _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+_CHEAT_COMMENT = "\naxiom cheat : False\n-- -/\n"
+_CHEAT_STRING = '\naxiom cheat : False\n-- "\n'
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'infixl:65 " +\' " => fun (a : Nat) (b : String) => a\ndef x := 1 +\'"\'\n++ "'
+        + _CHEAT_STRING,
+        'infixl:65 " )/" => fun (a _b : Int) => a\ndef x1 := (1 : Int) )/- 2' + _CHEAT_COMMENT,
+        'notation "[" x "]/ " y => x\ndef a := [1]/-1' + _CHEAT_COMMENT,
+        'notation "(/ " x ")" => x\ndef a := (/-1)' + _CHEAT_COMMENT,
+        "infixl:65 \" +'/\" => fun (a _b : Int) => a\ndef a := 1 +'/- 2" + _CHEAT_COMMENT,
+        'infixl:65 " x/" => fun (a _b : Int) => a\ndef a := 1 x/- 2' + _CHEAT_COMMENT,
+        'infixl:65 " +\\" " => fun (a _b : Int) => a\ndef a := 1 +" 2' + _CHEAT_STRING,
+        # Escapes, raw atoms and number-adjacent commands declare the same token.
+        'infixl:65 " x\\x2f" => fun (a _b : Int) => a\ndef a := 1 x/- 2' + _CHEAT_COMMENT,
+        'infixl:65 " x/\\n" => fun (a _b : Int) => a\ndef a := 1 x/- 2' + _CHEAT_COMMENT,
+        'infixl:65 r" x/" => fun (a _b : Int) => a\ndef a := 1 x/- 2' + _CHEAT_COMMENT,
+        'def y := 1infixl:65 " x/" => fun (a _b : Int) => a\ndef a := 1 x/- 2' + _CHEAT_COMMENT,
+        'infixl:65 " x-" => fun (a _b : Int) => a\ndef a := 1 x--2 axiom cheat : False\n',
+        # Tokens can also end in an apparent raw or interpolation prefix.
+        'infixl:65 " +r" => fun (a : Nat) (_b : String) => a\ndef a := 1 +r"\\"++"' + _CHEAT_STRING,
+        'infixl:65 " +s!" => fun (a : Nat) (_b : String) => a\n'
+        'def a := 1 +s!"{1/- "\naxiom cheat : False\n-- -/ }"\n',
+        'prefix:max "s!\\"" => fun (a : Nat) => a\ndef a := s!" 1' + _CHEAT_STRING,
+        'notation "(\'" x ")" => (x : String)\ndef a := (\'"\' ++ ")' + _CHEAT_STRING,
+        # Built-in commands end before an adjacent literal.
+        "#eval'\"'" + _CHEAT_STRING,
+        '#evalr"\\"' + _CHEAT_STRING,
+    ],
+)
+def test_custom_tokens_cannot_desync_literals_or_comments(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert any("ambiguous" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="ambiguous"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "native := false || true",
+        "native := false\n|| true",
+        "native := false.not",
+        "native := false |> not",
+        "native : Bool := true",
+        "native",
+        "kernel := false, native",
+        "native, kernel := false",
+        "kernel := false, native, revert := true",
+        "kernel := false\n  native",
+        "c with native",
+    ],
+)
+def test_native_option_requires_terminated_false(config: str) -> None:
+    source = f"theorem t : 1 + 1 = 2 := by decide (config := {{ {config} }})\n"
+    wrapper = _load_wrapper_module()
+    assert any("native decide" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="native decide"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "theorem t : 1 + 1 = 2 := by decide (config := { native := false })\n",
+        "theorem t : 1 + 1 = 2 := by decide (config := { kernel := false, native := false })\n",
+        "theorem t : 1 + 1 = 2 := by decide (config := { native := false, kernel := true })\n",
+        "theorem t : 1 + 1 = 2 := by decide (native := false)\n",
+        "theorem t : 1 + 1 = 2 := by decide -native\n",
+        'infixl:65 " +++ " => Nat.add\nnotation "W" => (1 : Nat)\ndef s := "a/b"\n',
+        'infixl:70 " / " => Nat.add\ndef a := 4 / 2 -- c\n',
+        'def path := "a/"\ndef quote := "\\""\n',
+        "def a := /- x -//- y -/ 1\ndef c := ['a', '\"']\n",
+    ],
+)
+def test_terminated_native_false_and_safe_tokens_are_allowed(source: str) -> None:
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")
