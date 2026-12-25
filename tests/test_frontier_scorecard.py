@@ -305,6 +305,47 @@ def test_missing_receipts_are_not_counted(bundle: Path) -> None:
         assert row.verified_improvements == 0
 
 
+def drop_attempts(path: Path, receipt_id: str | None = None) -> None:
+    """Remove the attempt behind one receipt, or every attempt. All receipts stay."""
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    owners = {
+        row["record"]["attempt_id"]
+        for row in rows
+        if row["kind"] == "receipts" and receipt_id in (None, row["record"]["receipt_id"])
+    }
+    kept = [r for r in rows if r["kind"] != "attempts" or r["record"]["attempt_id"] not in owners]
+    assert len(rows) - len(kept) == len(owners) > 0
+    write_rows(path, kept)
+
+
+def test_receipt_without_its_attempt_is_not_counted(bundle: Path) -> None:
+    before = next(r for r in build(bundle).rows if (r.pack_id, r.arm) == (GOLF, "swarm"))
+    assert (before.improvement_ratio, before.verified_improvements) == (4, 2)
+    drop_attempts(bundle / "ledger.jsonl", before.best_receipt_id)
+    out = bundle.parent / "out"
+    card = f.publish_scorecard([bundle], out, pins(), (KEY,))
+    assert (card.verdict, card.exit_code) == ("INCOMPLETE", 2)
+    assert [item.code for item in card.missing] == ["attempt_record"]
+    row = next(r for r in card.rows if (r.pack_id, r.arm) == (GOLF, "swarm"))
+    # The first attempt is now the best one that is supported.
+    assert (row.improvement_ratio, row.verified_attempts, row.verified_improvements) == (2, 1, 1)
+    assert row.best_receipt_id != before.best_receipt_id
+    assert card.packs[0].verified_attempts == 2
+    svg = (out / "scorecard.svg").read_text()
+    assert ">2x<" in svg and ">4x<" not in svg
+    assert str(before.best_receipt_id) not in (out / "scorecard.json").read_text()
+
+
+def test_receipts_without_any_attempt_are_never_ranked(bundle: Path) -> None:
+    drop_attempts(bundle / "ledger.jsonl")
+    card = build(bundle)
+    assert (card.verdict, card.witness_signers) == ("INCOMPLETE", ())
+    for row in card.rows:
+        assert (row.rank, row.best_metric, row.improvement_ratio) == (None, None, None)
+        assert (row.verified_attempts, row.verified_improvements) == (0, 0)
+    assert "<rect x=" not in f.render_svg(card)
+
+
 # Provenance ----------------------------------------------------------------
 
 
@@ -457,6 +498,114 @@ def test_rejected_spend_cannot_be_hidden(bundle: Path) -> None:
     refused(bundle, "discrepancy_rejected_spend")
 
 
+SPENT = "attempt_after_budget_exhausted"
+REJECTED = "discrepancy_attempts_rejected_budget"
+STOP = "discrepancy_stop_reason"
+
+
+@pytest.mark.parametrize(
+    ("changes", "budget", "code"),
+    [
+        # All three attempts ran, so the solver cannot have stopped early.
+        ({"stop_reason": "solver_stopped"}, {}, STOP),
+        ({"stop_reason": "max_cost_usd"}, {}, STOP),
+        # Nothing was rejected, and no attempt was left to reject.
+        ({"attempts_rejected_budget": 1}, {}, REJECTED),
+        ({"attempts_rejected_budget": 1}, {}, STOP),
+        # Attempts were left, so the run did not end by reaching the limit.
+        ({}, {"max_attempts": 4}, STOP),
+        # A rejected attempt must exceed the budget it is said to exceed.
+        (
+            {
+                "attempts_rejected_budget": 1,
+                "rejected_cost_usd": 0.5,
+                "stop_reason": "max_cost_usd",
+            },
+            {"max_attempts": 4},
+            REJECTED,
+        ),
+        (
+            {
+                "attempts_rejected_budget": 1,
+                "rejected_wall_seconds": 200.0,
+                "stop_reason": "max_cost_usd",
+            },
+            {"max_attempts": 4},
+            STOP,
+        ),
+        # The third attempt ran after the first two had used the whole budget.
+        ({}, {"max_cost_usd": 0.2}, SPENT),
+        ({}, {"max_wall_seconds": 2.0}, SPENT),
+    ],
+)
+def test_impossible_end_state_is_refused(
+    bundle: Path, changes: Json, budget: Json, code: str
+) -> None:
+    def change(run: Json) -> None:
+        swarm(run).update(changes)
+        for item in (*run["results"], *({"budget": b} for b in run["budgets"].values())):
+            item["budget"].update(budget)
+
+    edit(bundle / "run.json", change)
+    refused(bundle, code)
+
+
+@pytest.mark.parametrize(
+    ("budget", "last", "stop", "rejected"),
+    [
+        (BudgetSpec(max_attempts=9, max_cost_usd=5.0, max_wall_seconds=99.0), None, "solver", 0),
+        (BudgetSpec(max_attempts=9, max_cost_usd=0.2, max_wall_seconds=99.0), 0.1, "max_cost", 0),
+        (BudgetSpec(max_attempts=9, max_cost_usd=5.0, max_wall_seconds=2.0), 0.1, "max_wall", 0),
+        (BudgetSpec(max_attempts=9, max_cost_usd=0.5, max_wall_seconds=99.0), 0.4, "max_cost", 1),
+        (BudgetSpec(max_attempts=9, max_cost_usd=5.0, max_wall_seconds=2.5), 0.1, "max_wall", 1),
+    ],
+)
+def test_every_real_end_state_is_accepted(
+    budget: BudgetSpec, last: float | None, stop: str, rejected: int
+) -> None:
+    """The harness itself stops after two attempts, for each reason it can give."""
+    registry = verify_frontier_packs(ROOT, pack_ids=(GOLF,))
+
+    def solve(context: AttemptContext) -> CandidateProposal | None:
+        cost = 0.1 if context.attempt_index < 3 else last
+        if cost is None:
+            return None
+        return CandidateProposal(candidate_id="demo", cost_usd=cost, wall_seconds=1.0)
+
+    run = evaluate_frontier_arms(
+        registry=registry,
+        arms=[ArmSpec(arm_id="solo", label="Solo")],
+        targets=registry.build_targets(pack_ids=(GOLF,)),
+        budgets=budget,
+        solver=solve,
+        verifier=lambda _context, _proposal: VerificationOutcome(verified=False),
+    )
+    parsed = f._Run.model_validate_json(json.dumps(run.model_dump(mode="json")))
+    audit = f._Audit(pins(), (KEY,))
+    for result in parsed.results:
+        assert result.stop_reason.startswith(stop)
+        assert (result.attempts_executed, result.attempts_rejected_budget) == (2, rejected)
+        f._replay(result, audit, "run")
+    assert audit.findings == set()
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        golf(-102_400, -1_979_735_841),
+        # The exact product is 2**53 + 1. Multiplying as floats would round it to the score.
+        golf(3, 3_002_399_751_580_331),
+    ],
+)
+def test_golf_score_needs_positive_exact_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metrics: Metrics
+) -> None:
+    size, cycles = metrics["proof_bytes"], metrics["prover_cycles"]
+    assert size * cycles == metrics["score"] > 0
+    monkeypatch.setitem(PLAN[GOLF], "swarm", [metrics, None, None])
+    refused(make_bundle(tmp_path / "bundle"), "receipt_metric_mismatch")
+
+
 def test_dropped_arm_result_is_refused(bundle: Path) -> None:
     edit(bundle / "run.json", lambda run: run["results"].pop())
     refused(bundle, "results_incomplete")
@@ -482,6 +631,29 @@ def test_fp2_uses_the_median_replicate(bundle: Path) -> None:
     (row,) = card.fp2
     assert (row.problem_id, row.best_metric, row.verified_receipts) == (FP2, 6, 5)
     assert "FlashProve 2 receipts" in f.render_markdown(card)
+
+
+def test_fp2_receipt_without_its_attempt_is_not_scored(bundle: Path) -> None:
+    write_fp2(bundle, (5.0,), (8.0, 6.0))
+    (before,) = build(bundle).fp2
+    assert (before.best_metric, before.verified_receipts) == (5, 3)
+    drop_attempts(bundle / "fp2.jsonl", before.best_receipt_id)
+    card = build(bundle)
+    assert (card.verdict, card.exit_code) == ("INCOMPLETE", 2)
+    assert card.missing == (f.Finding("bundle 1 fp2", "attempt_record"),)
+    (row,) = card.fp2
+    assert (row.best_metric, row.verified_receipts) == (8, 2)
+    # With no attempt left there is no row at all.
+    write_fp2(bundle, (5.0,))
+    drop_attempts(bundle / "fp2.jsonl")
+    card = build(bundle)
+    assert (card.verdict, card.fp2) == ("INCOMPLETE", ())
+
+
+@pytest.mark.parametrize("value", [0.0, -5.0])
+def test_fp2_metric_must_be_positive(bundle: Path, value: float) -> None:
+    write_fp2(bundle, (value,))
+    refused(bundle, "invalid_metric")
 
 
 def test_forged_fp2_receipt_is_refused(bundle: Path) -> None:

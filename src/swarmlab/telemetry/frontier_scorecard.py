@@ -12,10 +12,14 @@ Every figure is recomputed from the per-attempt records and the signed receipts.
 totals inside ``run.json`` are only compared with the recomputed ones. The caller supplies
 the trusted pack pins, because telemetry may not import the problem packs.
 
+Figures are exact ratios of the numbers as decoded from JSON. A number that was rounded to
+an IEEE-754 double before or during decoding stays rounded: exactness starts after that.
+
 Verdicts:
 
 - ``REFUSED``: tampering, a provenance failure or a wrong total. Nothing is published.
-- ``INCOMPLETE``: a required track, or a receipt that a run refers to, is missing.
+- ``INCOMPLETE``: a required track, a receipt that a run refers to, or the attempt record
+  behind a receipt is missing. A receipt without its attempt is never counted or ranked.
 - ``PUBLISHABLE``: everything checked. This is not permission to submit anywhere.
 
 A verified attempt must name its receipt's evidence level (``limited``, ``replicated`` or
@@ -79,6 +83,7 @@ MAX_BUNDLES = 32
 _FILES = frozenset({"run.json", "registry.json", "ledger.jsonl", "fp2.jsonl"})
 _REGISTRY_DOMAIN = "swarmlab:frontier-pack-registry:v1"
 _DIGESTS = ("lock_sha256", "manifest_sha256", "wrapper_or_bench_sha256")
+_BUDGET_EPS = 1e-12  # The tolerance the harness uses when it enforces a budget.
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _DEV = re.compile(r"dev[ _-]?only|synthetic|dry[ _-]?run|offline[ _-]?callback", re.IGNORECASE)
@@ -341,8 +346,19 @@ class Scorecard:
 
 
 def _exact(value: float) -> Fraction:
-    """The decimal as written in the record, not its binary approximation."""
+    """The shortest decimal that decodes to this number, not its binary expansion."""
     return Fraction(repr(value))
+
+
+def _golf_parts(receipt: VerificationReceipt) -> tuple[Fraction, Fraction] | None:
+    """Proof bytes and prover cycles, if both are positive and multiply to the metric."""
+    size, cycles = (receipt.metrics.get(key) for key in ("proof_bytes", "prover_cycles"))
+    if size is None or cycles is None or receipt.metric_value is None:
+        return None
+    if size <= 0 or cycles <= 0:
+        return None
+    parts = _exact(size), _exact(cycles)
+    return parts if parts[0] * parts[1] == _exact(receipt.metric_value) else None
 
 
 def _ratio(top: Fraction | int | None, bottom: Fraction | int | None) -> Fraction | None:
@@ -447,7 +463,9 @@ class _Audit:
                 expected_command_sha256=sha256_text(shlex.join(problem.verifier.command)),
                 require_signed=True,
             ):
-                self.signers.add(cast(str, receipt.signer_pubkey_hex))
+                # Without the attempt, the signature is not bound to a known patch.
+                if attempt is not None:
+                    self.signers.add(cast(str, receipt.signer_pubkey_hex))
             else:
                 self.refuse(where, "invalid_witness_signature")
 
@@ -461,6 +479,8 @@ class _Audit:
             or not receipt.security_acceptance
             or receipt.evidence_level < EvidenceLevel.LIMITED,
         )
+        value = receipt.metric_value
+        self.refuse(where, "invalid_metric", value is None or value <= 0)
         signed = receipt.metrics.get(problem.verifier.metric_key)
         self.refuse(
             where, "receipt_metric_mismatch", signed is None or signed != receipt.metric_value
@@ -512,7 +532,7 @@ def _replay(result: _Result, audit: _Audit, where: str) -> None:
     Costs, counts and metrics must match exactly. Sums of logarithms may differ in the last
     digits between math libraries, so they get a relative tolerance of 1e-12.
     """
-    direction = result.direction
+    direction, budget = result.direction, result.budget
     anchor = current = result.baseline_metric
     best: float | None = None
     cost = wall = logs = 0.0
@@ -525,7 +545,14 @@ def _replay(result: _Result, audit: _Audit, where: str) -> None:
             equal = math.isclose(claimed, actual, rel_tol=1e-12, abs_tol=1e-12)
         audit.refuse(where, f"discrepancy_{name}", not equal)
 
+    def exhausted() -> tuple[bool, bool]:
+        return (
+            cost >= budget.max_cost_usd - _BUDGET_EPS,
+            wall >= budget.max_wall_seconds - _BUDGET_EPS,
+        )
+
     for index, point in enumerate(result.anytime_trajectory, 1):
+        audit.refuse(where, "attempt_after_budget_exhausted", any(exhausted()))
         cost += point.attempt_cost_usd
         wall += point.attempt_wall_seconds
         gain, improved, value = 0.0, False, point.metric_value
@@ -568,13 +595,38 @@ def _replay(result: _Result, audit: _Audit, where: str) -> None:
     same("calls_to_first_improvement", result.calls_to_first_improvement, first[0])
     same("time_to_first_improvement_seconds", result.time_to_first_improvement_seconds, first[1])
     same("cost_to_first_improvement_usd", result.cost_to_first_improvement_usd, first[2])
-    budget = result.budget
-    over = cost > budget.max_cost_usd + 1e-12 or wall > budget.max_wall_seconds + 1e-12
-    audit.refuse(where, "over_budget", over or count > budget.max_attempts)
+
+    def over(extra_cost: float, extra_wall: float) -> tuple[bool, bool]:
+        return (
+            cost + extra_cost > budget.max_cost_usd + _BUDGET_EPS,
+            wall + extra_wall > budget.max_wall_seconds + _BUDGET_EPS,
+        )
+
+    audit.refuse(where, "over_budget", any(over(0.0, 0.0)) or count > budget.max_attempts)
     hidden = not result.attempts_rejected_budget and (
         result.rejected_cost_usd or result.rejected_wall_seconds
     )
     audit.refuse(where, "discrepancy_rejected_spend", bool(hidden))
+    # The harness checks attempts, then cost, then wall time. It rejects at most one attempt,
+    # only while budget remains, and only because that attempt would exceed cost or wall time.
+    no_attempts_left = count >= budget.max_attempts
+    if result.attempts_rejected_budget:
+        cost_hit, wall_hit = over(result.rejected_cost_usd, result.rejected_wall_seconds)
+        impossible = no_attempts_left or any(exhausted()) or not (cost_hit or wall_hit)
+        audit.refuse(where, "discrepancy_attempts_rejected_budget", impossible)
+        stop = "max_cost_usd" if cost_hit else "max_wall_seconds"
+    else:
+        cost_hit, wall_hit = exhausted()
+        stop = (
+            "max_attempts"
+            if no_attempts_left
+            else "max_cost_usd"
+            if cost_hit
+            else "max_wall_seconds"
+            if wall_hit
+            else "solver_stopped"
+        )
+    audit.refuse(where, "discrepancy_stop_reason", result.stop_reason != stop)
 
 
 def _improvements(receipts: Iterable[VerificationReceipt], problem: ProblemSpec) -> int:
@@ -606,7 +658,8 @@ def _score(result: _Result, pin: TrackPin, ledger: Ledger, audit: _Audit, where:
                 spot, "development_record", point.verified and _is_dev({}, point.evidence_level)
             )
             continue
-        audit.check_receipt(receipt, ledger.attempts.get(receipt.attempt_id), problem, spot)
+        attempt = ledger.attempts.get(receipt.attempt_id)
+        audit.check_receipt(receipt, attempt, problem, spot)
         if not point.verified:
             audit.refuse(spot, "unreported_pass", receipt.verdict is Verdict.PASS)
             continue
@@ -616,10 +669,9 @@ def _score(result: _Result, pin: TrackPin, ledger: Ledger, audit: _Audit, where:
         audit.refuse(spot, "development_record", _is_dev({}, point.evidence_level))
         audit.refuse(spot, "evidence_level_mismatch", point.evidence_level != level)
         if pin.baseline_proof_bytes is not None:
-            size, cycles = (receipt.metrics.get(k) for k in ("proof_bytes", "prover_cycles"))
-            product = size * cycles if size and cycles else None
-            audit.refuse(spot, "receipt_metric_mismatch", product != receipt.metric_value)
-        supported.append(receipt)
+            audit.refuse(spot, "receipt_metric_mismatch", _golf_parts(receipt) is None)
+        if attempt is not None:
+            supported.append(receipt)
 
     minimize = result.direction is MetricDirection.MINIMIZE
     winner = min(
@@ -634,10 +686,10 @@ def _score(result: _Result, pin: TrackPin, ledger: Ledger, audit: _Audit, where:
         if baseline is not None:
             gain = baseline - best if minimize else best - baseline
             ratio = _ratio(baseline, best) if minimize else _ratio(best, baseline)
-        if pin.baseline_proof_bytes is not None:
-            size, cycles = (winner.metrics.get(k, 0.0) for k in ("proof_bytes", "prover_cycles"))
-            byte_ratio = _ratio(pin.baseline_proof_bytes, _exact(size))
-            cycle_ratio = _ratio(pin.baseline_prover_cycles, _exact(cycles))
+        parts = None if pin.baseline_proof_bytes is None else _golf_parts(winner)
+        if parts is not None:
+            byte_ratio = _ratio(pin.baseline_proof_bytes, parts[0])
+            cycle_ratio = _ratio(pin.baseline_prover_cycles, parts[1])
     improvements = _improvements(supported, problem)
     attempts = len(result.anytime_trajectory)
     spend = sum((_exact(p.attempt_cost_usd) for p in result.anytime_trajectory), Fraction(0))
@@ -680,7 +732,8 @@ def _score_fp2(bundles: Sequence[_Bundle], audit: _Audit) -> tuple[Fp2Row, ...]:
             attempt = bundle.fp2.attempts.get(receipt.attempt_id)
             audit.check_receipt(receipt, attempt, problem, where, replicates=True)
             audit.check_pass(receipt, problem, where)
-            groups[receipt.problem_id].setdefault(receipt.attempt_id, []).append(receipt)
+            if attempt is not None and (receipt.metric_value or 0.0) > 0:
+                groups[receipt.problem_id].setdefault(receipt.attempt_id, []).append(receipt)
     rows: list[Fp2Row] = []
     for problem_id, attempts in sorted(groups.items()):
         verifier = audit.pins.fp2[problem_id].verifier
