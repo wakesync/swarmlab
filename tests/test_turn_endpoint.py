@@ -895,6 +895,44 @@ def test_probe_does_not_blame_labels_for_drift(stable_calls: int) -> None:
     assert report["verdict"] == "INCOMPLETE" and codes(report) == {"not_repeatable"}
 
 
+def fails_on_call(position: int, failure: Callable[[Rows], Any]) -> tuple[t.Predictor, list[Rows]]:
+    """An honest callable, except for one call. Also returns the rows of every call."""
+    seen: list[Rows] = []
+
+    def predictor(rows: Rows) -> Any:
+        seen.append(rows)
+        return failure(rows) if len(seen) == position else honest(rows)
+
+    return predictor, seen
+
+
+@pytest.mark.parametrize("position", [2, 9], ids=["first_repeat", "second_repeat"])
+@pytest.mark.parametrize(
+    "output",
+    [[float("nan")] * len(ROWS), [2] * len(ROWS), []],
+    ids=["nan", "out_of_range", "empty"],
+)
+def test_probe_refuses_bad_output_on_either_repeat(position: int, output: list[float]) -> None:
+    predictor, seen = fails_on_call(position, lambda rows: output)
+    report = t.probe_predictor(ROWS, predictor)
+    assert [i for i, rows in enumerate(seen, 1) if rows == ROWS] == [1, 2, 9]
+    assert report["verdict"] == "REFUSED" and codes(report) == {"invalid_output"}
+    assert report["metrics"] is None and not report["proves"]
+
+
+@pytest.mark.parametrize("position", [2, 9], ids=["first_repeat", "second_repeat"])
+def test_probe_reports_an_exception_on_either_repeat_as_such(position: int) -> None:
+    """The same finding as for an exception on any other call."""
+
+    def fail(rows: Rows) -> Any:
+        raise RuntimeError("private text")
+
+    predictor, _ = fails_on_call(position, fail)
+    report = t.probe_predictor(ROWS, predictor)
+    assert report["verdict"] == "INCOMPLETE" and codes(report) == {"predictor_failed"}
+    assert "private text" not in json.dumps(report)
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1.1, -0.1, True, None, "1", [1]])
 def test_probe_refuses_bad_output(bad: Any) -> None:
     assert codes(t.probe_predictor(ROWS, lambda rows: [bad] * len(rows))) == {"invalid_output"}

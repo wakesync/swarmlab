@@ -715,7 +715,10 @@ def probe_predictor(examples: Sequence[Example], predictor: Predictor) -> Row:
         elif shuffled != [base[i] for i in order]:
             changed.add("scores_depend_on_order")
         repeats.append(_call(predictor, rows))
-        if any(again != base for again in repeats):
+        for again in repeats:
+            if isinstance(again, str):  # an error is reported as such, not as drift
+                found.add("probe", again)
+        if any(not isinstance(again, str) and again != base for again in repeats):
             # Changes cannot be blamed on labels if identical calls differ too.
             changed = {"not_repeatable"}
         for code in changed:
