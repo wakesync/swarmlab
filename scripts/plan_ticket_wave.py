@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from typing import Never
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.ticket_wave_planner import Refusal, plan_ticket_wave, write_plan
 
 

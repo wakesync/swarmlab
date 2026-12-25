@@ -257,6 +257,14 @@ def _cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_cli_help_outside_worktree(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.chdir("/")
+    result = _cli("--help")
+    assert result.returncode == 0, result.stderr
+    assert "--output-dir" in result.stdout
+
+
 def test_cli_and_safe_errors(tmp_path: Path) -> None:
     path = _save(tmp_path, _ticket("abc_def"))
     result = _cli(path, "--output-dir", tmp_path, "--max-wave-size", "1")
