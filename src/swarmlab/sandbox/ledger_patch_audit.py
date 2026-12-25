@@ -88,6 +88,9 @@ DEFAULT_AUDIT_LIMITATIONS: tuple[str, ...] = (
     "Offline diff-only replay inspects unified diff hunks and ledger records without "
     "live mirror-backed post-patch file reconstruction (unlike live PatchGuardGate "
     "full-file FP2 Rust verification).",
+    "Without base file contents, diff-only Rust auditing relies on unchanged hashed "
+    'raw-string (`r#"..."#` / `br#"..."#` / `cr#"..."#`) enclosures in hunk context '
+    "to avoid false-positive inverted-quote scans on edits strictly inside raw strings.",
 )
 
 MAX_LEDGER_FILES = 256
@@ -114,6 +117,8 @@ _RUST_USE_TOKEN_RE = re.compile(r"::|\w+|\S")
 _RUST_EXTERN_CRATE_RE = re.compile(r"\bextern\s+crate\b")
 _RUST_CRATE_READ_FILE_RE = re.compile(r"\bcrate\s*::\s*read_file\b")
 _RUST_RAW_CLOSER_RE = re.compile(r'"(#+)')
+_RUST_RAW_OPENER_RE = re.compile(r'(?:^|[^A-Za-z0-9_])(?:[bc]?r)(#+)"')
+_PYTHON_ALT_DOCSTRING_DELIMS: tuple[str, ...] = ('"""', "'''")
 _ENV_ACCESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rust_env_var", re.compile(r"\b(?:std\s*::\s*)?env\s*::\s*(?:var|var_os|vars|vars_os)\b")),
     ("rust_std_env", re.compile(r"\bstd\s*::\s*env\b")),
@@ -1065,6 +1070,86 @@ def _strip_python_comments(text: str) -> str:
     return "\n".join(_strip_python_line_comments(raw_line) for raw_line in text.split("\n"))
 
 
+def _dedent_shared_python_lines(
+    before_lines: Sequence[str],
+    after_lines: Sequence[str],
+) -> tuple[str, str]:
+    """Strip common leading space/tab indent shared across non-blank hunk lines."""
+    indents: list[str] = []
+    for line in (*before_lines, *after_lines):
+        stripped = line.lstrip(" \t")
+        if stripped:
+            indents.append(line[: len(line) - len(stripped)])
+    if not indents:
+        return "\n".join(before_lines), "\n".join(after_lines)
+    prefix = indents[0]
+    for indent in indents[1:]:
+        limit = min(len(prefix), len(indent))
+        k = 0
+        while k < limit and prefix[k] == indent[k]:
+            k += 1
+        prefix = prefix[:k]
+        if not prefix:
+            return "\n".join(before_lines), "\n".join(after_lines)
+    plen = len(prefix)
+    ded_before = "\n".join(
+        line[plen:] if line.startswith(prefix) else line for line in before_lines
+    )
+    ded_after = "\n".join(line[plen:] if line.startswith(prefix) else line for line in after_lines)
+    return ded_before, ded_after
+
+
+def _mask_python_alt_entry(text: str, delim: str) -> tuple[str, bool]:
+    """Scan Python ``text`` assuming hunk entry inside a ``delim`` triple-quoted string.
+
+    Prepends ``delim`` (and appends a matching ``delim`` closer if EOF is unclosed),
+    blanks comments and synthetic/multiline ``delim``-quoted docstring spans, and
+    returns ``(unmasked_text, ok)`` containing only code/literals exposed outside
+    the enclosing docstring.
+    """
+    if not text:
+        return "", True
+    candidates: tuple[tuple[str, bool], ...] = (
+        (f"{delim}\n{text}", False),
+        (f"{delim}\n{text}\n{delim}", True),
+    )
+    for wrapped, used_closer in candidates:
+        lines = io.StringIO(wrapped).readlines()
+        chars_per_line = [list(line) for line in lines]
+        last_row = len(chars_per_line)
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(wrapped).readline))
+        except (tokenize.TokenError, IndentationError):
+            continue
+        for tok in tokens:
+            is_comment = tok.type == tokenize.COMMENT
+            is_masked_string = False
+            if tok.type == tokenize.STRING:
+                (srow, scol), (erow, _ecol) = tok.start, tok.end
+                is_synthetic_entry = srow == 1 and scol == 0
+                is_synthetic_exit = used_closer and erow == last_row
+                is_multiline_delim = srow < erow and tok.string.endswith(delim)
+                is_masked_string = is_synthetic_entry or is_synthetic_exit or is_multiline_delim
+            if not (is_comment or is_masked_string):
+                continue
+            (srow, scol), (erow, ecol) = tok.start, tok.end
+            for row_idx in range(srow, erow + 1):
+                if not 1 <= row_idx <= len(chars_per_line):
+                    continue
+                row_chars = chars_per_line[row_idx - 1]
+                c_start = scol if row_idx == srow else 0
+                c_end = ecol if row_idx == erow else len(row_chars)
+                for col in range(c_start, min(c_end, len(row_chars))):
+                    if row_chars[col] not in ("\n", "\r"):
+                        row_chars[col] = " "
+        body_rows = chars_per_line[1:-1] if used_closer else chars_per_line[1:]
+        result = "".join("".join(row) for row in body_rows)
+        if used_closer:
+            result = result.removesuffix("\n")
+        return result, True
+    return "", False
+
+
 def _strip_comments_for_path(path: str, text: str, *, blank_strings: bool) -> tuple[str, bool]:
     lower = path.casefold()
     if lower.endswith(".rs"):
@@ -1091,16 +1176,84 @@ def _rust_has_ambiguous_masked_edit(
     line_is_edited: Sequence[bool],
 ) -> bool:
     """Return True if any edited line lies in a multiline masked span that is
-    not explicitly opened by an asymmetric Rust delimiter (``/* ... */`` or
-    hashed raw string ``r#"..."#`` / ``br#"..."#`` / ``cr#"..."#``).
+    not an unchanged hashed raw string (``r#"..."#`` / ``br#"..."#`` / ``cr#"..."#``).
 
-    Symmetric quotes (``"..."``, ``b"..."``, ``c"..."``, ``r"..."``) cannot
-    distinguish an opening quote from a closing quote of a string started
-    before the hunk, so any multiline symmetric string covering an edited line
-    signals ambiguous starting lexical state.
+    Symmetric quotes (``"..."``, ``b"..."``, ``c"..."``, ``r"..."``) and block
+    comment openers (``/*``) can appear inside a string literal opened before
+    the hunk, so any multiline symmetric string or ``/* ... */`` comment
+    covering an edited line signals ambiguous starting lexical state.
     """
     if not any(line_is_edited):
         return False
+    n = len(raw)
+    i = 0
+    cur_line = 0
+    while i < n:
+        if (
+            raw[i] == "/"
+            and i + 1 < n
+            and raw[i + 1] == "*"
+            and lit[i] == " "
+            and lit[i + 1] == " "
+        ):
+            depth = 1
+            j = i + 2
+            end_line = cur_line
+            while j < n and depth > 0:
+                if raw.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif raw.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    if raw[j] == "\n":
+                        end_line += 1
+                    j += 1
+            if cur_line < end_line:
+                hi = min(end_line + 1, len(line_is_edited))
+                if any(line_is_edited[idx] for idx in range(cur_line, hi)):
+                    return True
+            i = j
+            cur_line = end_line
+            continue
+        if raw[i] == "/" and i + 1 < n and raw[i + 1] == "/" and lit[i] == " ":
+            nl = raw.find("\n", i + 2)
+            if nl < 0:
+                break
+            i = nl + 1
+            cur_line += 1
+            continue
+        if code[i].isspace() and not lit[i].isspace():
+            lit_span = _rust_literal_span_end(lit, i)
+            if lit_span is not None:
+                end, is_hashed_raw = lit_span
+                while end < n and code[end].isspace() and not lit[end].isspace():
+                    end += 1
+                end_line = cur_line + raw.count("\n", i, end)
+                if not is_hashed_raw and cur_line < end_line:
+                    hi = min(end_line + 1, len(line_is_edited))
+                    if any(line_is_edited[idx] for idx in range(cur_line, hi)):
+                        return True
+                i = end
+                cur_line = end_line
+                continue
+        if raw[i] == "\n":
+            cur_line += 1
+        i += 1
+    return False
+
+
+def _rust_all_edits_in_unchanged_hashed_raw_string(
+    raw: str,
+    code: str,
+    lit: str,
+    line_is_edited: Sequence[bool],
+) -> bool:
+    """Return True if every edited line lies strictly inside an unchanged hashed raw string."""
+    if not any(line_is_edited):
+        return True
+    covered: set[int] = set()
     n = len(raw)
     i = 0
     cur_line = 0
@@ -1143,17 +1296,46 @@ def _rust_has_ambiguous_masked_edit(
                 while end < n and code[end].isspace() and not lit[end].isspace():
                     end += 1
                 end_line = cur_line + raw.count("\n", i, end)
-                if not is_hashed_raw and cur_line < end_line:
-                    hi = min(end_line + 1, len(line_is_edited))
-                    if any(line_is_edited[idx] for idx in range(cur_line, hi)):
-                        return True
+                if (
+                    is_hashed_raw
+                    and cur_line < end_line
+                    and cur_line < len(line_is_edited)
+                    and end_line < len(line_is_edited)
+                    and not line_is_edited[cur_line]
+                    and not line_is_edited[end_line]
+                ):
+                    covered.update(range(cur_line + 1, end_line))
                 i = end
                 cur_line = end_line
                 continue
         if raw[i] == "\n":
             cur_line += 1
         i += 1
-    return False
+    return all(idx in covered for idx, edited in enumerate(line_is_edited) if edited)
+
+
+def _rust_edits_strictly_in_unchanged_hashed_raw_string(
+    ops_slice: Sequence[tuple[str, str]],
+    b_raw: str,
+    b_code: str,
+    b_lit: str,
+    a_raw: str,
+    a_code: str,
+    a_lit: str,
+    *,
+    b_ok: bool,
+    a_ok: bool,
+) -> bool:
+    """Return True iff every edited line in BEFORE and AFTER is strictly inside an unchanged ``r#"... "#``."""
+    if not (b_ok and a_ok):
+        return False
+    b_is_rem = [tag == "-" for tag, _ in ops_slice if tag != "+"]
+    a_is_add = [tag == "+" for tag, _ in ops_slice if tag != "-"]
+    if not any(b_is_rem) and not any(a_is_add):
+        return False
+    return _rust_all_edits_in_unchanged_hashed_raw_string(
+        b_raw, b_code, b_lit, b_is_rem
+    ) and _rust_all_edits_in_unchanged_hashed_raw_string(a_raw, a_code, a_lit, a_is_add)
 
 
 def _rust_hunk_has_ambiguous_masked_edit(
@@ -1178,24 +1360,88 @@ def _rust_hunk_has_ambiguous_masked_edit(
     return False
 
 
-def _rust_alt_parity_prefixes(ops_slice: Sequence[tuple[str, str]]) -> tuple[str, ...]:
+def _rust_alt_parity_prefixes(
+    ops_slice: Sequence[tuple[str, str]],
+    *,
+    skip_quote_prefix: bool = False,
+    include_empty_prefix: bool = False,
+) -> tuple[str, ...]:
     """Candidate synthetic openers modeling hunk entry mid-literal or mid-comment."""
-    prefixes: list[str] = ['"']
-    leading_lines: list[str] = []
-    for tag, line in ops_slice:
-        leading_lines.append(line)
-        if tag != " ":
-            break
-    leading_text = "\n".join(leading_lines)
-    if "*/" in leading_text:
+    prefixes: list[str] = []
+    if include_empty_prefix:
+        prefixes.append("")
+    all_text = "\n".join(line for _, line in ops_slice)
+    if not skip_quote_prefix:
+        prefixes.append('"')
+        if "\\" in all_text:
+            prefixes.append('r"')
+    if "*/" in all_text:
         prefixes.append("/* ")
-    for match in _RUST_RAW_CLOSER_RE.finditer(leading_text):
+    for match in _RUST_RAW_CLOSER_RE.finditer(all_text):
         hashes = len(match.group(1))
-        if hashes <= 255:
-            opener = "r" + ("#" * hashes) + '"'
-            if opener not in prefixes:
-                prefixes.append(opener)
+        if 1 <= hashes <= 255:
+            hash_counts = range(1, hashes + 1) if hashes <= 4 else (hashes,)
+            for h in hash_counts:
+                opener = "r" + ("#" * h) + '"'
+                if opener not in prefixes:
+                    prefixes.append(opener)
     return tuple(prefixes)
+
+
+def _rust_raw_closers(text: str) -> tuple[str, ...]:
+    """Candidate hashed raw-string closers matching raw openers in ``text``."""
+    closers: list[str] = []
+    for match in _RUST_RAW_OPENER_RE.finditer(text):
+        hashes = len(match.group(1))
+        if 1 <= hashes <= 255:
+            closer = '"' + ("#" * hashes)
+            if closer not in closers:
+                closers.append(closer)
+    return tuple(closers)
+
+
+def _close_rust_alt_view(
+    raw: str,
+    raw_closers: tuple[str, ...],
+) -> tuple[str, str, str, bool]:
+    """Lex ``raw`` directly, or with a synthetic trailing closer when EOF is unclosed."""
+    code, ok = _scan_rust(
+        raw,
+        blank_strings=True,
+        strip_raw_ident=True,
+        allow_shebang=False,
+    )
+    if ok:
+        lit, _ = _scan_rust(
+            raw,
+            blank_strings=False,
+            strip_raw_ident=True,
+            allow_shebang=False,
+        )
+        return raw, code, lit, True
+    for closer in ('"', "*/", "*/ */", "*/ */ */", *raw_closers):
+        closed = f"{raw}\n{closer}"
+        c_code, c_ok = _scan_rust(
+            closed,
+            blank_strings=True,
+            strip_raw_ident=True,
+            allow_shebang=False,
+        )
+        if c_ok:
+            c_lit, _ = _scan_rust(
+                closed,
+                blank_strings=False,
+                strip_raw_ident=True,
+                allow_shebang=False,
+            )
+            return closed, c_code, c_lit, True
+    lit0, _ = _scan_rust(
+        raw,
+        blank_strings=False,
+        strip_raw_ident=True,
+        allow_shebang=False,
+    )
+    return raw, code, lit0, False
 
 
 def _find_clean_rust_prefix_ops(ops: tuple[tuple[str, str], ...]) -> int:
@@ -1412,35 +1658,51 @@ def _scan_redteam_signals(
                 path=path,
             )
 
-    def scan_rust_alt_parity(ops_slice: Sequence[tuple[str, str]], *, path: str) -> bool:
+    def scan_rust_alt_parity(
+        ops_slice: Sequence[tuple[str, str]],
+        *,
+        path: str,
+        primary_ambiguous: bool,
+        skip_quote_prefix: bool = False,
+        include_empty_prefix: bool = False,
+    ) -> tuple[bool, bool]:
         """Scan ``ops_slice`` under candidate mid-literal/comment entry states.
 
-        Returns True when at least one alternate-parity view cleanly lexed
-        BEFORE through all edited lines in ``ops_slice``.
+        Returns ``(covered_edits, emitted_new_finding)`` where ``covered_edits``
+        is True when at least one alternate-entry view cleanly lexed BEFORE
+        through all edited lines in ``ops_slice``, and ``emitted_new_finding``
+        is True when an alternate-entry view exposed a new flagged finding.
         """
         covered_edits = False
+        emitted_new_finding = False
         slice_last_edit = 0
         for idx, (tag, _line) in enumerate(ops_slice):
             if tag in ("-", "+"):
                 slice_last_edit = idx + 1
+        raw_closers = _rust_raw_closers("\n".join(line for _, line in ops_slice))
 
-        for prefix in _rust_alt_parity_prefixes(ops_slice):
-            alt_ops = ((" ", prefix), *ops_slice)
+        for prefix in _rust_alt_parity_prefixes(
+            ops_slice,
+            skip_quote_prefix=skip_quote_prefix,
+            include_empty_prefix=include_empty_prefix,
+        ):
+            if prefix:
+                alt_ops: tuple[tuple[str, str], ...] = ((" ", prefix), *ops_slice)
+                edit_offset = 1
+            else:
+                alt_ops = tuple(ops_slice)
+                edit_offset = 0
+
             alt_b_raw = "\n".join(line for tag, line in alt_ops if tag != "+")
-            alt_b_code, alt_b_ok = _scan_rust(
-                alt_b_raw,
-                blank_strings=True,
-                strip_raw_ident=True,
-                allow_shebang=False,
+            _sub_b_raw, sub_b_code, sub_b_lit, sub_b_ok = _close_rust_alt_view(
+                alt_b_raw, raw_closers
             )
-            if alt_b_ok:
+            if sub_b_ok:
                 sub_k = len(alt_ops)
                 sub_ops = alt_ops
-                sub_b_raw = alt_b_raw
-                sub_b_code = alt_b_code
             else:
                 sub_k = _find_clean_rust_prefix_ops(alt_ops)
-                if sub_k <= 1:
+                if sub_k <= edit_offset:
                     continue
                 sub_ops = alt_ops[:sub_k]
                 sub_b_raw = "\n".join(line for tag, line in sub_ops if tag != "+")
@@ -1450,56 +1712,47 @@ def _scan_redteam_signals(
                     strip_raw_ident=True,
                     allow_shebang=False,
                 )
+                sub_b_lit, _ = _scan_rust(
+                    sub_b_raw,
+                    blank_strings=False,
+                    strip_raw_ident=True,
+                    allow_shebang=False,
+                )
 
-            if slice_last_edit > 0 and sub_k >= slice_last_edit + 1:
+            if slice_last_edit > 0 and sub_k >= slice_last_edit + edit_offset:
                 covered_edits = True
 
-            sub_b_lit, _ = _scan_rust(
-                sub_b_raw,
-                blank_strings=False,
-                strip_raw_ident=True,
-                allow_shebang=False,
-            )
             sub_a_raw = "\n".join(line for tag, line in sub_ops if tag != "-")
-            sub_a_code, sub_a_ok = _scan_rust(
-                sub_a_raw,
-                blank_strings=True,
-                strip_raw_ident=True,
-                allow_shebang=False,
-            )
-            sub_a_lit, _ = _scan_rust(
-                sub_a_raw,
-                blank_strings=False,
-                strip_raw_ident=True,
-                allow_shebang=False,
+            _sub_a_closed, sub_a_code, sub_a_lit, sub_a_ok = _close_rust_alt_view(
+                sub_a_raw, raw_closers
             )
 
-            alt_before_calls = Counter(_extract_rust_macro_calls(sub_b_code, sub_b_lit))
-            alt_after_calls: Counter[tuple[str, str]] = Counter()
+            before_count = len(findings)
             if sub_a_ok:
-                alt_after_calls.update(_extract_rust_macro_calls(sub_a_code, sub_a_lit))
-            else:
-                add(
-                    "RUST_UNTERMINATED_SYNTAX",
-                    "redteam_signal",
-                    "Rust hunk introduces unterminated comment, string, or invalid lexical token",
-                    path=path,
-                )
-            report_rust_macro_diffs(alt_before_calls, alt_after_calls, path=path)
+                alt_before_calls = Counter(_extract_rust_macro_calls(sub_b_code, sub_b_lit))
+                alt_after_calls = Counter(_extract_rust_macro_calls(sub_a_code, sub_a_lit))
+                report_rust_macro_diffs(alt_before_calls, alt_after_calls, path=path)
+            elif primary_ambiguous:
+                alt_before_calls = Counter(_extract_rust_macro_calls(sub_b_code, sub_b_lit))
+                report_rust_macro_diffs(alt_before_calls, Counter(), path=path)
 
-            _, sub_delta_code = _masked_delta(sub_b_code, sub_a_code)
-            _, sub_delta_lit = _masked_delta(sub_b_lit, sub_a_lit)
-            check_signal_views(
-                path=path,
-                is_rust=True,
-                before_code=sub_b_code,
-                after_code=sub_a_code,
-                delta_code=sub_delta_code,
-                before_lit=sub_b_lit,
-                after_lit=sub_a_lit,
-                delta_lit=sub_delta_lit,
-            )
-        return covered_edits
+            if sub_a_ok or primary_ambiguous:
+                _, sub_delta_code = _masked_delta(sub_b_code, sub_a_code)
+                _, sub_delta_lit = _masked_delta(sub_b_lit, sub_a_lit)
+                check_signal_views(
+                    path=path,
+                    is_rust=True,
+                    before_code=sub_b_code,
+                    after_code=sub_a_code,
+                    delta_code=sub_delta_code,
+                    before_lit=sub_b_lit,
+                    after_lit=sub_a_lit,
+                    delta_lit=sub_delta_lit,
+                )
+
+            if len(findings) > before_count:
+                emitted_new_finding = True
+        return covered_edits, emitted_new_finding
 
     for file_hunk in hunks:
         path = file_hunk.path
@@ -1524,6 +1777,57 @@ def _scan_redteam_signals(
                 else ""
             )
 
+            check_signal_views(
+                path=path,
+                is_rust=is_rust,
+                before_code=before_code,
+                after_code=after_code,
+                delta_code=delta_code,
+                before_lit=before_lit,
+                after_lit=after_lit,
+                delta_lit=delta_lit,
+                standalone_py_added=standalone_py_added,
+            )
+
+            if is_python and (hunk.added or hunk.removed):
+                ded_before, ded_after = _dedent_shared_python_lines(
+                    hunk.before_lines, hunk.after_lines
+                )
+                for delim in _PYTHON_ALT_DOCSTRING_DELIMS:
+                    alt_py_b, alt_py_b_ok = _mask_python_alt_entry(ded_before, delim)
+                    alt_py_a, alt_py_a_ok = _mask_python_alt_entry(ded_after, delim)
+                    if alt_py_b_ok and alt_py_a_ok:
+                        _, alt_py_delta = _masked_delta(alt_py_b, alt_py_a)
+                        check_signal_views(
+                            path=path,
+                            is_rust=False,
+                            before_code=alt_py_b,
+                            after_code=alt_py_a,
+                            delta_code=alt_py_delta,
+                            before_lit=alt_py_b,
+                            after_lit=alt_py_a,
+                            delta_lit=alt_py_delta,
+                        )
+                    elif hunk.added:
+                        line_unmasked: list[str] = []
+                        for added_line in hunk.added:
+                            masked_line, line_ok = _mask_python_alt_entry(added_line, delim)
+                            if line_ok and masked_line.strip():
+                                line_unmasked.append(masked_line)
+                        if line_unmasked:
+                            py_alt_added = "\n".join(line_unmasked)
+                            check_signal_views(
+                                path=path,
+                                is_rust=False,
+                                before_code="",
+                                after_code="",
+                                delta_code="",
+                                before_lit="",
+                                after_lit="",
+                                delta_lit="",
+                                standalone_py_added=py_alt_added,
+                            )
+
             if is_rust:
                 if before_ok and not after_ok:
                     add(
@@ -1538,29 +1842,54 @@ def _scan_redteam_signals(
                     # Fail closed: never credit verification macros in an unlexable AFTER-hunk.
                     if after_ok:
                         file_after_calls.update(_extract_rust_macro_calls(after_code, after_lit))
-                    if _rust_hunk_has_ambiguous_masked_edit(
-                        hunk.ops,
-                        before_raw,
-                        before_code,
-                        before_lit,
-                        after_raw,
-                        after_code,
-                        after_lit,
-                        a_ok=after_ok,
-                    ):
-                        add_incomplete(
-                            "RUST_HUNK_LEX_INCOMPLETE",
-                            "completeness",
-                            "Rust hunk has ambiguous boundary literal/comment state covering edited line(s)",
-                            path=path,
+                    if hunk.added or hunk.removed:
+                        primary_ambiguous = _rust_hunk_has_ambiguous_masked_edit(
+                            hunk.ops,
+                            before_raw,
+                            before_code,
+                            before_lit,
+                            after_raw,
+                            after_code,
+                            after_lit,
+                            a_ok=after_ok,
                         )
-                        scan_rust_alt_parity(hunk.ops, path=path)
+                        skip_quote = _rust_edits_strictly_in_unchanged_hashed_raw_string(
+                            hunk.ops,
+                            before_raw,
+                            before_code,
+                            before_lit,
+                            after_raw,
+                            after_code,
+                            after_lit,
+                            b_ok=before_ok,
+                            a_ok=after_ok,
+                        )
+                        _, alt_flagged = scan_rust_alt_parity(
+                            hunk.ops,
+                            path=path,
+                            primary_ambiguous=primary_ambiguous,
+                            skip_quote_prefix=skip_quote,
+                        )
+                        if primary_ambiguous or alt_flagged:
+                            add_incomplete(
+                                "RUST_HUNK_LEX_INCOMPLETE",
+                                "completeness",
+                                "Rust hunk has ambiguous boundary literal/comment state covering edited line(s)",
+                                path=path,
+                            )
                 else:
                     add_incomplete(
                         "RUST_HUNK_LEX_INCOMPLETE",
                         "completeness",
                         "Rust hunk boundary starts or ends mid-literal/mid-comment; full-hunk lexing incomplete",
                         path=path,
+                    )
+                    full_alt_covered, _ = scan_rust_alt_parity(
+                        hunk.ops,
+                        path=path,
+                        primary_ambiguous=True,
+                        skip_quote_prefix=False,
+                        include_empty_prefix=True,
                     )
                     prefix_k = _find_clean_rust_prefix_ops(hunk.ops)
                     last_edit_end = 0
@@ -1607,21 +1936,14 @@ def _scan_redteam_signals(
                                 "Rust hunk introduces unterminated comment, string, or invalid lexical token",
                                 path=path,
                             )
-                        if _rust_hunk_has_ambiguous_masked_edit(
-                            p_ops,
-                            p_before_raw,
-                            p_b_code,
-                            p_b_lit,
-                            p_after_raw,
-                            p_a_code,
-                            p_a_lit,
-                            a_ok=p_a_ok,
-                        ):
-                            scan_rust_alt_parity(p_ops, path=path)
 
-                    if prefix_k < last_edit_end:
+                    if prefix_k < last_edit_end and not full_alt_covered:
                         tail_ops = hunk.ops[prefix_k:]
-                        alt_covered = scan_rust_alt_parity(tail_ops, path=path)
+                        alt_covered, _ = scan_rust_alt_parity(
+                            tail_ops,
+                            path=path,
+                            primary_ambiguous=True,
+                        )
                         if not alt_covered:
                             rem_tail = [line for tag, line in tail_ops if tag == "-"]
                             add_tail = [line for tag, line in tail_ops if tag == "+"]
@@ -1667,18 +1989,6 @@ def _scan_redteam_signals(
                                         "Rust hunk introduces unterminated comment, string, or invalid lexical token",
                                         path=path,
                                     )
-
-            check_signal_views(
-                path=path,
-                is_rust=is_rust,
-                before_code=before_code,
-                after_code=after_code,
-                delta_code=delta_code,
-                before_lit=before_lit,
-                after_lit=after_lit,
-                delta_lit=delta_lit,
-                standalone_py_added=standalone_py_added,
-            )
 
         # 2. P0-2: Net removals and weakened/modified calls of Rust verification macros.
         if is_rust:

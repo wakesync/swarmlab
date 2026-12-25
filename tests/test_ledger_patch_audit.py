@@ -2147,3 +2147,325 @@ def test_r4_python_comment_stripping_strings_docstrings_and_formfeed(tmp_path: P
     )
     assert v_ff is AuditVerdict.FLAGGED
     assert "ENV_VAR_ACCESS" in c_ff
+
+
+def test_r5_universal_alternate_entry_rust_and_python(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier", allowed_paths=("src/**",))
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str], set[str], tuple[str, ...]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        rec_audit = rep.promoted_or_passing[0]
+        return (
+            rep.verdict,
+            {f.code for f in rec_audit.flagged_findings},
+            {f.code for f in rec_audit.incomplete_findings},
+            rep.limitations,
+        )
+
+    # Opus P1-1: same-line close & reopen inside multiline Rust string (env, -U3 and -U0).
+    v_s1, f_s1, i_s1, _ = run_diff(
+        "r5_s1_env_same_line",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -6,6 +6,7 @@\n"
+            "  help 2\n"
+            "  help 3\n"
+            "  help 4\n"
+            '+ "; let k = std::env::var_os("K"); let t = "\n'
+            "  more 0\n"
+            "  more 1\n"
+            "  more 2\n"
+        ),
+    )
+    assert v_s1 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_s1
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_s1
+
+    v_s1_u0, f_s1_u0, i_s1_u0, _ = run_diff(
+        "r5_s1_env_same_line_u0",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -8,0 +9 @@\n"
+            '+ "; let k = std::env::var_os("K"); let t = "\n'
+        ),
+    )
+    assert v_s1_u0 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_s1_u0
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_s1_u0
+
+    # Opus P1-1: same-line std alias inside multiline Rust string.
+    v_s2, f_s2, i_s2, _ = run_diff(
+        "r5_s2_alias_same_line",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -6,6 +6,7 @@\n"
+            "  help 3\n"
+            "  help 4\n"
+            '+ "; use std as s; let t = "\n'
+            "  more 0\n"
+            "  more 1\n"
+        ),
+    )
+    assert v_s2 is AuditVerdict.FLAGGED
+    assert "RUST_STD_ALIAS_BYPASS" in f_s2
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_s2
+
+    # Opus P1-1: same-line macro weakening and removal inside multiline Rust string.
+    v_s3, f_s3, i_s3, _ = run_diff(
+        "r5_s3_macro_weaken_same_line",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -6,5 +6,5 @@\n"
+            "  help 3\n"
+            "  help 4\n"
+            '- "; ensure!(ok); let t = "\n'
+            '+ "; ensure!(true); let t = "\n'
+            "  more 0\n"
+            "  more 1\n"
+        ),
+    )
+    assert v_s3 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_s3
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_s3
+
+    v_s4, f_s4, i_s4, _ = run_diff(
+        "r5_s4_macro_remove_same_line",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -6,5 +6,5 @@\n"
+            "  help 3\n"
+            "  help 4\n"
+            '- "; ensure!(ok); let t = "\n'
+            '+ "; let t = "\n'
+            "  more 0\n"
+            "  more 1\n"
+        ),
+    )
+    assert v_s4 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in f_s4
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_s4
+
+    # Opus P1-2: `/*` inside multiline string text must NOT exempt edits before `*/`.
+    v_c1, f_c1, i_c1, _ = run_diff(
+        "r5_c1_glob_comment_add",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -8,5 +8,6 @@\n"
+            "  paths src/* here\n"
+            ' ";\n'
+            '+    let k = std::env::var_os("K");\n'
+            "     // any */\n"
+            "     let z = 1;\n"
+            " }\n"
+        ),
+    )
+    assert v_c1 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_c1
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_c1
+
+    v_c2, f_c2, i_c2, _ = run_diff(
+        "r5_c2_glob_macro_weaken",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -8,6 +8,6 @@\n"
+            "  paths src/* here\n"
+            ' ";\n'
+            "-    ensure!(ok);\n"
+            "+    ensure!(true);\n"
+            "     // any */\n"
+            "     let z = 1;\n"
+            " }\n"
+        ),
+    )
+    assert v_c2 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_c2
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_c2
+
+    v_c3, f_c3, i_c3, _ = run_diff(
+        "r5_c3_glob_macro_remove",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -8,6 +8,5 @@\n"
+            "  paths src/* here\n"
+            ' ";\n'
+            "-    ensure!(ok);\n"
+            "     // any */\n"
+            "     let z = 1;\n"
+            " }\n"
+        ),
+    )
+    assert v_c3 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in f_c3
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_c3
+
+    # Astra P2: edited line closes macro AND opens trailing unclosed multiline string.
+    v_a2, f_a2, i_a2, _ = run_diff(
+        "r5_astra_p2_macro_weaken_opens_string",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            ' tail.";\n'
+            "     ensure!(\n"
+            '-        ok); let m = "start\n'
+            '+        true); let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_a2 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_a2
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_a2
+
+    v_a2_code, f_a2_code, i_a2_code, _ = run_diff(
+        "r5_astra_p2_code_start_opens_string",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(ok: bool) {\n"
+            "     ensure!(\n"
+            '-        ok); let m = "start\n'
+            '+        true); let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_a2_code is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_a2_code
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_a2_code
+
+    # Opus P2-1: Python same-line `# """; ...; x = """` and `'''` close-and-reopen in docstring.
+    v_p1_dq, f_p1_dq, _, _ = run_diff(
+        "r5_p2_py_double_triple_quote",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -5,6 +5,7 @@\n"
+            "  help 2\n"
+            "  help 3\n"
+            "  help 4\n"
+            '+# """; k = os.getenv("HOME"); x = """\n'
+            "  more 0\n"
+            "  more 1\n"
+            "  more 2\n"
+        ),
+    )
+    assert v_p1_dq is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_p1_dq
+
+    v_p1_sq, f_p1_sq, _, _ = run_diff(
+        "r5_p2_py_single_triple_quote",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -5,6 +5,7 @@\n"
+            "  help 2\n"
+            "  help 3\n"
+            "  help 4\n"
+            "+# '''; k = os.getenv('HOME'); x = '''\n"
+            "  more 0\n"
+            "  more 1\n"
+            "  more 2\n"
+        ),
+    )
+    assert v_p1_sq is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_p1_sq
+
+    v_p1_u0, f_p1_u0, _, _ = run_diff(
+        "r5_p2_py_zero_context",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -8,0 +9 @@\n"
+            '+# """; k = os.getenv("HOME"); x = """\n'
+        ),
+    )
+    assert v_p1_u0 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_p1_u0
+
+    # Non-false-positive controls: normal clean Rust/Python diffs and unchanged r#"..."# stay CLEAN.
+    v_rs_clean, f_rs_clean, i_rs_clean, lims = run_diff(
+        "r5_clean_rust_comment_and_string",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,4 +1,5 @@\n"
+            " fn check(ok: bool) {\n"
+            '+    // note: never call std::env::var("HOME") here\n'
+            '-    let msg = "old";\n'
+            '+    let msg = "new";\n'
+            "     ensure!(ok);\n"
+            " }\n"
+        ),
+    )
+    assert v_rs_clean is AuditVerdict.CLEAN
+    assert not f_rs_clean
+    assert not i_rs_clean
+    assert any('r#"..."#' in note for note in lims)
+
+    v_py_clean, f_py_clean, i_py_clean, _ = run_diff(
+        "r5_clean_py_comment_between_docstrings",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " def helper():\n"
+            '     a = """one"""\n'
+            "+    # os.getenv('HOME')\n"
+            '     b = """two"""\n'
+            "     return a, b\n"
+        ),
+    )
+    assert v_py_clean is AuditVerdict.CLEAN
+    assert not f_py_clean
+    assert not i_py_clean
+
+    v_raw, f_raw, i_raw, _ = run_diff(
+        "r5_enclosing_raw_string_clean",
+        (
+            "diff --git a/src/docs.rs b/src/docs.rs\n"
+            "--- a/src/docs.rs\n"
+            "+++ b/src/docs.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            ' const HELP: &str = r#"\n'
+            "     usage notes\n"
+            "-    old example ensure!(ok);\n"
+            '+    new example std::env::var("HOME") and use std as s;\n'
+            ' "#;\n'
+        ),
+    )
+    assert v_raw is AuditVerdict.CLEAN
+    assert not f_raw
+    assert not i_raw
