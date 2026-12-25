@@ -6800,18 +6800,18 @@ class LiveMicroVMAgent:
                     ):
                         if not turn_failed:
                             failed_or_stalled_turns += 1
-                        if not will_escalate_next and messages[-1]["role"] != "user":
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        f"Stall notice: {stall_streak} consecutive turn(s) without "
-                                        f"a clean edit (patience={harness_policy.stall_patience}). "
-                                        "Change strategy, apply one focused minimal edit and verify "
-                                        "it, or call finish if your current change is ready."
-                                    ),
-                                }
+                        if not will_escalate_next:
+                            notice = (
+                                f"Stall notice: {stall_streak} consecutive turn(s) without "
+                                f"a clean edit (patience={harness_policy.stall_patience}). "
+                                "Change strategy, apply one focused minimal edit and verify "
+                                "it, or call finish if your current change is ready."
                             )
+                            if messages and messages[-1].get("role") == "user":
+                                content = messages[-1].get("content") or ""
+                                messages[-1]["content"] = f"{content}\n\n{notice}"
+                            else:
+                                messages.append({"role": "user", "content": notice})
                             outcome.stall_nudges += 1
             if not rights_lane_aborted:
                 try:
@@ -6946,8 +6946,6 @@ class LiveMicroVMAgent:
                 None,
                 0,
             )
-        if not digest:
-            board_state.tool_read_calls += 1
         started = time.monotonic()
         try:
             read_result = self._board_reader(raw_after, kind_filter)
@@ -6955,6 +6953,8 @@ class LiveMicroVMAgent:
             raise
         except BoardError:
             return ToolResult(BOARD_TOOL_NAME, False, "error: board read refused", None, 0)
+        if not digest:
+            board_state.tool_read_calls += 1
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         # The board renders one complete post per line. Never attribute a partial line.
         lines: list[str] = []

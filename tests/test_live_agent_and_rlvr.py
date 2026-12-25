@@ -5811,6 +5811,13 @@ def test_length_retry_after_progress(
     assert result.status == "submitted" and replies == 5
     assert result.length_truncation_retries == 2
     assert str(result.messages).count("response truncated at token limit") == 2
+    retries = [
+        str(m["content"])
+        for m in result.messages
+        if "Your reply hit the token limit" in str(m.get("content"))
+    ]
+    assert len(retries) == 2 and all("\n\nStall notice:" in msg for msg in retries)
+    assert result.stall_nudges == 3
     roles = [m["role"] for m in result.messages]
     assert "user user" not in " ".join(map(str, roles))
 
@@ -5831,4 +5838,58 @@ def test_code_arm_refuses_board_without_counting(
         board_reader=reject,
     ).run(FrontierHint(None, None, handoff="code"))
     assert "unknown tool 'read_board'" in str(result.messages)
+    assert result.read_board_calls == 0
+
+
+def test_json_stall_merges_observation(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.contracts import HarnessPolicy
+
+    server = FakeLLM(
+        [
+            {"role": "assistant", "content": '{"tool":"read_file","args":{"path":"value.txt"}}'},
+            {"role": "assistant", "content": '{"tool":"finish","args":{}}'},
+        ],
+        cost=None,
+    ).start()
+    try:
+        result = LiveMicroVMAgent(
+            problem=problem,
+            llm=OpenAICompatibleLLMClient(
+                server.url, "m", pricing=ModelPricing(1.0, 2.0), max_tokens=128
+            ),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path / "ledger",
+            tool_mode="json",
+            harness_policy=HarnessPolicy(stall_patience=1),
+        ).run()
+    finally:
+        server.stop()
+    assert result.stall_nudges == 1
+    messages = server.requests[1]["messages"]
+    assert messages[-2]["role"] == "assistant" and messages[-1]["role"] == "user"
+    assert "read_file" in messages[-1]["content"].split("\n\nStall notice:")[0]
+    assert "\n\nStall notice:" in messages[-1]["content"]
+
+
+def test_refused_board_read_not_counted(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.contracts.board import BoardError
+    from swarmlab.harness.live_agent import FrontierHint
+
+    def reject(_cursor: int, _kind: object) -> None:
+        raise BoardError("refused")
+
+    result = _live(
+        problem,
+        tmp_path,
+        *workers[:2],
+        script=[("read_board", {}), ("finish", {})],
+        board_reader=reject,
+    ).run(FrontierHint(None, None, handoff="code+notes"))
+    assert "board read refused" in str(result.messages)
     assert result.read_board_calls == 0

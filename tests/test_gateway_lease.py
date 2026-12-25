@@ -894,6 +894,7 @@ class Upstream:
     usage_tokens: int = 5000
     calls: int = 0
     run_ids: list[str] = field(default_factory=list[str])
+    request_ids: list[str | None] = field(default_factory=list[str | None])
     session_keys: list[str] = field(default_factory=list[str])
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -928,6 +929,7 @@ class Upstream:
                 with owner.lock:
                     owner.calls += 1
                     owner.run_ids.append(self.headers.get("X-SwarmLab-Run-Id", ""))
+                    owner.request_ids.append(self.headers.get("X-Request-Id"))
                     owner.session_keys.append(self.headers.get("X-SwarmLab-Session-Key", ""))
                 data = owner.reply(json.loads(raw))
                 self.send_response(200)
@@ -1326,3 +1328,32 @@ def test_run_binding_only_during_successful_lease(monkeypatch: pytest.MonkeyPatc
         )
         client.complete([{"role": "user", "content": "hi"}])
         assert upstream.run_ids == [""]
+
+
+def test_blank_gateway_run_id(tmp_path: Path) -> None:
+    from swarmlab.cluster.gateway_cli import load_gateway
+
+    gateway = load_gateway(
+        tmp_path / "missing.env",
+        {
+            "SWARMLAB_RUN_ID": "",
+            "SWARMLAB_UPSTREAM_URL": "https://example.org",
+            "SWARMLAB_POOL_API_KEY": "dummy-upstream-key",
+        },
+    )
+    assert gateway.config.run_id is None
+
+
+def test_gateway_strips_folded_headers() -> None:
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=10000) as gateway:
+        for value in ("ok", "a\r b", "a\n b", "a\r\n b"):
+            gateway.forward_to_upstream(
+                method="POST",
+                path="/v1/chat/completions",
+                request_headers={"X-Request-Id": value},
+                body=b"{}",
+                session_key="test",
+                timeout_seconds=5,
+            )
+    assert upstream.request_ids == ["ok", None, None, None]

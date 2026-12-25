@@ -1643,6 +1643,8 @@ def test_scout_then_fan_out(
         scout_episodes=2,
         require_note_delivery=True,
     )
+    with pytest.raises(ValueError, match="require_note_delivery must be a bool"):
+        replace(config, require_note_delivery=1)
     with pytest.raises(ValueError, match="scout_episodes"):
         replace(config, scout_episodes=-1)
     for mode in ("none", "code"):
