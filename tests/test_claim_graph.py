@@ -9,11 +9,15 @@ import signal
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from types import ModuleType, NoneType
+from typing import Annotated, Any, Literal, TypeAliasType, get_args, get_origin, get_type_hints
 
 import pytest
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from swarmlab.contracts import canonical_json_bytes
 from swarmlab.contracts.ed25519 import keypair_from_seed, verify
@@ -158,6 +162,7 @@ class World:
         sources_sha256: str | None = "actual",
         parent: cg.ParentPin | None = None,
         signing_seed: Path | None = Path("own"),
+        tool: Any = cg,
     ) -> cg.Report:
         if save:
             self.save()
@@ -167,7 +172,7 @@ class World:
         if sources_sha256 == "actual":
             data = sources.read_bytes() if sources.is_file() else b""
             sources_sha256 = hashlib.sha256(data).hexdigest()
-        return cg.build(
+        return tool.build(
             claims,
             evidence,
             sources,
@@ -1824,6 +1829,288 @@ def test_a_hypothesis_needs_a_visible_character(world: World, text: str, visible
         assert report.document["signature_hex"] is None
 
 
+# --- Visible text in every free-text field -------------------------------------------------------
+
+# Every free-text field of the models, and where `full` has a value for it.
+TEXT_FIELDS: dict[str, tuple[str, int, *tuple[str | int, ...]]] = {
+    "claims.hypothesis": ("claims", 0, "hypothesis"),
+    "claims.mechanism": ("claims", 0, "mechanism"),
+    "claims.population_context": ("claims", 0, "population_context"),
+    "claims.intervention": ("claims", 0, "intervention"),
+    "claims.comparator": ("claims", 0, "comparator"),
+    "claims.outcome": ("claims", 0, "outcome"),
+    "claims.time_horizon": ("claims", 0, "time_horizon"),
+    "claims.effect.unit": ("claims", 0, "effect", "unit"),
+    "claims.confounders.name": ("claims", 0, "confounders", 0, "name"),
+    "claims.certainty_reasons": ("claims", 0, "certainty_reasons", 0),
+    "edges.pin.locator": ("edges", 0, "pin", "locator"),
+    "resolutions.reason": ("resolutions", 0, "reason"),
+    "resolutions.pin.locator": ("resolutions", 0, "pin", "locator"),
+    "sources.canonical_locator": ("sources", 0, "canonical_locator"),
+    "sources.retraction_notice": ("sources", 3, "retraction_notice"),
+}
+UNSEEN = {
+    "joiner": "\u200d",
+    "Hangul filler": "\u3164",
+    "Braille blank": "\u2800",
+    "null notehead": "\U0001d159",
+    "combining mark": "\u0301",
+    "mixture": " \u200d\u3164\u0301\u2800\u200c\U0001d159",
+}
+PERSIAN = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"  # "I want", with a non-joiner.
+FAMILY = "\U0001f468\u200d\U0001f469\u200d\U0001f467"  # One emoji out of three, with joiners.
+SEEN = {
+    "Persian": PERSIAN,
+    "emoji": FAMILY,
+    "Persian and emoji": f"{PERSIAN} {FAMILY}",
+    "Japanese": "\u75db\u307f",
+    "Hindi": "\u092a\u0930\u0940\u0915\u094d\u200d\u0937\u093e",
+    "less": "<",
+    "equal": "=",
+    "percent": "%",
+    "minus": "-",
+    "accent on a letter": "e\u0301",
+    "one letter among blanks": "\u200d\u3164a\u2800",
+}
+NOT_VISIBLE = ("REFUSED", {"INVALID_FIELD"})
+BAD_PARENT = ("REFUSED", {"PARENT_NOT_A_BASELINE"})
+
+
+def full(world: World) -> World:
+    """A consensus with one resolved contradiction. Every free-text field has a value."""
+    world.claims = [claim("c")]
+    world.edges = [edge("e", "c", "supports", "s"), edge("x", "c", "contradicts", "s1")]
+    world.resolutions = [resolution("r", "x", pin=quote("s2"))]
+    world.sources = [*map(source, ("s", "s1", "s2")), source("s3", status="retracted")]
+    return world
+
+
+def put_text(world: World, field: str, text: str) -> None:
+    *path, last = TEXT_FIELDS[field]
+    place: Any = vars(world)
+    for step in path:
+        place = place[step]
+    place[last] = text
+
+
+def without_the_rule() -> Any:
+    """The module as it was before any field needed a visible character. It signs older baselines."""
+    path = Path(cg.__file__)
+    code, rule = path.read_text(), "def _visible(text: str) -> str:\n"
+    assert code.count(rule) == 1
+    module = ModuleType("claim_graph_without_the_rule")
+    sys.modules[module.__name__] = module  # Pydantic looks up the annotations there.
+    exec(
+        compile(code.replace(rule, rule + "    return text\n"), str(path), "exec"), module.__dict__
+    )
+    return module
+
+
+OLD = without_the_rule()
+
+
+def cli(world: World, output: Path, parent: cg.ParentPin | None = None) -> tuple[int, str, Row]:
+    """The real command, from another directory."""
+    claims, evidence, sources = world.save()
+    pins: tuple[object, ...] = ()
+    if parent is not None:
+        pins = ("--parent", parent.path, "--parent-sha256", parent.sha256)
+        pins += ("--parent-pubkey-hex", parent.public_key.hex())
+    done = run(
+        *("--claims", claims, "--evidence", evidence, "--sources", sources),
+        *("--sources-sha256", hashlib.sha256(sources.read_bytes()).hexdigest()),
+        *("--signing-seed-file", world.seed, "--output", output, *pins),
+    )
+    assert done.stderr == ""
+    return done.returncode, done.stdout, json.loads((output / cg.GRAPH_FILE).read_bytes())
+
+
+def text_fields(kind: Any, path: str, whole: Any = None) -> Iterator[tuple[str, Any]]:
+    """Find every place for text in a type, with its full type. Only IDs and digests are left out."""
+    whole = kind if whole is None else whole
+    if kind in (cg.Id, cg.Sha256, int, bool, Decimal, NoneType) or get_origin(kind) is Literal:
+        return
+    if kind is str:
+        yield path, whole
+    elif isinstance(kind, TypeAliasType):
+        yield from text_fields(kind.__value__, path, whole)
+    elif get_origin(kind) is Annotated:
+        yield from text_fields(get_args(kind)[0], path, whole)
+    elif isinstance(kind, type) and issubclass(kind, BaseModel):
+        hints = get_type_hints(kind, include_extras=True)
+        for name in kind.model_fields:
+            yield from text_fields(hints[name], f"{path}.{name}")
+    else:
+        assert get_args(kind), f"{path}: a type that this test does not know"
+        for part in get_args(kind):
+            yield from text_fields(part, path)
+
+
+def shows_nothing_is_accepted(kind: Any) -> bool:
+    try:
+        TypeAdapter(kind).validate_python("\u200d")
+    except ValidationError:
+        return False
+    return True
+
+
+def test_no_free_text_field_is_without_the_rule() -> None:
+    models = {
+        "claims": cg.Claim,
+        "edges": cg.Edge,
+        "resolutions": cg.Resolution,
+        "sources": cg.Source,
+        "source_identities": cg.Identity,
+    }
+    fields = [found for name, model in models.items() for found in text_fields(model, name)]
+    assert [path for path, kind in fields if shows_nothing_is_accepted(kind)] == []
+    # The last one is derived. A new field also needs a place in `TEXT_FIELDS`.
+    assert [path for path, _ in fields] == [*TEXT_FIELDS, "source_identities.canonical_locator"]
+
+
+def test_the_search_for_free_text_finds_a_field_without_the_rule() -> None:
+    class Inner(BaseModel):
+        note: str | None
+
+    class Outer(BaseModel):
+        ident: cg.Id
+        good: cg.Text
+        plain: str
+        many: list[Annotated[str, "any"]]
+        inner: list[Inner]
+
+    fields = dict(text_fields(Outer, "new"))
+    assert list(fields) == ["new.good", "new.plain", "new.many", "new.inner.note"]
+    accepted = [path for path, kind in fields.items() if shows_nothing_is_accepted(kind)]
+    assert accepted == ["new.plain", "new.many", "new.inner.note"]
+
+
+@pytest.mark.parametrize("text", UNSEEN.values(), ids=UNSEEN)
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_text_that_shows_nothing_is_refused(world: World, field: str, text: str) -> None:
+    assert outcome(full(world).build()) == VALID
+    put_text(world, field, text)
+    assert outcome(world.build(tool=OLD)) == VALID  # Nothing else is wrong with it.
+    report = world.build()
+    assert outcome(report) == NOT_VISIBLE
+    table, row, name, *_ = TEXT_FIELDS[field]
+    found = [(f["where"], f["row"], f["field"]) for f in report.document["findings"]]
+    assert found == [(table, row, name)]
+    assert (report.document["graph"], report.document["signature_hex"]) == (None, None)
+
+
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_cli_refuses_text_that_shows_nothing(world: World, tmp_path: Path, field: str) -> None:
+    """One call per field. The table gets one more row for each text."""
+    table, index, name, *_ = TEXT_FIELDS[field]
+    rows: list[Row] = vars(full(world))[table]
+    honest, count = deepcopy(rows[index]), len(rows)
+    for number, text in enumerate(UNSEEN.values()):
+        put_text(world, field, text)
+        rows.append(rows[index] | {next(iter(honest)): f"new{number}"})
+        rows[index] = deepcopy(honest)
+    code, stdout, document = cli(world, tmp_path / "new")
+    assert (code, stdout) == (1, "REFUSED\nINVALID_FIELD\n")
+    found = [(f["where"], f["row"], f["field"]) for f in document["findings"]]
+    assert found == [(table, count + number, name) for number in range(len(UNSEEN))]
+    assert (document["graph"], document["signature_hex"]) == (None, None)
+
+
+@pytest.mark.parametrize("text", SEEN.values(), ids=SEEN)
+def test_visible_text_is_accepted_unchanged(world: World, tmp_path: Path, text: str) -> None:
+    for field in TEXT_FIELDS:
+        put_text(full(world), field, text)
+        report = world.build()
+        assert outcome(report) == VALID
+        assert report.files() == world.build(tool=OLD).files()
+    for field in TEXT_FIELDS:
+        put_text(world, field, text)
+    code, _, document = cli(world, tmp_path / "new")
+    assert code == 0
+    for path in TEXT_FIELDS.values():
+        value: Any = document["graph"]
+        for step in path:
+            value = value[step]
+        assert value == text
+    report = world.build()
+    assert_pair(tmp_path / "new", report)
+    assert report.files() == world.build(tool=OLD).files()
+    # It also serves as a parent.
+    second = world.build(parent=world.parent(report))
+    assert outcome(second) == VALID
+    assert second.files() == world.build(parent=world.parent(report), tool=OLD).files()
+
+
+def test_absent_text_stays_absent(world: World) -> None:
+    world.claims[0]["confounders"] = []
+    world.claims[0]["effect"]["unit"] = "not_reported"
+    world.edges[0]["pin"] = recomputed("r")
+    report = world.build()
+    assert outcome(report) == VALID
+    assert report.document["graph"]["sources"][0]["retraction_notice"] is None
+    assert report.files() == world.build(tool=OLD).files()
+
+
+def test_a_contradiction_needs_a_readable_reason(world: World, tmp_path: Path) -> None:
+    full(world).resolutions = []
+    code, stdout, _ = cli(world, tmp_path / "open")
+    assert (code, stdout) == (1, "REFUSED\nUNRESOLVED_CONTRADICTION\n")
+
+    full(world).resolutions[0]["reason"] = "\u200d"
+    code, stdout, document = cli(world, tmp_path / "unseen")
+    assert (code, stdout) == (1, "REFUSED\nINVALID_FIELD\n")
+    assert (document["graph"], document["signature_hex"]) == (None, None)
+
+    code, _, document = cli(full(world), tmp_path / "readable")
+    assert (code, document["graph"]["claims"][0]["status"]) == (0, "consensus")
+    assert document["graph"]["edges"][1]["contradiction"] == "resolved"
+
+
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_an_older_baseline_with_unseen_text_is_no_parent(world: World, field: str) -> None:
+    for text in UNSEEN.values():
+        put_text(full(world), field, text)
+        older = world.build(tool=OLD)
+        assert outcome(older) == VALID
+        pin, raw = world.parent(older), older.files()[cg.GRAPH_FILE]
+        # The new inputs are readable, and only the rule for text stands against the parent.
+        assert outcome(full(world).build(parent=pin, tool=OLD)) == VALID
+        report = world.build(parent=pin)
+        assert outcome(report) == BAD_PARENT
+        assert report.document["signature_hex"] is None
+        # The file is as it was, and its signature is genuine.
+        assert pin.path.read_bytes() == raw
+        assert cg.verify_baseline(raw, KEY.public_key) == older.document
+    assert outcome(world.build()) == VALID  # The way on: a new first baseline.
+
+
+def test_an_unseen_locator_that_only_the_history_has(world: World, tmp_path: Path) -> None:
+    pin = None
+    for text in UNSEEN.values():
+        put_text(full(world), "sources.canonical_locator", text)
+        first = world.parent(world.build(tool=OLD))
+        second = full(world).build(parent=first, tool=OLD)
+        assert outcome(second) == VALID
+        shown = " ".join(text.split())
+        assert shown not in [s["canonical_locator"] for s in second.document["graph"]["sources"]]
+        assert shown in [i["canonical_locator"] for i in second.document["source_identities"]]
+        pin = world.parent(second)
+        assert outcome(world.build(parent=pin, tool=OLD)) == VALID
+        assert outcome(world.build(parent=pin)) == BAD_PARENT
+        assert cg.verify_baseline(pin.path.read_bytes(), KEY.public_key) == second.document
+    code, stdout, _ = cli(world, tmp_path / "new", pin)
+    assert (code, stdout) == (1, "REFUSED\nPARENT_NOT_A_BASELINE\n")
+
+
+def test_an_older_baseline_with_visible_text_is_a_parent(world: World, tmp_path: Path) -> None:
+    put_text(full(world), "sources.canonical_locator", PERSIAN)
+    first = world.parent(world.build(tool=OLD))
+    second = full(world).build(parent=first, tool=OLD)
+    assert PERSIAN in [i["canonical_locator"] for i in second.document["source_identities"]]
+    code, _, document = cli(world, tmp_path / "new", world.parent(second))
+    assert (code, document["baseline_version"], document["parent"]["state"]) == (0, 3, "verified")
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -2133,6 +2420,9 @@ def test_cli_help_from_another_directory() -> None:
         "human_subjects",
         "input_content_sha256",
         "each DOI in one",
+        "needs a visible character",
+        "refused with PARENT_NOT_A_BASELINE, although its signature stays valid",
+        "build a new first baseline without --parent",
     ):
         assert text in done.stdout
 
