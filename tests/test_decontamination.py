@@ -13,7 +13,7 @@ from typing import cast
 import pytest
 
 from swarmlab.contracts.models import ProblemSpec
-from swarmlab.harness.live_agent import build_live_system_prompt
+from swarmlab.harness.live_agent import build_live_system_prompt, openai_tool_schemas
 from swarmlab.harness.reference_bench import bench_guidance
 from swarmlab.rlvr import decontamination as d
 
@@ -992,3 +992,145 @@ def test_unknown_content_bearing_fields_fail_closed_cli(tmp_path: Path, record: 
     result = cli("--train", train, "--held-out", CPU / "ledger")
     assert result.returncode == 2
     assert not result.stdout
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "@@ -1,1 +1,9 @@\n\n",
+        "@@ -1,2 +1,9 @@\n-old = 1\n\n",
+    ],
+)
+def test_diff_hunk_blank_first_context_line_detects_ast_cli(tmp_path: Path, header: str) -> None:
+    held = tmp_path / "held"
+    task(held / "ledger", FUNCTION)
+    train = tmp_path / "train.jsonl"
+    renamed_patch = header + "\n".join(f"+{line}" for line in RENAMED.splitlines()) + "\n"
+    train.write_text(row(renamed_patch))
+    result = cli("--train", train, "--held-out", held)
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert any("ast" in cast(list[str], m["signals"]) for m in report["matches"])
+
+    for task_name in ("lru", "percentile", "scheduler"):
+        held_src = (CPU / task_name / "target.py").read_text()
+        patch = header + "\n".join(f"+{line}" for line in held_src.splitlines()) + "\n"
+        train.write_text(row(patch))
+        res = cli("--train", train, "--held-out", CPU / task_name)
+        assert res.returncode == 1
+        task_report = json.loads(res.stdout)
+        assert any("ast" in cast(list[str], m["signals"]) for m in task_report["matches"])
+
+
+def test_corpus_bridge_tools_and_token_count_method_cli(tmp_path: Path) -> None:
+    canonical_tools = openai_tool_schemas(include_board_read=True, bench=True)
+    base_row: d.Row = {
+        "messages": [
+            {"role": "system", "content": prompt()},
+            {"role": "user", "content": "Optimize unrelated alpha helper."},
+            {
+                "role": "assistant",
+                "content": "Updated alpha helper.",
+                "reasoning_content": "Checked alpha loop bounds.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "finish", "arguments": {"summary": "done"}},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "finish", "content": "ok"},
+        ],
+        "tools": canonical_tools,
+        "token_count": 128,
+        "token_count_method": "student_tokenizer",
+        "metadata": {
+            "record_id": "rec_1",
+            "problem_id": "cpu-perf-regression-v1:postings",
+            "attempt_id": "att_1",
+            "parent_attempt_id": None,
+            "root_attempt_id": "att_1",
+            "split_key": "cpu-perf-regression-v1:postings:att_1",
+            "receipt_id": "rcpt_1",
+            "run_id": "run_1",
+            "base_sha": "a" * 40,
+            "metric": 0.42,
+            "baseline_metric": 1.0,
+            "improvement_ratio": 0.58,
+            "delta_pct": -58.0,
+            "evidence_level": 2,
+            "replicates": 3,
+            "model_id": "qwen4",
+            "provider_model": "qwen4",
+            "served_model": "qwen4",
+            "rights_class": "open_weight_oss",
+            "provenance": "router_attested",
+        },
+    }
+    train = tmp_path / "sft_train.jsonl"
+    train.write_text(json.dumps(base_row) + "\n")
+    clean_pack = cli("--train", train, "--held-out", CPU / "percentile")
+    assert clean_pack.returncode == 0
+    assert json.loads(clean_pack.stdout)["matches"] == []
+
+    # Two unrelated corpus_bridge rows sharing canonical tools must not falsely collide.
+    peer_row = json.loads(json.dumps(base_row))
+    peer_row["messages"][1]["content"] = "Refactor unrelated beta scheduler."
+    peer_row["messages"][2]["content"] = "Completed beta change."
+    peer_row["messages"][2]["reasoning_content"] = "Verified beta invariants."
+    peer_row["metadata"]["problem_id"] = "cpu-perf-regression-v1:nearest"
+    held_jsonl = tmp_path / "sft_val.jsonl"
+    held_jsonl.write_text(json.dumps(peer_row) + "\n")
+    clean_pair = cli("--train", train, "--held-out", held_jsonl)
+    assert clean_pair.returncode == 0
+    assert json.loads(clean_pair.stdout)["matches"] == []
+
+    # Held-out code hidden inside top-level tools must be detected (including AST).
+    held_src = (CPU / "percentile" / "target.py").read_text()
+    tainted_row = json.loads(json.dumps(base_row))
+    tainted_row["tools"][0]["function"]["description"] = held_src
+    train.write_text(json.dumps(tainted_row) + "\n")
+    leaked = cli("--train", train, "--held-out", CPU / "percentile")
+    assert leaked.returncode == 1
+    leaked_report = json.loads(leaked.stdout)
+    assert leaked_report["status"] == "contaminated"
+    assert any("ast" in cast(list[str], m["signals"]) for m in leaked_report["matches"])
+
+    # Malformed tools payloads must fail closed.
+    for bad_tools in (
+        "not-a-list",
+        [{"type": "function", "function": {"name": "x"}, "extra": "y"}],
+    ):
+        bad_row = json.loads(json.dumps(base_row))
+        bad_row["tools"] = bad_tools
+        train.write_text(json.dumps(bad_row) + "\n")
+        bad_res = cli("--train", train, "--held-out", CPU / "percentile")
+        assert bad_res.returncode == 2
+        assert not bad_res.stdout
+
+
+@pytest.mark.parametrize("tamper", ["target", "malformed_digest", "bench"])
+def test_manifest_only_pack_verifies_sha256_digests_cli(tmp_path: Path, tamper: str) -> None:
+    pack = tmp_path / "cpu"
+    shutil.copytree(CPU, pack)
+    (pack / "lock.json").unlink()
+    train = tmp_path / "train.jsonl"
+    train.write_text(row("unrelated training note"))
+
+    # Untampered manifest-only pack passes cleanly.
+    ok = cli("--train", train, "--held-out", pack)
+    assert ok.returncode == 0
+
+    if tamper == "target":
+        (pack / "percentile" / "target.py").write_text("def unrelated_valid():\n    return 42\n")
+    elif tamper == "malformed_digest":
+        manifest = json.loads((pack / "manifest.json").read_text())
+        manifest["tasks"][0]["sha256"]["target.py"] = "not-a-valid-sha256"
+        (pack / "manifest.json").write_text(json.dumps(manifest))
+    else:
+        (pack / "bench.py").write_text("# tampered bench\n")
+
+    failed = cli("--train", train, "--held-out", pack)
+    assert failed.returncode == 2
+    assert not failed.stdout

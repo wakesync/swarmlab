@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import cast
 
 from swarmlab.contracts.models import ProblemSpec
-from swarmlab.harness.live_agent import build_live_system_prompt
+from swarmlab.harness.live_agent import build_live_system_prompt, openai_tool_schemas
 from swarmlab.harness.reference_bench import bench_guidance
 from swarmlab.rlvr.distill import canonical_problem_id
 
@@ -67,11 +67,14 @@ _TOKEN = re.compile(r"\w+|[^\w\s]")
 _JSON_START = re.compile(r'\{(?=\s*")|\[(?=\s*(?:["{\[\]-]|[0-9]|true\b|false\b|null\b))')
 _CODE_HINT = re.compile(r"(?m)^[ \t]*(?:async def |def |class |import |from |@|\w+\s*=)")
 _MSG_NAME = re.compile(r"[\w.:/@-]{1,128}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _GOAL = (
     "Goal: Produce a verified unified git diff patch that improves the target metric "
     "without weakening tests, security constraints, or verifier invariants."
 )
-_ROW_CONTENT_KEYS = frozenset({"messages", "prompt", "completion", "patch_diff", "patch", "diff"})
+_ROW_CONTENT_KEYS = frozenset(
+    {"messages", "prompt", "completion", "patch_diff", "patch", "diff", "tools"}
+)
 _ROW_METADATA_KEYS = frozenset(
     {
         "metadata",
@@ -111,6 +114,7 @@ _ROW_METADATA_KEYS = frozenset(
         "witness_passed",
         "local_screen_passed",
         "token_count",
+        "token_count_method",
         "metric",
         "baseline_metric",
         "improvement_ratio",
@@ -138,6 +142,9 @@ _NON_ASSISTANT_CONTENT_KEYS = frozenset({"content"})
 _CONTENT_BLOCK_KEYS = frozenset({"type", "text"})
 _TOOL_CALL_KEYS = frozenset({"id", "type", "index", "function", "name", "arguments"})
 _FUNCTION_CALL_KEYS = frozenset({"name", "arguments"})
+_TOOL_WRAPPER_KEYS = frozenset({"type", "function"})
+_TOOL_FN_KEYS = frozenset({"name", "description", "parameters", "strict"})
+_TOOL_FLAT_KEYS = _TOOL_FN_KEYS | frozenset({"type"})
 type Row = dict[str, object]
 type Features = frozenset[tuple[str, ...]]
 
@@ -158,6 +165,13 @@ def _string(value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("expected nonempty text")
     return value
+
+
+def _sha256_digest(value: object) -> str:
+    digest = _string(value)
+    if not _SHA256_HEX.fullmatch(digest):
+        raise ValueError("invalid sha256 digest")
+    return digest
 
 
 def _unique(pairs: list[tuple[str, object]]) -> Row:
@@ -228,6 +242,61 @@ def _reject_unknown_content_fields(obj: Row, allowed: frozenset[str], label: str
     for key, value in obj.items():
         if key not in allowed and isinstance(value, str | list | dict):
             raise ValueError(f"unsupported {label} field: {key}")
+
+
+@cache
+def _canonical_tool_schemas() -> frozenset[str]:
+    return frozenset(
+        json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for schema in openai_tool_schemas(include_board_read=True, bench=True)
+    )
+
+
+def _tool_strings(value: object, depth: int = 0) -> Iterator[str]:
+    if depth > 32:
+        raise ValueError("tool depth exceeded")
+    if isinstance(value, str):
+        if value.strip():
+            yield value
+    elif isinstance(value, dict):
+        for key, child in cast(Row, value).items():
+            if key.strip():
+                yield key
+            yield from _tool_strings(child, depth + 1)
+    elif isinstance(value, list):
+        for child in cast(list[object], value):
+            yield from _tool_strings(child, depth + 1)
+
+
+def _extract_tools(raw_tools: object, parts: list[str]) -> None:
+    if not isinstance(raw_tools, list):
+        raise ValueError("expected array")
+    canonical = _canonical_tool_schemas()
+    for entry in cast(list[object], raw_tools):
+        tool = _object(entry)
+        if "type" in tool and tool["type"] is not None and _string(tool["type"]) != "function":
+            raise ValueError("unsupported tool type")
+        if "function" in tool:
+            _reject_unknown_content_fields(tool, _TOOL_WRAPPER_KEYS, "tool")
+            fn = _object(tool["function"])
+            _reject_unknown_content_fields(fn, _TOOL_FN_KEYS, "tool function")
+        else:
+            _reject_unknown_content_fields(tool, _TOOL_FLAT_KEYS, "tool")
+            fn = tool
+        _string(fn.get("name"))
+        if (
+            "description" in fn
+            and fn["description"] is not None
+            and not isinstance(fn["description"], str)
+        ):
+            raise ValueError("invalid tool description")
+        if "parameters" in fn and fn["parameters"] is not None:
+            _object(fn["parameters"])
+        if "strict" in fn and fn["strict"] is not None and type(fn["strict"]) is not bool:
+            raise ValueError("invalid tool strict")
+        serialized = json.dumps(tool, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if serialized not in canonical:
+            parts.extend(_tool_strings(tool))
 
 
 def _extract_call_parts(fn: Row, parts: list[str]) -> None:
@@ -336,6 +405,8 @@ def _messages(row: Row) -> tuple[list[str], list[str], list[str]]:
         raise ValueError("expected nonempty text")
     if not assistant:
         raise ValueError("missing assistant")
+    if data.get("tools") is not None:
+        _extract_tools(data["tools"], parts)
     for key in ("patch_diff", "patch", "diff"):
         if key in data:
             parts.append(_string(data[key]))
@@ -354,9 +425,9 @@ def _python(text: str, source: bool) -> Iterator[tuple[str, str]]:
     hunk = False
 
     def flush_block() -> Iterator[tuple[str, str]]:
-        if block:
+        if any(block):
             yield textwrap.dedent("\n".join(block)), "patch" if hunk else "fence"
-            block.clear()
+        block.clear()
 
     def flush_outside() -> Iterator[tuple[str, str]]:
         if outside:
@@ -380,7 +451,7 @@ def _python(text: str, source: bool) -> Iterator[tuple[str, str]]:
                 block.append(line[1:])
             elif line.startswith(("-", "\\")):
                 continue
-            elif not line and block:
+            elif not line:
                 block.append("")
             else:
                 yield from flush_block()
@@ -673,7 +744,7 @@ def _lock_inventory(meta: Row) -> dict[str, str]:
             or any(part in ("", ".", "..") for part in parts)
         ):
             raise ValueError("invalid lock path")
-        inventory[rel] = _string(digest)
+        inventory[rel] = _sha256_digest(digest)
     return inventory
 
 
@@ -742,6 +813,8 @@ def _load(path: Path, number: int, budget: _Budget) -> Iterator[Item]:
     task_file_names = {t.name: {e.name for e in _entries(t)} for t in sorted(tasks)}
     root_hashes: dict[str, str] = {}
     lock_hashes: dict[str, str] | None = None
+    manifest_root_hashes: dict[str, str] = {}
+    manifest_task_hashes: dict[str, str] = {}
     for p in entries:
         if p in tasks:
             continue
@@ -759,6 +832,19 @@ def _load(path: Path, number: int, budget: _Budget) -> Iterator[Item]:
                     _string(digest)
             elif p.name == "manifest.json":
                 raw_tasks = _array(meta.get("tasks"))
+                if "bench_sha256" in meta:
+                    bench_digest = _sha256_digest(meta["bench_sha256"])
+                    manifest_root_hashes["bench.py"] = bench_digest
+                if "sha256" in meta:
+                    for rel, digest in _lock_inventory({"sha256": meta["sha256"]}).items():
+                        target = (
+                            manifest_root_hashes
+                            if len(Path(rel).parts) == 1
+                            else manifest_task_hashes
+                        )
+                        if rel in target and target[rel] != digest:
+                            raise ValueError("incomplete pack")
+                        target[rel] = digest
                 manifest_names: set[str] = set()
                 for raw_task in raw_tasks:
                     task_obj = _object(raw_task)
@@ -770,31 +856,53 @@ def _load(path: Path, number: int, budget: _Budget) -> Iterator[Item]:
                         task_sha = _object(task_obj["sha256"])
                         if not task_sha:
                             raise ValueError("incomplete pack")
-                        for fname, digest in task_sha.items():
-                            _string(fname)
-                            _string(digest)
                         if task_id not in task_file_names or (
                             set(task_sha) != task_file_names[task_id]
                         ):
                             raise ValueError("incomplete pack")
+                        for fname, digest in task_sha.items():
+                            _string(fname)
+                            rel = f"{task_id}/{fname}"
+                            validated = _sha256_digest(digest)
+                            if (
+                                rel in manifest_task_hashes
+                                and manifest_task_hashes[rel] != validated
+                            ):
+                                raise ValueError("incomplete pack")
+                            manifest_task_hashes[rel] = validated
                 if manifest_names != names:
                     raise ValueError("incomplete pack")
             elif p.name == "lock.json":
                 lock_hashes = _lock_inventory(meta)
+    disk_task_files = {
+        f"{task_name}/{fname}" for task_name, fnames in task_file_names.items() for fname in fnames
+    }
+    for root_name, root_digest in manifest_root_hashes.items():
+        if root_hashes.get(root_name) != root_digest:
+            raise ValueError("incomplete pack")
+    if not set(manifest_task_hashes) <= disk_task_files:
+        raise ValueError("incomplete pack")
     if lock_hashes is not None:
-        disk_files = set(root_hashes) | {
-            f"{task_name}/{fname}"
-            for task_name, fnames in task_file_names.items()
-            for fname in fnames
-        }
+        disk_files = set(root_hashes) | disk_task_files
         lock_tasks = {Path(rel).parts[0] for rel in lock_hashes if len(Path(rel).parts) == 2}
         if set(lock_hashes) != disk_files or lock_tasks != names:
             raise ValueError("incomplete pack")
         for root_name, root_digest in root_hashes.items():
             if lock_hashes.get(root_name) != root_digest:
                 raise ValueError("incomplete pack")
+        for rel, digest in manifest_task_hashes.items():
+            if lock_hashes.get(rel) != digest:
+                raise ValueError("incomplete pack")
     for task in sorted(tasks):
-        yield from _task(task, budget, expected_hashes=lock_hashes)
+        if lock_hashes is not None:
+            expected_hashes: dict[str, str] | None = lock_hashes
+        elif any(
+            f"{task.name}/{fname}" in manifest_task_hashes for fname in task_file_names[task.name]
+        ):
+            expected_hashes = manifest_task_hashes
+        else:
+            expected_hashes = None
+        yield from _task(task, budget, expected_hashes=expected_hashes)
 
 
 def score(left: Features, right: Features) -> dict[str, float]:
