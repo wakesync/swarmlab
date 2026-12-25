@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -47,6 +48,7 @@ from swarmlab.contracts import (
     SandboxKind,
     Verdict,
     VerificationReceipt,
+    canonical_sha256,
     compute_attempt_id,
     compute_receipt_id,
     sha256_text,
@@ -1970,7 +1972,8 @@ def test_median_receipt_is_the_one_the_verdict_names(tmp_path: Path) -> None:
         _, recorded = _submit(
             root / "ledger", Plan(), Episode(scores[0], others=scores[1:]), 0, START
         )
-        ledger = cd._read_ledger(root, EvidenceLevel.LIMITED)
+        with cd._open_dir(root) as pinned:
+            ledger = cd._read_ledger(pinned, EvidenceLevel.LIMITED)
         ((_, publication),) = ledger.publications
         assert publication.event["receipt_id"] == recorded.receipt.receipt_id
         assert publication.event["median"] == recorded.candidate.metric
@@ -2354,7 +2357,6 @@ def test_fields_listed_as_unchecked_change_nothing(tmp_path: Path) -> None:
             nodes=[],
             cluster_state={},
             best_scope="x",
-            problem_digest="x",
         ),
         both=True,
     )
@@ -2598,7 +2600,7 @@ def test_no_submissions_and_broken_episodes_are_prominent(tmp_path: Path) -> Non
     data, page = json.loads(cd.render_json(report)), cd.render_markdown(report)
     assert len(data["notices"]) == 1 and "submitted nothing in 1 of 1 runs" in data["notices"][0]
     assert "Newer runs record problem_digest in status.json" in data["notices"][0]
-    assert "does not read it yet" in data["notices"][0]
+    assert "can contradict a spec but not replace one" in data["notices"][0]
     assert any("problem_digest in status.json" in note for note in data["notes"])
     assert "problem\\_digest in status.json" in page
     assert data["arms"][0]["runs_without_submission"] == 1
@@ -2699,6 +2701,7 @@ def _set_log(run: Path, text: str) -> None:
 
 DAMAGE: list[tuple[Callable[[Path], object], str]] = [
     (lambda r: (r / "ledger/ledger.sqlite3").write_bytes(b"junk"), "ledger: unreadable"),
+    (lambda r: (r / "ledger/ledger.sqlite3").write_bytes(b""), "ledger: database is empty"),
     (lambda r: shutil.rmtree(r / "ledger"), "ledger: no ledger database"),
     (
         lambda r: _edit_db(
@@ -2866,10 +2869,10 @@ def test_journal_budget_counts_bytes_read(tmp_path: Path, monkeypatch: pytest.Mo
     limits: list[int] = []
     tail = cd._tail
 
-    def counted(path: Path, limit: int) -> tuple[bytes, bool]:
-        if path.parent == journals:
+    def counted(name: str, parent: int, limit: int) -> tuple[bytes, bool]:
+        if name.endswith(".jsonl"):
             limits.append(limit)
-        return tail(path, limit)
+        return tail(name, parent, limit)
 
     monkeypatch.setattr(cd, "_tail", counted)
     solo = run_of(analyze(inputs), "solo")
@@ -2968,6 +2971,168 @@ def test_symlinks_are_refused(tmp_path: Path) -> None:
     assert not run_of(report, "solo", "b").usable
 
 
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [("ledger", "ledger"), ("status.json.runs", "snapshots"), ("journals", "journals")],
+)
+def test_symlinked_directory_inside_a_run_is_refused(
+    tmp_path: Path, name: str, source: str
+) -> None:
+    inputs = study(tmp_path / "data", lambda _a, _b: Plan())
+    run = inputs[0].path
+    (run / "journals").mkdir()
+    (run / name).rename(tmp_path / "elsewhere")
+    (run / name).symlink_to(tmp_path / "elsewhere")
+    solo = run_of(analyze(inputs), "solo")
+    assert f"{source}: path contains a symlink" in solo.warnings
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("ledger/ledger.sqlite3", "ledger"),
+        ("telemetry.sqlite", "telemetry"),
+        ("status.json", "status"),
+        ("fleet_runner.log", "log"),
+        ("journals/a.jsonl", "journals"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_only_regular_files_are_read(tmp_path: Path, name: str, source: str, kind: str) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    path = inputs[0].path / name
+    path.parent.mkdir(exist_ok=True)
+    path.unlink(missing_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    before = len(os.listdir("/dev/fd"))
+    solo = run_of(analyze(inputs), "solo")
+    assert f"{source}: not a regular file" in solo.warnings
+    assert len(os.listdir("/dev/fd")) <= before
+
+
+def test_swapped_directory_does_not_redirect_a_read(tmp_path: Path) -> None:
+    inputs = study(tmp_path, lambda arm, _: Plan([Episode(0.5 if arm == "solo" else 0.4)]))
+    run, other = inputs[0].path, inputs[1].path
+    with cd._open_dir(run) as pinned:
+        run.rename(tmp_path / "moved")
+        run.symlink_to(other)
+        ledger = cd._read_ledger(pinned, EvidenceLevel.LIMITED)
+        assert cd._read_telemetry(pinned).run_id == "fleet-" + sha256_text(str(run))[:12]
+    assert [p.score for p in ledger.promotions] == [0.5]
+    with pytest.raises(cd._Unavailable, match="symlink"), cd._open_dir(run):
+        pass
+
+
+@pytest.mark.parametrize("start", [[1, 1, 3], [-1, 1, 3], [0, 2, 3], [1, 2, 3]])
+def test_telemetry_must_be_numbered_from_one_without_repeats(
+    tmp_path: Path, start: list[int]
+) -> None:
+    """The number of events equals the last sequence number in every case."""
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    db = sqlite3.connect(inputs[0].path / "telemetry.sqlite")
+    rows = db.execute("SELECT event_json FROM events ORDER BY seq").fetchall()
+    # The real table has constraints that a damaged or forged one may lack.
+    db.execute("DROP TABLE events")
+    db.execute("CREATE TABLE events (run_id, seq, tick, kind, event_json, event_sha256)")
+    for seq, (body,) in zip([*start, *range(4, len(rows) + 1)], rows, strict=True):
+        event = json.loads(body) | {"seq": seq}
+        del event["event_sha256"]
+        digest = canonical_sha256(event)
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, 0, 'x', ?, ?)",
+            (event["run_id"], seq, json.dumps(event | {"event_sha256": digest}), digest),
+        )
+    db.commit()
+    db.close()
+    report = analyze(inputs)
+    solo = run_of(report, "solo")
+    if start == [1, 2, 3]:  # The rebuilt table itself is no obstacle.
+        assert solo.usable and not solo.warnings
+        return
+    assert "telemetry: telemetry has missing events" in solo.warnings
+    assert not solo.usable and comparison(report, "best_score").pairs == 0
+
+
+@pytest.mark.parametrize("source", ["decision", "event", "log", "journal", "status"])
+def test_repeated_json_keys_are_refused(tmp_path: Path, source: str) -> None:
+    """The last value is the true one, so a lenient parser would notice nothing."""
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    run = inputs[0].path
+    warning = f"{source}: unreadable or invalid"
+    if source == "decision":
+        _edit_db(
+            run / "ledger/ledger.sqlite3",
+            """UPDATE batches SET decision='{"promoted": false, ' || substr(decision, 2)""",
+        )
+        warning = "ledger: unreadable or invalid"
+    elif source == "event":
+        _edit_db(
+            run / "telemetry.sqlite",
+            """UPDATE events SET event_json='{"run_id": "x", ' || substr(event_json, 2)""",
+        )
+        warning = "telemetry: unreadable or invalid"
+    elif source == "log":
+        _set_log(run, '{"cost_usd": 9, ' + (run / "fleet_runner.log").read_text()[1:])
+        warning = "fleet_runner.log: skipped 1 damaged JSON lines."
+    elif source == "journal":
+        (run / "journals").mkdir()
+        (run / "journals/a.jsonl").write_text('{"event": "x", "event": "exec_started"}\n')
+        warning = "journals: no readable events"
+    else:
+        path = run / "status.json"
+        path.write_text('{"run_id": "x", ' + path.read_text()[1:])
+    assert warning in run_of(analyze(inputs), "solo").warnings
+
+
+@pytest.mark.parametrize(
+    ("status", "snapshot", "reason"),
+    [
+        (None, None, None),
+        ("same", "same", None),
+        ("same", None, None),
+        (None, "same", None),
+        ("other", "other", "does not match the problem in the ledger"),
+        ("other", None, "does not match the problem in the ledger"),
+        (None, "other", "does not match the problem in the ledger"),
+        ("same", "other", "contradict each other"),
+        ("other", "same", "contradict each other"),
+    ],
+)
+def test_problem_digest_must_match_when_recorded(
+    tmp_path: Path, status: str | None, snapshot: str | None, reason: str | None
+) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    run = inputs[0].path
+    # Computed as FleetRunner._problem_digest does.
+    digests = {
+        "same": canonical_sha256(_make_problem().model_dump(mode="json")),
+        "other": canonical_sha256(_make_problem(base_sha="b" * 40).model_dump(mode="json")),
+    }
+    for path, choice in ((run / "status.json", status), (_own(run), snapshot)):
+        if choice:
+            raw = json.loads(path.read_text()) | {"problem_digest": digests[choice]}
+            path.write_text(json.dumps(raw))
+    report = analyze(inputs)
+    solo = run_of(report, "solo")
+    assert solo.usable is (reason is None), solo.exclusions
+    assert reason is None or any(reason in text for text in solo.exclusions)
+    assert comparison(report, "best_score").pairs == int(reason is None)
+
+
+@pytest.mark.parametrize(("digest", "pairs"), [(None, 1), ("x", 0), ("A" * 64, 0), (7, 0), ("", 0)])
+def test_malformed_problem_digest_is_not_an_absent_one(
+    tmp_path: Path, digest: object, pairs: int
+) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan())
+    _edit_status(inputs[0].path, lambda raw: raw.update(problem_digest=digest), both=True)
+    report = analyze(inputs)
+    assert comparison(report, "best_score").pairs == pairs
+    assert any(t.startswith("status: ") for t in run_of(report, "solo").warnings) is not pairs
+
+
 def test_untrusted_text_is_scrubbed_and_escaped(tmp_path: Path) -> None:
     home = "/" + "home/someone/private"
     key = "s" + "k-" + "a1B2" * 8
@@ -3016,6 +3181,126 @@ def test_discovery_pairs_replicates_by_name(tmp_path: Path) -> None:
     report = analyze(found)
     missing = comparison(report, "best_score").unpaired
     assert missing[-1].reason == "block has no run for one of the arms"
+
+
+@pytest.mark.parametrize("layout", ["empty-arms", "no-arms", "replicates"])
+def test_empty_block_withholds_the_winner(tmp_path: Path, layout: str) -> None:
+    def plans(arm: str, block: int) -> Plan:
+        return Plan([Episode((0.4 if arm == "swarm" else 0.5) + block / 100)])
+
+    study(tmp_path, plans, 8)
+    roots = [tmp_path / f"b{i}" for i in range(8)]
+    found, warnings = cd.discover_runs(roots)
+    assert not warnings and analyze(found).winner == "swarm"
+    empty = tmp_path / "b8"
+    empty.mkdir()
+    for arm in ARMS if layout != "no-arms" else ():
+        (empty / arm / ("r1" if layout == "replicates" else "")).mkdir(parents=True)
+    found, warnings = cd.discover_runs([*roots, empty])
+    assert warnings == ["b8: no run artifacts, so this block cannot be paired."]
+    report = analyze(found, warnings=warnings)
+    result = comparison(report, "best_score")
+    assert (result.pairs, [u.block for u in result.unpaired]) == (8, ["b8"])
+    assert result.conclusion == "withheld" and result.winner is report.winner is None
+    # Arms that no root shows can be named.
+    found, _ = cd.discover_runs([empty], ARMS)
+    assert [(run.block, run.arm) for run in found] == [("b8", arm) for arm in ARMS]
+
+
+@pytest.fixture(scope="module")
+def script() -> Any:
+    spec = importlib.util.spec_from_file_location("analyze_ab_run", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("ancestor", "contains a symlink"),
+        ("dotdot", "must not contain '..'"),
+        ("exists", "already exists"),
+        ("dangling", "already exists"),
+        ("inside", "outside the run directories"),
+        ("missing", "does not exist"),
+        ("same", "name the same file"),
+    ],
+)
+def test_unsafe_output_paths_are_refused(
+    tmp_path: Path, script: Any, capsys: pytest.CaptureFixture[str], case: str, message: str
+) -> None:
+    study(tmp_path / "data", lambda _a, _b: Plan())
+    root, out = tmp_path / "data" / "b0", tmp_path / "out"
+    (out / "real" / "deep").mkdir(parents=True)
+    (out / "link").symlink_to(out / "real")
+    (out / "old.md").write_text("keep")
+    (out / "dangling.md").symlink_to(out / "nowhere")
+    bad = {
+        "ancestor": out / "link" / "deep" / "a.md",
+        "dotdot": out / "real" / ".." / "a.md",
+        "exists": out / "old.md",
+        "dangling": out / "dangling.md",
+        "inside": root / "solo" / "a.md",
+        "missing": out / "none" / "a.md",
+        "same": out / "a.json",
+    }[case]
+    before = tree(tmp_path)
+    # The first output is fine, but is not written without the second.
+    with pytest.raises(SystemExit) as stop:
+        script.main([str(root), "--json", str(out / "a.json"), "--markdown", str(bad)])
+    assert stop.value.code == 2 and message in capsys.readouterr().err
+    assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("call", ["fsync", "link"])
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_failed_write_leaves_no_output(
+    tmp_path: Path,
+    script: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    call: str,
+    error: type[BaseException],
+) -> None:
+    study(tmp_path / "data", lambda _a, _b: Plan())
+    out = tmp_path / "out"
+    out.mkdir()
+    args = [str(tmp_path / "data" / "b0")]
+    args += ["--json", str(out / "a.json"), "--markdown", str(out / "a.md")]
+    real, calls = getattr(os, call), count(1)
+
+    def fail_second(*a: Any, **k: Any) -> Any:
+        if next(calls) == 2:
+            raise error
+        return real(*a, **k)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, call, fail_second)
+        with pytest.raises(SystemExit if error is OSError else error):
+            script.main(args)
+    assert os.listdir(out) == []
+    assert script.main(args) == 0
+    assert sorted(os.listdir(out)) == ["a.json", "a.md"]
+    assert all(path.stat().st_mode & 0o777 == 0o644 for path in out.iterdir())
+
+
+def test_output_that_appears_late_is_not_overwritten(
+    tmp_path: Path, script: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    study(tmp_path / "data", lambda _a, _b: Plan())
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def late(*args: Any, **kwargs: Any) -> Report:
+        (out / "a.md").write_text("theirs")
+        return analyze(*args, **kwargs)
+
+    monkeypatch.setattr(script, "analyze", late)
+    args = ["--json", str(out / "a.json"), "--markdown", str(out / "a.md")]
+    with pytest.raises(SystemExit):
+        script.main([str(tmp_path / "data" / "b0"), *args])
+    assert os.listdir(out) == ["a.md"] and (out / "a.md").read_text() == "theirs"
 
 
 def test_input_errors(tmp_path: Path) -> None:

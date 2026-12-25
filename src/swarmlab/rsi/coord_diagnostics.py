@@ -32,7 +32,8 @@ is set aside as stale. That leaves the evidence floor unknown, so the run is not
 absent optional record is not a conflict.
 
 Telemetry events are checked against their digests, and ledger records against their schema and,
-except for the problem spec, their content id. Of status files and summaries only the fields used
+except for the problem spec, their content id. JSON that repeats a key is refused, because readers
+may disagree about which value counts. Of status files and summaries only the fields used
 here are type-checked. A field that is not used cannot change a pairing, a metric or a winner, so
 it is not compared.
 
@@ -108,17 +109,16 @@ it is not compared.
 | ``niche.*``, ``marginal_delta``  |                              |                                |
 | and display copies               |                              |                                |
 +----------------------------------+------------------------------+--------------------------------+
-| Tick, kind, node, VM, agent,     | telemetry tables and events  | No: not used. Gaps are found   |
-| cohort, model, run provenance,   |                              | by comparing the number of     |
-| next sequence number             |                              | events with the last sequence  |
-|                                  |                              | number                         |
+| Tick, kind, node, VM, agent,     | telemetry tables and events  | No: not used. Events must be   |
+| cohort, model, run provenance,   |                              | numbered 1, 2, 3 and so on,    |
+| next sequence number             |                              | without a gap or a repeat      |
 +----------------------------------+------------------------------+--------------------------------+
 | Partial totals                   | snapshot older than status   | No: type-checked, then not     |
 |                                  |                              | used, because they are not     |
 |                                  |                              | final                          |
 +----------------------------------+------------------------------+--------------------------------+
-| ``problem_digest``               | status, snapshot, in newer   | No: not read yet. The spec     |
-|                                  | runs only                    | comes from the ledger          |
+| ``problem_digest``, the hash of  | status, snapshot, spec in    | Yes: excluded. Older runs lack |
+| the problem spec                 | the ledger                   | it, which is no conflict       |
 +----------------------------------+------------------------------+--------------------------------+
 | All other status fields          | status, snapshot             | No: not used                   |
 +----------------------------------+------------------------------+--------------------------------+
@@ -224,6 +224,7 @@ signatures.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -235,7 +236,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from itertools import accumulate, combinations, combinations_with_replacement
@@ -263,7 +264,7 @@ from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VE
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.core.relay import witnessed_median
 from swarmlab.rsi.bakeoff import paired_test
-from swarmlab.rsi.promotion_gate import MIN_PAIRED_OBSERVATIONS, load_strict_json_file
+from swarmlab.rsi.promotion_gate import MIN_PAIRED_OBSERVATIONS
 
 __all__ = [
     "METRICS",
@@ -324,6 +325,7 @@ _BROKEN: Final = ("worker_error", "llm_error", "error", "timeout")
 _JUDGED: Final = ("pass", "fail", "rejected_hostile", "rejected_vacuous")
 # ``rollout_id`` in cluster/fleet_runner.py: run id, random id of the process, episode number.
 _LEG_ID: Final = re.compile(r"(.+)-([0-9a-f]{8})-[0-9]{6,}")
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _FLOORS: Final = {
     "limited": EvidenceLevel.LIMITED,
     "replicated": EvidenceLevel.REPLICATED,
@@ -422,7 +424,7 @@ NOTES: Final = (
     "concurrency and other settings are not.",
     "Blocks that use different problem specs are not pooled. Analyze each problem on its own.",
     "A run that submitted nothing has no problem spec in its ledger, so it cannot be paired. Newer "
-    "runs record problem_digest in status.json, but this version does not read it yet.",
+    "runs record problem_digest in status.json, which can contradict a spec but not replace one.",
     "Only arms that can be paired within a block set its matched spend and, unless a fixed target "
     "was given, its frontier target.",
     "The runner can drop a telemetry event before storing it, which leaves no gap in the sequence "
@@ -635,19 +637,74 @@ def _md(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _refuse_links(path: Path) -> None:
-    absolute = path.absolute()
-    if any(part.is_symlink() for part in (*reversed(absolute.parents), absolute)):
-        raise _Unavailable("path contains a symlink")
+_DIR_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_FILE_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
-def _find(run: Path, names: Sequence[str], label: str) -> Path:
-    found = [run / name for name in names if os.path.lexists(run / name)]
+def _mode(name: str, parent: int | None) -> int:
+    return os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+
+
+def _open_at(name: str, flags: int, parent: int | None) -> int:
+    """Open one path component without following a symlink."""
+    try:
+        return os.open(name, flags, dir_fd=parent)
+    except OSError as exc:
+        # Linux reports a symlink as ENOTDIR when O_DIRECTORY is set. This only picks the message.
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and stat.S_ISLNK(_mode(name, parent)):
+            raise _Unavailable("path contains a symlink") from None
+        raise
+
+
+@contextmanager
+def _open_dir(path: Path | str, parent: int | None = None) -> Generator[int]:
+    """Hold a directory open, reached one component at a time, below ``parent`` if given.
+
+    Reads go through the descriptor, so swapping a directory for a symlink cannot redirect them.
+    """
+    path = Path(path) if parent is not None else Path(path).absolute()
+    fd = _open_at(path.anchor or ".", _DIR_FLAGS, parent)
+    try:
+        for part in path.parts[bool(path.anchor) :]:
+            child = _open_at(part, _DIR_FLAGS, fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_file(name: str, parent: int) -> int:
+    """Open a regular file. A FIFO neither blocks nor passes."""
+    fd = _open_at(name, _FILE_FLAGS, parent)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _Unavailable("not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _present(name: str, parent: int) -> bool:
+    """Whether anything is there, including what cannot be used, such as a symlink."""
+    path = Path(name)
+    try:
+        with _open_dir(path.parent, parent) as directory:
+            _mode(path.name, directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, _Unavailable):
+        return True
+    return True
+
+
+def _find(run: int, names: Sequence[str], label: str) -> str:
+    found = [name for name in names if _present(name, run)]
     if not found:
         raise _Unavailable(f"no {label} found")
     if len(found) > 1:
         raise _Unavailable(f"more than one {label} found")
-    _refuse_links(found[0])
     return found[0]
 
 
@@ -661,8 +718,21 @@ def _record(value: object) -> Record:
     return cast(Record, value)
 
 
+def _unique(pairs: list[tuple[str, object]]) -> Record:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("repeated key")
+    return out
+
+
+def _parse(raw: str | bytes) -> object:
+    """Strict JSON: UTF-8, finite numbers and no repeated keys."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique)
+
+
 def _loads(raw: str | bytes) -> Record:
-    return _record(json.loads(raw, parse_constant=_reject_constant))
+    return _record(_parse(raw))
 
 
 def _number(value: object) -> float | None:
@@ -694,43 +764,59 @@ def _need[T](value: T | None) -> T:
     return value
 
 
-def _tail(path: Path, limit: int) -> tuple[bytes, bool]:
+def _tail(name: str, parent: int, limit: int) -> tuple[bytes, bool]:
     """Last ``limit`` bytes from the first complete line, and whether anything was cut."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise _Unavailable("not a regular file")
-        cut = info.st_size > limit
+    with os.fdopen(_open_file(name, parent), "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        cut = size > limit
         if cut:
-            stream.seek(info.st_size - limit)
+            stream.seek(size - limit)
         data = stream.read(limit)
     return (data.partition(b"\n")[2] if cut else data), cut
 
 
+def _database_image(run: int, name: str) -> bytearray:
+    """Contents of a quiescent database file."""
+    path = Path(name)
+    with _open_dir(path.parent, run) as parent:
+
+        def refuse_sidecars() -> None:
+            sidecars = (f"{path.name}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
+            if any(_present(sidecar, parent) for sidecar in sidecars):
+                raise _Unavailable("database is still open or was not closed cleanly")
+
+        refuse_sidecars()
+        with os.fdopen(_open_file(path.name, parent), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if before.st_size > MAX_DB_BYTES:
+                raise _Unavailable("database is over the size limit")
+            if not before.st_size:
+                raise _Unavailable("database is empty")
+            image = bytearray(stream.read(before.st_size + 1))
+            after = os.fstat(stream.fileno())
+        refuse_sidecars()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or (
+        len(image) != before.st_size
+    ):
+        raise _Unavailable("database changed while it was being read")
+    return image
+
+
 @contextmanager
-def _database(path: Path, tables: Sequence[str]) -> Generator[sqlite3.Connection]:
-    """Open a quiescent database without creating or changing any file.
+def _database(run: int, name: str, tables: Sequence[str]) -> Generator[sqlite3.Connection]:
+    """Open an in-memory copy of a quiescent database, so that no file is created or changed.
 
-    Follows ``_database`` in harness/turn0_brief.py, which rsi may not import. The telemetry
-    store uses WAL, where even ``mode=ro`` creates sidecar files. ``immutable=1`` prevents
-    that but ignores an existing WAL, so a database with sidecars is refused.
+    SQLite can only open a path, which it would resolve again, so it is given the bytes read
+    through the pinned directory. A copy has no WAL, so a database with sidecars is refused.
     """
-    _refuse_links(path)
-
-    def snapshot() -> tuple[int, int, int]:
-        if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
-            raise _Unavailable("database is still open or was not closed cleanly")
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise _Unavailable("not a regular file")
-        if info.st_size > MAX_DB_BYTES:
-            raise _Unavailable("database is over the size limit")
-        return info.st_ino, info.st_size, info.st_mtime_ns
-
-    before = snapshot()
-    uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+    image = _database_image(run, name)
+    # The telemetry store uses WAL, which SQLite cannot open in memory. These two header bytes
+    # only name the journal mode. Without a WAL file the main file is complete.
+    if image.startswith(b"SQLite format 3\0") and image.startswith(b"\2\2", 18):
+        image[18:20] = b"\1\1"
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(image)
+        del image
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_FIELD_BYTES)
@@ -743,8 +829,6 @@ def _database(path: Path, tables: Sequence[str]) -> Generator[sqlite3.Connection
         if not real.issuperset(tables):
             raise _Unavailable("database does not have the expected tables")
         yield db
-    if snapshot() != before:
-        raise _Unavailable("database changed while it was being read")
 
 
 def _limited(rows: Iterable[tuple[object, ...]]) -> Generator[tuple[object, ...]]:
@@ -798,7 +882,12 @@ class _Ledger:
 def _candidate(
     problem: ProblemSpec, samples: Sequence[VerificationReceipt], floor: EvidenceLevel
 ) -> float | None:
-    """Same evidence rule as ``measured_candidate`` in harness/live_agent.py."""
+    """Median score of a batch whose unsigned records all meet the evidence floor.
+
+    This cross-checks recorded fields only. It verifies no Witness signature, trusted key, nonce
+    or signed patch and command digest, as ``measured_candidate`` in harness/live_agent.py does
+    on current ``main``. A score from here is therefore not cryptographically attested.
+    """
     values: list[float] = []
     for r in samples:
         if (
@@ -827,14 +916,14 @@ def _dead_end(receipt: VerificationReceipt, paths: Sequence[str], patch_sha256: 
     return canonical_sha256([receipt.verdict.value, sorted(set(paths)), cause])
 
 
-def _read_ledger(run: Path, floor: EvidenceLevel) -> _Ledger:
+def _read_ledger(run: int, floor: EvidenceLevel) -> _Ledger:
     out = _Ledger()
     paths: dict[str, tuple[str, ...]] = {}
     receipts: dict[str, VerificationReceipt] = {}
     used: set[str] = set()
     bases: set[tuple[str, str]] = set()
     source = _find(run, LEDGER_PATHS, "ledger database")
-    with _database(source, ("meta", "records", "batches")) as db:
+    with _database(run, source, ("meta", "records", "batches")) as db:
         version = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
         if version is None or version[0] not in (SCHEMA_VERSION, STOP_SCHEMA_VERSION):
             raise _Unavailable("unsupported ledger schema")
@@ -883,7 +972,7 @@ def _read_ledger(run: Path, floor: EvidenceLevel) -> _Ledger:
     out.baseline = best = problem.baseline_metric
     sign = 1 if problem.verifier.direction is MetricDirection.MAXIMIZE else -1
     for index, (problem_id, attempt_id, raw_ids, raw_decision) in enumerate(rows):
-        ids = cast(object, json.loads(str(raw_ids)))
+        ids = _parse(str(raw_ids))
         if (
             not isinstance(attempt_id, str)
             or attempt_id not in out.patches
@@ -1113,6 +1202,8 @@ class _Status:
     target: int | None
     target_error: str | None
     concurrency: int | None
+    # Hash of the problem spec. Runs from before the runner recorded it have none.
+    problem_digest: str | None
 
     @property
     def fixed(self) -> tuple[object, ...]:
@@ -1134,24 +1225,30 @@ def _episode_target(raw: Record) -> tuple[int | None, str | None]:
     return target, None if target else "episode target is missing or invalid"
 
 
-def _read_snapshots(run: Path) -> tuple[list[str], _Status | None]:
+def _read_snapshots(run: int) -> tuple[list[str], _Status | None]:
     """Ids of the processes that kept their own copy of status.json, and the copy if only one."""
-    root = _find(run, SNAPSHOT_PATHS, "process snapshots")
-    names, links = _entries(root)
-    if links:
-        raise _Unavailable("directory contains symlinks")
-    only = _read_status(root / names[0]) if len(names) == 1 else None
+    with _open_dir(_find(run, SNAPSHOT_PATHS, "process snapshots"), run) as root:
+        names, links = _entries(root)
+        if links:
+            raise _Unavailable("directory contains symlinks")
+        only = _read_status(names[0], root) if len(names) == 1 else None
     return [name.removesuffix(".json") for name in names], only
 
 
-def _read_status(path: Path) -> _Status:
-    raw = load_strict_json_file(path, max_bytes=MAX_STATUS_BYTES)[0]
+def _read_status(name: str, parent: int) -> _Status:
+    data, cut = _tail(name, parent, MAX_STATUS_BYTES)
+    if cut:
+        raise _Unavailable("status file is over the size limit")
+    raw = _loads(data)
     if raw.get("schema") != "swarmlab.fleet-status.v1":
         raise _Unavailable("unsupported status schema")
     # The runner leaves the floor out only for its default, and never when a board is used.
     floor = raw.get("evidence_floor", None if "board" in raw else "limited")
     if "board" in raw and _record(raw["board"]).get("evidence_floor", floor) != floor:
         raise _Unavailable("two different evidence floors")
+    digest = _id(raw, "problem_digest")
+    if digest is not None and not _SHA256.fullmatch(digest):
+        raise _Unavailable("problem_digest is not a SHA-256 digest")
     budget = _record(raw.get("budget"))
     target, target_error = _episode_target(raw)
     return _Status(
@@ -1166,6 +1263,7 @@ def _read_status(path: Path) -> _Status:
         target=target,
         target_error=target_error,
         concurrency=_count(raw.get("concurrency")),
+        problem_digest=digest,
     )
 
 
@@ -1257,9 +1355,9 @@ def _note_order(out: _Telemetry, seq: int, data: Record) -> None:
     out.progress[episode] = step, turn
 
 
-def _read_telemetry(run: Path) -> _Telemetry:
-    path = _find(run, TELEMETRY_PATHS, "telemetry database")
-    with _database(path, ("runs", "events")) as db:
+def _read_telemetry(run: int) -> _Telemetry:
+    source = _find(run, TELEMETRY_PATHS, "telemetry database")
+    with _database(run, source, ("runs", "events")) as db:
         runs = db.execute(
             "SELECT run_id FROM runs UNION SELECT run_id FROM events LIMIT 2"
         ).fetchall()
@@ -1270,23 +1368,20 @@ def _read_telemetry(run: Path) -> _Telemetry:
                 else "no run recorded"
             )
         out = _Telemetry(str(runs[0][0]))
-        total, last = db.execute("SELECT COUNT(*), MAX(seq) FROM events").fetchone()
-        if total != last:
-            raise _Unavailable("telemetry has missing events")
+        (total,) = db.execute("SELECT COUNT(*) FROM events").fetchone()
         spent = latest = 0.0
-        for seq, body, digest in _limited(
-            db.execute("SELECT seq, event_json, event_sha256 FROM events ORDER BY seq")
-        ):
+        expected = 0
+        rows = db.execute("SELECT seq, event_json, event_sha256 FROM events ORDER BY seq")
+        for expected, (seq, body, digest) in enumerate(_limited(rows), 1):
+            # Counting is not enough: 1, 1, 3 has as many events as its last number.
+            if type(seq) is not int or seq != expected:
+                raise _Unavailable("telemetry has missing events")
             event = _loads(str(body))
             stored = event.pop("event_sha256", None)
             if stored != digest or canonical_sha256(event) != digest:
                 raise _Unavailable("telemetry event does not match its digest")
             when = _amount(event.get("ts_ms"))
-            if (
-                when is None
-                or type(seq) is not int
-                or (event.get("run_id"), event.get("seq")) != (out.run_id, seq)
-            ):
+            if when is None or (event.get("run_id"), event.get("seq")) != (out.run_id, seq):
                 raise _Unavailable("invalid telemetry event")
             when /= 1000
             data = _record(event.get("payload"))
@@ -1304,7 +1399,7 @@ def _read_telemetry(run: Path) -> _Telemetry:
                 out.problems |= {_need(_text(v)) for v in cast(list[object], problems)}
             elif name == "run.lifecycle" and data.get("phase") == "finished":
                 out.finished.append((when, _parse_summary(data.get("summary"))))
-                out.ends_with_finish = seq == last
+                out.ends_with_finish = seq == total
             elif name == "llm.turn":
                 cost = _amount(data.get("cost_usd"))
                 out.sources[
@@ -1332,12 +1427,14 @@ def _read_telemetry(run: Path) -> _Telemetry:
                     out.screens.append(
                         _Screen(_id(data, "rollout_id"), patch, data.get("escalated") is True)
                     )
+        if not total or total != expected:
+            raise _Unavailable("telemetry has missing events")
     return out
 
 
-def _read_log(run: Path, warnings: list[str]) -> list[_Summary | None]:
+def _read_log(run: int, warnings: list[str]) -> list[_Summary | None]:
     """Final summaries printed by ``fleet_runner.main``, with None for an invalid one."""
-    data, cut = _tail(_find(run, LOG_PATHS, "fleet_runner.log"), MAX_LOG_BYTES)
+    data, cut = _tail(_find(run, LOG_PATHS, "fleet_runner.log"), run, MAX_LOG_BYTES)
     if cut:
         warnings.append("fleet_runner.log is over the size limit; only its end was read.")
     summaries: list[_Summary | None] = []
@@ -1367,28 +1464,28 @@ def _read_log(run: Path, warnings: list[str]) -> list[_Summary | None]:
     return summaries
 
 
-def _read_journals(run: Path, warnings: list[str]) -> dict[str, int]:
-    root = _find(run, JOURNAL_PATHS, "journal directory")
+def _read_journals(run: int, warnings: list[str]) -> dict[str, int]:
     counts: dict[str, int] = {"files": 0}
     counts |= dict.fromkeys(("exec_started", "exec_completed", "exec_unknown"), 0)
     left = MAX_JOURNAL_BYTES
-    names, skipped = _entries(root)
-    for name in names:
-        if not name.endswith(".jsonl"):
-            continue
-        data, cut = _tail(root / name, left)
-        if cut:
-            raise _Unavailable("execution journals are over the size limit")
-        left -= len(data)
-        counts["files"] += 1
-        for line in data.splitlines():
-            try:
-                kind = _loads(line).get("event")
-            except (ValueError, RecursionError):
-                skipped += 1
+    with _open_dir(_find(run, JOURNAL_PATHS, "journal directory"), run) as root:
+        names, skipped = _entries(root)
+        for name in names:
+            if not name.endswith(".jsonl"):
                 continue
-            if kind in ("exec_started", "exec_completed", "exec_unknown"):
-                counts[str(kind)] += 1
+            data, cut = _tail(name, root, left)
+            if cut:
+                raise _Unavailable("execution journals are over the size limit")
+            left -= len(data)
+            counts["files"] += 1
+            for line in data.splitlines():
+                try:
+                    kind = _loads(line).get("event")
+                except (ValueError, RecursionError):
+                    skipped += 1
+                    continue
+                if kind in ("exec_started", "exec_completed", "exec_unknown"):
+                    counts[str(kind)] += 1
     if skipped:
         if sum(counts.values()) == counts["files"]:
             raise _Unavailable("no readable events")
@@ -1398,26 +1495,21 @@ def _read_journals(run: Path, warnings: list[str]) -> dict[str, int]:
     return counts
 
 
-def _journal_episodes(run: Path) -> set[str]:
+def _journal_episodes(run: int) -> set[str]:
     """Episode ids in the journal names. The runner names each file after its episode."""
-    names, _ = _entries(_find(run, JOURNAL_PATHS, "journal directory"))
+    with _open_dir(_find(run, JOURNAL_PATHS, "journal directory"), run) as root:
+        names, _ = _entries(root)
     stems = {name.removesuffix(".jsonl") for name in names}
     return {stem for stem in stems if _LEG_ID.fullmatch(stem)}
 
 
-def _entries(directory: Path) -> tuple[list[str], int]:
+def _entries(directory: int) -> tuple[list[str], int]:
     """Sorted visible names without symlinks, and how many symlinks were ignored."""
-    names: list[str] = []
-    links = 0
-    with os.scandir(directory) as found:
-        for index, entry in enumerate(found):
-            if index >= MAX_ENTRIES:
-                raise _Unavailable("directory has too many entries")
-            if entry.is_symlink():
-                links += 1
-            elif not entry.name.startswith("."):
-                names.append(entry.name)
-    return sorted(names), links
+    found = sorted(os.listdir(directory))
+    if len(found) > MAX_ENTRIES:
+        raise _Unavailable("directory has too many entries")
+    links = {name for name in found if stat.S_ISLNK(_mode(name, directory))}
+    return [n for n in found if n not in links and not n.startswith(".")], len(links)
 
 
 # ---------------------------------------------------------------------------
@@ -1433,6 +1525,8 @@ class _Run:
     missing: dict[str, str] = field(default_factory=dict[str, str])
     ledger: _Ledger | None = None
     telemetry: _Telemetry | None = None
+    # Whether there is a telemetry file at all, readable or not.
+    has_telemetry: bool = False
     # Final summaries that describe this run, most trusted first.
     sources: list[_Summary] = field(default_factory=list[_Summary])
     status: _Status | None = None
@@ -1521,34 +1615,36 @@ def _iso(value: object) -> float | None:
 
 def _load_run(source: RunInput) -> _Run:
     run = _Run(source)
-    path = source.path
+    with ExitStack() as stack:
+        # Every file of the run is read below this one descriptor.
+        root = _attempt_read(run, "run", lambda: stack.enter_context(_open_dir(source.path)))
+        if root is None:
+            run.exclusions.append("run directory is missing, unreadable or behind a symlink")
+            run.best = run.cost = Metric(None, "run directory not available")
+        else:
+            _read_run(run, root)
+    return run
 
-    def is_run() -> bool:
-        _refuse_links(path)
-        return path.is_dir()
 
-    if not _attempt_read(run, "run", is_run):
-        run.exclusions.append("run directory is missing, unreadable or behind a symlink")
-        run.best = run.cost = Metric(None, "run directory not available")
-        return run
-
+def _read_run(run: _Run, root: int) -> None:
     status = _attempt_read(
-        run, "status", lambda: _read_status(_find(path, STATUS_PATHS, "status.json"))
+        run, "status", lambda: _read_status(_find(root, STATUS_PATHS, "status.json"), root)
     )
-    log = _attempt_read(run, "log", lambda: _read_log(path, run.warnings))
-    run.telemetry = telemetry = _attempt_read(run, "telemetry", lambda: _read_telemetry(path))
-    if any(os.path.lexists(path / name) for name in JOURNAL_PATHS):
-        run.journal = _attempt_read(run, "journals", lambda: _read_journals(path, run.warnings))
-        episodes = _attempt_read(run, "journals", lambda: _journal_episodes(path))
+    log = _attempt_read(run, "log", lambda: _read_log(root, run.warnings))
+    run.has_telemetry = any(_present(name, root) for name in TELEMETRY_PATHS)
+    run.telemetry = telemetry = _attempt_read(run, "telemetry", lambda: _read_telemetry(root))
+    if any(_present(name, root) for name in JOURNAL_PATHS):
+        run.journal = _attempt_read(run, "journals", lambda: _read_journals(root, run.warnings))
+        episodes = _attempt_read(run, "journals", lambda: _journal_episodes(root))
         run.journal_episodes = episodes or set()
-    if any(os.path.lexists(path / name) for name in SNAPSHOT_PATHS):
-        found = _attempt_read(run, "snapshots", lambda: _read_snapshots(path))
+    if any(_present(name, root) for name in SNAPSHOT_PATHS):
+        found = _attempt_read(run, "snapshots", lambda: _read_snapshots(root))
         run.snapshots, run.snapshot = found or ([], None)
     _settle_outcome(run, status, log or [])
     _settle_process(run, len(log or []))
     # An unknown floor blocks pairing. The lowest one the runner accepts is used to describe.
     floor = _FLOORS[run.floor or "limited"]
-    run.ledger = ledger = _attempt_read(run, "ledger", lambda: _read_ledger(path, floor))
+    run.ledger = ledger = _attempt_read(run, "ledger", lambda: _read_ledger(root, floor))
     for name in ("status", "snapshots", "log", "telemetry", "ledger", "journals"):
         if name in run.missing:
             run.warnings.append(run.why(name))
@@ -1571,12 +1667,14 @@ def _load_run(source: RunInput) -> _Run:
     _settle_clock(run)
     _settle_cost(run)
     _settle_score(run)
-    return run
 
 
 def _check_ledger(run: _Run, ledger: _Ledger) -> None:
     """Exclude a run whose ledger and other records tell different stories."""
     published = dict(ledger.publications)
+    recorded = {s.problem_digest for s in (run.status, run.snapshot) if s and s.problem_digest}
+    if run.digest and recorded - {run.digest}:
+        run.exclusions.append("problem_digest in status does not match the problem in the ledger")
     if run.summary and (published.keys(), len(ledger.publications)) != (
         run.summary.attempts,
         run.summary.submitted,
@@ -1681,9 +1779,7 @@ def _settle_process(run: _Run, printed: int) -> None:
     if max(printed, started, finished, len(processes), len(snapshots)) > 1:
         run.exclusions.append("run was restarted, so its totals and clock cover several processes")
     # A file that is present but unreadable may hide a restart. Only an absent one is neutral.
-    if "telemetry" in run.missing and any(
-        os.path.lexists(run.source.path / name) for name in TELEMETRY_PATHS
-    ):
+    if "telemetry" in run.missing and run.has_telemetry:
         run.exclusions.append(f"telemetry is present but unusable: {run.missing['telemetry']}")
     if "snapshots" in run.missing:
         run.exclusions.append(f"process snapshots are unusable: {run.missing['snapshots']}")
@@ -1695,8 +1791,14 @@ def _settle_process(run: _Run, printed: int) -> None:
     if status and own:
         # The runner saves its own copy first, so one that is not older is final too.
         final = own.updated >= status.updated
-        if (own.fixed != status.fixed or set(own.summary.legs) - set(status.summary.legs)) or (
-            final and (own.summary.outcome, own.spent) != (status.summary.outcome, status.spent)
+        digests = {own.problem_digest, status.problem_digest} - {None}
+        if (
+            own.fixed != status.fixed
+            or len(digests) > 1
+            or set(own.summary.legs) - set(status.summary.legs)
+            or (
+                final and (own.summary.outcome, own.spent) != (status.summary.outcome, status.spent)
+            )
         ):
             run.exclusions.append("process snapshot and status.json contradict each other")
         elif final:
@@ -2265,48 +2367,76 @@ def _compare(
 # ---------------------------------------------------------------------------
 
 
-def _has_artifacts(path: Path) -> bool:
-    return any(os.path.lexists(path / name) for name in _ARTIFACTS)
+def _has_artifacts(directory: int) -> bool:
+    return any(_present(name, directory) for name in _ARTIFACTS)
 
 
-def discover_runs(roots: Sequence[Path]) -> tuple[list[RunInput], list[str]]:
+def _replicates(directory: int) -> tuple[list[str], int]:
+    """Replicate names below an arm, if any holds artifacts, and the number of symlinks ignored."""
+    names, links = _entries(directory)
+    nested = [name for name in names if stat.S_ISDIR(_mode(name, directory))]
+    for name in nested:
+        with _open_dir(name, directory) as replicate:
+            if _has_artifacts(replicate):
+                # A replicate without artifacts still counts: it is a run that left nothing.
+                return nested, links
+    return [], 0
+
+
+def discover_runs(
+    roots: Sequence[Path], arms: Iterable[str] = ()
+) -> tuple[list[RunInput], list[str]]:
     """Find runs under ``ROOT/ARM`` or ``ROOT/ARM/REPLICATE``.
 
     A root is one block, or one block per replicate name. Replicates pair by name, so
     ``solo/r1`` only ever pairs with ``swarm/r1`` from the same root.
+
+    A root without any artifacts is still a block that was meant to be compared. It gets one run
+    for each arm found in the other roots or named in ``arms``. Those runs cannot be used, so the
+    block stays unpaired and no winner is named.
     """
     found: list[RunInput] = []
     warnings: list[str] = []
+    empty: list[tuple[str, Path]] = []
     labels = Counter(root.absolute().name for root in roots)
     if any(count > 1 for count in labels.values()):
         raise AnalysisInputError("two run directories have the same name; block labels must differ")
     for root in roots:
         label = root.absolute().name
+        before = len(found)
+        ignored: list[str] = []
         try:
-            _refuse_links(root)
-            names, links = _entries(root)
-            for arm in names:
-                path = root / arm
-                if not path.is_dir():
-                    continue
-                if _has_artifacts(path):
-                    found.append(RunInput(label, arm, path))
-                    continue
-                replicates, more = _entries(path)
-                nested = [name for name in replicates if (path / name).is_dir()]
-                if any(_has_artifacts(path / name) for name in nested):
-                    # A replicate without artifacts still counts: it is a run that left nothing.
+            with _open_dir(root) as top:
+                names, links = _entries(top)
+                for arm in names:
+                    if not stat.S_ISDIR(_mode(arm, top)):
+                        continue
+                    path = root / arm
+                    with _open_dir(arm, top) as directory:
+                        if _has_artifacts(directory):
+                            found.append(RunInput(label, arm, path))
+                            continue
+                        nested, more = _replicates(directory)
                     found.extend(RunInput(f"{label}/{name}", arm, path / name) for name in nested)
                     links += more
-                else:
-                    warnings.append(f"{_clean(label)}: ignored {_clean(arm)}, no run artifacts.")
+                    if not nested:
+                        ignored.append(arm)
         except _READ_ERRORS as exc:
             detail = str(exc) if isinstance(exc, _Unavailable) else "missing or unreadable"
             raise AnalysisInputError(
                 f"cannot use run directory {_clean(label)}: {detail}"
             ) from None
+        if len(found) == before:
+            empty.append((label, root))
+            warnings.append(f"{_clean(label)}: no run artifacts, so this block cannot be paired.")
+        else:
+            warnings += [
+                f"{_clean(label)}: ignored {_clean(arm)}, no run artifacts." for arm in ignored
+            ]
         if links:
             warnings.append(f"{_clean(label)}: ignored {links} symlinks.")
+    known = sorted({*arms, *(run.arm for run in found)})
+    found.extend(RunInput(label, arm, root / arm) for label, root in empty for arm in known)
     return found, warnings
 
 
@@ -2401,7 +2531,8 @@ def analyze(
             f"{arm.arm} submitted nothing in {arm.runs_without_submission} of {arm.runs} runs. "
             "Those runs cannot be paired, but producing nothing may be a real failure of this arm. "
             "Pairing needs the problem spec, which this version takes only from submissions. Newer "
-            "runs record problem_digest in status.json, but this version does not read it yet."
+            "runs record problem_digest in status.json, which can contradict a spec but not "
+            "replace one."
             for arm in summaries
             if arm.runs_without_submission
         ),
