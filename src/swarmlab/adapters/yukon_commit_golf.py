@@ -160,7 +160,7 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 )
 
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-PINNED_WRAPPER_SHA256 = "9d9ddc5bad529bee2548dff7219fdaa21107aafa14d076c2ba4b068735ac9375"
+PINNED_WRAPPER_SHA256 = "f6149326bd57420f441a2dcd92b8a1ddbaee1b21282d2cc8fd90ba6bbfb701ea"
 PINNED_README_SHA256 = "9f1d7557d418bb71150cc0f807e1eecdfd340234336e5dc99f8a23d9221cd61b"
 PINNED_ROOTFS_BAKE_SHA256 = "d9d77e3292baba1374655e2a8e0a6550b977560f155f227c8cf7e24fde15ebc8"
 
@@ -982,6 +982,7 @@ def _lex_lean_core(
     recursively lexed and kept so cheats inside interpolations are always scanned.
     """
     n = len(source)
+    custom_syntax = _CUSTOM_SYNTAX_RE.search(source) is not None
 
     def spend(delta: int) -> None:
         if budget is not None and delta > 0:
@@ -1157,7 +1158,6 @@ def _lex_lean_core(
             if (
                 prev == "#"
                 and _ID_FIRST_RE.match(token)
-                and "!" not in token
                 and ("'" in token or (token[-1] == "r" and _RAW_TAIL_RE.match(source, match.end())))
             ):
                 raise _FatalLexError("ambiguous Lean command before literal")
@@ -1177,6 +1177,24 @@ def _lex_lean_core(
                 raise _FatalLexError("ambiguous Lean raw string prefix")
             if after_dot and token.isdigit() and _ID_FIRST_RE.match(source, match.end()):
                 raise _FatalLexError("ambiguous Lean field index")
+
+            # A custom token can absorb the start of an apparent identifier,
+            # leaving a raw or interpolated string prefix at its end.
+            uncertain = custom_syntax or not (prev.isspace() or pos == comment_end)
+            if (
+                token != "r"
+                and token.endswith("r")
+                and _RAW_TAIL_RE.match(source, match.end())
+                and (uncertain or source[match.end()] == "#")
+            ):
+                raise _FatalLexError("ambiguous Lean raw string after identifier")
+            if (
+                uncertain
+                and token != "s!"
+                and token.endswith("s!")
+                and source.startswith('"', match.end())
+            ):
+                raise _FatalLexError("ambiguous Lean interpolation after identifier")
 
             # Raw string literal r#*"..."#* (k >= 0 hashes)
             if token == "r":

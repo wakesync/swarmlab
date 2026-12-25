@@ -2116,6 +2116,31 @@ def test_import_dependent_refusals_are_fatal_in_speculation(expression: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("atom", "expression"),
+    [
+        ("+foo", '1 +foor#"""#'),
+        ("(foo", '(foor#"""#)'),
+        ("foo+a", '1 foo+ar#"""#'),
+        ("#a!", '1 #a!r#"""#'),
+        ("+foo", '1 +foor"text"'),
+        ("+foo", '1 +foos!"{1}"'),
+        ("#a!", "1 #a!'\"'"),
+    ],
+)
+def test_custom_token_before_literal(atom: str, expression: str) -> None:
+    declaration = (
+        'notation "(foo" x ")" => x'
+        if atom == "(foo"
+        else f'infixl:65 " {atom} " => fun (a : Nat) (_b : String) => a'
+    )
+    source = f"{declaration}\ndef a := {expression}\naxiom cheat : False\n" + r'def b := "\""'
+    wrapper = _load_wrapper_module()
+    assert any("ambiguous" in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match="ambiguous"):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+@pytest.mark.parametrize(
     ("prefix", "tail"),
     [
         ("#eval!'\"'", '-- "'),
@@ -2217,6 +2242,8 @@ def test_frozen_full_base_forbidden_readings(before: str, after: str) -> None:
         ("theorem t : True := by decide +native", "native decide"),
     ):
         source = f"{before}\n{declaration}\n{after}\n"
+        if "#eval!" in before:
+            expected = "ambiguous Lean command before literal"
         if "-[3+1]" in before:
             expected = "ambiguous Lean primed operator"
         assert any(expected in issue for issue in scan_lean_source(source)), source
