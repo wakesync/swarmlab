@@ -954,17 +954,173 @@ def test_unmetered_leg_cannot_pose_as_trailing_leg_without_calls(
 def test_turn_costs_cannot_exceed_booked_legs(tmp_path: Path, ids: bool) -> None:
     matched = _turns(fixture(tmp_path / "matched", 6, (7, 7, 6)), (0.1, 0.2), ids=ids)
     assert matched["verdict"] == "VERIFIED_WIN" and not matched["flags"]
-    # Referee spend is booked on the leg without a turn event.
-    referee = _turns(fixture(tmp_path / "referee", 6, (7, 7, 6)), (0.05, 0.2), ids=ids)
-    assert referee["verdict"] == "VERIFIED_WIN" and not referee["flags"]
     double = _turns(fixture(tmp_path / "double", 6, (7, 7, 6)), (0.3, 0.3), ids=ids)
     assert double["verdict"] == "INCONCLUSIVE" and double["flags"] == ["turn_spend_mismatch"]
 
 
-def test_turn_costs_cannot_move_between_legs(tmp_path: Path) -> None:
-    # The totals agree, but the cost of the first leg was booked after its promotion.
-    result = _turns(fixture(tmp_path, 6, (7, 7, 6)), (0.2, 0.1))
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("costs", [(0.25, 0.05), (0.2, 0.1), (0.05, 0.25)])
+def test_turn_costs_cannot_move_between_legs(
+    tmp_path: Path, tied: bool, ids: bool, costs: tuple[float, float]
+) -> None:
+    # Legs book 0.10 then 0.20. Totals agree, but one leg cannot pay for its own turns.
+    scores = (6, 6, 6) if tied else (7, 7, 6)
+    honest = _turns(fixture(tmp_path / "honest", 6, scores), (0.1, 0.2), ids=ids)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    result = _turns(fixture(tmp_path / "moved", 6, scores), costs, ids=ids)
     assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert all(
+        # The other leg is left with spend that its turns do not explain.
+        arm["flags"] == ["turn_spend_mismatch"] and arm["model_issues"] == ["unexplained_leg_spend"]
+        for block in result["blocks"]
+        for arm in block
+    )
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("leg_ids", [False, True])
+def test_serial_turn_costs_in_one_arm(tmp_path: Path, tied: bool, leg_ids: bool) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    _turns(roots, (0.1, 0.2), ids=False)
+    if not leg_ids:
+        for folder in (root / arm for root in roots for arm in ARMS):
+            rows = _events(folder / "ledger.jsonl")
+            status = get(folder / "status.json")
+            for leg in [row["payload"] for row in rows] + status["summary"]["legs"]:
+                leg.pop("leg_id", None)
+            _save(folder / "ledger.jsonl", rows)
+            put(folder / "status.json", status)
+    ledger = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    # Several turns in one leg add up, and stay within its booked spend.
+    rows[0]["payload"]["cost_usd"] = 0.05
+    rows.insert(1, dict(rows[0], payload=dict(rows[0]["payload"], turn=1)))
+    _save(ledger, rows)
+    honest = check(roots)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    rows[1]["payload"]["cost_usd"] = 0.1
+    rows[3]["payload"]["cost_usd"] = 0.15
+    _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert [arm["flags"] for arm in result["blocks"][-1]] == [[], [], ["turn_spend_mismatch"]]
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize(
+    ("cost", "gap"), [(0.02, True), (0.1999998, True), (0.19999995, False), (0.2, False)]
+)
+def test_turns_must_explain_leg_spend(
+    tmp_path: Path, tied: bool, ids: bool, cost: float, gap: bool
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    honest = _turns(roots, (0.1, 0.2), ids=ids)
+    ledger = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    turn = [row for row in rows if row.get("kind") == "llm.turn"][1]
+    turn["payload"]["cost_usd"] = cost
+    _save(ledger, rows)
+    result = check(roots)
+    arm = result["blocks"][-1][2]
+    assert not result["flags"] and result["comparisons"] == honest["comparisons"]
+    if gap:
+        assert result["verdict"] == "INCONCLUSIVE"
+        assert arm["model_issues"] == ["unexplained_leg_spend"]
+        assert Fraction(arm["unexplained_spend_usd"]) == Fraction("0.2") - Fraction(str(cost))
+    else:
+        assert result["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+        assert not arm["model_issues"] and Fraction(arm["unexplained_spend_usd"]) == 0
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("stored", [False, True], ids=["raw", "metric_sample"])
+@pytest.mark.parametrize(
+    ("case", "issues", "flags"),
+    [
+        ("priced", [], []),
+        ("free", [], []),
+        ("unpriced", ["unexplained_leg_spend", "unpriced_referee_spend"], []),
+        ("short", ["unexplained_leg_spend"], []),
+        ("excess", [], ["turn_spend_mismatch"]),
+        ("wrong_leg", ["unexplained_leg_spend"], ["turn_spend_mismatch"]),
+    ],
+)
+def test_referee_spend_needs_a_price(
+    tmp_path: Path,
+    tied: bool,
+    ids: bool,
+    stored: bool,
+    case: str,
+    issues: list[str],
+    flags: list[str],
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    # Gate 1 is free. Only Gate 2 adds spend to a leg beyond its turns.
+    _turns(roots, (0.1, 0.2 if case == "free" else 0.02), ids=ids)
+    charge = {"priced": 0.18, "short": 0.1, "excess": 0.3, "wrong_leg": 0.18}.get(case)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        rows = _events(folder / "ledger.jsonl")
+        legs = [i for i, row in enumerate(rows) if "kind" not in row]
+        at = legs[0 if case == "wrong_leg" else 1]
+        payload: Row = dict(event="referee.verdict", turn=1, gate="gate2", stop=False)
+        if charge is not None:
+            payload["cost_usd"] = charge
+        if ids:
+            payload["rollout_id"] = rows[at]["payload"]["leg_id"]
+        kind = "metric.sample" if stored else "referee.verdict"
+        rows.insert(at, dict(kind=kind, ts_ms=rows[at]["ts_ms"], payload=payload))
+        _save(folder / "ledger.jsonl", rows)
+    result = check(roots)
+    certified = "TIE" if tied else "VERIFIED_WIN"
+    assert result["verdict"] == ("INCONCLUSIVE" if issues or flags else certified)
+    assert result["flags"] == flags
+    assert all(arm["model_issues"] == issues for block in result["blocks"] for arm in block)
+
+
+def test_referee_after_its_leg_explains_nothing(tmp_path: Path) -> None:
+    roots = fixture(tmp_path, 6, (7, 7, 6))
+    _turns(roots, (0.05, 0.2))
+    for path in (root / arm / "ledger.jsonl" for root in roots for arm in ARMS):
+        rows = _events(path)
+        late = dict(rollout_id="0", cost_usd=0.05)
+        rows.append(dict(kind="referee.verdict", ts_ms=rows[-1]["ts_ms"], payload=late))
+        _save(path, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "unexplained_leg_spend" in result["blocks"][0][0]["model_issues"]
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("other", ["sibling", "unknown", None, 7])
+def test_turn_payload_from_another_run(
+    tmp_path: Path, tied: bool, ids: bool, other: str | int | None
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    _turns(roots, (0.1, 0.2), ids=ids)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        rows = _events(folder / "ledger.jsonl")
+        for row in rows:
+            if row.get("kind") == "llm.turn":
+                row["payload"]["run_id"] = get(folder / "meta.json")["run_id"]
+        _save(folder / "ledger.jsonl", rows)
+    honest = check(roots)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    folder = roots[-1] / ARMS[2]
+    rows = _events(folder / "ledger.jsonl")
+    turn = next(row for row in rows if row.get("kind") == "llm.turn")
+    if other == "sibling":
+        other = get(roots[-1] / ARMS[0] / "meta.json")["run_id"]
+    turn["payload"]["run_id"] = other
+    _save(folder / "ledger.jsonl", rows)
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(
+        arm=ARMS[2], block=6, file="ledger.jsonl", reason="conflicting_turn_run_id"
+    )
 
 
 @pytest.mark.slow
@@ -2305,6 +2461,7 @@ def test_model_evidence_cli(tmp_path: Path) -> None:
     ).stdout
     assert all(term in help_text for term in ("served_model", "llm.turn", "FleetRunner", "Referee"))
     assert "provider_model" in help_text and "equivalent" in help_text
+    assert "Writer prerequisite" in help_text and "does not yet write" in help_text
     roots = fixture(tmp_path, 6)
     out = tmp_path / "out"
     run = subprocess.run(

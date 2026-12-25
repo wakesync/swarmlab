@@ -5,10 +5,14 @@ Turn numbers, if present, start at 0. Requested names and summaries do not
 suffice. Failed verification or conflicting provenance can withhold either
 verdict. The closed_frontier_quarantined rights label remains unchanged;
 identity checks give no permission for training, export or reuse.
-Recordings whose llm.turn events lack either name, including all FleetRunner
-recordings made before it wrote them, cannot certify a win or TIE.
-Referee and other unrecorded calls
-within covered legs cannot be checked. TIE means equal best scores and
+Turn costs plus priced referee events must explain each leg's booked spend
+within 1e-7 USD. Any larger gap is reported and withholds either verdict.
+Writer prerequisite: FleetRunner does not yet write served_model or
+provider_model on llm.turn, or cost_usd on referee.verdict and referee.error.
+Until a writer change adds the names, its recordings are INCONCLUSIVE at best.
+Legs with paid Referee calls also need the referee cost. Existing recordings
+cannot be upgraded, and this command does not add missing fields.
+Calls neither emitted nor booked on a leg cannot be checked. TIE means equal best scores and
 overlapping cost areas in every block, not that the arms are equivalent.
 """
 
