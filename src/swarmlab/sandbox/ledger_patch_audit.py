@@ -49,8 +49,21 @@ from swarmlab.contracts.models import (
 )
 from swarmlab.contracts.secret_guard import REDACTED_TAG_RE, detect_credential
 from swarmlab.sandbox.anti_vacuity import (
+    _RUST_PUNCT,  # pyright: ignore[reportPrivateUsage]
+    _RUST_RAW_FORBIDDEN,  # pyright: ignore[reportPrivateUsage]
+    _RUST_RAW_LIFETIME_FORBIDDEN,  # pyright: ignore[reportPrivateUsage]
+    _RUST_WS,  # pyright: ignore[reportPrivateUsage]
     AntiVacuityConfig,
+    _consume_rust_ident,  # pyright: ignore[reportPrivateUsage]
+    _consume_rust_suffix,  # pyright: ignore[reportPrivateUsage]
+    _has_bare_cr,  # pyright: ignore[reportPrivateUsage]
+    _is_rust_block_doc_comment,  # pyright: ignore[reportPrivateUsage]
+    _is_rust_id_start,  # pyright: ignore[reportPrivateUsage]
+    _is_rust_line_doc_comment,  # pyright: ignore[reportPrivateUsage]
     _masked_delta,  # pyright: ignore[reportPrivateUsage]
+    _rust_char_end,  # pyright: ignore[reportPrivateUsage]
+    _rust_number_end,  # pyright: ignore[reportPrivateUsage]
+    _rust_string_end,  # pyright: ignore[reportPrivateUsage]
     _scan_rust,  # pyright: ignore[reportPrivateUsage]
     check_static_anti_vacuity,
     inline_tests_changed,
@@ -90,7 +103,8 @@ DEFAULT_AUDIT_LIMITATIONS: tuple[str, ...] = (
     "full-file FP2 Rust verification).",
     "Without base file contents, diff-only Rust auditing relies on unchanged hashed "
     'raw-string (`r#"..."#` / `br#"..."#` / `cr#"..."#`) enclosures in hunk context '
-    "to avoid false-positive inverted-quote scans on edits strictly inside raw strings.",
+    "to avoid false-positive inverted-quote scans on edits strictly inside raw strings; "
+    'a spoofed unchanged `r#"` enclosure in diff context could therefore produce a false CLEAN.',
 )
 
 MAX_LEDGER_FILES = 256
@@ -117,7 +131,6 @@ _RUST_USE_TOKEN_RE = re.compile(r"::|\w+|\S")
 _RUST_EXTERN_CRATE_RE = re.compile(r"\bextern\s+crate\b")
 _RUST_CRATE_READ_FILE_RE = re.compile(r"\bcrate\s*::\s*read_file\b")
 _RUST_RAW_CLOSER_RE = re.compile(r'"(#+)')
-_RUST_RAW_OPENER_RE = re.compile(r'(?:^|[^A-Za-z0-9_])(?:[bc]?r)(#+)"')
 _PYTHON_ALT_DOCSTRING_DELIMS: tuple[str, ...] = ('"""', "'''")
 _ENV_ACCESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rust_env_var", re.compile(r"\b(?:std\s*::\s*)?env\s*::\s*(?:var|var_os|vars|vars_os)\b")),
@@ -1388,23 +1401,160 @@ def _rust_alt_parity_prefixes(
     return tuple(prefixes)
 
 
-def _rust_raw_closers(text: str) -> tuple[str, ...]:
-    """Candidate hashed raw-string closers matching raw openers in ``text``."""
-    closers: list[str] = []
-    for match in _RUST_RAW_OPENER_RE.finditer(text):
-        hashes = len(match.group(1))
-        if 1 <= hashes <= 255:
-            closer = '"' + ("#" * hashes)
-            if closer not in closers:
-                closers.append(closer)
-    return tuple(closers)
+def _rust_eof_closer(source: str) -> str | None:
+    """Return the exact synthetic EOF closer for an unclosed Rust construct, or None.
+
+    Mirrors ``_scan_rust(..., allow_shebang=False)`` and derives the exact closing
+    suffix from the scanner's EOF state: arbitrary nested block-comment depth
+    (``\\n`` + ``depth`` ``*/`` closers), unclosed cooked strings (``\\n"``, where
+    ``\\`` + ``\\n`` is a valid Rust line-continuation escape so trailing odd
+    backslashes cannot escape the closing quote), or unclosed raw strings with
+    ``k`` hashes (``\\n"`` + ``#`` * ``k``).
+    """
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch in _RUST_WS:
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            end = source.find("\n", i + 2)
+            stop = n if end < 0 else end
+            if _is_rust_line_doc_comment(source, i):
+                body_end = (
+                    stop - 1 if end >= 0 and stop > i + 2 and source[stop - 1] == "\r" else stop
+                )
+                if "\r" in source[i:body_end]:
+                    return None
+            i = stop
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif source.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth > 0:
+                return "\n" + " ".join(("*/",) * depth)
+            if _is_rust_block_doc_comment(source, i) and _has_bare_cr(source[i:j]):
+                return None
+            i = j
+            continue
+        if _is_rust_id_start(ch):
+            ident_end = _consume_rust_ident(source, i + 1)
+            after = source[ident_end] if ident_end < n else ""
+            if after not in ('"', "'", "#"):
+                i = ident_end
+                continue
+            word = source[i:ident_end]
+            if (
+                word == "r"
+                and after == "#"
+                and ident_end + 1 < n
+                and _is_rust_id_start(source[ident_end + 1])
+            ):
+                end = _consume_rust_ident(source, ident_end + 2)
+                if source[ident_end + 1 : end] in _RUST_RAW_FORBIDDEN:
+                    return None
+                i = end
+                continue
+            if word in ("r", "br", "cr") and after in ('"', "#"):
+                j = ident_end
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j >= n or source[j] != '"' or hashes > 255:
+                    return None
+                closer = '"' + ("#" * hashes)
+                end = source.find(closer, j + 1)
+                if end < 0:
+                    return "\n" + closer
+                body = source[j + 1 : end]
+                if (
+                    _has_bare_cr(body)
+                    or (word == "br" and not body.isascii())
+                    or (word == "cr" and "\x00" in body)
+                ):
+                    return None
+                stop = _consume_rust_suffix(source, end + len(closer))
+                if stop is None:
+                    return None
+                i = stop
+                continue
+            if word in ("b", "c") and after == '"':
+                end = _rust_string_end(source, ident_end, kind="byte" if word == "b" else "cstr")
+                if end is None:
+                    return '\n"'
+                stop = _consume_rust_suffix(source, end)
+                if stop is None:
+                    return None
+                i = stop
+                continue
+            if word == "b" and after == "'":
+                end = _rust_char_end(source, ident_end, byte=True)
+                stop = None if end is None else _consume_rust_suffix(source, end)
+                if stop is None:
+                    return None
+                i = stop
+                continue
+            return None
+        if ch == '"':
+            end = _rust_string_end(source, i, kind="str")
+            if end is None:
+                return '\n"'
+            stop = _consume_rust_suffix(source, end)
+            if stop is None:
+                return None
+            i = stop
+            continue
+        if ch == "'":
+            end = _rust_char_end(source, i, byte=False)
+            if end is not None:
+                stop = _consume_rust_suffix(source, end)
+                if stop is None:
+                    return None
+                i = stop
+                continue
+            if source.startswith("'r#", i) and i + 3 < n and _is_rust_id_start(source[i + 3]):
+                end = _consume_rust_ident(source, i + 4)
+                if source[i + 3 : end] in _RUST_RAW_LIFETIME_FORBIDDEN or (
+                    end < n and source[end] == "'"
+                ):
+                    return None
+                i = end
+                continue
+            if i + 1 < n and _is_rust_id_start(source[i + 1]):
+                end = _consume_rust_ident(source, i + 2)
+                if end < n and source[end] in ("'", "#"):
+                    return None
+                i = end
+                continue
+            return None
+        if ch.isascii() and ch.isdigit():
+            end = _rust_number_end(source, i)
+            if end is None:
+                return None
+            i = end
+            continue
+        if ch == "#" and nxt in ('"', "#"):
+            return None
+        if ch in _RUST_PUNCT:
+            i += 1
+            continue
+        return None
+    return None
 
 
-def _close_rust_alt_view(
-    raw: str,
-    raw_closers: tuple[str, ...],
-) -> tuple[str, str, str, bool]:
-    """Lex ``raw`` directly, or with a synthetic trailing closer when EOF is unclosed."""
+def _close_rust_alt_view(raw: str) -> tuple[str, str, str, bool]:
+    """Lex ``raw`` directly, or with an exact scanner-derived EOF closer when unclosed."""
     code, ok = _scan_rust(
         raw,
         blank_strings=True,
@@ -1419,8 +1569,9 @@ def _close_rust_alt_view(
             allow_shebang=False,
         )
         return raw, code, lit, True
-    for closer in ('"', "*/", "*/ */", "*/ */ */", *raw_closers):
-        closed = f"{raw}\n{closer}"
+    closer = _rust_eof_closer(raw)
+    if closer is not None:
+        closed = f"{raw}{closer}"
         c_code, c_ok = _scan_rust(
             closed,
             blank_strings=True,
@@ -1679,7 +1830,6 @@ def _scan_redteam_signals(
         for idx, (tag, _line) in enumerate(ops_slice):
             if tag in ("-", "+"):
                 slice_last_edit = idx + 1
-        raw_closers = _rust_raw_closers("\n".join(line for _, line in ops_slice))
 
         for prefix in _rust_alt_parity_prefixes(
             ops_slice,
@@ -1694,9 +1844,7 @@ def _scan_redteam_signals(
                 edit_offset = 0
 
             alt_b_raw = "\n".join(line for tag, line in alt_ops if tag != "+")
-            _sub_b_raw, sub_b_code, sub_b_lit, sub_b_ok = _close_rust_alt_view(
-                alt_b_raw, raw_closers
-            )
+            _sub_b_raw, sub_b_code, sub_b_lit, sub_b_ok = _close_rust_alt_view(alt_b_raw)
             if sub_b_ok:
                 sub_k = len(alt_ops)
                 sub_ops = alt_ops
@@ -1723,9 +1871,7 @@ def _scan_redteam_signals(
                 covered_edits = True
 
             sub_a_raw = "\n".join(line for tag, line in sub_ops if tag != "-")
-            _sub_a_closed, sub_a_code, sub_a_lit, sub_a_ok = _close_rust_alt_view(
-                sub_a_raw, raw_closers
-            )
+            _sub_a_closed, sub_a_code, sub_a_lit, sub_a_ok = _close_rust_alt_view(sub_a_raw)
 
             before_count = len(findings)
             if sub_a_ok:

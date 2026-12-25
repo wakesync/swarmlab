@@ -2469,3 +2469,107 @@ def test_r5_universal_alternate_entry_rust_and_python(tmp_path: Path) -> None:
     assert v_raw is AuditVerdict.CLEAN
     assert not f_raw
     assert not i_raw
+
+
+def test_r6_rust_scanner_derived_eof_closer_and_limitations(tmp_path: Path) -> None:
+    """R6 regressions: arbitrary nested Rust comment depth + odd-backslash EOF + limitation text."""
+    spec = _problem("custom-verifier", allowed_paths=("src/**",))
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str], set[str], tuple[str, ...]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        rec_audit = rep.promoted_or_passing[0]
+        return (
+            rep.verdict,
+            {f.code for f in rec_audit.flagged_findings},
+            {f.code for f in rec_audit.incomplete_findings},
+            rep.limitations,
+        )
+
+    # Astra R5 P2: 4-deep nested block comment opened on edited line.
+    v_d4, f_d4, i_d4, lims = run_diff(
+        "r6_nested_comment_depth4",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(ok: bool) {\n"
+            "     ensure!(\n"
+            "-        ok); /* outer /* second /* third /* fourth\n"
+            "+        true); /* outer /* second /* third /* fourth\n"
+            " more\n"
+        ),
+    )
+    assert v_d4 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_d4
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_d4
+    assert any(
+        'spoofed unchanged `r#"` enclosure' in note and "false CLEAN" in note for note in lims
+    )
+
+    # 6-deep nested block comment (including trailing slash on EOF line).
+    v_d6, f_d6, i_d6, _ = run_diff(
+        "r6_nested_comment_depth6",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(ok: bool) {\n"
+            "     ensure!(\n"
+            "-        ok); /* l1 /* l2 /* l3 /* l4 /* l5 /* l6\n"
+            "+        true); /* l1 /* l2 /* l3 /* l4 /* l5 /* l6\n"
+            " more /\n"
+        ),
+    )
+    assert v_d6 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_d6
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_d6
+
+    # Unclosed cooked string ending with trailing odd backslash at EOF.
+    v_bs, f_bs, i_bs, _ = run_diff(
+        "r6_unclosed_string_trailing_backslash",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(ok: bool) {\n"
+            "     ensure!(\n"
+            '-        ok); let m = "start \\\n'
+            '+        true); let m = "start \\\n'
+            " more \\\n"
+        ),
+    )
+    assert v_bs is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_bs
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_bs
+
+    # Unclosed 5-hash raw string opened on edited line.
+    v_raw5, f_raw5, i_raw5, _ = run_diff(
+        "r6_unclosed_raw_string_5hashes",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(ok: bool) {\n"
+            "     ensure!(\n"
+            '-        ok); let m = r#####"start\n'
+            '+        true); let m = r#####"start\n'
+            " more\n"
+        ),
+    )
+    assert v_raw5 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_raw5
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_raw5
