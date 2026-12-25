@@ -67,6 +67,11 @@ def problem(
     )
 
 
+def with_verifier(**changes: object) -> ProblemSpec:
+    spec = problem()
+    return spec.model_copy(update={"verifier": spec.verifier.model_copy(update=changes)})
+
+
 def attempt(
     arm: str, episode: int, patch: str, parent: str | None = None, base: str = BASE
 ) -> Attempt:
@@ -523,17 +528,25 @@ def test_work_on_another_base_is_unaccepted(tmp_path: Path) -> None:
         (problem(command=("bench", "--easy")), "verifier.command"),
         (problem(base="b" * 40), "base_sha"),
         (problem().model_copy(update={"repo_url": "https://example.invalid/fork"}), "repo_url"),
+        (with_verifier(parse_mode="exit_code"), "verifier.parse_mode"),
+        (with_verifier(timeout_seconds=301), "verifier.timeout_seconds"),
+        (with_verifier(metric_key="other"), "verifier.metric_key"),
+        (problem().model_copy(update={"allowed_paths": (HOME,)}), "allowed_paths"),
+        (problem().model_copy(update={"frozen_paths": (HOME,)}), "frozen_paths"),
     ],
 )
 def test_arms_must_share_one_problem(tmp_path: Path, spec: ProblemSpec, field: str) -> None:
     folder = experiment(tmp_path)
     rewrite_swarm(folder, spec=spec)
     summary = refused(folder)
+    assert (summary.verdict, summary.exit_code) == ("DISCREPANCY", 1)
     # The arm is sound on its own. Only the comparison with the others fails.
     assert summary.arms[p.SWARM].provenance.verified
-    assert [(d.arm, d.field) for d in summary.discrepancies] == [
-        (p.SWARM, f"{field} differs between arms")
-    ]
+    # The field is named, but neither value is published.
+    assert summary.discrepancies == (
+        p.Discrepancy("ledger", p.SWARM, f"{field} differs between arms", None, None),
+    )
+    assert HOME not in repr(summary)
 
 
 @pytest.mark.parametrize(

@@ -1011,7 +1011,7 @@ def _check_lineage(name: str, legs: Sequence[_Leg], ledger: Ledger | None, audit
 
 
 def _check_problems(ledgers: dict[str, Ledger], audit: _Audit) -> None:
-    """Every arm must have worked on the same code with the same verifier."""
+    """Every arm must have had the same code, the same path rules and the same verifier."""
     first: Object | None = None
     for name, ledger in ledgers.items():
         problem = ledger.problems.get(audit.config.problem_id)
@@ -1020,10 +1020,12 @@ def _check_problems(ledgers: dict[str, Ledger], audit: _Audit) -> None:
         identity: Object = {
             "repo_url": problem.repo_url,
             "base_sha": problem.base_sha,
-            "verifier.command": problem.verifier.command,
-            "verifier.metric_key": problem.verifier.metric_key,
-            "verifier.direction": problem.verifier.direction,
+            "allowed_paths": problem.allowed_paths,
+            "frozen_paths": problem.frozen_paths,
         }
+        # Taken from the model, so a field added to the verifier is compared too.
+        for key, value in problem.verifier.model_dump().items():
+            identity[f"verifier.{key}"] = value
         first = first or identity
         for key, value in identity.items():
             if value != first[key]:
