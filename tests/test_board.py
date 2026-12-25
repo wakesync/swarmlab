@@ -562,6 +562,7 @@ def test_cross_run_reads_earlier_cohort_posts_only_when_enabled(
         assert board.read_notes(episode) == ()
         assert board.read_notes_since(episode) == ()
         assert board.store.read_posts(episode.token) == ()
+        board.close_episode(episode)
     finally:
         board.close()
 
@@ -683,6 +684,7 @@ def test_cross_run_tampering_in_one_cohort_leaves_others_readable(
         episode = _episode(board)
         assert board.read_notes(episode) == kept
         assert board.read_notes_since(episode) == kept
+        board.close_episode(episode)
     finally:
         board.close()
     board = _fleet(path, "run-beta-new", key, cohort="beta", cross_run=True)
@@ -764,7 +766,7 @@ def test_cross_run_pages_are_bounded_ordered_and_leave_live_slots_valid(tmp_path
         episode = _episode(live)
         posts: list[BoardPost] = []
         # A second run's BoardStore opens and posts while the first run's slot is live.
-        # (Opening another CoordinatorStateStore still retires every lease in the database.)
+        # (Opening an unscoped CoordinatorStateStore still retires every lease in the database.)
         with BoardStore(path, run_id="run-peer", keypair=key) as peer:
             for index in range(6):
                 posts.append(live.store.post_message(episode.token, f"live {index}"))
@@ -848,3 +850,133 @@ def test_cross_run_reads_existing_database_without_migration(tmp_path: Path) -> 
         assert columns(conn) == before
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("scope", "cross_run"),
+    [("isolated", False), ("shared", False), ("shared", True)],
+)
+def test_concurrent_peer_fleet_boards_isolate_active_leases(
+    tmp_path: Path, scope: BoardScope, cross_run: bool
+) -> None:
+    path, key = tmp_path / "shared-peers.db", generate_keypair()
+    board_a = _fleet(path, "run-a", key, scope=scope, cross_run=cross_run)
+    board_b: FleetBoard | None = None
+    try:
+        ep_a = _episode(board_a, slot=0)
+        first_a = board_a.store.post_message(ep_a.token, "run-a before peer")
+
+        board_b = _fleet(path, "run-b", key, scope=scope, cross_run=cross_run)
+        ep_b = _episode(board_b, slot=1)
+
+        # Opening run-b must not retire run-a's active slot lease.
+        assert board_a.store.resolve_slot(ep_a.token) is not None
+        assert board_b.store.resolve_slot(ep_b.token) is not None
+
+        second_a = board_a.store.post_message(ep_a.token, "run-a after peer")
+        first_b = board_b.store.post_message(ep_b.token, "run-b concurrent")
+
+        assert board_a.store.read_posts(ep_a.token) == (first_a, second_a)
+        assert board_b.store.read_posts(ep_b.token) == (first_b,)
+        if cross_run:
+            assert board_a.read_notes(ep_a) == (first_a, second_a, first_b)
+            assert board_b.read_notes(ep_b) == (first_a, second_a, first_b)
+        else:
+            assert board_a.read_notes(ep_a) == (first_a, second_a)
+            assert board_b.read_notes(ep_b) == (first_b,)
+    finally:
+        if board_b is not None:
+            board_b.close()
+        board_a.close()
+
+
+def test_same_run_restart_fences_only_matching_run_leases(tmp_path: Path) -> None:
+    path, key = tmp_path / "restart-isolation.db", generate_keypair()
+    board_a = _fleet(path, "run-a", key, scope="shared", cross_run=True)
+    board_b = _fleet(path, "run-b", key, scope="shared", cross_run=True)
+    restarted_a: FleetBoard | None = None
+    try:
+        ep_a = _episode(board_a, slot=0)
+        ep_b = _episode(board_b, slot=1)
+        post_a = board_a.store.post_message(ep_a.token, "run-a gen1")
+        post_b1 = board_b.store.post_message(ep_b.token, "run-b gen1")
+
+        # Re-opening run-a retires run-a's prior active lease without touching run-b.
+        restarted_a = _fleet(path, "run-a", key, scope="shared", cross_run=True)
+        assert board_a.store.resolve_slot(ep_a.token) is None
+        with pytest.raises(BoardAuthError):
+            board_a.store.post_message(ep_a.token, "stale run-a write")
+        with pytest.raises(BoardAuthError):
+            board_a.store.read_posts(ep_a.token)
+
+        assert board_b.store.resolve_slot(ep_b.token) is not None
+        post_b2 = board_b.store.post_message(ep_b.token, "run-b after run-a restart")
+        assert board_b.read_notes(ep_b) == (post_a, post_b1, post_b2)
+
+        # Direct run-scoped CoordinatorStateStore also fences only its own run and stays isolated.
+        ep_a2 = restarted_a.open_episode(
+            lease_id="run-a-gen2",
+            agent_id="run-a-gen2",
+            vm_id="run-a-gen2",
+            node_id="node",
+            slot_index=0,
+        )
+        assert restarted_a.store.resolve_slot(ep_a2.token) is not None
+        with CoordinatorStateStore(path, run_id="run-a") as scoped_a:
+            assert scoped_a.run_id == "run-a"
+            assert scoped_a.active_leases("run-a") == ()
+            assert restarted_a.store.resolve_slot(ep_a2.token) is None
+            assert not scoped_a.release_lease(ep_b.lease_id)
+            with pytest.raises(ValueError, match="scoped to run_id"):
+                scoped_a.active_leases("run-b")
+            with pytest.raises(ValueError, match="scoped to run_id"):
+                scoped_a.register_placements([_shard("run-b", "node", "alpha", 0, 2)])
+            with pytest.raises(ValueError, match="scoped to run_id"):
+                _lease(scoped_a, "run-b", "foreign", "a", "vm", "alpha", "node", 2)
+            with pytest.raises(ValueError, match="scoped to run_id"):
+                scoped_a.record_shard_spend("run-b", "node", "alpha", 1.0)
+            with pytest.raises(ValueError, match="scoped to run_id"):
+                scoped_a.get_shard_budget("run-b", "node", "alpha")
+
+        assert board_b.store.resolve_slot(ep_b.token) is not None
+        post_b3 = board_b.store.post_message(ep_b.token, "run-b still active")
+        assert board_b.store.read_posts(ep_b.token) == (post_b1, post_b2, post_b3)
+    finally:
+        if restarted_a is not None:
+            restarted_a.close()
+        board_b.close()
+        board_a.close()
+
+
+def test_unscoped_coordinator_store_retires_active_leases_across_runs(tmp_path: Path) -> None:
+    path, key = tmp_path / "unscoped-retire.db", generate_keypair()
+    board_a = _fleet(path, "run-a", key, scope="shared")
+    board_b = _fleet(path, "run-b", key, scope="shared")
+    try:
+        ep_a = _episode(board_a, slot=0)
+        ep_b = _episode(board_b, slot=1)
+        assert board_a.store.resolve_slot(ep_a.token) is not None
+        assert board_b.store.resolve_slot(ep_b.token) is not None
+
+        with CoordinatorStateStore(path) as unscoped:
+            assert unscoped.run_id is None
+            assert unscoped.active_leases("run-a") == ()
+            assert unscoped.active_leases("run-b") == ()
+
+        for board, ep in ((board_a, ep_a), (board_b, ep_b)):
+            assert board.store.resolve_slot(ep.token) is None
+            with pytest.raises(BoardAuthError):
+                board.store.post_message(ep.token, "denied after unscoped open")
+            with pytest.raises(BoardAuthError):
+                board.store.read_posts(ep.token)
+    finally:
+        board_b.close()
+        board_a.close()
+
+
+@pytest.mark.parametrize("bad_run_id", ["", "   ", " run-a", "run-a ", "a" * 65, "\ud800"])
+def test_coordinator_store_rejects_invalid_run_id(tmp_path: Path, bad_run_id: str) -> None:
+    db_path = tmp_path / "invalid-run-id.db"
+    with pytest.raises(ValueError, match="run_id"):
+        CoordinatorStateStore(db_path, run_id=bad_run_id)
+    assert not db_path.exists()
