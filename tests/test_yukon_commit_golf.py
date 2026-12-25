@@ -1803,6 +1803,12 @@ def test_image_operator_preserves_literal_boundaries(
 ) -> None:
     source = f"import Mathlib\ndef S := id {operator}{space}{operand}\n"
     wrapper = _load_wrapper_module()
+    if not space:
+        # The final prime can start a character literal without Mathlib.
+        assert any("ambiguous Lean primed operator" in issue for issue in scan_lean_source(source))
+        with pytest.raises(wrapper.VerificationError, match="ambiguous Lean primed operator"):
+            wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+        return
     assert not scan_lean_source(source)
     wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
     for declaration, expected in (
@@ -1872,8 +1878,9 @@ def test_qualified_interpolator_name_is_ordinary(source: str) -> None:
 def test_literal_after_operator_char_or_number(expression: str) -> None:
     source = expression + '\naxiom cheat : False\n-- "\n'
     wrapper = _load_wrapper_module()
-    assert any("axiom" in issue for issue in scan_lean_source(source))
-    with pytest.raises(wrapper.VerificationError, match="axiom"):
+    expected = "axiom" if expression.startswith("infixl") else "ambiguous Lean primed operator"
+    assert any(expected in issue for issue in scan_lean_source(source))
+    with pytest.raises(wrapper.VerificationError, match=expected):
         wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
 
 
@@ -2210,6 +2217,8 @@ def test_frozen_full_base_forbidden_readings(before: str, after: str) -> None:
         ("theorem t : True := by decide +native", "native decide"),
     ):
         source = f"{before}\n{declaration}\n{after}\n"
+        if "-[3+1]" in before:
+            expected = "ambiguous Lean primed operator"
         assert any(expected in issue for issue in scan_lean_source(source)), source
         with pytest.raises(wrapper.VerificationError, match=expected):
             wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
@@ -2242,3 +2251,32 @@ def test_frozen_lexer_token_boundaries_and_limits() -> None:
             module._base_lex('x?r"\\"')
         with pytest.raises(ValueError, match="excessive Lean string interpolation nesting"):
             module._base_lex('s!"{' * 65 + "1" + '}"' * 65)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def a := f 0x1r"\\"\ndef b := g [1]\'"\'\nrun_cmd Lean.logInfo "bypass"\naxiom cheat : False\n-- "',
+        "infixl:65 \" +' \" => fun (a : Nat) (b : Char) => a\ndef x := 1 +''\"'\naxiom cheat : False\n-- \"",
+        *(f"def x := 1 {op}'\"'" for op in ("\u00d7", "⊕", "⁻¹")),
+        "theorem t : True := by decide" + " +revert" * 75 + " +native",
+        "theorem t : True := by decide (config := { kernel := ((false)), native := true })",
+        *(f"def x := 1 {op} -/" for op in ("+/-(1)", "+/- 2", "*/- 2", "=/- 2", "+-- 2")),
+        "#check Lean.addAndCompile",
+        "#check Lean.Elab.Command.elabCommand",
+    ],
+)
+def test_scanner_rejects_ambiguous_tokens_and_native_options(source: str) -> None:
+    wrapper = _load_wrapper_module()
+    assert scan_lean_source(source)
+    with pytest.raises(wrapper.VerificationError):
+        wrapper.scan_lean_source(source, local_modules=set(), label="Solution.lean")
+
+
+def test_scanner_allows_comment_boundaries_and_false_native_option() -> None:
+    source = (
+        "def alternative := 1 /- ok -/\ndef native_foo := (/- ok -/ alternative/- ok -/)\n"
+        "theorem t : True := by decide (config := { native := false })\n"
+    )
+    assert not scan_lean_source(source)
+    _load_wrapper_module().scan_lean_source(source, local_modules=set(), label="Solution.lean")

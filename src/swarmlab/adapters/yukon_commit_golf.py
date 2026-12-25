@@ -159,7 +159,7 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 )
 
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-PINNED_WRAPPER_SHA256 = "4c4618d37f40d4b0d90989a90d3a65fe31307ea5f1e1d8b767a7bbf122a7ad96"
+PINNED_WRAPPER_SHA256 = "1954709b0dbd8dbbfd21f09276df902a8c082b4c5b8fe96d08d5aa01d4616f10"
 PINNED_README_SHA256 = "9f1d7557d418bb71150cc0f807e1eecdfd340234336e5dc99f8a23d9221cd61b"
 PINNED_ROOTFS_BAKE_SHA256 = "d9d77e3292baba1374655e2a8e0a6550b977560f155f227c8cf7e24fde15ebc8"
 
@@ -244,12 +244,8 @@ _BANNED_SET_OPTION_RE = re.compile(
     r"(?:debug\.skipKernelTC|skipKernelTC|debug\.byAsSorry|byAsSorry|trustCompiler)"
     r"(?![A-Za-z0-9_'])"
 )
-_BANNED_DECIDE_NATIVE_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])decide(?:"
-    r"(?:\s+[+-][A-Za-z_][A-Za-z0-9_']*)*\s+\+native(?![A-Za-z0-9_'])"
-    r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
-    r")"
-)
+# Check the option itself, independent of nesting and speculative join windows.
+_BANNED_DECIDE_NATIVE_RE = re.compile(r"\+native\b|\bnative\s*:=(?!\s*false(?![\w'!?]))")
 _BANNED_INITIALIZE_DECL_RE = re.compile(
     # Avoid repeatedly rescanning multiline whitespace, attributes and
     # modifiers from each line start. Keep qualified field names legal.
@@ -266,7 +262,7 @@ _BANNED_LEAN_WORDS = (
     r"trustCompiler|skipKernelTC|byAsSorry|"
     r"ofReduceBool|reduceBool|ofReduceNat|reduceNat|"
     r"unsafeCast|csimp|"
-    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|dbg_trace"
+    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|addAndCompile|elabCommand|dbg_trace"
 )
 _BANNED_LEAN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_'])(?:" + _BANNED_LEAN_WORDS + r")(?![A-Za-z0-9_'])"
@@ -1050,6 +1046,17 @@ def _lex_lean_core(
                 pos += 1
                 continue
 
+            # A custom operator may consume the first character of a comment.
+            if (
+                pos
+                and source.startswith(("/-", "--"), pos)
+                and not source[pos - 1].isspace()
+                and not source[pos - 1].isalnum()
+                and source[pos - 1] not in "_'\"«»()[]{};,"
+                and not source.startswith("-/", pos - 2)
+            ):
+                raise _FatalLexError("ambiguous Lean operator before comment")
+
             # Nested block comment /- ... -/
             if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
                 cstart = pos
@@ -1096,7 +1103,9 @@ def _lex_lean_core(
             ):
                 raise _FatalLexError("ambiguous Lean operator before comment")
             # Without Mathlib the prime may instead start a character literal.
-            if token == "\u2218'" and _LEAN_CHAR_LIT_RE.match(source, match.end() - 1):
+            if token in ("''", "⁻¹'", "]'", "\u00d7'", "⊕'", "∘'") and _LEAN_CHAR_LIT_RE.match(
+                source, match.end() - 1
+            ):
                 raise _FatalLexError("ambiguous Lean primed operator")
             unqualified = not pos or source[pos - 1] != "."
             # Do not choose between an identifier and panic! plus a raw

@@ -130,7 +130,7 @@ _BANNED_LEAN_WORDS = (
     r"trustCompiler|skipKernelTC|byAsSorry|"
     r"ofReduceBool|reduceBool|ofReduceNat|reduceNat|"
     r"unsafeCast|csimp|"
-    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|dbg_trace"
+    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|addAndCompile|elabCommand|dbg_trace"
 )
 BANNED_LEAN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_'])(?:" + _BANNED_LEAN_WORDS + r")(?![A-Za-z0-9_'])"
@@ -149,12 +149,8 @@ BANNED_SET_OPTION_RE = re.compile(
     r"(?:debug\.skipKernelTC|skipKernelTC|debug\.byAsSorry|byAsSorry|trustCompiler)"
     r"(?![A-Za-z0-9_'])"
 )
-BANNED_DECIDE_NATIVE_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])decide(?:"
-    r"(?:\s+[+-][A-Za-z_][A-Za-z0-9_']*)*\s+\+native(?![A-Za-z0-9_'])"
-    r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
-    r")"
-)
+# Check the option itself, independent of nesting and speculative join windows.
+BANNED_DECIDE_NATIVE_RE = re.compile(r"\+native\b|\bnative\s*:=(?!\s*false(?![\w'!?]))")
 BANNED_INITIALIZE_DECL_RE = re.compile(
     # Avoid repeatedly rescanning multiline whitespace, attributes and
     # modifiers from each line start. Keep qualified field names legal.
@@ -741,6 +737,17 @@ def _lex_lean_core(
                 pos += 1
                 continue
 
+            # A custom operator may consume the first character of a comment.
+            if (
+                pos
+                and source.startswith(("/-", "--"), pos)
+                and not source[pos - 1].isspace()
+                and not source[pos - 1].isalnum()
+                and source[pos - 1] not in "_'\"«»()[]{};,"
+                and not source.startswith("-/", pos - 2)
+            ):
+                raise _FatalLexError("ambiguous Lean operator before comment")
+
             # Nested block comment /- ... -/
             if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
                 cstart = pos
@@ -787,7 +794,9 @@ def _lex_lean_core(
             ):
                 raise _FatalLexError("ambiguous Lean operator before comment")
             # Without Mathlib the prime may instead start a character literal.
-            if token == "\u2218'" and _LEAN_CHAR_LIT_RE.match(source, match.end() - 1):
+            if token in ("''", "⁻¹'", "]'", "\u00d7'", "⊕'", "∘'") and _LEAN_CHAR_LIT_RE.match(
+                source, match.end() - 1
+            ):
                 raise _FatalLexError("ambiguous Lean primed operator")
             unqualified = not pos or source[pos - 1] != "."
             # Do not choose between an identifier and panic! plus a raw
