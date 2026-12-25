@@ -4765,6 +4765,62 @@ def test_unknown_parents_ignores_ownerless_row_naming_itself(
     assert report.unknown_parents == 0
 
 
+@pytest.mark.parametrize("where", ["append", "index"])
+@pytest.mark.parametrize("field", ["root_attempt_id", "lineage_attempt_ids"])
+@pytest.mark.parametrize("hashed", ["leaf_privA", "leaf_[REDACTED]"])
+@pytest.mark.parametrize(
+    ("parents", "attempts", "unknown"),
+    [
+        (["leaf_privB"], [], 1),
+        ([" leaf_privB "], [], 1),
+        (["leaf_privB", "leaf_[REDACTED]"], [], 1),
+        # Either spelling of the owner is the owner itself.
+        (["leaf_privA"], [], 0),
+        (["leaf_[REDACTED]"], [], 0),
+        (["leaf_privA", "leaf_[REDACTED]"], [], 0),
+        # The ancestor has a ledger row.
+        (["leaf_privB"], ["leaf_privB"], 0),
+    ],
+)
+def test_unknown_parents_keeps_ancestor_that_shares_owner_mask(
+    tmp_path: Path,
+    where: str,
+    field: str,
+    hashed: str,
+    parents: list[str],
+    attempts: list[str],
+    unknown: int,
+) -> None:
+    run, prior, out = tmp_path / "run", tmp_path / "prior", tmp_path / "out"
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("privA", "privB"))
+    _make_problem(run)
+    for aid in attempts:
+        _make_attempt(run, attempt_id=aid)
+    # Only the receipt remains, so the owner is not a known attempt.
+    _make_receipt(run, attempt_id="leaf_privA", receipt_id="leafproof")
+    row = {
+        "record_id": compute_record_id(hashed, "leafproof"),
+        "receipt_id": "leafproof",
+        field: parents,
+    }
+    line = json.dumps(row, sort_keys=True) + "\n"
+    prior.write_text(line)
+    target, report_path = prior if where == "append" else out, tmp_path / "report"
+    report = harvest_to_jsonl(
+        [run],
+        target,
+        cfg,
+        append_dedup=where == "append",
+        existing_index=prior if where == "index" else None,
+        report_json=report_path,
+    )
+    assert report.unknown_parents == unknown
+    assert report.quarantined == report.quarantined_descendants == 0
+    assert "priv" not in report_path.read_text()
+    # The count changes no row and adds no loss flag.
+    assert target.read_text() == (line if where == "append" else "")
+
+
 def test_evidence_ownerless_row_names_raw_id_of_masked_parent(tmp_path: Path) -> None:
     run, child, out = tmp_path / "run", tmp_path / "child", tmp_path / "out"
     cfg = HarvestConfig(min_replicates=1)

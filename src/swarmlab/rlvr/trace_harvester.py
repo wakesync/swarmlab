@@ -500,6 +500,15 @@ _ANCESTRY_FIELDS = (
 )
 
 
+def _ancestry_ids(ancestry: Mapping[str, object]) -> set[str]:
+    return {
+        item.strip()
+        for value in ancestry.values()
+        for item in _as_list(value) or [value]
+        if isinstance(item, str) and item.strip()
+    }
+
+
 @dataclass
 class _Evidence:
     """Raw claims, never exported. Track turns even if no tool step survives."""
@@ -619,6 +628,8 @@ class _Quarantine:
         self.indexed: dict[_Node, list[Counter[bytes]]] = {}
         self.divergent_records: set[str] = set()
         self.incomplete_ancestors: set[str] = set()
+        # Exported IDs that hide an owner and a different ancestor. Counting only.
+        self.masked_ancestors: set[str] = set()
         self.projections: dict[str, list[Mapping[str, object]]] = {}
         self.attempt_metadata: dict[str, list[Mapping[str, object]]] = {}
         # Prior rows without attempt_id:
@@ -687,8 +698,17 @@ class _Quarantine:
         return exact or owners
 
     def adopt_unowned(self) -> None:
+        aliases = self.lineage.aliases
         for rid, witness, dropped, incomplete, ancestry, source in self.unowned:
-            for aid in self.record_owners(rid):
+            owners = self.record_owners(rid)
+            # Lineage edges use exported IDs, so two raw IDs with one mask look
+            # like a self edge. An ID that may be the owner proves no ancestor,
+            # and neither does a masked spelling, which has no alias.
+            others = {aliases.get(raw) for raw in _ancestry_ids(ancestry) - owners}
+            self.masked_ancestors.update(
+                safe for aid in owners if (safe := aliases.get(aid)) and safe in others
+            )
+            for aid in owners:
                 # The ledger that names the owner may not repeat its ancestors.
                 self.lineage.observe({**ancestry, "attempt_id": aid}, source=source)
                 self.projections.setdefault(aid, []).append(witness)
@@ -860,13 +880,7 @@ class _Quarantine:
         # An owner or seed may exist only in a previous output/index. Its ID
         # there can be the raw or exported spelling. Count the raw owner once.
         # A row without attempt_id can be the only one that names an ancestor.
-        named = {
-            item.strip()
-            for *_, ancestry, _ in self.unowned
-            for value in ancestry.values()
-            for item in _as_list(value) or [value]
-            if isinstance(item, str) and item.strip()
-        }
+        named = {aid for *_, ancestry, _ in self.unowned for aid in _ancestry_ids(ancestry)}
         for aid in (
             self.attempts
             | self.lineage.children.keys()
@@ -3704,13 +3718,14 @@ def _finish_harvest(
     quarantine.resolve_evidence(extras)
     # Count only now: a prior row without attempt_id adds its ancestors once its
     # owner is recovered. If it names that owner in the other spelling, the edge
-    # joins the owner to itself and is not an ancestor.
+    # joins the owner to itself and is not an ancestor. A different ancestor
+    # with the same mask is recorded separately.
     counters.unknown_parents = len(
         {
             redact_secrets(aid, extras)
             for aid, children in quarantine.lineage.children.items()
             if children - {aid}
-        }
+        }.union(quarantine.masked_ancestors)
         - known
     )
     quarantine.resolve_ancestors(traces)
