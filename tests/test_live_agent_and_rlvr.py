@@ -5032,8 +5032,8 @@ def test_reasoning_recorded_not_replayed(
 
 
 _OPEN_ROUTE = {
-    "served_model": "oss/model",
-    "provider_model": "vendor/model:free",
+    "served_model": "qwen/qwen3-coder",
+    "provider_model": "qwen/qwen3-coder:free",
     "rights_class": "open_weight_oss",
 }
 _QUARANTINED = {"rights_class": "closed_frontier_quarantined"}

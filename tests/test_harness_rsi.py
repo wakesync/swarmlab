@@ -992,7 +992,7 @@ def test_fleet_cli_policy_defaults_and_overrides(
 
     config, payload = load("--harness-policy", str(path))
     assert config.harness_policy == policy
-    assert (config.limits.max_turns, config.limits.tool_output_bytes) == (9, 64_000)
+    assert (config.limits.max_turns, config.limits.tool_output_bytes) == (9, 65_536)
     assert (payload["max_tokens"], payload["temperature"]) == (2048, 0.7)
 
     flags = ("--max-turns", "24", "--max-tokens", "4096", "--tool-output-bytes", "8000")

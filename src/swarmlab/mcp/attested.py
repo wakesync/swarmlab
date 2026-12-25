@@ -16,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from swarmlab.cluster.ed25519 import Ed25519KeyPair
+from swarmlab.contracts.ed25519 import Ed25519KeyPair
 from swarmlab.mcp.models import McpError
 from swarmlab.mcp.receipts import content_id, signature_ok, signing_bytes
 from swarmlab.mcp.store import McpStore

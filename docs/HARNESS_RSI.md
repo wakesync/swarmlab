@@ -116,21 +116,39 @@ policy file too.
 python3 -m swarmlab.cluster.fleet_runner --harness-policy .runs/rsi-live/policy.json ...
 ```
 
-The fleet reads the file once at startup. The live agent uses only some levers:
+The fleet reads the file once at startup. Every `HarnessPolicy` lever is wired into the live
+fleet:
 
 | Lever | RSI runner | Live fleet |
 | --- | --- | --- |
 | `system_strategy`, `planning_mode`, `self_critique_before_submit` | yes | yes |
 | `reasoning_effort`, `temperature`, `max_tokens`, `max_turns` | yes | yes |
 | `tool_output_bytes` | caps feedback | caps tool output, at most 64000, `v2` profile only |
-| `feedback_style`, `continue_after_pass`, `refinement_turns` | yes | no |
-| `retry_temperature_bump`, `stall_patience`, model escalation | yes | no |
-| `turn0_brief_enabled`, `turn0_max_chars` | yes | no |
+| `turn0_brief_enabled`, `turn0_max_chars` | yes | yes (`--turn0-brief` / `--no-turn0-brief`, `--turn0-max-chars` override) |
+| `feedback_style` | yes | yes (shapes `bash`, `bench`, failed edit, and bounced `finish` observations; never alters board reads) |
+| `continue_after_pass`, `refinement_turns` | yes | yes (bounded post-pass refinement on valid `finish` calls within turn and USD caps) |
+| `retry_temperature_bump`, `stall_patience` | yes | yes (bounded per-turn temperature bump up to 1.2 on failed/stalled turns and stall-patience pivot nudges) |
+| `escalate_model_on_stall`, `escalation_turn` | yes | yes (via `--escalation-model` with fail-closed pricing, capability, and data-rights-lane checks; preserves default model when unset or disabled) |
 
-Explicit `--max-turns`, `--max-tokens` and `--tool-output-bytes` flags override the policy.
-`max_turns` is tuned on short tasks, so pass `--max-turns` for longer fleet problems. Without
-`--harness-policy`, prompts, payloads and defaults are unchanged.
+Explicit `--max-turns`, `--max-tokens`, `--tool-output-bytes`, `--turn0-brief` /
+`--no-turn0-brief`, and `--turn0-max-chars` flags override the policy. `max_turns` is tuned on
+short tasks, so pass `--max-turns` for longer fleet problems. Without `--harness-policy` (and
+without explicit Turn-0 CLI flags), prompts, payloads, submit/stop logic, and defaults are
+unchanged.
 
-`reasoning_effort: "none"` omits the field, so the route applies its own default, which may
-include reasoning. A route may also ignore `temperature`. On such a route these levers have no
-effect, and the gate should not promote a change to them alone.
+Live-fleet edge caveats:
+
+- `reasoning_effort: "none"` omits the field, so the route applies its own default, which may
+  include reasoning.
+- Upstream pool or reasoning routes may strip or ignore `temperature` (including per-turn
+  `retry_temperature_bump` values). On such routes these levers have no upstream effect, and the
+  gate should not promote a change to them alone.
+- In the RSI runner's single-file loop, hitting `stall_patience` ends the episode after any
+  escalation. In live multi-turn Firecracker rollouts, `stall_patience` triggers model escalation
+  (when enabled and configured), increments the retry temperature counter, and injects a
+  strategy-pivot nudge; hard early stops remain governed by `max_turns`, budget caps, and the
+  two-gate plateau referee (`--referee-enabled`).
+- Model escalation requires `--escalation-model` (or `escalation_llm`) in the same data-rights
+  lane as the primary model and cannot be combined with gateway slot-lease mode. If a runtime
+  escalated turn crosses out of an observed `open_weight_oss` lane, the episode aborts
+  fail-closed before executing any tool calls.

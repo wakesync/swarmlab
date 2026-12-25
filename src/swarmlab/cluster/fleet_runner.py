@@ -101,12 +101,14 @@ from swarmlab.cluster.witness_admission import (
 )
 from swarmlab.contracts import (
     Attempt,
+    CanonicalizationError,
     EvidenceLevel,
     LedgerStore,
     MetricDirection,
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
+    canonical_sha256,
     sha256_text,
 )
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
@@ -139,6 +141,8 @@ from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     MAX_TOOL_OUTPUT_BYTES,
+    MAX_TURN0_MAX_CHARS,
+    MIN_TURN0_MAX_CHARS,
     NICHE_ELIGIBLE_STATUSES,
     AgentLimits,
     BoardKindFilter,
@@ -170,6 +174,7 @@ from swarmlab.harness.live_agent import (
     is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
+    validate_escalation_rights_lane,
     validate_worker_token,
     verify_ledger_attempt,
     witness_rpc,
@@ -1295,8 +1300,11 @@ class FleetConfig:
     niche_exploration_c: float = 1.414
     niche_archive_path: Path | None = None
     harness_policy: HarnessPolicy | None = None
+    escalation_llm_factory: LLMFactory | None = None
 
     def __post_init__(self) -> None:
+        if self.gateway is not None and self.escalation_llm_factory is not None:
+            raise ValueError("escalation_llm_factory cannot be combined with gateway mode")
         if self.niche_axis not in _NICHE_AXIS_CHOICES:
             raise ValueError(
                 f"niche_axis must be one of {_NICHE_AXIS_CHOICES}, got {self.niche_axis!r}"
@@ -2257,6 +2265,7 @@ class FleetRunner:
             return
         status = self.status()
         status["best_scope"] = self._best_scope()
+        status["problem_digest"] = self._problem_digest()
         # Siblings share ``path``, so each generation also keeps its own snapshot.
         own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
         try:
@@ -2268,6 +2277,21 @@ class FleetRunner:
                 self._replace_status(path, status)
         except LedgerUnavailableError as exc:
             logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+
+    def _problem_digest(self) -> str | None:
+        """SHA-256 hex digest of the active problem spec(s), or None if unavailable."""
+        tasks = self._config.tasks
+        if not tasks:
+            return None
+        try:
+            payload: object = (
+                tasks[0].problem.model_dump(mode="json")
+                if len(tasks) == 1
+                else [task.problem.model_dump(mode="json") for task in tasks]
+            )
+            return canonical_sha256(payload)
+        except (AttributeError, CanonicalizationError, TypeError, ValueError):
+            return None
 
     def _best_scope(self) -> str:
         """Bests compare only under one ledger, policy and baseline. Run ids differ per process."""
@@ -2792,6 +2816,15 @@ class FleetRunner:
                         self._commit_niche_reservation(niche_reservation)
 
                 journal_dir = self._config.journal_dir
+                escalation_llm = (
+                    self._config.escalation_llm_factory(index)
+                    if (
+                        self._config.escalation_llm_factory is not None
+                        and self._config.harness_policy is not None
+                        and self._config.harness_policy.escalate_model_on_stall
+                    )
+                    else None
+                )
                 agent = LiveMicroVMAgent(
                     problem=problem,
                     llm=llm,
@@ -2835,6 +2868,7 @@ class FleetRunner:
                     niche_update=self._niche_update if self._config.niche_archive else None,
                     futility_stop=self._config.witness_futility_stop,
                     harness_policy=self._config.harness_policy,
+                    escalation_llm=escalation_llm,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -4290,8 +4324,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--harness-policy",
         type=Path,
         default=None,
-        help="HarnessPolicy JSON. Supplies prompt guidance, reasoning effort and temperature, "
-        "plus defaults for --max-turns, --max-tokens and --tool-output-bytes. Explicit flags win.",
+        help="HarnessPolicy JSON. Supplies prompt guidance, Turn-0 brief settings, feedback style, "
+        "post-pass refinement, stall/temperature retry controls, model escalation triggers, "
+        "reasoning effort and temperature, plus defaults for --max-turns, --max-tokens, "
+        "--tool-output-bytes, --turn0-brief and --turn0-max-chars. Explicit flags win.",
+    )
+    parser.add_argument(
+        "--escalation-model",
+        default=None,
+        help="Optional model id for HarnessPolicy.escalate_model_on_stall. Requires --price or "
+        "--free-model unless ending in :free, and must stay in the same data-rights lane as --model.",
+    )
+    parser.add_argument(
+        "--turn0-brief",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Turn-0 brief injection. Overrides --harness-policy when set.",
+    )
+    parser.add_argument(
+        "--turn0-max-chars",
+        type=int,
+        default=None,
+        help=(
+            f"Maximum characters for the Turn-0 brief ({MIN_TURN0_MAX_CHARS}..{MAX_TURN0_MAX_CHARS}). "
+            "Overrides --harness-policy when set."
+        ),
     )
     parser.add_argument("--max-tokens", type=int, default=None, help="Default: 4096.")
     parser.add_argument(
@@ -4925,6 +4982,52 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             temperature=policy.temperature if policy else None,
         )
 
+    raw_escalation_model = cast(str | None, getattr(args, "escalation_model", None))
+    escalation_llm_factory: LLMFactory | None = None
+    if raw_escalation_model is not None:
+        esc_model = raw_escalation_model.strip()
+        if not esc_model:
+            raise ValueError("--escalation-model must not be empty")
+        if esc_model not in prices and esc_model not in free and not esc_model.endswith(":free"):
+            raise ValueError(f"no verified --price ceiling for paid escalation model {esc_model!r}")
+        for primary_model in models:
+            validate_escalation_rights_lane(primary_model, esc_model)
+
+        def _escalation_llm_factory(index: int) -> ChatClient:
+            _ = index
+            return OpenAICompatibleLLMClient(
+                llm_url,
+                esc_model,
+                api_key_env=api_key_env,
+                pricing=prices.get(esc_model),
+                is_free_route=esc_model in free,
+                max_tokens=max_tokens,
+                max_tokens_field=max_tokens_field,
+                temperature=policy.temperature if policy else None,
+            )
+
+        escalation_llm_factory = _escalation_llm_factory
+
+    raw_turn0_brief = cast(bool | None, getattr(args, "turn0_brief", None))
+    raw_turn0_max_chars = cast(int | None, getattr(args, "turn0_max_chars", None))
+    if raw_turn0_max_chars is not None and (
+        type(raw_turn0_max_chars) is not int
+        or not MIN_TURN0_MAX_CHARS <= raw_turn0_max_chars <= MAX_TURN0_MAX_CHARS
+    ):
+        raise ValueError(
+            f"--turn0-max-chars must be an integer in {MIN_TURN0_MAX_CHARS}..{MAX_TURN0_MAX_CHARS}"
+        )
+    turn0_brief_enabled = (
+        raw_turn0_brief
+        if raw_turn0_brief is not None
+        else (policy.turn0_brief_enabled if policy is not None else None)
+    )
+    turn0_max_chars = (
+        raw_turn0_max_chars
+        if raw_turn0_max_chars is not None
+        else (policy.turn0_max_chars if policy is not None else None)
+    )
+
     token_env = str(args.worker_token_env)
     board, share_summary = _board_from_args(args)
     floor_name = cast(str | None, getattr(args, "evidence_floor", None))
@@ -4993,6 +5096,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             exec_timeout_s=int(args.exec_timeout_s),
             bench_timeout_s=args.bench_timeout_s,
             per_run_budget_usd=float(args.per_run_budget_usd),
+            turn0_brief_enabled=turn0_brief_enabled,
+            turn0_max_chars=turn0_max_chars,
         ),
         shape=VMShape(
             vcpus=int(args.vcpus), mem_mib=int(args.mem_mib), work_mib=int(args.work_mib)
@@ -5029,6 +5134,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         niche_exploration_c=float(getattr(args, "niche_exploration_c", 1.414)),
         niche_archive_path=getattr(args, "niche_archive_path", None),
         harness_policy=policy,
+        escalation_llm_factory=escalation_llm_factory,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,

@@ -57,7 +57,7 @@ def _capture_commands(
     return seen
 
 
-@pytest.mark.parametrize("total", [1, 2, 3, 4, 6])
+@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8])
 def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
     tests_dir = ROOT / "tests"
     expected = sorted(
@@ -78,13 +78,26 @@ def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
 
 def test_partition_is_deterministic_and_ignores_input_order() -> None:
     files = gate._discover_test_files()
-    assert gate._partition_tests(files, 6) == gate._partition_tests(files[::-1], 6)
+    assert gate._partition_tests(files, 8) == gate._partition_tests(files[::-1], 8)
 
 
-def test_six_shards_are_balanced_by_recorded_seconds() -> None:
+def test_unmeasured_files_spread_evenly_despite_skewed_known_costs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known = {f"tests/test_known_{i}.py": 100 for i in range(7)}
+    monkeypatch.setattr(gate, "TEST_SECONDS", known)
+    new = [f"tests/test_new_{i}.py" for i in range(16)]
+    files = [*known, *new]
+    shards = gate._partition_tests(files, 8)
+    assert shards == gate._partition_tests(files[::-1], 8)
+    assert sorted(name for shard in shards for name in shard) == sorted(files)
+    assert all(len(set(shard).intersection(new)) == 2 for shard in shards)
+
+
+def test_eight_shards_are_balanced_by_recorded_seconds() -> None:
     loads = [
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
-        for shard in gate._partition_tests(gate._discover_test_files(), 6)
+        for shard in gate._partition_tests(gate._discover_test_files(), 8)
     ]
     assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
 
