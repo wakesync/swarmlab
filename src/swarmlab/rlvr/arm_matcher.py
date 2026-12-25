@@ -96,7 +96,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain, combinations, product
 from pathlib import Path
-from typing import Any, Final, NamedTuple, cast
+from typing import Any, Final, NamedTuple, TypeGuard, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_symlinks_in_path
@@ -501,6 +501,87 @@ def _joined(parts: Sequence[object]) -> list[str]:
     return ["".join(texts), lines]
 
 
+def _is_container(
+    value: object,
+) -> TypeGuard[dict[object, object] | list[object] | tuple[object, ...]]:
+    return isinstance(value, dict | list | tuple)
+
+
+def _tree_cost(value: object, limit: int) -> int | None:
+    """Return the unrolled JSON tree cost of ``value``, or None past ``limit``."""
+    if isinstance(value, str):
+        cost = len(value) + 1
+        return cost if cost <= limit else None
+    if not _is_container(value):
+        return 1 if limit >= 1 else None
+    # Post-order DP over container IDs computes the exact unrolled tree cost in O(DAG size).
+    # Keep containers alive in ``seen`` so IDs cannot be reused during the walk.
+    seen: dict[int, object] = {}
+    costs: dict[int, int] = {}
+    active: set[int] = set()
+    stack: list[tuple[dict[object, object] | list[object] | tuple[object, ...], bool]] = [
+        (value, False)
+    ]
+    work = 0
+    while stack:
+        node, ready = stack.pop()
+        node_id = id(node)
+        if ready:
+            active.discard(node_id)
+            if isinstance(node, dict):
+                total = len(node) + 1
+                if total > limit:
+                    return None
+                for key, item in node.items():
+                    total += (len(key) + 1) if isinstance(key, str) else 1
+                    total += (
+                        len(item) + 1
+                        if isinstance(item, str)
+                        else costs[id(item)]
+                        if _is_container(item)
+                        else 1
+                    )
+                    if total > limit:
+                        return None
+            else:
+                total = len(node) + 1
+                if total > limit:
+                    return None
+                for item in node:
+                    total += (
+                        len(item) + 1
+                        if isinstance(item, str)
+                        else costs[id(item)]
+                        if _is_container(item)
+                        else 1
+                    )
+                    if total > limit:
+                        return None
+            costs[node_id] = total
+            continue
+        if node_id in costs:
+            continue
+        if node_id in active:
+            return None
+        seen[node_id] = node
+        active.add(node_id)
+        stack.append((node, True))
+        if isinstance(node, dict):
+            work += len(node) + 1
+            children: Iterable[object] = node.values()
+        else:
+            work += len(node) + 1
+            children = node
+        if work > limit:
+            return None
+        for child in children:
+            if _is_container(child) and id(child) not in costs:
+                if id(child) in active:
+                    return None
+                stack.append((child, False))
+    return costs[id(value)]
+
+
 class _Reader:
     """Reduce values to every string they hold in any encoding, and find edits and calls.
 
@@ -513,12 +594,14 @@ class _Reader:
         self.edits: set[str] = set()
         self.complete = True
         self._left = _MAX_DECODED_CHARS
-        self._calls: list[Row] = []
+        self._calls: list[str] = []
         self._stack: list[tuple[object, int, bool]] = []
         self._seen: set[tuple[str, bool]] = set()
 
-    def message(self, message: Row) -> list[Row]:
-        """Read one message and return the calls in it. Its fields are never joined."""
+    def message(self, message: Row) -> list[str]:
+        """Read one message and return the call digests in it. Its fields are never joined."""
+        if not self.complete:
+            return []
         self._calls, self._seen = [], set()
         self._object(message, 0, False)
         content: object = message.get("content")
@@ -529,10 +612,12 @@ class _Reader:
         return self._run()
 
     def patch_field(self, value: object) -> None:
+        if not self.complete:
+            return
         self._stack.append((value, 0, True))
         self._run()
 
-    def _run(self) -> list[Row]:
+    def _run(self) -> list[str]:
         # Keep containers alive so IDs cannot be reused between decoded fragments.
         visited: dict[tuple[int, bool], object] = {}
         while self._stack and self.complete:
@@ -561,13 +646,33 @@ class _Reader:
         self._left -= cost
         self.complete = self.complete and self._left >= 0
 
+    def _digest(self, value: object) -> str | None:
+        """Hash ``value`` if its unrolled JSON tree fits the remaining decode budget."""
+        if not self.complete:
+            return None
+        cost = _tree_cost(value, self._left)
+        if cost is None:
+            self.complete = False
+            return None
+        self._charge(cost)
+        if not self.complete:
+            return None
+        try:
+            return _digest(value)
+        except RecursionError:
+            self.complete = False
+            return None
+
     def _object(self, fields: Row, depth: int, loose: bool) -> None:
         """Take an object as an edit and as a call, and queue what it holds."""
+        if not self.complete:
+            return
         for kind, keys in _EDIT_FIELDS.items():
             path, *parts = (fields.get(key) for key in keys)
             if isinstance(path, str) and all(isinstance(part, str) for part in parts):
                 texts = [_lines(str(part)) for part in parts]
-                self.edits.add(_digest([kind, _where(path), texts]))
+                if (digest := self._digest([kind, _where(path), texts])) is not None:
+                    self.edits.add(digest)
         label = next((k for k in ("name", "tool", "action") if _present(fields.get(k))), None)
         if label and not isinstance(fields.get("function"), dict):
             call = {k: v for k, v in fields.items() if k not in (label, "function")}
@@ -578,11 +683,20 @@ class _Reader:
             name = re.split(r"\W|__", full_name)[-1]
             named_for_patches = _PATCH_TOOL.search(name) is not None
             loose = loose or named_for_patches
-            if any(key in call for key in _ARGUMENT_KEYS):
-                self._calls.append(call)
-            if (named_for_patches or name in _EDIT_FIELDS) and (given or rest):
-                # The arguments may be unknown ones, so compare them all as well.
-                self.edits.add(_digest([name, given, rest]))
+            if (
+                any(key in call for key in _ARGUMENT_KEYS)
+                and (digest := self._digest((full_name, given, rest))) is not None
+            ):
+                self._calls.append(sys.intern(digest))
+            # The arguments may be unknown ones, so compare them all as well.
+            if (
+                (named_for_patches or name in _EDIT_FIELDS)
+                and (given or rest)
+                and (digest := self._digest([name, given, rest])) is not None
+            ):
+                self.edits.add(digest)
+        if not self.complete:
+            return
         for key, value in fields.items():
             self._stack.append((value, depth, loose or key in _PATCH_FIELDS))
             if "\n" in key or "\\" in key:
@@ -710,10 +824,7 @@ class _Decoded:
 def _decoded(row: Row) -> _Decoded:
     reader = _Reader()
     chats, _ = _views(row, exact=False)
-    calls = {
-        frozenset(sys.intern(_digest(_arguments(c))) for m in turns for c in reader.message(m))
-        for turns in chats
-    }
+    calls = {frozenset(c for m in turns for c in reader.message(m)) for turns in chats}
     for part in _parts(row):
         for key in _PATCH_FIELDS:
             reader.patch_field(part.get(key))

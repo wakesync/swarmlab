@@ -1070,6 +1070,54 @@ def test_decoding_hostile_text_is_bounded() -> None:
         assert time.monotonic() - started < 10, text[:20]
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"name":"read_file","arguments":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}",
+        '{"name":"edit_file","arguments":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}",
+        '{"name":"edit_file","extra":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}",
+        '{"name":"apply_patch","arguments":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}",
+    ],
+)
+def test_duplicate_key_dag_in_tool_call_fails_closed_fast(payload: str) -> None:
+    started = time.monotonic()
+    found = m._decoded(dict(messages=[dict(role="assistant", content=payload)]))
+    elapsed = time.monotonic() - started
+    assert not found.complete
+    assert elapsed < 1.0, elapsed
+
+
+def test_shallow_duplicate_key_tool_calls_still_digest_normally() -> None:
+    read_call = '{"name":"read_file","arguments":{"a":"x","a":1}}'
+    edit_call = '{"name":"edit_file","arguments":{"a":"x","a":1}}'
+    read_found = m._decoded(dict(messages=[dict(role="assistant", content=read_call)]))
+    edit_found = m._decoded(dict(messages=[dict(role="assistant", content=edit_call)]))
+    expected_arg: object = [{"a": 1}, {"a": "x"}, ["x", 1]]
+    empty: d.Row = {}
+    assert read_found.complete
+    assert {frozenset({m._digest(("read_file", expected_arg, empty))})} <= read_found.chats
+    assert edit_found.complete
+    assert {frozenset({m._digest(("edit_file", expected_arg, empty))})} <= edit_found.chats
+    assert m._digest(["edit_file", expected_arg, empty]) in edit_found.edits
+
+
+@pytest.mark.parametrize("tool_name", ["read_file", "edit_file"])
+def test_match_files_rejects_duplicate_key_dag_row_with_decode_limit(
+    tmp_path: Path, tool_name: str
+) -> None:
+    payload = f'{{"name":"{tool_name}","arguments":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}"
+    arms = pool(3, ("ledger",))
+    hostile = arms["swarmlab_verified"][0]
+    hostile["messages"][1]["content"] = payload
+    source, events = write_source(tmp_path, arms)
+    started = time.monotonic()
+    report = m.match_files(source, events, tmp_path / "out", rows_per_family=2)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, elapsed
+    assert report["rejected"]["swarmlab_verified"] == {"decode_limit": 1}
+    assert report["arms"]["swarmlab_verified"]["rows"] == 2
+
+
 def test_repeated_and_unusual_json_hides_nothing() -> None:
     quoted = json.dumps(DIFF)
     (expected,) = m._patches(DIFF)
