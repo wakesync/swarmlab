@@ -469,14 +469,17 @@ def test_an_overlapping_failure_is_part_of_the_load() -> None:
     assert (cap(rows, threshold=Fraction(1, 10)), cap(clean)) == (24, 22)
 
 
+def _span(row: Row) -> tuple[int, int]:
+    """Start and end in microseconds. A request without a duration is the last one before ts."""
+    end = round(row["ts"] * 10**6)
+    return end - (row["latency_ms"] * 1000 or 1), end
+
+
 def _reference(
     rows: list[Row], lost: int, minimum: int, threshold: Fraction
 ) -> tuple[int | None, int | None]:
     """The module docstring's definition, one level at a time, sharing no code with it."""
-    calls = [
-        (round(r["ts"] * 1000) - r["latency_ms"], round(r["ts"] * 1000), r["http"], r["limit"])
-        for r in rows
-    ]
+    calls = [(*_span(r), r["http"], r["limit"]) for r in rows]
 
     def failed(http: int) -> bool:
         return http not in (200, 404)
@@ -560,15 +563,14 @@ def _messy_logs(draw: st.DrawFn) -> list[Row]:
             rows.append(
                 event(
                     T0 + 20 * n + draw(st.sampled_from([0, 0, 0, 0.5])),
-                    latency_ms=draw(st.sampled_from([1000, 1000, 500, 2000])),
+                    latency_ms=draw(st.sampled_from([1000, 1000, 500, 2000, 0])),
                     http=draw(st.sampled_from([200, 200, 200, 200, 200, 503, 404])),
                     limit=draw(st.sampled_from([64] * 6 + [4, 3, 2, 1, 0, None])),
                 )
             )
-    ends = [round(r["ts"] * 1000) for r in rows]
-    starts = [end - r["latency_ms"] for end, r in zip(ends, rows, strict=True)]
-    for row, end in zip(rows, ends, strict=True):
-        true = sum(a < end <= b for a, b in zip(starts, ends, strict=True))
+    spans = [_span(r) for r in rows]
+    for row, (_, end) in zip(rows, spans, strict=True):
+        true = sum(a < end <= b for a, b in spans)
         row["inflight"] = max(0, true + draw(st.sampled_from([0, 0, 0, 0, 0, 0, -2, -1, 1, 3])))
         if draw(st.integers(0, 19)) == 0:
             row["inflight"] = None
@@ -796,7 +798,7 @@ def test_cap_never_exceeds_supported_evidence(
     rows = [event(T0 + s, latency_ms=1000 * d, http=h, inflight=99, limit=99) for s, d, h in raw]
     result = cap(rows, min_requests=minimum, threshold=threshold)
     if result is not None:
-        intervals = [(s * 10**6, max(s * 10**6 + 1, (s + d) * 10**6)) for s, d, _ in raw]
+        intervals = [_span(row) for row in rows]
         at_or_above = [
             h
             for (start, _), (_, _, h) in zip(intervals, raw, strict=True)
@@ -808,24 +810,24 @@ def test_cap_never_exceeds_supported_evidence(
 # Concurrency
 
 
-@given(st.lists(st.tuples(st.integers(0, 30), st.integers(0, 12)), min_size=1, max_size=40))
+@given(st.lists(st.tuples(st.integers(0, 30), st.integers(1, 12)), min_size=1, max_size=40))
 def test_sweep_matches_brute_force(raw: list[tuple[int, int]]) -> None:
     intervals = [(start, start + length) for start, length in raw]
     steps = concurrency_steps(intervals)
     assert [t for t, _ in steps] == sorted({t for t, _ in steps})
     assert steps[-1][1] == 0
     for time in range(45):
-        expected = sum(a <= time < max(b, a + 1) for a, b in intervals)
+        expected = sum(a <= time < b for a, b in intervals)
         assert next((n for t, n in reversed(steps) if t <= time), 0) == expected
 
 
-@given(st.lists(st.tuples(st.integers(0, 30), st.integers(0, 12)), min_size=1, max_size=40))
-@example([(21, 0), (21, 0), (9, 12)])
+@given(st.lists(st.tuples(st.integers(0, 30), st.integers(1, 12)), min_size=1, max_size=40))
+@example([(21, 1), (21, 1), (9, 12)])
 def test_peaks_match_brute_force(raw: list[tuple[int, int]]) -> None:
     intervals = [(start, start + length) for start, length in raw]
     steps = concurrency_steps(intervals)
-    levels = [sum(a <= t < max(b, a + 1) for a, b in intervals) for t in range(45)]
-    expected = [max(levels[a : max(b, a + 1)]) for a, b in intervals]
+    levels = [sum(a <= t < b for a, b in intervals) for t in range(45)]
+    expected = [max(levels[a:b]) for a, b in intervals]
     assert peak_levels(steps, intervals) == expected
 
 
@@ -842,6 +844,21 @@ def test_back_to_back_requests_do_not_overlap() -> None:
     provider = only(run([event(T0 + n) for n in range(5)]))
     assert provider["peak_concurrency"] == 1
     assert provider["span_seconds"] == provider["busy_seconds"] == 5
+
+
+@pytest.mark.parametrize("latency", [0, 0.0004, 0.001])
+def test_a_request_without_a_duration_ends_at_its_completion(latency: float) -> None:
+    """Each long request starts when a short one completes, so one is running at a time."""
+    direct: Row = {"backend": "anthropic", "limit": 2}
+    rows: list[Row] = []
+    for i in range(50):
+        rows.append(event(ts=T0 + 2 * i + 1, latency_ms=latency, **direct))
+        rows.append(event(ts=T0 + 2 * i + 2, latency_ms=1000, **direct))
+    provider = only(run(rows))
+    assert provider["peak_concurrency"] == 1
+    assert provider["recommendation"]["cap"] == 1
+    # The report keeps the latency of the log, not the microsecond that the request occupies.
+    assert provider["all_latency_ms"]["p50"] == round(latency, 3)
 
 
 @pytest.mark.slow
@@ -1133,6 +1150,45 @@ def test_rewritten_copies_do_not_add_support() -> None:
     # One request ID with two different attempts is two rows.
     attempts = [event(request_id="swr-1", id=7, http=h) for h in (503, 200)]
     assert only(run(attempts))["requests"] == 2
+
+
+@pytest.mark.parametrize(
+    ("meta", "rewritten"),
+    [
+        ({"n": 2}, {"n": 2.0}),
+        ([2], [2.0]),
+        ({"n": [2]}, {"n": [2.0]}),
+        ([{"n": [0, {"m": 2}]}], [{"n": [-0.0, {"m": 2.0}]}]),
+    ],
+)
+def test_copies_with_rewritten_nested_numbers_do_not_add_support(
+    meta: object, rewritten: object
+) -> None:
+    """Each copy overlaps its original, so 50 sequential requests would support a cap of 2."""
+    direct: Row = {"backend": "anthropic", "limit": 2, "latency_ms": 1000}
+    rows = [event(ts=T0 + 2 * i + 1, meta=meta, **direct) for i in range(50)]
+    copies = [{**row, "meta": rewritten} for row in rows]
+    report = audit(encode(*rows) + encode(*copies), settings())
+    assert report["input"]["duplicate_rows"] == 50
+    provider = only(report)
+    assert (provider["requests"], provider["peak_concurrency"]) == (50, 1)
+    assert provider["recommendation"]["cap"] is None
+
+
+def test_different_nested_values_are_not_copies() -> None:
+    values: list[object] = [1, True, 1.5, "1", None, [1], {"n": 1}]
+    report = run([event(id=1, meta={"n": value}) for value in values])
+    assert report["input"]["duplicate_rows"] == 0
+    assert only(report)["requests"] == len(values)
+
+
+@pytest.mark.parametrize("depth", [900, 5000, 30_000])
+def test_deep_nesting_does_not_crash(depth: int) -> None:
+    """The parser may accept more nesting than Python allows in recursive calls."""
+    line = json.dumps({"id": 1, **event(), "meta": 0}).encode()
+    deep = line.replace(b'"meta": 0', b'"meta": ' + b"[" * depth + b"2.0" + b"]" * depth)
+    report = audit(encode(event()) + deep + b"\n", settings())
+    assert report["input"]["requests_used"] + report["input"]["corrupt_lines"] == 2
 
 
 def test_bounds(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -4,7 +4,8 @@ The router is not in this repository. The row shape comes from redacted syntheti
 supplied with the lane specification, so nothing here has been tested on a real log.
 
 **Time.** ``ts`` is the end of a request in Unix seconds. A request occupies
-``[ts - latency_ms / 1000, ts)`` in integer microseconds, for at least one microsecond.
+``[ts - latency_ms / 1000, ts)`` in integer microseconds. A latency that rounds to zero counts
+as the last microsecond before ``ts``, so no request runs past its own completion.
 
 **Levels.** A request belongs to the rebuilt concurrency of its own backend at the moment it
 starts, counting itself and every request that starts at the same moment, whatever its status.
@@ -317,8 +318,9 @@ class Settings:
 
 
 class Call(NamedTuple):
-    start: int  # microseconds
+    start: int  # microseconds, always before end
     end: int
+    latency: int  # microseconds as logged, so it can be zero
     http: int
     prompt: int | None
     completion: int | None
@@ -418,9 +420,10 @@ def _call(row: Record) -> tuple[str, Call]:
     if type(http) is not int or not 0 <= http <= 999:
         raise _Damaged
     end = round(_number(row, "ts", MAX_TS_S) * 1_000_000)
-    start = end - round(_number(row, "latency_ms", MAX_LATENCY_MS) * 1000)
+    latency = round(_number(row, "latency_ms", MAX_LATENCY_MS) * 1000)
+    start = end - max(1, latency)
     names = ("prompt_tokens", "completion_tokens", "cache_read", "cache_write", "inflight", "limit")
-    return backend, Call(start, end, http, *(_count(row, name) for name in names))
+    return backend, Call(start, end, latency, http, *(_count(row, name) for name in names))
 
 
 def _decode(line: bytes) -> object:
@@ -465,9 +468,24 @@ def _cut_off(line: bytes, number: int) -> Record:
 
 
 def _digest(row: Record) -> bytes:
-    """Hash parsed content, so key order, spacing and ``2.0`` for ``2`` make no difference."""
-    plain = {k: int(v) if type(v) is float and v.is_integer() else v for k, v in row.items()}
-    return hashlib.blake2b(json.dumps(plain, sort_keys=True).encode(), digest_size=16).digest()
+    """Hash parsed content, so key order, spacing and ``2.0`` for ``2`` make no difference.
+
+    This rewrites such numbers in ``row`` itself, at any depth.
+    """
+    stack: list[object] = [row]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            record = cast(Record, node)
+            for key, value in record.items():
+                if type(value) is float and value.is_integer():
+                    record[key] = int(value)
+            stack.extend(record.values())
+        elif isinstance(node, list):
+            values = cast(list[object], node)
+            values[:] = [int(v) if type(v) is float and v.is_integer() else v for v in values]
+            stack.extend(values)
+    return hashlib.blake2b(json.dumps(row, sort_keys=True).encode(), digest_size=16).digest()
 
 
 def _admit(log: _Log, backend: str, number: int) -> None:
@@ -528,11 +546,14 @@ def _parse(data: bytes, settings: Settings) -> _Log:
 
 
 def concurrency_steps(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Return ``(time, level)`` steps. Each level holds until the next step."""
+    """Return ``(time, level)`` steps. Each level holds until the next step.
+
+    Every interval must start before it ends.
+    """
     change: defaultdict[int, int] = defaultdict(int)
     for start, end in intervals:
         change[start] += 1
-        change[max(end, start + 1)] -= 1
+        change[end] -= 1
     steps: list[tuple[int, int]] = []
     level = 0
     for time in sorted(change):
@@ -547,10 +568,8 @@ def peak_levels(steps: list[tuple[int, int]], intervals: Sequence[tuple[int, int
     times: list[int] = []  # Steps that no later step has reached yet, so levels fall.
     levels: list[int] = []
     done = 0
-    # The same one microsecond minimum as in concurrency_steps, also for the order.
-    ends = [max(end, start + 1) for start, end in intervals]
-    for i in sorted(range(len(intervals)), key=ends.__getitem__):
-        while done < len(steps) and steps[done][0] < ends[i]:
+    for i in sorted(range(len(intervals)), key=lambda i: intervals[i][1]):
+        while done < len(steps) and steps[done][0] < intervals[i][1]:
             time, level = steps[done]
             while levels and levels[-1] <= level:
                 times.pop()
@@ -563,7 +582,7 @@ def peak_levels(steps: list[tuple[int, int]], intervals: Sequence[tuple[int, int
 
 
 def _latency(calls: Sequence[Call]) -> Record:
-    values = sorted(c.end - c.start for c in calls)
+    values = sorted(c.latency for c in calls)
     n = len(values)
     ranks = {f"p{p}": values[(p * n + 99) // 100 - 1] / 1000 if n else None for p in (50, 95, 99)}
     return {"requests": n, **ranks}
@@ -619,7 +638,7 @@ def _compare_with_router(
             confirmed = confirmed and c.inflight is not None
             if c.inflight is not None:
                 supports = c.inflight
-                gap = c.inflight - before[max(c.end, c.start + 1)]
+                gap = c.inflight - before[c.end]
         if gap < 0:
             confirmed = False
             lowest = min(lowest, supports)
@@ -896,7 +915,7 @@ def _router_count(calls: list[Call], steps: list[tuple[int, int]], gated: bool) 
     """Compare ``inflight`` with the rebuilt level just before each request ends."""
     before = {time: level for (_, level), (time, _) in pairwise(steps)}
     counted = [(c, c.inflight) for c in calls if gated and c.inflight is not None]
-    gaps = sorted(inflight - before[max(c.end, c.start + 1)] for c, inflight in counted)
+    gaps = sorted(inflight - before[c.end] for c, inflight in counted)
     limits = [c.limit for c in calls if c.limit is not None]
     n = len(gaps)
     return {
