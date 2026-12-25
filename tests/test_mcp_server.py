@@ -55,6 +55,7 @@ from swarmlab.mcp.receipts import (
 )
 from swarmlab.mcp.server import MAX_MESSAGE_BYTES, McpHttpServer, McpSession
 from swarmlab.mcp.service import DATABASE_FILE, BountyService
+from swarmlab.mcp.store import ClaimResult, Submission
 from swarmlab.mcp.witness import (
     SAMPLE_BOUNTIES,
     SAMPLE_CHECKERS,
@@ -2054,3 +2055,201 @@ def test_r3_p2_stale_heartbeat_renewal_rejected_before_reclaim(
         )
     finally:
         svc_short.close()
+
+
+# --- R4 review closure (concurrent _dispatch_queued vs sync failure) -----------
+
+
+def test_r4_p2_concurrent_dispatch_preserves_sync_failed_without_auto_retry(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 P2: concurrent _dispatch_queued must not prune or bypass _sync_failed on sync failure."""
+    limits = Limits(workers=2, max_witness_attempts=3, retry_delay_ms=1)
+
+    # Sub-case 1: _dispatch_queued snapshots queued rows while sync submission S is running,
+    # overlapping with S failing synchronously, requeuing, and recording _sync_failed[S] = 1.
+    entered_barrier = threading.Barrier(2)
+    release_witness = threading.Event()
+    requeue_done = threading.Event()
+    sync_done = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def fail_first_sync(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            call_num = calls
+        if call_num == 1:
+            entered_barrier.wait(timeout=5)
+            assert release_witness.wait(timeout=5)
+            raise RuntimeError("transient sync witness failure")
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path / "running_race", clock, fail_first_sync, limits)
+    try:
+        patch = ruler_patch(RULER_55)
+        lease = claim(svc, "alice")
+        commit(svc, lease, patch, "alice")
+        args = SubmitPatchArgs(
+            lease_id=lease, contributor_id="alice", patch_diff=patch, nonce=NONCE
+        )
+
+        orig_requeue = svc.store.requeue
+        orig_queued = svc.store.queued
+        intercept_queued = False
+
+        def wrapped_requeue(sub: Submission) -> None:
+            orig_requeue(sub)
+            requeue_done.set()
+
+        def wrapped_queued() -> list[Submission]:
+            nonlocal intercept_queued
+            rows = orig_queued()
+            if intercept_queued:
+                intercept_queued = False
+                release_witness.set()
+                assert requeue_done.wait(timeout=5)
+                # Give the sync thread a window to publish _sync_failed if _dispatch_queued
+                # is not holding _schedule_lock across queued() + pruning.
+                sync_done.wait(timeout=0.15)
+            return rows
+
+        monkeypatch.setattr(svc.store, "requeue", wrapped_requeue)
+        monkeypatch.setattr(svc.store, "queued", wrapped_queued)
+
+        def run_sync() -> Json:
+            try:
+                return svc.submit_patch(args, background=False)
+            finally:
+                sync_done.set()
+
+        with ThreadPoolExecutor(2) as pool:
+            sync_fut = pool.submit(run_sync)
+            # Wait until S is running inside Witness so running_count == 1 < workers == 2.
+            entered_barrier.wait(timeout=5)
+            intercept_queued = True
+            dispatch_fut = pool.submit(svc._dispatch_queued)
+            dispatch_fut.result(timeout=5)
+            sync_res = sync_fut.result(timeout=5)
+
+        sid = str(sync_res["submission_id"])
+        assert sync_res["status"] == "queued"
+        assert calls == 1
+        with svc._schedule_lock:
+            assert svc._sync_failed == {sid: 1}
+
+        # Subsequent expire()/_dispatch_queued() via get_receipt() must not auto-retry S.
+        receipt_res = svc.get_receipt(GetReceiptArgs(submission_id=sid))
+        assert receipt_res["status"] == "queued"
+    finally:
+        release_witness.set()
+        svc.close()
+
+    assert calls == 1
+    row = svc.store.find(submission_id=sid)
+    assert row is not None and row.state == "queued" and row.witness_attempts == 1
+    with svc._schedule_lock:
+        assert svc._sync_failed == {sid: 1}
+
+    # Sub-case 2: _dispatch_queued snapshots S at witness_attempts == 1 while a synchronous
+    # caller retry advances S to witness_attempts == 2 and updates _sync_failed[S] = 2.
+    retry_barrier = threading.Barrier(2)
+    release_claim = threading.Event()
+    claim_done = threading.Event()
+    retry_sync_done = threading.Event()
+    calls2 = 0
+    calls2_lock = threading.Lock()
+
+    def fail_twice_sync(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        nonlocal calls2
+        with calls2_lock:
+            calls2 += 1
+            call_num = calls2
+        if call_num <= 2:
+            raise RuntimeError(f"transient sync failure #{call_num}")
+        return sample_witness()(problem, attempt)
+
+    svc2 = make_service(tmp_path / "stale_attempts_race", clock, fail_twice_sync, limits)
+    try:
+        patch2 = ruler_patch(RULER_55)
+        lease2 = claim(svc2, "alice")
+        commit(svc2, lease2, patch2, "alice")
+        args2 = SubmitPatchArgs(
+            lease_id=lease2, contributor_id="alice", patch_diff=patch2, nonce=NONCE
+        )
+        first = svc2.submit_patch(args2, background=False)
+        sid2 = str(first["submission_id"])
+        assert first["status"] == "queued"
+        assert calls2 == 1
+        with svc2._schedule_lock:
+            assert svc2._sync_failed == {sid2: 1}
+
+        orig_claim = svc2.store.claim_submission
+        orig_queued2 = svc2.store.queued
+        intercept_claim = True
+        intercept_queued2 = False
+
+        def wrapped_claim(
+            sub: Submission,
+            worker: str,
+            now: float,
+            ttl: int,
+            *,
+            max_running: int | None = None,
+        ) -> ClaimResult:
+            nonlocal intercept_claim
+            if intercept_claim and sub.submission_id == sid2:
+                intercept_claim = False
+                retry_barrier.wait(timeout=5)
+                assert release_claim.wait(timeout=5)
+                res = orig_claim(sub, worker, now, ttl, max_running=max_running)
+                claim_done.set()
+                return res
+            return orig_claim(sub, worker, now, ttl, max_running=max_running)
+
+        def wrapped_queued2() -> list[Submission]:
+            nonlocal intercept_queued2
+            rows = orig_queued2()
+            if intercept_queued2:
+                intercept_queued2 = False
+                release_claim.set()
+                assert claim_done.wait(timeout=5)
+                retry_sync_done.wait(timeout=0.15)
+            return rows
+
+        monkeypatch.setattr(svc2.store, "claim_submission", wrapped_claim)
+        monkeypatch.setattr(svc2.store, "queued", wrapped_queued2)
+
+        def run_retry() -> Json:
+            try:
+                return svc2.submit_patch(args2, background=False)
+            finally:
+                retry_sync_done.set()
+
+        with ThreadPoolExecutor(2) as pool:
+            retry_fut = pool.submit(run_retry)
+            # Wait until caller retry is registered in-flight right before claim_submission.
+            retry_barrier.wait(timeout=5)
+            intercept_queued2 = True
+            dispatch_fut2 = pool.submit(svc2._dispatch_queued)
+            dispatch_fut2.result(timeout=5)
+            retry_res = retry_fut.result(timeout=5)
+
+        assert retry_res["status"] == "queued"
+        assert calls2 == 2
+        with svc2._schedule_lock:
+            assert svc2._sync_failed == {sid2: 2}
+
+        # Subsequent expire()/_dispatch_queued() must still keep S caller-retried.
+        after = svc2.get_receipt(GetReceiptArgs(submission_id=sid2))
+        assert after["status"] == "queued"
+    finally:
+        release_claim.set()
+        svc2.close()
+
+    assert calls2 == 2
+    row2 = svc2.store.find(submission_id=sid2)
+    assert row2 is not None and row2.state == "queued" and row2.witness_attempts == 2
+    with svc2._schedule_lock:
+        assert svc2._sync_failed == {sid2: 2}

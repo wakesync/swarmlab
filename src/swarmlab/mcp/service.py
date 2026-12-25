@@ -143,44 +143,54 @@ class BountyService:
     def public_key_hex(self) -> str:
         return self._key.public_key_hex
 
+    def _schedule_locked(self, submission: Submission) -> None:
+        if self._closed or submission.submission_id in self._scheduled:
+            return
+        self._sync_failed.pop(submission.submission_id, None)
+        self._pool.submit(self._process, submission)
+        self._scheduled.add(submission.submission_id)
+
     def _schedule(self, submission: Submission) -> None:
         # Retries must not multiply executor entries or bypass backoff.
         with self._schedule_lock:
-            if self._closed or submission.submission_id in self._scheduled:
-                return
-            self._sync_failed.pop(submission.submission_id, None)
-            self._pool.submit(self._process, submission)
-            self._scheduled.add(submission.submission_id)
+            self._schedule_locked(submission)
 
     def _dispatch_queued(self) -> None:
+        exhausted: list[Submission] = []
         with self._schedule_lock:
             if self._closed:
                 return
-        if self.store.running_count() >= self._limits.workers:
-            return
-        queued = self.store.queued()
-        queued_attempts = {sub.submission_id: sub.witness_attempts for sub in queued}
-        with self._schedule_lock:
+            if self.store.running_count() >= self._limits.workers:
+                return
+            # Snapshot queued rows and in-flight submissions under _schedule_lock
+            # (strict lock order: _schedule_lock -> _workers_lock -> SQLite) so a
+            # stale snapshot can never prune or bypass a concurrent sync failure.
+            queued = self.store.queued()
+            queued_attempts = {sub.submission_id: sub.witness_attempts for sub in queued}
+            with self._workers_lock:
+                in_flight = set(self._in_flight_submissions)
             for sid, failed_attempts in list(self._sync_failed.items()):
+                if sid in in_flight:
+                    continue
                 if queued_attempts.get(sid) != failed_attempts:
                     self._sync_failed.pop(sid, None)
-        for sub in queued:
-            if sub.bounty_id not in self._bounties:
-                continue
-            with self._workers_lock:
-                if sub.submission_id in self._in_flight_submissions:
+            for sub in queued:
+                if sub.bounty_id not in self._bounties:
                     continue
-            if sub.witness_attempts >= self._limits.max_witness_attempts:
-                self._finalize(sub, "queued", Verdict.ERROR, None, "Witness crash limit reached")
-                continue
-            with self._schedule_lock:
-                if (
-                    self._closed
-                    or sub.submission_id in self._scheduled
-                    or self._sync_failed.get(sub.submission_id) == sub.witness_attempts
+                if sub.submission_id in in_flight:
+                    continue
+                if sub.witness_attempts >= self._limits.max_witness_attempts:
+                    self._sync_failed.pop(sub.submission_id, None)
+                    exhausted.append(sub)
+                    continue
+                failed_attempts = self._sync_failed.get(sub.submission_id)
+                if sub.submission_id in self._scheduled or (
+                    failed_attempts is not None and failed_attempts >= sub.witness_attempts
                 ):
                     continue
-            self._schedule(sub)
+                self._schedule_locked(sub)
+        for sub in exhausted:
+            self._finalize(sub, "queued", Verdict.ERROR, None, "Witness crash limit reached")
 
     def expire(self, *, dispatch: bool = True) -> None:
         now = self._clock()
@@ -363,8 +373,11 @@ class BountyService:
                         and submission.state == "queued"
                         and submission.witness_attempts > 0
                     ):
-                        self._sync_failed[submission.submission_id] = submission.witness_attempts
-                    else:
+                        prev = self._sync_failed.get(submission.submission_id, 0)
+                        self._sync_failed[submission.submission_id] = max(
+                            prev, submission.witness_attempts
+                        )
+                    elif busy or submission.state != "running":
                         self._sync_failed.pop(submission.submission_id, None)
             return self._status(submission)
         finally:
