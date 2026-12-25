@@ -5507,6 +5507,14 @@ def _strip_format_chars(text: str) -> str:
     return "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
 
 
+def _screen_note_text(text: str, limit: int) -> str:
+    # Normalize and redact credentials before replacing paths that may overlap them.
+    cleaned = sanitize_untrusted_hint(text, max(4000, len(text)))
+    cleaned = re.sub(r"file://\S+|(?<![A-Za-z0-9._-])~?/\S+", "[path]", cleaned)
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", cleaned)
+    return " ".join(cleaned.split())[:limit]
+
+
 def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
     """Neutralize prompt labels/delimiters and fence markers in shared agent prose.
 
@@ -5863,6 +5871,9 @@ class LiveRunOutcome:
     host_telemetry: HostTelemetrySummary | None = None
 
     turn_provenance: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+
+    # Only populated for a completed, trusted screen with negative evidence.
+    screen_dead_end: str | None = None
 
     @property
     def provenance(self) -> dict[str, str]:
@@ -7797,6 +7808,26 @@ class LiveMicroVMAgent:
                     else:
                         outcome.status = "screen_rejected"
                         outcome.screen_rejected = True
+                        # A timeout, missing attestation or malformed output is not
+                        # evidence against an idea. Never forward raw diagnostics.
+                        exit_match = re.fullmatch(
+                            r"screen exited nonzero \(([0-9]{1,3})\)", screen_reason
+                        )
+                        metric_rejected = (
+                            screen.passed
+                            and screen.metric is not None
+                            and math.isfinite(screen.metric)
+                            and screen_reason.startswith("screen metric ")
+                        )
+                        if screen.security_acceptance and (
+                            metric_rejected
+                            or (not screen.passed and exit_match and 1 <= int(exit_match[1]) <= 123)
+                        ):
+                            reason = _screen_note_text(screen_reason, 128)
+                            quoted = _screen_note_text(attempt.hypothesis, 320).replace('"', "'")
+                            outcome.screen_dead_end = (
+                                f'{reason} untrusted_agent_hypothesis="{quoted}"'
+                            )
                     return
 
         def evaluate() -> tuple[VerificationReceipt, WitnessTrace]:
