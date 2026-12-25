@@ -29,7 +29,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     max_evidence_level,
 )
-from swarmlab.harness._secret_guard import detect_credential
+from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp.attested import AttestedEval, attested_ok
 from swarmlab.mcp.models import (
     BountySpec,
