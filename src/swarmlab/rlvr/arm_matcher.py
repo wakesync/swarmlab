@@ -179,9 +179,9 @@ class MatchResult:
 # --- Row reading -----------------------------------------------------------------------
 
 
-def _json(obj: object) -> str:
+def _json(obj: object, *, ensure_ascii: bool = False) -> str:
     return json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+        obj, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=ensure_ascii
     )
 
 
@@ -331,7 +331,7 @@ def _thoughts(turns: Sequence[Row]) -> tuple[str, ...]:
 
 def _speech(data: Row) -> _Speech:
     """Read a complete conversation, or raise if any part of it is unusable."""
-    if not isinstance(data.get("messages"), list):
+    if not isinstance(data.get("messages"), list) or not data["messages"]:
         raise ValueError("expected messages")
     for key in _CHATS:
         messages: object = data.get(key)
@@ -533,12 +533,18 @@ class _Reader:
         self._run()
 
     def _run(self) -> list[Row]:
+        # Keep containers alive so IDs cannot be reused between decoded fragments.
+        visited: dict[tuple[int, bool], object] = {}
         while self._stack and self.complete:
             value, depth, loose = self._stack.pop()
             if isinstance(value, str):
                 self._text(value, depth, loose)
             elif isinstance(value, dict | list):
                 items = cast(Row | list[object], value)
+                key = (id(items), loose)
+                if key in visited:
+                    continue
+                visited[key] = items
                 inner = list(items.values()) if isinstance(items, dict) else items
                 self._charge(len(inner) + 1)
                 self._stack += [(text, depth + 1, loose) for text in _joined(inner)]
@@ -648,7 +654,9 @@ class _Reader:
             end = marks[close][0] if close < len(marks) else len(lines)
             indent = len(mark[1])
             inside = lines[start + 1 : end]
-            self._charge(sum(map(len, inside)))
+            self._charge(sum(map(len, inside)) + len(inside))
+            if not self.complete:
+                return
             body = [line[min(indent, len(line) - len(line.lstrip())) :] for line in inside]
             self._stack.append(("\n".join(body), depth + 1, loose))
 
@@ -1893,6 +1901,10 @@ def match_files(
     written, under the same names. ``out`` appears complete or not at all, and an existing
     path is never replaced.
     """
+    if out.name in ("", ".", "..") or ".." in out.parts:
+        raise ValueError("invalid output path")
+    if ".." in source.parts or ".." in events.parts:
+        raise ValueError("invalid input path")
     _refuse_symlinks(out, "output")
     if out.exists():
         raise ValueError("output already exists")
@@ -1906,7 +1918,7 @@ def match_files(
         drop_families=drop_families,
     )
     files = {ARM_FILES[arm]: _encode_rows(rows) for arm, rows in result.arms.items()}
-    files[REPORT_FILE] = (_json(result.report) + "\n").encode()
+    files[REPORT_FILE] = (_json(result.report, ensure_ascii=True) + "\n").encode()
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:

@@ -1061,6 +1061,8 @@ def test_decoding_hostile_text_is_bounded() -> None:
         '{"a": "\\n", ' * 50_000,
         json.dumps(["x\n"] * 100_000),
         "@@\n" * 200_000,
+        "```a\n" * 2000 + "\n" * 200_000,
+        '{"a":' * 50 + '"x"' + ',"a":1}' * 50,
     ]
     for text in texts:
         started = time.monotonic()
@@ -2172,6 +2174,37 @@ def cli(*args: object, hash_seed: int = 0) -> subprocess.CompletedProcess[str]:
     command = [sys.executable, "-B", str(SCRIPT), *map(str, args)]
     env = {**os.environ, "PYTHONHASHSEED": str(hash_seed)}
     return subprocess.run(command, capture_output=True, text=True, env=env)
+
+
+def test_empty_messages_with_chosen(tmp_path: Path) -> None:
+    source, events = write_source(tmp_path, pool(3))
+    arm = "swarmlab_verified"
+    bad = make("bad", arm)
+    bad.update(messages=[], chosen=[dict(role="assistant", content="other answer")])
+    with (source / m.ARM_FILES[arm]).open("a") as stream:
+        stream.write(json.dumps(bad) + "\n")
+    report = m.match_files(source, events, tmp_path / "ok")
+    assert report["rejected"][arm] == {"invalid_messages": 1}
+    assert report["arms"][arm]["rows"] == 6
+
+    held: d.Row = {**REPO[0], "messages": [], "chosen": bad["chosen"]}
+    (source / m.HELD_OUT_FILES[0]).write_text(json.dumps(held) + "\n")
+    with pytest.raises(ValueError, match=r"held_out_repo.jsonl row 1: invalid_messages"):
+        m.match_files(source, events, tmp_path / "bad")
+
+
+def test_parent_traversal_never_creates_directories(tmp_path: Path) -> None:
+    source, events = write_source(tmp_path, pool(3))
+    ghost = tmp_path / "ghost"
+    with pytest.raises(ValueError, match="invalid output path"):
+        m.match_files(source, events, ghost / "..")
+    assert not ghost.exists()
+
+
+def test_cli_zero_denominator(tmp_path: Path) -> None:
+    done = cli(tmp_path, "--events", "events", "--out", tmp_path / "out", "--tolerance", "1/0")
+    assert done.returncode == 2
+    assert "invalid tolerance" in done.stderr and "Traceback" not in done.stderr
 
 
 def test_cli(tmp_path: Path) -> None:

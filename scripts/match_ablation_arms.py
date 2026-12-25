@@ -21,6 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.rlvr.arm_matcher import DEFAULT_TOLERANCE, InfeasibleMatchError, match_files
 
 
+def _tolerance(value: str) -> Fraction:
+    try:
+        return Fraction(value)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise argparse.ArgumentTypeError("invalid tolerance") from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -32,7 +39,7 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument(
         "--tolerance",
-        type=Fraction,
+        type=_tolerance,
         default=DEFAULT_TOLERANCE,
         help="Largest allowed (max - min) / max over the arm token totals (default 0.02)",
     )
