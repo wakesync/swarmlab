@@ -231,6 +231,20 @@ def _printable(text: str) -> str:
     return text
 
 
+# The same rule as for a claim statement in the blind grader reconciler: a letter, digit, punctuation
+# mark or symbol that is not one of these, which show nothing.
+_BLANK: Final = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+
+
+def _visible(text: str) -> str:
+    """Refuse text that shows nothing, such as joiners alone. Never changes it."""
+    if not any(unicodedata.category(c)[0] in "LNPS" and not _BLANK.match(c) for c in text):
+        raise ValueError
+    return text
+
+
 def _single_spaces(text: str) -> str:
     return " ".join(text.split())
 
@@ -289,7 +303,7 @@ class Confounder(_Model):
 class Claim(_Model):
     claim_id: Id
     human_effect: bool
-    hypothesis: Text
+    hypothesis: Annotated[Text, AfterValidator(_visible)]
     mechanism: Text
     population_context: Text
     intervention: Text

@@ -8,6 +8,7 @@ import random
 import signal
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1378,6 +1379,7 @@ BAD_PARENTS: list[Callable[[Row], object]] = [
     in_row("claims", "claim_id", 7),
     in_row("claims", "CANARY", 1),
     in_row("claims", "human_effect", "yes"),
+    in_row("claims", "hypothesis", "\u200d"),
     in_row("claims", "reopened_by_retraction", None),
     in_row("claims", "effect", {"size": 1, "unit": "d", "interval": "not_reported", "n": 1}),
     in_row("edges", "relation", "CANARY"),
@@ -1755,6 +1757,72 @@ def test_invalid_claim_fields(world: World, change: Row) -> None:
     assert outcome(world.build()) == ("REFUSED", {"INVALID_FIELD"})
 
 
+# Each kind of character that shows nothing but is not a control or format character, with both ends
+# of the ranges.
+BLANKS = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180d\u180f\u2800\u3164\ufe00\ufe0f\uffa0\U000e0100\U000e01ef"
+VIETNAMESE = "Ng\u1ee7 \u0111\u1ee7 gi\u1ea5c gi\u1ea3m \u0111au"  # Enough sleep reduces pain.
+
+# Hypothesis, and whether it has a visible character by the rule for claim statements in the blind
+# grader reconciler.
+SAMPLES: list[tuple[str, bool]] = [
+    ("\u200d", False),
+    ("\u200c", False),
+    ("\u200d\u200c\u200d\u200d", False),
+    (" \u200d ", False),
+    ("\u00a0\u200c\u1680\u2003\u200d\u202f\u205f\u3000", False),
+    *((blank, False) for blank in BLANKS),
+    *((f" {blank}\u3000{blank}", False) for blank in BLANKS),
+    *((f"\u200d{blank}\u200c", False) for blank in BLANKS),
+    (BLANKS, False),
+    ("\u0301", False),  # Combining marks alone: accent, Hindi vowel sign, enclosing keycap.
+    ("\u093e", False),
+    (" \u20e3\u200d", False),
+    ("a", True),
+    ("7", True),
+    ("?", True),
+    ("+", True),
+    ("\u200d\u3164 a", True),
+    ("Vitamin D lowers the risk of falls.", True),
+    # Persian, "I want to sleep", with a non-joiner inside the verb.
+    ("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u0628\u062e\u0648\u0627\u0628\u0645", True),
+    # Hindi, "test of the eye", with a joiner inside a conjunct.
+    ("\u091a\u0915\u094d\u200d\u0937\u0941 \u092a\u0930\u0940\u0915\u094d\u200d\u0937\u093e", True),
+    (
+        "A family \U0001f468\u200d\U0001f469\u200d\U0001f467 with a \u2764\ufe0f sleeps longer.",
+        True,
+    ),
+    # Arabic, "sleep reduces pain".
+    (
+        "\u0627\u0644\u0646\u0648\u0645 \u064a\u0642\u0644\u0644 \u0627\u0644\u0623\u0644\u0645",
+        True,
+    ),
+    # Korean, "sleep reduces pain", in syllables and in single letters.
+    ("\uc218\uba74\uc740 \ud1b5\uc99d\uc744 \uc904\uc778\ub2e4", True),
+    (
+        unicodedata.normalize("NFD", "\uc218\uba74\uc740 \ud1b5\uc99d\uc744 \uc904\uc778\ub2e4"),
+        True,
+    ),
+    # Japanese, "sleep reduces pain".
+    ("\u7761\u7720\u306f\u75db\u307f\u3092\u8efd\u6e1b\u3059\u308b\u3002", True),
+    (unicodedata.normalize("NFC", VIETNAMESE), True),
+    (unicodedata.normalize("NFD", VIETNAMESE), True),
+]
+
+
+@pytest.mark.parametrize(("text", "visible"), SAMPLES, ids=[ascii(text) for text, _ in SAMPLES])
+def test_a_hypothesis_needs_a_visible_character(world: World, text: str, visible: bool) -> None:
+    world.claims[0]["hypothesis"] = text
+    report = world.build()
+    if visible:
+        assert outcome(report) == VALID
+        published = json.loads(report.files()[cg.GRAPH_FILE])
+        assert published["graph"]["claims"][0]["hypothesis"] == text
+    else:
+        assert outcome(report) == ("REFUSED", {"INVALID_FIELD"})
+        assert [f["field"] for f in report.document["findings"]] == ["hypothesis"]
+        assert report.document["signature_hex"] is None
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -2115,6 +2183,20 @@ def test_cli_end_to_end(world: World, tmp_path: Path) -> None:
     done = run(*inputs, *signing, "--output", tmp_path / "refused")
     assert (done.returncode, done.stdout.splitlines()[0]) == (1, "REFUSED")
     assert (tmp_path / "refused/BASELINE.md").is_file()
+
+
+def test_cli_refuses_an_invisible_hypothesis(world: World, tmp_path: Path) -> None:
+    world.claims[0]["hypothesis"] = "\u200d"
+    claims, evidence, sources = world.save()
+    done = run(
+        *("--claims", claims, "--evidence", evidence, "--sources", sources),
+        *("--sources-sha256", hashlib.sha256(sources.read_bytes()).hexdigest()),
+        *("--signing-seed-file", world.seed, "--output", tmp_path / "new"),
+    )
+    assert (done.returncode, done.stderr) == (1, "")
+    assert done.stdout == "REFUSED\nINVALID_FIELD\n"
+    document = json.loads((tmp_path / "new" / cg.GRAPH_FILE).read_bytes())
+    assert (document["graph"], document["signature_hex"]) == (None, None)
 
 
 @pytest.mark.parametrize(
