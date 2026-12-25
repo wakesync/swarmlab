@@ -665,6 +665,48 @@ def test_a_failed_self_test_blocks_every_score(monkeypatch: pytest.MonkeyPatch) 
     assert b"FAILED" in t.render(report)["SCORE.md"]
 
 
+# Verdict, ended rows, one score for all rows, and the SHA-256 of score.json for that input as
+# written before SCORE.md stated the origin of its label. The wording must not reach the JSON.
+ORIGIN_CASES = [
+    ("SCORED", 12, None, "0f6cd9d014804b10c51f5a37c17d576150551fd6b066598f9b65dd0d783a85ae"),
+    ("REFUSED", 12, 1, "6bea6819ca3222c3e12bb137b782c62a485db82e3eb82ae0060dc1f2ab0fa480"),
+    ("INCOMPLETE", 0, None, "12e1d0054ce057fae161758e60cccec7a24e5dde0599dc30e4f194191175694a"),
+]
+
+
+@pytest.mark.parametrize(("verdict", "ended", "constant", "json_sha256"), ORIGIN_CASES)
+def test_markdown_separates_the_declared_label_from_a_verified_origin(
+    verdict: str, ended: int, constant: int | None, json_sha256: str
+) -> None:
+    rows = data(ended)
+    predictions = guesses(rows)
+    if constant is not None:
+        predictions = [p | dict(score=constant) for p in predictions]
+    report = judge(rows, predictions)
+    assert report["verdict"] == verdict
+    rendered = t.render(report)
+    assert hashlib.sha256(rendered["score.json"]).hexdigest() == json_sha256
+
+    markdown = rendered["SCORE.md"].decode()
+    top = markdown.split("\n## ")[0]  # before the findings and the metrics
+    assert markdown.index("\n## Metrics\n") >= len(top)
+    label, basis = report["provenance"]["label"], report["provenance"]["basis"]
+    assert top.splitlines()[2] == (
+        f"**{verdict}** (split `test`; declared label `{label}`, origin not verified)"
+    )
+    assert f"\nBasis of the label `{label}`: {basis}.\n" in top
+    assert (
+        "\nThis file cannot tell whether the evaluated rows are real, synthetic or altered, "
+        "and the synthetic rows of the self-test say nothing about them.\n"
+    ) in top
+    # No occurrence of the label stands without the word that marks it as one.
+    assert markdown.count(label) == markdown.count(f"label `{label}`") == 2
+
+    report["provenance"]["basis"] = "another basis"
+    changed = t.render(report)["SCORE.md"].decode()
+    assert changed == markdown.replace(basis, "another basis") != markdown
+
+
 def test_values_are_rounded_down_and_marked() -> None:
     nearly = t._value(1 - F(1, 10**30))
     assert nearly == dict(decimal="0.999999999999", rounding="down", exact=str(1 - F(1, 10**30)))
@@ -1096,7 +1138,10 @@ def test_cli_prints_every_warning(files: tuple[Path, Path], tmp_path: Path) -> N
         + t.REASONS["ranking_not_above_chance"][1].format(distance=distance),
     ]
     markdown = (tmp_path / "out/SCORE.md").read_text().splitlines()
-    assert markdown[2].startswith("**SCORED with 2 warnings**")
+    assert markdown[2] == (
+        "**SCORED with 2 warnings** "
+        "(split `test`; declared label `public_benchmark`, origin not verified)"
+    )
     assert all(line.startswith("- **WARNING**") for line in markdown[4:6])
     raw = (tmp_path / "out/score.json").read_text()
     assert raw.index('"verdict"') < raw.index('"warnings"') < raw.index("wrong way round")
