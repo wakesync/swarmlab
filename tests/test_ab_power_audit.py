@@ -473,13 +473,58 @@ def test_size_reproduces_with_pilot_tie_pattern() -> None:
     size = report["required_common_blocks"]
     assert size == row["required_blocks"] == 25 and row["usable_at_required"] == 15
     assert row["power_at_required"] == p.power(15, Fraction(1, 20), True, 8535)
-    # The descriptive curve first passes at 12 usable pairs, i.e. 20 total.
-    assert row["observed_plugin"]["required_blocks"] == 20
-    assert row["observed_plugin"]["projection"]["A"]["episodes"] == 40000
+    # Every nonzero delta is +1, so six usable pairs (10 total) suffice.
+    assert row["observed_plugin"]["required_blocks"] == 10
+    assert row["observed_plugin"]["projection"]["A"]["episodes"] == 20000
     assert report["projection"] == row["projection"]
     assert report["projection"]["A"]["episodes"] == size * 2000
     assert report["projection"]["B"]["usd"] == Fraction(75, 2)
     assert tied(size)["verdict"] == "POWERED"
+
+
+def _signed_pairs(positive: int, negative: int, ties: int) -> Row:
+    doc = pilot(positive + negative + ties, target_mde=0.5)
+    for i, block in enumerate(doc["blocks"]):
+        block["arms"][A]["best_metric"] = int(positive <= i < positive + negative)
+        block["arms"][B]["best_metric"] = int(i < positive)
+    return check(doc)
+
+
+def test_ties_cannot_dilute_the_paired_variance() -> None:
+    report = _signed_pairs(24, 8, 96)
+    assert report["verdict"] == "UNDERPOWERED" and report["required_common_blocks"] is None
+    row = report["comparisons"][0]
+    assert row["blocks"] == 128 and row["nonzero"] == 32
+    assert row["mean_second_minus_first"] == Fraction(1, 8)
+    assert row["estimand_mean"] == Fraction(1, 2)
+    assert row["sample_variance"] == Fraction(24, 31) and row["variance_upper"] == 1
+    # Exact alternative: +/-1 with conditional mean .5, rejecting at <=9 or >=23.
+    exact = p.power(32, Fraction(1, 20), True, 7500)
+    assert round(float(exact), 10) == 0.7366590716
+    assert row["target_effect_power"] <= exact < report["target_power"]
+    assert b"Mean delta among nonzero pairs" in p.render(report)["POWER.md"]
+    # Adding ties changes total blocks, never the conditional evidence.
+    untied = _signed_pairs(24, 8, 0)["comparisons"][0]
+    for key in (
+        "estimand_mean",
+        "sample_variance",
+        "variance_upper",
+        "q",
+        "target_effect_power",
+        "minimum_detectable_effect_squared",
+    ):
+        assert row[key] == untied[key]
+    assert row["observed_plugin"]["power"] == untied["observed_plugin"]["power"]
+
+
+@pytest.mark.parametrize("nonzero", [0, 1])
+def test_too_few_nonzero_pairs_use_the_variance_cap(nonzero: int) -> None:
+    report = _signed_pairs(nonzero, 0, 20 - nonzero)
+    row = report["comparisons"][0]
+    assert report["verdict"] == "UNDERPOWERED" and row["variance_upper"] == 1
+    assert row["sample_variance"] is None and row["observed_plugin"] is None
+    assert row["estimand_mean"] == (1 if nonzero else None)
+    assert p.render(report)
 
 
 def test_every_comparison_must_pass_and_every_arm_must_match() -> None:
@@ -489,7 +534,9 @@ def test_every_comparison_must_pass_and_every_arm_must_match() -> None:
         block["arms"][C]["best_metric"] = int(i >= 18)
     report = check(doc)
     assert report["verdict"] == "UNDERPOWERED"
-    assert [row["sufficient"] for row in report["comparisons"]] == [True, False, False]
+    # AC has 12 nonzero pairs. BC has 18, all -1, and ties add no variance.
+    assert [row["nonzero"] for row in report["comparisons"]] == [30, 12, 18]
+    assert [row["sufficient"] for row in report["comparisons"]] == [True, False, True]
     doc["blocks"][2]["arms"][C]["spend_usd"] = 1.03
     assert check(doc)["reasons"] == ["unmatched_block_spend"]
 

@@ -12,6 +12,11 @@ Deltas are derived, never supplied. The plan, independence, IDs, comparable
 metrics, range, stopping disclosure and measurements are trusted assertions,
 not authenticated. Each block is one run per arm, never one pair per episode.
 
+Paired effects and variances describe nonzero deltas only, the population the
+sign flip uses. Thus target_mde is the mean delta given a nonzero delta; the
+all-block mean is that effect times the nonzero share. Independent effects are
+differences in arm means over all blocks, including equal scores.
+
 At effect d and planning variance V of a difference, use equal-magnitude
 paired deltas +/-a, or independent binary scores 0,a with success probabilities
 q and 1-q. Set a=d/(2q-1). Thus V=(a^2-d^2)/c with c=1 or 2. Round q down
@@ -59,6 +64,10 @@ TESTS = {
     "paired": "Two-sided sign flip of summed deltas",
     "independent": "Two-sided label permutation of the difference in means",
 }
+ESTIMANDS = {
+    "paired": "Mean delta among nonzero pairs (ties excluded)",
+    "independent": "Difference in arm means over all blocks",
+}
 NOTES = (
     "A rank test such as Mann-Whitney can have far less power at the same mean effect. Only its minimum p is reported.",
     "The span decides the verdict. Fix it before the pilot from all scores that can occur, not the observed range. A false declaration cannot be detected.",
@@ -68,7 +77,8 @@ NOTES = (
     "One independent block per seed. Inputs and fixed horizon are declarations; hidden looks cannot be detected. Only use pilot-based sizing on fresh data.",
     "Only the declared design decides. Holm first step alpha/m allows shared arms; separate marginal alternatives, not joint power or evidence of a win.",
     "Null: conditionally fair independent signs (paired), exchangeable labels (independent).",
-    "IID pilot within declared span; marginal >=95% upper variance bound per contrast. Future variance transfer is assumed.",
+    "Paired target_mde, variance, q and detectable effect all describe nonzero pairs. The all-block mean effect is the nonzero share times the conditional effect, so convert an all-block target before declaring it.",
+    "IID pilot within declared span; marginal >=95% upper variance bound per contrast, conditional on the nonzero count if paired. Future variance transfer is assumed.",
     "Target: paired +/-a with P(+)=q or independent 0,a with probabilities q and 1-q. a=effect/(2q-1); q rounded down to 0.0001 (0.5 means no signal).",
     "Observed-effect plug-in is descriptive only. Minimum detectable effect squared uses the first passing q on this grid at current usable n.",
     "Sizes are first passing totals through 128, searching above current n for insufficient designs. Discrete power can fall at larger n. Null means unavailable. Rows on incomplete or refused designs are diagnostics only.",
@@ -171,7 +181,8 @@ def _variance_bound(n: int, span: Fraction, sample: Fraction, paired: bool) -> F
     Kernel = half the squared difference of two deltas, or sum of the
     two arm kernels. Range R = 2 span^2 or span^2. Average over random
     disjoint pairings (Jensen); k=floor(n/2) independent terms. Tail <=
-    exp(-2 k eps^2/R^2) <= exp(-3). Also cap by Popoviciu, including n=1.
+    exp(-2 k eps^2/R^2) <= exp(-3). Also cap by Popoviciu, including n<2.
+    Paired n counts nonzero deltas, which are IID given that count.
     """
     width = (2 if paired else 1) * span**2
     k = n // 2
@@ -210,13 +221,17 @@ def _comparison(
     a, b = (scores[key] for key in pair)
     deltas = [y - x for x, y in zip(a, b, strict=True)]
     n = len(deltas)
-    nonzero = sum(x != 0 for x in deltas)
-    usable = nonzero if paired else n
-    effect = mean(deltas)
-    sample = Fraction(0)
-    if n > 1:
-        sample = variance(deltas) if paired else variance(a) + variance(b)
-    upper = _variance_bound(n, span, sample, paired)
+    changed = [x for x in deltas if x]
+    nonzero = len(changed)
+    # Sign flips ignore ties. Effect, variance and its bound must describe the
+    # same nonzero pairs as the power calculation, or ties dilute the variance.
+    population = changed if paired else deltas
+    usable = len(population)
+    effect = mean(population) if population else None
+    sample = None
+    if usable > 1:
+        sample = variance(changed) if paired else variance(a) + variance(b)
+    upper = _variance_bound(usable, span, sample or Fraction(0), paired)
     p_floor = paired_floor(nonzero)
     tails = _central_tie(a + b)
     u_floor = _projected_floor(n, tails, n)
@@ -240,7 +255,7 @@ def _comparison(
     required = min(passing, default=None)
     pair_costs = {key: costs[key] for key in pair}
     observed = None
-    if n > 1:
+    if effect is not None and sample is not None:
         plugin = _probability(abs(effect), sample, paired)
         size = min(total_sizes(plugin), default=None)
         observed = dict(
@@ -258,8 +273,9 @@ def _comparison(
         mann_whitney_min_p=u_floor,
         paired_resolution=p_floor <= level,
         independent_resolution=u_floor <= level,
-        mean_second_minus_first=effect,
-        sample_variance=sample if n > 1 else None,
+        mean_second_minus_first=mean(deltas),
+        estimand_mean=effect,
+        sample_variance=sample,
         variance_upper=upper,
         observed_plugin=observed,
         q=Fraction(q, GRID),
@@ -470,6 +486,7 @@ def audit(raw: bytes) -> Row:
         reasons=sorted(refused | missing),
         design=design,
         powered_test=TESTS[cast(str, design)],
+        estimand=ESTIMANDS[cast(str, design)],
         pilot_span_basis=basis,
         planned=sorted(pairs),
         alpha=alpha,
@@ -493,6 +510,7 @@ def render(report: Row) -> dict[str, bytes]:
         f"**{report['verdict']}** ({report['design']})",
         "",
         f"Power model: {report['powered_test']}.",
+        f"Estimand for target, variance and power: {report['estimand']}.",
         f"Pilot span: {report['pilot_span']} (basis: {report['pilot_span_basis'] or 'missing'}).",
         f"Target effect {report['target_mde']}, power {report['target_power']}, Holm first step {report['holm_first']}.",
         f"Required common blocks: {report['required_common_blocks'] or 'not available'}.",
@@ -514,7 +532,7 @@ def render(report: Row) -> dict[str, bytes]:
         )
         if observed:
             lines.append(
-                f"Descriptive only: observed delta {row['mean_second_minus_first']}, plug-in power {float(observed['power']):.6g}, hypothetical blocks (not a recommendation) {observed['required_blocks'] or 'not available'}."
+                f"Descriptive only: observed effect on the estimand {row['estimand_mean']}, all-block mean {row['mean_second_minus_first']}, plug-in power {float(observed['power']):.6g}, hypothetical blocks (not a recommendation) {observed['required_blocks'] or 'not available'}."
             )
     lines.extend(["", "## Common design estimate", ""])
     for key, cost in cast(Row, report["projection"] or {}).items():
