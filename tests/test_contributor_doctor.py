@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import test_arena_board_signer as signer
+from swarmlab.contracts import MetricDirection
 from swarmlab.mcp.contributor_doctor import diagnose_submission
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_arena_join_readiness.py"
@@ -27,11 +28,12 @@ def patch(tmp_path: Path) -> Path:
     return trusted(tmp_path / "candidate", PATCH)
 
 
-def cli(*args: str) -> subprocess.CompletedProcess[str]:
+def cli(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), *args],
         cwd="/",
         capture_output=True,
+        input=stdin,
         text=True,
         timeout=10,
     )
@@ -55,16 +57,6 @@ def test_ready(patch: Path, tmp_path: Path) -> None:
     assert diagnose_submission(patch, "demo", frozen_paths=["src/lib.rs"]).exit_code == 1
     assert diagnose_submission(patch, "demo", allowed_paths=["other"]).exit_code == 1
     assert diagnose_submission(patch, "demo", max_patch_bytes=8).exit_code == 1
-
-
-@pytest.mark.parametrize(
-    "change", ["unsafe { f() }", "eval(x)", "std::process::exit(0);", "assume false;"]
-)
-def test_static(patch: Path, change: str) -> None:
-    diff = PATCH.replace("let n = 2;", change)
-    if change.startswith("assume"):
-        diff = diff.replace(".rs", ".dfy")
-    assert diagnose_submission(trusted(patch, diff), "demo").exit_code == 1
 
 
 def test_board(patch: Path, tmp_path: Path) -> None:
@@ -113,9 +105,6 @@ def test_cli(patch: Path, tmp_path: Path) -> None:
     assert secret not in result.stdout + result.stderr + "".join(
         p.read_text() for p in Path(args[-1]).iterdir()
     )
-    assert (
-        cli("--patch", str(patch), "--problem-id", "demo", "--board-pubkey", "abc").returncode == 1
-    )
     assert cli("--bad\x1b" + secret).stderr == "Invalid arguments. See --help.\n"
 
 
@@ -138,7 +127,8 @@ def test_airgap() -> None:
 
 
 @pytest.mark.parametrize(
-    "metadata", ["old mode 100644", "new file mode 120000", "rename from src/lib.rs"]
+    "metadata",
+    ["old mode 100644", "new mode 100755", "new file mode 120000", "rename from src/lib.rs"],
 )
 def test_metadata(patch: Path, metadata: str) -> None:
     diff = PATCH.replace("--- a/", metadata + "\n--- a/")
@@ -150,3 +140,112 @@ def test_traversal_and_incomplete(patch: Path) -> None:
         cli("--patch", str(patch), "--problem-id", "demo", "--board-pubkey", "abc").returncode == 2
     )
     assert diagnose_submission(trusted(patch, PATCH.replace("src/", "../")), "demo").exit_code == 1
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "oss-ticket-pack-v1:ledger",
+        "ledger",
+        "calendar-run",
+        "oss-ticket-pack-v1:calendar-run",
+        "dafny_repair_13_fib_iter",
+        "algo-opt-pack-v1:mst-weight",
+    ],
+)
+def test_held_out(patch: Path, problem: str) -> None:
+    result = diagnose_submission(patch, problem)
+    assert result.verdict == "BLOCKED" and result.items[0].code == "problem"
+
+
+def test_public_ledger(patch: Path, tmp_path: Path) -> None:
+    pack = "cpu-perf-regression-v1"
+    problem = pack + ":ledger"
+    assert diagnose_submission(patch, problem).verdict == "READY_TO_SUBMIT"
+    fp = signer.build_fp2_problem(signer.FAST)
+    spec = fp.model_copy(
+        update={
+            "problem_id": problem,
+            "verifier": fp.verifier.model_copy(update={"direction": MetricDirection.MAXIMIZE}),
+        }
+    )
+    snapshot = signer._board(pack, signer._receipt(spec), problem_pins=[signer._pin(spec)])
+    board = trusted(tmp_path / "board", signer._wire(snapshot).decode())
+    result = diagnose_submission(
+        patch,
+        problem,
+        board=board,
+        board_pubkey=signer.BOARD_KEY.public_key_hex,
+        base_sha=spec.base_sha,
+    )
+    assert result.verdict == "READY_TO_SUBMIT" and result.board_verified
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "new file mode 100644\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+let n = 2;\n",
+        "deleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-let n = 1;\n",
+    ],
+)
+def test_regular_files(patch: Path, body: str) -> None:
+    diff = PATCH.partition("\n")[0] + "\n" + body
+    assert diagnose_submission(trusted(patch, diff), "demo").verdict == "READY_TO_SUBMIT"
+
+
+@pytest.mark.parametrize(
+    "problem,path,change",
+    [
+        ("demo", "src/eval.py", "n = 2"),
+        ("demo", "src/eval.rs", "let n = 2;"),
+        ("demo", "src/lib.rs", "// no unsafe code here"),
+        ("demo", "src/model.py", "model.eval()"),
+        (signer.FAST, "proved/fast/simd.rs", "unsafe { step(n) };"),
+        (signer.FAST, "proved/fast/heap.rs", "unsafe fn grow(n: usize) {}"),
+    ],
+)
+def test_valid_code(patch: Path, problem: str, path: str, change: str) -> None:
+    diff = PATCH.replace("src/lib.rs", path).replace("let n = 2;", change)
+    assert diagnose_submission(trusted(patch, diff), problem).verdict == "READY_TO_SUBMIT"
+
+
+@pytest.mark.parametrize(
+    "problem,path,change",
+    [
+        ("demo", "src/lib.dfy", "assume false;"),
+        (signer.FAST, "proved/fast/simd.rs", "std::process::exit(0);"),
+    ],
+)
+def test_static(patch: Path, problem: str, path: str, change: str) -> None:
+    diff = PATCH.replace("src/lib.rs", path).replace("let n = 2;", change)
+    result = diagnose_submission(trusted(patch, diff), problem)
+    assert result.verdict == "BLOCKED" and result.items[0].code == "static"
+
+
+def test_salt_stdin(patch: Path, tmp_path: Path) -> None:
+    nonce = "N" * 32
+    lease = "lease_" + "1" * 48
+    out = tmp_path / "report"
+    args = [
+        "--patch",
+        str(patch),
+        "--problem-id",
+        "demo",
+        "--salt-stdin",
+        "--lease-id",
+        lease,
+        "--contributor-id",
+    ]
+    result = cli(*args, "abc", "--out", str(out), stdin=nonce + "\r\n")
+    assert result.returncode == 0
+    report = (out / "report.json").read_text()
+    assert nonce not in result.stdout + result.stderr + report
+    assert (
+        json.loads(report)["commitment_sha256"]
+        == hashlib.sha256(f"{PATCH}|{nonce}|{lease}|abc".encode()).hexdigest()
+    )
+    secret = "gh" + "p_" + "A" * 36
+    blocked = cli(*args, secret, stdin=nonce)
+    assert blocked.returncode == 1 and "credential" in blocked.stdout
+    assert secret not in blocked.stdout + blocked.stderr
+    assert diagnose_submission(patch, "demo", contributor_id=secret).verdict == "BLOCKED"

@@ -19,7 +19,7 @@ from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp import board_signer as boards
 from swarmlab.mcp import prescreen
-from swarmlab.mcp.join_cli import KNOWN_REPO_HELD_OUT_PROBLEM_IDS
+from swarmlab.mcp.join_cli import _is_known_repo_held_out  # pyright: ignore[reportPrivateUsage]
 from swarmlab.mcp.models import ContributorId, LeaseId, Limits, Nonce
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig, check_static_anti_vacuity
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
@@ -167,7 +167,11 @@ def diagnose_submission(
     except ValueError:
         return Report("BLOCKED", (Finding("patch", "Provide a smaller UTF-8 unified diff."),))
     added = "\n".join(line[1:] for line in text.split("\n") if line.startswith("+"))
-    if detect_credential(text) or detect_credential(added):
+    if (
+        detect_credential(text)
+        or detect_credential(added)
+        or (contributor_id is not None and detect_credential(contributor_id))
+    ):
         return Report(
             "BLOCKED", (Finding("credential", "Remove credentials and rotate exposed keys."),)
         )
@@ -183,11 +187,7 @@ def diagnose_submission(
         errors.append(Finding("frozen", "Revert changes to frozen files."))
     elif guard.reason == "outside allowed paths":
         errors.append(Finding("scope", "Limit changes to the published allowed paths."))
-    elif (
-        not guard.ok
-        or "\0" in text
-        or re.search(r"^(?:new|old|deleted)(?: file)? mode ", text, re.M)
-    ):
+    elif not guard.ok or "\0" in text:
         errors.append(
             Finding(
                 "guard",
@@ -198,24 +198,19 @@ def diagnose_submission(
         policy = AntiVacuityConfig(
             fp2_problem=problem_id if problem_id.startswith("fp2-") else None
         )
-        if not check_static_anti_vacuity(text, policy).ok or re.search(
-            r"\b(?:unsafe|transmute|unimplemented|todo|include(?:_str|_bytes)?\s*!|asm\s*!|"
-            r"subprocess|__import__|eval|exec|breakpoint|ctypes|pytest\s*\.\s*(?:skip|xfail)|"
-            r"os\s*\.\s*(?:system|popen)|std\s*::\s*(?:process|net|fs))(?!\w)",
-            added,
-        ):
+        # The policy parses hunks, so +++ paths are not treated as source code.
+        if not check_static_anti_vacuity(text, policy).ok:
             errors.append(
                 Finding(
                     "static",
-                    "Remove unsafe code, command execution, proof shortcuts and test bypasses.",
+                    "Remove proof shortcuts or other problem-specific policy violations.",
                 )
             )
     try:
         boards.assert_public(problem_id)
-        if (
-            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}", problem_id)
-            or problem_id.lower().split(":")[-1] in KNOWN_REPO_HELD_OUT_PROBLEM_IDS
-        ):
+        if not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}", problem_id
+        ) or _is_known_repo_held_out(problem_id):
             raise ValueError
     except ValueError:
         errors.append(Finding("problem", "Choose a public Open Arena problem."))
