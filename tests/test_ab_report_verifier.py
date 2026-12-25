@@ -621,6 +621,7 @@ def _fleet(
             )
             FleetRunner(cfg).run()
             end = time.time()
+            spent = get(folder / "status.json")["summary"]["cost_usd"]
             put(
                 folder / "meta.json",
                 dict(
@@ -636,6 +637,8 @@ def _fleet(
                     per_run_budget_usd=cfg.limits.per_run_budget_usd,
                     max_turns=cfg.limits.max_turns,
                     witness_policy="toy",
+                    router_before=dict(requests=0, equiv_cost_usd=0),
+                    router_after=dict(requests=2 if residue else 4, equiv_cost_usd=spent),
                 ),
             )
     return blocks
@@ -758,6 +761,118 @@ def test_router_spend_mismatch_on_one_control(tmp_path: Path) -> None:
     result = check(roots)
     assert result["verdict"] == "INCONCLUSIVE"
     assert "router_spend_mismatch" in result["blocks"][0][0]["flags"]
+
+
+@pytest.mark.parametrize("reason", ["max_turns", "rejected"])
+@pytest.mark.parametrize("first_cost", [0, 1e-9])
+@pytest.mark.parametrize("router_delta", [0.7, None])
+def test_unscored_unmetered_leg_quarantines_win(
+    tmp_path: Path, reason: str, first_cost: float, router_delta: float | None
+) -> None:
+    # C burns an unscored first leg (hidden $0.30 booked as 0 or 1e-9) before a $0.40 promotion.
+    # Even with a $0.70 router delta (within 2x of booked $0.40), the unmetered leg must quarantine.
+    roots = fixture(tmp_path, 6, (7, 7, 6))
+    for root in roots:
+        folder = root / ARMS[2]
+        rows = _events(folder / "ledger.jsonl")
+        status = get(folder / "status.json")
+        pair = (first_cost, 0.4)
+        for i, (row, leg) in enumerate(zip(rows, status["summary"]["legs"], strict=True)):
+            row["payload"]["spent_usd"] = leg["spent_usd"] = pair[i]
+        rows[0]["payload"].update(stop_reason=reason, metric=None)
+        status["summary"]["legs"][0].update(stop_reason=reason, metric=None)
+        total = round(sum(pair), 10)
+        status["summary"]["cost_usd"] = total
+        status["budget"].update(spent_usd=total, remaining_usd=round(1 - total, 10))
+        _save(folder / "ledger.jsonl", rows)
+        put(folder / "status.json", status)
+        meta = get(folder / "meta.json")
+        if router_delta is None:
+            del meta["router_before"], meta["router_after"]
+        else:
+            meta["router_after"]["equiv_cost_usd"] = 9 + router_delta
+        put(folder / "meta.json", meta)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "unmetered_spend" in result["flags"]
+    expected = (
+        ["missing_router_spend", "unmetered_spend"] if router_delta is None else ["unmetered_spend"]
+    )
+    for block in result["blocks"]:
+        assert block[2]["flags"] == expected
+
+
+@pytest.mark.parametrize("cost", [2e-7, 1e-5])
+def test_missing_router_spend_quarantines_near_zero_wins(tmp_path: Path, cost: float) -> None:
+    roots = fixture(tmp_path, 6, (7, 7, 6))
+    for root in roots:
+        folder = root / ARMS[2]
+        meta = get(folder / "meta.json")
+        del meta["router_before"], meta["router_after"]
+        put(folder / "meta.json", meta)
+        rows = _events(folder / "ledger.jsonl")
+        status = get(folder / "status.json")
+        for row, leg in zip(rows, status["summary"]["legs"], strict=True):
+            row["payload"]["spent_usd"] = leg["spent_usd"] = cost
+        total = round(2 * cost, 12)
+        status["summary"]["cost_usd"] = total
+        status["budget"].update(spent_usd=total, remaining_usd=round(1 - total, 12))
+        _save(folder / "ledger.jsonl", rows)
+        put(folder / "status.json", status)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "missing_router_spend" in result["flags"]
+    for block in result["blocks"]:
+        assert block[2]["flags"] == ["missing_router_spend"]
+
+
+def test_nominal_llm_turns_above_cost_eps_quarantine_win(tmp_path: Path) -> None:
+    # 150 nominal 1e-9 turns sum to 1.5e-7 > COST_EPS, even with matching router counters.
+    roots = fixture(tmp_path, 6, (7, 7, 6))
+    folder = roots[0] / ARMS[2]
+    ledger = folder / "ledger.jsonl"
+    rows = _events(ledger)
+    turn_cost = 1e-9
+    turns = 150
+    leg_cost = round(turns * turn_cost, 12)
+    turn_events = [
+        dict(
+            kind="llm.turn",
+            ts_ms=1050000 + t,
+            payload=dict(turn=t + 1, prompt_tokens=100, completion_tokens=10, cost_usd=turn_cost),
+        )
+        for t in range(turns)
+    ]
+    rows[0]["payload"]["spent_usd"] = leg_cost
+    rows[0]["payload"]["stop_reason"] = "max_turns"
+    rows[0]["payload"]["metric"] = None
+    _save(ledger, [*turn_events, *rows])
+    status = get(folder / "status.json")
+    status["summary"]["legs"][0].update(spent_usd=leg_cost, stop_reason="max_turns", metric=None)
+    total = round(leg_cost + 0.2, 12)
+    status["summary"]["cost_usd"] = total
+    status["budget"].update(spent_usd=total, remaining_usd=round(1 - total, 12))
+    put(folder / "status.json", status)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "unmetered_spend" in result["blocks"][0][2]["flags"]
+
+
+def test_arm_flags_stay_sorted_with_unequal_infra_errors(tmp_path: Path) -> None:
+    roots = fixture(tmp_path, 6, failure="infra_error")
+    folder = roots[0] / ARMS[0]
+    rows = _events(folder / "ledger.jsonl")
+    status = get(folder / "status.json")
+    rows[0]["payload"]["spent_usd"] = status["summary"]["legs"][0]["spent_usd"] = 0
+    status["summary"]["cost_usd"] = 0.2
+    status["budget"].update(spent_usd=0.2, remaining_usd=0.8)
+    _save(folder / "ledger.jsonl", rows)
+    put(folder / "status.json", status)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    arm_flags = result["blocks"][0][0]["flags"]
+    assert arm_flags == ["unequal_infra_errors", "unmetered_spend"]
+    assert arm_flags == sorted(arm_flags)
 
 
 def test_primary_endpoint_and_final_gain_both_required(tmp_path: Path) -> None:

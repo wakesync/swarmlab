@@ -346,6 +346,7 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 "board.read",
                 "metric.sample",
                 "witness.admission",
+                "llm.turn",
             ) or set(p).intersection(REQUIRED + EXTRA):
                 rows.append(dict(kind=kind, ts_ms=ts, payload=p))
         streams.append(rows)
@@ -530,6 +531,15 @@ def _compute(
         if wait >= 1000:
             flags.add("witness_contention")
         _signals(p, flags)
+        if event["kind"] == "llm.turn":
+            turn_cost = p.get("cost_usd")
+            if turn_cost is None:
+                flags.add("unmetered_spend")
+            else:
+                turn_usd = _number(turn_cost)
+                _require(turn_usd >= 0)
+                if turn_usd <= COST_EPS:
+                    flags.add("unmetered_spend")
         if event["kind"] == "oracle.verdict":
             aid = _text(p["attempt_id"])
             _require(aid not in oracles and aid not in completed)
@@ -585,8 +595,8 @@ def _compute(
             flags.add("witness_contention")
         cost = _number(leg["spent_usd"])
         _require(0 <= cost <= config.get("per_run_budget_usd", cost) + COST_EPS)
-        # Free and nominal pooled charges cannot locate a score on the cost axis.
-        if cost <= COST_EPS and (score is not None or reason in ("verified", "submitted")):
+        # Every leg shifts later promotions on the cost axis; unmetered spend invalidates AUPC.
+        if cost <= COST_EPS:
             flags.add("unmetered_spend")
         if incumbent is not None:
             width = cost if cap is None else min(cost, max(Fraction(), cap - spend))
@@ -1050,8 +1060,10 @@ def _block(
         baseline = config.get("baseline_metric")
         best = result["best_verified_s"]
         usd = aux.get("router_equiv_usd")
-        # Allow shared traffic up to the arm's own spend, but quarantine larger gaps.
-        if usd is not None and usd > max(2 * result["spend_usd"], COST_EPS):
+        # Require router spend counters; allow shared traffic up to the arm's own spend.
+        if usd is None:
+            local.add("missing_router_spend")
+        elif usd > max(2 * result["spend_usd"], COST_EPS):
             local.add("router_spend_mismatch")
         desc = _differences(baseline, best, usd, up)
         if report is not None:
@@ -1103,9 +1115,10 @@ def _block(
     }
     for key in ("infra_errors", "timeouts"):
         if len({r[key] for r in block}) != 1:
-            flags.add("unequal_" + key)
+            flag = "unequal_" + key
+            flags.add(flag)
             for arm in block:
-                arm["flags"].append("unequal_" + key)
+                arm["flags"] = sorted({*arm["flags"], flag})
     if (
         report is not None
         and "verdict" in report
