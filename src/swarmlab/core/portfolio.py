@@ -6,6 +6,7 @@ capabilities and global LLM inference headroom. Pure stdlib, no I/O or clocks.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ from typing import Literal, cast
 
 InferenceTier = Literal["frontier", "oss", "any"]
 _VALID_INFERENCE_TIERS: frozenset[str] = frozenset({"frontier", "oss", "any"})
+_TRACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class _FrozenMapping[K, V](Mapping[K, V]):
@@ -48,6 +50,21 @@ def _require_nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
     return value
+
+
+def validate_track_id(value: object, name: str = "track_id") -> str:
+    """Validate a safe, non-empty track identifier."""
+    if not isinstance(value, str) or not _TRACK_ID_RE.fullmatch(value) or ".." in value:
+        raise ValueError(
+            f"{name} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..', got {value!r}"
+        )
+    return value
+
+
+def _require_optional_track_id(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    return validate_track_id(value, name)
 
 
 def _require_int(
@@ -269,6 +286,7 @@ class HillSpec:
     backpressure_streak: int = 0
     backpressure_reason: str = ""
     recent_stderr_tails: tuple[str, ...] = ()
+    track_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.hill_id, "hill_id")
@@ -295,6 +313,12 @@ class HillSpec:
         _require_int(self.stall_pause_threshold, "stall_pause_threshold", minimum=1)
         _require_int(self.active_slots, "active_slots", minimum=0)
         _require_inference_tier(self.inference_tier, "inference_tier")
+        _require_optional_track_id(self.track_id, "track_id")
+
+    @property
+    def effective_track_id(self) -> str:
+        """Resolved track identifier, defaulting to ``hill_id`` when ``track_id`` is omitted."""
+        return self.hill_id if self.track_id is None else self.track_id
 
     @property
     def is_paused(self) -> bool:
@@ -604,12 +628,83 @@ def _reachable_free_slots(
     return total_free
 
 
+def _prefer_floor_hill(a: HillSpec, b: HillSpec, allocated: Mapping[str, int]) -> bool:
+    """Return True if ``a`` beats ``b`` for the next floor slot within a track.
+
+    Prioritizes unmet per-hill ``remaining_min_slots`` first, then exact integer
+    D'Hondt marginal gain ``effective_score / (1 + active + allocated)``,
+    breaking ties with ``_compare_hills`` (effective score descending, ``hill_id``).
+    """
+    a_needs_min = allocated[a.hill_id] < a.remaining_min_slots
+    b_needs_min = allocated[b.hill_id] < b.remaining_min_slots
+    if a_needs_min != b_needs_min:
+        return a_needs_min
+    if a_needs_min and b_needs_min:
+        return _compare_hills(a, b) < 0
+    a_denom = a.score_denominator * (1 + a.active_slots + allocated[a.hill_id])
+    b_denom = b.score_denominator * (1 + b.active_slots + allocated[b.hill_id])
+    lhs = a.score_numerator * b_denom
+    rhs = b.score_numerator * a_denom
+    if lhs != rhs:
+        return lhs > rhs
+    return _compare_hills(a, b) < 0
+
+
+def _prefer_track_candidate(
+    cand_a: tuple[str, int, HillSpec],
+    cand_b: tuple[str, int, HillSpec],
+) -> bool:
+    """Serve the track furthest below its floor; tie-break by hill score then track_id."""
+    tid_a, def_a, hill_a = cand_a
+    tid_b, def_b, hill_b = cand_b
+    if def_a != def_b:
+        return def_a > def_b
+    cmp_hills = _compare_hills(hill_a, hill_b)
+    if cmp_hills != 0:
+        return cmp_hills < 0
+    return tid_a < tid_b
+
+
+def _validate_track_floors(
+    track_floors: Mapping[str, int] | None,
+    hill_list: tuple[HillSpec, ...],
+    eligible_workers: tuple[WorkerCapability, ...],
+    headroom: PoolHeadroom,
+) -> dict[str, int] | None:
+    if track_floors is None:
+        return None
+    if not isinstance(track_floors, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError("track_floors must be a mapping of track_id to non-negative int")
+
+    known_tracks = {hill.effective_track_id for hill in hill_list}
+    normalized: dict[str, int] = {}
+    for raw_tid, raw_floor in cast(Mapping[object, object], track_floors).items():
+        tid = validate_track_id(raw_tid, "track_floors key")
+        floor = _require_int(raw_floor, f"track_floors[{tid!r}]", minimum=0)
+        if tid not in known_tracks:
+            raise ValueError(f"track_floors contains unknown track_id: {tid!r}")
+        normalized[tid] = floor
+
+    total_floor = sum(normalized.values())
+    total_active_slots = sum(hill.active_slots for hill in hill_list)
+    total_headroom_slots = total_active_slots + headroom.total_slots
+    total_worker_slots = total_active_slots + sum(w.free_slots for w in eligible_workers)
+    total_available_slots = min(total_headroom_slots, total_worker_slots)
+    if total_floor > total_available_slots:
+        raise ValueError(
+            f"sum of track_floors ({total_floor}) exceeds available total slots "
+            f"({total_available_slots})"
+        )
+    return dict(sorted(normalized.items()))
+
+
 def allocate_portfolio(
     hills: Iterable[HillSpec],
     workers: Iterable[WorkerCapability],
     headroom: PoolHeadroom,
     *,
     placement_strategy: Literal["spread", "pack"] = "spread",
+    track_floors: Mapping[str, int] | None = None,
 ) -> AllocationPlan:
     """Deterministically allocate new rollout slots across active hills.
 
@@ -623,9 +718,15 @@ def allocate_portfolio(
        either ``"oss"``-only or ``"frontier"``-only hills.
     5. Uses deterministic augmenting-path matching over the hill-worker bipartite
        graph so overlapping worker tag sets never strand feasible hills.
-    6. Satisfies remaining ``min_slots`` in effective-score descending order
-       (tie-break ``hill_id``), then proportionally water-fills remaining capacity.
-    7. Spreads across least-utilized workers by default. ``pack`` retains
+    6. When ``track_floors`` is provided, allocates each active track's
+       guaranteed floor first (serving the track furthest below its floor, and
+       within each track respecting per-hill ``min_slots``/``max_slots`` and
+       deterministic marginal-gain tie-breaking). Paused or exhausted tracks
+       release any unused floor slots to slack.
+    7. Satisfies remaining per-hill ``min_slots`` in effective-score descending
+       order (tie-break ``hill_id``), then proportionally water-fills remaining
+       slack capacity.
+    8. Spreads across least-utilized workers by default. ``pack`` retains
        legacy fewest-tags-first, then worker ID placement.
     """
     _require_instance(headroom, PoolHeadroom, "headroom")
@@ -653,6 +754,12 @@ def allocate_portfolio(
             (w for w in worker_list if w.is_rollout_eligible),
             key=lambda w: (len(w.tags), w.worker_id),
         )
+    )
+    normalized_floors = _validate_track_floors(
+        track_floors,
+        hill_list,
+        eligible_workers,
+        headroom,
     )
     available_by_hw: dict[str, int] = {}
     for worker in eligible_workers:
@@ -704,6 +811,86 @@ def allocate_portfolio(
     frontier_used = 0
     oss_used = 0
     any_used = 0
+
+    # Phase 0: satisfy guaranteed track floors first when configured.
+    if normalized_floors:
+        track_active: dict[str, int] = {tid: 0 for tid in normalized_floors}
+        for hill in hill_list:
+            tid = hill.effective_track_id
+            if tid in track_active:
+                track_active[tid] += hill.active_slots
+        track_allocated: dict[str, int] = {tid: 0 for tid in normalized_floors}
+        active_by_track: dict[str, list[HillSpec]] = {tid: [] for tid in normalized_floors}
+        for hill in active_hills:
+            tid = hill.effective_track_id
+            if tid in active_by_track:
+                active_by_track[tid].append(hill)
+
+        while frontier_used + oss_used + any_used < total_cap:
+            best_candidate: tuple[str, int, HillSpec] | None = None
+            for tid, floor_slots in normalized_floors.items():
+                deficit = floor_slots - (track_active[tid] + track_allocated[tid])
+                if deficit <= 0:
+                    continue
+                chosen_hill: HillSpec | None = None
+                for hill in active_by_track[tid]:
+                    if allocated[hill.hill_id] >= hill.remaining_max_slots:
+                        continue
+                    if (
+                        _available_inference_for_tier(
+                            hill.inference_tier,
+                            frontier_cap=frontier_cap,
+                            oss_cap=oss_cap,
+                            frontier_used=frontier_used,
+                            oss_used=oss_used,
+                            any_used=any_used,
+                        )
+                        <= 0
+                    ):
+                        continue
+                    if (
+                        _find_augmenting_path(
+                            hill.hill_id,
+                            matching_by_hill,
+                            worker_remaining,
+                            worker_to_hills,
+                        )
+                        is None
+                    ):
+                        continue
+                    if chosen_hill is None or _prefer_floor_hill(hill, chosen_hill, allocated):
+                        chosen_hill = hill
+                if chosen_hill is None:
+                    continue
+                candidate = (tid, deficit, chosen_hill)
+                if best_candidate is None or _prefer_track_candidate(candidate, best_candidate):
+                    best_candidate = candidate
+
+            if best_candidate is None:
+                break
+            win_tid, _, win_hill = best_candidate
+            next_usage = _consume_inference_slot(
+                win_hill.inference_tier,
+                frontier_cap=frontier_cap,
+                oss_cap=oss_cap,
+                frontier_used=frontier_used,
+                oss_used=oss_used,
+                any_used=any_used,
+            )
+            if next_usage is None:
+                break
+            if not _try_assign_one_slot(
+                win_hill.hill_id,
+                matching_by_hill,
+                worker_remaining,
+                assignments,
+                worker_to_hills,
+                spread_context,
+            ):
+                break
+            frontier_used, oss_used, any_used = next_usage
+            allocated[win_hill.hill_id] += 1
+            track_allocated[win_tid] += 1
 
     # Phase 1: satisfy remaining min_slots in effective-score descending order.
     for hill in active_hills:
