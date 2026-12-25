@@ -1759,11 +1759,10 @@ def test_invalid_claim_fields(world: World, change: Row) -> None:
 
 # Each kind of character that shows nothing but is not a control or format character, with both ends
 # of the ranges.
-BLANKS = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180d\u180f\u2800\u3164\ufe00\ufe0f\uffa0\U000e0100\U000e01ef"
+BLANKS = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180d\u180f\u2800\u3164\ufe00\ufe0f\uffa0\U0001d159\U000e0100\U000e01ef"
 VIETNAMESE = "Ng\u1ee7 \u0111\u1ee7 gi\u1ea5c gi\u1ea3m \u0111au"  # Enough sleep reduces pain.
 
-# Hypothesis, and whether it has a visible character by the rule for claim statements in the blind
-# grader reconciler.
+# Hypothesis and whether it has a visible character.
 SAMPLES: list[tuple[str, bool]] = [
     ("\u200d", False),
     ("\u200c", False),
@@ -1774,6 +1773,8 @@ SAMPLES: list[tuple[str, bool]] = [
     *((f" {blank}\u3000{blank}", False) for blank in BLANKS),
     *((f"\u200d{blank}\u200c", False) for blank in BLANKS),
     (BLANKS, False),
+    (" \U0001d159\u200d", False),
+    ("\U0001d159字", True),
     ("\u0301", False),  # Combining marks alone: accent, Hindi vowel sign, enclosing keycap.
     ("\u093e", False),
     (" \u20e3\u200d", False),
