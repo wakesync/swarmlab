@@ -81,6 +81,19 @@ def test_partition_is_deterministic_and_ignores_input_order() -> None:
     assert gate._partition_tests(files, 8) == gate._partition_tests(files[::-1], 8)
 
 
+def test_unmeasured_files_spread_evenly_despite_skewed_known_costs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known = {f"tests/test_known_{i}.py": 100 for i in range(7)}
+    monkeypatch.setattr(gate, "TEST_SECONDS", known)
+    new = [f"tests/test_new_{i}.py" for i in range(16)]
+    files = [*known, *new]
+    shards = gate._partition_tests(files, 8)
+    assert shards == gate._partition_tests(files[::-1], 8)
+    assert sorted(name for shard in shards for name in shard) == sorted(files)
+    assert all(len(set(shard).intersection(new)) == 2 for shard in shards)
+
+
 def test_eight_shards_are_balanced_by_recorded_seconds() -> None:
     loads = [
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
