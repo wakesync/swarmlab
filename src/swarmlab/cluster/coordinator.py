@@ -905,16 +905,28 @@ class CoordinatorStateStore:
                 "vm_id TEXT NOT NULL, state TEXT NOT NULL, acquired_at REAL NOT NULL, "
                 "expires_at REAL NOT NULL)"
             )
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(shards)")}
+            if "budget_cap_micros" not in columns:
+                raise ValueError("legacy coordinator schema: archive it and start a fresh run")
+            # Migrate legacy global (node_id, slot_index) active unique index to per-run scope
+            # so concurrent or successor run-scoped owners on the same slot do not collide.
+            legacy_idx = self._conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'index' AND name = 'idx_leases_active_physical'"
+            ).fetchone()
+            if legacy_idx is not None:
+                self._conn.execute("DROP INDEX idx_leases_active_physical")
             self._conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_active_physical "
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_active_run_slot "
+                "ON slot_leases(run_id, node_id, slot_index) WHERE state = 'active'"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_leases_active_slot "
                 "ON slot_leases(node_id, slot_index) WHERE state = 'active'"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_leases_run_state ON slot_leases(run_id, state)"
             )
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(shards)")}
-            if "budget_cap_micros" not in columns:
-                raise ValueError("legacy coordinator schema: archive it and start a fresh run")
             if self._run_id is None:
                 # Unscoped owner takes the whole database: restart retires all active leases.
                 self._conn.execute("UPDATE slot_leases SET state='retired' WHERE state='active'")
@@ -1056,12 +1068,29 @@ class CoordinatorStateStore:
                     raise ValueError(
                         f"slot_index {slot_index} outside shard range [{start}, {start + count})"
                     )
-                # Retire expired active leases on this physical slot before claiming.
-                self._conn.execute(
-                    "UPDATE slot_leases SET state = 'expired' "
-                    "WHERE node_id = ? AND slot_index = ? AND state = 'active' AND expires_at <= ?",
-                    (node_id, slot_index, self._clock()),
-                )
+                if self._run_id is None:
+                    # Unscoped owner enforces global physical-slot exclusivity across all runs.
+                    self._conn.execute(
+                        "UPDATE slot_leases SET state = 'expired' "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND expires_at <= ?",
+                        (node_id, slot_index, self._clock()),
+                    )
+                    conflict = self._conn.execute(
+                        "SELECT 1 FROM slot_leases "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' LIMIT 1",
+                        (node_id, slot_index),
+                    ).fetchone()
+                    if conflict is not None:
+                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                else:
+                    # Run-scoped owner reclaims only its own expired leases; peer runs stay isolated.
+                    self._conn.execute(
+                        "UPDATE slot_leases SET state = 'expired' "
+                        "WHERE run_id = ? AND node_id = ? AND slot_index = ? "
+                        "AND state = 'active' AND expires_at <= ?",
+                        (run_id, node_id, slot_index, self._clock()),
+                    )
                 self._conn.execute(
                     "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
                     "cohort_id, agent_id, vm_id, state, acquired_at, expires_at) "
