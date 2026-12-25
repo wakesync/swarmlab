@@ -231,6 +231,22 @@ KNOWN_REPO_HELD_OUT_BY_PACK: Mapping[str, frozenset[str]] = {
             "intervals",
         }
     ),
+    "rust-perf-pack-v1": frozenset(
+        {
+            "pack11",
+            "varints",
+            "morton",
+            "select_set",
+            "quotients",
+            "planar",
+            "top_eight",
+            "buckets",
+            "dense_rank",
+            "cyclic",
+            "records",
+            "recent",
+        }
+    ),
     "oss-ticket-pack-v1": frozenset(
         {
             "pointer",
