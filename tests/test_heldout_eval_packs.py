@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import runpy
 import shutil
 import socket
 import subprocess
@@ -17,6 +18,7 @@ import pytest
 from swarmlab.adapters import algo_opt_pack as algo
 from swarmlab.adapters import cpu_perf_regression as cpu
 from swarmlab.adapters import oss_ticket_pack as oss
+from swarmlab.rlvr import decontamination
 from swarmlab.rlvr import distill as d
 from swarmlab.rlvr import gym_eval as g
 from swarmlab.rlvr import heldout_eval_packs as h
@@ -251,6 +253,65 @@ def test_answered_rows_pass_the_real_evaluator(files: Files, tmp_path: Path) -> 
     }
 
 
+@pytest.mark.parametrize("name", [h.REPO_FILE, h.HARNESS_FILE])
+def test_projected_split_runs_through_the_real_decontamination_audit(
+    tmp_path: Path, files: Files, tasks: list[h.GymTask], name: str
+) -> None:
+    def audit(train: list[g.Row], held: list[g.Row]) -> g.Row:
+        for side, rows in (("train", train), ("held", held)):
+            text = "".join(g.canonical(row) + "\n" for row in rows)
+            (tmp_path / side).write_text(text)
+        return decontamination.check([tmp_path / "train"], [tmp_path / "held"])
+
+    def train_row(problem_id: str, prompt: str, answer: str) -> g.Row:
+        messages = [dict(role="user", content=prompt), dict(role="assistant", content=answer)]
+        return dict(problem_id=problem_id, messages=messages)
+
+    def hits(report: g.Row) -> set[tuple[str, str]]:
+        assert report["status"] == "contaminated"
+        return {
+            (report["train"][hit["train"]]["id"], report["held_out"][hit["held_out"]]["id"])
+            for hit in report["matches"]
+        }
+
+    rows = rows_of(files, name)
+    with pytest.raises(ValueError, match="unsupported row field"):
+        audit([train_row("train", "Say hello.", "Hello.")], rows)
+
+    held = [h.to_decontamination_row(row) for row in rows]
+    # inversion_rank is left out: its AST overlaps the held-out longest_lis by 0.804,
+    # just above the audit's 0.80 review threshold.
+    train = [
+        train_row(task.problem_id, f"{task.goal}\n```python\n{task.source}```", "Done.")
+        for task in tasks
+        if not task.held_out and task.problem_id != f"{ALGO}:inversion_rank"
+    ]
+    assert len(train) == 31
+    report = audit(train, held)
+    assert (report["status"], report["matches"]) == ("clean", [])
+    assert sum(item["kind"] == "row" for item in report["held_out"]) == len(rows) == 12
+
+    copied = train_row("copied", held[0]["messages"][1]["content"], "Done.")
+    found = hits(audit([*train, copied], held))
+    assert ("copied@1:32/user0", f"{rows[0]['problem_id']}@1:1/user0") in found
+
+    solution = (
+        "def solve(records):\n    seen = {}\n    for key, weight in records:\n"
+        "        if key not in seen or seen[key] < weight:\n            seen[key] = weight\n"
+        "    return [seen[key] for key in sorted(seen, reverse=True)]\n"
+    )
+    train.append(train_row("solution", "Say hello.", solution))
+    assert audit(train, held)["status"] == "clean"
+    held[0] = h.to_decontamination_row(rows[0], assistant_text=solution)
+    assert hits(audit(train, held)) == {("solution@1:32", f"{rows[0]['problem_id']}@1:1")}
+
+
+@pytest.mark.parametrize("pack", [ALGO, CPU])
+def test_prompt_imports_match_the_pack_worker(pack: str) -> None:
+    worker = runpy.run_path(str(h.PROBLEMS / pack / "bench.py"))
+    assert set(h.PACKS[pack].imports) == set(worker["EXPORTS"])
+
+
 # Pack drift ----------------------------------------------------------------
 
 
@@ -278,7 +339,7 @@ def repin(problems: Path, pack: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("pack", [ALGO, CPU, OSS])
-@pytest.mark.parametrize("fault", ["lock", "file", "extra", "missing", "symlink", "pack"])
+@pytest.mark.parametrize("fault", ["lock", "file", "extra", "empty", "missing", "symlink", "pack"])
 def test_pack_drift_is_refused(problems: Path, tmp_path: Path, pack: str, fault: str) -> None:
     root = problems / pack
     target = next(root.glob("*/*.py*"))
@@ -288,6 +349,8 @@ def test_pack_drift_is_refused(problems: Path, tmp_path: Path, pack: str, fault:
         target.write_text(target.read_text() + "\n")
     elif fault == "extra":
         (root / "extra.py").write_text("")
+    elif fault == "empty":
+        (root / "extra").mkdir()
     elif fault == "missing":
         target.unlink()
     elif fault == "symlink":

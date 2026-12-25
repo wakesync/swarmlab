@@ -85,7 +85,16 @@ class PackPin:
     imports: tuple[str, ...] = ()
 
 
-_IMPORTS = ("collections", "bisect", "heapq", "itertools", "math", "statistics", "array")
+_IMPORTS = (
+    "collections",
+    "bisect",
+    "heapq",
+    "itertools",
+    "math",
+    "statistics",
+    "array",
+    "functools",
+)
 OSS = "oss-ticket-pack-v1"
 PACKS = {
     "algo-opt-pack-v1": PackPin(
@@ -96,7 +105,7 @@ PACKS = {
         "verify_candidate",
         "materialize_task",
         "verdict == 'pass' and improved",
-        (*_IMPORTS, "functools"),
+        _IMPORTS,
     ),
     "cpu-perf-regression-v1": PackPin(
         "72c4d8b26e0c59e22b5b81898572767773c43d77932ed404a59ba06d093c52bb",
@@ -242,7 +251,11 @@ def _pack_files(problems: Path, pack: str) -> dict[str, bytes]:
             except OSError as exc:
                 raise _open_error(exc, pack) from None
             try:
-                for child in _names(folder, pack):
+                children = _names(folder, pack)
+                if not children:
+                    # The lock lists only files, so it cannot reveal an empty directory.
+                    raise RefusedError(f"{pack}: empty directory")
+                for child in children:
                     files[f"{name}/{child}"] = _read(folder, child, pack)
             finally:
                 os.close(folder)
@@ -476,6 +489,28 @@ def evaluation_messages(row: Row) -> list[Row]:
         dict(role="system", content=row["system_prompt"]),
         dict(role="user", content=row["prompt"]),
     ]
+
+
+def to_decontamination_row(row: Row, *, assistant_text: str = "No answer.") -> Row:
+    """Project one split row into the chat schema that ``decontamination.check`` accepts.
+
+    The audit requires an assistant turn and refuses the verifier contract and other fields
+    it does not know. Pass the student's reply as ``assistant_text`` to audit it too. The
+    system prompt is kept, so training rows that share this harness are reported.
+    """
+    identity = (
+        "problem_id",
+        "pack_id",
+        "task_id",
+        "problem_family",
+        "repo_id",
+        "harness_id",
+        "split",
+    )
+    return dict(
+        **{key: row[key] for key in identity},
+        messages=[*evaluation_messages(row), dict(role="assistant", content=assistant_text)],
+    )
 
 
 # Bundle --------------------------------------------------------------------
