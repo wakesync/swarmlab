@@ -3670,6 +3670,38 @@ def test_evidence_conflicts(tmp_path: Path, key: str, source: str) -> None:
         assert key not in trace.witness_meta
 
 
+@pytest.mark.parametrize("key", ["served_model", "provider_model"])
+@pytest.mark.parametrize("source", ["missing", "matching", "conflicting", "closed"])
+def test_telemetry_turn_can_restrict_but_not_supply_a_name(
+    tmp_path: Path, key: str, source: str
+) -> None:
+    _make_problem(tmp_path)
+    other = "provider_model" if key == "served_model" else "served_model"
+    metadata = {other: "qwen", "rights_class": "open_weight_oss"}
+    if source != "missing":
+        metadata[key] = "qwen"
+    _make_attempt(tmp_path, attempt_id="old", model_name="", metadata=metadata)
+    _make_receipt(tmp_path, attempt_id="old", receipt_id="proof")
+    name = {"conflicting": "mistral", "closed": "claude"}.get(source, "qwen")
+    turn = {"attempt_id": "old", "rollout_id": "roll", key: name, other: "qwen"}
+    _create_telemetry_db(
+        tmp_path / "telemetry.sqlite",
+        run_id="run",
+        events=[(1, "llm.turn", {"payload": turn})],
+    )
+    traces, _ = harvest_run(tmp_path, HarvestConfig(min_replicates=1))
+    if source == "closed":
+        assert not traces
+        return
+    (trace,) = traces
+    assert trace.witness_meta[other] == "qwen"
+    if source == "matching":
+        assert trace.witness_meta[key] == "qwen"
+    else:
+        assert key not in trace.witness_meta
+    assert trace.provenance_incomplete is (source == "conflicting")
+
+
 @pytest.mark.parametrize("key", ["served_model", "provider_model", "rights_class"])
 def test_evidence_turn_only(tmp_path: Path, key: str) -> None:
     path = _evidence_episode(tmp_path)
