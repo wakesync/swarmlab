@@ -21,6 +21,13 @@ completeness: anyone with write access to the board database can delete posts
 (including FAILURE dead ends) and later readers proceed without them. The
 board database must therefore stay coordinator-private.
 
+Reads stay inside one run by default. ``FleetBoardConfig(cross_run=True)`` lets a
+run also read unpinned posts that other runs left in the same database under the
+same cohort, board scope and signing key, so one-episode processes can share
+memory. Every such process needs the same persistent key: a run that generates
+its own key can neither read nor contribute memory. ``isolated`` readers get
+nothing in this mode.
+
 After the Witness verdict:
 
 - ``FINDING`` (agent, unverified): the agent's own hypothesis, posted through
@@ -62,6 +69,7 @@ from .board import (
     BoardPost,
     BoardStore,
     BoardValidationError,
+    verify_cross_run_page,
     verify_page,
 )
 from .coordinator import CoordinatorStateStore, ShardPlacement
@@ -157,7 +165,8 @@ class FleetBoardConfig:
 
     ``db_path`` holds both the coordinator lease tables and the signed board.
     ``keypair`` must be stable across restarts of the same run (the board binds
-    the first pubkey it sees); tests pass a fixed seed.
+    the first pubkey it sees); tests pass a fixed seed. ``cross_run`` opts in to
+    reading other runs' posts from the same cohort, scope and key.
     """
 
     db_path: Path
@@ -169,8 +178,11 @@ class FleetBoardConfig:
     lease_ttl_s: float = 4 * 3600.0
     min_post_interval_seconds: float = 0.0
     max_slots_per_node: int = 64
+    cross_run: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.cross_run) is not bool:
+            raise ValueError("cross_run must be a bool")
         if board_slug(self.cohort_id) != self.cohort_id:
             raise ValueError("cohort_id must match ^[a-z0-9][a-z0-9_-]*$")
         if not 1 <= self.read_limit <= 100:
@@ -515,6 +527,26 @@ class FleetBoard:
 
     # -- reads -------------------------------------------------------------
 
+    def _memory_cohort(self) -> str | None:
+        return self._config.cohort_id if self._config.cross_run else None
+
+    def _verify_read(self, posts: tuple[BoardPost, ...]) -> None:
+        """Re-check a store page at the adapter boundary; raise on any untrusted post."""
+        cohort = self._memory_cohort()
+        if cohort is None:
+            valid = all(post.run_id == self.run_id for post in posts) and verify_page(
+                posts, self.pubkey_hex
+            )
+        else:
+            scope = self._config.board_scope
+            valid = all(
+                post.run_id == self.run_id or post.board_scope == scope for post in posts
+            ) and verify_cross_run_page(
+                posts, self.pubkey_hex, run_id=self.run_id, cohort_id=cohort
+            )
+        if not valid:
+            raise BoardIntegrityError("board page failed verification against trusted key")
+
     def read_notes(self, episode: BoardEpisode) -> tuple[BoardPost, ...]:
         """Scope-filtered posts for ``episode``, verified against the trusted run key.
 
@@ -522,11 +554,15 @@ class FleetBoard:
         adapter never trusts the store layer it was handed. Raises
         :class:`BoardIntegrityError` when any post fails verification.
         """
-        posts = self._board.read_posts(episode.token, limit=self._config.read_limit)
-        if any(post.run_id != self.run_id for post in posts) or not verify_page(
-            posts, self.pubkey_hex
-        ):
-            raise BoardIntegrityError("board page failed verification against trusted key")
+        if self._config.cross_run and self._config.board_scope == "isolated":
+            return ()
+        posts = self._board.read_posts(
+            episode.token,
+            limit=self._config.read_limit,
+            cross_run=self._config.cross_run,
+            cohort_id=self._memory_cohort(),
+        )
+        self._verify_read(posts)
         return posts
 
     def read_notes_since(
@@ -540,7 +576,8 @@ class FleetBoard:
         """Scope-filtered posts with ``seq > after_seq``, verified against the trusted key.
 
         Preserves strict fail-closed verification against ``self.pubkey_hex`` and
-        ``self.run_id``. For ``isolated`` scope, returns ``()`` (zero peer posts).
+        ``self.run_id`` (or the cohort, for other runs' posts under ``cross_run``).
+        For ``isolated`` scope, returns ``()`` (zero peer posts).
         """
         if type(after_seq) is not int or not 0 <= after_seq <= _MAX_SQLITE_INT:
             raise BoardValidationError(f"after_seq must be an int in [0, {_MAX_SQLITE_INT}]")
@@ -557,11 +594,10 @@ class FleetBoard:
             tag=tag,
             since_seq=after_seq,
             limit=effective_limit,
+            cross_run=self._config.cross_run,
+            cohort_id=self._memory_cohort(),
         )
-        if any(post.run_id != self.run_id for post in posts) or not verify_page(
-            posts, self.pubkey_hex
-        ):
-            raise BoardIntegrityError("board page failed verification against trusted key")
+        self._verify_read(posts)
         if any(post.seq <= after_seq for post in posts):
             raise BoardIntegrityError("board store returned post at or before cursor")
         if tag is not None and any(tag not in post.tags for post in posts):
