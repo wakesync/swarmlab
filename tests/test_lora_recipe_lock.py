@@ -734,10 +734,10 @@ def test_unsupported_pack_row(case: Path) -> None:
 
 
 def test_unknown_held_out_row(case: Path) -> None:
-    """The trainer accepts this: it only counts held-out tasks and packs."""
+    """Both ``gym_eval.preflight`` and the recipe lock refuse unknown tasks in known packs."""
     problem = f"{held_out_task().pack}:unknown"
     edit_row(case, g.FILES["repo"], lambda r: r.update(problem_id=problem))
-    assert codes(case) == {"UNREGISTERED_TASK"}
+    assert codes(case) == {"ABLATION_REFUSED", "UNREGISTERED_TASK"}
 
 
 # Each builds the ID fields of a training row from a real held-out task.
