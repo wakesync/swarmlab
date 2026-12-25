@@ -16,8 +16,10 @@ Identical patches under multiple handles are warnings, not proof of copying.
 
 No sequence, milestone, promotion flag or per-entry wrapper signature exists.
 Only displayed leaders are compared. One snapshot cannot show order or regression.
-Warn about removed rows or newly listed receipts verified before the previous
-snapshot of that pack. There is no withdrawal marker; a worse leader still fails.
+A receipt missing from the next supplied snapshot of its pack is incomplete, even
+if the leader holds or improves: there is no withdrawal marker to explain it.
+A worse leader is still refused. Warn about newly listed receipts verified before
+the previous snapshot of that pack.
 The board signer alone vouches for attribution, evidence level, sandbox kind
 and dates. Unsupplied snapshots, replay,
 false clocks, copying, incorrect pins and omissions from the deny lists cannot be
@@ -71,8 +73,8 @@ LIMITS = (
     "Shared patches do not prove copying.",
     "No sequence, milestone, promotion flag or separate entry signature. Require increasing "
     "snapshot times per pack and non-regressing rank one per observed pack/problem; ties allowed. "
-    "No withdrawal marker: a worse leader still fails. Removed rows and late additions "
-    "are warnings. One snapshot cannot establish order or regression. Cannot detect "
+    "No withdrawal marker: removed rows are incomplete and a worse leader is refused. "
+    "Late additions are warnings. One snapshot cannot establish order or regression. Cannot detect "
     "snapshots not supplied, stale replay or false clocks.",
     "Rows are one-based input positions (0 for a general finding). For removals, "
     "the row is in the prior snapshot. Receipt mismatches refer to the sidecar.",
@@ -321,7 +323,8 @@ def audit(
                 _, prior_index, prior_rows = history[pack]
                 for rid, number in prior_rows.items():
                     if rid not in rows:
-                        note("warning", "row_removed", index, number, prior=prior_index)
+                        # Unexplained omission: never certify it as consistent.
+                        note("incomplete", "row_removed", index, number, prior=prior_index)
             history[pack] = (now, index, rows)
         leaders: set[tuple[str, str]] = set()
         for row in ranked["rows"]:

@@ -196,10 +196,12 @@ def test_only_rank_one_is_frontier(pack: str, better: float, worse: float) -> No
     first = _row(pack)
     old = _board(first)
     low = _row(pack, "b", worse)
-    tie = _board(low, first, _row(pack, "tie"), at=NOW + 1)
-    improved = _board(_row(pack, "c", better), at=NOW + 2)
+    equal = _row(pack, "tie")
+    tie = _board(low, first, equal, at=NOW + 1)
+    improved = _board(low, first, equal, _row(pack, "c", better), at=NOW + 2)
     good = _audit(old, tie, improved)
     assert good["verdict"] == "CONSISTENT" and good["frontier_comparisons"] == 2
+    assert _codes(good) == {"late_receipt"}
     regression = _audit(old, _board(low, at=NOW + 1))
     assert regression["verdict"] == "REFUSED" and _codes(regression) == {
         "frontier_regression",
@@ -450,7 +452,7 @@ def test_pack_clocks_and_receipt_arrival() -> None:
         assert report["verdict"] == "CONSISTENT"
         assert _codes(report) == ({"late_receipt"} if offset < 0 else set())
     removal = _audit(_board(old, new), other, _board(new, at=NOW + 1))
-    assert removal["verdict"] == "CONSISTENT" and _codes(removal) == {"row_removed"}
+    assert removal["verdict"] == "INCOMPLETE" and _codes(removal) == {"row_removed"}
     finding = removal["findings"][0]
     assert (finding["snapshot"], finding["prior_snapshot"]) == (3, 1)
     assert finding["row"] == 1 + int(new.receipt_id < old.receipt_id)
@@ -578,8 +580,66 @@ def test_frontier_scope_and_best_retained() -> None:
         receipt = _row(MAX, "y", 1.0, problem_id=problem)
         board = _resign(second, receipt.model_dump(mode="json"), pack_id=pack)
         independent = _audit(first, board, pins=[_pin(MAX), pin])
-        assert independent["verdict"] == "CONSISTENT" and independent["frontier_comparisons"] == 0
-        assert _codes(independent) == ({"row_removed"} if pack == MAX else set())
+        assert independent["frontier_comparisons"] == 0
+        assert (independent["verdict"], _codes(independent)) == (
+            ("INCOMPLETE", {"row_removed"}) if pack == MAX else ("CONSISTENT", set())
+        )
+
+
+@pytest.mark.parametrize("pack,better,worse", [(MIN, 1.0, 2.0), (MAX, 2.0, 1.0)])
+def test_removed_receipt_is_never_consistent(pack: str, better: float, worse: float) -> None:
+    leader, low = _row(pack), _row(pack, "low", worse)
+    first = _board(leader, low)
+    unchanged = _board(leader, at=NOW + 1)
+    improved = _board(leader, _row(pack, "best", better), at=NOW + 1)
+    replaced = _board(low, _row(pack, "best", better), at=NOW + 1)
+    # Listing the receipt again later does not explain the omission.
+    restored = _board(leader, low, at=NOW + 2)
+    for later in ([unchanged], [improved], [replaced], [unchanged, restored]):
+        report = _audit(first, *later)
+        assert report["verdict"] == "INCOMPLETE"
+        (finding,) = [f for f in report["findings"] if f["code"] == "row_removed"]
+        assert finding["level"] == "incomplete"
+        assert (finding["snapshot"], finding["prior_snapshot"]) == (2, 1)
+        assert b"- incomplete: row_removed (snapshot 2" in audit.render(report)["AUDIT.md"]
+    # Any refusal still wins, whether in the same snapshot or elsewhere in the audit.
+    regression = _audit(first, _board(low, at=NOW + 1))
+    assert regression["verdict"] == "REFUSED"
+    assert _codes(regression) == {"frontier_regression", "row_removed"}
+    blocked = canonical_json_bytes({"held_out": [pack], "never_train": []})
+    held_out = _audit(first, unchanged, manifest=blocked)
+    assert held_out["verdict"] == "REFUSED"
+    assert _codes(held_out) == {"restricted_task", "row_removed"}
+
+
+def test_cli_removed_receipt_exit_codes(tmp_path: Path) -> None:
+    pin = _pin(MIN)
+    leader, low = _row(), _row(MIN, "low", 2.0)
+    args = [
+        "--board-key",
+        KEY.public_key_hex,
+        "--witness-key",
+        WITNESS_KEY.public_key_hex,
+        "--allow",
+        MIN,
+        MIN,
+        pin.pack_sha256,
+        pin.lock_sha256,
+        pin.direction.value,
+        "--manifest",
+        str(_file(tmp_path / "split", MANIFEST)),
+        "--manifest-sha256",
+        hashlib.sha256(MANIFEST).hexdigest(),
+        "--snapshot",
+        str(_file(tmp_path / "first", _board(leader, low))),
+    ]
+    for kept, code, verdict in ((leader, 2, "INCOMPLETE"), (low, 1, "REFUSED")):
+        later = _file(tmp_path / f"later{code}", _board(kept, at=NOW + 1))
+        out = tmp_path / f"out{code}"
+        result = _cli(*args, "--snapshot", str(later), "--out-dir", str(out))
+        assert (result.returncode, result.stdout) == (code, verdict + "\n")
+        report = json.loads((out / "audit.json").read_bytes())
+        assert report["verdict"] == verdict and "row_removed" in _codes(report)
 
 
 def test_cli_policy_and_io_precedence(tmp_path: Path) -> None:
