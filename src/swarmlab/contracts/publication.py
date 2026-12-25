@@ -2,6 +2,18 @@
 
 Build input is JSON matching Bundle. Report grammar is deliberately conservative:
 each nonblank line is an assertion ending in [claim_id], with one sentence per line.
+
+The reader supplies what a bundle cannot prove about itself: trusted publisher and Witness
+keys and, for claims labelled independently replicated, a quorum audit. This layer may not
+import ``cluster.witness_quorum_audit``, so ``scripts/srps.py`` passes it in.
+
+Empirical bundles are never ``VALID`` in v0.1. The scan here refuses recognizable personal
+records but cannot show that none are present, so an independent privacy gate is still needed.
+``Result.gaps`` names each missing piece in fixed text.
+
+Declared but not proven: that graders were blind to each other, that the supplied prompts,
+traces and development data are all that agents saw, that the sealed IDs are the whole split
+behind ``split_sha256``, and that a recomputation listed in the lock was run.
 """
 
 import json
@@ -11,9 +23,10 @@ import secrets
 import shlex
 import shutil
 import stat
+import string
 import unicodedata
 from collections import Counter
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
@@ -28,7 +41,6 @@ from .atomic import atomic_place_new
 from .hashing import canonical_json_bytes as encode
 from .hashing import compute_receipt_id
 from .models import (
-    EvidenceLevel,
     Verdict,
     VerificationReceipt,
     hostile_set_digest,
@@ -67,8 +79,8 @@ Tier = Literal[
 _HUMAN = {"human_effect", "observational", "rct", "meta_analysis"}
 _COMPUTE = {"measurement", "recomputation"}
 _ALLOWED = {
-    "executable": _COMPUTE,
-    "computational": _COMPUTE,
+    "executable": {"measurement"},
+    "computational": _COMPUTE | {"computational"},
     "human_effect": _HUMAN,
     "observational": _HUMAN,
     "rct": {"rct"},
@@ -77,6 +89,10 @@ _ALLOWED = {
     "mechanistic": {"mechanistic"},
     "empirical": _HUMAN | {"animal", "mechanistic", "empirical"},
 }
+Certainty = Literal["very_low", "low", "moderate", "high"]
+_RANK: dict[Certainty, int] = {"very_low": 0, "low": 1, "moderate": 2, "high": 3}
+# Takes every receipt and maps receipt_id to the witness_quorum_audit verdict of its attempt.
+type QuorumAudit = Callable[[Sequence[VerificationReceipt]], Mapping[str, str]]
 Outcome = Literal[
     "promoted", "verified_not_promoted", "screened_out", "rejected", "no_patch", "infra_error"
 ]
@@ -172,11 +188,20 @@ class Corpus(Record):
     exclusion_rules: Text | None = None
 
 
+class Resolution(Record):
+    """Why a conflicting study does not decide the claim, and which cited study shows it."""
+
+    reason: Text
+    source_id: Text
+
+
 class Citation(Record):
     source_id: Text
     quote: Text
     offset: NonNegativeInt
     contradicts: bool = False
+    certainty: Certainty | None = None
+    resolution: Resolution | None = None
 
 
 class Measurement(Record):
@@ -194,6 +219,7 @@ class Claim(Record):
         default_factory=list[Citation | Measurement | Recomputed]
     )
     disclosures: list[Text] = Field(default_factory=list)
+    certainty: Certainty | None = None
     prediction: Text | None = None
     comparative: bool = False
     matched_blocks: NonNegativeInt = 0
@@ -211,6 +237,7 @@ class Episode(Record):
     conditions: Text
     evidence: Text
     retry: Text
+    receipts: list[Digest] = Field(default_factory=list)
 
 
 class Ledger(Record):
@@ -225,14 +252,38 @@ class Ledger(Record):
 class Check(Record):
     version: Text
     inputs: list[Digest] = Field(min_length=1)
-    result: Literal["pass", "fail", "not_applicable", "skipped", "lookup_failed"] | None = None
+    result: Literal["pass", "fail", "flag", "not_applicable", "skipped", "lookup_failed"] | None = (
+        None
+    )
     unaffected_reason: Text | None = None
     reason: Text | None = None
     affected_claims: list[Identifier] = Field(default_factory=list)
 
 
+class Judgement(Record):
+    tier: Tier
+    certainty: Certainty
+    reason: Text
+
+
+class Grader(Record):
+    grader_id: Text
+    family: Text
+    judgements: dict[Identifier, Judgement]
+
+
+class Disagreement(Record):
+    claim_id: Identifier
+    field: Literal["tier", "certainty"]
+    note: Text
+
+
 class Audit(Record):
     checks: dict[Identifier, Check]
+    graders: list[Grader] = Field(default_factory=list[Grader])
+    disagreements: list[Disagreement] = Field(default_factory=list[Disagreement])
+    # A signed run of the unmodified base (empty patch) on the locked harness.
+    baseline_receipt_id: Digest | None = None
     sealed_ids: list[Text] = Field(default_factory=list)
     sealed_digests: list[Digest] = Field(default_factory=list)
     prompts: list[str] = Field(default_factory=list)
@@ -252,7 +303,8 @@ class Harness(Record):
     environment_digest: Digest
     dataset_digests: list[Digest]
     replicate_count: PositiveInt
-    noise_floor: float = Field(ge=0)
+    noise_floor: float = Field(ge=0)  # Absolute, in units of the metric.
+    baseline_metric: float | None = None
     hostile_mutants: list[Digest]
     recomputations: dict[Identifier, Digest] = Field(default_factory=dict)
 
@@ -271,6 +323,7 @@ class Bundle(Record):
 class Result(Record):
     verdict: Literal["VALID", "REFUSED", "INCOMPLETE", "UNUSABLE"]
     codes: list[str]
+    gaps: list[str] = Field(default_factory=list)
 
     @property
     def exit_code(self) -> int:
@@ -391,7 +444,10 @@ def publish_result(path: Path, result: Result) -> None:
         {
             "verification.json": encode(result.model_dump()),
             "verification.md": (
-                "# " + result.verdict + "\n" + "".join("- " + c + "\n" for c in result.codes)
+                "# "
+                + result.verdict
+                + "\n"
+                + "".join("- " + c + "\n" for c in (*result.codes, *result.gaps))
             ).encode(),
         },
     )
@@ -405,6 +461,20 @@ def _index(files: dict[str, bytes]) -> dict[str, dict[str, Any]]:
     return {name: {"bytes": len(raw), "sha256": _sha(raw)} for name, raw in files.items()}
 
 
+def _components(bundle: Bundle) -> dict[str, bytes]:
+    obj = bundle.model_dump(mode="json", by_alias=True)
+    files = {name: encode(obj[key]) for key, name in ROOTS.items()}
+    files["report.md"] = bundle.report.encode()
+    if bundle.harness:
+        files[LOCK] = encode(obj["harness"])
+    return files
+
+
+def component_digests(bundle: Bundle) -> dict[str, str]:
+    """Digests of the published files, for authors to name as the inputs of audit checks."""
+    return {k: _sha(v) for k, v in _components(bundle).items() if k != ROOTS["audit"]}
+
+
 def build_srps_bundle(bundle: Bundle, output_dir: Path, publisher_seed: bytes) -> str:
     obj = bundle.model_dump(mode="json", by_alias=True)
     bundle = Bundle.model_validate(obj)
@@ -415,10 +485,7 @@ def build_srps_bundle(bundle: Bundle, output_dir: Path, publisher_seed: bytes) -
         or any(isinstance(e, Recomputed) for c in bundle.graph.claims.values() for e in c.evidence)
     ):
         raise ValueError("missing lock")
-    files = {name: encode(obj[key]) for key, name in ROOTS.items()}
-    files["report.md"] = bundle.report.encode()
-    if bundle.harness:
-        files[LOCK] = encode(obj["harness"])
+    files = _components(bundle)
     key = ed25519.keypair_from_seed(publisher_seed)
     for r in bundle.receipts:
         name = f"{RECEIPTS}/{r.receipt_id}.json"
@@ -443,7 +510,13 @@ def build_srps_bundle(bundle: Bundle, output_dir: Path, publisher_seed: bytes) -
     return pid
 
 
-INCOMPLETE = {"CHECK_NOT_RUN", "CITATION_LOOKUP_FAILED", "QUORUM_INCOMPLETE"}
+NOT_RUN = "CHECK_NOT_RUN"
+NO_LOOKUP = "CITATION_LOOKUP_FAILED"
+NO_QUORUM = "QUORUM_INCOMPLETE"
+INCOMPLETE = {NOT_RUN, NO_LOOKUP, NO_QUORUM}
+UNACCOUNTED = "DEAD_ENDS_UNACCOUNTED"
+OVERREACH = "TIER_OVERREACH"
+PRIVACY_GAP = "No independent privacy gate has reviewed the empirical content."
 FORGED = "RECEIPT_UNSIGNED_OR_FORGED"
 UNSUPPORTED = "UNSUPPORTED_CLAIM"
 MISMATCH = "FILE_SET_MISMATCH"
@@ -451,10 +524,23 @@ INVALID = "MANIFEST_SIGNATURE_INVALID"
 ERRORS = (ValueError, TypeError, OverflowError, RecursionError, OSError, KeyError)
 
 
-def _result(codes: set[str]) -> Result:
+class Findings(set[str]):
+    """Codes, plus fixed text for each reason a bundle is incomplete."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gaps: set[str] = set()
+
+    def gap(self, text: str, code: str = NOT_RUN) -> None:
+        self.add(code)
+        self.gaps.add(text)
+
+
+def _result(codes: Findings) -> Result:
     return Result(
         verdict="REFUSED" if codes - INCOMPLETE else "INCOMPLETE" if codes else "VALID",
         codes=sorted(codes),
+        gaps=sorted(codes.gaps),
     )
 
 
@@ -486,18 +572,24 @@ def _load(fd: int, m: Manifest) -> dict[str, bytes]:
     return files
 
 
-def _receipts(b: Bundle, pins: Collection[str], codes: set[str]) -> dict[str, VerificationReceipt]:
+def _receipts(b: Bundle, pins: Collection[str], codes: Findings) -> dict[str, VerificationReceipt]:
     lock = b.harness
     valid: dict[str, VerificationReceipt] = {}
-    accounted = {e.evidence for e in b.ledger.episodes.values()}
-    accounted.update(
-        edge.receipt_id
-        for claim in b.graph.claims.values()
-        if claim.status in ("refuted", "frontier")
-        for edge in claim.evidence
-        if isinstance(edge, Measurement)
-    )
+    named: dict[str, set[str | None]] = {}
+    for episode in b.ledger.episodes.values():
+        for rid in (episode.evidence, *episode.receipts):
+            named.setdefault(rid, set()).add(episode.outcome)
+        if not set(episode.receipts) <= {r.receipt_id for r in b.receipts}:
+            codes.add(UNACCOUNTED)
     for r in b.receipts:
+        # Only the outcome is signed, not the label, so every non-PASS receipt is dissent.
+        if r.verdict != Verdict.PASS:
+            allowed: set[str | None] = {"rejected", "verified_not_promoted"}
+            if r.verdict == Verdict.TIMEOUT:
+                allowed.add("infra_error")
+            outcomes = named.get(r.receipt_id)
+            if not outcomes or not outcomes <= allowed:
+                codes.add(UNACCOUNTED)
         if (
             r.security_acceptance is not True
             or r.sandbox_kind == "local_process"
@@ -506,6 +598,7 @@ def _receipts(b: Bundle, pins: Collection[str], codes: set[str]) -> dict[str, Ve
         ):
             codes.add(FORGED)
             continue
+        baseline = r.receipt_id == b.audit.baseline_receipt_id
         if not lock or (
             r.problem_id,
             r.replayed_from_base_sha,
@@ -516,19 +609,17 @@ def _receipts(b: Bundle, pins: Collection[str], codes: set[str]) -> dict[str, Ve
         ) != (
             lock.problem_id,
             lock.base_commit,
-            lock.patch_sha256,
+            _sha(b"") if baseline else lock.patch_sha256,
             _sha(shlex.join(lock.verifier_command).encode()),
             lock.environment_digest,
             hostile_set_digest(lock.hostile_mutants) if lock.hostile_mutants else None,
         ):
             codes.add("RECEIPT_BINDING_MISMATCH")
-        if r.verdict == Verdict.FAIL and r.receipt_id not in accounted:
-            codes.add("DEAD_ENDS_UNACCOUNTED")
         valid[r.receipt_id] = r
     return valid
 
 
-def _ledger(b: Bundle, codes: set[str]) -> None:
+def _ledger(b: Bundle, codes: Findings) -> None:
     ldg = b.ledger
     counts = Counter(e.outcome for e in ldg.episodes.values())
     if (
@@ -542,116 +633,341 @@ def _ledger(b: Bundle, codes: set[str]) -> None:
         )
         or any(counts[k] != v for k, v in ldg.totals.items())
     ):
-        codes.add("DEAD_ENDS_UNACCOUNTED")
+        codes.add(UNACCOUNTED)
     if b.metadata.track_class == "empirical":
         if (
             Counter(ldg.screened) != Counter([*ldg.included, *ldg.excluded])
             or set(ldg.included) != set(b.corpus.sources)
             or len(set(ldg.screened)) != len(ldg.screened)
         ):
-            codes.add("DEAD_ENDS_UNACCOUNTED")
+            codes.add(UNACCOUNTED)
         if not all((b.corpus.search_strategy, b.corpus.search_date, b.corpus.exclusion_rules)):
-            codes.add("CHECK_NOT_RUN")
-        if len({s.study_id for s in b.corpus.sources.values()}) != len(ldg.included):
+            codes.gap("The search strategy, date or exclusion rules are missing.")
+        if len({_fold(s.study_id) for s in b.corpus.sources.values()}) != len(ldg.included):
             codes.add(UNSUPPORTED)
 
 
-def _audit(b: Bundle, codes: set[str]) -> None:
+# Reported arithmetic. It refuses only claims that rely on it without saying so.
+_STATISTICS = {"grim", "sprite", "p_value"}
+# Observations for the reader, never a refusal. Small fields look like citation rings.
+_FLAGS = {"citation_ring", "power", "conflicts", "disagreements"}
+
+
+def _audit(
+    b: Bundle,
+    receipts: Mapping[str, VerificationReceipt],
+    digests: Mapping[str, str],
+    codes: Findings,
+) -> None:
+    executable = b.metadata.track_class == "executable"
+    corpus, graph = digests[ROOTS["corpus"]], digests[ROOTS["graph"]]
+    lock = digests.get(LOCK, "")
     required = (
-        {"baseline", "hostile_mutants"}
-        if b.metadata.track_class == "executable"
-        else {"blind_grader_1", "blind_grader_2", "disagreements", "citations"}
+        {"baseline": {lock}, "hostile_mutants": {lock}}
+        if executable
+        else {
+            "blind_grader_1": {corpus, graph},
+            "blind_grader_2": {corpus, graph},
+            "disagreements": {graph},
+            "citations": {corpus},
+        }
     )
+    known = {*digests.values(), *receipts, *(s.sha256 for s in b.corpus.sources.values())}
+    if b.harness:
+        known.update((b.harness.environment_digest, *b.harness.dataset_digests))
     checks = b.audit.checks
-    if required - checks.keys():
-        codes.add("CHECK_NOT_RUN")
+    if required.keys() - checks.keys():
+        codes.gap("A required check is missing.")
     for name, check in checks.items():
+        kind = name.casefold().replace("-", "_")
+        inputs = set(check.inputs)
+        if not required.get(name, set[str]()) <= inputs or not inputs <= known:
+            codes.gap("A check does not name the published files or data it was run on.")
         if check.result in (None, "skipped") or (
             check.result == "not_applicable" and (not check.reason or name in required)
         ):
-            codes.add("CHECK_NOT_RUN")
-        if check.result == "lookup_failed":
-            codes.add("CITATION_LOOKUP_FAILED" if name == "citations" else "CHECK_NOT_RUN")
-        if check.result == "fail":
-            if name in ("grim", "p_value"):
-                if not check.affected_claims and not check.unaffected_reason:
-                    codes.add(UNSUPPORTED)
-                for cid in check.affected_claims:
-                    if cid not in b.graph.claims or name not in b.graph.claims[cid].disclosures:
-                        codes.add(UNSUPPORTED)
-            elif name == "citations":
-                codes.add("PHANTOM_CITATION")
-            else:
+            codes.gap("A check was skipped, or is not applicable without an accepted reason.")
+        elif check.result == "lookup_failed":
+            codes.gap("A lookup failed.", NO_LOOKUP if kind == "citations" else NOT_RUN)
+        elif check.result in ("fail", "flag") and kind in _FLAGS:
+            if not check.reason:
+                codes.gap("A flag does not show what it is based on.")
+        elif check.result == "flag":
+            codes.gap("A check reports a flag where it needs a result.")
+        elif check.result == "fail" and kind in _STATISTICS:
+            if not check.affected_claims and not check.unaffected_reason:
                 codes.add(UNSUPPORTED)
-    data = b.model_dump(mode="json")
-    text, _ = normalize_for_detection(json.dumps(data, ensure_ascii=False))
-    if (
-        detect_in_object(data)
-        or re.search(
-            r"/(?:home|Users|root|private|var|mnt|opt|etc|tmp)\b|[A-Za-z]:\\+Users\\+|\b[\w.+-]+@[\w.-]+\.\w+",
-            text,
-        )
-        or (
-            # No consent trust root in v0.1. Never accept self-asserted consent.
-            re.search(
-                r"personal[_ -]?(?:health|physiology)|heart[_ -]?rate|blood[_ -]?pressure|\bhrv\b|patient[_ -]?id",
-                text,
-                re.I,
-            )
-        )
-    ):
+            for cid in check.affected_claims:
+                claim = b.graph.claims.get(cid)
+                if not claim or kind not in {d.casefold() for d in claim.disclosures}:
+                    codes.add(UNSUPPORTED)
+        elif check.result == "fail":
+            codes.add("PHANTOM_CITATION" if kind == "citations" else UNSUPPORTED)
+    if executable:
+        _harness_evidence(b, receipts, codes)
+    # Claims about the world keep the empirical rules inside an executable bundle.
+    graded = {
+        cid: claim
+        for cid, claim in b.graph.claims.items()
+        if not executable or claim.tier not in ("executable", "computational")
+    }
+    if graded or not executable:
+        _grading(b.audit, graded, codes)
+        codes.gap(PRIVACY_GAP)
+    if _sensitive(b):
         codes.add("SENSITIVE_CONTENT")
-    if b.metadata.heldout.status != "sealed" and (
-        b.metadata.heldout.sealed_runs or b.audit.sealed_ids or b.audit.sealed_digests
+    _heldout(b, codes)
+
+
+def _harness_evidence(
+    b: Bundle, receipts: Mapping[str, VerificationReceipt], codes: Findings
+) -> None:
+    lock = b.harness
+    baseline = receipts.get(b.audit.baseline_receipt_id or "")
+    if (
+        not lock
+        or lock.baseline_metric is None
+        or lock.patch_sha256 == _sha(b"")
+        or not baseline
+        or baseline.verdict != Verdict.PASS
+        or baseline.metric_value is None
     ):
-        codes.add("HELDOUT_LEAK")
-    if b.metadata.heldout.status == "sealed":
-        if not any(
-            _visible(x).strip() for x in (*b.audit.prompts, *b.audit.traces, *b.audit.dev_data)
-        ):
-            codes.add("CHECK_NOT_RUN")
-        items = b.audit.sealed_ids + b.audit.sealed_digests
-        if not items or not b.metadata.heldout.split_sha256:
-            codes.add("CHECK_NOT_RUN")
-        data["audit"].pop("sealed_ids")
-        data["audit"].pop("sealed_digests")
-        visible = _visible(json.dumps(data, ensure_ascii=False)).casefold()
-        if any(
-            _visible(json.dumps(item, ensure_ascii=False)[1:-1]).casefold() in visible
-            for item in items
-        ):
-            codes.add("HELDOUT_LEAK")
-        digests = set(b.audit.sealed_digests)
-        if digests and _digest_leak(data, digests):
-            codes.add("HELDOUT_LEAK")
+        codes.gap("No signed run of the unmodified base reproduces the locked baseline.")
+    elif abs(baseline.metric_value - lock.baseline_metric) > lock.noise_floor:
+        codes.add(UNSUPPORTED)
+    if not lock or not lock.hostile_mutants:
+        # With mutants locked, a passing receipt is valid only with their signed rejections.
+        # The baseline is one, so a bundle of null results still shows that the verifier bites.
+        codes.gap("The harness lock names no hostile mutants.")
+
+
+def _grading(audit: Audit, claims: Mapping[str, Claim], codes: Findings) -> None:
+    graders = audit.graders
+    if (
+        len(graders) != 2
+        or len({_fold(g.grader_id) for g in graders}) != 2
+        or len({_fold(g.family) for g in graders}) != 2
+        or any(g.judgements.keys() != claims.keys() for g in graders)
+    ):
+        codes.gap("Two graders from different families have not each graded every claim.")
+        return
+    actual: set[tuple[str, str]] = set()
+    for cid, claim in claims.items():
+        one, two = (g.judgements[cid] for g in graders)
+        if one.tier != two.tier:
+            actual.add((cid, "tier"))
+        if one.certainty != two.certainty:
+            actual.add((cid, "certainty"))
+        if claim.tier not in (one.tier, two.tier):
+            codes.add(OVERREACH)
+        if claim.certainty is None:
+            codes.gap("A claim states no certainty.")
+        elif claim.certainty not in (one.certainty, two.certainty):
+            codes.add(UNSUPPORTED)
+    if {(d.claim_id, d.field) for d in audit.disagreements} != actual:
+        codes.add(UNSUPPORTED)
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string in ``value``, including mapping keys."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, child in cast(dict[str, Any], value).items():
+            yield key
+            yield from _strings(child)
+    elif isinstance(value, list):
+        for child in cast(list[Any], value):
+            yield from _strings(child)
+
+
+def _views(value: Any) -> list[str]:
+    """Each string without invisible characters, as written and with its escapes decoded."""
+    return [
+        _visible(view)
+        for text in _strings(value)
+        for view in dict.fromkeys((text, normalize_for_detection(text)[0]))
+    ]
 
 
 def _visible(text: str) -> str:
+    if text.isascii():
+        return text
     return "".join(
         ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf"
     )
 
 
-def _digest_leak(value: Any, digests: set[str]) -> bool:
-    if isinstance(value, dict):
-        return any(_digest_leak(v, digests) for v in cast(dict[str, Any], value).values())
-    if isinstance(value, list):
-        return any(_digest_leak(v, digests) for v in cast(list[Any], value))
-    if not isinstance(value, str):
-        return False
-    text = _visible(value)
-    return any(
-        _sha(candidate.encode()) in digests
-        for part in (text, *text.splitlines(), *re.findall(r"[\w-]+", text), *text.split())
-        for candidate in (part, part.strip(), part.casefold())
+def _fold(text: str) -> str:
+    return " ".join(_visible(text).casefold().split())
+
+
+_URL = re.compile(r"https?://[\w.~:/?#@!$&*+%=-]+")
+_PATH = re.compile(
+    r"/(?:home|Users|root|private|var|mnt|opt|etc|tmp)\b"
+    r"|(?<![\w.~-])/(?:workspace|data|srv)\b|[A-Za-z]:\\+Users\\+"
+)
+_DOMAIN = re.compile(r"[\w-]{1,63}\.\w")
+
+# These run on folded text: lower case, single spaces, no invisible characters.
+_IDENTIFIER = re.compile(
+    r"(?<![\w-])\d{3}-\d\d-\d{4}(?![\w-])"
+    r"|(?<![\w.-])(?:\(\d{3}\) ?|\d{3}[.-])\d{3}[.-]\d{4}(?![\w-])"
+    r"|\b(?:mrn|medical record (?:number|no))\W{0,4}\d{4}"
+    r"|\b(?:dob|date of birth|born on)\W{0,4}\d"
+    r"|\b(?:patient|participant)[_ -]?id\b"
+    r"|\bpersonal[_ -]?(?:health|physiology)(?:[_ -]?(?:data|record))?[\"']? ?[:=]"
+)
+_VITAL = (
+    r"(?<![a-z0-9])(?:heart[_ -]?rate|resting[_ -]?(?:hr|pulse)|blood[_ -]?(?:pressure|sugar|oxygen)"
+    r"|glucose|spo2|hrv|bmi|cortisol|testosterone|slept|sleep[_ -]?(?:score|stage|duration))"
+    r"(?![a-z0-9])"
+)
+_HEALTH = re.compile(_VITAL + r"|\bdiagnosed\b|\bweight\b.{0,3}\d+(?:\.\d+)? ?(?:kg|lbs?)\b")
+_SIGNAL = re.compile(r"\b(?:eeg|ecg|ekg)\b")
+_MEASURED = re.compile(
+    _VITAL + r"[^.;]{0,40}?\d|\d ?(?:bpm|mmhg|mg/dl|mmol/l)\b"
+    r"|\bweight\b.{0,3}\d+(?:\.\d+)? ?(?:kg|lbs?)\b"
+)
+_FIRST_PERSON = re.compile(r"\b(?:my|mine|myself|i (?:am|was|had|slept))\b")
+_NUMBERED = re.compile(r"\b(?:patient|participant|subject|volunteer)[ _#-]{0,3}\d")
+_ONE_PERSON = re.compile(r"\b(?:patient|participant|volunteer)\b")
+_GROUP = re.compile(
+    r"\b(?:mean|average|median|pooled|participants|patients|subjects|volunteers|adults|people|mice|rats|animals"
+    r"|cohorts?|trials?|meta-analysis|groups?|population|confidence interval|n ?= ?\d)\b"
+)
+
+
+def _personal(text: str, published: bool) -> bool:
+    """Recognize one person's record. Group results are allowed, a bare reading is not.
+
+    A published source may state its cohort anywhere in the text. Other text must do so in
+    the same sentence. This finds common forms only and never shows that none are present.
+    """
+    text = _fold(text)
+    if _IDENTIFIER.search(text):
+        return True
+    group = published and _GROUP.search(text)
+    for sentence in re.split(r"(?<=[.!?;]) ", text):
+        measured = _MEASURED.search(sentence)
+        if not measured and not _HEALTH.search(sentence):
+            if _SIGNAL.search(sentence) and _NUMBERED.search(sentence):
+                return True
+            continue
+        if _FIRST_PERSON.search(sentence) or _NUMBERED.search(sentence):
+            return True
+        if not (group or _GROUP.search(sentence)) and (measured or _ONE_PERSON.search(sentence)):
+            return True
+    return False
+
+
+def _email(text: str) -> bool:
+    """Look around each ``@`` only, so the scan stays linear."""
+    for at in re.finditer("@", text):
+        i = at.start()
+        if not i or not (text[i - 1].isalnum() or text[i - 1] in "_.+-"):
+            continue
+        domain = _DOMAIN.match(text, i + 1)
+        if domain and not re.search(r"(?<![\w.+-])git\Z", text[max(0, i - 4) : i]):
+            return True
+    return False
+
+
+def _sensitive(b: Bundle) -> bool:
+    data = b.model_dump(mode="json")
+    if detect_in_object(data):
+        return True
+    if any(_email(text) or _PATH.search(_URL.sub(" ", text)) for text in _views(data)):
+        return True
+    # There is no consent trust root in v0.1, so self-asserted consent never helps.
+    # Quotes are checked against their source, so they are read there with their context.
+    literature = [source.pop("text") for source in data["corpus"]["sources"].values()]
+    for claim in data["graph"]["claims"].values():
+        for edge in claim["evidence"]:
+            edge.pop("quote", None)
+    return any(_personal(text, True) for text in _views(literature)) or any(
+        _personal(text, False) for text in _views(data)
     )
 
 
-def _citation(c: Corpus, edge: Citation, claim: Claim, codes: set[str]) -> None:
+def _heldout(b: Bundle, codes: Findings) -> None:
+    heldout, audit = b.metadata.heldout, b.audit
+    if heldout.status != "sealed":
+        if heldout.sealed_runs or audit.sealed_ids or audit.sealed_digests:
+            codes.add("HELDOUT_LEAK")
+        return
+    if not heldout.sealed_runs:
+        codes.gap("No sealed run is recorded.")
+    if not heldout.split_sha256:
+        codes.gap("The sealed split has no digest.")
+    for surface in (audit.prompts, audit.traces, audit.dev_data):
+        if not any(_fold(text) for text in surface):
+            codes.gap("Prompts, traces and development data are not all present to check.")
+    # A digest can match an exact item, but cannot rule out one inside a longer text.
+    items = {_fold(item) for item in audit.sealed_ids}
+    readable = {_sha(item.encode()) for item in audit.sealed_ids}
+    if not items or "" in items or not set(audit.sealed_digests) <= readable:
+        codes.gap("Some sealed items are not given in a form that can be searched for.")
+    data = b.model_dump(mode="json")
+    data["audit"].pop("sealed_ids")
+    data["audit"].pop("sealed_digests")
+    views = _views(data)
+    text = "\n".join(map(_fold, views))
+    if any(item in text for item in (items | set(audit.sealed_digests)) - {""}) or _digest_leak(
+        views, set(audit.sealed_digests)
+    ):
+        codes.add("HELDOUT_LEAK")
+
+
+def _digest_leak(texts: Collection[str], digests: set[str]) -> bool:
+    if not digests:
+        return False
+    parts = {
+        part
+        for text in texts
+        for part in (
+            text,
+            *text.splitlines(),
+            *re.findall(r"[\w-]+", text),
+            *text.split(),
+            *re.split(r"[\s\"'`<>{}()\[\],;=]+", text),
+        )
+    }
+    return any(
+        _sha(candidate.encode()) in digests
+        for part in parts
+        for bare in (part, part.strip(), part.strip(string.punctuation + string.whitespace))
+        for candidate in (bare, bare.casefold())
+    )
+
+
+def _resolved(c: Corpus, edge: Citation, claim: Claim) -> bool:
+    """A conflict is resolved by lower certainty, or by another cited study that explains it."""
+    if edge.certainty and claim.certainty and _RANK[edge.certainty] < _RANK[claim.certainty]:
+        return True
+    against, by = c.sources.get(edge.source_id), None
+    if edge.resolution:
+        for other in claim.evidence:
+            if (
+                isinstance(other, Citation)
+                and other.source_id == edge.resolution.source_id
+                and other.contradicts != edge.contradicts
+            ):
+                by = c.sources.get(other.source_id)
+    return bool(
+        against
+        and by
+        and not by.retracted
+        and by.tier in _ALLOWED[claim.tier]
+        and _fold(against.study_id) != _fold(by.study_id)
+    )
+
+
+def _citation(c: Corpus, edge: Citation, claim: Claim, codes: Findings) -> None:
     sid = edge.source_id
     s = c.sources.get(sid)
     if sid in c.lookup_failed:
-        codes.add("CITATION_LOOKUP_FAILED")
+        codes.gap("A lookup failed.", NO_LOOKUP)
     if sid in c.registry and s and c.registry[sid] != s.title:
         codes.add("PHANTOM_CITATION")
     if (
@@ -664,7 +980,11 @@ def _citation(c: Corpus, edge: Citation, claim: Claim, codes: set[str]) -> None:
         return
     if s.retracted and sid not in claim.disclosures:
         codes.add("RETRACTED_SUPPORT")
-    if claim.status != "frontier" and edge.contradicts != (claim.status == "refuted"):
+    if (
+        claim.status != "frontier"
+        and edge.contradicts != (claim.status == "refuted")
+        and not _resolved(c, edge, claim)
+    ):
         codes.add(UNSUPPORTED)
 
 
@@ -684,15 +1004,41 @@ def _report_line(line: str, claims: Collection[str]) -> bool:
     )
 
 
+def _tiers(b: Bundle, claim: Claim, codes: Findings) -> None:
+    """Evidence of a fitting kind must back the claim. Other kinds may only accompany it."""
+    kinds: set[str] = set()
+    studies: dict[str, str] = {}
+    for edge in claim.evidence:
+        if isinstance(edge, Measurement):
+            kinds.add("measurement")
+        elif isinstance(edge, Recomputed):
+            kinds.add("recomputation")
+        elif source := b.corpus.sources.get(edge.source_id):
+            if claim.status != "frontier" and edge.contradicts != (claim.status == "refuted"):
+                continue
+            kinds.add(source.tier)
+            if source.tier in _ALLOWED[claim.tier] and not source.retracted:
+                studies[_fold(source.study_id)] = source.sha256
+    if not kinds:
+        codes.add(UNSUPPORTED)
+    elif not kinds & _ALLOWED[claim.tier]:
+        codes.add(OVERREACH)
+    # One text under two study IDs is still one study.
+    if claim.status == "consensus" and len(set(studies.values())) < 2:
+        codes.add(UNSUPPORTED)
+
+
 def _claims(
     b: Bundle,
-    receipts: dict[str, VerificationReceipt],
-    codes: set[str],
-    registry: Mapping[str, str],
+    receipts: Mapping[str, VerificationReceipt],
+    quorum_audit: QuorumAudit | None,
+    codes: Findings,
 ) -> None:
+    # The audit sees every receipt, cited or not, so dissent cannot be left out of a claim.
+    quorum: Mapping[str, str] = quorum_audit(b.receipts) if quorum_audit else {}
     for sid, source in b.corpus.sources.items():
         if sid in b.corpus.lookup_failed:
-            codes.add("CITATION_LOOKUP_FAILED")
+            codes.gap("A lookup failed.", NO_LOOKUP)
         if _sha(source.text.encode()) != source.sha256 or (
             (sid in b.corpus.registry or sid not in b.corpus.lookup_failed)
             and b.corpus.registry.get(sid) != source.title
@@ -702,11 +1048,9 @@ def _claims(
         if not _report_line(line, b.graph.claims):
             codes.add(UNSUPPORTED)
     for claim in b.graph.claims.values():
-        hosts: set[str] = set()
-        keys: set[str] = set()
-        runs: set[str] = set()
-        nonces: set[str] = set()
-        independent = claim.status == "independently_replicated"
+        runs: set[str | None] = set()
+        cited: set[str] = set()
+        _tiers(b, claim, codes)
         if (
             not claim.evidence
             or (claim.status == "frontier" and not claim.prediction)
@@ -715,20 +1059,12 @@ def _claims(
             codes.add(UNSUPPORTED)
         for edge in claim.evidence:
             if isinstance(edge, Citation):
-                source = b.corpus.sources.get(edge.source_id)
-                kind = source.tier if source else None
-            else:
-                kind = "measurement" if isinstance(edge, Measurement) else "recomputation"
-                if b.metadata.track_class == "empirical":
-                    codes.add("TIER_OVERREACH")
-            if kind and kind not in _ALLOWED[claim.tier]:
-                codes.add("TIER_OVERREACH")
-            if isinstance(edge, Citation):
                 _citation(b.corpus, edge, claim, codes)
             elif isinstance(edge, Recomputed):
                 if not b.harness or edge.recomputation_id not in b.harness.recomputations:
                     codes.add(UNSUPPORTED)
             else:
+                cited.add(edge.receipt_id)
                 r = receipts.get(edge.receipt_id)
                 if not r:
                     codes.add(FORGED)
@@ -737,25 +1073,23 @@ def _claims(
                     Verdict.FAIL if claim.status == "refuted" else Verdict.PASS
                 ):
                     codes.add(UNSUPPORTED)
-                key = (r.signer_pubkey_hex or "").lower()
-                host = registry.get(key, registry.get(r.daemon_id or "", "")).strip().casefold()
-                if host:
-                    hosts.add(host)
-                keys.add(key)
-                if independent and (
-                    r.evidence_level != EvidenceLevel.VERIFIED_ORACLE
-                    or r.run_id in runs
-                    or r.request_nonce in nonces
-                ):
-                    codes.add("QUORUM_INCOMPLETE")
-                runs.add(r.run_id or "")
-                nonces.add(r.request_nonce or "")
-        if b.metadata.track_class == "executable" and (
+                if r.receipt_id != b.audit.baseline_receipt_id:
+                    runs.add(r.run_id)
+        if (cited or claim.tier == "executable") and (
             not b.harness or len(runs) < b.harness.replicate_count
         ):
             codes.add(UNSUPPORTED)
-        if independent and min(len(hosts), len(keys), len(runs), len(nonces)) < 2:
-            codes.add("QUORUM_INCOMPLETE")
+        if claim.status == "independently_replicated":
+            verdicts = {quorum.get(rid, NO_QUORUM) for rid in cited}
+            if "QUORUM_REFUSED" in verdicts:
+                codes.add(UNSUPPORTED)
+            elif verdicts != {"QUORUM_VERIFIED"}:
+                codes.gap(
+                    "No reader-supplied Witness registry confirms the quorum."
+                    if quorum_audit is None
+                    else "The quorum audit does not confirm every cited receipt.",
+                    NO_QUORUM,
+                )
 
 
 def _key_values(pins: Collection[str]) -> Collection[str]:
@@ -770,8 +1104,8 @@ def _verify(
     fd: int,
     publishers: Collection[str],
     witnesses: Collection[str],
-    codes: set[str],
-    registry: Mapping[str, str],
+    codes: Findings,
+    quorum_audit: QuorumAudit | None,
 ) -> None:
     try:
         raw = _read(fd, MANIFEST)
@@ -827,11 +1161,11 @@ def _verify(
             receipts=receipts,
         )
     )
-    if b.metadata.track_class == "executable" and (not b.harness or not b.harness.hostile_mutants):
-        codes.add("CHECK_NOT_RUN")
+    digests = {name: _sha(data) for name, data in files.items() if name != ROOTS["audit"]}
+    valid = _receipts(b, witnesses, codes)
     _ledger(b, codes)
-    _audit(b, codes)
-    _claims(b, _receipts(b, witnesses, codes), codes, registry)
+    _audit(b, valid, digests, codes)
+    _claims(b, valid, quorum_audit, codes)
 
 
 def verify_srps_bundle(
@@ -839,14 +1173,14 @@ def verify_srps_bundle(
     *,
     trusted_publisher_keys: Collection[str],
     trusted_witness_keys: Collection[str],
-    witness_host_registry: Mapping[str, str] | None = None,
+    quorum_audit: QuorumAudit | None = None,
 ) -> Result:
-    codes: set[str] = set()
+    codes = Findings()
     try:
         with _directory(path) as fd:
             try:
                 publishers = {k.strip().lower() for k in _key_values(trusted_publisher_keys)}
-                _verify(fd, publishers, trusted_witness_keys, codes, witness_host_registry or {})
+                _verify(fd, publishers, trusted_witness_keys, codes, quorum_audit)
             except ERRORS:
                 codes.add(MISMATCH)
     except (FileNotFoundError, ValueError):
