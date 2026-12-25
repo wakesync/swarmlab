@@ -863,6 +863,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
         requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
 
+        run_id = gateway.slot_run(slot_id)
         reservation = gateway.reserve_slot_budget(
             slot_id=slot_id,
             body=body,
@@ -894,6 +895,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 method=method,
                 path=self.path,
                 request_headers=dict(self.headers.items()),
+                run_id=run_id,
                 body=body,
                 session_key=session_key,
                 timeout_seconds=remaining_seconds,
@@ -1017,6 +1019,7 @@ class InferenceGatewayServer:
         )
 
         self._lock = threading.RLock()
+        self._slot_runs: dict[str, str] = {}
         self._slot_tokens: dict[str, str] = {}
         self._slots: dict[str, _SlotBudgetState] = {}
         self._budget_epoch = 0
@@ -1091,6 +1094,23 @@ class InferenceGatewayServer:
                 raise ValueError("max_tracked_slots limit reached")
             self._slot_tokens[slot_id] = secret_token
         return secret_token
+
+    def bind_slot_run(self, slot_id: str, run_id: str) -> None:
+        """Host-only attribution for a leased slot on a shared gateway."""
+        with self._lock:
+            if slot_id not in self._slot_tokens or not re.fullmatch(r"[!-~]+", run_id):
+                raise ValueError("invalid slot or run ID")
+            if self.config.run_id is not None and self.config.run_id != run_id:
+                raise ValueError("gateway is pinned to a different run")
+            self._slot_runs[slot_id] = run_id
+
+    def unbind_slot_run(self, slot_id: str) -> None:
+        with self._lock:
+            self._slot_runs.pop(slot_id, None)
+
+    def slot_run(self, slot_id: str) -> str | None:
+        with self._lock:
+            return self._slot_runs.get(slot_id, self.config.run_id)
 
     def reset_slot_budget(self, slot_id: str) -> None:
         """Host-only: re-arm one slot's wall clock and token counters for a new attempt.
@@ -1299,6 +1319,7 @@ class InferenceGatewayServer:
         session_key: str,
         timeout_seconds: float,
         lease: Lease | None = None,
+        run_id: str | None = None,
     ) -> tuple[int, dict[str, str], bytes, str | None]:
         """Forward a sanitized guest request to the real upstream inference endpoint."""
         clean_path = path if path.startswith("/") else f"/{path}"
@@ -1309,8 +1330,11 @@ class InferenceGatewayServer:
         outbound_headers: dict[str, str] = {}
         for key, value in request_headers.items():
             lower = key.lower()
-            if lower in _ALLOWED_OUTBOUND_HEADERS:
+            if lower in _ALLOWED_OUTBOUND_HEADERS and "\r" not in value and "\n" not in value:
                 outbound_headers[key] = value
+        trusted_run = self.config.run_id or run_id
+        if trusted_run is not None:
+            outbound_headers["X-SwarmLab-Run-Id"] = trusted_run
         # Force identity encoding so upstream responses cannot hide token usage inside gzip.
         outbound_headers["Accept-Encoding"] = "identity"
 

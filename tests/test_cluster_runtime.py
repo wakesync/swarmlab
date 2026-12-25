@@ -248,6 +248,7 @@ def test_inference_gateway_token_swap_auth_scrubbing_and_session_affinity(
         bind_port=0,
         upstream_base_url=f"http://127.0.0.1:{upstream_port}",
         upstream_key_file=key_file,
+        run_id="host-run",
         allowed_slot_ids=("w1", "w2"),
         default_deadline_seconds=10.0,
         default_token_budget=500,
@@ -267,6 +268,8 @@ def test_inference_gateway_token_swap_auth_scrubbing_and_session_affinity(
                     "Authorization": f"Bearer {w1_token}",
                     "Content-Type": "application/json",
                     "X-SwarmLab-Attempt-Id": "attempt-1",
+                    "x-swarmlab-run-id": "spoof",
+                    "X-SwarmLab-Episode-Id": "spoof",
                 },
                 body=b'{"model":"test","messages":[]}',
             )
@@ -275,6 +278,9 @@ def test_inference_gateway_token_swap_auth_scrubbing_and_session_affinity(
             assert len(upstream.received_requests) == 1
             seen = upstream.received_requests[0]
             assert seen["authorization"] == f"Bearer {real_secret}"
+            headers = cast(dict[str, str], seen["headers"])
+            assert headers["x-swarmlab-run-id"] == "host-run"
+            assert "x-swarmlab-episode-id" not in headers
             expected_sk = derive_session_key("w1")
             assert seen["session_key"] == expected_sk
 
@@ -513,6 +519,8 @@ def test_inference_gateway_security_regressions_h1_h2_h3_m1_m2_m5_l3() -> None:
                     "Authorization": f"Bearer {gw.slot_token('s-hdr')}",
                     "Content-Type": "application/json",
                     "Cookie": "session=steal-me",
+                    "X-SwarmLab-Run-Id": "untrusted",
+                    "X-SwarmLab-Episode-Id": "untrusted",
                     "X-Forwarded-For": "192.0.2.99",
                     "OpenAI-Organization": "org-rogue",
                     "Accept-Encoding": "gzip, deflate",
@@ -522,6 +530,8 @@ def test_inference_gateway_security_regressions_h1_h2_h3_m1_m2_m5_l3() -> None:
             assert hdr_status == 200
             seen_hdrs = cast(dict[str, str], upstream.received_requests[0]["headers"])
             assert "cookie" not in seen_hdrs
+            assert "x-swarmlab-run-id" not in seen_hdrs
+            assert "x-swarmlab-episode-id" not in seen_hdrs
             assert "x-forwarded-for" not in seen_hdrs
             assert "openai-organization" not in seen_hdrs
             assert seen_hdrs.get("accept-encoding") == "identity"

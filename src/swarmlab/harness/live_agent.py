@@ -255,6 +255,7 @@ SESSION_AFFINITY_HEADER = "X-Session-Affinity"
 MAX_SESSION_AFFINITY_CHARS = 256
 GUEST_REPO_DIR = "/work/repo"
 TOOL_NAMES: tuple[str, ...] = ("bash", "read_file", "write_file", "edit_file", "search", "finish")
+MAX_LENGTH_RETRIES = 1
 BOARD_TOOL_NAME = "read_board"
 type BoardKindFilter = Literal["all", "finding", "failure", "frontier"]
 VALID_BOARD_KINDS: tuple[BoardKindFilter, ...] = ("all", "finding", "failure", "frontier")
@@ -5869,9 +5870,13 @@ class LiveRunOutcome:
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    board_notes_injected_count: int = 0
+    read_board_calls: int = 0
+    length_truncation_retries: int = 0
     observed_board_seqs: tuple[int, ...] = ()
     observed_board_hashes: tuple[str, ...] = ()
     board_reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
     # Host-attested hardware profile of the selected Witness replay (or screen).
     host_telemetry: HostTelemetrySummary | None = None
 
@@ -5879,6 +5884,15 @@ class LiveRunOutcome:
 
     # Only populated for a completed, trusted screen with negative evidence.
     screen_dead_end: str | None = None
+
+    def delivery_metrics(self) -> dict[str, object]:
+        # Sequence numbers are the signed board's run-local post identifiers.
+        return {
+            "board_notes_injected_count": self.board_notes_injected_count,
+            "board_post_ids_observed": list(self.observed_board_seqs),
+            "read_board_calls": self.read_board_calls,
+            "length_truncation_retries": self.length_truncation_retries,
+        }
 
     @property
     def provenance(self) -> dict[str, str]:
@@ -5921,6 +5935,7 @@ class _EpisodeBoardState:
 
     observed_posts: dict[int, str] = field(default_factory=dict[int, str])
     reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    injected_seqs: set[int] = field(default_factory=set[int])
     tool_read_calls: int = 0
 
     def record(
@@ -5933,6 +5948,8 @@ class _EpisodeBoardState:
         post_seqs: Sequence[int],
         post_hashes: Sequence[str],
     ) -> dict[str, object]:
+        if source in ("initial", "digest"):
+            self.injected_seqs.update(post_seqs)
         for idx, seq in enumerate(post_seqs):
             if seq not in self.observed_posts:
                 digest = post_hashes[idx] if idx < len(post_hashes) else ""
@@ -6511,6 +6528,7 @@ class LiveMicroVMAgent:
         if (
             hint is not None
             and hint.handoff in ("code+notes", "code+summary")
+            and hint.board_notes
             and hint.board_post_seqs
         ):
             initial_entry = board_state.record(
@@ -6540,6 +6558,7 @@ class LiveMicroVMAgent:
         self.pending_submission = None
         self._saved_refined_diff = None
         self._saved_refined_reason = None
+        self._consecutive_length_retries = 0
         self._refinement_deadline_turn = None
         diff: DiffResult | None = None
         finished = False
@@ -6782,17 +6801,17 @@ class LiveMicroVMAgent:
                         if not turn_failed:
                             failed_or_stalled_turns += 1
                         if not will_escalate_next:
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        f"Stall notice: {stall_streak} consecutive turn(s) without "
-                                        f"a clean edit (patience={harness_policy.stall_patience}). "
-                                        "Change strategy, apply one focused minimal edit and verify "
-                                        "it, or call finish if your current change is ready."
-                                    ),
-                                }
+                            notice = (
+                                f"Stall notice: {stall_streak} consecutive turn(s) without "
+                                f"a clean edit (patience={harness_policy.stall_patience}). "
+                                "Change strategy, apply one focused minimal edit and verify "
+                                "it, or call finish if your current change is ready."
                             )
+                            if messages and messages[-1].get("role") == "user":
+                                content = messages[-1].get("content") or ""
+                                messages[-1]["content"] = f"{content}\n\n{notice}"
+                            else:
+                                messages.append({"role": "user", "content": notice})
                             outcome.stall_nudges += 1
             if not rights_lane_aborted:
                 try:
@@ -6808,6 +6827,8 @@ class LiveMicroVMAgent:
             outcome.observed_board_seqs = tuple(board_state.observed_posts.keys())
             outcome.observed_board_hashes = tuple(board_state.observed_posts.values())
             outcome.board_reads = list(board_state.reads)
+            outcome.board_notes_injected_count = len(board_state.injected_seqs)
+            outcome.read_board_calls = board_state.tool_read_calls
             with contextlib.suppress(WorkerError):
                 self._worker.delete_session(session.session_id)
             self._emit("vm.session", {"phase": "deleted", "node": session.node})
@@ -6925,8 +6946,6 @@ class LiveMicroVMAgent:
                 None,
                 0,
             )
-        if not digest:
-            board_state.tool_read_calls += 1
         started = time.monotonic()
         try:
             read_result = self._board_reader(raw_after, kind_filter)
@@ -6934,6 +6953,8 @@ class LiveMicroVMAgent:
             raise
         except BoardError:
             return ToolResult(BOARD_TOOL_NAME, False, "error: board read refused", None, 0)
+        if not digest:
+            board_state.tool_read_calls += 1
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         # The board renders one complete post per line. Never attribute a partial line.
         lines: list[str] = []
@@ -7010,7 +7031,9 @@ class LiveMicroVMAgent:
                 lines.append(format_host_telemetry_brief(hint.best_host_telemetry, label="Best"))
         if self._limits.profile_summary:
             lines.append("Profile: " + sanitize_untrusted_hint(self._limits.profile_summary, 600))
-        if self._turn0_journal is not None or self._turn0_ledger_db is not None:
+        if not (hint and hint.handoff in ("code", "none")) and (
+            self._turn0_journal is not None or self._turn0_ledger_db is not None
+        ):
             history = extract_dead_ends(
                 journal=self._turn0_journal,
                 ledger_db=self._turn0_ledger_db,
@@ -7269,6 +7292,28 @@ class LiveMicroVMAgent:
             )
         )
         if not calls:
+            truncated = completion.finish_reason == "length"
+            if truncated and not (completion.content or "").strip():
+                assistant["content"] = "[response truncated at token limit before tool call]"
+            if not truncated:
+                self._consecutive_length_retries = 0
+            if (
+                truncated
+                and self._consecutive_length_retries < MAX_LENGTH_RETRIES
+                and turn + 1 < limits.max_turns
+                and (
+                    self._refinement_deadline_turn is None or turn < self._refinement_deadline_turn
+                )
+            ):
+                self._consecutive_length_retries += 1
+                outcome.length_truncation_retries += 1
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Your reply hit the token limit without a tool call. Invoke the next tool immediately or call finish concisely.",
+                    }
+                )
+                return False, False, True, False
             messages.append(
                 {
                     "role": "user",
@@ -7276,6 +7321,7 @@ class LiveMicroVMAgent:
                 }
             )
             return False, False, True, False
+        self._consecutive_length_retries = 0
         finished = False
         edited = False
         turn_failed = False
@@ -7631,6 +7677,7 @@ class LiveMicroVMAgent:
             "run_status": outcome.status,
             "turns": str(outcome.turns),
             "tool_calls": str(outcome.tool_calls),
+            **{k: json.dumps(v) for k, v in outcome.delivery_metrics().items()},
             "session_node": session.node,
             "session_daemon_id": session.daemon_id,
             "cost_usd": f"{outcome.cost_usd:.8f}",
@@ -8030,6 +8077,7 @@ class LiveMicroVMAgent:
                 "touched_paths": list(trace.gate.touched_paths),
             },
             "exec_journal": list(self._journal.events),
+            **outcome.delivery_metrics(),
             "board_reads": list(outcome.board_reads),
             "observed_board_seqs": list(outcome.observed_board_seqs),
             "observed_board_hashes": list(outcome.observed_board_hashes),

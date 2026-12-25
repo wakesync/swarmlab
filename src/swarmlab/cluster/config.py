@@ -97,6 +97,7 @@ class InferenceGatewayConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     bind_host: str = Field(default="127.0.0.1", min_length=1)
+    run_id: str | None = Field(default=None, pattern=r"^[!-~]+$")
     bind_port: int = Field(default=18900, ge=0, le=65535)
     upstream_base_url: str = Field(min_length=1)
     upstream_auth_header: str = Field(default="Authorization", min_length=1)

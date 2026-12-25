@@ -546,7 +546,7 @@ def _good_script(value: int = 7) -> list[dict[str, Any]]:
 def test_reference_v2_cap_prefix_and_digest(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
-    from swarmlab.harness.live_agent import BoardReadResult
+    from swarmlab.harness.live_agent import BoardReadResult, FrontierHint
 
     problem = problem.model_copy(update={"baseline_metric": None})
     original = problem.baseline_metric
@@ -577,11 +577,20 @@ def test_reference_v2_cap_prefix_and_digest(
                 tool_output_bytes=300,
             ),
         )
-        outcome = agent.run()
+        outcome = agent.run(
+            FrontierHint(
+                None,
+                None,
+                board_notes="prior note",
+                board_post_seqs=(1,),
+                board_post_hashes=("a" * 64,),
+            )
+        )
     finally:
         server.stop()
     assert outcome.status == "max_turns" and outcome.receipt is not None
-    assert outcome.board_reads[0]["source"] == "digest"
+    assert {entry["source"] for entry in outcome.board_reads} == {"initial", "digest"}
+    assert outcome.board_notes_injected_count == 1
     assert problem.baseline_metric == original
     assert outcome.observed_board_seqs == (1,)
     history = [req["messages"] for req in server.requests]
@@ -5126,9 +5135,18 @@ def test_relay_quorum(
 
 @pytest.mark.parametrize("mode", ["code", "none"])
 def test_code_handoff_blocks_board(
-    mode: Literal["code", "none"], tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+    mode: Literal["code", "none"],
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from swarmlab.harness.live_agent import FrontierHint
+
+    def reject_history(**kwargs: object) -> None:
+        pytest.fail("prose history read")
+
+    monkeypatch.setattr("swarmlab.harness.live_agent.extract_dead_ends", reject_history)
 
     events: list[str] = []
 
@@ -5143,6 +5161,9 @@ def test_code_handoff_blocks_board(
         tmp_path,
         *workers[:2],
         board_reader=reject,
+        limits=AgentLimits(turn0_brief_enabled=True),
+        turn0_journal=tmp_path / "journal",
+        turn0_ledger_db=tmp_path / "ledger.db",
         on_event=record_event,
     )
     outcome = agent.run(
@@ -5714,3 +5735,161 @@ def test_guest_edit_cmd_length_cap_is_recoverable(
         assert ok.ok and (tmp_path / "src/big.py").read_text() == "x = 2\n"
     finally:
         workers[0].sessions.pop(sid)
+
+
+@pytest.mark.parametrize(("turns", "lengths", "expected"), [(1, 1, 0), (6, 6, 1), (6, 1, 1)])
+def test_length_retry(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    turns: int,
+    lengths: int,
+    expected: int,
+) -> None:
+    original = ScriptedSteps.complete
+    replies = 0
+
+    def complete(self: ScriptedSteps, *args: Any, **kwargs: Any) -> ChatCompletion:
+        nonlocal replies
+        replies += 1
+        if replies <= lengths:
+            return ChatCompletion(
+                content="partial",
+                tool_calls=(),
+                usage=LLMUsage(1, 1, 2, 0.0, "free"),
+                finish_reason="length",
+                latency_ms=1,
+                model="steps",
+            )
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ScriptedSteps, "complete", complete)
+    result = _live(problem, tmp_path, *workers[:2], limits=AgentLimits(max_turns=turns)).run()
+    assert result.length_truncation_retries == expected
+    assert json.dumps(result.messages).count("hit the token limit") == expected
+    if lengths >= turns:
+        assert replies == turns
+    else:
+        assert result.attempt and result.attempt.metadata["length_truncation_retries"] == "1"
+
+
+def test_length_retry_after_progress(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.contracts import HarnessPolicy
+
+    original = ScriptedSteps.complete
+    replies = 0
+
+    def complete(self: ScriptedSteps, *args: Any, **kwargs: Any) -> ChatCompletion:
+        nonlocal replies
+        replies += 1
+        if replies in (1, 3):
+            return ChatCompletion(
+                content="   " if replies == 1 else "",
+                tool_calls=(),
+                usage=LLMUsage(1, 1, 2, 0.0, "free"),
+                finish_reason="length",
+                latency_ms=1,
+                model="steps",
+            )
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ScriptedSteps, "complete", complete)
+    result = _live(
+        problem,
+        tmp_path,
+        *workers[:2],
+        script=[
+            ("read_file", {"path": "value.txt"}),
+            ("write_file", {"path": "value.txt", "content": "6\n"}),
+            ("finish", {}),
+        ],
+        harness_policy=HarnessPolicy(stall_patience=1),
+    ).run()
+    assert result.status == "submitted" and replies == 5
+    assert result.length_truncation_retries == 2
+    assert str(result.messages).count("response truncated at token limit") == 2
+    retries = [
+        str(m["content"])
+        for m in result.messages
+        if "Your reply hit the token limit" in str(m.get("content"))
+    ]
+    assert len(retries) == 2 and all("\n\nStall notice:" in msg for msg in retries)
+    assert result.stall_nudges == 3
+    roles = [m["role"] for m in result.messages]
+    assert "user user" not in " ".join(map(str, roles))
+
+
+def test_code_arm_refuses_board_without_counting(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.harness.live_agent import FrontierHint
+
+    def reject(_cursor: int, _kind: object) -> None:
+        pytest.fail("unexpected read")
+
+    result = _live(
+        problem,
+        tmp_path,
+        *workers[:2],
+        script=[("read_board", {}), ("finish", {})],
+        board_reader=reject,
+    ).run(FrontierHint(None, None, handoff="code"))
+    assert "unknown tool 'read_board'" in str(result.messages)
+    assert result.read_board_calls == 0
+
+
+def test_json_stall_merges_observation(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.contracts import HarnessPolicy
+
+    server = FakeLLM(
+        [
+            {"role": "assistant", "content": '{"tool":"read_file","args":{"path":"value.txt"}}'},
+            {"role": "assistant", "content": '{"tool":"finish","args":{}}'},
+        ],
+        cost=None,
+    ).start()
+    try:
+        result = LiveMicroVMAgent(
+            problem=problem,
+            llm=OpenAICompatibleLLMClient(
+                server.url, "m", pricing=ModelPricing(1.0, 2.0), max_tokens=128
+            ),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path / "ledger",
+            tool_mode="json",
+            harness_policy=HarnessPolicy(stall_patience=1),
+        ).run()
+    finally:
+        server.stop()
+    assert result.stall_nudges == 1
+    messages = server.requests[1]["messages"]
+    assert messages[-2]["role"] == "assistant" and messages[-1]["role"] == "user"
+    assert "read_file" in messages[-1]["content"].split("\n\nStall notice:")[0]
+    assert "\n\nStall notice:" in messages[-1]["content"]
+
+
+def test_refused_board_read_not_counted(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.contracts.board import BoardError
+    from swarmlab.harness.live_agent import FrontierHint
+
+    def reject(_cursor: int, _kind: object) -> None:
+        raise BoardError("refused")
+
+    result = _live(
+        problem,
+        tmp_path,
+        *workers[:2],
+        script=[("read_board", {}), ("finish", {})],
+        board_reader=reject,
+    ).run(FrontierHint(None, None, handoff="code+notes"))
+    assert "board read refused" in str(result.messages)
+    assert result.read_board_calls == 0
