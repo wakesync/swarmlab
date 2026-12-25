@@ -1946,6 +1946,25 @@ class ModelPricing:
         ) / 1_000_000
 
 
+# Pooled routes report about 1e-9 instead of a real charge. The bound also covers
+# summed or rounded placeholders and matches the A/B and AUPC report audits.
+NOMINAL_COST_USD = 1e-7
+
+# Equivalent USD per 1M tokens: prompt, completion, cache read, cache write.
+_ROUTER_RATES: dict[str, tuple[float, float, float, float]] = {
+    "claude-opus-5-6": (4.0, 20.0, 0.2, 5.0),
+    "anthropic": (4.0, 20.0, 0.2, 5.0),
+    "gpt-6.3-astra": (8.0, 40.0, 0.4, 10.0),
+    "gemini-4-neon": (2.0, 12.0, 2.0, 2.5),
+}
+
+
+def router_rates(model: str) -> tuple[float, float, float, float] | None:
+    """Equivalent rates of a known pooled model, ignoring provider and pool prefixes."""
+    name = model.lower().split("/")[-1].removeprefix("pool-").removeprefix("auto-")
+    return _ROUTER_RATES.get(name)
+
+
 type CostSource = Literal["provider", "pricing", "free", "held"]
 
 
@@ -2212,9 +2231,11 @@ class OpenAICompatibleLLMClient:
       construction fails without one.
     - The reservation bounds the full serialized request at that ceiling plus the
       full ``max_tokens`` output, so concurrent reservations never exceed the cap.
-    - A paid call settles at the positive provider cost, otherwise at the ceiling
-      price of complete non-zero token counts. Zero, missing or incomplete usage,
-      malformed bodies, timeouts and dropped connections hold the reservation.
+    - A paid call settles at the provider cost when it is above
+      ``NOMINAL_COST_USD``, otherwise at the ceiling price of complete non-zero
+      token counts. If a different, known model served the call and its price is
+      higher, that price applies. Zero, missing or incomplete usage, malformed
+      bodies, timeouts and dropped connections hold the reservation.
     """
 
     def __init__(
@@ -2514,7 +2535,6 @@ class OpenAICompatibleLLMClient:
                         raw_arguments=raw_args,
                     )
                 )
-        usage = self._parse_usage(obj.get("usage"), reserved)
         finish_reason = choice.get("finish_reason")
         model = obj.get("model")
         provenance = _router_fields(
@@ -2522,6 +2542,9 @@ class OpenAICompatibleLLMClient:
             headers,
             (self._api_key,) if self._api_key else (),
         )
+        names = (model, provenance.get("served_model"), provenance.get("provider_model"))
+        served = {n for n in names if isinstance(n, str) and n and n != self._model}
+        usage = self._parse_usage(obj.get("usage"), reserved, models=sorted(served))
         return ChatCompletion(
             served_model=provenance.get("served_model"),
             provider_model=provenance.get("provider_model"),
@@ -2535,7 +2558,10 @@ class OpenAICompatibleLLMClient:
             model=model if isinstance(model, str) else self._model,
         )
 
-    def _parse_usage(self, raw: object, reserved: float = 0.0) -> LLMUsage:
+    def _parse_usage(
+        self, raw: object, reserved: float = 0.0, *, models: Sequence[str] = ()
+    ) -> LLMUsage:
+        """Settle one call. ``models`` are served models other than the requested one."""
         usage = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
 
         def count(key: str) -> int | None:
@@ -2557,15 +2583,16 @@ class OpenAICompatibleLLMClient:
             not isinstance(provider_cost, bool)
             and isinstance(provider_cost, (int, float))
             and math.isfinite(provider_cost)
-            and provider_cost > 0
+            and provider_cost > NOMINAL_COST_USD
         ):
             return LLMUsage(
                 known_prompt, known_completion, known_total, float(provider_cost), "provider"
             )
         if prompt is not None and completion is not None and prompt > 0:
-            return LLMUsage(
-                prompt, completion, known_total, self._pricing.cost(prompt, completion), "pricing"
-            )
+            rates = (router_rates(name) for name in models)
+            prices = [self._pricing, *(ModelPricing(r[0], r[1]) for r in rates if r)]
+            estimate = max(price.cost(prompt, completion) for price in prices)
+            return LLMUsage(prompt, completion, known_total, estimate, "pricing")
         # Paid route with zero, missing or incomplete usage: hold the conservative ceiling.
         return LLMUsage(known_prompt, known_completion, known_total, reserved, "held")
 

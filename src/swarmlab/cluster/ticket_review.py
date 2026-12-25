@@ -13,7 +13,7 @@ import math
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
@@ -26,6 +26,7 @@ from swarmlab.cluster.ticket_store import Entry, State, TicketStore, model_cents
 from swarmlab.contracts.hashing import canonical_json
 from swarmlab.contracts.work_ticket import TicketRisk, WorkTicket, is_repository_path
 from swarmlab.harness.live_agent import (
+    NOMINAL_COST_USD,
     BudgetExceededError,
     ChatClient,
     ChatCompletion,
@@ -33,6 +34,7 @@ from swarmlab.harness.live_agent import (
     LLMUsage,
     ModelPricing,
     OpenAICompatibleLLMClient,
+    router_rates,
     sha256_utf8,
     wire_prompt_token_upper_bound,
 )
@@ -140,20 +142,8 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
         # Router equivalent USD/M tokens, not the pool's cash charge. Neon
         # uses the pilot's separate Gemini endpoint. Unknown routes use the
         # highest frontier rates without assuming a cache discount.
-        name = (
-            (model or self.model_info.model_name)
-            .lower()
-            .split("/")[-1]
-            .removeprefix("pool-")
-            .removeprefix("auto-")
-        )
-        base, output, read, write = 8.0, 40.0, 8.0, 10.0
-        if name in ("claude-opus-5-6", "anthropic"):
-            base, output, read, write = 4.0, 20.0, 0.2, 5.0
-        elif name == "gpt-6.3-astra":
-            read = 0.4
-        elif name == "gemini-4-neon":
-            base, output, read, write = 2.0, 12.0, 2.0, 2.5
+        known = router_rates(model or self.model_info.model_name)
+        base, output, read, write = known or (8.0, 40.0, 8.0, 10.0)
         prompt = max(base, self.pricing.prompt_usd_per_mtok)
         if prompt > base:
             read = prompt if read == base else read * (prompt / base)
@@ -222,7 +212,7 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
             read_rate == 0.2
             and usage.get("prompt_tokens") is not None
             and usage.get("cache_creation_input_tokens") is None
-            and reported <= 1e-9
+            and reported <= NOMINAL_COST_USD
         ):
             base = write_rate
         estimate = (
@@ -262,12 +252,6 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
             name and not same_lineage(requested, name) for name in concrete
         ):
             raise LLMClientError("route could not confirm the served model lineage")
-        models = {name for name in (served, *concrete) if name and name != requested}
-        if models:
-            usage_at_served_rates = self._parse_usage(
-                obj.get("usage"), reserved, models=sorted(models)
-            )
-            return replace(completion, usage=usage_at_served_rates)
         return completion
 
 
