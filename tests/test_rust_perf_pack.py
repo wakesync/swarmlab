@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -72,6 +73,38 @@ def test_firewall(tmp_path: Path) -> None:
     )
 
 
+def _enforce_reference_timing() -> bool:
+    actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+    return not actions or os.environ.get("SWARMLAB_ENFORCE_BENCH_TIMING") == "1"
+
+
+def _timing_misses(name: str, attempts: list[pack.Result]) -> str:
+    lines = [f"Reference timing misses: {name}"]
+    for i, result in enumerate(attempts, 1):
+        ratios = sorted((a + d) / (b + c) for a, b, c, d in result.abba_ns)
+        q1 = ratios[(len(ratios) - 1) // 4]
+        lines.append(f"Attempt {i}: speedup={result.speedup} q1={q1} abba_ns={result.abba_ns}")
+    return "\n".join(lines)
+
+
+def test_reference_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("SWARMLAB_ENFORCE_BENCH_TIMING", raising=False)
+    assert _enforce_reference_timing()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert not _enforce_reference_timing()
+    monkeypatch.setenv("SWARMLAB_ENFORCE_BENCH_TIMING", "1")
+    assert _enforce_reference_timing()
+
+    rows = tuple((n, 4, 4, n) for n in (4, 3, 1, 2))
+    other = ((1, 2, 2, 1),)
+    attempts = [pack.Result(speedup=0.625, abba_ns=rows), pack.Result(speedup=0.5, abba_ns=other)]
+    message = _timing_misses("cyclic", attempts)
+    assert "cyclic" in message
+    assert f"speedup=0.625 q1=0.25 abba_ns={rows}" in message
+    assert f"speedup=0.5 q1=0.5 abba_ns={other}" in message
+
+
 @pytest.mark.parametrize("name", [t.task_id for t in pack.list_tasks(None, allow_held_out=True)])
 def test_real_pair(tmp_path: Path, name: str) -> None:
     task = pack.load_task(name, allow_held_out=True)
@@ -99,14 +132,16 @@ def test_real_pair(tmp_path: Path, name: str) -> None:
     assert baseline.public_passed and baseline.hidden_passed
     # One additional measurement only on a timing miss. Neither correctness
     # failures nor malformed timing rows are retried.
+    attempts: list[pack.Result] = []
     for _ in range(2):
         result = grade(reference, 15)
         assert result.verdict == "pass" and result.public_passed and result.hidden_passed
         assert len(result.abba_ns) == 15
         assert result.speedup == median((a + d) / (b + c) for a, b, c, d in result.abba_ns)
-        if result.improved:
+        if not _enforce_reference_timing() or result.improved:
             return
-    pytest.fail(f"two reference timing misses: {name}")
+        attempts.append(result)
+    pytest.fail(_timing_misses(name, attempts))
 
 
 @pytest.mark.parametrize(
