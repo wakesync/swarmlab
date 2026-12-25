@@ -12,6 +12,9 @@ its gate, and must precede the completion of the leg named by its rollout_id.
 Otherwise it withholds either verdict. Matching copies count once. Differing
 copies, and events whose payload.event contradicts their kind, are refused.
 A pricing cost is derived from tokens, not a confirmed invoice.
+Every llm.turn needs cost_source provider or pricing. A held timeout reservation
+is not a known cost. If a writer mislabels one as provider or pricing, this
+command cannot detect it, because the leg books the same amount.
 Writer prerequisite: FleetRunner does not yet write served_model or
 provider_model on llm.turn, or judge_calls, cost_usd and cost_source on referee events.
 Until a writer change adds the names, its recordings are INCONCLUSIVE at best.

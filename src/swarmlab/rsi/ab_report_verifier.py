@@ -60,6 +60,15 @@ Evidence contract for a win:
   closed_frontier_quarantined alone neither proves nor
   contradicts identity. This rights label stays unchanged; checking identity
   gives no permission for training, export or reuse.
+  Every llm.turn needs cost_source provider or pricing. When billing is
+  ambiguous, for example after a timeout, BudgetMeter books the whole
+  reservation as spent. That amount balances the leg but is not a known cost.
+  A turn labelled held, or any charge with an absent or unknown source, withholds
+  both verdicts.
+  Writer trust limit: a writer that derives a cost from BudgetMeter.spent_usd
+  and labels a held reservation provider or pricing cannot be detected here,
+  because the leg books the same amount. Writers must take the cost and source
+  from the completion usage, or write unknown without a cost.
   Trust completeness: calls that were neither emitted nor booked on a leg
   cannot be checked, nor can the model behind a referee charge that names none.
   Writer prerequisite: FleetRunner does not yet write either name on llm.turn,
@@ -187,6 +196,7 @@ NOTE = (
     "The closed_frontier_quarantined rights label remains unchanged; identity checks give no permission for training, export or reuse. "
     "Recorded turn costs and priced referee events must explain each leg's booked spend within 1e-7 USD; unexplained_spend_usd reports the rest and withholds either verdict. "
     "Each referee event must record judge_calls, cost_usd and cost_source consistent with its gate, before its leg completed; otherwise it withholds either verdict. Matching copies count once and differing copies are refused. A pricing cost is derived from tokens, not a confirmed invoice. "
+    "Every llm.turn needs cost_source provider or pricing; held, unknown or absent sources withhold either verdict. Writer trust limit: a held timeout reservation mislabelled provider or pricing cannot be detected, because the leg books the same amount. "
     "Calls neither emitted nor booked on a leg are not checked. "
     "Writer prerequisite: FleetRunner does not yet write either model name on llm.turn, or judge_calls, cost_usd and cost_source on referee events, so its recordings cannot certify a win or TIE until it does. "
     "TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
@@ -810,6 +820,9 @@ def _reconcile_turns(
             hints.append((key, p["leg_id"]))
         if event["kind"] == "llm.turn":
             last_turn[key] = p.get("turn")
+            if p.get("cost_source") not in ("provider", "pricing"):
+                # A held cost is the reservation ceiling, not what the call cost.
+                issues.add("unsettled_turn_cost")
             # Unpriced turns are already flagged as unmetered.
             costs[key] = costs.get(key, Fraction()) + _number(p.get("cost_usd") or 0)
             continue

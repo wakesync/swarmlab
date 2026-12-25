@@ -3,12 +3,13 @@
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from swarmlab.cluster.fleet_dvr import FLEET_EVENT_KINDS, project_fleet_payload
 from swarmlab.core.referee import RefereeConfig
-from swarmlab.harness.live_agent import BudgetMeter, TurnRefereeInput
+from swarmlab.harness.live_agent import BudgetMeter, ChatClient, LLMClientError, TurnRefereeInput
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.rsi.ab_report_verifier import ARMS, REFEREE
 from swarmlab.telemetry.store import TelemetryStore
@@ -504,3 +505,85 @@ def test_referee_payload_from_another_run(
     referee["payload"]["run_id"] = other
     _save(folder / "ledger.jsonl", rows)
     _refused(roots, "conflicting_turn_run_id")
+
+
+def _timeout_reservation() -> float:
+    """Return what the shipped meter books as spent when a judge call times out."""
+    meter = BudgetMeter(1.0)
+
+    class TimedOut:
+        def complete(self, *_: object, budget: BudgetMeter, **__: object) -> object:
+            assert budget.reserve(0.18)
+            budget.hold(0.18)
+            raise LLMClientError("chat completions timed out after 1s")
+
+    config = RefereeConfig(min_tool_calls=1, min_turns=1, stall_window=2)
+    hook = make_two_gate_referee_factory(config, llm_client=cast(ChatClient, TimedOut()))()
+    result = hook(
+        TurnRefereeInput(
+            turn=2,
+            max_turns=12,
+            tool_calls=2,
+            steps=(),
+            turns_without_edit=2,
+            baseline_metric=None,
+            incumbent_metric=None,
+            problem_id="p",
+            budget=meter,
+        )
+    )
+    assert result.gate == "gate2_fallback" and result.reason == "judge error: LLMClientError"
+    assert meter.held_calls == 1 and meter.held_usd == meter.spent_usd
+    return meter.spent_usd
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize("case", ["gate2_raised", "error"])
+@pytest.mark.parametrize("calls", [{"judge_calls": 1}, {}], ids=["one_call", "no_count"])
+@pytest.mark.parametrize("source", [None, "unknown", "held"])
+def test_timeout_reservation_is_not_spend(
+    tmp_path: Path, tied: bool, stored: bool, case: str, calls: Row, source: str | None
+) -> None:
+    payload = dict(turn=2, error="LLMClientError") if case == "error" else _verdict(case)
+    payload = payload | calls | dict(cost_usd=_timeout_reservation())
+    if source is not None:
+        payload["cost_source"] = source
+    event = _event(payload, stored, REFEREE[case == "error"])
+    # The reservation equals the booked gap exactly, as a meter delta would.
+    _expect(_with_referee(tmp_path, tied, 0.02, [event]), tied, [INVALID, GAP])
+
+
+@both_verdicts
+def test_mislabelled_reservation_is_a_writer_trust_limit(tmp_path: Path, tied: bool) -> None:
+    # Known limit: the same amount labelled as settled looks like a real charge.
+    bill = _bill(1, _timeout_reservation(), "provider")
+    event = _event(_verdict("gate2_raised") | bill, True)
+    _expect(_with_referee(tmp_path, tied, 0.02, [event]), tied, [])
+
+
+@both_verdicts
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("source", [None, "held", "unknown", "free", "not_billed", True])
+def test_model_turn_needs_a_settled_cost(
+    tmp_path: Path, tied: bool, ids: bool, source: object
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6), report=True)
+    _turns(roots, (0.1, 0.2), ids=ids)
+
+    def label(value: object) -> None:
+        path = roots[-1] / ARMS[2] / "ledger.jsonl"
+        rows = _events(path)
+        turn = [row["payload"] for row in rows if row.get("kind") == "llm.turn"][-1]
+        turn.pop("cost_source", None)
+        if value is not None:
+            turn["cost_source"] = value
+        _save(path, rows)
+
+    for settled in ("provider", "pricing"):
+        label(settled)
+        _expect(roots, tied, [])
+    label(source)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert result["blocks"][-1][2]["model_issues"] == ["unsettled_turn_cost"]

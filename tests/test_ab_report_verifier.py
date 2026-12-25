@@ -182,6 +182,7 @@ def _record_turns(roots: list[Path]) -> None:
                             cost_usd=leg["spent_usd"],
                             served_model="scripted",
                             provider_model="scripted",
+                            cost_source="provider",
                         ),
                     )
                 )
@@ -896,6 +897,7 @@ def _turns(
                     turn=0,
                     served_model="scripted",
                     provider_model="scripted",
+                    cost_source="provider",
                     cost_usd=cost,
                     **({"rollout_id": str(i)} if ids else {}),
                 ),
