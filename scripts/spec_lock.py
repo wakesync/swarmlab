@@ -16,6 +16,8 @@ import argparse
 import hashlib
 import importlib
 import json
+import os
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +25,9 @@ from typing import cast
 
 from pydantic import ValidationError
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from swarmlab.adapters import turn_endpoint
 from swarmlab.adapters.flashprove import (
     FlashProveAdapterError,
     build_flashprove_cpu_verifier_problem,
@@ -31,7 +36,7 @@ from swarmlab.adapters.flashprove import (
 from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
 from swarmlab.adapters.rust_perf_pack import verify_rust_perf_lock
 from swarmlab.adapters.yukon_proximity_prize import verify_yukon_proximity_prize_pack
-from swarmlab.contracts import ProblemSpec
+from swarmlab.contracts import MetricDirection, ProblemSpec
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_JSON_BYTES = 1024 * 1024
@@ -182,6 +187,104 @@ def _verify_cpu_pack(pack_dir: Path, lock_path: Path) -> None:
         raise ValueError("unreadable CPU pack") from exc
 
 
+# To re-pin after review, write _turn_manifest() to manifest.json, then update
+# its SHA-256 in both lock.json and the constant below.
+_TURN_MANIFEST_SHA256 = "8c1e3e88850522225f3df318994ebbe965f1adb6db737828bfb4d497c9b3cc6a"
+
+
+def _turn_json(value: object) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def _turn_manifest() -> bytes:
+    """Rebuild the unsigned scaffold. No real row table or pack writer exists yet."""
+    examples, _ = turn_endpoint.synthetic_examples()
+    rows = [
+        dict(
+            example_id=r.example_id,
+            split=r.split,
+            label=r.label,
+            feature_digest_sha256=r.feature_digest_sha256,
+        )
+        for r in examples
+    ]
+    # The adapter exposes a report, not a metric key or direction constant. Exercise
+    # the actual objective on either side of the inclusive floor: 18/20 ended turns
+    # alone suffice, but with 17/20 we must also accept every unfinished turn.
+    positives = [r.example_id for r in examples if r.label]
+    metric = "fpr_at_tpr_floor.fpr"
+    group, field = metric.split(".")
+    for count, expected in ((18, "0"), (17, "1")):
+        high = set(positives[:count])
+        predictions = [
+            dict(example_id=r.example_id, score=int(r.example_id in high)) for r in examples
+        ]
+        report = turn_endpoint.score_raw(_turn_json(rows), _turn_json(predictions))
+        if report["verdict"] != "SCORED" or report["scorer_self_test"]["passed"] is not True:
+            raise ValueError("turn endpoint scorer self-test failed")
+        result = report["metrics"][group]
+        if (
+            result["tpr_floor"] != str(turn_endpoint.TPR_FLOOR)
+            or result[field]["exact"] != expected
+        ):
+            raise ValueError("turn endpoint objective drift")
+    cases = report["scorer_self_test"]["cases"]
+    return _turn_json(
+        dict(
+            schema="turn-endpoint-manifest/v1",
+            problem_id="turn-endpoint-v1",
+            scorer_provenance=turn_endpoint.PROVENANCE,
+            rows_origin="synthetic_fixture",
+            metric=metric,
+            direction=MetricDirection.MINIMIZE,
+            tpr_floor=str(turn_endpoint.TPR_FLOOR),
+            hostile_mutants=[case["name"] for case in cases if case["verdict"] == "REFUSED"],
+            rows=rows,
+        )
+    )
+
+
+def _turn_file(directory: int, name: str) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON_BYTES:
+            raise ValueError("unsafe turn endpoint file")
+        return stream.read(MAX_JSON_BYTES + 1)
+
+
+def _verify_turn_pack(pack_dir: Path, _lock_path: Path) -> None:
+    # Exact bytes, not JSON object equality: duplicate keys, extra fields and even
+    # numeric aliases (true vs 1, rounded decimals) cannot match. Parse no pack input.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent = os.open(pack_dir.parent, flags)
+        try:
+            directory = os.open(pack_dir.name, flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            with os.scandir(directory) as entries:
+                if any(entry.name not in {"manifest.json", "lock.json"} for entry in entries):
+                    raise ValueError("unexpected turn endpoint pack entry")
+            lock = _turn_file(directory, "lock.json")
+            manifest = _turn_file(directory, "manifest.json")
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise ValueError("unreadable turn endpoint pack") from exc
+    if lock != _turn_json({"manifest.json": _TURN_MANIFEST_SHA256}):
+        raise ValueError("turn endpoint lock drift")
+    if hashlib.sha256(manifest).hexdigest() != _TURN_MANIFEST_SHA256:
+        raise ValueError("turn endpoint manifest drift")
+    try:
+        expected = _turn_manifest()
+    except (AssertionError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("turn endpoint scorer contract drift") from exc
+    if manifest != expected:
+        raise ValueError("turn endpoint adapter drift")
+
+
 def _verify_oss_ticket_pack(pack_dir: Path, lock_path: Path) -> None:
     lock = _load_json_dict(lock_path, "OSS ticket lock", root_bound=pack_dir)
     files: dict[str, str] = {}
@@ -212,6 +315,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
             pdir, lpath, problems_root=problems_root
         ),
         "oss-ticket-pack-v1": _verify_oss_ticket_pack,
+        "turn-endpoint-v1": _verify_turn_pack,
         "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
             pdir, lpath, problems_root=problems_root
         ),
@@ -231,6 +335,7 @@ PINNED_PACK_NAMES: tuple[str, ...] = (
     "flashprove",
     "lean4-proof-mini",
     "oss-ticket-pack-v1",
+    "turn-endpoint-v1",
     "yukon-commit-golf",
     "yukon-consensus-fast",
     "yukon-proximity-prize",

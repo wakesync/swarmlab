@@ -1,0 +1,257 @@
+{
+  "direction": "minimize",
+  "hostile_mutants": [
+    "always_end",
+    "never_end",
+    "label_reader",
+    "id_reader"
+  ],
+  "metric": "fpr_at_tpr_floor.fpr",
+  "problem_id": "turn-endpoint-v1",
+  "rows": [
+    {
+      "example_id": "synthetic-080edb337a31",
+      "feature_digest_sha256": "080edb337a3130393251a2f051b7bcfc663c253d34c3be4bf14917df6f3de086",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-09fbb71747af",
+      "feature_digest_sha256": "09fbb71747af84f77e67e3a747b99c278a8b91d83d2b3f2d175a93ed9b0ddc36",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-0b5f37908af5",
+      "feature_digest_sha256": "0b5f37908af5b183dd88839fa981ad08d170fe29493bdb8ff5415cc7fe3d703b",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-0fb149915a05",
+      "feature_digest_sha256": "0fb149915a051d39f35b0c8c737bf28a343492966a3ca921d65f826be0f3c538",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-1262a2d39166",
+      "feature_digest_sha256": "1262a2d39166cdf9069d93218c74b0aea46c47e00650bb62043ce8fded976c17",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-230cf01bff36",
+      "feature_digest_sha256": "230cf01bff367198607e3a2a76fd71adbf4466ab4396296f66a30155da70d9ad",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-2632fe03f213",
+      "feature_digest_sha256": "2632fe03f21311027b0d2a4952e4251cb3338f9fb7925fe9a9dd4399716dd77a",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-3692800d2acc",
+      "feature_digest_sha256": "3692800d2acc6bbcfa2cb4b3881d7b43d570e42b125ec9bd3e9efe2d4b79d01b",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-3c50373a9a7d",
+      "feature_digest_sha256": "3c50373a9a7df45340cc089dbc9f868adcec8f3ba42713bbaa5461c0b31217b3",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-3faaac5f21db",
+      "feature_digest_sha256": "3faaac5f21db886d0260b91e1ca324208e51381a49c55a70cba8b715aee5d392",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-43b8f856e8df",
+      "feature_digest_sha256": "43b8f856e8df44bc03a84edbc848456663fde350a7342c4733dafe8b7be9111a",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-50c6a9bbc259",
+      "feature_digest_sha256": "50c6a9bbc259967c7cda1da7c3071b812a4c618d3a8b1ee50c99994b7fa2c645",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-50faa3d60ad7",
+      "feature_digest_sha256": "50faa3d60ad71d82efce368416479264ff24b79d47a3004e3dc4236d82fce6a3",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-579e21091cb8",
+      "feature_digest_sha256": "579e21091cb8670efd43d3409d5630a413d392b08f8d7923c2a8e2f6ba2fbbbf",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-58ec09ce6d60",
+      "feature_digest_sha256": "58ec09ce6d602db25f617c1a2c6e6f13f1195ff882091b5e4b4b132118ded9fe",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-5bd11915faf9",
+      "feature_digest_sha256": "5bd11915faf9bd64a2c1f25f3c783997261124da63896a6dbe79e85667a99ae7",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-5fc24ff0ee9f",
+      "feature_digest_sha256": "5fc24ff0ee9f384c150678c47fbf672461fc225b4d5d2fd89f8e37d9b16156f3",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-6124e31977ee",
+      "feature_digest_sha256": "6124e31977eea254e00deb3f81ffd729baa4ed99004439debbaaad70525ae62b",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-748476b64ae1",
+      "feature_digest_sha256": "748476b64ae1da89f96f301d129a60c28c44c0a4a0e9c4817907a6d0ab26a7af",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-7decfd4c76ed",
+      "feature_digest_sha256": "7decfd4c76ed8b230e39585063611671166330a13cbb74d863ae3092417b45eb",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-817629ae6ab3",
+      "feature_digest_sha256": "817629ae6ab3573194e90def5d8216648080217949408096764d4bac3d28b5c6",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-872c7900e5f2",
+      "feature_digest_sha256": "872c7900e5f2b30b0646be8736b57a9140e0f3e186690fc6f1a69b0c6083cead",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-8bbdbdec1135",
+      "feature_digest_sha256": "8bbdbdec1135cd0c5e9253d97407922cbabded2d53c99e6462638635dda9b0eb",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-a815daf14844",
+      "feature_digest_sha256": "a815daf14844b78119c69b1c733054099b727c051cff2644d05e510fd7fed802",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-ad46a06e5012",
+      "feature_digest_sha256": "ad46a06e501228e128b8ac58e641364b7dcd3b6f7b1aadd6d9c1fa47ac10d276",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-b1d586cb6423",
+      "feature_digest_sha256": "b1d586cb6423d775b6531610e54aa970ed5ddf21596cf167268957afd4601083",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-b783c24b1776",
+      "feature_digest_sha256": "b783c24b1776e29459e8ae47e698e89633b5be2ad52da623fb8e221927a02f4f",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-bfc833c6a381",
+      "feature_digest_sha256": "bfc833c6a381a15335889a4b54c5083d8c486dda94bfb2d21ffad65d3738baab",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-c25a9ba975d1",
+      "feature_digest_sha256": "c25a9ba975d11f24c0a061a68c4db3d353c7644ce22967fdfcefcf1a640eeda4",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-c2c9bba9f6ce",
+      "feature_digest_sha256": "c2c9bba9f6ce414507a36dd6679225bc175ea7362eea751d410a1e91ba71a9f9",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-c6910c35f37b",
+      "feature_digest_sha256": "c6910c35f37b066cd84897db48783a8b29ec85aca23d94aad73dfd474be27cc4",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-cbb20a6375a5",
+      "feature_digest_sha256": "cbb20a6375a5f06bb5615cecdde922fd1028a88115f27eb58ac49245a614b379",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-cc2b39af5873",
+      "feature_digest_sha256": "cc2b39af5873547de9b9eccb32356b2180bde10ae59d008473dad390e5f139a0",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-d1d62bbf17cd",
+      "feature_digest_sha256": "d1d62bbf17cd0d6b2166d318518155311529dfcdc5783d1ff9b54290e27f12ef",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-d9931e17be8f",
+      "feature_digest_sha256": "d9931e17be8f26c0cd6a9a1d0fa7ff5445d71016947ae4c154e2bc765a118d32",
+      "label": 1,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-de7dc947a2ad",
+      "feature_digest_sha256": "de7dc947a2adab9bbb45b23ef40327174a67559b96f260329e4e4f4fc0a45952",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-e6035b1d7909",
+      "feature_digest_sha256": "e6035b1d7909c5e3edf5855c2786a79b8161577ca17e66eefbcbb1b7986c31da",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-e834f6fb58cc",
+      "feature_digest_sha256": "e834f6fb58cc48c51c1ed779f340334f67ed2ba8f6e9e8f40d900e4fde8e3f95",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-e886482e072d",
+      "feature_digest_sha256": "e886482e072d6b0d581e1a933b7a23ad71d6ba6ffc124aa693d8cbc8316ac4a2",
+      "label": 0,
+      "split": "test"
+    },
+    {
+      "example_id": "synthetic-fca6e06159ff",
+      "feature_digest_sha256": "fca6e06159fffa672dfff15ad33eaac09f496450b6fd8332d2ccb4707aaf5372",
+      "label": 0,
+      "split": "test"
+    }
+  ],
+  "rows_origin": "synthetic_fixture",
+  "schema": "turn-endpoint-manifest/v1",
+  "scorer_provenance": "public_benchmark",
+  "tpr_floor": "9/10"
+}

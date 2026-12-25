@@ -299,7 +299,10 @@ def _signer_accepts(pack: str, receipt: VerificationReceipt, trust: sbv.Trust) -
 
 
 def test_the_catalogue_is_complete() -> None:
-    assert {pack for pack, _ in PUBLIC} == {path.name for path in PROBLEMS.iterdir()}
+    unpublished = {"turn-endpoint-v1"}  # Synthetic fixture, not a public arena pack.
+    inventory = {path.name for path in PROBLEMS.iterdir()}
+    assert unpublished <= inventory
+    assert {pack for pack, _ in PUBLIC} == inventory - unpublished
     assert {CPU, OSS} < set(COLON_PACKS)
     assert len(HELD_OUT) == len(set(HELD_OUT))
     listed = {
