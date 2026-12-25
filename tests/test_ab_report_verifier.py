@@ -579,12 +579,13 @@ def _fleet(
     *,
     narrow: bool = False,
     residue: bool = False,
+    tail: bool = False,
 ) -> list[Path]:
     blocks: list[Path] = []
     for i in range(6):
         block = root / str(i)
         blocks.append(block)
-        for arm, score in zip(ARMS, (6, 6, 8) if narrow else (4, 6, 6), strict=True):
+        for arm, score in zip(ARMS, (6, 6, 8) if narrow or tail else (4, 6, 6), strict=True):
             folder = block / arm
             folder.mkdir(parents=True)
             start = time.time()
@@ -611,8 +612,9 @@ def _fleet(
                 llm_factory=factory,
                 ledger_root=folder / "ledger",
                 concurrency=1,
-                episodes=1 if residue else 2,
-                max_budget_usd=0.05 if narrow else 5.0,
+                episodes=1 if residue else 3 if tail else 2,
+                # Two $0.02 episodes leave half of the next $0.01 reservation.
+                max_budget_usd=0.045 if tail else 0.05 if narrow else 5.0,
                 telemetry_db=folder / "telemetry.sqlite",
                 status_path=folder / "status.json",
                 run_id=f"phase-{i}-{arm}",
@@ -802,13 +804,20 @@ def test_unscored_unmetered_leg_quarantines_win(
         assert block[2]["flags"] == expected
 
 
-@pytest.mark.parametrize("cost", [2e-7, 1e-5])
-def test_missing_router_spend_quarantines_near_zero_wins(tmp_path: Path, cost: float) -> None:
+@pytest.mark.parametrize("cost", [2e-7, 1e-5, 2e-5, 0.1])
+@pytest.mark.parametrize("router_delta", [None, 0, 1e-7])
+def test_missing_or_frozen_router_spend_quarantines_wins(
+    tmp_path: Path, cost: float, router_delta: float | None
+) -> None:
     roots = fixture(tmp_path, 6, (7, 7, 6))
     for root in roots:
         folder = root / ARMS[2]
         meta = get(folder / "meta.json")
-        del meta["router_before"], meta["router_after"]
+        if router_delta is None:
+            del meta["router_before"], meta["router_after"]
+        else:
+            meta["router_before"]["equiv_cost_usd"] = 0
+            meta["router_after"]["equiv_cost_usd"] = router_delta
         put(folder / "meta.json", meta)
         rows = _events(folder / "ledger.jsonl")
         status = get(folder / "status.json")
@@ -824,6 +833,109 @@ def test_missing_router_spend_quarantines_near_zero_wins(tmp_path: Path, cost: f
     assert "missing_router_spend" in result["flags"]
     for block in result["blocks"]:
         assert block[2]["flags"] == ["missing_router_spend"]
+
+
+def _turns(
+    roots: list[Path],
+    costs: Sequence[float],
+    *,
+    tail: Row | None = None,
+    first: bool = False,
+    ids: bool = True,
+) -> Row:
+    """Give each arm one priced turn per cost (leg n is named n), and maybe a zero-cost third leg."""
+    for folder in (root / arm for root in roots for arm in ARMS):
+        rows = _events(folder / "ledger.jsonl")
+        status = get(folder / "status.json")
+        legs = status["summary"]["legs"]
+        if tail is not None:
+            extra = dict(spent_usd=0.0, stop_reason="no_patch", metric=None, promoted=False)
+            extra |= tail
+            if "attempt_id" in tail:
+                extra.update(attempt_id=status["run_id"] + "-hidden", replicates=0)
+            at = 0 if first else 2
+            rows.insert(at, dict(ts_ms=rows[0 if first else 1]["ts_ms"], payload=dict(extra)))
+            legs.insert(at, extra)
+            status["episodes_target"] = status["summary"]["episodes_finished"] = 3
+        for i, (row, leg) in enumerate(zip(rows, legs, strict=True)):
+            row["payload"]["leg_id"] = leg["leg_id"] = str(i)
+        turns = [
+            dict(
+                kind="llm.turn",
+                ts_ms=1050000,
+                payload=dict(turn=0, cost_usd=cost, **({"rollout_id": str(i)} if ids else {})),
+            )
+            for i, cost in enumerate(costs)
+            if cost >= 0
+        ]
+        _save(folder / "ledger.jsonl", turns + rows)
+        put(folder / "status.json", status)
+    return check(roots)
+
+
+def test_trailing_leg_without_calls_keeps_win(tmp_path: Path) -> None:
+    result = _turns(fixture(tmp_path, 6, (7, 7, 6)), (0.1, 0.2), tail={})
+    assert result["verdict"] == "VERIFIED_WIN" and not result["flags"]
+
+
+# A negative cost here means that leg has no turn event.
+@pytest.mark.parametrize(
+    ("costs", "tail", "options"),
+    [
+        ((0.1, 0.2, 0), {}, {}),
+        ((0.1, 0.2, 1e-9), {}, {}),
+        ((0.1, 0.2), dict(spent_usd=1e-9), {}),
+        *(
+            ((0.1, 0.2), dict(stop_reason=reason), {})
+            for reason in ("submitted", "rejected", "screen_rejected", "max_turns")
+        ),
+        ((0.1, 0.2), dict(metric=6), {}),
+        ((0.1, 0.2), dict(leg_best=6), {}),
+        ((0.1, 0.2), dict(attempt_id="hidden"), {}),
+        ((), {}, {}),
+        ((-1, 0.2), {}, {}),
+        ((0.1, 0.2), {}, dict(ids=False)),
+        ((-1, 0.1, 0.2), {}, dict(first=True)),
+    ],
+)
+def test_unmetered_leg_cannot_pose_as_trailing_leg_without_calls(
+    tmp_path: Path, costs: tuple[float, ...], tail: Row, options: dict[str, bool]
+) -> None:
+    result = _turns(fixture(tmp_path, 6, (7, 7, 6)), costs, tail=tail, **options)
+    assert result["verdict"] == "INCONCLUSIVE"
+    for block in result["blocks"]:
+        assert all("unmetered_spend" in arm["flags"] for arm in block)
+
+
+@pytest.mark.parametrize("ids", [False, True])
+def test_turn_costs_cannot_exceed_booked_legs(tmp_path: Path, ids: bool) -> None:
+    matched = _turns(fixture(tmp_path / "matched", 6, (7, 7, 6)), (0.1, 0.2), ids=ids)
+    assert matched["verdict"] == "VERIFIED_WIN" and not matched["flags"]
+    # Referee spend is booked on the leg without a turn event.
+    referee = _turns(fixture(tmp_path / "referee", 6, (7, 7, 6)), (0.05, 0.2), ids=ids)
+    assert referee["verdict"] == "VERIFIED_WIN" and not referee["flags"]
+    double = _turns(fixture(tmp_path / "double", 6, (7, 7, 6)), (0.3, 0.3), ids=ids)
+    assert double["verdict"] == "INCONCLUSIVE" and double["flags"] == ["turn_spend_mismatch"]
+
+
+def test_turn_costs_cannot_move_between_legs(tmp_path: Path) -> None:
+    # The totals agree, but the cost of the first leg was booked after its promotion.
+    result = _turns(fixture(tmp_path, 6, (7, 7, 6)), (0.2, 0.1))
+    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+
+
+@pytest.mark.slow
+def test_real_fleet_tail_without_budget_for_a_call(
+    tmp_path: Path, toy_problem: ProblemSpec, toy_workers: list[FakeWorker]
+) -> None:
+    roots = _fleet(tmp_path, toy_problem, toy_workers, tail=True)
+    for root in roots:
+        for arm in ARMS:
+            last = get(root / arm / "status.json")["summary"]["legs"][-1]
+            assert (last["stop_reason"], last["spent_usd"]) == ("no_patch", 0)
+            assert last["attempt_id"] is None and last["leg_best"] is None
+    result = audit(roots, direction="maximize")
+    assert result["verdict"] == "VERIFIED_WIN" and not result["flags"]
 
 
 def test_nominal_llm_turns_above_cost_eps_quarantine_win(tmp_path: Path) -> None:
@@ -1093,10 +1205,11 @@ def test_descriptive_differences_and_partial_claims(tmp_path: Path) -> None:
     (roots[0] / "report.json").unlink()
     path = roots[0] / ARMS[2] / "meta.json"
     m = get(path)
-    # A zero router denominator does not invalidate metered leg costs.
+    # A frozen router counter leaves the ratio undefined and quarantines the arm.
     m["router_after"] = m["router_before"]
     put(path, m)
     c = check(roots)["blocks"][0][2]
+    assert "missing_router_spend" in c["flags"]
     assert (
         c["delta_s_per_equiv_usd"] is None
         and c["unavailable"]["delta_s_per_equiv_usd"] == "zero denominator"

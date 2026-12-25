@@ -25,6 +25,10 @@ Evidence contract for a win:
   leg spend and budget spend at cap. Caps, totals and cumulative report costs
   allow 1e-7 USD float error; curve costs may round to four decimals (0.00005)
   only with independent exact per-leg spend in status. Area ends at the cap.
+  Model turn costs may not exceed booked leg spend, in total or per leg when
+  IDs allow (legs can cost more: referee calls have no turn event). Every leg
+  needs metered spend, except trailing no_patch legs that made no call while
+  turns are attributed to all earlier legs. These cannot shift a promotion.
 * Trusted, not authenticated: arm assignment, block independence, completeness,
   clock, IDs and accurate recording of event order; caller direction and
   single-source matching declarations
@@ -37,7 +41,8 @@ Evidence contract for a win:
   Absolute event duplicates are refused; identical relative leg histories
   across all arms quarantine possible copies if any arm has multiple legs.
   Shifted copies of one-leg blocks are not detected.
-  Router counters and lifecycle times are descriptive, not the cost axis.
+  Router counters and lifecycle times are descriptive, not the cost axis, but
+  missing or frozen router spend precludes a win.
   No consistency check proves authorship or detects all coordinated rewrites.
 
 One independent block per directory, 1..24 blocks. Sign flips assume paired
@@ -509,6 +514,44 @@ def _score(leg: Row, oracle: Row | None, flags: set[str]) -> tuple[str, Fraction
     return reason, None
 
 
+def _reconcile_turns(events: list[Row], legs: list[Row], flags: set[str]) -> int:
+    """Check turn costs against booked legs. Return the number of trailing zero-call legs."""
+    costs: dict[str | None, Fraction] = {}
+    for event in events:
+        if event["kind"] == "llm.turn":
+            p = event["payload"]
+            rollout = p.get("rollout_id")
+            key = None if rollout is None else _text(rollout)
+            # Unpriced turns are already flagged as unmetered.
+            costs[key] = costs.get(key, Fraction()) + _number(p.get("cost_usd") or 0)
+    total = sum((_number(leg["spent_usd"]) for leg in legs), Fraction())
+    over = sum(costs.values(), Fraction()) > total + COST_EPS
+    booked: dict[str, Fraction] = {}
+    if all("leg_id" in leg for leg in legs):
+        booked = {_text(leg["leg_id"]): _number(leg["spent_usd"]) for leg in legs}
+        over |= any(
+            cost > booked.get(key, Fraction()) + COST_EPS
+            for key, cost in costs.items()
+            if key is not None
+        )
+    if over:
+        flags.add("turn_spend_mismatch")
+    # Absent turns prove nothing unless every recorded turn names a known leg.
+    if not costs or not costs.keys() <= booked.keys():
+        return 0
+    tail = 0
+    for leg in reversed(legs):
+        if (
+            leg["stop_reason"] != "no_patch"
+            or leg["spent_usd"] != 0
+            or leg["leg_id"] in costs
+            or any(leg.get(k) is not None for k in ("attempt_id", "leg_best", "metric"))
+        ):
+            break
+        tail += 1
+    return tail if all(leg["leg_id"] in costs for leg in legs[: len(legs) - tail]) else 0
+
+
 def _compute(
     events: list[Row],
     config: Row,
@@ -553,6 +596,7 @@ def _compute(
                     config.setdefault("baseline_metric", p["best_metric"])
                     == _number(p["best_metric"])
                 )
+    called = len(legs) - _reconcile_turns(events, [e["payload"] for e in legs], flags)
     baseline = config.get("baseline_metric")
     cap = config.get("max_budget_usd")
     if target is None:
@@ -595,8 +639,8 @@ def _compute(
             flags.add("witness_contention")
         cost = _number(leg["spent_usd"])
         _require(0 <= cost <= config.get("per_run_budget_usd", cost) + COST_EPS)
-        # Every leg shifts later promotions on the cost axis; unmetered spend invalidates AUPC.
-        if cost <= COST_EPS:
+        # A leg that made calls shifts later promotions; unmetered spend invalidates AUPC.
+        if cost <= COST_EPS and index <= called:
             flags.add("unmetered_spend")
         if incumbent is not None:
             width = cost if cap is None else min(cost, max(Fraction(), cap - spend))
@@ -1060,8 +1104,8 @@ def _block(
         baseline = config.get("baseline_metric")
         best = result["best_verified_s"]
         usd = aux.get("router_equiv_usd")
-        # Require router spend counters; allow shared traffic up to the arm's own spend.
-        if usd is None:
+        # Require moving router spend counters; allow shared traffic up to the arm's own spend.
+        if usd is None or usd <= COST_EPS:
             local.add("missing_router_spend")
         elif usd > max(2 * result["spend_usd"], COST_EPS):
             local.add("router_spend_mismatch")
