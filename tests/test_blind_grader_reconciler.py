@@ -926,11 +926,37 @@ def test_plain_text_is_published_verbatim(case: Case) -> None:
     assert (row["rationale"], row["rationale_replaced_characters"]) == (text, {})
 
 
+HIDDEN_MARKS = [
+    "\U0001d159",
+    "\U0001d159\u200b",
+    "\u2065",
+    "\ufff0",
+    "\U000e0080",
+    "\ufff8",
+    "\U000e0fff",
+    "\U00013441",
+    "\U00013442",
+]
+
+
+@pytest.mark.parametrize("mark", HIDDEN_MARKS, ids=ascii)
+def test_hidden_marks_preserve_grader_checks(case: Case, mark: str) -> None:
+    for shape in ("As gra{}der-01 says.", "As grader{}01 says.", "As grader-{}01 says."):
+        test_leaks_of_another_grader(case, shape.format(mark), LEAK[1])
+    key = KEYS["grader-01"].public_key_hex
+    test_leaks_of_another_grader(
+        case, f"See {key[:6]}{mark}{key[6:12]}.", "leaks_other_grader_digest"
+    )
+    pins = rename(case, ("grader01", "grader-01-b"), ("", f"As grader{mark}01-b says."))
+    expect(case.report(pins), "INCOMPLETE", UNCLEAR)
+
+
 def test_credentials_are_refused_and_not_repeated(case: Case) -> None:
     fake = "gh" + "p_" + "A1b2C3d4" * 4
     secret = ("SECRET_DETECTED", "credential_in_input")
     for text in (
         f"Found {fake}",
+        *(f"Found {fake[:2]}{mark}{fake[2:]}" for mark in HIDDEN_MARKS),
         f"Found {fake[:2]}\u200b{fake[2:]}",
         # Full-width, right after a word and an invisible character.
         "Found\u200b" + "".join(chr(ord(ch) + 0xFEE0) for ch in fake),
@@ -944,7 +970,18 @@ def test_credentials_are_refused_and_not_repeated(case: Case) -> None:
         assert fake[4:9] not in json.dumps(report)
 
 
-BLANKS = ["", "   ", " \t\n ", "\u200b\u200d", "\u3164\u2800\ufe0f", "\u00a0\u0301", "\ue000"]
+BLANKS = [
+    *HIDDEN_MARKS,
+    "  \U0001d159 \U0001d159  ",
+    "\u200b \u3164\U0001d159\u2800\ufe0f",
+    "",
+    "   ",
+    " \t\n ",
+    "\u200b\u200d",
+    "\u3164\u2800\ufe0f",
+    "\u00a0\u0301",
+    "\ue000",
+]
 
 
 @pytest.mark.parametrize("text", BLANKS, ids=ascii)
@@ -962,7 +999,22 @@ def test_text_without_a_visible_character_is_refused(case: Case, text: str) -> N
     expect(case.report(), "REFUSED", ("INVALID_INPUT", "invalid_statement"))
 
 
-@pytest.mark.parametrize("text", ["  Two trials.\n\n\tBoth small.  ", "\u4e2d", "?", "\u2014", "5"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "  Two trials.\n\n\tBoth small.  ",
+        "\u4e2d",
+        "?",
+        "\u2014",
+        "5",
+        "می‌شود",
+        "क्‍ष",
+        "👩‍🔬 ❤️",
+        "\U0001d15f",
+        "treat\U0001d159ment",
+        "\U00013000\U00013441\U00013442",
+    ],
+)
 def test_visible_text_passes_unchanged(case: Case, text: str) -> None:
     claims = [CLAIMS[0] | {"statement": text}, CLAIMS[1]]
     put(case.root / "claims.json", claim_file(claims))

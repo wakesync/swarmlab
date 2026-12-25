@@ -208,9 +208,10 @@ _DATA_NOTICE: Final = (
 
 
 # Characters that show nothing but are not in the Unicode categories for control or format:
-# joiners, fillers, variation selectors and the blank braille cell. They can hide text from a human reader.
+# Fillers, blank symbols, variation selectors and reserved default-ignorable ranges.
 _BLANK: Final = re.compile(
-    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\u2065\ufff0-\ufff8\U00013441\U00013442\U0001d159\U000e0000-\U000e0fff]"
 )
 
 
