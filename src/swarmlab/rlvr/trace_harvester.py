@@ -42,10 +42,13 @@ Security and quality invariants:
 - Quarantine excludes both positives and negatives (including DPO rejects)
   across all copies of an attempt and all known descendants. Append mode also
   removes previously written copies of newly quarantined episodes.
-- Corrupt or truncated journal/ledger/telemetry entries are counted in
-  ``HarvestReport.skipped_corrupt`` instead of aborting the harvest, while
-  ``--append-dedup`` refuses to silently drop corrupt lines from an existing
-  output corpus.
+- Unreadable or unassignable trajectory lines, orphan transcripts without an
+  attempt, unreadable status or telemetry, malformed legs/events/payloads,
+  duplicate ledger or event keys and corrupt append rows abort the harvest.
+  Bad problem, attempt, receipt, relay, transcript and journal records can
+  instead increment ``skipped_corrupt`` and taint their known owners. Labels
+  with no ownership link (for example an unassigned status leg) cannot be
+  attributed. Missing artifacts cannot in general be inferred from silence.
 """
 
 from __future__ import annotations
@@ -64,7 +67,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -488,6 +491,125 @@ class QuarantineLineage:
 _Node = tuple[str, str]
 
 
+_IDENTITY_FIELDS = ("served_model", "provider_model", "rights_class")
+_ANCESTRY_FIELDS = (
+    "parent_attempt_id",
+    "root_attempt_id",
+    "seed_attempt_id",
+    "lineage_attempt_ids",
+)
+
+
+def _ancestry_ids(ancestry: Mapping[str, object]) -> set[str]:
+    return {
+        item.strip()
+        for value in ancestry.values()
+        for item in _as_list(value) or [value]
+        if isinstance(item, str) and item.strip()
+    }
+
+
+@dataclass
+class _Evidence:
+    """Raw claims, never exported. Track turns even if no tool step survives."""
+
+    claims: dict[str, str] = field(default_factory=dict[str, str])
+    turns: set[str] = field(default_factory=set[str])
+    incomplete: bool = False
+
+    def add(self, key: str, value: str) -> None:
+        self.incomplete |= self.claims.setdefault(key, value) != value
+
+    def observe(self, source: Mapping[str, object], *, turn: bool = False) -> None:
+        for key, values in _provenance(source).items():
+            if key in _IDENTITY_FIELDS:
+                for value in values:
+                    self.add(key, value)
+                if turn:
+                    self.turns.add(key)
+
+    def missing_from(self, witness: Mapping[str, object]) -> bool:
+        return self.incomplete or any(witness.get(k) != self.claims[k] for k in self.turns)
+
+
+def _has_closed_turn(steps: Iterable[Mapping[str, object]]) -> bool:
+    """Read the live agent's model label before redaction or clipping."""
+    for step in steps:
+        if step.get("tool") == "llm.turn":
+            summary = (_as_str(step.get("input_summary")) or "").strip().casefold()
+            match = re.match(r"model\s*=\s*(.+)", summary)
+            if match and is_closed_model(match[1].partition(" finish_reason=")[0]):
+                return True
+    return False
+
+
+def _step_counts(entries: Iterable[object]) -> Counter[bytes]:
+    """Compare turn content and multiplicity, not transcript verification state."""
+    counts: Counter[bytes] = Counter()
+    verified_prompt = False
+    for item in entries:
+        step = _as_dict(item)
+        if step is None or step.get("source") != "trajectory":
+            continue
+        fields = [
+            step.get(k)
+            for k in (
+                "tool",
+                "input_summary",
+                "output_summary",
+                "reasoning_content",
+                "trajectory_clipped",
+            )
+        ]
+        # Re-verification can replace a tool result's observation status with
+        # transcript_mismatch, but preserves the verified prompt boundary.
+        if step.get("tool") == "prompt":
+            verified_prompt = step.get("prompt_complete") is True
+        for index, flag in ((1, "prompt_complete"), (2, "observation_complete")):
+            value = fields[index]
+            checked = step.get(flag) is True or (
+                index == 2
+                and verified_prompt
+                and step.get("tool") != "llm.turn"
+                and step.get("observation_error") == "transcript_mismatch"
+            )
+            if checked and isinstance(value, str):
+                meter = _METER.search(value)
+                if meter and meter.end() == len(value):
+                    fields[index] = value[: meter.start()]
+        encoded = json.dumps(fields, sort_keys=True, allow_nan=False).encode()
+        counts[hashlib.sha256(encoded).digest()] += 1
+    return counts
+
+
+@dataclass
+class _StepCoverage:
+    written: Counter[bytes] | None = None
+    omitted: Counter[bytes] | None = None
+    indexed: Counter[bytes] | None = None
+    disagree: bool = False
+
+    def observe(self, counts: Counter[bytes], written: bool) -> None:
+        # A repeated copy must not inflate the number of available occurrences.
+        seen = self.written if written else self.omitted
+        if seen is None:
+            if written:
+                self.written = counts.copy()
+            else:
+                self.omitted = counts.copy()
+            return
+        if not written and seen != counts:
+            self.disagree = True
+        for key, count in counts.items():
+            seen[key] = max(seen[key], count)
+
+    def lost(self) -> bool:
+        reference = self.written if self.written is not None else self.indexed
+        if reference is None:
+            return self.disagree
+        return self.omitted is not None and not self.omitted <= reference
+
+
 class _Quarantine:
     """Keep every possible ownership edge, even when attribution is ambiguous."""
 
@@ -499,6 +621,182 @@ class _Quarantine:
         self.problems: dict[str, str] = {}
         self.run = "prior"
         self.prior_ids: list[str] = []
+        self.traced_ids: set[str] = set()
+        self.evidence: dict[_Node, _Evidence] = {}
+        self.dropped: set[str] = set()
+        self.copies: dict[_Node, list[tuple[bool, Counter[bytes]]]] = {}
+        self.indexed: dict[_Node, list[Counter[bytes]]] = {}
+        self.divergent_records: set[str] = set()
+        self.incomplete_ancestors: set[str] = set()
+        # Exported IDs that hide an owner and a different ancestor. Counting only.
+        self.masked_ancestors: set[str] = set()
+        self.projections: dict[str, list[Mapping[str, object]]] = {}
+        self.attempt_metadata: dict[str, list[Mapping[str, object]]] = {}
+        # Prior rows without attempt_id:
+        # (record_id, witness, dropped, ancestor loss, ancestry fields, source).
+        self.unowned: list[
+            tuple[str, Mapping[str, object], bool, bool, dict[str, object], str]
+        ] = []
+
+    def note_steps(
+        self,
+        aid: str | None,
+        rid: str,
+        entries: Iterable[object],
+        *,
+        written: bool,
+        indexed: bool = False,
+    ) -> None:
+        node = ("attempt", aid.strip()) if aid else ("record", rid)
+        counts = _step_counts(entries)
+        self.copies.setdefault(node, []).append((written, counts))
+        if indexed:
+            self.indexed.setdefault(node, []).append(counts)
+
+    def spellings(self, ids: set[str]) -> set[str]:
+        """Add the raw and exported spelling of every attempt ID."""
+        aliases = self.lineage.aliases
+        expanded = ids | {aliases[aid] for aid in ids if aid in aliases}
+        return expanded | {raw for raw, safe in aliases.items() if safe in expanded}
+
+    def record_owners(self, rid: str) -> set[str]:
+        """Attempts that own a prior row, also when only its receipt links them.
+
+        Stop at attempts and at other records. Walking past them would credit
+        this row's steps to another attempt that shares a rollout, and could
+        hide that attempt's own loss.
+        """
+        start: _Node = ("record", rid)
+        if direct := {aid for kind, aid in self.edges.get(start, ()) if kind == "attempt"}:
+            return direct
+        owners: set[str] = set()
+        receipts: set[str] = set()
+        seen: set[_Node] = {start}
+        pending: list[_Node] = [start]
+        while pending:
+            for node in self.edges.get(pending.pop(), ()):
+                if node in seen:
+                    continue
+                seen.add(node)
+                kind, identity = node
+                if kind == "attempt":
+                    owners.add(identity)
+                elif kind != "record":
+                    pending.append(node)
+                    if kind == "receipt":
+                        receipts.add(identity)
+        # A foreign trajectory can claim the same receipt. The record ID hashes
+        # the exported owner, so use it to choose when it can be recomputed.
+        aliases = self.lineage.aliases
+        exact = {
+            aid
+            for aid in owners
+            for receipt in receipts
+            if rid
+            in (compute_record_id(aid, receipt), compute_record_id(aliases.get(aid, aid), receipt))
+        }
+        return exact or owners
+
+    def adopt_unowned(self) -> None:
+        aliases = self.lineage.aliases
+        for rid, witness, dropped, incomplete, ancestry, source in self.unowned:
+            owners = self.record_owners(rid)
+            # Lineage edges use exported IDs, so two raw IDs with one mask look
+            # like a self edge. An ID that may be the owner proves no ancestor,
+            # and neither does a masked spelling, which has no alias.
+            others = {aliases.get(raw) for raw in _ancestry_ids(ancestry) - owners}
+            self.masked_ancestors.update(
+                safe for aid in owners if (safe := aliases.get(aid)) and safe in others
+            )
+            for aid in owners:
+                # The ledger that names the owner may not repeat its ancestors.
+                self.lineage.observe({**ancestry, "attempt_id": aid}, source=source)
+                self.projections.setdefault(aid, []).append(witness)
+                if dropped:
+                    self.dropped.add(aid)
+                if incomplete:
+                    self.incomplete_ancestors.add(aid)
+
+    def resolve_steps(self) -> None:
+        # Prefer retained rows, including an explicitly empty trajectory.
+        # Only when none are retained can an index stand in as a reference.
+        coverage: dict[str, _StepCoverage] = {}
+        aliases = self.lineage.aliases
+        for node, copies in self.copies.items():
+            owners = {node[1]} if node[0] == "attempt" else self.record_owners(node[1])
+            for aid in owners:
+                owner = coverage.setdefault(aliases.get(aid, aid), _StepCoverage())
+                for written, counts in copies:
+                    owner.observe(counts, written)
+                for counts in self.indexed.get(node, ()):
+                    if owner.indexed is None:
+                        owner.indexed = Counter()
+                    for key, count in counts.items():
+                        owner.indexed[key] = max(owner.indexed[key], count)
+        for aid, owner in coverage.items():
+            if owner.lost():
+                self.dropped.add(aid)
+        self.dropped = self.spellings(self.dropped)
+        for rid in self.prior_ids:
+            if self.record_owners(rid) & self.dropped:
+                self.divergent_records.add(rid)
+
+    def resolve_evidence(self, extras: Sequence[str]) -> None:
+        # Reuse ownership (not ancestry). A later duplicate, ambiguous rollout,
+        # or transcript found only by filename must not hide an earlier claim.
+        seen: set[_Node] = set()
+        for start in list(self.evidence):
+            if start in seen:
+                continue
+            combined = _Evidence()
+            pending = [start]
+            while pending:
+                node = pending.pop()
+                if node in seen:
+                    continue
+                seen.add(node)
+                pending.extend(self.edges.get(node, ()))
+                if part := self.evidence.get(node):
+                    for key, value in part.claims.items():
+                        combined.add(key, value)
+                    combined.turns.update(part.turns)
+                    combined.incomplete |= part.incomplete
+                self.evidence[node] = combined
+        self.adopt_unowned()
+        self.resolve_steps()
+        self.dropped.update({redact_secrets(aid, extras) for aid in self.dropped})
+
+    def resolve_ancestors(self, traces: Sequence[HarvestedTrace]) -> None:
+        # Include attempts rejected by split/quality gates. For an unexported
+        # parent compare its turns to the ledger aggregate, not an empty trace.
+        for trace in traces:
+            self.projections.setdefault(trace.attempt_id.strip(), []).append(trace.witness_meta)
+        # Group both spellings: a prior row can use the raw ID that is now
+        # masked. Keep every copy so the order of the runs does not matter.
+        aliases = self.lineage.aliases
+        exported: dict[str, list[Mapping[str, object]]] = {}
+        unexported: dict[str, list[Mapping[str, object]]] = {}
+        for grouped, source in (
+            (exported, self.projections),
+            (unexported, self.attempt_metadata),
+        ):
+            for aid, copies in source.items():
+                grouped.setdefault(aliases.get(aid, aid), []).extend(copies)
+        damaged = self.dropped | self.incomplete_ancestors
+        for (kind, aid), evidence in self.evidence.items():
+            if kind != "attempt":
+                continue
+            safe = aliases.get(aid, aid)
+            projections = exported.get(safe) or unexported.get(safe) or [{}]
+            if any(evidence.missing_from(meta) for meta in projections):
+                damaged.add(aid)
+        # Start at children so an attempt with its own loss can also have a
+        # damaged ancestor. Follow known edges even across runs and append rows.
+        damaged = self.spellings(damaged)
+        children = {child for aid in damaged for child in self.lineage.children.get(aid, ())}
+        self.incomplete_ancestors = self.spellings(
+            self.incomplete_ancestors | children | self.lineage.descendants(children)
+        )
 
     def register_attempt(self, aid: str, obj: Mapping[str, object]) -> None:
         aid = aid.strip()
@@ -519,6 +817,7 @@ class _Quarantine:
         record: str | None = None,
         marked: bool = False,
         fallback: _Node | None = None,
+        compare_payload: bool = True,
     ) -> None:
         nodes: list[_Node] = []
         for part in (obj, payload or {}):
@@ -541,6 +840,31 @@ class _Quarantine:
             nodes.append(("record", record))
         if not nodes:
             return
+        evidence = self.evidence.setdefault(nodes[0], _Evidence())
+        evidence.observe(obj)
+        if payload and compare_payload:
+            evidence.observe(payload)
+        if record:
+            witness = _as_dict(obj.get("witness_meta")) or {}
+            evidence.observe(witness)
+            evidence.incomplete |= obj.get("provenance_incomplete") is True
+            # Rows written before the loss flag existed still carry the clip marker.
+            dropped = obj.get("trajectory_steps_dropped") is True or any(
+                step.get("source") == "trajectory" and step.get("trajectory_clipped") is True
+                for item in _as_list(obj.get("tool_trace")) or ()
+                if (step := _as_dict(item)) is not None
+            )
+            incomplete = obj.get("ancestor_evidence_incomplete") is True
+            if aid := _as_nonempty_str(obj.get("attempt_id")):
+                self.projections.setdefault(aid.strip(), []).append(witness)
+                if dropped:
+                    self.dropped.add(aid.strip())
+                if incomplete:
+                    self.incomplete_ancestors.add(aid.strip())
+            else:
+                # The owner may only be known once every ledger is loaded.
+                ancestry = {key: obj[key] for key in _ANCESTRY_FIELDS if key in obj}
+                self.unowned.append((record, witness, dropped, incomplete, ancestry, source))
         if marked or is_gym_quarantined(obj) or (payload and is_gym_quarantined(payload)):
             self.blocked.update(nodes)
             if record:
@@ -553,14 +877,15 @@ class _Quarantine:
         self.edges.setdefault(second, set()).add(first)
 
     def resolve(self, extras: Sequence[str]) -> None:
-        if not self.blocked and not self.lineage.uncertain:
-            return
         # An owner or seed may exist only in a previous output/index. Its ID
         # there can be the raw or exported spelling. Count the raw owner once.
+        # A row without attempt_id can be the only one that names an ancestor.
+        named = {aid for *_, ancestry, _ in self.unowned for aid in _ancestry_ids(ancestry)}
         for aid in (
             self.attempts
             | self.lineage.children.keys()
             | self.lineage.present
+            | named
             | {aid for kind, aid in self.blocked if kind == "attempt"}
             | {aid for kind, aid in self.edges if kind == "attempt"}
         ):
@@ -657,7 +982,22 @@ class HarvestConfig:
 
 @dataclass(frozen=True)
 class HarvestedTrace:
-    """Verified, secret-redacted RLVR or SFT training record."""
+    """Verified, secret-redacted RLVR or SFT training record.
+
+    Additive v1 evidence: missing flags on legacy rows are unknown, not false.
+    Dropped means trajectory normalization lost steps or an attributable record,
+    or any copy had more than ``max_trace_events`` steps. It also includes a step missing from the written copies or, if none were written,
+    from the indexed copies. Without either reference, disagreement between
+    rejected copies counts as loss. Verification status is not step content,
+    but a missing transcript can change prompt splitting and redaction.
+    Redaction and size changes can change step content. Compare tool name,
+    input, output, reasoning and clipping, counting repeated steps. Incomplete means
+    conflicting model or rights claims, malformed turns, or turn claims absent
+    from witness_meta. For fully verified open escalations only the last turn
+    must match, as in the live writer. Lane 18 must also read
+    ``ancestor_evidence_incomplete``: a known ancestor had either loss, even
+    if it was not exported. These flags do not certify missing ancestors.
+    """
 
     record_id: str
     run_id: str
@@ -682,6 +1022,9 @@ class HarvestedTrace:
     parent_attempt_id: str | None = None
     root_attempt_id: str | None = None
     lineage_attempt_ids: tuple[str, ...] = ()
+    trajectory_steps_dropped: bool = False
+    provenance_incomplete: bool = False
+    ancestor_evidence_incomplete: bool = False
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -702,6 +1045,12 @@ class HarvestedTrace:
             raise ValueError("evidence_level must be a non-negative int")
         if type(self.replicates) is not int or self.replicates < 0:
             raise ValueError("replicates must be a non-negative int")
+        if (
+            type(self.trajectory_steps_dropped) is not bool
+            or type(self.provenance_incomplete) is not bool
+            or type(self.ancestor_evidence_incomplete) is not bool
+        ):
+            raise ValueError("trace evidence flags must be bools")
         if type(self.promoted) is not bool:
             raise ValueError("promoted must be a bool")
         for label, val in (
@@ -747,6 +1096,9 @@ class HarvestedTrace:
             "reward": self.reward,
             "patch_diff": self.patch_diff,
             "tool_trace": [dict(entry) for entry in self.tool_trace],
+            "trajectory_steps_dropped": self.trajectory_steps_dropped,
+            "provenance_incomplete": self.provenance_incomplete,
+            "ancestor_evidence_incomplete": self.ancestor_evidence_incomplete,
             "witness_meta": dict(self.witness_meta),
         }
 
@@ -932,7 +1284,7 @@ class _StatusMetadata:
 def _provenance(source: Mapping[str, object]) -> dict[str, set[str]]:
     candidates: dict[str, set[str]] = {}
     for fields in (source, _as_dict(source.get("metadata")) or {}):
-        for key in ("served_model", "provider_model", "rights_class", "provenance"):
+        for key in (*_IDENTITY_FIELDS, "provenance"):
             if value := _as_nonempty_str(fields.get(key)):
                 candidates.setdefault(key, set()).add(value.strip())
     return candidates
@@ -1137,6 +1489,11 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
                 metadata[k] = v
             elif v is not None:
                 metadata[k] = str(v)
+        # Projection also sees stringified legacy metadata, not just raw JSON strings.
+        counters.quarantine.evidence[("attempt", attempt_id.strip())].observe(metadata)
+        counters.quarantine.attempt_metadata.setdefault(attempt_id.strip(), []).append(
+            {key: metadata[key].strip() for key in _IDENTITY_FIELDS if key in metadata}
+        )
         attempts[attempt_id] = _ParsedAttempt(
             attempt_id=attempt_id,
             problem_id=problem_id,
@@ -1379,9 +1736,39 @@ def _observe_transcript(
     counters.quarantine.observe(
         doc, source=source, payload=trajectory, marked=is_gym_quarantined(transcript)
     )
-    for value in _as_list(transcript.get("turn_provenance")) or ():
-        if turn := _as_dict(value):
-            counters.quarantine.observe(doc, source=source, payload=turn)
+    turns = transcript.get("turn_provenance", [])
+    # The filename ties even a transcript without an attempt ID to its ledger record.
+    owner = (f"transcript:{counters.quarantine.run}", Path(source).stem)
+    evidence = counters.quarantine.evidence.setdefault(owner, _Evidence())
+    if _as_list(turns) is None or ("transcript" in doc and _as_dict(doc["transcript"]) is None):
+        evidence.incomplete = True
+    listed = _as_list(turns) or []
+    # The writer copies only the last model of an all-open escalation to the attempt.
+    all_open = all(
+        (t := _as_dict(v)) is not None
+        and all(key in t for key in _IDENTITY_FIELDS)
+        and ("metadata" not in t or _as_dict(t["metadata"]) is not None)
+        and _open_parent(t)
+        and all(
+            (_as_dict(t.get("metadata")) or {}).get(key, t[key]) == t[key]
+            for key in _IDENTITY_FIELDS
+        )
+        for v in listed
+    )
+    for index, value in enumerate(listed):
+        if (turn := _as_dict(value)) is not None:
+            evidence.incomplete |= any(
+                fields.get(key) is not None and not _as_nonempty_str(fields[key])
+                for fields in (turn, _as_dict(turn.get("metadata")) or {})
+                for key in _IDENTITY_FIELDS
+            )
+            compare = not all_open or index == len(listed) - 1
+            if compare:
+                evidence.observe(turn, turn=True)
+            # Never skip quarantine or ownership edges on earlier turns.
+            counters.quarantine.observe(doc, source=source, payload=turn, compare_payload=compare)
+        else:
+            evidence.incomplete = True
 
 
 def _verify_transcript(
@@ -1511,8 +1898,11 @@ def _load_trajectory_steps(
     directory = ledger_dir / "transcripts"
     if directory.is_symlink():
         raise ValueError("symlink transcript directory")
+    owners: dict[str, str | None] = {}
+    matched: set[str] = set()
     for path in sorted(directory.glob("*.json")):
         doc = _load_json_object(path, counters)
+        owners[path.stem] = _as_nonempty_str(doc.get("attempt_id")) if doc else None
         if not doc:
             counters.quarantine.blocked.add((f"transcript:{counters.quarantine.run}", path.stem))
         else:
@@ -1520,8 +1910,6 @@ def _load_trajectory_steps(
     traj_dir = ledger_dir / "trajectories"
     if traj_dir.is_symlink():
         raise ValueError("symlink trajectories directory")
-    if not traj_dir.is_dir():
-        return steps_by_key
     for entry in sorted(traj_dir.glob("*.jsonl")):
         if entry.is_symlink() or not entry.is_file():
             raise ValueError(f"unreadable trajectory: {entry.name}")
@@ -1537,11 +1925,16 @@ def _load_trajectory_steps(
             except ValueError as exc:
                 raise ValueError(f"{entry.name}:{line_no}: unreadable trajectory") from exc
             obj = _as_dict(parsed)
-            if obj is None:
-                counters.skipped_corrupt += 1
-                continue
-            attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+            if obj is None or not (attempt_id := _as_nonempty_str(obj.get("attempt_id"))):
+                raise ValueError(f"{entry.name}:{line_no}: missing attempt identity")
             problem_id = _as_nonempty_str(obj.get("problem_id"))
+            tid = _as_nonempty_str(obj.get("trajectory_id"))
+            has_transcript = tid is not None and tid in owners
+            if tid and has_transcript:
+                owner = owners[tid]
+                if owner is not None and owner != attempt_id:
+                    counters.quarantine.dropped.update((owner.strip(), attempt_id.strip()))
+                matched.add(tid)
             steps_raw = _as_list(obj.get("steps"))
             counters.quarantine.observe(
                 obj,
@@ -1552,7 +1945,8 @@ def _load_trajectory_steps(
                     if (step := _as_dict(item)) is not None
                 ),
             )
-            if attempt_id is None or problem_id is None or steps_raw is None:
+            if problem_id is None or steps_raw is None:
+                counters.quarantine.dropped.add(attempt_id.strip())
                 continue
             bucket = steps_by_key.setdefault((attempt_id, problem_id), [])
             start = len(bucket)
@@ -1582,7 +1976,10 @@ def _load_trajectory_steps(
                 isinstance(raw_traj_rid, str) and bool(raw_traj_rid.strip())
             )
             reason = _verify_transcript(ledger_dir, obj, segment, counters)
-            if len(segment) != len(steps_raw) or not traj_rid_valid:
+            dropped = len(segment) != len(steps_raw) or (not segment and has_transcript)
+            if dropped:
+                counters.quarantine.dropped.add(attempt_id.strip())
+            if dropped or not traj_rid_valid:
                 reason = "transcript_mismatch"
             if isinstance(raw_traj_rid, str) and raw_traj_rid.strip():
                 for record in segment:
@@ -1591,6 +1988,13 @@ def _load_trajectory_steps(
                 counters.unverified_transcripts += 1
                 for record in segment:
                     record.update(observation_complete=False, observation_error=reason)
+    # The writer saves the trajectory first, so a transcript alone means a lost record.
+    for tid, owner in owners.items():
+        if tid in matched:
+            continue
+        if owner is None:
+            raise ValueError(f"{tid}.json: transcript without trajectory or attempt identity")
+        counters.quarantine.dropped.add(owner.strip())
     return steps_by_key
 
 
@@ -1612,27 +2016,27 @@ def _load_status_metadata(run_dir: Path, counters: _MutableCounters) -> _StatusM
     ambiguous_attempts: set[str] = set()
 
     summary = _as_dict(obj.get("summary"))
-    if summary is not None:
-        legs = _as_list(summary.get("legs"))
-        if legs is not None:
-            for item in legs:
-                leg = _as_dict(item)
-                if leg is None:
-                    continue
-                counters.quarantine.observe(leg, source=f"{status_path.name}:1")
-                attempt_id = _as_nonempty_str(leg.get("attempt_id"))
-                leg_id = _as_nonempty_str(leg.get("leg_id")) or _as_nonempty_str(
-                    leg.get("rollout_id")
-                )
-                if attempt_id is None:
-                    continue
-                if attempt_id in leg_by_attempt and leg_by_attempt[attempt_id] != leg:
-                    ambiguous_attempts.add(attempt_id)
-                leg_by_attempt[attempt_id] = leg
-                if leg_id is not None:
-                    rollout_to_attempts.setdefault(leg_id, set()).add(attempt_id)
-                    attempt_to_rollouts.setdefault(attempt_id, set()).add(leg_id)
-
+    if obj.get("summary") is not None and summary is None:
+        raise ValueError("malformed status.json summary")
+    if summary is not None and summary.get("legs") is not None:
+        legs = _as_list(summary["legs"])
+        if legs is None:
+            raise ValueError("malformed status.json legs")
+        for item in legs:
+            leg = _as_dict(item)
+            if leg is None:
+                raise ValueError("malformed status.json leg")
+            counters.quarantine.observe(leg, source=f"{status_path.name}:1")
+            attempt_id = _as_nonempty_str(leg.get("attempt_id"))
+            leg_id = _as_nonempty_str(leg.get("leg_id")) or _as_nonempty_str(leg.get("rollout_id"))
+            if attempt_id is None:
+                continue
+            if attempt_id in leg_by_attempt and leg_by_attempt[attempt_id] != leg:
+                ambiguous_attempts.add(attempt_id)
+            leg_by_attempt[attempt_id] = leg
+            if leg_id is not None:
+                rollout_to_attempts.setdefault(leg_id, set()).add(attempt_id)
+                attempt_to_rollouts.setdefault(attempt_id, set()).add(leg_id)
     for leg_id, aids in rollout_to_attempts.items():
         if len(aids) > 1:
             ambiguous_rollouts.add(leg_id)
@@ -1883,9 +2287,8 @@ def _load_telemetry(
         except ValueError as exc:
             raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event") from exc
         event_obj = _as_dict(parsed)
-        if event_obj is None:
-            counters.skipped_corrupt += 1
-            continue
+        if event_obj is None or not isinstance(event_obj.get("payload", {}), dict):
+            raise ValueError(f"{db_path.name}:{row_no}: malformed telemetry event")
 
         payload = _as_dict(event_obj.get("payload")) or {}
         seq = _as_int(seq_raw) if _as_int(seq_raw) is not None else _as_int(event_obj.get("seq"))
@@ -2338,6 +2741,15 @@ def _build_tool_trace(
             step["observation_complete"] = False
             step["observation_error"] = "transcript_mismatch"
 
+    return _redact_trace_entries(steps, raw_entries, config, effective_extras)
+
+
+def _redact_trace_entries(
+    steps: list[dict[str, object]],
+    raw_entries: list[dict[str, object]],
+    config: HarvestConfig,
+    effective_extras: Sequence[str],
+) -> tuple[dict[str, object], ...]:
     bounded = (steps + raw_entries)[: config.max_trace_events]
     if len(steps) > config.max_trace_events:
         bounded[0] = {**bounded[0], "trajectory_clipped": True}
@@ -2703,12 +3115,44 @@ def _harvest_single_run(
         receipt_index = _load_receipts(ledger_dir, counters)
         relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
         trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
+        # A normalized bucket under the wrong problem is never projected. Steps
+        # past the event cap are not either. Check here, before clipping, so an
+        # exported, rejected or skipped copy cannot hide what the cap removed.
+        for (aid, problem), steps in trajectory_steps.items():
+            if (
+                aid not in attempts
+                or attempts[aid].problem_id != problem
+                or len(steps) > config.max_trace_events
+            ):
+                counters.quarantine.dropped.add(aid.strip())
 
     run_id = status.run_id or telemetry.run_id or run_dir.name
     resolved_rollouts, ambiguous_rollouts, ambiguous_attempts = _resolve_attempt_rollouts(
         attempts, status, telemetry, counters
     )
     traces: list[HarvestedTrace] = []
+    unprojected = set(attempts)
+
+    # Cover every early gate exit, including split exclusions. A rejected copy
+    # may be the only one containing a turn. There is no verified receipt to
+    # check here; compare its normalized trajectory, never its journal/telemetry.
+    def compare_rejected(aid: str) -> None:
+        key = (aid, attempts[aid].problem_id)
+        steps = trajectory_steps.get(key, [])
+        for step in steps:
+            step.pop("_trajectory_receipt_id", None)
+        quarantine = counters.quarantine
+        owner = ("attempt", aid.strip())
+        counts = _step_counts(_redact_trace_entries(steps, [], config, effective_extras))
+        if aid in effective_extras and owner in quarantine.copies:
+            # An append row can predate masking this ID. Prove equality by
+            # recomputing the incoming projection without that one mask, not
+            # by masking the old row (which could conceal a different turn).
+            others = tuple(secret for secret in effective_extras if secret != aid)
+            earlier = _step_counts(_redact_trace_entries(steps, [], config, others))
+            if any(written and earlier <= prior for written, prior in quarantine.copies[owner]):
+                counts = earlier
+        quarantine.copies.setdefault(owner, []).append((False, counts))
 
     for attempt_id in sorted(attempts):
         attempt = attempts[attempt_id]
@@ -3161,13 +3605,6 @@ def _harvest_single_run(
         )
         safe_base_sha = redact_secrets(base_sha, effective_extras) if base_sha is not None else None
         record_id = compute_record_id(safe_attempt_id, safe_receipt_id)
-        if record_id in seen_record_ids:
-            # Even a legacy append row with only a record ID has an owner.
-            if counters.quarantine.prior_ids:
-                counters.quarantine.link(("record", record_id), ("attempt", attempt_id.strip()))
-            counters.duplicates_skipped[attempt_id] += 1
-            continue
-
         verified_receipt_ids = frozenset(r.receipt_id for r in samples)
         tool_trace = _build_tool_trace(
             run_id=run_id,
@@ -3184,6 +3621,25 @@ def _harvest_single_run(
             config=config,
             counters=counters,
         )
+        id_only = record_id in seen_record_ids and record_id not in counters.quarantine.traced_ids
+        if id_only and _has_closed_turn(trajectory_steps.get((attempt_id, attempt.problem_id), ())):
+            # The ID hashes the attempt and receipt, not the trajectory. A
+            # restriction visible only in this skipped copy would disappear.
+            counters.quarantine.dropped.add(attempt_id.strip())
+        counters.quarantine.note_steps(
+            attempt_id,
+            record_id,
+            tool_trace,
+            written=record_id not in seen_record_ids,
+            indexed=id_only,
+        )
+        unprojected.remove(attempt_id)
+        if record_id in seen_record_ids:
+            # Even a legacy append row with only a record ID has an owner.
+            counters.quarantine.link(("record", record_id), ("attempt", attempt_id.strip()))
+            counters.duplicates_skipped[attempt_id] += 1
+            continue
+
         witness_meta = _extract_witness_meta(
             attempt=attempt,
             oracle_payload=oracle_payload,
@@ -3239,7 +3695,11 @@ def _harvest_single_run(
         )
 
         seen_record_ids.add(record_id)
+        counters.quarantine.traced_ids.add(record_id)
         traces.append(trace)
+
+    for aid in sorted(unprojected):
+        compare_rejected(aid)
     return traces
 
 
@@ -3254,10 +3714,21 @@ def _finish_harvest(
 ) -> list[HarvestedTrace]:
     quarantine = counters.quarantine
     known = {redact_secrets(aid, extras) for aid in quarantine.attempts}
-    counters.unknown_parents = len(
-        {redact_secrets(aid, extras) for aid in quarantine.lineage.children} - known
-    )
     quarantine.resolve(extras)
+    quarantine.resolve_evidence(extras)
+    # Count only now: a prior row without attempt_id adds its ancestors once its
+    # owner is recovered. If it names that owner in the other spelling, the edge
+    # joins the owner to itself and is not an ancestor. A different ancestor
+    # with the same mask is recorded separately.
+    counters.unknown_parents = len(
+        {
+            redact_secrets(aid, extras)
+            for aid, children in quarantine.lineage.children.items()
+            if children - {aid}
+        }.union(quarantine.masked_ancestors)
+        - known
+    )
+    quarantine.resolve_ancestors(traces)
     direct = {identity for kind, identity in quarantine.blocked if kind == "attempt"}
     # Ownership is symmetric; ancestry is not. Resolve them separately so a
     # marked child cannot taint its ancestors or their other descendants.
@@ -3288,7 +3759,16 @@ def _finish_harvest(
     for trace in traces:
         if ("attempt", trace.attempt_id.strip()) in quarantine.blocked:
             continue
-        kept.append(trace)
+        aid = trace.attempt_id.strip()
+        evidence = quarantine.evidence.get(("attempt", aid), _Evidence())
+        kept.append(
+            replace(
+                trace,
+                trajectory_steps_dropped=aid in quarantine.dropped,
+                provenance_incomplete=evidence.missing_from(trace.witness_meta),
+                ancestor_evidence_incomplete=aid in quarantine.incomplete_ancestors,
+            )
+        )
         counters.records_written += 1
         if trace.split == "sft_positive":
             counters.sft_positive += 1
@@ -3397,6 +3877,15 @@ def _load_record_index_file(
                 continue
             if quarantine is not None and require_valid_jsonl:
                 quarantine.prior_ids.append(rid)
+            if quarantine is not None and (require_valid_jsonl or "tool_trace" in obj):
+                quarantine.traced_ids.add(rid)
+                quarantine.note_steps(
+                    _as_nonempty_str(obj.get("attempt_id")),
+                    rid,
+                    _as_list(obj.get("tool_trace")) or (),
+                    written=require_valid_jsonl,
+                    indexed=not require_valid_jsonl,
+                )
             record_ids.add(rid)
             valid_lines.append(line)
         else:
@@ -3485,6 +3974,24 @@ def harvest_to_jsonl(
     abort the harvest rather than let the last value hide a marker.
     Re-evaluate all relevant runs on
     each invocation: the JSONL stores only retained rows, not removal history.
+    If no row is retained for an attempt, external index rows are a reference
+    for steps only. This comparison does not judge their turn models: readers
+    must check the indexed corpus too. With a bare-ID index, or when only a
+    rejected ledger copy of an ancestor exists, the ancestor is known here but
+    has no row in this output, so ``unknown_parents`` does not count it. Lane 18
+    must count the ancestors missing from the corpus itself, not rely on
+    ``unknown_parents`` alone. A bare ID supplies no step content; a matching
+    ledger copy can stand in, but cannot silently cover its own closed model
+    label or steps past ``max_trace_events``. With no row retained, step
+    comparison does not flag a turn in such a copy whose model name is unknown
+    or missing, or a difference between two such copies.
+    Compare step content, not verification status. Changed redaction or
+    size settings can flag a difference. For a rejected copy whose ID is now
+    masked, an exact match to the prior raw-ID projection also counts. In the
+    reverse direction a prior redacted owner cannot in general be recovered
+    without the old settings.
+    Reharvest rows from before 4c91d9f: their missing witness model names can
+    make turn provenance incomplete on append.
     """
     target = Path(out_path)
     _refuse_symlinks_in_path(target)
@@ -3516,14 +4023,41 @@ def harvest_to_jsonl(
         seen_ids.update(out_ids)
 
     traces = _collect_runs(run_dirs, config or HarvestConfig(), seen_ids, counters)
-    preserved_lines = [
-        line
-        for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True)
-        if ("record", rid) not in quarantine.blocked
-    ]
+    retained: list[str] = []
+    for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True):
+        if ("record", rid) in quarantine.blocked:
+            continue
+        # Record known losses even on legacy rows, but never backfill false.
+        prior = cast(dict[str, object], json.loads(line))
+        aid = (_as_str(prior.get("attempt_id")) or "").strip()
+        evidence = quarantine.evidence[("record", rid)]
+        updates = {
+            key: True
+            for key, lost in (
+                (
+                    "trajectory_steps_dropped",
+                    aid in quarantine.dropped or rid in quarantine.divergent_records,
+                ),
+                (
+                    "ancestor_evidence_incomplete",
+                    aid in quarantine.incomplete_ancestors
+                    or not quarantine.incomplete_ancestors.isdisjoint(
+                        quarantine.record_owners(rid)
+                    ),
+                ),
+                (
+                    "provenance_incomplete",
+                    evidence.missing_from(_as_dict(prior.get("witness_meta")) or {}),
+                ),
+            )
+            if lost and prior.get(key) is not True
+        }
+        retained.append(
+            json.dumps({**prior, **updates}, sort_keys=True, allow_nan=False) if updates else line
+        )
     report = counters.freeze()
 
-    output_lines = [*preserved_lines, *(trace.to_json() for trace in traces)]
+    output_lines = [*retained, *(trace.to_json() for trace in traces)]
     if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):
         raise ValueError("harvest record exceeds line limit")
     serialized = ("\n".join(output_lines) + "\n") if output_lines else ""
