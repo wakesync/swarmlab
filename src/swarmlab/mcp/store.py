@@ -424,6 +424,12 @@ class McpStore:
                     return _submission(found)
             return None
 
+    def running_count(self) -> int:
+        with self._tx() as conn:
+            return int(
+                conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'running'").fetchone()[0]
+            )
+
     def start(
         self,
         sub: Submission,
@@ -489,22 +495,34 @@ class McpStore:
         build: Callable[[float, bool], McpReceipt],
         evidence: str | None,
         now: float,
+        *,
+        running_lease_ttl_s: int = 120,
+        allow_deadline_timeout: bool = False,
     ) -> Submission:
         """Score against the frontier and store the receipt, in one transaction.
 
         ``build`` receives the current best metric and returns the signed receipt. If
-        another process finished first, its result is returned unchanged.
+        another process finished first, or the worker's running lease expired, its result
+        is rejected and the current row is returned unchanged.
         """
         with self._tx() as conn:
             self._expire(conn, now)
             row = conn.execute(
-                "SELECT b.current_best, l.state, l.worker_id FROM bounties b JOIN leases l USING (bounty_id)"
+                "SELECT b.current_best, l.state, l.worker_id, l.heartbeat_at, l.expires_at"
+                " FROM bounties b JOIN leases l USING (bounty_id)"
                 " WHERE l.lease_id = ?",
                 (submission.lease_id,),
             ).fetchone()
-            if str(row["state"]) == old_state and (
-                old_state != "running" or row["worker_id"] == submission.worker_id
-            ):
+            heartbeat_ttl = min(spec.verification_seconds, running_lease_ttl_s)
+            lease_valid = old_state != "running" or (
+                row["worker_id"] == submission.worker_id
+                and row["heartbeat_at"] is not None
+                and now - float(row["heartbeat_at"]) < heartbeat_ttl
+                and (
+                    float(row["expires_at"]) > now or (allow_deadline_timeout and evidence is None)
+                )
+            )
+            if str(row["state"]) == old_state and lease_valid:
                 best = float(row["current_best"])
                 # Earliest-commitment priority: commitments are serialized under BEGIN IMMEDIATE
                 # (monotonic commitments.rowid). Opaque or same-patch earlier commitments can still
@@ -549,12 +567,24 @@ class McpStore:
                     raise McpError(
                         "duplicate_credit", "duplicate patch cannot earn frontier credit"
                     )
+                metric = receipt.candidate_metric
+                above_noise = not spec.timed or (
+                    metric is not None
+                    and compute_marginal_delta(spec.direction, best, metric)
+                    > best * spec.noise_floor_ratio
+                )
+                if not above_noise and (
+                    receipt.log_improvement_score > 0 or receipt.marginal_delta > 0
+                ):
+                    raise McpError(
+                        "below_noise_floor",
+                        "timed improvement below noise floor cannot earn frontier credit",
+                    )
                 conn.execute(
                     "INSERT INTO receipts VALUES (?, ?, ?)",
                     (receipt.receipt_id, submission.submission_id, receipt.model_dump_json()),
                 )
                 if passed:
-                    metric = receipt.candidate_metric
                     assert metric is not None
                     conn.execute(
                         "INSERT INTO open_arena VALUES (?, ?, ?, ?)",
@@ -564,11 +594,6 @@ class McpStore:
                             receipt.log_improvement_score,
                             int(receipt.security_acceptance),
                         ),
-                    )
-                    above_noise = (
-                        not spec.timed
-                        or compute_marginal_delta(spec.direction, best, metric)
-                        > best * spec.noise_floor_ratio
                     )
                     if (
                         duplicate is None
@@ -612,29 +637,35 @@ class McpStore:
         bounties: Mapping[str, BountySpec],
         running_lease_ttl_s: int = 120,
     ) -> list[Submission]:
-        """Fence orphaned workers and charge each crash exactly once."""
+        """Fence orphaned or lease-expired workers and charge each crash exactly once."""
         reclaimed: list[Submission] = []
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT lease_id,worker_id,expires_at,heartbeat_at,bounty_id FROM leases WHERE state='running'"
             ).fetchall()
             for lease, token, deadline, beat, bounty_id in rows:
-                if bounty_id not in bounties or token in active_worker_ids:
-                    continue
-                pid, sep, _ = (token or "").partition(":")
-                ttl = bounties[bounty_id].verification_seconds
-                fresh = beat is not None and now - beat < min(ttl, running_lease_ttl_s)
-                if deadline > now and fresh and pid != str(os.getpid()):
-                    if not sep or not pid.isdecimal() or os.name != "posix":
+                spec = bounties.get(bounty_id)
+                heartbeat_ttl = (
+                    min(spec.verification_seconds, running_lease_ttl_s)
+                    if spec is not None
+                    else running_lease_ttl_s
+                )
+                fresh = beat is not None and now - float(beat) < heartbeat_ttl
+                if float(deadline) > now and fresh:
+                    if token in active_worker_ids:
                         continue
-                    try:
-                        os.kill(int(pid), 0)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        continue
-                    else:
-                        continue
+                    pid, sep, _ = (token or "").partition(":")
+                    if pid != str(os.getpid()):
+                        if not sep or not pid.isdecimal() or os.name != "posix":
+                            continue
+                        try:
+                            os.kill(int(pid), 0)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            continue
+                        else:
+                            continue
                 conn.execute(
                     "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL WHERE lease_id=?",
                     (lease,),
