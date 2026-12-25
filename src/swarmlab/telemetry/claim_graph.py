@@ -14,6 +14,12 @@ An edge always belongs to the claim it affects, ``claim_id``. Read it as "eviden
 contradicts, replicates or fails to replicate the claim", or "the claim depends on the evidence".
 The evidence is a source or another claim.
 
+Every free-text field needs a visible character: a letter, digit, punctuation mark or symbol that is
+not a known blank character. Joiners, blank fillers or combining marks alone are refused with
+``INVALID_FIELD``. This holds for the descriptions, unit, confounder names and certainty reasons of a
+claim, the reason of a resolution, retraction notices, and the locators of quotes and sources. What
+the text says is not checked: ``-`` passes.
+
 The output ``claim_graph.json`` is NOT the SRPS v0.1 file of the same name. That one, checked by
 ``research_pub_verifier.verify_publication``, is an array with other fields, tiers and statuses, and
 refuses this file. No converter exists: SRPS has one status, ``provisional``, for what is kept apart
@@ -74,6 +80,13 @@ A parent is used only if its rows keep every rule above and its graph is exactly
 derives from them. The identity records of a first baseline must follow from its own sources. Those
 of a later one must fit its sources, but some facts rest on trust in its signer: its version, that
 the records are complete, and earlier locators, digests and removed sources that it lists.
+
+The rule for free text applies to a parent too, also to an earlier locator that only its
+``source_identities`` still list. An older baseline that breaks it is refused as a parent with
+``PARENT_NOT_A_BASELINE``. The file is not changed, its signature stays valid, and
+:func:`verify_baseline` still accepts it. The way on is a new first baseline: correct the text in the
+inputs and build without a parent. It has no history, so its sources file must list every known
+retraction again.
 """
 
 from __future__ import annotations
@@ -264,7 +277,9 @@ def _exact(value: object, info: ValidationInfo) -> object:
 
 type Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-type Text = Annotated[str, Field(max_length=2000), AfterValidator(_printable)]
+type Text = Annotated[
+    str, Field(max_length=2000), AfterValidator(_printable), AfterValidator(_visible)
+]
 type Locator = Annotated[Text, AfterValidator(_single_spaces)]
 type Number = Annotated[Decimal, BeforeValidator(_exact)]
 type NotReported = Literal["not_reported"]
@@ -303,7 +318,7 @@ class Confounder(_Model):
 class Claim(_Model):
     claim_id: Id
     human_effect: bool
-    hypothesis: Annotated[Text, AfterValidator(_visible)]
+    hypothesis: Text
     mechanism: Text
     population_context: Text
     intervention: Text
@@ -978,6 +993,7 @@ def _signed_bytes(document: Mapping[str, Any]) -> bytes:
 def verify_baseline(raw: bytes, public_key: bytes) -> Row:
     """Return the document if ``public_key`` signed exactly these bytes as ``VALID``.
 
+    This does not check the rules for its content, so the document may still be refused as a parent.
     Whoever reads ``BASELINE.md`` must also compare its SHA-256 with ``baseline_md_sha256``.
     """
     parsed = _parse(raw)

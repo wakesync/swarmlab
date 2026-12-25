@@ -24,6 +24,13 @@ match the given pins and its own rows keep every rule. What it says about earlie
 trust in its signer. A source ID always names the same work. Locators are compared as text, so write
 each DOI in one form: the same letter case, and either doi: or one resolver address.
 
+Every free-text field needs a visible character, including reasons, notices and locators. Joiners,
+blank fillers or combining marks alone are refused. What the text says is not checked. The same rule
+applies to a parent and to the earlier locators it lists: an older signed baseline that breaks it is
+refused with PARENT_NOT_A_BASELINE, although its signature stays valid. In that case correct the text
+in the inputs and build a new first baseline without --parent. It has no history, so the sources file
+must list every known retraction again.
+
 Two kinds of digest: --sources-sha256 is taken over the raw bytes of the sources file. You supply it
 from where you got the file, to show that it is the list of retractions you meant. The digests under
 input_content_sha256 in claim_graph.json are computed here over the checked rows in ID order. They
