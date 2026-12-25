@@ -2565,6 +2565,10 @@ _IDENTITY_CASES: list[tuple[str, str, str | None, Row]] = [
             ("NONE", "nonesuch-7b"),
             ("n/A", "local/none-7b"),
             ("TiEr:work", "tiered-7b"),
+            ("openai:tier:swarm", "openai:tiered-7b"),
+            ("OpenAI:TiEr:swarm", "openai:frontier:swarm"),
+            ("openai/tier:swarm", "openai/my-tier:free"),
+            ("router/openai:tier:swarm", "router/openai:gpt-tier"),
         )
     ],
     ("only served_model", _OPEN_NAME, None, {"provider_model": None}),

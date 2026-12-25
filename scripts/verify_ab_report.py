@@ -11,6 +11,8 @@ Each referee event needs judge_calls, cost_usd and cost_source that agree with
 its gate, and must precede the completion of the leg named by its rollout_id.
 Otherwise it withholds either verdict. Matching copies count once. Differing
 copies, and events whose payload.event contradicts their kind, are refused.
+A metric.sample with a referee metric name but a missing or unrelated
+payload.event is still a referee event, and withholds either verdict.
 A pricing cost is derived from tokens, not a confirmed invoice.
 Compatibility: a referee event without cost_source has an unknown cost and
 withholds either verdict, even if totals balance and the referee looks free.

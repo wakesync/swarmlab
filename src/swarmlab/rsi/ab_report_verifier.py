@@ -50,17 +50,23 @@ Evidence contract for a win:
   rollout and turn, are each validated and count once. Copies that differ are
   refused. judge_calls and turn must be JSON integers in both telemetry.sqlite
   and ledger.jsonl: a decimal such as 1.0 in either file withholds both verdicts
-  as if both files held it. Every leg needs metered spend, except
+  as if both files held it. A metric.sample whose name starts with
+  referee_verdict, or is referee_error, is a referee event even if its
+  payload.event is missing or unrelated. If the event label or metric name is
+  missing or they disagree, or the name disagrees with the action, the event
+  withholds both verdicts and explains no spend. Every leg needs metered spend, except
   trailing no_patch legs that made no call while rollout IDs attribute turns
   to all earlier legs. These cannot shift a promotion.
 * A win or TIE needs both served_model and provider_model from the sanitized
   completion on every llm.turn, including escalation. Both must exactly name
   the same model across the study, without alias or suffix normalization.
+  A routing alias such as tier:x or openai:tier:x names no model, even if both
+  fields match.
   Attribute by rollout_id to leg_id, or by event order for
   explicitly serial compact streams without rollout IDs. Require coverage of
   every paid leg. Turn numbers, if present, start at 0 for each leg.
   A turn or referee payload naming a run_id other than its enclosing run is refused.
-  So is a payload.event that contradicts the event kind. A leg_id on a turn or
+  So is a payload.event that contradicts a counted event kind. A leg_id on a turn or
   referee event must name the leg that order or rollout_id assigns it to.
   Failed verification or conflicting provenance in any event, status,
   summary or meta withholds either verdict. The rights label
@@ -440,13 +446,13 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                     context["field"] = "metric"
                     raise ValueError("missing leg metric")
                 _require(p.get("run_id", run) == run)
-            referee = _is_referee(kind, p)
-            if (kind == "llm.turn" or referee) and p.get("run_id", run) != run:
+            referee = _referee_kind(kind, p)
+            if (kind == "llm.turn" or referee is not None) and p.get("run_id", run) != run:
                 context["reason"] = "conflicting_turn_run_id"
                 raise ValueError("turn from another run")
-            if referee:
+            if referee is not None:
                 # Raw and stored copies share one shape. Keep every copy for validation.
-                event = _referee_event(kind, p)
+                event = _referee_event(referee, p)
                 key = (p.get("rollout_id"), p.get("turn"))
                 if (
                     type(key[0]) is str
@@ -455,7 +461,8 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 ):
                     context["reason"] = "conflicting_referee_copies"
                     raise ValueError("referee copies differ")
-                rows.append(dict(event, ts_ms=ts, identity_only=True))
+                bad_label = _mislabelled(kind, referee, p)
+                rows.append(dict(event, ts_ms=ts, identity_only=True, bad_label=bad_label))
                 continue
             if kind in (
                 "leg.completed",
@@ -522,7 +529,9 @@ def _ambiguous_model(p: Row, models: set[str]) -> bool:
     if served is not None and (
         not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", served)
         or served.lower() in ("unknown", "null", "none", "n/a")
-        or served.lower().startswith(("sk-", "tier:"))
+        or served.lower().startswith("sk-")
+        # A routing alias, with or without provider prefixes, can serve any model.
+        or re.search(r"(?:^|[:/@+])tier:", served.lower())
     ):
         return True
     if "provider_model" in p and (
@@ -551,9 +560,38 @@ def _ambiguous_model(p: Row, models: set[str]) -> bool:
     )
 
 
+def _referee_kind(kind: str, p: Row) -> str | None:
+    """Name the referee event in a raw record or in the metric sample stored for it.
+
+    Like the trace harvester, accept the metric name when payload.event is missing
+    or names something else.
+    """
+    if kind != "metric.sample":
+        return kind if kind in REFEREE else None
+    if p.get("event") in REFEREE:
+        return _text(p["event"])
+    name = p.get("name")
+    if type(name) is not str:
+        return None
+    if name.startswith("referee_verdict"):
+        return "referee.verdict"
+    return "referee.error" if name == "referee_error" else None
+
+
 def _is_referee(kind: str, p: Row) -> bool:
-    """Match raw referee events and the metric samples that the event store writes for them."""
-    return kind in REFEREE or (kind == "metric.sample" and p.get("event") in REFEREE)
+    return _referee_kind(kind, p) is not None
+
+
+def _mislabelled(kind: str, referee: str, p: Row) -> bool:
+    """Report a referee record whose event or metric name is not what the store writes."""
+    if p.get("event", kind) != referee:
+        return True
+    if kind != "metric.sample" and "name" not in p:
+        return False
+    names = ("referee_error",)
+    if referee == "referee.verdict":
+        names = ("referee_verdict", f"referee_verdict:{p.get('action')}")
+    return p.get("name") not in names
 
 
 def _consistent_label(kind: str, p: Row) -> bool:
@@ -566,7 +604,7 @@ def _consistent_label(kind: str, p: Row) -> bool:
     )
 
 
-def _referee_event(kind: str, p: Row) -> Row:
+def _referee_event(referee: str, p: Row) -> Row:
     """Undo the fields that the event store adds, so that copies can be compared."""
     added = {"event", "run_id", "value"}
     if _same(p.get("step"), p.get("turn")):
@@ -574,7 +612,7 @@ def _referee_event(kind: str, p: Row) -> Row:
     if str(p.get("name")).startswith("referee_"):
         added.add("name")
     return dict(
-        kind=p["event"] if kind == "metric.sample" else kind,
+        kind=referee,
         payload={k: v for k, v in p.items() if k not in added},
     )
 
@@ -852,6 +890,8 @@ def _reconcile_turns(
         # Every copy is validated. Equal copies then count once.
         refereed.add(key)
         charge, issue = _referee_charge(event["kind"], p)
+        if event["bad_label"]:
+            charge, issue = Fraction(), "invalid_referee_evidence"
         if issue is not None:
             issues.add(issue)
         turn = p.get("turn")

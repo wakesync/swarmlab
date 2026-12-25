@@ -14,6 +14,7 @@ from swarmlab.core.referee import RefereeConfig
 from swarmlab.harness.live_agent import BudgetMeter, ChatClient, LLMClientError, TurnRefereeInput
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.rsi.ab_report_verifier import ARMS, REFEREE
+from swarmlab.telemetry.schema import EventKind
 from swarmlab.telemetry.store import TelemetryStore
 from test_ab_report_verifier import Row, _events, _save, _turns, check, fixture, get
 
@@ -130,6 +131,7 @@ INVALID = "invalid_referee_evidence"
 MISPLACED = "ambiguous_referee_assignment"
 UNPRICED = "unpriced_referee_spend"
 GAP = "unexplained_leg_spend"
+MISSING = object()
 _CALLED = ("gate2_stop", "gate2_continue", "gate2_invalid", "gate2_raised")
 _SILENT = ("disabled", "gate1_pass", "gate2_throttled")
 both_verdicts = pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
@@ -527,6 +529,96 @@ def test_event_label_must_match_kind(
     target["payload"]["event"] = label
     _save(path, rows)
     _refused(roots, "conflicting_event_kind")
+
+
+def _relabel(event: Row, change: Row) -> Row:
+    """Change a stored event. MISSING removes a field."""
+    payload = event["payload"] | change
+    return dict(event, payload={k: v for k, v in payload.items() if v is not MISSING})
+
+
+@both_verdicts
+@pytest.mark.parametrize("label", [MISSING, None, "", 7, "tool.exec", "oracle.started"])
+@pytest.mark.parametrize("case", ["gate2_continue", "gate2_stop", "error"])
+@pytest.mark.parametrize("bill", [{}, PAID], ids=["no_bill", "paid"])
+def test_referee_metric_name_without_its_label(
+    tmp_path: Path, tied: bool, label: object, case: str, bill: Row
+) -> None:
+    payload = dict(turn=2, error="RuntimeError") if case == "error" else _verdict(case)
+    good = _event(payload | bill, True, REFEREE[case == "error"])
+    names = {"gate2_continue": "referee_verdict:continue", "error": "referee_error"}
+    assert good["payload"]["name"] == names.get(case, "referee_verdict:stop_plateau")
+    event = _relabel(good, dict(event=label))
+    _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [INVALID])
+    _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [INVALID, GAP])
+
+
+@both_verdicts
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"name": "referee_error"},
+        {"name": "referee_verdict:stop_plateau"},
+        {"name": "referee_verdict_other"},
+        {"name": "loss"},
+        {"name": None},
+        {"name": MISSING},
+        {"event": "referee.error"},
+        {"event": MISSING, "name": "referee_verdict"},
+    ],
+)
+def test_inconsistent_referee_labels(tmp_path: Path, tied: bool, change: Row) -> None:
+    good = _event(_verdict("gate2_continue") | PAID, True)
+    _expect(_with_referee(tmp_path / "valid", tied, 0.02, [good]), tied, [])
+    bad = _with_referee(tmp_path / "bad", tied, 0.02, [_relabel(good, change)])
+    _expect(bad, tied, [INVALID, GAP])
+
+
+@both_verdicts
+def test_mislabelled_copy_of_a_valid_call(tmp_path: Path, tied: bool) -> None:
+    payload = _verdict("gate2_continue") | PAID
+    raw = _event(payload, False)
+    copy = _relabel(_event(payload, True), dict(event=MISSING))
+    for i, pair in enumerate(([raw, copy], [copy, raw])):
+        _expect(_with_referee(tmp_path / str(i), tied, 0.02, pair), tied, [INVALID])
+
+
+@both_verdicts
+@pytest.mark.parametrize("label", [MISSING, "tool.exec", "referee.verdict"])
+def test_event_store_keeps_referee_metric_name(tmp_path: Path, tied: bool, label: object) -> None:
+    valid = label == "referee.verdict"
+    bill = PAID if valid else {}
+    event = _relabel(_event(_verdict("gate2_continue") | bill, True), dict(event=label))
+    roots = _with_referee(tmp_path / "ab", tied, 0.02 if valid else 0.2, [event])
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        ledger.unlink()
+        run = get(folder / "meta.json")["run_id"]
+        with closing(TelemetryStore(folder / "telemetry.sqlite")) as store:
+            for row in rows:
+                kind = row.get("kind", "leg.completed")
+                store.append(
+                    run,
+                    kind=FLEET_EVENT_KINDS.get(kind, EventKind.METRIC_SAMPLE),
+                    tick=0,
+                    ts_ms=row["ts_ms"],
+                    payload=row["payload"],
+                )
+            store.export_ndjson(run, ledger)
+    _expect(roots, tied, [] if valid else [INVALID])
+
+
+@both_verdicts
+@pytest.mark.parametrize("label", [MISSING, "tool.exec", "oracle.started"])
+@pytest.mark.parametrize("name", ["loss", "referee", "referee_errors", "my_referee_verdict", 7])
+def test_unrelated_metrics_are_ignored(
+    tmp_path: Path, tied: bool, label: object, name: object
+) -> None:
+    metric = dict(kind="metric.sample", payload=dict(name=name, value=1.0))
+    paid = _event(_verdict("gate2_continue") | PAID, True)
+    events = [_relabel(metric, dict(event=label)), paid]
+    _expect(_with_referee(tmp_path, tied, 0.02, events), tied, [])
 
 
 @both_verdicts
