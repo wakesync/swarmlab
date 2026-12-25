@@ -39,8 +39,13 @@ Evidence contract for a win:
   emit no event. Any other event withholds both verdicts and explains no spend,
   even if the leg balances. cost_source unknown always withholds both verdicts:
   one call without a cost_usd, or neither judge_calls nor cost_usd when a custom
-  hook cannot state one call count. So does a recording that predates these
-  fields. A pricing cost is derived from tokens and is not a
+  hook cannot state one call count. A judge call that succeeds after an
+  unresolved timed-out attempt is one call of unknown cost.
+  Compatibility: a referee event without cost_source has an unknown cost,
+  whatever its gate, judge_calls or cost_usd, even if the leg balances and the
+  referee looks free. Older recordings with referee events therefore keep their
+  descriptive statistics but cannot certify. Recordings without referee events
+  are unaffected by this rule. A pricing cost is derived from tokens and is not a
   confirmed invoice. Raw and metric.sample copies of one event, keyed by run,
   rollout and turn, are each validated and count once. Copies that differ are
   refused. Every leg needs metered spend, except
@@ -195,6 +200,7 @@ NOTE = (
     "Failed verification or conflicting provenance can withhold either verdict. "
     "The closed_frontier_quarantined rights label remains unchanged; identity checks give no permission for training, export or reuse. "
     "Recorded turn costs and priced referee events must explain each leg's booked spend within 1e-7 USD; unexplained_spend_usd reports the rest and withholds either verdict. "
+    "A referee event without cost_source, as in older recordings, has an unknown cost and withholds either verdict even if totals balance; descriptive statistics remain. "
     "Each referee event must record judge_calls, cost_usd and cost_source consistent with its gate, before its leg completed; otherwise it withholds either verdict. Matching copies count once and differing copies are refused. A pricing cost is derived from tokens, not a confirmed invoice. "
     "Every llm.turn needs cost_source provider or pricing; held, unknown or absent sources withhold either verdict. Writer trust limit: a held timeout reservation mislabelled provider or pricing cannot be detected, because the leg books the same amount. "
     "Calls neither emitted nor booked on a leg are not checked. "
@@ -564,6 +570,9 @@ def _referee_charge(kind: str, p: Row) -> tuple[Fraction, str | None]:
     if cost is not None:
         _require(_number(cost) >= 0)
     source = p.get("cost_source")
+    if "cost_source" not in p:
+        # Recordings made before this field cannot show that a referee was free.
+        return Fraction(), "unpriced_referee_spend"
     if source == "unknown" and cost is None and calls is None:
         # A custom hook may use its own gate and make several calls, or not know how many.
         return Fraction(), "unpriced_referee_spend"
@@ -578,13 +587,11 @@ def _referee_charge(kind: str, p: Row) -> tuple[Fraction, str | None]:
             return invalid
     if not allowed or "step" in p:
         return invalid
-    if cost is None and calls is None and source is None:
-        # Recordings made before the accounting fields existed.
-        return Fraction(), "unpriced_referee_spend"
     if type(calls) is not int or calls not in allowed:
         return invalid
     if cost is None:
-        # For example an HTTP error, or a positive cost reported on a free route.
+        # For example an HTTP error, a success after a timed-out attempt, or a
+        # positive cost reported on a free route.
         return (Fraction(), "unpriced_referee_spend") if calls and source == "unknown" else invalid
     if not calls:
         sources = ("no_call",) if not cost else ()

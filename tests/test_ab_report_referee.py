@@ -264,7 +264,6 @@ def test_custom_hook_with_unknown_calls(tmp_path: Path, tied: bool, stored: bool
         {"cost_usd": 0.18, "cost_source": "unknown"},
         _bill(1, 0.18, "unknown"),
         _bill(1, 0, "unknown"),
-        {"judge_calls": 1},
         {"judge_calls": 1, "cost_source": "pricing"},
         {"cost_source": "pricing"},
     ],
@@ -551,7 +550,68 @@ def test_timeout_reservation_is_not_spend(
         payload["cost_source"] = source
     event = _event(payload, stored, REFEREE[case == "error"])
     # The reservation equals the booked gap exactly, as a meter delta would.
-    _expect(_with_referee(tmp_path, tied, 0.02, [event]), tied, [INVALID, GAP])
+    issues = [GAP, UNPRICED] if source is None else [INVALID, GAP]
+    _expect(_with_referee(tmp_path, tied, 0.02, [event]), tied, issues)
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize(
+    "case", [*_CALLED, *_SILENT, "gate1_stop", "gate2_unavailable", "adapter_error", "error"]
+)
+@pytest.mark.parametrize(
+    "bill",
+    [
+        {},
+        {"cost_usd": 0},
+        {"judge_calls": 0},
+        {"judge_calls": 0, "cost_usd": 0},
+        {"cost_usd": 0.18},
+    ],
+    ids=["bare", "zero_cost", "zero_calls", "looks_free", "priced"],
+)
+def test_legacy_referee_event_is_unknown(
+    tmp_path: Path, tied: bool, stored: bool, case: str, bill: Row
+) -> None:
+    if case == "error":
+        payload: Row = dict(turn=2, error="RuntimeError")
+    elif case == "adapter_error":
+        payload = _verdict("gate2_raised") | dict(gate=case)
+    else:
+        payload = _verdict(case)
+    event = _event(payload | bill, stored, REFEREE[case == "error"])
+    control = _with_referee(tmp_path / "control", tied, 0.2, [])
+    _expect(control, tied, [])
+    legacy = _with_referee(tmp_path / "legacy", tied, 0.2, [event])
+    _expect(legacy, tied, [UNPRICED])
+    # Only the verdict and its reason change. Every statistic stays available.
+    before, after = check(control), check(legacy)
+    assert after["comparisons"] == before["comparisons"]
+    for old, new in zip(before["blocks"], after["blocks"], strict=True):
+        assert [arm | dict(model_issues=[]) for arm in new] == old
+
+
+@both_verdicts
+@both_shapes
+def test_success_after_unresolved_timeout(tmp_path: Path, tied: bool, stored: bool) -> None:
+    meter = BudgetMeter(1.0)
+    # The first attempt holds its reservation. The second settles a known cost.
+    assert meter.reserve(0.15)
+    meter.hold(0.15)
+    assert meter.reserve(0.15)
+    meter.settle(0.15, 0.03)
+    assert meter.held_calls == 1 and abs(meter.spent_usd - 0.18) < 1e-9
+    unknown = dict(judge_calls=1, cost_source="unknown")
+    for case in ("gate2_continue", "gate2_stop"):
+        event = _event(_verdict(case) | unknown, stored)
+        _expect(_with_referee(tmp_path / case, tied, 0.02, [event]), tied, [GAP, UNPRICED])
+        roots = _with_referee(tmp_path / f"{case}-balanced", tied, 0.2, [event])
+        _expect(roots, tied, [UNPRICED])
+        # Neither the meter total nor the settled part may be stated as the cost.
+        for cost in (meter.spent_usd, 0.03):
+            event = _event(_verdict(case) | unknown | dict(cost_usd=cost), stored)
+            roots = _with_referee(tmp_path / f"{case}-{cost}", tied, 0.02, [event])
+            _expect(roots, tied, [INVALID, GAP])
 
 
 @both_verdicts
