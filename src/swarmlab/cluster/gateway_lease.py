@@ -55,6 +55,8 @@ from swarmlab.harness.live_agent import (
     ModelInfo,
     ModelPricing,
     OpenAICompatibleLLMClient,
+    note_uncertain_attempt,
+    observe_judge_call,
     supports_reasoning_effort,
     supports_session_affinity,
     supports_temperature,
@@ -661,6 +663,7 @@ class GatewayChatClient:
         """Index of the next turn; advances only after a successful completion."""
         return self._turn
 
+    @observe_judge_call
     def complete(
         self,
         messages: Sequence[Mapping[str, object]],
@@ -705,6 +708,7 @@ class GatewayChatClient:
                         or _DEADLINE_EXPIRED in str(exc)
                     ):
                         raise
+                    note_uncertain_attempt()
                     attempt += 1
                     if self._backoff:
                         self._sleep(self._backoff)

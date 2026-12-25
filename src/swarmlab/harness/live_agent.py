@@ -67,7 +67,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import lru_cache, partial
+from functools import lru_cache, partial, wraps
 from http.client import HTTPException, HTTPMessage, IncompleteRead
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, TypeGuard, cast
@@ -1812,6 +1812,7 @@ class BudgetMeter:
             raise ValueError("cap_usd must be a finite non-negative number")
         self._cap = float(cap_usd)
         self._parent = parent
+        self.judge_turn: _JudgeTurn | None = None
         self._spent = 0.0
         self._reserved = 0.0
         self._held = 0.0
@@ -1864,20 +1865,37 @@ class BudgetMeter:
         if not math.isfinite(amount_usd) or amount_usd < 0:
             raise ValueError("reservation must be finite and non-negative")
         with self._lock:
-            if self._overrun > 0.0 or self._spent + self._reserved + amount_usd > self._cap:
-                return False
-            self._reserved += amount_usd
+            admitted = not (
+                self._overrun > 0.0 or self._spent + self._reserved + amount_usd > self._cap
+            )
+            if admitted:
+                self._reserved += amount_usd
+        if not admitted:
+            self._note_refusal()
+            return False
         if self._parent is not None and not self._parent.reserve(amount_usd):
             with self._lock:
                 self._reserved = max(0.0, self._reserved - amount_usd)
+            self._note_refusal()
             return False
+        if (turn := self.judge_turn) is not None:
+            turn.reserved()
         return True
+
+    @staticmethod
+    def _note_refusal() -> None:
+        # Neither the local nor the parent meter lock is held here.
+        if (frame := _judge_frame.get()) is not None and (turn := _judge_turn.get()) is not None:
+            with turn.lock:
+                frame.reserve_refused = True
 
     def settle(self, reserved_usd: float, actual_usd: float) -> None:
         """Replace a reservation with the reconciled cost (invalid costs hold the ceiling)."""
         if not math.isfinite(actual_usd) or actual_usd < 0:
             self.hold(reserved_usd)
             return
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "settled", actual_usd)
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
             self._spent += actual_usd
@@ -1888,6 +1906,8 @@ class BudgetMeter:
 
     def release(self, reserved_usd: float) -> None:
         """Refund a reservation for a call that was provably never billed."""
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "released")
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
         if self._parent is not None:
@@ -1895,6 +1915,8 @@ class BudgetMeter:
 
     def hold(self, reserved_usd: float) -> None:
         """Book the full reservation as spent for an ambiguous, possibly billed call."""
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "held")
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
             self._spent += reserved_usd
@@ -1920,9 +1942,13 @@ class LLMClientError(RuntimeError):
     else is ``"ambiguous"`` and holds the reservation.
     """
 
-    def __init__(self, message: str, *, billing: BillingState = "ambiguous") -> None:
+    def __init__(
+        self, message: str, *, billing: BillingState = "ambiguous", pre_send: bool = False
+    ) -> None:
         super().__init__(message)
         self.billing: BillingState = billing
+        # A definite HTTP rejection may release a reservation but is not pre-send.
+        self.pre_send = pre_send
 
 
 @dataclass(frozen=True)
@@ -2010,6 +2036,259 @@ class ChatCompletion:
         return _router_fields(
             {k: v for k in _ROUTER_KEYS if (v := getattr(self, k)) is not None}, (), secrets
         )
+
+
+type _JudgeCost = tuple[str, float]
+
+
+@dataclass
+class _JudgeFrame:
+    """One complete on this context's call stack, possibly wrapping other clients."""
+
+    metered: bool
+    finished: bool = False
+    reserve_refused: bool = False
+    children: bool = False
+    sent: bool = False
+    booking: Literal["settled", "released", "held"] | None = None
+    settled: float | None = None
+
+
+@dataclass
+class _JudgeTurn:
+    """Observe a synchronous hook, including workers it joins before returning.
+
+    A plain thread can be associated through the episode's own meter, never
+    its fleet parent. Work using neither that meter nor the hook context is
+    invisible. A worker starting after the hook returns cannot be attributed
+    retroactively; a reused meter alone identifies only its current scope.
+    A call ending in another turn or a reserve/release without an observed
+    call leaves an unknown event even on a silent gate. Neither excludes an
+    unseen send. A client given a budget must book in this turn: unbooked
+    replies (including cache hits) cannot prove even a zero cost. A quota
+    exception proves no send only with a refused reservation in that call.
+    Checking remaining_usd directly or forwarding a refusal from a plain
+    thread gives unknown. Excess open reservations also leave an unknown
+    event, even on a silent gate; their amounts never supply a price.
+    """
+
+    hook: TurnRefereeHook
+    meter: BudgetMeter
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    known_zero: bool = False
+    calls: int = 0
+    pending: int = 0
+    billable: int = 0
+    uncertain: bool = False
+    incomplete: bool = False
+    meter_only: bool = False
+    boundaries: int = 0
+    evidence: _JudgeCost | None = None
+    open_reservations: int = 0
+
+    def reserved(self) -> None:
+        """An unobserved client's send is visible only by its open reservation."""
+        with self.lock:
+            self.open_reservations += 1
+
+    def booking(
+        self,
+        meter: BudgetMeter,
+        kind: Literal["settled", "released", "held"],
+        amount: float | None = None,
+    ) -> None:
+        # A side channel (for example, a hook's own HTTP client) may settle
+        # alongside observed calls. Never use its meter movement as a price.
+        frame = _judge_frame.get()
+        with self.lock:
+            # A booking may close an earlier turn's reservation. Do not let
+            # it offset a later send that is still in flight at snapshot.
+            if self.open_reservations:
+                self.open_reservations -= 1
+            else:
+                self.incomplete = True
+            # A shallow copy can carry the same turn pointer but settle on
+            # another meter. Only this episode meter can corroborate usage.
+            if meter is not self.meter or _judge_turn.get() is not self or frame is None:
+                self.incomplete = True
+            elif frame.booking is not None:
+                self.uncertain = True
+            else:
+                frame.booking = kind
+                frame.settled = amount
+
+    def finish(
+        self, frame: _JudgeFrame, parent: _JudgeFrame | None, refused: bool, cost: _JudgeCost | None
+    ) -> None:
+        with self.lock:
+            frame.finished = True
+            self.pending -= 1
+            # A settlement can contradict the usage, never supply it.
+            if frame.booking is not None:
+                frame.sent = True
+                if (
+                    frame.children
+                    or frame.booking == "held"
+                    or cost is None
+                    or (frame.booking == "released") != (cost[0] == "not_billed")
+                    or (frame.booking == "settled" and frame.settled != cost[1])
+                ):
+                    self.uncertain = True
+            if not frame.children and not refused:
+                # A joined hedge may finish after its parent has propagated
+                # a refusal. Never retract this leaf's evidence with the parent.
+                if frame.metered and frame.booking is None:
+                    self.uncertain = True
+                frame.sent = True
+                if cost is None or cost[0] != "not_billed":
+                    self.billable += 1
+                self.evidence = cost
+            if refused and not frame.children and not frame.reserve_refused:
+                # Only a refused reservation shows that nothing was sent.
+                frame.sent = True
+                self.uncertain = True
+            if parent is not None:
+                parent.sent |= frame.sent
+            if refused and not frame.sent:
+                if parent is None:
+                    self.calls -= 1
+                return
+            # A wrapper must account for its inner sends, not just return
+            # the last completion. A pre-send refusal alone is safe to retry.
+            if (
+                cost is None
+                or not frame.sent
+                or cost != self.evidence
+                or self.billable > 1
+                or (self.billable and cost[0] == "not_billed")
+            ):
+                self.uncertain = True
+
+    def snapshot(self) -> tuple[bool, dict[str, object]]:
+        """Freeze evidence before a late worker can change the event."""
+        with self.lock:
+            if self.open_reservations > self.pending:
+                self.incomplete = True
+            # A booking is either in flight, unmatched, uncertain, or has
+            # left leaf evidence. A later refusal cannot erase any of these.
+            observed = bool(
+                self.calls
+                or self.pending
+                or self.incomplete
+                or self.uncertain
+                or self.evidence is not None
+            )
+            # Only the installed adapter can attest zero, and only in the
+            # absence of any send, booking, pending work or ambiguous attempt.
+            if not observed and self.known_zero:
+                return False, {"judge_calls": 0, "cost_usd": 0.0, "cost_source": "no_call"}
+            return observed, self._fields()
+
+    def _fields(self) -> dict[str, object]:
+        # A worker without a copied context has no nesting information.
+        # Do not guess how it relates to another boundary on this turn.
+        if self.incomplete or self.calls != 1 or (self.meter_only and self.boundaries > 1):
+            return {"cost_source": "unknown"}
+        if self.pending or self.uncertain or self.evidence is None:
+            return {"judge_calls": 1, "cost_source": "unknown"}
+        # One resolved outer call, agreeing at every layer. Paid/free need
+        # valid usage and, when metered, a matching settlement. Not billed
+        # needs only pre-send failures and, when metered, a release.
+        source, cost = self.evidence
+        return {"judge_calls": 1, "cost_usd": cost, "cost_source": source}
+
+
+_judge_turn = contextvars.ContextVar[_JudgeTurn | None]("judge_turn", default=None)
+_judge_frame = contextvars.ContextVar[_JudgeFrame | None]("judge_frame", default=None)
+
+
+def note_referee_adapter(hook: TurnRefereeHook) -> None:
+    """Only the exact hook installed on the agent may attest to skipping a call."""
+    if (turn := _judge_turn.get()) is not None:
+        with turn.lock:
+            if turn.hook is hook:
+                turn.known_zero = True
+            else:
+                turn.boundaries += 1
+
+
+def note_uncertain_attempt() -> None:
+    """A later successful retry cannot explain an earlier ambiguous bill."""
+    if (turn := _judge_turn.get()) is not None:
+        with turn.lock:
+            turn.uncertain = True
+            if (frame := _judge_frame.get()) is not None:
+                frame.sent = True
+
+
+def _judge_cost(result: object) -> _JudgeCost | None:
+    usage: object = getattr(result, "usage", None)
+    if isinstance(usage, LLMUsage):
+        source, cost = usage.cost_source, usage.cost_usd
+        if type(cost) in (float, int) and (
+            (source == "free" and cost == 0)
+            or (source in ("provider", "pricing") and 0 < cost <= sys.float_info.max)
+        ):
+            return source, float(cost)
+    return None
+
+
+def observe_judge_call[**P](send: Callable[P, ChatCompletion]) -> Callable[P, ChatCompletion]:
+    """Count outer completions, but check billing evidence at every layer."""
+
+    @wraps(send)
+    def observed(*args: P.args, **kwargs: P.kwargs) -> ChatCompletion:
+        turn = _judge_turn.get()
+        meter_only = turn is None
+        budget = kwargs.get("budget")
+        if turn is None and isinstance(budget, BudgetMeter):
+            turn = budget.judge_turn
+        if turn is None:
+            return send(*args, **kwargs)
+        parent = _judge_frame.get()
+        # A wrapper must not be able to discard the booking requirement
+        # by dropping the budget on its inner call.
+        frame = _JudgeFrame(metered=budget is not None or (parent is not None and parent.metered))
+        with turn.lock:
+            turn.pending += 1
+            if parent is None:
+                turn.calls += 1
+                turn.boundaries += 1
+                turn.meter_only |= meter_only
+            elif parent.finished:
+                # A callback can re-enter a copied context after complete
+                # returned. It cannot be treated as a retry of that call.
+                turn.incomplete = True
+            else:
+                parent.children = True
+        scope = _judge_turn.set(turn)
+        token = _judge_frame.set(frame)
+        refused = False
+        cost = None
+        try:
+            result = send(*args, **kwargs)
+            # A custom usage property must not change the result of the hook.
+            with contextlib.suppress(Exception):
+                cost = _judge_cost(result)
+            return result
+        except BudgetExceededError:
+            refused = True
+            raise
+        except LLMClientError as exc:
+            # Optional metadata must never replace the original exception.
+            with contextlib.suppress(Exception):
+                if (
+                    getattr(exc, "pre_send", False) is True
+                    and getattr(exc, "billing", None) == "not_billed"
+                ):
+                    cost = ("not_billed", 0.0)
+            raise
+        finally:
+            _judge_frame.reset(token)
+            _judge_turn.reset(scope)
+            turn.finish(frame, parent, refused, cost)
+
+    return observed
 
 
 _ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
@@ -2402,6 +2681,7 @@ class OpenAICompatibleLLMClient:
             payload["usage"] = {"include": True}
         return payload
 
+    @observe_judge_call
     def complete(
         self,
         messages: Sequence[Mapping[str, object]],
@@ -2459,8 +2739,10 @@ class OpenAICompatibleLLMClient:
         request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         secrets = (self._api_key,) if self._api_key else ()
         started = time.monotonic()
+        opened = False
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
+                opened = True
                 response_headers = list(getattr(response, "headers", {}).items())
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
@@ -2478,10 +2760,12 @@ class OpenAICompatibleLLMClient:
             raise LLMClientError(
                 f"chat completions unreachable: {type(reason).__name__}",
                 billing="not_billed" if refused else "ambiguous",
+                pre_send=refused and not opened and not hasattr(request, "redirect_dict"),
             ) from None
         except ConnectionRefusedError:
             raise LLMClientError(
-                "chat completions unreachable: ConnectionRefusedError", billing="not_billed"
+                "chat completions unreachable: ConnectionRefusedError",
+                billing="not_billed",
             ) from None
         except OSError as exc:
             raise LLMClientError(
@@ -2489,6 +2773,8 @@ class OpenAICompatibleLLMClient:
             ) from None
         except ValueError:
             raise LLMClientError("chat completions response exceeds size limit") from None
+        if hasattr(request, "redirect_dict"):
+            note_uncertain_attempt()
         latency_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
             obj = _as_dict(json.loads(raw.decode("utf-8")), "chat completion")
@@ -2583,6 +2869,16 @@ class OpenAICompatibleLLMClient:
         known_completion = completion or 0
         known_total = total if total is not None else known_prompt + known_completion
         if self._free:
+            # The booking stays free even when the wire evidence contradicts it.
+            reported = usage.get("cost", 0)
+            if (
+                prompt is None
+                or completion is None
+                or ("total_tokens" in usage and total is None)
+                or type(reported) not in (float, int)
+                or reported != 0
+            ):
+                note_uncertain_attempt()
             return LLMUsage(known_prompt, known_completion, known_total, 0.0, "free")
         provider_cost = usage.get("cost")
         if (
@@ -6700,34 +6996,50 @@ class LiveMicroVMAgent:
                         budget=self._budget,
                     )
                     before_referee_usd = self._budget.spent_usd
+                    judge = _JudgeTurn(self._referee_hook, self._budget)
+                    self._budget.judge_turn = judge
+                    token = _judge_turn.set(judge)
                     try:
-                        raw_result = cast(object, self._referee_hook(referee_input))
+                        try:
+                            raw_result = cast(object, self._referee_hook(referee_input))
+                        finally:
+                            self._budget.judge_turn = None
+                            _judge_turn.reset(token)
                         if not isinstance(raw_result, TurnRefereeResult):
                             raise TypeError(
                                 f"expected TurnRefereeResult, got {type(raw_result).__name__}"
                             )
                         referee_result = raw_result
                     except Exception as exc:
+                        _, judge_fields = judge.snapshot()
                         self._emit(
                             "referee.error",
                             {
+                                **judge_fields,
                                 "turn": outcome.turns,
                                 "error": type(exc).__name__,
                                 "detail": _diagnostic(str(exc)),
                             },
                         )
                     else:
+                        observed, judge_fields = judge.snapshot()
                         scrubbed_reason = _diagnostic(
                             referee_result.reason.replace("\x00", ""), self._sensitive_values
                         )
-                        if referee_result.stop or referee_result.gate not in (
-                            "gate1_pass",
-                            "disabled",
-                            "gate2_throttled",
+                        if (
+                            observed
+                            or referee_result.stop
+                            or referee_result.gate
+                            not in (
+                                "gate1_pass",
+                                "disabled",
+                                "gate2_throttled",
+                            )
                         ):
                             self._emit(
                                 "referee.verdict",
                                 {
+                                    **judge_fields,
                                     "turn": outcome.turns,
                                     "max_turns": limits.max_turns,
                                     "tool_calls": outcome.tool_calls,
