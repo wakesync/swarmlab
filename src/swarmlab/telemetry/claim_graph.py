@@ -660,11 +660,14 @@ class _Graph:
             edge, pin = edges.get(resolution.edge_id), resolution.pin
             if edge is None or self.same_citation(pin, edge.pin):
                 return False
+            # A known retraction decides, whatever else is not known.
+            if self.retracted(pin) is not None:
+                return False
             if isinstance(pin, CorpusQuote) and (
                 self.sources is None or (not self.works_known and _same_words(pin, edge.pin))
             ):
                 return if_unknown
-            return self.retracted(pin) is None
+            return True
 
         return {r.edge_id for r in (self.resolutions or {}).values() if counts(r)}
 

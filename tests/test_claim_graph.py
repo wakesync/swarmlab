@@ -1202,6 +1202,23 @@ def test_a_missing_parent_leaves_a_possible_alias_open(world: World) -> None:
         assert report.document["graph"]["edges"][1]["contradiction"] == "unresolved"
 
 
+def test_a_missing_parent_does_not_hide_a_retracted_resolution(world: World) -> None:
+    pin = aliased(world)
+    world.edges.append(edge("e2", "c", "contradicts", "s"))
+    same = world.edges[1]["pin"] | {"source_id": "s2"}
+    world.resolutions = [resolution("r", "e2", pin=same)]
+    world.sources[1].update(status="retracted", retraction_notice="notice")
+    pin.path.unlink()
+    # Whether or not `s2` is an alias, a retracted source resolves nothing.
+    blocked = ("REFUSED", {"INPUT_MISSING", "UNRESOLVED_CONTRADICTION"})
+    assert outcome(world.build(parent=pin)) == blocked
+    # A separate citation still resolves, so only the parent is open.
+    world.resolutions.append(resolution("r2", "e2", pin=quote("s3")))
+    report = world.build(parent=pin)
+    assert outcome(report) == ("INCOMPLETE", {"INPUT_MISSING"})
+    assert report.document["graph"]["edges"][1]["contradiction"] == "resolved"
+
+
 def test_a_retraction_still_reaches_every_alias(world: World) -> None:
     pin = aliased(world)
     world.edges = [edge("e", "c", "supports", "s2")]
