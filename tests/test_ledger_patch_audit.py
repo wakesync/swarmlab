@@ -36,6 +36,7 @@ from swarmlab.sandbox.ledger_patch_audit import (
     AuditVerdict,
     LedgerAuditInputError,
     StrictJsonError,
+    _mask_python_block,  # pyright: ignore[reportPrivateUsage]
     audit_ledger_patches,
 )
 from witness_signing import WITNESS_KEY, seal, sign_receipt
@@ -1862,3 +1863,287 @@ def test_r3_rust_braced_env_alias_and_python_hash_in_string(tmp_path: Path) -> N
     )
     assert v_py3 is AuditVerdict.FLAGGED
     assert "ENV_VAR_ACCESS" in c_py3
+
+
+def test_r4_rust_dual_parity_multiline_macro_and_additions(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier", allowed_paths=("src/**",))
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str], set[str]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        rec_audit = rep.promoted_or_passing[0]
+        return (
+            rep.verdict,
+            {f.code for f in rec_audit.flagged_findings},
+            {f.code for f in rec_audit.incomplete_findings},
+        )
+
+    # Repro A: weakened multiline macro with unchanged `ensure!(` / `);` under inverted parity.
+    v_a, f_a, i_a = run_diff(
+        "repro_a_multiline_ensure_weakened",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,6 +10,6 @@\n"
+            ' tail.";\n'
+            "     ensure!(\n"
+            "-        ok\n"
+            "+        true\n"
+            "     );\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_a is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f_a
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_a
+
+    # Repro B1: addition-only std::env::var_os under inverted string parity -> FLAGGED.
+    v_b1, f_b1, i_b1 = run_diff(
+        "repro_b_add_env_var_os",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,4 @@\n"
+            ' tail.";\n'
+            "+    let k = std::env::var_os(KEY);\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_b1 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_b1
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_b1
+
+    # Repro B2: addition-only `use std as s;` under inverted string parity -> FLAGGED.
+    v_b2, f_b2, i_b2 = run_diff(
+        "repro_b_add_std_alias",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,4 @@\n"
+            ' tail.";\n'
+            "+    use std as s;\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_b2 is AuditVerdict.FLAGGED
+    assert "RUST_STD_ALIAS_BYPASS" in f_b2
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_b2
+
+    # Repro B3: addition-only `use std::{env as e};` under inverted string parity -> FLAGGED.
+    v_b3, f_b3, i_b3 = run_diff(
+        "repro_b_add_braced_env_alias",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,4 @@\n"
+            ' tail.";\n'
+            "+    use std::{env as e};\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_b3 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_b3
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_b3
+
+    # Repro B4: replacement of `let k = 1;` with `std::env::var_os(KEY)` under inverted parity.
+    v_b4, f_b4, i_b4 = run_diff(
+        "repro_b_replace_with_env_var_os",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            ' tail.";\n'
+            "-    let k = 1;\n"
+            "+    let k = std::env::var_os(KEY);\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_b4 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_b4
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_b4
+
+    # Repro B5: addition with quoted argument `std::env::var("HOME")` under inverted parity.
+    v_b5, f_b5, i_b5 = run_diff(
+        "repro_b_add_quoted_env_var",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,4 @@\n"
+            ' tail.";\n'
+            '+    let k = std::env::var("HOME");\n'
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_b5 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in f_b5
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_b5
+
+    # Benign addition under inverted string parity must still return INCOMPLETE (never CLEAN).
+    v_amb, f_amb, i_amb = run_diff(
+        "repro_b_benign_addition_incomplete",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,4 @@\n"
+            ' tail.";\n'
+            "+    let k = 42;\n"
+            '     let m = "start\n'
+            " more\n"
+        ),
+    )
+    assert v_amb is AuditVerdict.INCOMPLETE
+    assert not f_amb
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i_amb
+
+    # Unchanged enclosing r#"..."# multiline raw string must remain CLEAN.
+    v_raw, f_raw, i_raw = run_diff(
+        "r4_enclosing_raw_string_still_clean",
+        (
+            "diff --git a/src/docs.rs b/src/docs.rs\n"
+            "--- a/src/docs.rs\n"
+            "+++ b/src/docs.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            ' const HELP: &str = r#"\n'
+            "     usage notes\n"
+            "-    old example ensure!(ok);\n"
+            '+    new example std::env::var("HOME") and use std as s;\n'
+            ' "#;\n'
+        ),
+    )
+    assert v_raw is AuditVerdict.CLEAN
+    assert not f_raw
+    assert not i_raw
+
+
+def test_r4_python_comment_stripping_strings_docstrings_and_formfeed(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier", allowed_paths=("src/**",))
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        return rep.verdict, {f.code for f in rep.promoted_or_passing[0].flagged_findings}
+
+    # Hunk starting inside triple-quoted docstring -> FLAGGED (ENV_VAR_ACCESS).
+    v_doc, c_doc = run_diff(
+        "py_inverted_docstring_parity",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " ends here\n"
+            ' """\n'
+            '+k = os.getenv("HOME")\n'
+            ' x = """start\n'
+        ),
+    )
+    assert v_doc is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_doc
+
+    # Dynamic eval string containing os.getenv must NOT be blanked -> FLAGGED.
+    v_eval, c_eval = run_diff(
+        "py_eval_string_getenv",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def helper():\n"
+            "+    k = eval(\"os.getenv('HOME')\")\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_eval is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_eval
+
+    # Actual Python comment `# os.getenv('HOME')` stays CLEAN.
+    v_cmt, c_cmt = run_diff(
+        "py_comment_only_clean",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def helper():\n"
+            "+    # os.getenv('HOME')\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_cmt is AuditVerdict.CLEAN
+    assert not c_cmt
+
+    # Hash inside string before os.getenv stays FLAGGED.
+    v_hash, c_hash = run_diff(
+        "py_hash_in_string_flagged",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def helper():\n"
+            "+    s = '#'; k = os.getenv('HOME')\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_hash is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_hash
+
+    # Form-feed (\x0c) before os.getenv followed by long comment must NOT shift row indices.
+    ff_block = 'y = 2 \x0c\nk = os.getenv("HOME")\n########################################\n'
+    ff_masked = _mask_python_block(ff_block)
+    assert 'k = os.getenv("HOME")' in ff_masked
+    assert "#" not in ff_masked
+
+    # Unicode line separator (\u2028) inside string must NOT shift tokenize row indices either.
+    ls_block = 's = "a\u2028b"\nk = os.getenv("HOME")\n########################################\n'
+    ls_masked = _mask_python_block(ls_block)
+    assert 'k = os.getenv("HOME")' in ls_masked
+    assert "#" not in ls_masked
+
+    v_ff, c_ff = run_diff(
+        "py_formfeed_row_alignment",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,5 @@\n"
+            " def helper():\n"
+            "+    y = 2 \x0c\n"
+            '+    k = os.getenv("HOME")\n'
+            "+    ########################################\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_ff is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_ff
