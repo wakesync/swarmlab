@@ -5940,11 +5940,19 @@ def test_quarantine_failed_deletion_removes_the_rest(tmp_path: Path, stuck: str)
     assert sorted(file.name for file in out.iterdir()) == sorted(failures)
 
 
-@pytest.mark.parametrize("case", ["missing", "closed", "unknown", "orphan"])
+@pytest.mark.parametrize(
+    "case", ["missing", "closed", "unknown", "orphan", "teacher", "unverified"]
+)
 def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
     parent = _make_trace_dict(attempt_id="parent")
     child = _make_open_trace(attempt_id="child")
     child.update(parent_attempt_id="parent", provider_model_verified=True)
+    if case in ("teacher", "unverified"):
+        parent = _make_open_trace(attempt_id="parent")
+        if case == "teacher":
+            parent.update(teacher_model="claude-opus-5-6")
+        else:
+            parent.update(provider_model_verified=False)
     if case == "closed":
         parent.update(rights_class="open_weight_oss", served_models=["qwen", "claude"])
     if case == "unknown":
@@ -5959,7 +5967,7 @@ def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
     path.write_text(raw + "\n" + json.dumps(child))
     report = build_corpus(path, tmp_path / "out")
     assert report.quarantined_descendants == 1
-    assert report.records_valid == int(case == "missing")
+    assert report.records_valid == int(case in ("missing", "unverified"))
 
 
 def test_utf8_preflight_invalidates_stale_corpus(tmp_path: Path) -> None:

@@ -279,6 +279,7 @@ def _open_parent(obj: Mapping[str, object]) -> bool:
     served = open_identity(fields.get("served_model"))
     return (
         fields.get("rights_class") == "open_weight_oss"
+        and fields.get("provider_model_verified", True) is True
         and served is not None
         and served == open_identity(fields.get("provider_model"))
     )
@@ -315,6 +316,12 @@ def is_gym_quarantined(source: dict[str, object]) -> bool:
                 if key in {
                     "model",
                     "model_id",
+                    "provider",
+                    "provenance",
+                    "teacher_model",
+                    "teacher",
+                    "source_model",
+                    "base_model",
                     "model_name",
                     "served_model",
                     "provider_model",
@@ -368,6 +375,7 @@ class QuarantineLineage:
         self.orphans: dict[str | None, set[str]] = {}
         self.last_orphan_source = ""
         self.aliases: dict[str, str] = {}
+        self.alias_edges: dict[str, set[str]] = {}
 
     def add(self, child: str, ancestors: Iterable[str | None]) -> None:
         child = child.strip()
@@ -430,7 +438,7 @@ class QuarantineLineage:
         """Match missing owners against known IDs without unbounded pair scans."""
         if not self.orphans:
             return set()
-        candidates = self.present.union(self.children, self.aliases)
+        candidates = self.present.union(self.children, self.aliases, self.alias_edges)
         if len(candidates) * len(self.orphans) > 1_000_000 or (
             sum(map(len, candidates)) * len(self.orphans)
             + sum(len(receipt or "") for receipt in self.orphans) * len(candidates)
@@ -448,12 +456,7 @@ class QuarantineLineage:
         }
 
     def uncertain_descendants(self) -> set[str]:
-        seeds = {
-            child
-            for aid in self.uncertain
-            for child in self.children.get(aid, ())
-            if self.aliases.get(child, child) != self.aliases.get(aid, aid)
-        }
+        seeds = {child for aid in self.uncertain for child in self.children.get(aid, ())}
         return seeds | self.descendants(seeds)
 
     def descendants(self, direct: set[str]) -> set[str]:
@@ -461,7 +464,8 @@ class QuarantineLineage:
         pending = list(direct)
         inherited: set[str] = set()
         while pending:
-            for child in self.children.get(pending.pop(), ()):
+            aid = pending.pop()
+            for child in self.children.get(aid, set()) | self.alias_edges.get(aid, set()):
                 if child not in direct and child not in inherited:
                     inherited.add(child)
                     pending.append(child)
@@ -502,6 +506,7 @@ class _Quarantine:
         journal: str | None = None,
         record: str | None = None,
         marked: bool = False,
+        fallback: _Node | None = None,
     ) -> None:
         nodes: list[_Node] = []
         for part in (obj, payload or {}):
@@ -516,6 +521,8 @@ class _Quarantine:
                 for key in ("rollout_id", "leg_id"):
                     if rid := _as_nonempty_str(fields.get(key)):
                         nodes.append((self.run, rid))
+        if fallback and fallback not in nodes:
+            nodes.append(fallback)
         if journal:
             nodes.extend([("attempt", journal.strip()), (self.run, journal)])
         if record:
@@ -551,12 +558,15 @@ class _Quarantine:
                 # spellings without an extra redaction pass over the ledger.
                 self.link(("attempt", aid), ("attempt", safe_id))
                 self.lineage.aliases[aid] = safe_id
-                if aid in self.lineage.uncertain or safe_id in self.lineage.uncertain:
-                    self.lineage.uncertain.update((aid, safe_id))
-                self.lineage.add(aid, (safe_id,))
-                self.lineage.add(safe_id, (aid,))
+                self.lineage.alias_edges.setdefault(aid, set()).add(safe_id)
+                self.lineage.alias_edges.setdefault(safe_id, set()).add(aid)
                 if aid in self.attempts:
                     self.attempts.discard(safe_id)
+        # Expand uncertain identities before following any real ancestry edge.
+        uncertain = self.lineage.uncertain
+        aliases = self.lineage.aliases
+        uncertain.update({aliases.get(aid, aid) for aid in uncertain})
+        uncertain.update(aid for aid, safe in aliases.items() if safe in uncertain)
         self.blocked.update(("attempt", aid) for aid in self.lineage.recover_owners())
         pending = list(self.blocked)
         while pending:
@@ -1086,7 +1096,10 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             counters.quarantine.blocked.add(("attempt", entry.stem))
             continue
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
-        counters.quarantine.observe(obj, source=f"{entry.name}:1")
+        stem = ("attempt", entry.stem.strip())
+        counters.quarantine.observe(obj, source=f"{entry.name}:1", fallback=stem)
+        if not attempt_id or attempt_id.strip() != entry.stem.strip():
+            counters.quarantine.blocked.add(stem)
         if attempt_id:
             counters.quarantine.register_attempt(attempt_id, obj)
         problem_id = _as_nonempty_str(obj.get("problem_id"))
@@ -1170,8 +1183,12 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             index.tainted_receipt_ids.add(entry.stem)
             continue
 
-        counters.quarantine.observe(obj, source=f"{entry.name}:1")
         receipt_id = _as_nonempty_str(obj.get("receipt_id"))
+        stem = ("receipt", entry.stem)
+        counters.quarantine.observe(obj, source=f"{entry.name}:1", fallback=stem)
+        if not receipt_id:
+            counters.quarantine.blocked.add(stem)
+            index.tainted_receipt_ids.add(entry.stem)
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
         problem_id = _as_nonempty_str(obj.get("problem_id"))
         verdict = _as_nonempty_str(obj.get("verdict"))

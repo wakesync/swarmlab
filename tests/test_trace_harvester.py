@@ -3439,3 +3439,44 @@ def test_quarantine_append_receipt_only_descendant(tmp_path: Path) -> None:
     _write_json(out, {"receipt_id": "proof", "record_id": compute_record_id("child", "proof")})
     harvest_to_jsonl([run], out, HarvestConfig(min_replicates=1), append_dedup=True)
     assert not out.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {},
+        {"model": "claude-3"},
+        {"rights_class": "closed_frontier_quarantined"},
+        {"attempt_id": ""},
+        {"attempt_id": "other", "model": "claude-opus-5-6"},
+        {"attempt_id": "other"},
+    ],
+)
+def test_parent_file_identity_fails_closed(tmp_path: Path, doc: dict[str, object]) -> None:
+    _make_problem(tmp_path)
+    _write_json(tmp_path / "ledger/attempts/parent.json", doc)
+    _make_attempt(tmp_path, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(tmp_path, attempt_id="child", receipt_id="proof")
+    traces, report = harvest_run(tmp_path, HarvestConfig(min_replicates=1))
+    assert not traces and report.quarantined_descendants == 1
+
+
+def test_missing_receipt_id_blocks_prior_owner(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _write_json(run / "ledger/receipts/proof.json", {})
+    out = tmp_path / "out"
+    _write_json(out, {"receipt_id": "proof", "record_id": compute_record_id("child", "proof")})
+    harvest_to_jsonl([run], out, HarvestConfig(), append_dedup=True)
+    assert not out.read_bytes()
+
+
+def test_uncertain_parent_and_child_share_redaction(tmp_path: Path) -> None:
+    _make_problem(tmp_path)
+    _make_attempt(tmp_path, attempt_id="sec_parent", model_name="")
+    _make_attempt(tmp_path, attempt_id="sec_child", parent_attempt_id="sec_parent")
+    _make_receipt(tmp_path, attempt_id="sec_child", receipt_id="proof")
+    traces, _ = harvest_run(
+        tmp_path, HarvestConfig(min_replicates=1, extra_secrets=("sec_parent", "sec_child"))
+    )
+    assert not traces

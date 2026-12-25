@@ -219,6 +219,12 @@ def _row(aid: str, patch_line: str, **overrides: object) -> dict[str, object]:
         patch_diff=f"diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+{patch_line}\n",
         tool_trace=_episode(f"pytest -q {aid}"),
     )
+    row.update(
+        rights_class="open_weight_oss",
+        served_model="qwen",
+        provider_model="qwen",
+        provider_model_verified=True,
+    )
     row.update(overrides)
     return row
 
@@ -239,11 +245,16 @@ def _build(tmp_path: Path, label: str, rows: list[dict[str, object]]) -> dict[st
     return _export_splits(tmp_path / label)
 
 
-def test_rejected_trace_patch_links_exported_families(tmp_path: Path) -> None:
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_rejected_trace_patch_links_exported_families(tmp_path: Path, quarantined: bool) -> None:
     """A(patch p) and B(patch q) join through rejected C(patch p, parent B)."""
     a, b = _aids("att", "train")[0], _aids("att", "val")[0]
     row_a, row_b = _row(a, "p"), _row(b, "q")
     row_c = _row("zz_rejected", "p", replicates=1, parent_attempt_id=b)
+    if quarantined:
+        row_c = _row(
+            "zz_closed", "p", parent_attempt_id=b, rights_class="closed_frontier_quarantined"
+        )
 
     # Without C the two are unrelated and do land in opposite splits.
     assert _build(tmp_path, "without_c", [row_a, row_b]) == {a: "train", b: "val"}

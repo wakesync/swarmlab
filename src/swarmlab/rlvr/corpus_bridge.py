@@ -73,6 +73,7 @@ Security and quality invariants:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import heapq
 import json
@@ -1644,6 +1645,7 @@ def _compute_split_keys_by_attempt(
     pools: Sequence[Mapping[str, Sequence[_ParsedTrace]]],
     chats: Mapping[str, _Chat],
     all_traces: Sequence[_ParsedTrace],
+    excluded: set[str],
 ) -> dict[str, str]:
     """Group related attempts into transitive, order-independent deterministic split keys.
 
@@ -1737,6 +1739,9 @@ def _compute_split_keys_by_attempt(
 
     members_by_root: dict[tuple[str, str], list[str]] = {}
     for aid in attempt_nodes:
+        # Split keys are exported, so never name a group after a quarantined owner.
+        if aid.strip() in excluded:
+            continue
         members_by_root.setdefault(_find(("att", aid)), []).append(aid)
 
     split_key_by_attempt: dict[str, str] = {}
@@ -1888,6 +1893,8 @@ def build_corpus(
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
+    # Even a non-exportable trace can bridge two families via its patch.
+    split_traces: list[_ParsedTrace] = []
     index_by_record_id: dict[str, int] = {}
     lineage = QuarantineLineage()
     blocked_ids: set[str] = set()
@@ -1946,6 +1953,13 @@ def build_corpus(
                                 if value != value.strip():
                                     blocked.add(_defensive_redact(value.strip(), effective_extras))
                     quarantined += 1
+                    if not oversized:
+                        with contextlib.suppress(ValueError, OverflowError, RecursionError):
+                            split_traces.append(
+                                _parse_and_validate_record(
+                                    marked, extra_secrets=effective_extras, strict=False
+                                )
+                            )
                     continue
                 if oversized:
                     skipped_invalid += 1
@@ -1968,6 +1982,7 @@ def build_corpus(
                 skipped_invalid += 1
                 continue
 
+            split_traces.append(trace)
             valid_copies[trace.record_id] = valid_copies.get(trace.record_id, 0) + 1
             kept_index = index_by_record_id.get(trace.record_id)
             if kept_index is not None:
@@ -1982,6 +1997,7 @@ def build_corpus(
 
     unknown_parents = len(lineage.children.keys() - lineage.present)
     blocked_attempts.update(lineage.recover_owners())
+    inherited: set[str] = set()
     if blocked_ids or blocked_attempts or lineage.uncertain:
         blocked_attempts.update(
             trace.attempt_id.strip() for trace in parsed_traces if trace.record_id in blocked_ids
@@ -2135,7 +2151,8 @@ def build_corpus(
     split_key_by_attempt = _compute_split_keys_by_attempt(
         (sft_by_problem, rejected_pool_by_problem),
         chats,
-        all_traces=parsed_traces,
+        all_traces=split_traces,
+        excluded=blocked_attempts | inherited,
     )
     records_without_lineage = sum(1 for t in parsed_traces if not t.has_lineage)
 
