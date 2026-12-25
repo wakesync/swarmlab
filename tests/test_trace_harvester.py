@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
 import sqlite3
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
+from statistics import median
 from typing import cast
 
 import pytest
@@ -26,6 +31,7 @@ from swarmlab.contracts import (
     compute_attempt_id,
     compute_receipt_id,
 )
+from swarmlab.rlvr.corpus_bridge import build_corpus
 from swarmlab.rlvr.trace_harvester import (
     SCHEMA_VERSION,
     HarvestConfig,
@@ -39,6 +45,28 @@ from swarmlab.rlvr.trace_harvester import (
     redact_secrets,
 )
 from swarmlab.telemetry import EventKind, TelemetryStore
+
+
+def _cpu_pair(scan: Callable[[str], object], small: str, large: str) -> tuple[float, float]:
+    """Median CPU seconds over three interleaved runs of ``scan`` on each input.
+
+    Cyclic GC is paused because a full collection walks every object the test process
+    holds. That cost depends on which tests ran earlier, not on the size of the input.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        scan(small)  # Warm caches.
+        times: tuple[list[float], list[float]] = ([], [])
+        for _ in range(3):
+            for text, bucket in zip((small, large), times, strict=True):
+                start = time.process_time()
+                scan(text)
+                bucket.append(time.process_time() - start)
+        return median(times[0]), median(times[1])
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _sha256(text: str) -> str:
@@ -122,7 +150,7 @@ def _make_attempt(
     parent_attempt_id: str | None = None,
     problem_id: str = "fp2-proved-fast-cpu",
     patch_diff: str = "diff --git a/src/fast.rs b/src/fast.rs\n--- a/src/fast.rs\n+++ b/src/fast.rs\n@@ -1 +1 @@\n-old\n+new\n",
-    model_name: str = "auto-gpt-6.3-astra",
+    model_name: str = "qwen3-coder",
     base_sha: str = "9ceee97713fe8b4602481994976cd52176591d5b",
     metadata: dict[str, str] | None = None,
 ) -> None:
@@ -143,7 +171,18 @@ def _make_attempt(
             },
             "patch_diff": patch_diff,
             "changed_paths": ["src/fast.rs"],
-            "metadata": metadata or {"run_status": "submitted"},
+            "metadata": {
+                **(
+                    {
+                        "rights_class": "open_weight_oss",
+                        "served_model": "qwen",
+                        "provider_model": "qwen",
+                    }
+                    if model_name
+                    else {}
+                ),
+                **(metadata or {"run_status": "submitted"}),
+            },
         },
     )
 
@@ -207,7 +246,7 @@ def _make_trajectory(
         "receipt_id": receipt_id,
         "model": {
             "family": "openai-compatible",
-            "model_name": "auto-gpt-6.3-astra",
+            "model_name": "qwen3-coder",
             "inference_mode": "api",
         },
         "steps": steps,
@@ -345,7 +384,7 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
                     "seq": 1,
                     "ts_ms": 1000,
                     "kind": "tool.exec",
-                    "model_id": "auto-gpt-6.3-astra",
+                    "model_id": "qwen3-coder",
                     "payload": {
                         "rollout_id": win_leg,
                         "tool": "bench",
@@ -385,7 +424,7 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
                     "seq": 3,
                     "ts_ms": 2000,
                     "kind": "oracle.verdict",
-                    "model_id": "auto-gpt-6.3-astra",
+                    "model_id": "qwen3-coder",
                     "payload": {
                         "attempt_id": win_id,
                         "receipt_id": "2" * 32,
@@ -461,6 +500,9 @@ def test_split_classification_sft_rlvr_positive_and_negatives(tmp_path: Path) ->
     assert win.delta_pct is not None and win.delta_pct > 5.0
     assert 0.0 < win.reward <= 1.0
     assert win.witness_meta == {
+        "served_model": "qwen",
+        "provider_model": "qwen",
+        "rights_class": "open_weight_oss",
         "witness_node": "robot-swarm-6",
         "witness_daemon_id": "daemon-witness-06",
         "security_acceptance": True,
@@ -847,7 +889,7 @@ def test_incremental_dedup_corrupt_resilience_and_symlink_refusal(tmp_path: Path
     )
 
     # Inject corrupt/truncated lines in journal + corrupt receipt JSON.
-    journal_path = run_dir / "journals" / f"{leg_id}.jsonl"
+    journal_path = run_dir / "journals" / "unrelated.jsonl"
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal_path.write_text(
         json.dumps({"event": "exec_started", "turn": 0})
@@ -1042,8 +1084,11 @@ def test_mixed_receipts_bounds_and_corrupt_sqlite(tmp_path: Path) -> None:
     run_id = "run-edge-001"
     _make_problem(run_dir, direction="minimize", baseline_metric=None)
 
-    # Corrupt telemetry.sqlite file should increment skipped_corrupt, not crash.
+    # Unreadable telemetry cannot be ignored.
     (run_dir / "telemetry.sqlite").write_bytes(b"not-a-valid-sqlite-database")
+    with pytest.raises(ValueError, match="telemetry"):
+        harvest_run(run_dir, HarvestConfig())
+    (run_dir / "telemetry.sqlite").unlink()
 
     # Flaky attempt: 3 passes + 1 attested fail -> fails closed out of positive splits.
     flaky_id = "1" * 32
@@ -1116,7 +1161,7 @@ def test_mixed_receipts_bounds_and_corrupt_sqlite(tmp_path: Path) -> None:
             max_trace_events=4,
         ),
     )
-    assert report.skipped_corrupt == 1
+    assert report.skipped_corrupt == 0
     assert report.records_written == 1
     assert report.sft_positive == 1
     assert traces[0].attempt_id == big_id
@@ -1166,7 +1211,7 @@ def _build_real_attempt(
         contributor_id="fleet-real-test",
         model=ModelInfo(
             family="openai-compatible",
-            model_name="auto-gpt-6.3-astra",
+            model_name="qwen3-coder",
             inference_mode="api",
         ),
         hypothesis="real-writer integration patch",
@@ -1251,7 +1296,7 @@ def test_real_writers_deterministic_replicates_relay_and_telemetry(tmp_path: Pat
             kind=EventKind.ORACLE_VERDICT,
             tick=1,
             ts_ms=1000,
-            model_id="auto-gpt-6.3-astra",
+            model_id="qwen3-coder",
             payload={
                 "attempt_id": attempt.attempt_id,
                 "receipt_id": r1.receipt_id,
@@ -1270,7 +1315,7 @@ def test_real_writers_deterministic_replicates_relay_and_telemetry(tmp_path: Pat
             kind=EventKind.LEG_COMPLETED,
             tick=2,
             ts_ms=2000,
-            model_id="auto-gpt-6.3-astra",
+            model_id="qwen3-coder",
             payload={
                 "attempt_id": attempt.attempt_id,
                 "leg_id": f"{run_id}-leg-000",
@@ -1485,7 +1530,7 @@ def test_receipt_attribution_replicate_consistency_and_provenance(tmp_path: Path
             security_acceptance=True,
         )
     _write_json(
-        run_dir / "ledger" / "receipts" / "39-malformed.json",
+        run_dir / "ledger" / "receipts" / f"39{'0' * 30}.json",
         {
             "receipt_id": "39" + "0" * 30,
             "attempt_id": att_corrupt_rep,
@@ -2329,6 +2374,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
     _make_attempt(
         run_dir,
         attempt_id=attempt_id,
+        metadata={"served_model": "actual"},
         problem_id=problem_id,
         model_name="",
         patch_diff="diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
@@ -2357,7 +2403,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
                 "served_model": "actual",
                 "rights_class": None,
                 "provenance": "first",
-                "metadata": {"rights_class": "internal", "provenance": "second"},
+                "metadata": {"rights_class": "open_weight_oss", "provenance": "second"},
                 "verdict": "pass",
                 "metric_value": 0.80,
                 "replicates": 3,
@@ -2412,7 +2458,7 @@ def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> Non
     assert traces[0].model_id == "tier:frontier"
     assert "provenance" not in traces[0].witness_meta
     assert traces[0].witness_meta["served_model"] == "actual"
-    assert traces[0].witness_meta["rights_class"] == "internal"
+    assert traces[0].witness_meta["rights_class"] == "open_weight_oss"
 
 
 def test_r5_ancestor_symlink_output_and_secrets_file_refusal(tmp_path: Path) -> None:
@@ -2523,8 +2569,6 @@ def test_r6_secrets_file_no_path_leak_utf8_and_min_len(tmp_path: Path) -> None:
 
 def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     """Blocker 6: repeated assignments and long URLs run in linear O(N) time without stalls."""
-    import time
-
     from swarmlab.rlvr._secret_guard import detect_credential
 
     # Exact R5 Blocker 6 reproducers that previously stalled ~49s at 64 KiB.
@@ -2543,22 +2587,14 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     # Linear ratio check: 4x input length must stay well below quadratic 16x growth.
     small = "token = a.b, " * 2_000
     large = "token = a.b, " * 8_000
-    t_s0 = time.process_time()
-    _ = detect_credential(small)
-    _ = redact_secrets(small)
-    dt_small = max(time.process_time() - t_s0, 1e-4)
-    t_l0 = time.process_time()
-    _ = detect_credential(large)
-    _ = redact_secrets(large)
-    dt_large = time.process_time() - t_l0
-    assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
+    dt_small, dt_large = _cpu_pair(
+        lambda text: (detect_credential(text), redact_secrets(text)), small, large
+    )
+    assert dt_large < 0.25 and dt_large < 10.0 * dt_small
 
 
 def test_r7_linear_scaling_cli_flags() -> None:
     """R7 Blocker 2: _has_cli_credential scales linearly on all 64 KiB adversarial CLI inputs."""
-    import time
-    from collections.abc import Callable
-
     from swarmlab.rlvr._secret_guard import detect_credential
 
     builders: tuple[tuple[str, Callable[[int], str], bool], ...] = (
@@ -2587,18 +2623,11 @@ def test_r7_linear_scaling_cli_flags() -> None:
         small = fn(k_small)
         large = fn(k_large)
 
-        # Warm each path before comparing CPU times, excluding runner preemption.
-        detect_credential(small)
-        redact_secrets(small)
-        t_s0 = time.process_time()
-        _ = detect_credential(small)
-        _ = redact_secrets(small)
-        dt_small = time.process_time() - t_s0
-
-        t_l0 = time.process_time()
+        dt_small, dt_large = _cpu_pair(
+            lambda text: (detect_credential(text), redact_secrets(text)), small, large
+        )
         det = detect_credential(large)
         red = redact_secrets(large)
-        dt_large = time.process_time() - t_l0
 
         if expect_detect:
             assert det == "cli_flag", f"{name}: expected cli_flag, got {det!r}"
@@ -2612,6 +2641,38 @@ def test_r7_linear_scaling_cli_flags() -> None:
         )
 
     assert time.process_time() - t_all < 3.0
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["curl -u ; ", "curl -u \n", "curl --user ; ", "mysql -p ; ", "redis-cli -a ; "],
+)
+def test_empty_cli_flags_scale_linearly_to_256_kib(unit: str) -> None:
+    """Empty credential flags never return early, so every segment is scanned."""
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    texts = [unit * (kib * 1024 // len(unit)) for kib in (16, 64, 256)]
+    for small, large in pairwise(texts):
+        for scan in (detect_credential, redact_secrets):
+            dt_small, dt_large = _cpu_pair(scan, small, large)
+            assert dt_large < 10.0 * dt_small, (
+                f"{unit!r}: non-linear scaling dt_small={dt_small:.4f}s dt_large={dt_large:.4f}s"
+            )
+    assert detect_credential(texts[-1]) is None
+    # A real credential after 256 KiB of empty flags is still found and redacted.
+    leaky = texts[-1] + "\ncurl -u alice:hunter2hunter2 https://example.com"
+    assert detect_credential(leaky) == "cli_flag"
+    assert redact_secrets(leaky) == "[REDACTED]"
+
+
+def test_cpu_pair_still_exposes_quadratic_growth() -> None:
+    """The noise filtering must not hide a scan that really is quadratic."""
+
+    def quadratic(text: str) -> int:
+        return sum(text.count("b", i) for i in range(len(text)))
+
+    dt_small, dt_large = _cpu_pair(quadratic, "a" * 4_000, "a" * 16_000)
+    assert dt_large > 10.0 * dt_small
 
 
 def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: Path) -> None:
@@ -2683,3 +2744,752 @@ def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: P
     assert by_aid[ext_child].parent_attempt_id == ext_ancestor
     assert by_aid[ext_child].root_attempt_id == ext_ancestor
     assert by_aid[ext_child].lineage_attempt_ids == (ext_ancestor,)
+
+
+def _quarantine_run(run: Path, aid: str = "blocked_attempt", *, negative: bool = False) -> None:
+    _make_problem(run)
+    _make_attempt(
+        run,
+        attempt_id=aid,
+        metadata={"rollout_id": "shared"},
+        patch_diff="diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+privatebody\n",
+    )
+    _make_receipt(
+        run,
+        attempt_id=aid,
+        receipt_id=aid + "proof",
+        verdict="fail" if negative else "pass",
+        metric_value=None if negative else 0.9,
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "attempt",
+        "tags",
+        "labels",
+        "metadata",
+        "witness_meta",
+        "rights_class",
+        "receipt",
+        "receipt_first",
+        "receipt_last",
+        "trajectory",
+        "step",
+        "status",
+        "oracle.verdict",
+        "leg.completed",
+        "witness.screen",
+        "event",
+        "ambiguous",
+        "journal",
+        "negative",
+    ],
+)
+def test_harvest_quarantine_sources(tmp_path: Path, source: str) -> None:
+    run = tmp_path / "run"
+    aid = "blocked_attempt"
+    _quarantine_run(run, negative=source == "negative")
+    cfg = HarvestConfig(min_replicates=1, include_negatives=True)
+    out = tmp_path / "harvest.jsonl"
+    assert harvest_to_jsonl([run], out, cfg).records_written == 1
+    marker = "closed_model_non_gym"
+    tag: dict[str, object] = {"labels": [{"nested": {" CLOSED_MODEL_NON_GYM ": True}}]}
+    owner: dict[str, object] = {"attempt_id": aid, "rollout_id": "shared"}
+    if source.startswith("receipt"):
+        path = run / "ledger/receipts" / f"{aid}proof.json"
+        if source != "receipt":
+            path = path.with_name("a.json" if source == "receipt_first" else "z.json")
+        raw = json.loads((run / "ledger/receipts" / f"{aid}proof.json").read_text())
+        _write_json(path, {**raw, **tag})
+    elif source in ("trajectory", "step"):
+        _make_trajectory(
+            run,
+            trajectory_id="t",
+            attempt_id=aid,
+            receipt_id=aid + "proof",
+            steps=[{"tool_name": "bash", **tag}] if source == "step" else [],
+        )
+        path = run / "ledger/trajectories/t.jsonl"
+        if source == "trajectory":
+            _write_json(path, {**json.loads(path.read_text()), **tag})
+    elif source == "status":
+        _write_json(
+            run / "status.json",
+            {"summary": {"legs": [{"leg_id": "shared", "attempt_id": aid, **tag}]}},
+        )
+    elif source == "journal":
+        _write_json(run / "journals/shared.jsonl", tag)
+    elif source in ("oracle.verdict", "leg.completed", "witness.screen", "event", "ambiguous"):
+        if source == "ambiguous":
+            _quarantine_run(run, "blocked_other")
+        event: dict[str, object] = {"payload": {**owner, **tag}}
+        if source in ("event", "ambiguous"):
+            event = {**tag, "payload": {"rollout_id": "shared"}}
+        _create_telemetry_db(run / "telemetry.sqlite", run_id="run", events=[(1, source, event)])
+    else:
+        path = run / "ledger/attempts" / f"{aid}.json"
+        raw = json.loads(path.read_text())
+        if source in ("attempt", "negative"):
+            raw[marker] = True
+        elif source == "rights_class":
+            raw[source] = " CLOSED_FRONTIER_QUARANTINED "
+        else:
+            raw[source] = [marker] if source == "tags" else tag
+        _write_json(path, raw)
+    traces, report = harvest_run(run, cfg)
+    assert not traces
+    expected = 2 if source == "ambiguous" else 1
+    assert report.to_dict()["quarantined"] == expected
+    summary = tmp_path / "report.json"
+    result = harvest_to_jsonl([run], out, cfg, append_dedup=True, report_json=summary)
+    assert result.records_written == 0 and not out.read_bytes()
+    assert json.loads(summary.read_text())["quarantined"] == expected
+    corpus = tmp_path / "corpus"
+    build_corpus(out, corpus)
+    for file in [out, summary, *corpus.iterdir()]:
+        text = file.read_text()
+        assert "blocked_" not in text and "privatebody" not in text
+        assert compute_record_id(aid, aid + "proof") not in text
+
+
+def test_harvest_quarantine_prior_and_cross_run(tmp_path: Path) -> None:
+    cfg = HarvestConfig(min_replicates=1)
+    clean, tagged = tmp_path / "clean", tmp_path / "tagged"
+    for run in (clean, tagged):
+        _quarantine_run(run)
+    _write_json(tagged / "journals/shared.jsonl", {"tags": ["closed_model_non_gym"]})
+    for dirs in ([clean, tagged], [tagged, clean]):
+        traces, report = harvest_runs(dirs, cfg)
+        assert not traces and report.records_written == 0
+        assert report.to_dict()["quarantined"] == 1
+    out = tmp_path / "out"
+    harvest_to_jsonl([clean], out, cfg)
+    row = json.loads(out.read_text())
+    out.write_text(out.read_text() + json.dumps({**row, "tags": ["closed_model_non_gym"]}) + "\n")
+    report = harvest_to_jsonl([clean], out, cfg, append_dedup=True)
+    assert not out.read_bytes() and report.to_dict()["quarantined"] == 1
+
+
+def test_harvest_quarantine_clean_bytes(tmp_path: Path) -> None:
+    run = tmp_path / "clean-run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="winner")
+    _make_receipt(run, attempt_id="winner", receipt_id="proof")
+    out = tmp_path / "out"
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    # Clean-only open checkpoint fixture bytes.
+    assert (
+        _sha256(out.read_text())
+        == "6d4d3106a5555fc4c61248cae99f7083a5ecaa70f9e7aafeca4087c1a971a17b"
+    )
+    _write_json(
+        run / "journals/winner.jsonl",
+        {"detail": "discuss closed_model_non_gym here", "closed_model_non_gym": False},
+    )
+    assert harvest_to_jsonl([run], out, cfg).records_written == 1
+
+
+def test_quarantine_append_legacy_record_id_only(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    _write_json(run / "journals/shared.jsonl", {"tags": ["closed_model_non_gym"]})
+    out = tmp_path / "out"
+    _write_json(
+        out,
+        {
+            "record_id": compute_record_id("blocked_attempt", "blocked_attemptproof"),
+            "patch_diff": "privatebody",
+        },
+    )
+    harvest_to_jsonl([run], out, HarvestConfig(min_replicates=1), append_dedup=True)
+    assert not out.read_bytes()
+
+
+def test_quarantine_lineage_and_ambiguous_telemetry(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    for aid in ("parent", "other", "child"):
+        _make_attempt(run, attempt_id=aid, parent_attempt_id="parent" if aid == "child" else None)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "proof")
+    with TelemetryStore(run / "telemetry.sqlite") as telemetry:
+        for aid in ("parent", "other"):
+            telemetry.append(
+                "run",
+                kind=EventKind.LEG_COMPLETED,
+                tick=1,
+                ts_ms=1000,
+                payload={"attempt_id": aid, "rollout_id": "shared"},
+            )
+        telemetry.append(
+            "run",
+            kind=EventKind.METRIC_SAMPLE,
+            tick=2,
+            ts_ms=2000,
+            payload={
+                "rollout_id": "shared",
+                "metadata": {"rights_class": "closed_frontier_quarantined"},
+            },
+        )
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert not traces
+    assert report.quarantined == 2
+    assert report.quarantined_descendants == 1
+
+
+def test_quarantine_ambiguous_run_and_redacted_append(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("blocked_attempt",))
+    out = tmp_path / "prior"
+    assert harvest_to_jsonl([run], out, cfg).records_written == 1
+    event: dict[str, object] = {
+        "run_id": "conflicting",
+        "payload": {"rollout_id": "shared", "tags": ["closed_model_non_gym"]},
+    }
+    _create_telemetry_db(
+        run / "telemetry.sqlite", run_id="run", events=[(1, "metric.sample", event)]
+    )
+    report = harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    assert not out.read_bytes()
+    assert report.quarantined == 1
+
+
+def test_quarantine_redacted_attempt_and_seen_ids(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    _write_json(run / "journals/shared.jsonl", {"tags": ["closed_model_non_gym"]})
+    _make_attempt(run, attempt_id="retained")
+    _make_receipt(run, attempt_id="retained", receipt_id="good")
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("attempt",))
+    seen = {"old"}
+    traces, report = harvest_run(run, cfg, seen_record_ids=seen)
+    assert [trace.attempt_id for trace in traces] == ["retained"]
+    assert report.quarantined == 1
+    assert seen == {"old", compute_record_id("retained", "good")}
+
+
+def test_quarantine_run_local_rollout_and_niche_reference(tmp_path: Path) -> None:
+    restricted, other = tmp_path / "restricted", tmp_path / "other"
+    _quarantine_run(restricted)
+    _quarantine_run(other, "unrelated")
+    _make_attempt(restricted, attempt_id="seed")
+    _make_receipt(restricted, attempt_id="seed", receipt_id="seedproof")
+    _write_json(restricted / "journals/shared.jsonl", {"tags": ["closed_model_non_gym"]})
+    event: dict[str, object] = {"payload": {"attempt_id": "seed", "rollout_id": "shared"}}
+    _create_telemetry_db(
+        restricted / "telemetry.sqlite", run_id="restricted", events=[(1, "niche.selected", event)]
+    )
+    traces, report = harvest_runs([restricted, other], HarvestConfig(min_replicates=1))
+    assert [trace.attempt_id for trace in traces] == ["seed", "unrelated"]
+    assert report.quarantined == 1
+
+
+@pytest.mark.parametrize("key", ["tag", "tags", "label", "labels"])
+@pytest.mark.parametrize(
+    "value", ["open, CLOSED_MODEL_NON_GYM ", '["open", "closed_frontier_quarantined"]']
+)
+def test_quarantine_string_metadata(tmp_path: Path, key: str, value: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    for aid, metadata in [("tagged", {key: value}), ("text", {"notes": value})]:
+        _make_attempt(run, attempt_id=aid, metadata=metadata)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "proof")
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert [trace.attempt_id for trace in traces] == ["text"] and report.quarantined == 1
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_quarantine_existing_index_other_receipt(tmp_path: Path, append: bool) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    cfg = HarvestConfig(min_replicates=1)
+    out = tmp_path / "out"
+    if append:
+        harvest_to_jsonl([run], out, cfg)
+    index = tmp_path / "index"
+    _write_json(
+        index,
+        {
+            "record_id": compute_record_id("blocked_attempt", "other"),
+            "attempt_id": "blocked_attempt",
+            "tags": ["closed_model_non_gym"],
+        },
+    )
+    report = harvest_to_jsonl([run], out, cfg, existing_index=index, append_dedup=append)
+    assert not out.read_bytes() and report.quarantined == 1
+
+
+@pytest.mark.parametrize("kind", ["attempts", "receipts", "trajectories"])
+def test_quarantine_duplicate_ledger_fields(tmp_path: Path, kind: str) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    _make_trajectory(
+        run,
+        trajectory_id="traj",
+        attempt_id="blocked_attempt",
+        receipt_id="blocked_attemptproof",
+        steps=[],
+    )
+    path = next((run / "ledger" / kind).iterdir())
+    path.write_text(
+        '{"rights_class":"closed_frontier_quarantined","rights_class":"open_weight_oss",'
+        + path.read_text()[1:]
+    )
+    with pytest.raises(ValueError, match="duplicate field"):
+        harvest_run(run, HarvestConfig(min_replicates=1))
+
+
+def test_quarantine_live_router_normalization(tmp_path: Path) -> None:
+    from swarmlab.harness.live_agent import _router_fields
+
+    fields = _router_fields({"rights_class": "closed_model_non_gym"}, (), ())
+    assert fields == {"rights_class": "unverified_quarantined"}
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="raw", metadata=fields)
+    _make_receipt(run, attempt_id="raw", receipt_id="proof")
+    out = tmp_path / "rows"
+    cfg = HarvestConfig(min_replicates=1)
+    report = harvest_to_jsonl([run], out, cfg)
+    assert not out.read_bytes() and report.quarantined == 1
+    _make_attempt(run, attempt_id="raw")
+    assert harvest_to_jsonl([run], out, cfg).records_written == 1
+    row = json.loads(out.read_text())
+    row["witness_meta"].update(fields)
+    _write_json(out, row)
+    bridge = build_corpus(out, tmp_path / "corpus")
+    assert bridge.quarantined == 1 and bridge.records_valid == 0
+    assert all(not path.read_bytes() for path in (tmp_path / "corpus").glob("*.jsonl"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_quarantine_cross_run_descendants(tmp_path: Path, reverse: bool) -> None:
+    first, second = tmp_path / "a", tmp_path / "b"
+    for run in (first, second):
+        _make_problem(run)
+    for aid, parent in [
+        ("root", None),
+        ("tagged", "root"),
+        ("sibling", "root"),
+        ("middle", "tagged"),
+        ("positive", "middle"),
+        ("negative", "positive"),
+    ]:
+        run = first if aid in ("root", "tagged", "sibling") else second
+        _make_attempt(
+            run,
+            attempt_id=aid,
+            parent_attempt_id=parent,
+            metadata={"rights_class": "unverified_quarantined"} if aid == "tagged" else None,
+        )
+        if aid != "middle":
+            _make_receipt(
+                run,
+                attempt_id=aid,
+                receipt_id=aid + "proof",
+                verdict="fail" if aid == "negative" else "pass",
+                metric_value=None if aid == "negative" else 0.9,
+            )
+    cfg = HarvestConfig(min_replicates=1, include_negatives=True)
+    runs = [second, first] if reverse else [first, second]
+    traces, report = harvest_runs(runs, cfg)
+    assert {t.attempt_id for t in traces} == {"root", "sibling"}
+    assert report.quarantined == 1 and report.quarantined_descendants == 3
+    assert report.records_written == report.sft_positive == 2 and report.rlvr_negative == 0
+    assert report.to_dict()["quarantined_descendants"] == 3
+    assert report.to_dict()["quarantined_descendants_by_problem"] == {"fp2-proved-fast-cpu": 3}
+    assert report.rejected_vacuous == report.rejected_unverified == 0
+
+
+@pytest.mark.parametrize("source", ["index", "output"])
+@pytest.mark.parametrize("field", ["parent_attempt_id", "root_attempt_id", "lineage_attempt_ids"])
+def test_quarantine_prior_only_lineage(tmp_path: Path, source: str, field: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="leaf", parent_attempt_id="prior_child")
+    _make_receipt(run, attempt_id="leaf", receipt_id="leafproof")
+    out = tmp_path / "out"
+    index = tmp_path / "index" if source == "index" else None
+    parent = {
+        "record_id": compute_record_id("ancestor", None),
+        "attempt_id": "ancestor",
+        "tags": ["closed_model_non_gym"],
+    }
+    prior = {
+        "record_id": compute_record_id("prior_child", None),
+        "attempt_id": "prior_child",
+        field: ["ancestor"] if field == "lineage_attempt_ids" else "ancestor",
+    }
+    out.write_text(json.dumps(prior) + "\n")
+    if index:
+        _write_json(index, parent)
+    else:
+        out.write_text(out.read_text() + json.dumps(parent) + "\n")
+    report = harvest_to_jsonl(
+        [run], out, HarvestConfig(min_replicates=1), existing_index=index, append_dedup=True
+    )
+    assert not out.read_bytes()
+    assert report.quarantined == 1 and report.quarantined_descendants == 2
+
+
+def test_quarantine_prior_seed_alias_and_direct_precedence(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    for aid in ("seeded", "direct"):
+        _make_attempt(
+            run,
+            attempt_id=aid,
+            metadata={"tags": "closed_model_non_gym"} if aid == "direct" else None,
+        )
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "proof")
+    _write_json(
+        run / "status.json",
+        {
+            "summary": {
+                "legs": [
+                    {
+                        "attempt_id": "seeded",
+                        "leg_id": "first",
+                        "seed_attempt_id": "old_[REDACTED]",
+                    },
+                    {"attempt_id": "direct", "leg_id": "second", "parent_attempt_id": "seeded"},
+                ]
+            }
+        },
+    )
+    index = tmp_path / "index"
+    _write_json(
+        index,
+        {
+            "attempt_id": "old_private",
+            "record_id": compute_record_id("old_private", None),
+            "labels": ["closed_model_non_gym"],
+        },
+    )
+    out = tmp_path / "out"
+    report = harvest_to_jsonl(
+        [run],
+        out,
+        HarvestConfig(min_replicates=1, extra_secrets=("private",)),
+        existing_index=index,
+    )
+    assert not out.read_bytes()
+    assert report.quarantined == 2 and report.quarantined_descendants == 1
+
+
+def test_quarantine_append_legacy_middle_from_chain(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    out = tmp_path / "out"
+    prior = [
+        {"record_id": compute_record_id(aid, None), "attempt_id": aid}
+        for aid in ("T", "mid", "leaf")
+    ]
+    out.write_text(
+        "\n".join(
+            map(json.dumps, [prior[0], prior[1], {**prior[2], "lineage_attempt_ids": ["mid", "T"]}])
+        )
+    )
+    _make_attempt(run, attempt_id="T", metadata={"rights_class": "closed_frontier_quarantined"})
+    report = harvest_to_jsonl([run], out, append_dedup=True)
+    assert not out.read_bytes() and report.quarantined_descendants == 2
+
+
+@pytest.mark.parametrize(
+    "label", ['["closed_model_non_gym"', "x" * 65537], ids=["broken", "oversize"]
+)
+def test_quarantine_uninspectable_label(tmp_path: Path, label: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="T", metadata={"tags": label})
+    _make_receipt(run, attempt_id="T", receipt_id="proof")
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert not traces and report.quarantined == 1
+
+
+@pytest.mark.parametrize("source", ["journal", "telemetry"])
+def test_quarantine_duplicate_event_fields(tmp_path: Path, source: str) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    event = '{"rollout_id":"shared","rights_class":"unverified_quarantined","rights_class":"open_weight_oss"}'
+    if source == "journal":
+        (run / "journals").mkdir()
+        (run / "journals/shared.jsonl").write_text("\n" + event)
+    else:
+        path = run / "telemetry.sqlite"
+        _create_telemetry_db(path, run_id="run", events=[(1, "metric.sample", {})])
+        con = sqlite3.connect(path)
+        try:
+            con.execute("UPDATE events SET event_json=?", ('{"payload":' + event + "}",))
+            con.commit()
+        finally:
+            con.close()
+    with pytest.raises(ValueError, match="duplicate field") as error:
+        harvest_run(run, HarvestConfig(min_replicates=1))
+    expected = "shared.jsonl:2:" if source == "journal" else "telemetry.sqlite:1:"
+    assert str(error.value) == expected + " duplicate field"
+
+
+def test_quarantine_whitespace_and_absent_parent(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id=" T ", metadata={"tags": "closed_model_non_gym"})
+    for aid, parent in [("T", None), (" mid ", " T "), ("leaf", "mid"), ("other", "missing")]:
+        _make_attempt(run, attempt_id=aid, parent_attempt_id=parent)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "proof")
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert [trace.attempt_id for trace in traces] == ["other"]
+    assert report.quarantined == 1 and report.quarantined_descendants == 2
+    assert report.to_dict()["unknown_parents"] == 1
+
+
+def test_quarantine_index_orphan_blocks_owner_and_child(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    for aid, parent in [("T", None), ("child", "T")]:
+        _make_attempt(run, attempt_id=aid, parent_attempt_id=parent)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "new")
+    index = tmp_path / "index"
+    row = {"record_id": compute_record_id("T", "old"), "receipt_id": "old"}
+    index.write_text(json.dumps({**row, "tags": ["closed_model_non_gym"]}))
+    report = harvest_to_jsonl(
+        [run], tmp_path / "out", HarvestConfig(min_replicates=1), existing_index=index
+    )
+    assert report.records_written == 0
+    assert report.quarantined == report.quarantined_descendants == 1
+
+
+def test_quarantine_index_duplicate_field_aborts(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    index = tmp_path / "index"
+    index.write_text('{"attempt_id":"T","tags":"closed_model_non_gym","tags":"x"}')
+    with pytest.raises(ValueError, match="index:1: duplicate field"):
+        harvest_to_jsonl([run], tmp_path / "out", existing_index=index)
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_quarantine_redacted_prior_owner(tmp_path: Path, orphan: bool) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    for aid, parent in [("T_priv", None), ("mid_priv", "T_priv"), ("leaf", "mid_priv")]:
+        _make_attempt(run, attempt_id=aid, parent_attempt_id=parent)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid + "new")
+    config = HarvestConfig(min_replicates=1, extra_secrets=("priv",))
+    traces, _ = harvest_run(run, config)
+    safe = next(t.attempt_id for t in traces if t.attempt_id.startswith("T_"))
+    row = {"record_id": compute_record_id(safe, "old"), "receipt_id": "old"}
+    if not orphan:
+        row["attempt_id"] = safe
+    index = tmp_path / "index"
+    index.write_text(json.dumps({**row, "tags": ["closed_model_non_gym"]}))
+    report = harvest_to_jsonl([run], tmp_path / "out", config, existing_index=index)
+    assert report.records_written == 0
+    assert report.quarantined == 1 and report.quarantined_descendants == 2
+
+
+def test_quarantine_problem_conflicts_and_counter_redaction(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="parent_private", metadata={"tags": "closed_model_non_gym"})
+    index = tmp_path / "index"
+    rows = [
+        {
+            "record_id": compute_record_id(aid, problem),
+            "attempt_id": aid,
+            "problem_id": problem,
+            "parent_attempt_id": "parent_[REDACTED]",
+        }
+        for aid, problem in [
+            ("conflict", "p1"),
+            ("conflict", "p2"),
+            ("desc_private", "problem_private"),
+        ]
+    ]
+    index.write_text("\n".join(map(json.dumps, rows)))
+    summary = tmp_path / "report"
+    report = harvest_to_jsonl(
+        [run],
+        tmp_path / "out",
+        HarvestConfig(extra_secrets=("private",)),
+        existing_index=index,
+        report_json=summary,
+    )
+    assert report.unknown_parents == 0 and report.quarantined == 1
+    assert report.quarantined_descendants_by_problem == {"unknown": 1, "problem_[REDACTED]": 1}
+    assert "private" not in summary.read_text()
+
+
+def test_quarantine_index_recovery_limit_location(tmp_path: Path) -> None:
+    from swarmlab.rlvr.trace_harvester import QuarantineLimitError
+
+    index = tmp_path / "index.jsonl"
+    row = {
+        "attempt_id": "child",
+        "record_id": "b" * 64,
+        "lineage_attempt_ids": [f"p{i}" for i in range(1000)],
+    }
+    rows = [json.dumps(row)] + [
+        json.dumps({"record_id": "a" * 64, "receipt_id": f"r{i}", "tags": "closed_model_non_gym"})
+        for i in range(1001)
+    ]
+    index.write_text("\n".join(rows))
+    with pytest.raises(QuarantineLimitError) as error:
+        harvest_to_jsonl([], tmp_path / "out", existing_index=index)
+    assert (
+        str(error.value) == "index.jsonl:1002: quarantine owner recovery exceeds inspection limit"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "claude",
+        "missing",
+        "truncated",
+        "symlink",
+        "journal",
+        "trajectory",
+        "top",
+        "turn",
+        "duplicate",
+    ],
+)
+def test_quarantine_evidence_without_valid_trajectory(tmp_path: Path, case: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="parent")
+    _make_attempt(run, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(run, attempt_id="child", receipt_id="proof")
+    ledger = run / "ledger"
+    parent = ledger / "attempts/parent.json"
+    doc = json.loads(parent.read_text())
+    marker = {"attempt_id": "parent", "model": "claude-3"}
+    if case in ("missing", "claude"):
+        doc["metadata"] = {}
+        doc["model"] = "claude-3" if case == "claude" else None
+        _write_json(parent, doc)
+    elif case == "truncated":
+        parent.write_text("{")
+    elif case == "symlink":
+        parent.unlink()
+        parent.symlink_to(tmp_path / "missing")
+    elif case == "journal":
+        (run / "journals").mkdir()
+        (run / "journals/parent.jsonl").write_text("{")
+    elif case == "trajectory":
+        path = ledger / "trajectories/any.jsonl"
+        path.parent.mkdir()
+        path.write_text(json.dumps({**marker, "text": "x\u2028y\u0085z"}, ensure_ascii=False))
+    else:
+        path = ledger / "transcripts" / ("a" * 64 + ".json")
+        _write_json(
+            path,
+            marker
+            if case == "top"
+            else {
+                "attempt_id": "parent",
+                "transcript": {"turn_provenance": [{"provider_model": "claude"}]},
+            },
+        )
+        if case == "duplicate":
+            path.write_text('{"x":1,"x":2}')
+            with pytest.raises(ValueError, match="duplicate field"):
+                harvest_run(run, HarvestConfig(min_replicates=1))
+            return
+    traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert not traces and report.quarantined_descendants == 1
+
+
+@pytest.mark.parametrize("source", ["status", "receipt", "telemetry", "journal"])
+def test_quarantine_alias_only_in_evidence(tmp_path: Path, source: str) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    marker = {"attempt_id": "private", "model": "claude"}
+    if source == "status":
+        _write_json(run / "status.json", {"summary": {"legs": [marker]}})
+    elif source == "receipt":
+        _write_json(run / "ledger/receipts/r.json", marker)
+    elif source == "telemetry":
+        _create_telemetry_db(
+            run / "telemetry.sqlite",
+            run_id="run",
+            events=[(1, "metric.sample", {"payload": marker})],
+        )
+    else:
+        _write_json(run / "journals/j.jsonl", marker)
+    out = tmp_path / "out"
+    _write_json(
+        out, {"attempt_id": "[REDACTED]", "record_id": compute_record_id("[REDACTED]", None)}
+    )
+    harvest_to_jsonl([run], out, HarvestConfig(extra_secrets=("private",)), append_dedup=True)
+    assert not out.read_bytes()
+
+
+def test_quarantine_append_receipt_only_descendant(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _make_attempt(run, attempt_id="parent", model_name="claude")
+    _make_attempt(run, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(run, attempt_id="child", receipt_id="proof")
+    out = tmp_path / "out"
+    _write_json(out, {"receipt_id": "proof", "record_id": compute_record_id("child", "proof")})
+    harvest_to_jsonl([run], out, HarvestConfig(min_replicates=1), append_dedup=True)
+    assert not out.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {},
+        {"model": "claude-3"},
+        {"rights_class": "closed_frontier_quarantined"},
+        {"attempt_id": ""},
+        {"attempt_id": "other", "model": "claude-opus-5-6"},
+        {"attempt_id": "other"},
+    ],
+)
+def test_parent_file_identity_fails_closed(tmp_path: Path, doc: dict[str, object]) -> None:
+    _make_problem(tmp_path)
+    _write_json(tmp_path / "ledger/attempts/parent.json", doc)
+    _make_attempt(tmp_path, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(tmp_path, attempt_id="child", receipt_id="proof")
+    traces, report = harvest_run(tmp_path, HarvestConfig(min_replicates=1))
+    assert not traces and report.quarantined_descendants == 1
+
+
+def test_missing_receipt_id_blocks_prior_owner(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _make_problem(run)
+    _write_json(run / "ledger/receipts/proof.json", {})
+    out = tmp_path / "out"
+    _write_json(out, {"receipt_id": "proof", "record_id": compute_record_id("child", "proof")})
+    harvest_to_jsonl([run], out, HarvestConfig(), append_dedup=True)
+    assert not out.read_bytes()
+
+
+def test_uncertain_parent_and_child_share_redaction(tmp_path: Path) -> None:
+    _make_problem(tmp_path)
+    _make_attempt(tmp_path, attempt_id="sec_parent", model_name="")
+    _make_attempt(tmp_path, attempt_id="sec_child", parent_attempt_id="sec_parent")
+    _make_receipt(tmp_path, attempt_id="sec_child", receipt_id="proof")
+    traces, _ = harvest_run(
+        tmp_path, HarvestConfig(min_replicates=1, extra_secrets=("sec_parent", "sec_child"))
+    )
+    assert not traces
+
+
+def test_mismatched_receipt_blocks_family(tmp_path: Path) -> None:
+    _make_problem(tmp_path)
+    _make_attempt(tmp_path, attempt_id="parent")
+    _make_attempt(tmp_path, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(tmp_path, attempt_id="parent", receipt_id="other")
+    _make_receipt(tmp_path, attempt_id="child", receipt_id="childproof")
+    config = HarvestConfig(min_replicates=1)
+    assert len(harvest_run(tmp_path, config)[0]) == 2
+    receipt = tmp_path / "ledger/receipts/other.json"
+    receipt.rename(receipt.with_name("proof.json"))
+    assert not harvest_run(tmp_path, config)[0]

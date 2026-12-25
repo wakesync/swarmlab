@@ -46,7 +46,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -101,15 +101,18 @@ from swarmlab.cluster.witness_admission import (
 )
 from swarmlab.contracts import (
     Attempt,
+    CanonicalizationError,
     EvidenceLevel,
     LedgerStore,
     MetricDirection,
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
+    canonical_sha256,
     sha256_text,
 )
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
+from swarmlab.contracts.harness_policy import HarnessPolicy, load_harness_policy
 from swarmlab.contracts.ledger_db import (
     DEFAULT_LOCK_TIMEOUT_S,
     SNAPSHOT_LOCK_TIMEOUT_REASON,
@@ -121,6 +124,7 @@ from swarmlab.contracts.ledger_db import (
     transaction,
 )
 from swarmlab.contracts.ledger_import import ensure_ledger
+from swarmlab.contracts.models import normalize_host_name
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.map_elites import (
@@ -133,8 +137,12 @@ from swarmlab.core.map_elites import (
 )
 from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
+from swarmlab.harness.host_identity import is_same_host
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
+    MAX_TOOL_OUTPUT_BYTES,
+    MAX_TURN0_MAX_CHARS,
+    MIN_TURN0_MAX_CHARS,
     NICHE_ELIGIBLE_STATUSES,
     AgentLimits,
     BoardKindFilter,
@@ -166,6 +174,7 @@ from swarmlab.harness.live_agent import (
     is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
+    validate_escalation_rights_lane,
     validate_worker_token,
     verify_ledger_attempt,
     witness_rpc,
@@ -643,6 +652,7 @@ class NodePool:
         client_factory: Callable[[str], RemoteWorkerClient] | None = None,
         witness_host: str | None = None,
         witness_hosts: tuple[str, ...] = (),
+        allow_same_host_witness: bool = False,
     ) -> None:
         if not urls:
             raise ValueError("at least one worker URL is required")
@@ -663,6 +673,11 @@ class NodePool:
         self.external_witness_admission = False
         self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
         self.witness_host = ",".join(self.witness_hosts) or None
+        self.allow_same_host_witness = allow_same_host_witness
+        # First Witness key seen per daemon process. A restart gets a new daemon_id.
+        self._witness_pubkeys: dict[str, str] = {}
+        if self.witness_hosts and self.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
         self._cond = threading.Condition(self._lock)
 
     @property
@@ -707,6 +722,20 @@ class NodePool:
                         raise
         return pending
 
+    def pin_witness_pubkey(self, daemon_id: str, pubkey_hex: str | None) -> bool:
+        """Pin the first key seen for ``daemon_id``. False once it changes or disappears."""
+        with self._lock:
+            pinned = self._witness_pubkeys.get(daemon_id)
+            if pinned is None:
+                if pubkey_hex is not None:
+                    self._witness_pubkeys[daemon_id] = pubkey_hex
+                return True
+            return pubkey_hex == pinned
+
+    def pinned_witness_pubkey(self, daemon_id: str | None) -> str | None:
+        with self._lock:
+            return None if daemon_id is None else self._witness_pubkeys.get(daemon_id)
+
     def _probe(self, node: NodeState) -> None:
         health = None
         error = "health probe failed"
@@ -717,6 +746,12 @@ class NodePool:
             error = str(exc)
         finally:
             with self._lock:
+                if health is not None and not self.pin_witness_pubkey(
+                    health.daemon_id, health.witness_pubkey_hex
+                ):
+                    # Keep the last trusted health and stay out of rotation.
+                    health = None
+                    error = "witness public key changed for the same daemon_id"
                 if health is not None:
                     node.health = health
                 node.healthy = health is not None and health.ok
@@ -847,6 +882,7 @@ class NodePool:
     def _jailed_pair_locked(self) -> bool:
         # Dedicated lanes are reserved lazily. Check capability, not current capacity,
         # before paying for research; a busy lane can still serve the eventual replay.
+        # Jailed/promotable pairs always require host-level separation (P2-4).
         nodes = [n for n in self._nodes if n.healthy and n.alias_of is None]
         return any(
             w.health is not None
@@ -855,7 +891,12 @@ class NodePool:
                 self.witness_host is None
                 or (w.node_name or "").strip().lower() in self.witness_hosts
             )
-            and any(n.daemon_id != w.daemon_id and self._work_host(n) for n in nodes)
+            and any(
+                n.daemon_id != w.daemon_id
+                and self._work_host(n)
+                and not is_same_host(n.node_name, w.node_name)
+                for n in nodes
+            )
             for w in nodes
         )
 
@@ -864,6 +905,7 @@ class NodePool:
         *,
         timeout_s: float,
         allow_same_node_witness: bool,
+        allow_same_host_witness: bool | None = None,
         require_jailed: bool = False,
         stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
@@ -872,6 +914,7 @@ class NodePool:
             return self.acquire_pair(
                 timeout_s=timeout_s,
                 allow_same_node_witness=allow_same_node_witness,
+                allow_same_host_witness=allow_same_host_witness,
                 require_jailed=require_jailed,
                 stopped=stopped,
             )
@@ -893,6 +936,7 @@ class NodePool:
                 and n.url != work.url
                 and n.daemon_id is not None
                 and n.daemon_id != work.daemon_id
+                and not is_same_host(n.node_name, work.node_name)
                 and n.healthy
                 and n.health is not None
                 and n.health.jailed_verify is True
@@ -1011,6 +1055,7 @@ class NodePool:
         *,
         timeout_s: float,
         allow_same_node_witness: bool = False,
+        allow_same_host_witness: bool | None = None,
         require_jailed: bool = False,
         stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
@@ -1021,7 +1066,11 @@ class NodePool:
                 (n for n in self._nodes if self._work_ready(n)), key=lambda n: (n.load(), n.url)
             )
             for work in available:
-                witnesses = self._witness_candidates_locked(work, require_jailed)
+                witnesses = self._witness_candidates_locked(
+                    work,
+                    require_jailed,
+                    allow_same_host_witness=allow_same_host_witness,
+                )
                 if witnesses:
                     return work, min(witnesses, key=self._witness_rank)
             if (
@@ -1039,7 +1088,11 @@ class NodePool:
         return nodes[0], nodes[1] if len(nodes) == 2 else None
 
     def _witness_candidates_locked(
-        self, work: NodeState, require_jailed: bool = False
+        self,
+        work: NodeState,
+        require_jailed: bool = False,
+        *,
+        allow_same_host_witness: bool | None = None,
     ) -> list[NodeState]:
         work_daemon = work.daemon_id
         if work_daemon is None:
@@ -1059,9 +1112,25 @@ class NodePool:
             if not self._work_host(work):
                 return []
             ready = set(self.witness_hosts) - self._busy_hosts_locked()
-            return [n for n in candidates if (n.node_name or "").strip().lower() in ready]
-        distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
-        return distinct_hosts or candidates
+            return [
+                n
+                for n in candidates
+                if (n.node_name or "").strip().lower() in ready
+                and not is_same_host(n.node_name, work.node_name)
+            ]
+        distinct_hosts = [n for n in candidates if not is_same_host(n.node_name, work.node_name)]
+        if distinct_hosts:
+            return distinct_hosts
+        # P2-4: never silently fall back to another daemon on the same machine.
+        # Fail closed for promotable/jailed runs or unless explicitly opted in.
+        same_host_ok = (
+            self.allow_same_host_witness
+            if allow_same_host_witness is None
+            else allow_same_host_witness
+        )
+        if require_jailed or not same_host_ok:
+            return []
+        return candidates
 
     @staticmethod
     def _witness_rank(node: NodeState) -> tuple[float, tuple[float, int], str]:
@@ -1073,20 +1142,26 @@ class NodePool:
         *,
         timeout_s: float = 30.0,
         require_jailed: bool = False,
+        allow_same_host_witness: bool | None = None,
         stopped: Callable[[], bool] = lambda: False,
         excluded: frozenset[str] = frozenset(),
     ) -> NodeState | None:
         """Reserve capacity on a healthy daemon independent of ``work``.
 
-        The Witness must report a different ``daemon_id`` than the work node,
-        and a different host name whenever any such host is available. Returns
+        The Witness must report a different ``daemon_id`` AND a different host
+        name than the work node (unless ``allow_same_host_witness=True`` on a
+        non-jailed/non-promotable run with no dedicated witness host). Returns
         None (fail closed) when no independent daemon has capacity in time.
         """
 
         def choose() -> tuple[NodeState, ...]:
             candidates = [
                 n
-                for n in self._witness_candidates_locked(work, require_jailed)
+                for n in self._witness_candidates_locked(
+                    work,
+                    require_jailed,
+                    allow_same_host_witness=allow_same_host_witness,
+                )
                 if n.url not in excluded
             ]
             return (min(candidates, key=self._witness_rank),) if candidates else ()
@@ -1174,7 +1249,13 @@ class FleetConfig:
     worker_token: str | None = field(default=None, repr=False)
     worker_timeout_s: float = 30.0
     allow_same_node_witness: bool = False
+    allow_same_host_witness: bool = False
     witness_host: str | None = None
+    trusted_witness_pubkeys: tuple[str, ...] | Mapping[str, str] | None = None
+    # Always on with pinned keys or a verified_oracle floor.
+    require_signed_witness: bool = False
+    # Development only: accept signatures from keys nobody pinned.
+    allow_unpinned_witness_pubkeys: bool = False
     evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR
     journal_dir: Path | None = None
     require_worker_token: bool = True
@@ -1218,8 +1299,12 @@ class FleetConfig:
     niche_max_niches: int = 32
     niche_exploration_c: float = 1.414
     niche_archive_path: Path | None = None
+    harness_policy: HarnessPolicy | None = None
+    escalation_llm_factory: LLMFactory | None = None
 
     def __post_init__(self) -> None:
+        if self.gateway is not None and self.escalation_llm_factory is not None:
+            raise ValueError("escalation_llm_factory cannot be combined with gateway mode")
         if self.niche_axis not in _NICHE_AXIS_CHOICES:
             raise ValueError(
                 f"niche_axis must be one of {_NICHE_AXIS_CHOICES}, got {self.niche_axis!r}"
@@ -1273,8 +1358,33 @@ class FleetConfig:
             )
         if self.witness_hosts and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self.witness_hosts and self.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
+        if self.allow_same_host_witness and self.evidence_floor >= EvidenceLevel.VERIFIED_ORACLE:
+            raise ValueError(
+                "allow_same_host_witness cannot be combined with verified_oracle evidence_floor"
+            )
         if self.witness_screen is not None and self.allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if self.witness_screen is not None and self.allow_same_host_witness:
+            raise ValueError("witness_screen conflicts with allow_same_host_witness")
+        if self.trusted_witness_pubkeys is not None:
+            keys = (
+                list(self.trusted_witness_pubkeys.values())
+                if isinstance(self.trusted_witness_pubkeys, Mapping)
+                else list(self.trusted_witness_pubkeys)
+            )
+            if not keys or any(
+                not re.fullmatch(r"^[0-9a-f]{64}$", k.strip().lower()) for k in keys
+            ):
+                raise ValueError(
+                    "trusted_witness_pubkeys must contain non-empty 64-hex Ed25519 public keys"
+                )
+        if (
+            self.trusted_witness_pubkeys is not None
+            or self.evidence_floor >= EvidenceLevel.VERIFIED_ORACLE
+        ):
+            object.__setattr__(self, "require_signed_witness", True)
         if self.referee_hook is not None and self.referee_hook_factory is not None:
             raise ValueError("referee_hook and referee_hook_factory are mutually exclusive")
         if self.witness_screen is not None:
@@ -1535,6 +1645,12 @@ class FleetRunner:
         *,
         pool: NodePool | None = None,
     ) -> None:
+        if (
+            config.require_signed_witness
+            and config.trusted_witness_pubkeys is None
+            and not config.allow_unpinned_witness_pubkeys
+        ):
+            raise ValueError("require_signed_witness needs pinned trusted_witness_pubkeys")
         for task in config.tasks:
             task.preflight()
         self._config = config
@@ -1543,9 +1659,12 @@ class FleetRunner:
             token=config.worker_token,
             timeout_s=config.worker_timeout_s,
             witness_hosts=config.witness_hosts,
+            allow_same_host_witness=config.allow_same_host_witness,
         )
         if self._pool.witness_host is not None and config.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self._pool.witness_host is not None and config.allow_same_host_witness:
+            raise ValueError("witness_host conflicts with allow_same_host_witness")
         if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
         self._budget = BudgetMeter(config.max_budget_usd)
@@ -1721,6 +1840,9 @@ class FleetRunner:
                     entry.attempt_id,
                     config.evidence_floor,
                     config.min_witness_replicates,
+                    trusted_witness_pubkeys=config.trusted_witness_pubkeys,
+                    require_signed=config.require_signed_witness,
+                    allow_unpinned_pubkeys=config.allow_unpinned_witness_pubkeys,
                     timeout=STARTUP_LOCK_TIMEOUT_S,
                 )
                 if verified is None:
@@ -1850,6 +1972,9 @@ class FleetRunner:
                 self._config.evidence_floor,
                 self._policy,
                 baseline_metric=self._config.limits.baseline_metric,
+                trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
+                require_signed=self._config.require_signed_witness,
+                allow_unpinned_pubkeys=self._config.allow_unpinned_witness_pubkeys,
                 timeout=timeout,
             )
             best = None
@@ -2140,6 +2265,7 @@ class FleetRunner:
             return
         status = self.status()
         status["best_scope"] = self._best_scope()
+        status["problem_digest"] = self._problem_digest()
         # Siblings share ``path``, so each generation also keeps its own snapshot.
         own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
         try:
@@ -2151,6 +2277,21 @@ class FleetRunner:
                 self._replace_status(path, status)
         except LedgerUnavailableError as exc:
             logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+
+    def _problem_digest(self) -> str | None:
+        """SHA-256 hex digest of the active problem spec(s), or None if unavailable."""
+        tasks = self._config.tasks
+        if not tasks:
+            return None
+        try:
+            payload: object = (
+                tasks[0].problem.model_dump(mode="json")
+                if len(tasks) == 1
+                else [task.problem.model_dump(mode="json") for task in tasks]
+            )
+            return canonical_sha256(payload)
+        except (AttributeError, CanonicalizationError, TypeError, ValueError):
+            return None
 
     def _best_scope(self) -> str:
         """Bests compare only under one ledger, policy and baseline. Run ids differ per process."""
@@ -2269,6 +2410,7 @@ class FleetRunner:
             pair = self._pool.acquire_research(
                 timeout_s=self._config.acquire_timeout_s,
                 allow_same_node_witness=self._config.allow_same_node_witness,
+                allow_same_host_witness=self._config.allow_same_host_witness,
                 require_jailed=strict,
             )
         except BaseException:
@@ -2440,6 +2582,7 @@ class FleetRunner:
 
             def reserve_client(end: float) -> RemoteWorkerClient:
                 nonlocal witness
+                fresh: WorkerHealth | None = None
                 lane_start = time.monotonic()
                 if witness is None and self._pool.witness_host is not None:
                     try:
@@ -2488,6 +2631,7 @@ class FleetRunner:
                         return cancelled() or (bool(rejected) and time.monotonic() >= deadline)
 
                     while witness is not None and not cancelled():
+                        fresh = None
                         try:
                             health = witness_rpc(interrupted, witness.client.health)
                         except WorkerProtocolError:
@@ -2509,7 +2653,11 @@ class FleetRunner:
                             and health.daemon_id != node.daemon_id
                             and health.node.strip().lower() == witness.reserved_host
                             and (not hosts or witness.reserved_host in hosts)
+                            and self._pool.pin_witness_pubkey(
+                                health.daemon_id, health.witness_pubkey_hex
+                            )
                         ):
+                            fresh = health
                             break
                         remaining = deadline - time.monotonic()
                         if len(hosts) < 2 and (not health or not health.ok) and remaining > 0:
@@ -2544,6 +2692,12 @@ class FleetRunner:
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon
+                    # Never the mutable pool snapshot: a probe may replace it meanwhile.
+                    reservation.pubkey_hex = (
+                        fresh.witness_pubkey_hex
+                        if fresh is not None
+                        else self._pool.pinned_witness_pubkey(witness.reserved_daemon)
+                    )
                 raw_client = witness.client if witness is not None else node.client
                 if self._witness_admission is not None:
                     target = witness if witness is not None else node
@@ -2662,6 +2816,15 @@ class FleetRunner:
                         self._commit_niche_reservation(niche_reservation)
 
                 journal_dir = self._config.journal_dir
+                escalation_llm = (
+                    self._config.escalation_llm_factory(index)
+                    if (
+                        self._config.escalation_llm_factory is not None
+                        and self._config.harness_policy is not None
+                        and self._config.harness_policy.escalate_model_on_stall
+                    )
+                    else None
+                )
                 agent = LiveMicroVMAgent(
                     problem=problem,
                     llm=llm,
@@ -2681,6 +2844,10 @@ class FleetRunner:
                     tool_mode=self._config.tool_mode,
                     on_event=on_event,
                     allow_same_node_witness=self._config.allow_same_node_witness,
+                    allow_same_host_witness=self._config.allow_same_host_witness,
+                    trusted_witness_pubkeys=self._config.trusted_witness_pubkeys,
+                    require_signed_witness=self._config.require_signed_witness,
+                    allow_unpinned_pubkeys=self._config.allow_unpinned_witness_pubkeys,
                     journal_path=(
                         journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
                     ),
@@ -2700,6 +2867,8 @@ class FleetRunner:
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
                     niche_update=self._niche_update if self._config.niche_archive else None,
                     futility_stop=self._config.witness_futility_stop,
+                    harness_policy=self._config.harness_policy,
+                    escalation_llm=escalation_llm,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -3597,6 +3766,9 @@ class FleetRunner:
                     candidate_entry.attempt_id,
                     cfg.evidence_floor,
                     cfg.min_witness_replicates,
+                    trusted_witness_pubkeys=cfg.trusted_witness_pubkeys,
+                    require_signed=cfg.require_signed_witness,
+                    allow_unpinned_pubkeys=cfg.allow_unpinned_witness_pubkeys,
                 )
                 if verified is None:
                     unusable.add(candidate_entry.attempt_id)
@@ -4148,7 +4320,37 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Model id that is an explicitly free route (repeat). ':free' ids are free too.",
     )
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--harness-policy",
+        type=Path,
+        default=None,
+        help="HarnessPolicy JSON. Supplies prompt guidance, Turn-0 brief settings, feedback style, "
+        "post-pass refinement, stall/temperature retry controls, model escalation triggers, "
+        "reasoning effort and temperature, plus defaults for --max-turns, --max-tokens, "
+        "--tool-output-bytes, --turn0-brief and --turn0-max-chars. Explicit flags win.",
+    )
+    parser.add_argument(
+        "--escalation-model",
+        default=None,
+        help="Optional model id for HarnessPolicy.escalate_model_on_stall. Requires --price or "
+        "--free-model unless ending in :free, and must stay in the same data-rights lane as --model.",
+    )
+    parser.add_argument(
+        "--turn0-brief",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Turn-0 brief injection. Overrides --harness-policy when set.",
+    )
+    parser.add_argument(
+        "--turn0-max-chars",
+        type=int,
+        default=None,
+        help=(
+            f"Maximum characters for the Turn-0 brief ({MIN_TURN0_MAX_CHARS}..{MAX_TURN0_MAX_CHARS}). "
+            "Overrides --harness-policy when set."
+        ),
+    )
+    parser.add_argument("--max-tokens", type=int, default=None, help="Default: 4096.")
     parser.add_argument(
         "--max-tokens-field",
         choices=MAX_TOKENS_FIELD_CHOICES,
@@ -4167,7 +4369,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--daemon", action="store_true", help="Run continuously until stopped.")
     parser.add_argument("--max-budget-usd", type=float, required=True)
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
-    parser.add_argument("--max-turns", type=int, default=24)
+    parser.add_argument("--max-turns", type=int, default=None, help="Default: 24.")
     parser.add_argument("--harness-profile", choices=("v1", "v2"), default="v1")
     parser.add_argument(
         "--baseline-metric",
@@ -4272,7 +4474,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=80,
         help="Minimum Gate 2 confidence (0..100) required to stop an episode (default: 80).",
     )
-    parser.add_argument("--tool-output-bytes", type=int, default=8000, help="v2 per-call cap")
+    parser.add_argument(
+        "--tool-output-bytes", type=int, default=None, help="v2 per-call cap (default: 8000)"
+    )
     parser.add_argument("--bench-timeout-s", type=int, default=900)
     parser.add_argument("--exec-timeout-s", type=int, default=120)
     parser.add_argument("--vcpus", type=int, default=2)
@@ -4289,9 +4493,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Single-node debugging only: receipts are capped at LIMITED, never accepted.",
     )
     parser.add_argument(
+        "--allow-same-host-witness",
+        action="store_true",
+        help="Single-host multi-daemon debugging only: caps receipts to non-promotable LIMITED "
+        "and records same_host_witness_fallback=true.",
+    )
+    parser.add_argument(
         "--witness-host",
         action="append",
         help="Reserve self-reported hostnames for replay (repeatable or comma-separated).",
+    )
+    parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        help="Pin a trusted Witness Ed25519 public key (64-hex or HOST=64HEX; repeatable).",
+    )
+    parser.add_argument(
+        "--allow-unpinned-witness",
+        action="store_true",
+        help="Development only: allow --evidence-floor verified_oracle without --witness-pubkey. "
+        "Anyone who can write the ledger can then forge a signed receipt.",
     )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
@@ -4543,6 +4765,36 @@ def _load_profile_summary(args: argparse.Namespace) -> str:
         raise ValueError(f"--profile-summary-file must be valid UTF-8: {summary_file}") from exc
 
 
+def _parse_trusted_witness_pubkeys(
+    entries: Sequence[str],
+) -> dict[str, str] | tuple[str, ...] | None:
+    if not entries:
+        return None
+    mapped: dict[str, str] = {}
+    plain: list[str] = []
+    for raw in entries:
+        item = raw.strip()
+        if not item:
+            raise ValueError("empty --witness-pubkey entry")
+        if "=" in item:
+            host, key = item.split("=", 1)
+            host_norm = normalize_host_name(host)
+            key_norm = key.strip().lower()
+            if not host_norm or not re.fullmatch(r"^[0-9a-f]{64}$", key_norm):
+                raise ValueError(f"invalid --witness-pubkey entry {raw!r}; expected HOST=64HEX")
+            if host_norm in mapped:
+                raise ValueError(f"duplicate --witness-pubkey host {host_norm!r}")
+            mapped[host_norm] = key_norm
+        else:
+            key_norm = item.lower()
+            if not re.fullmatch(r"^[0-9a-f]{64}$", key_norm):
+                raise ValueError(f"invalid --witness-pubkey {raw!r}; expected 64-hex Ed25519 key")
+            plain.append(key_norm)
+    if mapped and plain:
+        raise ValueError("cannot mix bare 64-hex and HOST=64HEX entries in --witness-pubkey")
+    return mapped if mapped else tuple(dict.fromkeys(plain))
+
+
 def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy | None:
     raw_cmd = cast(str | None, getattr(args, "witness_screen_cmd", None))
     timeout_s = int(getattr(args, "witness_screen_timeout_s", 300))
@@ -4682,7 +4934,13 @@ def _referee_hook_factory_from_args(
     )
 
 
+def _flag_or(value: int | None, default: int) -> int:
+    return default if value is None else int(value)
+
+
 def config_from_args(args: argparse.Namespace) -> FleetConfig:
+    policy_path = cast(Path | None, getattr(args, "harness_policy", None))
+    policy = load_harness_policy(policy_path) if policy_path is not None else None
     models = cast(list[str], args.model)
     prices = parse_price_table(cast(list[str], args.price))
     free = set(cast(list[str], args.free_model))
@@ -4703,7 +4961,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         tasks.append(FleetTask(problem=problem, source=source, gate=task_gate))
     llm_url = str(args.llm_url)
     api_key_env = str(args.api_key_env) if args.api_key_env else None
-    max_tokens = int(args.max_tokens)
+    max_tokens = _flag_or(args.max_tokens, policy.max_tokens if policy else 4096)
     max_tokens_field = cast(
         Literal["auto", "max_tokens", "max_completion_tokens"],
         getattr(args, "max_tokens_field", "auto") or "auto",
@@ -4721,7 +4979,54 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             is_free_route=model in free,
             max_tokens=max_tokens,
             max_tokens_field=max_tokens_field,
+            temperature=policy.temperature if policy else None,
         )
+
+    raw_escalation_model = cast(str | None, getattr(args, "escalation_model", None))
+    escalation_llm_factory: LLMFactory | None = None
+    if raw_escalation_model is not None:
+        esc_model = raw_escalation_model.strip()
+        if not esc_model:
+            raise ValueError("--escalation-model must not be empty")
+        if esc_model not in prices and esc_model not in free and not esc_model.endswith(":free"):
+            raise ValueError(f"no verified --price ceiling for paid escalation model {esc_model!r}")
+        for primary_model in models:
+            validate_escalation_rights_lane(primary_model, esc_model)
+
+        def _escalation_llm_factory(index: int) -> ChatClient:
+            _ = index
+            return OpenAICompatibleLLMClient(
+                llm_url,
+                esc_model,
+                api_key_env=api_key_env,
+                pricing=prices.get(esc_model),
+                is_free_route=esc_model in free,
+                max_tokens=max_tokens,
+                max_tokens_field=max_tokens_field,
+                temperature=policy.temperature if policy else None,
+            )
+
+        escalation_llm_factory = _escalation_llm_factory
+
+    raw_turn0_brief = cast(bool | None, getattr(args, "turn0_brief", None))
+    raw_turn0_max_chars = cast(int | None, getattr(args, "turn0_max_chars", None))
+    if raw_turn0_max_chars is not None and (
+        type(raw_turn0_max_chars) is not int
+        or not MIN_TURN0_MAX_CHARS <= raw_turn0_max_chars <= MAX_TURN0_MAX_CHARS
+    ):
+        raise ValueError(
+            f"--turn0-max-chars must be an integer in {MIN_TURN0_MAX_CHARS}..{MAX_TURN0_MAX_CHARS}"
+        )
+    turn0_brief_enabled = (
+        raw_turn0_brief
+        if raw_turn0_brief is not None
+        else (policy.turn0_brief_enabled if policy is not None else None)
+    )
+    turn0_max_chars = (
+        raw_turn0_max_chars
+        if raw_turn0_max_chars is not None
+        else (policy.turn0_max_chars if policy is not None else None)
+    )
 
     token_env = str(args.worker_token_env)
     board, share_summary = _board_from_args(args)
@@ -4755,6 +5060,19 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         max_tokens=max_tokens,
         max_tokens_field=max_tokens_field,
     )
+    trusted_pubkeys = _parse_trusted_witness_pubkeys(
+        cast(Sequence[str], getattr(args, "witness_pubkey", ()))
+    )
+    allow_unpinned = bool(getattr(args, "allow_unpinned_witness", False))
+    if (
+        extra.get("evidence_floor", DEFAULT_EVIDENCE_FLOOR) >= EvidenceLevel.VERIFIED_ORACLE
+        and trusted_pubkeys is None
+        and not allow_unpinned
+    ):
+        raise ValueError(
+            "--evidence-floor verified_oracle requires --witness-pubkey "
+            "(or --allow-unpinned-witness for development)"
+        )
     return FleetConfig(
         tasks=tuple(tasks),
         worker_urls=tuple(cast(list[str], args.worker)),
@@ -4766,22 +5084,30 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         daemon=bool(args.daemon),
         max_budget_usd=float(args.max_budget_usd),
         limits=AgentLimits(
-            max_turns=int(args.max_turns),
+            max_turns=_flag_or(args.max_turns, policy.max_turns if policy else 24),
             harness_profile=args.harness_profile,
             baseline_metric=args.baseline_metric,
             noise_floor_pct=args.noise_floor_pct,
             profile_summary=profile_summary,
-            tool_output_bytes=args.tool_output_bytes,
+            tool_output_bytes=_flag_or(
+                args.tool_output_bytes,
+                min(policy.tool_output_bytes, MAX_TOOL_OUTPUT_BYTES) if policy else 8000,
+            ),
             exec_timeout_s=int(args.exec_timeout_s),
             bench_timeout_s=args.bench_timeout_s,
             per_run_budget_usd=float(args.per_run_budget_usd),
+            turn0_brief_enabled=turn0_brief_enabled,
+            turn0_max_chars=turn0_max_chars,
         ),
         shape=VMShape(
             vcpus=int(args.vcpus), mem_mib=int(args.mem_mib), work_mib=int(args.work_mib)
         ),
         worker_token=os.environ.get(token_env) or None,
         allow_same_node_witness=bool(args.allow_same_node_witness),
+        allow_same_host_witness=bool(getattr(args, "allow_same_host_witness", False)),
         witness_host=",".join(args.witness_host) if args.witness_host else None,
+        trusted_witness_pubkeys=trusted_pubkeys,
+        allow_unpinned_witness_pubkeys=allow_unpinned,
         async_witness=args.async_witness,
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,
@@ -4807,6 +5133,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         niche_max_niches=int(getattr(args, "niche_max_niches", 32)),
         niche_exploration_c=float(getattr(args, "niche_exploration_c", 1.414)),
         niche_archive_path=getattr(args, "niche_archive_path", None),
+        harness_policy=policy,
+        escalation_llm_factory=escalation_llm_factory,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,

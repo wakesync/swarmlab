@@ -5,10 +5,14 @@ import json
 import math
 import re
 from collections import Counter
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
+from swarmlab.contracts.ledger import receipt_id_matches_content
+from swarmlab.contracts.models import SandboxKind, Verdict, VerificationReceipt
+from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.harness._secret_guard import detect_in_object
 
 Row = dict[str, Any]
@@ -18,47 +22,6 @@ class DataRightsLane(StrEnum):
     GREEN = "green"
     AMBER = "amber"
     RED = "red"
-
-
-_CLOSED = re.compile(
-    r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|(?<!olm)o[1-9]|"
-    r"openai|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
-    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock|"
-    r"(?<![a-z0-9])(?:max|plus|turbo|closed|proprietary|enterprise|commercial|api|ultra)(?![a-z0-9])",
-    re.I,
-)
-_OPEN = re.compile(
-    r"gpt-oss-\d+b|qwen|qwen(?:2\.5|3|3\.5|3\.6|4)"
-    r"(?:-(?:coder|math|vl|instruct|thinking|a\d+b|\d+(?:\.\d+)?b|fp8|awq|abliterated|preview))*|"
-    r"deepseek-(?:r1|v[34](?:\.\d+)?|coder)(?:-(?:flash|lite|distill|zero|instruct|abliterated|\d+b))*|"
-    r"llama-(?:3(?:\.\d)?|4)(?:-(?:maverick|scout|instruct|chat|\d+b))*|"
-    r"glm-[45](?:\.\d+)?(?:-(?:air|flash|abliterated|\d+b))*|"
-    r"kimi-k[23](?:\.\d+)?(?:-(?:instruct|thinking|abliterated))?|"
-    r"gemma-[23](?:-\d+b(?:-it)?)?|phi-[34](?:-(?:mini|medium|small|reasoning))?|"
-    r"olmo-[23](?:-\d+b)?|starcoder2-\d+b|devstral(?:-\d+b)?|mixtral-8x(?:7|22)b|"
-    r"mistral-7b(?:-instruct)?(?:-v0\.[123])?",
-    re.ASCII,
-)
-_PREFIX = re.compile(r"^(?:together|fireworks|vllm|sglang|ollama|local)/")
-_ORG = re.compile(
-    r"^(?:(?:qwen|meta-llama|deepseek-ai|zai-org|moonshotai|mistralai|allenai|bigcode|microsoft)/"
-    r"|openai/(?=gpt-oss-)|google/(?=gemma-))"
-)
-
-
-def _normalize(value: object) -> str:
-    return _ORG.sub("", _PREFIX.sub("", str(value).strip().lower()))
-
-
-def _open_identity(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    model = _normalize(value)
-    if _CLOSED.search(model):
-        return None
-    # Deployment tags are not checkpoint names.
-    model = re.sub(r"[:@][a-z0-9._-]+$", "", model)
-    return model if _OPEN.fullmatch(model) else None
 
 
 def _concrete(x: object) -> bool:
@@ -132,12 +95,12 @@ def classify_data_rights(row: Row) -> DataRightsLane:
     for part in parts:
         messages = part.get("messages")
         if isinstance(messages, list) and any(
-            isinstance(msg, dict) and _CLOSED.search(_normalize(cast(Row, msg).get("model", "")))
+            isinstance(msg, dict) and is_closed_model(cast(Row, msg).get("model", ""))
             for msg in cast(list[object], messages)
         ):
             return DataRightsLane.RED
         if part.get("rights_class") == "closed_frontier_quarantined" or any(
-            _CLOSED.search(_normalize(part.get(k, "")))
+            is_closed_model(part.get(k, ""))
             for k in (
                 "served_model",
                 "provider_model",
@@ -156,8 +119,8 @@ def classify_data_rights(row: Row) -> DataRightsLane:
     if (
         data.get("rights_class") == "open_weight_oss"
         and data.get("provider_model_verified") is True
-        and (served := _open_identity(data.get("served_model"))) is not None
-        and served == _open_identity(data.get("provider_model"))
+        and (served := open_identity(data.get("served_model"))) is not None
+        and served == open_identity(data.get("provider_model"))
     ):
         return DataRightsLane.GREEN
     return DataRightsLane.AMBER
@@ -306,6 +269,154 @@ def enrich_provenance_from_router_events(
     and rights.
     """
     return _enrich(rows, _index_events(router_events_or_attestations), _request_claims(rows))[0]
+
+
+_WitnessKey = tuple[str, str, str]
+
+
+def witness_binding(row: Row) -> _WitnessKey:
+    """Bind exact patch bytes, assignment and attempt, never a claimed digest."""
+    data = _fields(row)
+    problem = canonical_problem_id(row)
+    # Leakage checks fold case; receipt identities must not. Preserve exact bare
+    # fleet IDs, and require the literal scoped ID for pack assignments.
+    if problem and ":" not in problem:
+        problem = data.get("problem_id", data.get("task_id"))
+    if problem and any(
+        data.get(k) not in (None, problem, problem.partition(":")[2] if ":" in problem else problem)
+        for k in ("problem_id", "task_id")
+    ):
+        raise ValueError("inexact Witness problem")
+    attempt = data.get("attempt_id", data.get("episode_id"))
+    diff = data.get("diff", data.get("patch", data.get("patch_diff")))
+    if (
+        not problem
+        or not isinstance(attempt, str)
+        or not attempt.strip()
+        or data.get("episode_id", attempt) != attempt
+        or not isinstance(diff, str)
+        or not diff.strip()
+        or any(data.get(k, diff) != diff for k in ("patch", "patch_diff"))
+    ):
+        raise ValueError("missing or conflicting Witness binding")
+    digest = _hash(diff)
+    if data.get("patch_sha256", digest) != digest:
+        raise ValueError("incorrect patch digest")
+    return problem, attempt, digest
+
+
+def witness_messages_sha256(row: Row) -> str | None:
+    """Both receipt digest names cover ordered, canonical assistant message objects."""
+    data = _fields(row)
+    if "messages" not in data:
+        return None
+    turns = _assistants({"messages": data["messages"]})
+    if not turns:
+        raise ValueError("missing assistant answer")
+    return _hash(_json(turns))
+
+
+def _answer_matches_patch(row: Row, digest: str) -> bool:
+    # A message digest alone cannot establish that the answer was replayed.
+    turns = _assistants({"messages": _fields(row)["messages"]})
+    answer = turns[-1].get("content")
+    if not isinstance(answer, str):
+        return False
+    if _hash(answer) == digest:
+        return True
+    header, _, body = answer.partition("\n")
+    return (
+        header in ("```", "```diff", "```patch")
+        and body.rstrip("\n").endswith("\n```")
+        and _hash(body.rstrip("\n")[:-3]) == digest
+    )
+
+
+_WitnessIndex = dict[_WitnessKey, list[VerificationReceipt]]
+
+
+def _witness_index(receipts: Path | Sequence[Row | VerificationReceipt]) -> _WitnessIndex:
+    records: Sequence[Row | VerificationReceipt]
+    if isinstance(receipts, Path):
+        if _safe(receipts).is_dir():
+            records = [
+                json.loads(_safe(p).read_text(), object_pairs_hook=_unique)
+                for p in sorted(_safe(receipts / "receipts").glob("*.json"))
+            ]
+        else:
+            records = read_rows(receipts)
+    else:
+        records = receipts
+    index: _WitnessIndex = {}
+    for record in records:
+        raw = record.model_dump() if isinstance(record, VerificationReceipt) else record
+        r = VerificationReceipt.model_validate(raw)
+        if type(raw.get("security_acceptance")) is not bool or not receipt_id_matches_content(r):
+            raise ValueError("invalid Witness receipt ID")
+        if r.patch_sha256:
+            index.setdefault((r.problem_id, r.attempt_id, r.patch_sha256), []).append(r)
+    return index
+
+
+def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
+    clean = dict(row)
+    if "metadata" in clean:
+        clean["metadata"] = dict(_metadata(row))
+    for fields in (clean, _metadata(clean)):
+        for key in (
+            "witness_verified",
+            "witness_receipt_id",
+            "witness_patch_sha256",
+            "witness_rejection_reason",
+        ):
+            fields.pop(key, None)
+    clean["witness_verified"] = False
+    try:
+        binding = witness_binding(clean)
+    except ValueError:
+        return clean
+    records = index.get(binding, [])
+    verdicts = {r.verdict for r in records}
+    if Verdict.PASS in verdicts and len(verdicts) > 1:
+        clean["witness_rejection_reason"] = "conflicting PASS and non-PASS receipts"
+        return clean
+    try:
+        digest = witness_messages_sha256(clean)
+    except ValueError:
+        return clean
+    if any(value != digest for r in records for value in r.metadata.values()):
+        return clean
+    for r in records:
+        isolated = r.sandbox_kind is SandboxKind.BWRAP or (
+            r.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER and r.security_acceptance
+        )
+        if not isolated or r.allow_unsandboxed_reason is not None or r.verdict is not Verdict.PASS:
+            continue
+        if digest and not _answer_matches_patch(clean, binding[2]):
+            continue
+        clean.update(
+            witness_verified=True, witness_receipt_id=r.receipt_id, witness_patch_sha256=binding[2]
+        )
+        break
+    return clean
+
+
+def attest_witness_receipts(
+    rows: list[Row], receipts: Path | Sequence[Row | VerificationReceipt]
+) -> list[Row]:
+    """Only use independently trusted receipts. Content IDs do not authenticate issuers."""
+    index = _witness_index(receipts)
+    return [_attest_witness(row, index) for row in rows]
+
+
+def attest_corpus_witness(source: Path, receipts: Path, out: Path) -> Row:
+    index = _witness_index(receipts)
+    files = [source] if _safe(source).is_file() else sorted(source.glob("*.jsonl"))
+    if not files:
+        raise ValueError("no JSONL inputs")
+    splits = {p.name: [_attest_witness(row, index) for row in read_rows(p)] for p in files}
+    count = sum(row["witness_verified"] for rows in splits.values() for row in rows)
+    return _publish(out, splits, dict(attested=count), "witness_report.json")
 
 
 def enrich_corpus(source: Path, events: Path, out: Path) -> Row:
@@ -572,7 +683,7 @@ def _rights_gaps(row: Row) -> list[tuple[str, str]]:
         gaps.append(("rights_class", "expected open_weight_oss"))
     if data.get(_VERIFIED) is not True:
         gaps.append((_VERIFIED, "no router attestation, run enrich-provenance"))
-    served, provider = (_open_identity(data.get(k)) for k in ("served_model", "provider_model"))
+    served, provider = (open_identity(data.get(k)) for k in ("served_model", "provider_model"))
     if served is None:
         gaps.append(("served_model", "missing or not a known open checkpoint"))
     if provider is None or (served is not None and served != provider):
@@ -684,14 +795,16 @@ _ARM_FILES = {
 }
 
 
-def build_ablation(source: Path, events: Path, out: Path, student: str, seed: int = 0) -> Row:
+def build_ablation(
+    source: Path, events: Path, out: Path, student: str, seed: int = 0, receipts: Path | None = None
+) -> Row:
     """Require enriched, pre-matched SFT files with exact student token_count values.
 
     ``events`` is the trusted router JSONL. Every row is attested against it again.
     All row problems are reported together in one ``AblationInputError``. See
     ``validate_splits`` for the leakage rule and ``_check_arm_overlap`` for arms.
     """
-    if not _open_identity(student):
+    if not open_identity(student):
         raise ValueError("invalid student")
     index = _index_events(read_rows(events))
     inputs: dict[str, list[Row]] = {}
@@ -704,6 +817,14 @@ def build_ablation(source: Path, events: Path, out: Path, student: str, seed: in
         if not inputs[file]:
             problems.append(dict(file=file, row=0, field="file", reason="missing or empty"))
     claims = _request_claims([row for rows in inputs.values() for row in rows])
+    if receipts is not None:
+        verified = _ARM_FILES["swarmlab_verified"]
+        try:
+            inputs[verified] = attest_witness_receipts(inputs[verified], receipts)
+        except (ValueError, OSError) as exc:
+            raise AblationInputError(
+                [dict(file=verified, row=0, field="receipts", reason="invalid Witness receipts")]
+            ) from exc
     for file, arm in roles:
         for number, row in enumerate(inputs[file], 1):
             problems.extend(

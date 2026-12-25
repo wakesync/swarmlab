@@ -1,9 +1,12 @@
 """CPU regression pack. Invoke verification inside an isolated Witness guest only."""
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -33,6 +36,23 @@ class Result:
     improved: bool = False
     abba_ns: tuple[tuple[int, ...], ...] = ()
     error: str = ""
+    # Set when the verifier itself failed. The submission is then unmeasured, not wrong.
+    infra_error: str | None = None
+
+
+class _Rejected(ValueError):
+    """The submission or its task directory is at fault, not the verifier."""
+
+
+_REJECTED = "invalid submission or worker failure"
+_FAILURES = (
+    OSError,
+    ValueError,
+    TypeError,
+    OverflowError,
+    RecursionError,
+    subprocess.SubprocessError,
+)
 
 
 def list_tasks(split: Split | None = "train") -> tuple[Task, ...]:
@@ -123,6 +143,75 @@ def _source(text: str, base: str) -> str:
     return "".join(out + old[pos:])
 
 
+def _run_worker(command: list[str], source: str, timeout_s: float) -> str:
+    """Run the worker in its own process group and leave no process behind.
+
+    A hanging submission would otherwise outlive the timeout, keep its CPU busy and
+    slow down every later measurement on it, the baseline check included.
+    """
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, _ = proc.communicate(source, timeout=timeout_s)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, command)
+    return stdout
+
+
+def _bench(root: Path, source: str, reps: int) -> Result:
+    """Run the pinned worker once and check its whole report. Raises on a bad report."""
+    command = [sys.executable, "-IBS", str(PACK / "bench.py"), str(root), str(reps)]
+    raw = json.loads(_run_worker(command, source, 30))
+    if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys() - {
+        "infra_error"
+    }:
+        raise ValueError("schema")
+    data = cast(dict[str, Any], raw)
+    rows = cast(list[list[int]], data["abba_ns"])
+    speed = data["speedup"]
+    if (
+        type(data["abba_ns"]) is not list
+        or not isinstance(data["error"], str)
+        or any(type(data[k]) is not bool for k in ("public_passed", "hidden_passed", "improved"))
+        or (data["hidden_passed"] and not data["public_passed"])
+    ):
+        raise ValueError("fields")
+    if data["verdict"] == "pass":
+        if (
+            not data["hidden_passed"]
+            or data["error"]
+            or len(rows) != reps
+            or type(speed) is not float
+            or not math.isfinite(speed)
+            or any(
+                type(row) is not list
+                or len(row) != 4
+                or any(type(x) is not int or x <= 0 for x in row)
+                or min(row[0], row[3]) < 100_000
+                for row in rows
+            )
+        ):
+            raise ValueError("timings")
+        ratios = sorted((a + d) / (b + c) for a, b, c, d in rows)
+        if speed != median(ratios) or (
+            data["improved"] and (speed < 1.15 or ratios[(reps - 1) // 4] <= 1.05)
+        ):
+            raise ValueError("speedup")
+    elif data["verdict"] != "fail" or rows or speed is not None or data["improved"]:
+        raise ValueError("verdict")
+    data["abba_ns"] = tuple(tuple(row) for row in rows)
+    return Result(**data)
+
+
 def verify_candidate(
     task_dir: Path,
     candidate_code_or_patch: str,
@@ -131,76 +220,38 @@ def verify_candidate(
     *,
     expected_task_id: str | None = None,
 ) -> Result:
+    """Verify one submission. ``infra_error`` marks a verifier failure, not a wrong answer."""
     try:
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
-            raise ValueError("empty submission")
+            raise _Rejected("empty submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
         if {p.name for p in task_dir.iterdir()} != {".task", "test_public.py", "target.py"} or any(
             p.is_symlink() or not p.is_file() for p in task_dir.iterdir()
         ):
-            raise ValueError("unexpected files")
+            raise _Rejected("unexpected files")
         task = load_task((task_dir / ".task").read_text())
         if expected_task_id is not None and expected_task_id != task.task_id:
-            raise ValueError("assignment mismatch")
+            raise _Rejected("assignment mismatch")
         root = PACK / task.task_id
         if (task_dir / "test_public.py").read_bytes() != (root / "test_public.py").read_bytes():
-            raise ValueError("public drift")
-        source = _source(candidate_code_or_patch, (root / "target.py").read_text())
-        proc = subprocess.run(
-            [sys.executable, "-IBS", str(PACK / "bench.py"), str(root), str(reps)],
-            input=source,
-            text=True,
-            capture_output=True,
-            timeout=30,
-            check=True,
-        )
-        raw = json.loads(proc.stdout)
-        if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys():
-            raise ValueError("schema")
-        data = cast(dict[str, Any], raw)
-        rows = cast(list[list[int]], data["abba_ns"])
-        speed = data["speedup"]
-        if (
-            type(data["abba_ns"]) is not list
-            or not isinstance(data["error"], str)
-            or any(
-                type(data[k]) is not bool for k in ("public_passed", "hidden_passed", "improved")
-            )
-            or (data["hidden_passed"] and not data["public_passed"])
-        ):
-            raise ValueError("fields")
-        if data["verdict"] == "pass":
-            if (
-                not data["hidden_passed"]
-                or data["error"]
-                or len(rows) != reps
-                or type(speed) is not float
-                or not math.isfinite(speed)
-                or any(
-                    type(row) is not list
-                    or len(row) != 4
-                    or any(type(x) is not int or x <= 0 for x in row)
-                    or min(row[0], row[3]) < 100_000
-                    for row in rows
-                )
-            ):
-                raise ValueError("timings")
-            ratios = sorted((a + d) / (b + c) for a, b, c, d in rows)
-            if speed != median(ratios) or (
-                data["improved"] and (speed < 1.15 or ratios[(reps - 1) // 4] <= 1.05)
-            ):
-                raise ValueError("speedup")
-        elif data["verdict"] != "fail" or rows or speed is not None or data["improved"]:
-            raise ValueError("verdict")
-        data["abba_ns"] = tuple(tuple(row) for row in rows)
-        return Result(**data)
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        OverflowError,
-        RecursionError,
-        subprocess.SubprocessError,
-    ):
-        return Result(error="invalid submission or worker failure")
+            raise _Rejected("public drift")
+        base = (root / "target.py").read_text()
+        try:
+            source = _source(candidate_code_or_patch, base)
+            source.encode()
+        except (ValueError, IndexError, OverflowError) as exc:
+            raise _Rejected("submission") from exc
+        try:
+            result = _bench(root, source, reps)
+        except subprocess.TimeoutExpired:
+            result = Result(error=_REJECTED)
+        # The worker reports a failed spawn or a full disk like a crash of the submission.
+        # Only a baseline that still works puts the blame on the submission.
+        if result.verdict != "pass" and not _bench(root, base, 1).hidden_passed:
+            raise OSError("the pinned baseline fails as well")
+        return result
+    except _Rejected:
+        return Result(error=_REJECTED)
+    except _FAILURES as exc:
+        return Result(error="verifier failure", infra_error=f"{type(exc).__name__}: {exc}"[:500])

@@ -17,7 +17,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from swarmlab.cluster.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 from swarmlab.contracts import (
     EvidenceLevel,
     MetricDirection,
@@ -25,6 +24,7 @@ from swarmlab.contracts import (
     Verdict,
     canonical_json_bytes,
 )
+from swarmlab.contracts.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 
 RECEIPT_DOMAIN = b"swarmlab:mcp-receipt:v1"
 KEY_FILE = "receipt_signing_seed"

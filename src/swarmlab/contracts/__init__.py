@@ -18,6 +18,12 @@ from swarmlab.contracts.frontier import (
     replay_frontier,
     verify_frontier_determinism,
 )
+from swarmlab.contracts.harness_policy import (
+    DEFAULT_HARNESS_POLICY,
+    HarnessPolicy,
+    load_harness_policy,
+    save_harness_policy_atomic,
+)
 from swarmlab.contracts.hashing import (
     CanonicalizationError,
     canonical_json,
@@ -69,6 +75,7 @@ from swarmlab.contracts.schema import CORE_CONTRACT_MODELS, export_json_schemas
 
 __all__ = [
     "CORE_CONTRACT_MODELS",
+    "DEFAULT_HARNESS_POLICY",
     "Attempt",
     "BoardScope",
     "BoardTask",
@@ -81,6 +88,7 @@ __all__ = [
     "FrontierDeterminismError",
     "FrontierEntry",
     "FrontierSnapshot",
+    "HarnessPolicy",
     "InvariantReport",
     "InvariantViolation",
     "LedgerError",
@@ -111,6 +119,7 @@ __all__ = [
     "compute_trajectory_id",
     "export_json_schemas",
     "is_strict_improvement",
+    "load_harness_policy",
     "make_abliterated_vs_stock_plan",
     "make_mixed_board_plan",
     "make_red_blue_plan",
@@ -118,6 +127,7 @@ __all__ = [
     "receipt_id_matches_content",
     "receipt_replay_key",
     "replay_frontier",
+    "save_harness_policy_atomic",
     "sha256_text",
     "trajectory_id_matches_content",
     "validate_lineage",
