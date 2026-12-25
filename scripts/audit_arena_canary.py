@@ -3,7 +3,7 @@
 
     python3 -B scripts/audit_arena_canary.py --registry trusted/canary-fleet.json \\
         --receipts canaries/ --problem-id fp2-proved-fast-cpu \\
-        --command-sha256 <sha256 of the verifier command> --out reports/
+        --command-sha256 <sha256 of the verifier command> --out reports/new-audit
 
 --receipts is a directory of *.json receipts or a JSONL file in time order. It must hold only
 canaries of the named problem and command: signed runs of the pinned base with an empty patch.
@@ -15,16 +15,18 @@ component may be a symlink or "..". The rules are in src/swarmlab/cluster/arena_
 The audit sees only the receipts it is given. It cannot detect a slow or failed run that was
 left out.
 
-Writes arena-canary-audit.md and then arena-canary-audit.json into the existing --out directory
-and never replaces a file. If only the Markdown exists, an earlier run failed and that report
-does not count. Writing needs Linux with procfs mounted at /proc and a file system that supports
-unnamed temporary files (O_TMPFILE). Otherwise no report is written and the exit code is 4.
+--out must not exist yet, but its parent must. It appears in one step with both
+arena-canary-audit.md and arena-canary-audit.json in it, so a reader never sees one without the
+other. Nothing is ever replaced. Writing needs Linux with procfs mounted at /proc and a file
+system that supports an exclusive rename (RENAME_NOREPLACE). Otherwise no report is written and
+the exit code is 4.
 
 Exit codes:
     0  HEALTHY: every active host has enough runs and none shows drift
     1  REFUSED: a receipt cannot be trusted or is not a canary of this benchmark
     2  DEGRADED: a host drifted, is noisy or failed a canary, or INCOMPLETE: too little evidence
-    4  invalid arguments or input, or the report could not be written
+    4  invalid arguments or input, or the report could not be written, or it was written in full
+       but may not survive a system crash; the message says which
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from swarmlab.cluster.arena_canary_audit import (
     SIMULATION_ASSUMPTIONS,
     AuditInputError,
     ReportExistsError,
+    ReportNotDurableError,
     Rules,
     audit,
     load_bundle,
@@ -80,7 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--registry", type=Path, required=True, help="trusted canary registry")
     parser.add_argument("--receipts", type=Path, required=True, help="directory or JSONL file")
-    parser.add_argument("--out", type=Path, required=True, help="existing report directory")
+    parser.add_argument(
+        "--out", type=Path, required=True, help="new report directory; its parent must exist"
+    )
     parser.add_argument("--problem-id", required=True, help="problem that the baselines measured")
     parser.add_argument(
         "--command-sha256", required=True, help="command that the baselines measured, as signed"
@@ -119,10 +124,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         publish(report, args.out)
     except ReportExistsError:
-        print("No report written: one already exists here.", file=sys.stderr)
+        print("No report written: the output path already exists.", file=sys.stderr)
+        return EXIT_ERROR
+    except ReportNotDurableError:
+        print(
+            "The complete report was written, but it may not survive a system crash.",
+            file=sys.stderr,
+        )
         return EXIT_ERROR
     except (OSError, ValueError):
-        print("The report could not be written completely. Do not use it.", file=sys.stderr)
+        print("No report written: the output directory could not be created.", file=sys.stderr)
         return EXIT_ERROR
     summary = {
         "verdict": report.verdict,

@@ -1154,10 +1154,13 @@ def _files(directory: Path) -> dict[str, bytes]:
 def test_report_files(tmp_path: Path, registry: Load) -> None:
     report = _audit(_runs(), registry())
     out = tmp_path / "out"
-    out.mkdir()
     canary.publish(report, out)
     files = _files(out)
     assert set(files) == {canary.REPORT_JSON, canary.REPORT_MARKDOWN}
+    assert out.stat().st_mode & 0o777 == 0o700
+    umask = os.umask(0)
+    os.umask(umask)
+    assert {path.stat().st_mode & 0o777 for path in out.iterdir()} == {0o644 & ~umask}
     payload = json.loads(files[canary.REPORT_JSON])
     markdown = files[canary.REPORT_MARKDOWN].decode()
     assert payload["schema"] == canary.REPORT_SCHEMA
@@ -1167,9 +1170,19 @@ def test_report_files(tmp_path: Path, registry: Load) -> None:
     assert len(parts) == 3
     for part in parts[1:]:
         assert part.startswith("".join(f"- {caveat}\n" for caveat in canary.HEALTHY_CAVEATS))
-    with pytest.raises(FileExistsError):
+    with pytest.raises(canary.ReportExistsError):
         canary.publish(report, out)
     assert _files(out) == files
+
+
+def test_host_without_active_daemons_has_no_baseline(registry: Load) -> None:
+    fleet = registry({DAEMONS[0]: _entry(0), DAEMONS[1]: _entry(1, active=False)})
+    markdown = canary.render_markdown(_audit([*_runs(), _receipt(n=1)], fleet))
+    lines = [line for line in markdown.splitlines() if line.startswith("- Baseline")]
+    assert lines == [
+        f"- Baseline (registry only): {BASELINE} s",
+        "- Baseline (registry only): none",
+    ]
 
 
 def test_both_reports_state_origin_rules_and_error_rates(registry: Load) -> None:
@@ -1215,99 +1228,164 @@ def test_every_code_is_explained() -> None:
         and node.value.isupper()
         and "_" in node.value
         and " " not in node.value
-        and not node.value.startswith("O_")
     }
     assert used | {"UNSIGNED"} == set(canary.EXPLANATIONS)
 
 
-def test_failed_publication_leaves_no_json_and_removes_nothing(
-    tmp_path: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
+def _assert_pair(out: Path, report: canary.Report) -> None:
+    assert _files(out) == {
+        canary.REPORT_MARKDOWN: canary.render_markdown(report).encode(),
+        canary.REPORT_JSON: canary.render_json(report).encode(),
+    }
+
+
+@pytest.fixture
+def folder(tmp_path: Path) -> Path:
+    """An empty parent for the output."""
+    path = tmp_path / "reports"
+    path.mkdir()
+    return path
+
+
+# publish() flushes the Markdown, the JSON and the staging directory, renames, then flushes the
+# parent directory.
+BEFORE_COMMIT = ("fsync-1", "fsync-2", "fsync-3", "rename")
+
+
+@pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "disk full"), KeyboardInterrupt()])
+@pytest.mark.parametrize("step", BEFORE_COMMIT)
+def test_failure_before_the_rename_exposes_nothing(
+    step: str,
+    error: BaseException,
+    folder: Path,
+    registry: Load,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    report = _audit([], registry())
-    out = tmp_path / "out"
-    out.mkdir()
-    real_link = os.link
+    report, out = _audit([], registry()), folder / "out"
+    real_fsync, real_place = os.fsync, canary.atomic_place_new
+    seen: list[str] = []
 
-    def link(src: str, dst: str, **kwargs: Any) -> None:
-        if dst == canary.REPORT_JSON:  # Another process publishes first.
-            (out / dst).write_text("theirs")
-        real_link(src, dst, **kwargs)
+    def reach(name: str) -> None:
+        seen.append(name)
+        # What a reader, or a crash at this point, can see: one private staging directory.
+        (staging,) = folder.iterdir()
+        assert staging.name.startswith(".") and staging.stat().st_mode & 0o777 == 0o700
+        if name == step:
+            raise error
 
-    monkeypatch.setattr(canary.os, "link", link)
-    with pytest.raises(FileExistsError):
-        canary.publish(report, out)
-    assert (out / canary.REPORT_JSON).read_text() == "theirs"
-    assert set(_files(out)) == {canary.REPORT_JSON, canary.REPORT_MARKDOWN}
+    def fsync(fd: int) -> None:
+        reach(f"fsync-{len(seen) + 1}")
+        real_fsync(fd)
 
+    def place(staging: Path, output: Path) -> None:
+        _assert_pair(staging, report)
+        reach("rename")
+        real_place(staging, output)
 
-def test_publication_uses_no_temporary_name(
-    tmp_path: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """There is no name that another process could take over, and nothing is ever removed."""
-    report = _audit([], registry())
-    out = tmp_path / "out"
-    out.mkdir()
-    real_link = os.link
-    seen: list[set[str]] = []
-
-    def link(src: str, dst: str, **kwargs: Any) -> None:
-        seen.append(set(os.listdir(out)))
-        real_link(src, dst, **kwargs)
-        seen.append(set(os.listdir(out)))
-
-    def refuse(*args: object, **kwargs: object) -> None:
-        raise AssertionError("publication must not remove or rename a file")
-
-    monkeypatch.setattr(canary.os, "link", link)
-    for name in ("unlink", "remove", "rename", "replace"):
-        monkeypatch.setattr(canary.os, name, refuse)
-    canary.publish(report, out)
-    pair = {canary.REPORT_MARKDOWN, canary.REPORT_JSON}
-    assert seen == [set(), {canary.REPORT_MARKDOWN}, {canary.REPORT_MARKDOWN}, pair]
-    assert (out / canary.REPORT_JSON).read_text() == canary.render_json(report)
-
-
-def test_publication_fails_closed_without_unnamed_files(
-    tmp_path: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    report = _audit([], registry())
-    out = tmp_path / "out"
-    out.mkdir()
     with monkeypatch.context() as patch:
-        patch.delattr(canary.os, "O_TMPFILE")
-        with pytest.raises(OSError):
+        patch.setattr(canary.os, "fsync", fsync)
+        patch.setattr(canary, "atomic_place_new", place)
+        with pytest.raises(type(error)) as caught:
             canary.publish(report, out)
-    real_open = os.open
-
-    def unsupported(path: str, flags: int, *args: Any, **kwargs: Any) -> int:
-        if flags & os.O_TMPFILE == os.O_TMPFILE:
-            raise OSError(errno.EOPNOTSUPP, "not supported")
-        return real_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(canary.os, "open", unsupported)
-    with pytest.raises(OSError):
-        canary.publish(report, out)
-    assert list(out.iterdir()) == []
+    assert caught.value is error
+    assert seen == list(BEFORE_COMMIT[: BEFORE_COMMIT.index(step) + 1])
+    assert list(folder.iterdir()) == []
+    canary.publish(report, out)
+    _assert_pair(out, report)
+    assert list(folder.iterdir()) == [out]
 
 
-def test_publish_refuses_unsafe_directories(tmp_path: Path, registry: Load) -> None:
+@pytest.mark.parametrize("name", [canary.REPORT_MARKDOWN, canary.REPORT_JSON])
+def test_failure_to_create_either_file_exposes_nothing(
+    name: str, folder: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report, out, real_open = _audit([], registry()), folder / "out", os.open
+
+    def full(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == name:
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(canary.os, "open", full)
+        with pytest.raises(OSError, match="disk full"):
+            canary.publish(report, out)
+    assert list(folder.iterdir()) == []
+    canary.publish(report, out)
+    _assert_pair(out, report)
+
+
+def test_rename_never_replaces_a_directory_made_meanwhile(
+    folder: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, real_place = folder / "out", canary.atomic_place_new
+
+    def race(staging: Path, output: Path) -> None:
+        out.mkdir()  # A plain rename would replace this empty directory.
+        real_place(staging, output)
+
+    monkeypatch.setattr(canary, "atomic_place_new", race)
+    with pytest.raises(canary.ReportExistsError):
+        canary.publish(_audit([], registry()), out)
+    assert (list(folder.iterdir()), list(out.iterdir())) == ([out], [])
+
+
+def test_swapped_parent_does_not_redirect_the_rename(
+    folder: Path, tmp_path: Path, registry: Load, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report, moved, real_place = _audit([], registry()), tmp_path / "moved", canary.atomic_place_new
+
+    def swap(staging: Path, output: Path) -> None:
+        folder.rename(moved)
+        folder.mkdir()
+        real_place(staging, output)
+
+    monkeypatch.setattr(canary, "atomic_place_new", swap)
+    canary.publish(report, folder / "out")
+    assert list(folder.iterdir()) == []
+    assert list(moved.iterdir()) == [moved / "out"]
+    _assert_pair(moved / "out", report)
+
+
+def test_existing_targets_are_untouched(folder: Path, registry: Load) -> None:
     report = _audit([], registry())
-    out = tmp_path / "out"
-    out.mkdir()
-    (tmp_path / "link").symlink_to(out)
+    file, empty, used = folder / "file", folder / "empty", folder / "used"
+    link, dangling = folder / "link", folder / "dangling"
+    file.write_text("theirs")
+    empty.mkdir()
+    used.mkdir()
+    (used / canary.REPORT_JSON).write_text("theirs")
+    link.symlink_to(empty)
+    dangling.symlink_to(folder / "nowhere")
+    before = sorted(folder.iterdir())
+    for target in before:
+        with pytest.raises(canary.ReportExistsError):
+            canary.publish(report, target)
+    assert sorted(folder.iterdir()) == before
+    assert file.read_text() == "theirs" and list(empty.iterdir()) == []
+    assert _files(used) == {canary.REPORT_JSON: b"theirs"}
+    assert link.readlink() == empty and dangling.readlink() == folder / "nowhere"
+
+
+def test_publish_refuses_unsafe_paths(folder: Path, registry: Load) -> None:
+    report = _audit([], registry())
+    real, link, file = folder / "real", folder / "link", folder / "file"
+    real.mkdir()
+    link.symlink_to(real)
+    file.write_text("theirs")
+    before = sorted(folder.iterdir())
     for bad in (
-        tmp_path / "link",
-        out / ".." / "out",
-        tmp_path / "absent",
-        tmp_path / "fleet.json",
+        link / "new",
+        file / "new",
+        folder / "absent" / "new",
+        real / "..",
+        real / ".." / "new",
+        folder / "cut\0short",
+        Path("/"),
     ):
         with pytest.raises((OSError, ValueError)):
             canary.publish(report, bad)
-    (out / canary.REPORT_JSON).symlink_to(tmp_path / "elsewhere")
-    with pytest.raises(FileExistsError):
-        canary.publish(report, out)
-    assert not (tmp_path / "elsewhere").exists()
-    assert [path.name for path in out.iterdir()] == [canary.REPORT_JSON]
+    assert sorted(folder.iterdir()) == before and list(real.iterdir()) == []
 
 
 # CLI --------------------------------------------------------------------------------------
@@ -1332,7 +1410,7 @@ def test_cli_from_another_directory(tmp_path: Path) -> None:
     shown = _cli("--help")
     assert shown.returncode == 0 and "INCOMPLETE" in shown.stdout
     assert all(line in shown.stdout for line in canary.simulated_rates_table())
-    assert "O_TMPFILE" in shown.stdout and "procfs" in shown.stdout
+    assert "RENAME_NOREPLACE" in shown.stdout and "procfs" in shown.stdout
     fleet = _write_registry(tmp_path / "fleet.json", {DAEMONS[0]: _entry(0)})
     bundles = {
         "HEALTHY": (0, _runs()),
@@ -1343,7 +1421,6 @@ def test_cli_from_another_directory(tmp_path: Path) -> None:
     for verdict, (code, rows) in bundles.items():
         bundle = _write_receipts(tmp_path / verdict, rows)
         out = tmp_path / f"{verdict}-out"
-        out.mkdir()
         args = ("--registry", fleet, "--receipts", bundle, "--out", out, *BENCHMARK)
         done = _cli(*args)
         assert (done.returncode, done.stderr) == (code, "")
@@ -1354,6 +1431,36 @@ def test_cli_from_another_directory(tmp_path: Path) -> None:
         before = _files(out)
         again = _cli(*args)
         assert (again.returncode, again.stdout) == (4, "") and _files(out) == before
+        assert "already exists" in again.stderr
+
+
+def test_failed_flush_after_the_rename_keeps_the_complete_pair(
+    folder: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fleet = _write_registry(tmp_path / "fleet.json", {DAEMONS[0]: _entry(0)})
+    bundle = _write_receipts(tmp_path / "receipts", _runs())
+    report = canary.audit(canary.load_bundle(bundle), canary.load_registry(fleet), RULES)
+    main = cast(Callable[[list[str]], int], runpy.run_path(str(SCRIPT))["main"])
+    out, real_fsync = folder / "out", os.fsync
+
+    def fsync(fd: int) -> None:
+        if not list(folder.glob(".*")):  # The staging directory has been renamed.
+            raise OSError(errno.EIO, "input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(canary.os, "fsync", fsync)
+    args = ("--registry", fleet, "--receipts", bundle, "--out", out, *BENCHMARK)
+    assert main([str(arg) for arg in args]) == 4
+    shown = capsys.readouterr()
+    assert shown.out == "" and "complete report was written" in shown.err
+    assert list(folder.iterdir()) == [out]
+    _assert_pair(out, report)
+    with pytest.raises(canary.ReportNotDurableError):
+        canary.publish(report, folder / "second")
+    _assert_pair(folder / "second", report)
 
 
 def test_cli_options_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1363,7 +1470,6 @@ def test_cli_options_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[st
 
     def run(name: str, *extra: str, **paths: Path) -> int | str | None:
         out = tmp_path / name
-        out.mkdir()
         used = {"registry": fleet, "receipts": bundle, "out": out} | paths
         argv = [item for key, path in used.items() for item in (f"--{key}", str(path))]
         try:
@@ -1381,7 +1487,7 @@ def test_cli_options_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[st
     cases: list[tuple[tuple[str, ...], dict[str, Path]]] = [
         ((), {"registry": absent}),
         ((), {"receipts": absent}),
-        ((), {"out": absent}),
+        ((), {"out": absent / "new"}),
         (("--problem-id", "private-\x1b"), {}),
         (("--identity-patch-sha256", "private"), {}),
         (("--private-option",), {}),
@@ -1392,7 +1498,8 @@ def test_cli_options_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[st
         shown = capsys.readouterr()
         assert (code, shown.out) == (4, "") and shown.err
         assert "private" not in shown.err and "\x1b" not in shown.err
-        assert list((tmp_path / f"private-{index}").iterdir()) == []
+        assert not (tmp_path / f"private-{index}").exists()
+    assert not absent.exists()
 
 
 def test_module_has_no_network_or_process_imports() -> None:

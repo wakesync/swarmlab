@@ -45,20 +45,20 @@ samples or telemetry are skipped by the rules that need them, and the latest run
 latest ones that have them. Every limit is relative to the median or the baseline and never to the
 spread, so a series without any spread needs no special case.
 
-The Markdown is written first and the JSON last. A report counts only if both files exist and
-``markdown_sha256`` in the JSON matches. Files are never replaced or removed here. They are linked
-from an unnamed temporary file, so the output needs a Linux file system with ``O_TMPFILE``.
+The Markdown and the JSON are published together as one new directory, in a single rename that never
+replaces anything. ``markdown_sha256`` in the JSON is the digest of the Markdown. Publication needs
+Linux with procfs and a file system that supports ``renameat2`` with ``RENAME_NOREPLACE``.
 """
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import stat
 import sys
 from collections import Counter, defaultdict
@@ -78,6 +78,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from swarmlab.adapters.eval_client import unique_json_object
 from swarmlab.cluster.replay_drift_audit import MAX_BATCH_BYTES, MAX_BYTES, MAX_RECEIPTS
+from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.hashing import canonical_sha256, sha256_text
 from swarmlab.contracts.ledger import receipt_id_matches_content
 from swarmlab.contracts.models import (
@@ -1241,6 +1242,7 @@ def render_markdown(report: Report) -> str:
 
 def _host_lines(host: Host) -> list[str]:
     t = host.telemetry
+    baselines = ", ".join(map(str, host.registry_baseline_median_s))
     lines = [
         "",
         f"## Host `{host.host_id}`",
@@ -1250,7 +1252,7 @@ def _host_lines(host: Host) -> list[str]:
         "",
         f"- Remarks: {_listed(host.remarks)}",
         f"- Active daemons in the registry: {host.active_daemons}",
-        f"- Baseline (registry only): {', '.join(map(str, host.registry_baseline_median_s))} s",
+        f"- Baseline (registry only): {f'{baselines} s' if baselines else 'none'}",
         f"- Rootfs SHA-256 (registry only): {_quoted(host.registry_rootfs_sha256)}",
         f"- Signed outcomes: {_counted(host.signed_outcomes)}",
         f"- Reported verdicts (not signed): {_counted(host.reported_verdicts_unsigned)}",
@@ -1318,36 +1320,77 @@ def _quoted(values: Sequence[str]) -> str:
     return _listed([f"`{value}`" for value in values])
 
 
-def _publish_new(parent: int, name: str, text: str) -> None:
-    """Publish a complete file under a new name. Fails if the name exists.
+_FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
-    The temporary file has no name, so nobody else can replace it and nothing needs removing.
-    """
-    unnamed = getattr(os, "O_TMPFILE", None)
-    if unnamed is None:
-        raise OSError(errno.ENOTSUP, "unnamed temporary files are not supported")
-    fd = os.open(".", unnamed | os.O_WRONLY | os.O_CLOEXEC, 0o644, dir_fd=parent)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(text.encode("utf-8"))
-        handle.flush()
-        os.fsync(fd)
-        # Following this link gives the open file itself, not a lookup by name.
-        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=parent, follow_symlinks=True)
-    os.fsync(parent)
+
+def _stage(parent: int, staging: str, documents: Mapping[str, bytes]) -> None:
+    """Write every document to a new private directory and flush it to disk."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    os.mkdir(staging, 0o700, dir_fd=parent)
+    folder = os.open(staging, _FOLDER_FLAGS, dir_fd=parent)
+    try:
+        for name, data in documents.items():
+            with os.fdopen(os.open(name, flags, 0o644, dir_fd=folder), "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def _discard(parent: int, staging: str, names: Iterable[str]) -> None:
+    """Remove a staging directory. Does nothing once it has been renamed to the output."""
+    with suppress(OSError):
+        folder = os.open(staging, _FOLDER_FLAGS, dir_fd=parent)
+        try:
+            for name in names:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=folder)
+        finally:
+            os.close(folder)
+        os.rmdir(staging, dir_fd=parent)
 
 
 class ReportExistsError(FileExistsError):
-    """A report file was already there, and nothing was written."""
+    """The output path was already taken, and nothing was published."""
 
 
-def publish(report: Report, directory: Path) -> None:
-    """Write both files into an existing directory, JSON last. Never replaces or removes one."""
-    absolute = directory.absolute()
+class ReportNotDurableError(OSError):
+    """The complete report was published, but a system crash could still lose it."""
+
+
+def publish(report: Report, out_dir: Path) -> None:
+    """Publish both files as the new directory ``out_dir``, in one exclusive rename.
+
+    The parent of ``out_dir`` must exist. ``out_dir`` never exists with only one file in it. A
+    failure before the rename leaves no ``out_dir``. A killed process can leave only a hidden
+    private staging directory next to it, which does not block a retry. The new directory has
+    mode 0700.
+    """
+    documents = {
+        REPORT_MARKDOWN: render_markdown(report).encode("utf-8"),
+        REPORT_JSON: render_json(report).encode("utf-8"),
+    }
+    absolute = out_dir.absolute()
+    # The rename takes a C string, which a NUL would cut short.
+    if absolute.name in ("", "..") or "\0" in absolute.name:
+        raise ValueError("the output directory has no usable name")
     root = Path(absolute.anchor)
-    with directory_fd(root, absolute.relative_to(root)) as parent:
-        for name in (REPORT_MARKDOWN, REPORT_JSON):
-            with suppress(FileNotFoundError):
-                os.stat(name, dir_fd=parent, follow_symlinks=False)
-                raise ReportExistsError("a report already exists")
-        _publish_new(parent, REPORT_MARKDOWN, render_markdown(report))
-        _publish_new(parent, REPORT_JSON, render_json(report))
+    staging = f".arena-canary-audit.{secrets.token_hex(16)}"
+    with directory_fd(root, absolute.parent.relative_to(root)) as parent:
+        # Naming the parent by its open handle keeps a swapped path out of the rename.
+        base = Path(f"/proc/self/fd/{parent}")
+        try:
+            _stage(parent, staging, documents)
+            try:
+                atomic_place_new(base / staging, base / absolute.name)
+            except FileExistsError:
+                raise ReportExistsError("the output directory already exists") from None
+        except BaseException:
+            _discard(parent, staging, documents)
+            raise
+        try:
+            os.fsync(parent)
+        except OSError as exc:
+            raise ReportNotDurableError("the report may not survive a system crash") from exc
