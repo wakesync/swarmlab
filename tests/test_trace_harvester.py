@@ -4439,3 +4439,320 @@ def test_evidence_id_only_index_open_turn(tmp_path: Path) -> None:
     harvest_to_jsonl([run], out, HarvestConfig(min_replicates=1), existing_index=index)
     leaf = json.loads(out.read_text())
     assert leaf["attempt_id"] == "leaf" and leaf["ancestor_evidence_incomplete"] is False
+
+
+def _long_run(run: Path, count: int, *, last: str = "model=qwen3-coder") -> Path:
+    """A parent with ``count`` steps and a child. Only the last step can differ."""
+    _make_problem(run)
+    _make_attempt(run, attempt_id="old")
+    _make_receipt(run, attempt_id="old", receipt_id="proof")
+    steps: list[dict[str, object]] = [
+        {"tool_name": "bash", "input_summary": f"step {index}"} for index in range(count - 1)
+    ]
+    steps.append({"tool_name": "llm.turn", "input_summary": last})
+    _make_trajectory(run, trajectory_id="long", attempt_id="old", receipt_id="proof", steps=steps)
+    _add_child(run)
+    return run
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("count", [256, 257])
+def test_evidence_event_cap(tmp_path: Path, gated: bool, count: int) -> None:
+    run = _long_run(tmp_path / "run", count)
+    if gated:
+        (run / "ledger/receipts/proof.json").unlink()
+    cfg = HarvestConfig(min_replicates=1)
+    assert cfg.max_trace_events == 256
+    traces = {trace.attempt_id: trace for trace in harvest_run(run, cfg)[0]}
+    clipped = count > 256
+    assert set(traces) == ({"leaf"} if gated else {"leaf", "old"})
+    assert traces["leaf"].ancestor_evidence_incomplete is clipped
+    assert traces["leaf"].trajectory_steps_dropped is False
+    if not gated:
+        assert traces["old"].trajectory_steps_dropped is clipped
+        assert traces["old"].tool_trace[0].get("trajectory_clipped", False) is clipped
+        assert len(traces["old"].tool_trace) == 256
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_evidence_copies_differ_past_event_cap(tmp_path: Path, gated: bool) -> None:
+    # Both projections are the same 256 steps, so comparing them shows nothing.
+    a = _long_run(tmp_path / "a", 257)
+    b = _long_run(tmp_path / "b", 257, last="model=claude finish_reason=stop")
+    if gated:
+        (b / "ledger/receipts/proof.json").unlink()
+    cfg = HarvestConfig(min_replicates=1)
+    for runs in ([a, b], [b, a]):
+        (leaf, old), _ = harvest_runs(runs, cfg)
+        assert old.trajectory_steps_dropped and leaf.ancestor_evidence_incomplete
+    out = tmp_path / "out"
+    harvest_to_jsonl([a], out, cfg)
+    # Rows written before the flags existed must gain them on append.
+    rows = list(map(json.loads, out.read_text().splitlines()))
+    for row in rows:
+        row.pop("trajectory_steps_dropped")
+        row.pop("ancestor_evidence_incomplete")
+    out.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    harvest_to_jsonl([b], out, cfg, append_dedup=True)
+    prior_leaf, prior_old = map(json.loads, out.read_text().splitlines())
+    assert prior_old["trajectory_steps_dropped"] is True
+    assert prior_leaf["ancestor_evidence_incomplete"] is True
+    assert "claude" not in out.read_text()
+
+
+def test_evidence_clipped_legacy_row_reaches_descendant(tmp_path: Path) -> None:
+    # Only the clip marker says that this older parent row lost steps.
+    a, child, out = tmp_path / "a", tmp_path / "child", tmp_path / "out"
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([_long_run(a, 257)], out, cfg)
+    old = json.loads(out.read_text().splitlines()[1])
+    old.pop("trajectory_steps_dropped")
+    _write_json(out, old)
+    _make_problem(child)
+    _add_child(child)
+    harvest_to_jsonl([child], out, cfg, append_dedup=True)
+    old, leaf = map(json.loads, out.read_text().splitlines())
+    assert old["trajectory_steps_dropped"] is True
+    assert leaf["ancestor_evidence_incomplete"] is True
+
+
+@pytest.mark.parametrize("masked_first", [False, True])
+def test_evidence_ancestor_flag_survives_id_mask_change(tmp_path: Path, masked_first: bool) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    _evidence_episode(a)
+    _add_child(a)
+    _write_json(a / "ledger/trajectories/extra.jsonl", {"attempt_id": "old"})
+    # The retry no longer has the damaged parent ledger.
+    _make_problem(b)
+    _make_attempt(b, attempt_id="leaf")
+    _make_receipt(b, attempt_id="leaf", receipt_id="retry")
+    plain = HarvestConfig(min_replicates=1)
+    masked = replace(plain, extra_secrets=("leaf",))
+    out = tmp_path / "out"
+    harvest_to_jsonl([a], out, masked if masked_first else plain)
+    (prior,) = [
+        row
+        for row in map(json.loads, out.read_text().splitlines())
+        if row["receipt_id"] == "childproof"
+    ]
+    assert prior["ancestor_evidence_incomplete"] is True
+    _write_json(out, prior)
+    # Masked again, or masked for the first time.
+    harvest_to_jsonl([b], out, masked, append_dedup=True)
+    kept, retry = map(json.loads, out.read_text().splitlines())
+    assert retry["receipt_id"] == "retry" and retry["attempt_id"] != "leaf"
+    assert kept["ancestor_evidence_incomplete"] is retry["ancestor_evidence_incomplete"] is True
+
+
+def test_evidence_alias_backfills_preserved_raw_row(tmp_path: Path) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    _add_child(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    _write_json(run / "ledger/trajectories/extra.jsonl", {"attempt_id": "old"})
+    harvest_to_jsonl([run], out, replace(cfg, extra_secrets=("leaf",)), append_dedup=True)
+    rows = list(map(json.loads, out.read_text().splitlines()))
+    assert rows[0]["attempt_id"] == "leaf"
+    assert all(
+        row["ancestor_evidence_incomplete"] is (row["receipt_id"] == "childproof") for row in rows
+    )
+
+
+@pytest.mark.parametrize("damaged", ["raw", "safe"])
+@pytest.mark.parametrize("field", ["dropped", "incomplete_ancestors"])
+def test_evidence_damage_crosses_parent_spelling(damaged: str, field: str) -> None:
+    import swarmlab.rlvr.trace_harvester as h
+
+    safe = redact_secrets("old", ("old",))
+    spelling = {"raw": "old", "safe": safe}
+    quarantine = h._Quarantine()
+    # The child names the other spelling of its damaged parent.
+    parent = spelling["safe" if damaged == "raw" else "raw"]
+    quarantine.lineage.observe({"attempt_id": "leaf", "parent_attempt_id": parent}, source="ledger")
+    quarantine.attempts.update(("old", "leaf"))
+    getattr(quarantine, field).add(spelling[damaged])
+    quarantine.resolve(("old",))
+    quarantine.resolve_ancestors([])
+    assert "leaf" in quarantine.incomplete_ancestors
+    if field == "incomplete_ancestors":
+        assert {"old", safe} <= quarantine.incomplete_ancestors
+    else:
+        assert not {"old", safe} & quarantine.incomplete_ancestors
+
+
+@pytest.mark.parametrize("where", ["append", "index"])
+@pytest.mark.parametrize("loss", ["steps", "ancestor", "witness", "none"])
+def test_evidence_ownerless_row_losses_propagate(tmp_path: Path, where: str, loss: str) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    prior = tmp_path / "prior"
+    cfg = HarvestConfig(min_replicates=1)
+    _evidence_episode(a)
+    harvest_to_jsonl([a], prior, cfg)
+    row = json.loads(prior.read_text())
+    row.pop("attempt_id")
+    if loss == "steps":
+        row["trajectory_steps_dropped"] = True
+    elif loss == "ancestor":
+        row["ancestor_evidence_incomplete"] = True
+    elif loss == "witness":
+        row["witness_meta"].pop("provider_model")
+    _write_json(prior, row)
+    # Gate-rejected retry: only the receipt links the old row to its attempt.
+    _evidence_episode(b)
+    _make_receipt(b, attempt_id="old", receipt_id="proof", verdict="fail")
+    _add_child(b)
+    out = prior if where == "append" else tmp_path / "out"
+    harvest_to_jsonl(
+        [b],
+        out,
+        cfg,
+        append_dedup=where == "append",
+        existing_index=prior if where == "index" else None,
+    )
+    leaf = json.loads(out.read_text().splitlines()[-1])
+    assert leaf["attempt_id"] == "leaf"
+    assert leaf["ancestor_evidence_incomplete"] is (loss != "none")
+    if loss in ("steps", "ancestor"):
+        # A retry of the same attempt under a new receipt keeps the known loss.
+        retry = tmp_path / "retry"
+        _evidence_episode(retry)
+        _make_receipt(retry, attempt_id="old", receipt_id="second")
+        (retry / "ledger/receipts/proof.json").unlink()
+        final = tmp_path / "final"
+        _write_json(final, row)
+        harvest_to_jsonl([b, retry], final, cfg, append_dedup=True)
+        (new,) = [
+            item
+            for item in map(json.loads, final.read_text().splitlines())
+            if item["receipt_id"] == "second"
+        ]
+        flag = "trajectory_steps_dropped" if loss == "steps" else "ancestor_evidence_incomplete"
+        assert new[flag] is True
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_evidence_ownerless_row_ancestor_backfill(tmp_path: Path, gated: bool) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    _add_child(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    leaf = json.loads(out.read_text().splitlines()[0])
+    assert leaf.pop("attempt_id") == "leaf"
+    leaf.pop("ancestor_evidence_incomplete")
+    _write_json(out, leaf)
+    if gated:
+        _make_receipt(run, attempt_id="leaf", receipt_id="childproof", verdict="fail")
+    before = out.read_text()
+    harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    assert out.read_text().splitlines()[0] == before.strip()
+    _write_json(run / "ledger/trajectories/extra.jsonl", {"attempt_id": "old"})
+    harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    kept = json.loads(out.read_text().splitlines()[0])
+    assert "attempt_id" not in kept and kept["ancestor_evidence_incomplete"] is True
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_evidence_ownerless_row_covers_gated_steps(tmp_path: Path, extra: bool) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    row = json.loads(out.read_text())
+    row.pop("attempt_id")
+    _write_json(out, row)
+    if extra:
+        _extra_turn(run)
+    _make_receipt(run, attempt_id="old", receipt_id="proof", verdict="fail")
+    _add_child(run)
+    harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    old, leaf = map(json.loads, out.read_text().splitlines())
+    assert old["trajectory_steps_dropped"] is extra
+    assert leaf["attempt_id"] == "leaf" and leaf["ancestor_evidence_incomplete"] is extra
+
+
+def test_evidence_ownerless_row_ignores_foreign_receipt_claim(tmp_path: Path) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    row = json.loads(out.read_text())
+    row.pop("attempt_id")
+    row["trajectory_steps_dropped"] = True
+    _write_json(out, row)
+    _make_receipt(run, attempt_id="old", receipt_id="proof", verdict="fail")
+    _make_attempt(run, attempt_id="other")
+    _make_receipt(run, attempt_id="other", receipt_id="second")
+    # This trajectory names a receipt of another attempt.
+    _make_trajectory(
+        run,
+        trajectory_id="foreign",
+        attempt_id="other",
+        receipt_id="proof",
+        steps=[{"tool_name": "bash", "input_summary": "own step"}],
+    )
+    harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    _, other = map(json.loads, out.read_text().splitlines())
+    assert other["attempt_id"] == "other" and other["trajectory_steps_dropped"] is False
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_evidence_raw_projection_kept_under_id_mask(tmp_path: Path, complete: bool) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    if not complete:
+        # The projection lacks a model name that the ledger metadata has. Keep
+        # it at the top level, or the unattested parent would exclude its child.
+        row = json.loads(out.read_text())
+        row["provider_model"] = row["witness_meta"].pop("provider_model")
+        _write_json(out, row)
+    _make_receipt(run, attempt_id="old", receipt_id="proof", verdict="fail")
+    _add_child(run)
+    harvest_to_jsonl([run], out, replace(cfg, extra_secrets=("old",)), append_dedup=True)
+    old, leaf = map(json.loads, out.read_text().splitlines())
+    assert old["provenance_incomplete"] is (not complete)
+    assert leaf["attempt_id"] == "leaf"
+    assert leaf["ancestor_evidence_incomplete"] is (not complete)
+
+
+@pytest.mark.parametrize("redact", [False, True])
+def test_evidence_metadata_copies_ignore_run_order(tmp_path: Path, redact: bool) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    for run in (a, b):
+        _evidence_episode(run)
+        (run / "ledger/receipts/proof.json").unlink()
+    _add_child(a)
+    # The second copy of the same rejected parent names the same models outside
+    # its metadata: no conflict, but nothing in that copy's projection.
+    _make_attempt(b, attempt_id="old", model_name="")
+    path = b / "ledger/attempts/old.json"
+    identity = {
+        "served_model": "qwen",
+        "provider_model": "qwen",
+        "rights_class": "open_weight_oss",
+    }
+    _write_json(path, {**json.loads(path.read_text()), **identity})
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("old",) if redact else ())
+    forward, _ = harvest_runs([a, b], cfg)
+    backward, _ = harvest_runs([b, a], cfg)
+    assert [trace.to_dict() for trace in forward] == [trace.to_dict() for trace in backward]
+    assert [trace.ancestor_evidence_incomplete for trace in forward] == [True]
+    (leaf,), _ = harvest_run(a, cfg)
+    assert leaf.ancestor_evidence_incomplete is False
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_evidence_prior_update_refuses_non_finite(tmp_path: Path, value: float) -> None:
+    run, out = tmp_path / "run", tmp_path / "out"
+    _evidence_episode(run)
+    cfg = HarvestConfig(min_replicates=1)
+    harvest_to_jsonl([run], out, cfg)
+    _write_json(out, {**json.loads(out.read_text()), "metric": value})
+    before = out.read_bytes()
+    _extra_turn(run)
+    with pytest.raises(ValueError, match="JSON compliant"):
+        harvest_to_jsonl([run], out, cfg, append_dedup=True)
+    assert out.read_bytes() == before

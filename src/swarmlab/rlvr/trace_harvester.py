@@ -562,7 +562,8 @@ def _step_counts(entries: Iterable[object]) -> Counter[bytes]:
                 meter = _METER.search(value)
                 if meter and meter.end() == len(value):
                     fields[index] = value[: meter.start()]
-        counts[hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).digest()] += 1
+        encoded = json.dumps(fields, sort_keys=True, allow_nan=False).encode()
+        counts[hashlib.sha256(encoded).digest()] += 1
     return counts
 
 
@@ -613,7 +614,9 @@ class _Quarantine:
         self.divergent_records: set[str] = set()
         self.incomplete_ancestors: set[str] = set()
         self.projections: dict[str, list[Mapping[str, object]]] = {}
-        self.attempt_metadata: dict[str, Mapping[str, object]] = {}
+        self.attempt_metadata: dict[str, list[Mapping[str, object]]] = {}
+        # Prior rows without attempt_id: (record_id, witness, dropped, ancestor loss).
+        self.unowned: list[tuple[str, Mapping[str, object], bool, bool]] = []
 
     def note_steps(
         self,
@@ -630,32 +633,81 @@ class _Quarantine:
         if indexed:
             self.indexed.setdefault(node, []).append(counts)
 
+    def spellings(self, ids: set[str]) -> set[str]:
+        """Add the raw and exported spelling of every attempt ID."""
+        aliases = self.lineage.aliases
+        expanded = ids | {aliases[aid] for aid in ids if aid in aliases}
+        return expanded | {raw for raw, safe in aliases.items() if safe in expanded}
+
+    def record_owners(self, rid: str) -> set[str]:
+        """Attempts that own a prior row, also when only its receipt links them.
+
+        Stop at attempts and at other records. Walking past them would credit
+        this row's steps to another attempt that shares a rollout, and could
+        hide that attempt's own loss.
+        """
+        start: _Node = ("record", rid)
+        if direct := {aid for kind, aid in self.edges.get(start, ()) if kind == "attempt"}:
+            return direct
+        owners: set[str] = set()
+        receipts: set[str] = set()
+        seen: set[_Node] = {start}
+        pending: list[_Node] = [start]
+        while pending:
+            for node in self.edges.get(pending.pop(), ()):
+                if node in seen:
+                    continue
+                seen.add(node)
+                kind, identity = node
+                if kind == "attempt":
+                    owners.add(identity)
+                elif kind != "record":
+                    pending.append(node)
+                    if kind == "receipt":
+                        receipts.add(identity)
+        # A foreign trajectory can claim the same receipt. The record ID hashes
+        # the exported owner, so use it to choose when it can be recomputed.
+        aliases = self.lineage.aliases
+        exact = {
+            aid
+            for aid in owners
+            for receipt in receipts
+            if rid
+            in (compute_record_id(aid, receipt), compute_record_id(aliases.get(aid, aid), receipt))
+        }
+        return exact or owners
+
+    def adopt_unowned(self) -> None:
+        for rid, witness, dropped, incomplete in self.unowned:
+            for aid in self.record_owners(rid):
+                self.projections.setdefault(aid, []).append(witness)
+                if dropped:
+                    self.dropped.add(aid)
+                if incomplete:
+                    self.incomplete_ancestors.add(aid)
+
     def resolve_steps(self) -> None:
         # Prefer retained rows, including an explicitly empty trajectory.
         # Only when none are retained can an index stand in as a reference.
         coverage: dict[str, _StepCoverage] = {}
         aliases = self.lineage.aliases
         for node, copies in self.copies.items():
-            owners = [node] if node[0] == "attempt" else self.edges.get(node, ())
-            for kind, aid in owners:
-                if kind == "attempt":
-                    owner = coverage.setdefault(aliases.get(aid, aid), _StepCoverage())
-                    for written, counts in copies:
-                        owner.observe(counts, written)
-                    for counts in self.indexed.get(node, ()):
-                        if owner.indexed is None:
-                            owner.indexed = Counter()
-                        for key, count in counts.items():
-                            owner.indexed[key] = max(owner.indexed[key], count)
+            owners = {node[1]} if node[0] == "attempt" else self.record_owners(node[1])
+            for aid in owners:
+                owner = coverage.setdefault(aliases.get(aid, aid), _StepCoverage())
+                for written, counts in copies:
+                    owner.observe(counts, written)
+                for counts in self.indexed.get(node, ()):
+                    if owner.indexed is None:
+                        owner.indexed = Counter()
+                    for key, count in counts.items():
+                        owner.indexed[key] = max(owner.indexed[key], count)
         for aid, owner in coverage.items():
             if owner.lost():
                 self.dropped.add(aid)
-        self.dropped.update(raw for raw, safe in aliases.items() if safe in self.dropped)
+        self.dropped = self.spellings(self.dropped)
         for rid in self.prior_ids:
-            if any(
-                kind == "attempt" and aid in self.dropped
-                for kind, aid in self.edges.get(("record", rid), ())
-            ):
+            if self.record_owners(rid) & self.dropped:
                 self.divergent_records.add(rid)
 
     def resolve_evidence(self, extras: Sequence[str]) -> None:
@@ -679,6 +731,7 @@ class _Quarantine:
                     combined.turns.update(part.turns)
                     combined.incomplete |= part.incomplete
                 self.evidence[node] = combined
+        self.adopt_unowned()
         self.resolve_steps()
         self.dropped.update({redact_secrets(aid, extras) for aid in self.dropped})
 
@@ -687,24 +740,32 @@ class _Quarantine:
         # parent compare its turns to the ledger aggregate, not an empty trace.
         for trace in traces:
             self.projections.setdefault(trace.attempt_id.strip(), []).append(trace.witness_meta)
+        # Group both spellings: a prior row can use the raw ID that is now
+        # masked. Keep every copy so the order of the runs does not matter.
         aliases = self.lineage.aliases
-        for raw, safe in aliases.items():
-            if raw in self.attempt_metadata:
-                self.attempt_metadata.setdefault(safe, self.attempt_metadata[raw])
+        exported: dict[str, list[Mapping[str, object]]] = {}
+        unexported: dict[str, list[Mapping[str, object]]] = {}
+        for grouped, source in (
+            (exported, self.projections),
+            (unexported, self.attempt_metadata),
+        ):
+            for aid, copies in source.items():
+                grouped.setdefault(aliases.get(aid, aid), []).extend(copies)
         damaged = self.dropped | self.incomplete_ancestors
         for (kind, aid), evidence in self.evidence.items():
             if kind != "attempt":
                 continue
-            projections = self.projections.get(aliases.get(aid, aid)) or [
-                self.attempt_metadata.get(aid, {})
-            ]
+            safe = aliases.get(aid, aid)
+            projections = exported.get(safe) or unexported.get(safe) or [{}]
             if any(evidence.missing_from(meta) for meta in projections):
                 damaged.add(aid)
         # Start at children so an attempt with its own loss can also have a
         # damaged ancestor. Follow known edges even across runs and append rows.
-        damaged.update(raw for raw, safe in aliases.items() if safe in damaged)
+        damaged = self.spellings(damaged)
         children = {child for aid in damaged for child in self.lineage.children.get(aid, ())}
-        self.incomplete_ancestors.update(children | self.lineage.descendants(children))
+        self.incomplete_ancestors = self.spellings(
+            self.incomplete_ancestors | children | self.lineage.descendants(children)
+        )
 
     def register_attempt(self, aid: str, obj: Mapping[str, object]) -> None:
         aid = aid.strip()
@@ -755,15 +816,23 @@ class _Quarantine:
         if record:
             witness = _as_dict(obj.get("witness_meta")) or {}
             evidence.observe(witness)
+            evidence.incomplete |= obj.get("provenance_incomplete") is True
+            # Rows written before the loss flag existed still carry the clip marker.
+            dropped = obj.get("trajectory_steps_dropped") is True or any(
+                step.get("source") == "trajectory" and step.get("trajectory_clipped") is True
+                for item in _as_list(obj.get("tool_trace")) or ()
+                if (step := _as_dict(item)) is not None
+            )
+            incomplete = obj.get("ancestor_evidence_incomplete") is True
             if aid := _as_nonempty_str(obj.get("attempt_id")):
                 self.projections.setdefault(aid.strip(), []).append(witness)
-                if obj.get("ancestor_evidence_incomplete") is True:
+                if dropped:
+                    self.dropped.add(aid.strip())
+                if incomplete:
                     self.incomplete_ancestors.add(aid.strip())
-            evidence.incomplete |= obj.get("provenance_incomplete") is True
-            if obj.get("trajectory_steps_dropped") is True and (
-                aid := _as_nonempty_str(obj.get("attempt_id"))
-            ):
-                self.dropped.add(aid.strip())
+            else:
+                # The owner may only be known once every ledger is loaded.
+                self.unowned.append((record, witness, dropped, incomplete))
         if marked or is_gym_quarantined(obj) or (payload and is_gym_quarantined(payload)):
             self.blocked.update(nodes)
             if record:
@@ -882,7 +951,7 @@ class HarvestedTrace:
 
     Additive v1 evidence: missing flags on legacy rows are unknown, not false.
     Dropped means trajectory normalization lost steps or an attributable record,
-    including a step missing from the written copies or, if none were written,
+    or any copy had more than ``max_trace_events`` steps. It also includes a step missing from the written copies or, if none were written,
     from the indexed copies. Without either reference, disagreement between
     rejected copies counts as loss. Verification status is not step content,
     but a missing transcript can change prompt splitting and redaction.
@@ -1387,9 +1456,9 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
                 metadata[k] = str(v)
         # Projection also sees stringified legacy metadata, not just raw JSON strings.
         counters.quarantine.evidence[("attempt", attempt_id.strip())].observe(metadata)
-        counters.quarantine.attempt_metadata[attempt_id.strip()] = {
-            key: metadata[key].strip() for key in _IDENTITY_FIELDS if key in metadata
-        }
+        counters.quarantine.attempt_metadata.setdefault(attempt_id.strip(), []).append(
+            {key: metadata[key].strip() for key in _IDENTITY_FIELDS if key in metadata}
+        )
         attempts[attempt_id] = _ParsedAttempt(
             attempt_id=attempt_id,
             problem_id=problem_id,
@@ -3011,9 +3080,15 @@ def _harvest_single_run(
         receipt_index = _load_receipts(ledger_dir, counters)
         relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
         trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
-        # A normalized bucket under the wrong problem is never projected.
-        for aid, problem in trajectory_steps:
-            if aid not in attempts or attempts[aid].problem_id != problem:
+        # A normalized bucket under the wrong problem is never projected. Steps
+        # past the event cap are not either. Check here, before clipping, so an
+        # exported, rejected or skipped copy cannot hide what the cap removed.
+        for (aid, problem), steps in trajectory_steps.items():
+            if (
+                aid not in attempts
+                or attempts[aid].problem_id != problem
+                or len(steps) > config.max_trace_events
+            ):
                 counters.quarantine.dropped.add(aid.strip())
 
     run_id = status.run_id or telemetry.run_id or run_dir.name
@@ -3857,11 +3932,15 @@ def harvest_to_jsonl(
     each invocation: the JSONL stores only retained rows, not removal history.
     If no row is retained for an attempt, external index rows are a reference
     for steps only. This comparison does not judge their turn models: readers
-    must check the indexed corpus too or account for Lane 18's unseen-ancestor
-    count. A bare ID supplies no step content; a matching ledger copy can stand
-    in, but cannot silently cover its own closed model label. With no row
-    retained, step comparison does not flag a turn in such a copy whose model
-    name is unknown or missing, or a difference between two such copies.
+    must check the indexed corpus too. With a bare-ID index, or when only a
+    rejected ledger copy of an ancestor exists, the ancestor is known here but
+    has no row in this output, so ``unknown_parents`` does not count it. Lane 18
+    must count the ancestors missing from the corpus itself, not rely on
+    ``unknown_parents`` alone. A bare ID supplies no step content; a matching
+    ledger copy can stand in, but cannot silently cover its own closed model
+    label or steps past ``max_trace_events``. With no row retained, step
+    comparison does not flag a turn in such a copy whose model name is unknown
+    or missing, or a difference between two such copies.
     Compare step content, not verification status. Changed redaction or
     size settings can flag a difference. For a rejected copy whose ID is now
     masked, an exact match to the prior raw-ID projection also counts. In the
@@ -3915,7 +3994,13 @@ def harvest_to_jsonl(
                     "trajectory_steps_dropped",
                     aid in quarantine.dropped or rid in quarantine.divergent_records,
                 ),
-                ("ancestor_evidence_incomplete", aid in quarantine.incomplete_ancestors),
+                (
+                    "ancestor_evidence_incomplete",
+                    aid in quarantine.incomplete_ancestors
+                    or not quarantine.incomplete_ancestors.isdisjoint(
+                        quarantine.record_owners(rid)
+                    ),
+                ),
                 (
                     "provenance_incomplete",
                     evidence.missing_from(_as_dict(prior.get("witness_meta")) or {}),
@@ -3923,7 +4008,9 @@ def harvest_to_jsonl(
             )
             if lost and prior.get(key) is not True
         }
-        retained.append(json.dumps({**prior, **updates}, sort_keys=True) if updates else line)
+        retained.append(
+            json.dumps({**prior, **updates}, sort_keys=True, allow_nan=False) if updates else line
+        )
     report = counters.freeze()
 
     output_lines = [*retained, *(trace.to_json() for trace in traces)]
