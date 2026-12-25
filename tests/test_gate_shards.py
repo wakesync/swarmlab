@@ -57,7 +57,7 @@ def _capture_commands(
     return seen
 
 
-@pytest.mark.parametrize("total", [1, 2, 3, 4])
+@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8])
 def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
     tests_dir = ROOT / "tests"
     expected = sorted(
@@ -78,13 +78,13 @@ def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
 
 def test_partition_is_deterministic_and_ignores_input_order() -> None:
     files = gate._discover_test_files()
-    assert gate._partition_tests(files, 4) == gate._partition_tests(files[::-1], 4)
+    assert gate._partition_tests(files, 8) == gate._partition_tests(files[::-1], 8)
 
 
-def test_four_shards_are_balanced_by_recorded_seconds() -> None:
+def test_eight_shards_are_balanced_by_recorded_seconds() -> None:
     loads = [
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
-        for shard in gate._partition_tests(gate._discover_test_files(), 4)
+        for shard in gate._partition_tests(gate._discover_test_files(), 8)
     ]
     assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
 

@@ -996,6 +996,7 @@ class CommandResult(BaseModel):
     stdout: str
     stderr: str
     elapsed_ms: float = Field(ge=0)
+    guest_uid: int | None = None
 
 
 class _CrngReseedReply(BaseModel):
@@ -1388,6 +1389,7 @@ class FirecrackerInteractiveSession:
 
         # Unlike kernel vhost-vsock, each FC UDS has an independent CID namespace.
         self.guest_cid = 3
+        self.guest_uid: int | None = None
         self.snapshot_memory = snapshot_memory
         self.restored_from_snapshot = False
         self.boot_ms = 0.0
@@ -1997,8 +1999,9 @@ class FirecrackerInteractiveSession:
                     4.0,
                 )
                 result = CommandResult.model_validate_json(raw)
-                if result.exit_code:
+                if result.exit_code or (result.guest_uid is not None and result.guest_uid != 1000):
                     raise RuntimeError("guest uid or work drive check failed")
+                self.guest_uid = result.guest_uid
                 ready_ok = True
                 break
             except (OSError, ValueError, GuestTransportError, GuestTimeoutError) as exc:

@@ -16,10 +16,10 @@ python3 -B scripts/gate.py arch
 python3 -B scripts/gate.py docs
 ```
 
-CI splits `gate.py all` across parallel runners: `gate (static)` runs `gate.py static` (every gate except `test`), and `gate (test-1)` to `gate (test-4)` run one shard each. The required `gates` check passes only if all of them pass. Reproduce a failing shard locally with:
+CI splits `gate.py all` across parallel runners: `gate (static)` runs `gate.py static` (every gate except `test`), and `gate (test-1)` to `gate (test-8)` run one shard each. The required `gates` check passes only if all of them pass. Reproduce a failing shard locally with:
 
 ```bash
-python3 -B scripts/gate.py test --shard 2/4
+python3 -B scripts/gate.py test --shard 2/8
 ```
 
 `gate.py all --jobs 4` runs gates and test shards side by side, without the Smithers cache. A shard that fails there is run again alone. If it then passes, the result is `INFRA_FAIL`, because only the load broke it.

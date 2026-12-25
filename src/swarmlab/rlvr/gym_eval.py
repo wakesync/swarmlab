@@ -1,0 +1,191 @@
+"""Frozen Loop 2 protocol. Inputs are trusted builder exports and Witness grades.
+
+Hashes detect changes, not authorship. Receipt IDs are references, not signature checks.
+One base checkpoint (seed 0), three adapters per arm (seeds 1..3).
+"""
+
+import hashlib
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass
+from fractions import Fraction
+from itertools import product
+from pathlib import Path
+from typing import Any
+
+from swarmlab.rlvr import distill as d
+
+Row = dict[str, Any]
+FILES = dict(
+    A="arm_base.jsonl",
+    B="arm_openfrontier.jsonl",
+    C="arm_unverified_matched.jsonl",
+    D="arm_swarmlab_verified.jsonl",
+    repo="held_out_repo.jsonl",
+    harness="held_out_harness.jsonl",
+)
+SEEDS = (1, 2, 3)
+STUDENT = "Qwen/Qwen3.5-4B"
+
+
+def canonical(value: object) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@dataclass
+class Gym:
+    sha: str
+    arms: dict[str, list[Row]]
+    tasks: list[str]
+    budget: int
+
+
+def preflight(path: Path) -> Gym:
+    (manifest,) = d.read_rows(path)
+    sha = manifest.pop("sha256")
+    if digest(canonical(manifest)) != sha or manifest["student"] != STUDENT:
+        raise ValueError("manifest hash or student mismatch")
+    splits = manifest["splits"]
+    if set(splits) != set(FILES.values()):
+        raise ValueError("unexpected splits")
+    arms: dict[str, list[Row]] = {}
+    for arm, file in FILES.items():
+        source = path.parent / file
+        rows = d.read_rows(source)
+        blob = "".join(canonical(row) + "\n" for row in rows)
+        if (
+            source.read_bytes() != blob.encode()
+            or splits[file] != dict(rows=len(rows), sha256=digest(blob))
+            or bool(rows) == (arm == "A")
+        ):
+            raise ValueError(f"{file}: split hash, count or emptiness mismatch")
+        if any(d.classify_data_rights(row) != "green" for row in rows):
+            raise ValueError("non-GREEN export")
+        arms[arm] = [{**r.get("metadata", {}), **r} for r in rows]
+    d.validate_splits(arms["B"] + arms["C"] + arms["D"], arms["repo"], arms["harness"])
+    teachers: dict[str, set[str]] = {}
+    families: Counter[str] = Counter()
+    for a in "BCD":
+        counts = Counter(str(r["problem_family"]).strip().casefold() for r in arms[a])
+        if len(counts) != 16 or set(counts.values()) != {20} or (families and counts != families):
+            raise ValueError("expected matched 16 x 20 families")
+        families = counts
+        teachers[a] = {
+            re.sub(r"[:@][a-z0-9._-]+$", "", str(r["served_model"]).strip().lower().split("/")[-1])
+            for r in arms[a]
+        }
+    if (
+        any(len(t) != 1 for t in teachers.values())
+        or teachers["C"] != teachers["D"]
+        or teachers["B"] == teachers["D"]
+    ):
+        raise ValueError("expected one shared C/D teacher and distinct B teacher")
+    budget = manifest["training_budget"]
+    for arm in "BCD":
+        rows = arms[arm]
+        counts = [r["token_count"] for r in rows]
+        if any(type(n) is not int or n <= 0 for n in counts) or sum(counts) != budget:
+            raise ValueError("invalid token budget")
+        if arm != "B" and any(r["witness_verified"] is not (arm == "D") for r in rows):
+            raise ValueError("incorrect Witness lane")
+    tasks = sorted({d.canonical_problem_id(r) or "" for r in arms["repo"] + arms["harness"]})
+    if (
+        len(tasks) != 8
+        or any(":" not in t for t in tasks)
+        or len({t.split(":")[0] for t in tasks}) != 2
+    ):
+        raise ValueError("expected eight pack-qualified tasks across two packs")
+    return Gym(sha, arms, tasks, budget)
+
+
+def headroom(rate: float) -> None:
+    if not 0.05 <= rate <= 0.60:
+        raise ValueError(f"base headroom stop: {rate:.2%} outside 5% to 60%")
+
+
+def sign_flip(delta: list[int]) -> Fraction:
+    """Inclusive one-sided tail, integer units of 1/96 to avoid rounding ties."""
+    observed = sum(delta)
+    hits = sum(sum(draw) >= observed for draw in product(*[(x, -x) for x in delta]))
+    return Fraction(hits, 2 ** len(delta))
+
+
+def grades(
+    gym: Gym, rows: list[Row], *, base_only: bool = False
+) -> dict[tuple[str, int, str], int]:
+    expected = {
+        (a, s, t, i)
+        for a in ("A" if base_only else "ABCD")
+        for s in ((0,) if a == "A" else SEEDS)
+        for t in gym.tasks
+        for i in range(32)
+    }
+    result: dict[tuple[str, int, str], int] = {}
+    for r in rows:
+        a, s, t, i = r["arm"], r["seed"], r["task_id"], r["sample"]
+        key = (a, s, t, i)
+        if (
+            type(s) is not int
+            or type(i) is not int
+            or type(r["passed"]) is not bool
+            or key not in expected
+            or r["manifest_sha256"] != gym.sha
+        ):
+            raise ValueError("invalid, duplicate or unbound grade")
+        expected.remove(key)
+        result[a, s, t] = result.get((a, s, t), 0) + int(r["passed"])
+    if expected:
+        raise ValueError("incomplete grades")
+    headroom(sum(result["A", 0, t] for t in gym.tasks) / 256)
+    return result
+
+
+def evaluate(gym: Gym, rows: list[Row]) -> Row:
+    scores = grades(gym, rows)
+
+    def score(a: str, s: int, t: str) -> int:
+        return scores[a, 0 if a == "A" else s, t]
+
+    totals = {a: [sum(score(a, s, t) for s in SEEDS) for t in gym.tasks] for a in "ABCD"}
+    comparisons: Row = {}
+    for a in "ABC":
+        delta = [x - y for x, y in zip(totals["D"], totals[a], strict=True)]
+        comparisons[a] = dict(lift=sum(delta) / 768, p=float(sign_flip(delta)), task_delta_96=delta)
+    base = comparisons["A"]
+    control = comparisons["C"]
+    seed_delta = [sum(score("D", s, t) - score("A", s, t) for t in gym.tasks) for s in SEEDS]
+    packs = {t.split(":")[0] for t in gym.tasks}
+    pack_delta = {
+        p: sum(
+            v
+            for t, v in zip(gym.tasks, base["task_delta_96"], strict=True)
+            if t.startswith(p + ":")
+        )
+        for p in packs
+    }
+    passed = (
+        base["lift"] >= 0.20
+        and base["p"] <= 0.05
+        and min(seed_delta) > 0
+        and min(pack_delta.values()) >= 0
+    )
+    verified = passed and control["lift"] >= 0.10 and control["p"] <= 0.05
+    return dict(
+        manifest_sha256=gym.sha,
+        grades_sha256=digest(canonical(sorted(map(canonical, rows)))),
+        receipt_ids=sorted({r["receipt_id"] for r in rows if r.get("receipt_id")}),
+        tasks=gym.tasks,
+        pass_counts_96=totals,
+        D_vs=comparisons,
+        seed_delta_counts=seed_delta,
+        pack_delta_counts=pack_delta,
+        verdict="PASS" if passed else "FAIL",
+        claim="verification" if verified else "distillation-lift-only" if passed else "none",
+    )

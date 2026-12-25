@@ -5,7 +5,131 @@ from pathlib import Path
 
 import pytest
 
+from swarmlab.contracts.hashing import compute_receipt_id, sha256_text
+from swarmlab.contracts.models import VerificationReceipt
+from swarmlab.contracts.open_weight import open_identity
+from swarmlab.harness import live_agent
 from swarmlab.rlvr import distill as d
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        *(
+            (name, True)
+            for name in (
+                "Qwen/Qwen3-235B-A22B-Instruct-2507",
+                "Qwen/Qwen2.5-7B-Instruct",
+                "qwen/qwen3-coder:free",
+                "qwen/qwen4-35b:Q4_K_M",
+                "deepseek/deepseek-chat-v3.1",
+                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                "deepseek/deepseek-v4.1-flash",
+                "zai-org/GLM-5.3-FP8",
+                "THUDM/glm-4-9b-chat",
+                "z-ai/glm-5",
+                "openai/gpt-oss-120b",
+                "meta-llama/Llama-3.3-70B-Instruct",
+                "moonshotai/Kimi-K2-Instruct",
+            )
+        ),
+        *(
+            (name, False)
+            for name in (
+                "claude-qwen3",
+                "opus-5",
+                "sonnet-5",
+                "haiku-5",
+                "fable-5",
+                "gpt-4o",
+                "gpt-5",
+                "gpt-6-llama",
+                "o1",
+                "o3-mini",
+                "o4",
+                "gemini-4",
+                "grok-4",
+                "openai/gpt-6-qwen",
+                "openai/gpt-6-astra-qwen",
+                "mystery-custom-model",
+                "evil/qwen3-235b",
+                "vendor/model:free",
+                "oss/model",
+                "qwen/llama-4",
+                "qwen3:claude",
+                "qwen3-mystery:free",
+                "glm-5:unknown",
+                "",
+                " ",
+                " qwen3",
+                "qwen3\n",
+                "qwen3\x00",
+                "qwen\t3",
+            )
+        ),
+    ],
+)
+def test_live_and_distill_open_checkpoint_parity(model: str, expected: bool) -> None:
+    for other in (model, "llama-3"):
+        turn = dict(rights_class="open_weight_oss", served_model=model, provider_model=other)
+        row = dict(turn, provider_model_verified=True)
+        green = d.classify_data_rights(row) == d.DataRightsLane.GREEN
+        assert live_agent._is_verified_open_turn(turn) == green == (expected and other == model)
+
+
+@pytest.mark.parametrize(
+    "model", ["google/gemma-3-27b-it", "qwen/qwen3-max", "mistral-large", "agy/neon", "gpt6"]
+)
+def test_router_fields_shared_policy(model: str) -> None:
+    turn = dict(rights_class="open_weight_oss", served_model=model, provider_model=model)
+    fields = live_agent._router_fields(turn, [], [])
+    if model == "google/gemma-3-27b-it":
+        assert fields == turn
+        assert live_agent._is_verified_open_turn(fields)
+    else:
+        assert fields["rights_class"] == "closed_frontier_quarantined"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "together/zai-org/glm-5:unknown",
+        "fireworks/qwen/qwen3:custom-unverified",
+        "together/qwen3-235b:mystery",
+    ],
+)
+def test_cloud_rejects_opaque_tags(model: str) -> None:
+    assert open_identity(model) is None
+
+
+@pytest.mark.parametrize(
+    ("served", "provider"),
+    [
+        ("ollama/qwen3:8b", "ollama/qwen3:235b"),
+        ("ollama/llama-3.3:70b", "ollama/llama-3.3:8b"),
+        ("local/qwen3:8b", "local/qwen3:235b"),
+        ("local/qwen3:custom-finetune", "qwen/qwen3"),
+    ],
+)
+def test_local_checkpoint_mismatch(served: str, provider: str) -> None:
+    assert open_identity(served) != open_identity(provider)
+    turn = dict(rights_class="open_weight_oss", served_model=served, provider_model=provider)
+    assert not live_agent._is_verified_open_turn(turn)
+    assert (
+        d.classify_data_rights(dict(turn, provider_model_verified=True)) != d.DataRightsLane.GREEN
+    )
+
+
+def test_live_and_distill_ignore_only_routing_and_quantization_labels() -> None:
+    turn = dict(
+        rights_class="open_weight_oss",
+        served_model="glm-5.3",
+        provider_model="zai-org/GLM-5.3-FP8:free",
+    )
+    assert live_agent._is_verified_open_turn(turn)
+    assert (
+        d.classify_data_rights(dict(turn, provider_model_verified=True)) == d.DataRightsLane.GREEN
+    )
 
 
 def example(name: str) -> d.Row:
@@ -244,7 +368,7 @@ def test_provenance() -> None:
         d.classify_data_rights(
             dict(row, served_model="vllm/Qwen4@abc", provider_model="local/qwen4:tag")
         )
-        == "green"
+        == "amber"
     )
 
 
@@ -883,3 +1007,259 @@ def test_empty_assistant_turns_are_refused(tmp_path: Path, turn: d.Row) -> None:
         dict(turn),
     ]
     assert ("sft_train", "messages", "empty assistant turn") in refused(tmp_path / "multi", rows2)
+
+
+ATTEMPT = "sweep-episode-0123456789"
+PATCH = """--- a/query.py
++++ b/query.py
+@@ -4,2 +4,2 @@
+ def group(raw):
+-    return parse_qs(raw)
++    return parse_qs(raw, keep_blank_values=True)
+"""
+
+
+def witness(**changes: object) -> d.Row:
+    raw: d.Row = dict(
+        receipt_id="0" * 64,
+        attempt_id=ATTEMPT,
+        problem_id="oss-ticket-pack-v1:query",
+        patch_sha256=sha256_text(PATCH),
+        verdict="pass",
+        metric_value=1,
+        sandbox_kind="openswarm_firecracker",
+        security_acceptance=True,
+        stdout_sha256="0" * 64,
+        stderr_sha256="0" * 64,
+        duration_seconds=1,
+        environment_digest="1" * 64,
+        replayed_from_base_sha="2" * 40,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    raw.update(changes)
+    raw["receipt_id"] = compute_receipt_id(VerificationReceipt.model_validate(raw))
+    return raw
+
+
+def test_receipt_binding(tmp_path: Path) -> None:
+    row: d.Row = dict(
+        pack="oss-ticket-pack-v1",
+        task_id="query",
+        episode_id=ATTEMPT,
+        diff=PATCH,
+        witness_verified=False,
+    )
+    receipt = witness()
+    folder = tmp_path / "receipts"
+    folder.mkdir()
+    (folder / "r.json").write_text(json.dumps(receipt, indent=2))
+    result = d.attest_witness_receipts([row], tmp_path)[0]
+    assert result["witness_verified"] and result["witness_receipt_id"] == receipt["receipt_id"]
+    assert result["witness_patch_sha256"] == sha256_text(PATCH) and not row["witness_verified"]
+    for bad in (
+        witness(verdict="fail"),
+        witness(problem_id="query"),
+        witness(attempt_id="x" * 20),
+        witness(patch_sha256=None),
+        witness(patch_sha256="0" * 64),
+        witness(security_acceptance=False),
+        witness(
+            sandbox_kind="local_process", security_acceptance=False, allow_unsandboxed_reason="dev"
+        ),
+    ):
+        rejected = d.attest_witness_receipts([result], [bad])[0]
+        assert not rejected["witness_verified"] and "witness_receipt_id" not in rejected
+    for edit in (
+        dict(diff=""),
+        dict(diff="different", patch_sha256=sha256_text(PATCH)),
+        dict(attempt_id="other"),
+        dict(patch_sha256="0" * 64),
+    ):
+        assert not d.attest_witness_receipts([{**result, **edit}], [receipt])[0]["witness_verified"]
+    for malformed in ({}, dict(receipt, receipt_id="0" * 64), dict(receipt, patch_sha256="0" * 64)):
+        with pytest.raises(ValueError):
+            d.attest_witness_receipts([row], [receipt, malformed])
+
+
+@pytest.mark.parametrize(
+    "other", ["fail", "timeout", "error", "rejected_hostile", "rejected_vacuous"]
+)
+def test_receipt_conflict_and_answer(other: str) -> None:
+    row: d.Row = dict(
+        problem_id="oss-ticket-pack-v1:query",
+        attempt_id=ATTEMPT,
+        diff=PATCH,
+        messages=[dict(role="assistant", content=PATCH)],
+    )
+    records = [witness(), witness(verdict=other)]
+    for order in (records, records[::-1]):
+        result = d.attest_witness_receipts([row], order)[0]
+        assert not result["witness_verified"]
+        assert "conflicting" in result["witness_rejection_reason"]
+    edited = dict(row, messages=[dict(role="assistant", content="UNRELATED TAMPERED ANSWER")])
+    assert not d.attest_witness_receipts([edited], [witness()])[0]["witness_verified"]
+    for key in ("messages_sha256", "trajectory_sha256"):
+        bound = witness(metadata={key: d.witness_messages_sha256(row)})
+        mismatched = witness(metadata={key: d.witness_messages_sha256(edited)})
+        assert not d.attest_witness_receipts([edited], [mismatched])[0]["witness_verified"]
+        assert d.attest_witness_receipts([row], [bound])[0]["witness_verified"]
+        assert not d.attest_witness_receipts([edited], [bound])[0]["witness_verified"]
+        wrong = witness(metadata={key: "0" * 64})
+        assert not d.attest_witness_receipts([row], [wrong, witness()])[0]["witness_verified"]
+
+
+def test_witness_cli(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    rows = pack_corpus()
+    for name in ("sft_train", "unverified", "openfrontier"):
+        rows[name] = pack_row(name, "oss-ticket-pack-v1:query", harness_id="sweep")
+    rows["sft_train"].update(
+        attempt_id=ATTEMPT, episode_id=ATTEMPT, diff=PATCH, witness_verified=False
+    )
+    rows["sft_train"]["messages"][0]["content"] = PATCH
+    events = write_events(tmp_path / "events", list(rows.values()))
+    source = write_corpus(tmp_path / "in", attested(rows))
+    emit = [
+        sys.executable,
+        "scripts/witness_verify_pack.py",
+        str(source / "sft_train.jsonl"),
+        "--out",
+    ]
+    dev = tmp_path / "dev"
+    subprocess.run([*emit, dev, "--allow-local-dev-sandbox-reason", "trusted fixture"], check=True)
+    assert d.read_rows(dev)[0]["verdict"] == "pass"
+    assert d.read_rows(dev)[0]["metadata"]["messages_sha256"] == d.witness_messages_sha256(
+        rows["sft_train"]
+    )
+    assert not d.attest_witness_receipts([rows["sft_train"]], dev)[0]["witness_verified"]
+
+    class Worker(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == dict(
+                problem_id="oss-ticket-pack-v1:query", attempt_id=ATTEMPT, diff=PATCH
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(witness()).encode())
+
+    receipts = tmp_path / "trusted"
+    with HTTPServer(("127.0.0.1", 0), Worker) as server:
+        thread = Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        subprocess.run(
+            [*emit, receipts, "--worker-url", f"http://127.0.0.1:{server.server_port}"], check=True
+        )
+        thread.join(5)
+    cli = [sys.executable, "scripts/run_distill_ablation.py"]
+    checked = tmp_path / "checked"
+    subprocess.run(
+        [*cli, "attest-witness", source, "--receipts", receipts, "--out", checked], check=True
+    )
+    subprocess.run(
+        [
+            *cli,
+            "build-ablation",
+            checked,
+            "--events",
+            events,
+            "--student",
+            "qwen",
+            "--receipts",
+            receipts,
+            "--out",
+            tmp_path / "built",
+        ],
+        check=True,
+    )
+    assert d.read_rows(checked / "sft_train.jsonl")[0]["witness_verified"]
+    forged = tmp_path / "forged"
+    forged.write_text(json.dumps(witness(attempt_id="x" * 20)))
+    for bad in (dev, forged):
+        with pytest.raises(d.AblationInputError, match="witness_verified"):
+            d.build_ablation(checked, events, tmp_path / "blocked", "qwen", receipts=bad)
+
+    forged.write_text(json.dumps(dict(witness(), receipt_id="1" * 64)))
+    with pytest.raises(d.AblationInputError, match="invalid Witness receipts"):
+        d.build_ablation(checked, events, tmp_path / "blocked", "qwen", receipts=forged)
+    events.write_text("")
+    with pytest.raises(d.AblationInputError, match="router_events"):
+        d.build_ablation(checked, events, tmp_path / "blocked", "qwen", receipts=receipts)
+
+
+def test_ticket_guest_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import runpy
+    from unittest.mock import patch
+
+    local = runpy.run_path("scripts/witness_verify_pack.py")["local"]
+    monkeypatch.setitem(local.__globals__, "ROOT", tmp_path)
+    adapters = tmp_path / "src/swarmlab/adapters"
+    adapters.mkdir(parents=True)
+    base = tmp_path / "problems/oss-ticket-pack-v1"
+    base.mkdir(parents=True)
+    (base / "lock.json").write_text("{}")
+    (adapters / "oss_ticket_pack.py").write_text("pack")
+    child = adapters / "_ticket_child.py"
+    child.write_text("first")
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = "true\n"
+        run.return_value.stderr = ""
+        first = local("oss-ticket-pack-v1:query", ATTEMPT, PATCH, None)
+        cmd = run.call_args.args[0]
+        for module in ("oss_ticket_pack.py", "_ticket_child.py"):
+            i = cmd.index(str(adapters / module))
+            assert cmd[i - 1 : i + 2] == [
+                "--ro-bind",
+                str(adapters / module),
+                f"/app/src/swarmlab/adapters/{module}",
+            ]
+        child.write_text("second")
+        second = local("oss-ticket-pack-v1:query", ATTEMPT, PATCH, None)
+        assert first.environment_digest != second.environment_digest
+
+
+@pytest.mark.parametrize(
+    ("verdict", "improved", "expected"),
+    [("pass", False, False), ("pass", True, True), ("fail", True, False)],
+)
+def test_cpu_guest(tmp_path: Path, verdict: str, improved: bool, expected: bool) -> None:
+    import runpy
+
+    guest = runpy.run_path("scripts/witness_verify_pack.py")["_GUEST"]
+    (tmp_path / "cpu_perf_regression.py").write_text(
+        "from types import SimpleNamespace\ndef materialize_task(*args): return None\ndef verify_candidate(*args, **kwargs):\n"
+        + f"    return SimpleNamespace(verdict={verdict!r}, improved={improved!r})\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-IBS", "-c", guest, str(tmp_path), "cpu"],
+        input=json.dumps(["task", PATCH]),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) is expected
+
+
+@pytest.mark.parametrize("pack", ["cpu", "oss"])
+def test_guest_infra_error_emits_no_verdict(tmp_path: Path, pack: str) -> None:
+    import runpy
+
+    guest = runpy.run_path("scripts/witness_verify_pack.py")["_GUEST"]
+    stub = (
+        "from types import SimpleNamespace\n"
+        "def materialize_task(*args): return None\n"
+        "def verify(*args, **kwargs):\n"
+        "    return SimpleNamespace(verdict='pass', improved=True, infra_error='verifier broke')\n"
+        "verify_candidate = verify_ticket_patch = verify\n"
+    )
+    for module in ("cpu_perf_regression", "oss_ticket_pack"):
+        (tmp_path / f"{module}.py").write_text(stub)
+    result = subprocess.run(
+        [sys.executable, "-IBS", "-c", guest, str(tmp_path), pack],
+        input=json.dumps(["task", PATCH]),
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0 and result.stdout == ""
+    assert "verifier broke" in result.stderr

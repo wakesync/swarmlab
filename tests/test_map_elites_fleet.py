@@ -6,7 +6,7 @@ import json
 import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -34,6 +34,7 @@ from swarmlab.telemetry.store import TelemetryStore
 from test_fleet_dvr_board import NoteChat, _problem_stub, _receipt
 from test_live_agent_and_rlvr import WORKER_TOKEN
 from test_referee_wiring import _base_cli_args
+from witness_signing import WITNESS_KEY, sign_receipt, sign_reply
 
 
 def _make_config(
@@ -68,6 +69,11 @@ def _make_config(
         ledger_root=root,
         worker_token=WORKER_TOKEN,
         evidence_floor=evidence_floor,
+        trusted_witness_pubkeys=(
+            (WITNESS_KEY.public_key_hex,)
+            if evidence_floor >= EvidenceLevel.VERIFIED_ORACLE
+            else None
+        ),
         min_witness_replicates=min_witness_replicates,
         concurrency=concurrency,
         handoff=handoff,
@@ -153,7 +159,10 @@ def _make_outcome(
         if environment_digest is not None:
             updates["environment_digest"] = environment_digest
         draft = _receipt(problem, attempt.attempt_id, verdict).model_copy(update=updates)
-        receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
+        if cfg.require_signed_witness and security_acceptance and verdict is Verdict.PASS:
+            receipts.append(sign_receipt(draft, problem, attempt))
+        else:
+            receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
     # Passed only when set, because some tests patch in their own ``lost``.
     stop: dict[str, Any] = {} if lost is None else {"lost": lost}
     recorded = live.record_live_attempt(
@@ -168,6 +177,8 @@ def _make_outcome(
         evidence_floor=cfg.evidence_floor,
         policy=Policy(cfg.min_delta, cfg.noise_floor_ratio, cfg.min_witness_replicates),
         niche_update=runner._niche_update(attempt, status) if runner else None,
+        trusted_witness_pubkeys=cfg.trusted_witness_pubkeys,
+        require_signed=cfg.require_signed_witness,
         **stop,
     )
     candidate = live.measured_candidate(problem, attempt, receipts, cfg.evidence_floor)
@@ -197,12 +208,16 @@ class _FakeAttestedWitness:
         screen_scores: list[float],
         verify_scores: list[float],
         screen_cmd: str | None = None,
+        fail_verify: bool = False,
+        security_acceptance: bool = True,
     ) -> None:
         self._daemon_id = daemon_id
         self._node = node
         self._screen_scores = list(screen_scores)
         self._verify_scores = list(verify_scores)
         self._screen_cmd = screen_cmd
+        self._fail_verify = fail_verify
+        self._security_acceptance = security_acceptance
         self.screen_calls: list[str] = []
         self.verify_calls: list[str] = []
         self._run_seq = 0
@@ -252,32 +267,36 @@ class _FakeAttestedWitness:
         else:
             self.verify_calls.append(verify_cmd)
             metric = self._verify_scores.pop(0)
-            stdout = json.dumps({"score": metric}) + "\n"
-            exit_code = 0
-        return live.RemoteVerifyResult(
-            node=self._node,
-            daemon_id=self._daemon_id,
-            environment_digest="e" * 64,
-            base_sha=base_sha,
-            patch_sha256=live.sha256_utf8(patch),
-            verify_cmd_sha256=live.sha256_utf8(verify_cmd),
-            runner=live.RunnerReceipt(
-                run_id=f"run-{self._run_seq}",
-                node=self._node,
-                exit_code=exit_code,
-                stdout=stdout,
-                stderr="",
-                vm_wall_ms=50.0,
-                total_ms=60.0,
-                timed_out=False,
-                network_mode="none",
-                rootfs_read_only=True,
-                guest_uid=1000,
-                network_interfaces=0,
-                firecracker_rc=0,
-            ),
-            security_acceptance=True,
-        )
+            stdout = "" if self._fail_verify else json.dumps({"score": metric}) + "\n"
+            exit_code = 1 if self._fail_verify else 0
+        envelope: dict[str, Any] = {
+            "node": self._node,
+            "daemon_id": self._daemon_id,
+            "environment_digest": "e" * 64,
+            "base_sha": base_sha,
+            "patch_sha256": live.sha256_utf8(patch),
+            "verify_cmd_sha256": live.sha256_utf8(verify_cmd),
+            "runner_receipt": {
+                "run_id": f"run-{self._run_seq}",
+                "node": self._node,
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": "",
+                "vm_wall_ms": 50.0,
+                "total_ms": 60.0,
+                "timed_out": False,
+                "network_mode": "none",
+                "rootfs_read_only": True,
+                "guest_uid": 1000,
+                "network_interfaces": 0,
+                "firecracker_rc": 0,
+            },
+            "security_acceptance": self._security_acceptance,
+        }
+        params = live._VERIFY_CONTEXT.get()
+        assert params is not None
+        sign_reply({"verify_cmd": verify_cmd, **asdict(params)}, envelope)
+        return live.parse_verify_envelope(envelope)
 
 
 class _PassGate:
@@ -871,7 +890,10 @@ def test_substantive_diff_boundaries_and_batch_verification(tmp_path: Path) -> N
     assert agent_pool._verified_niche_seed_patch(batch1.attempt.attempt_id, attempt_diff) is None
 
     # Repeated identical deterministic receipt IDs in ONE publication batch MUST be accepted!
-    cfg_det = _make_config(tmp_path / "det", min_witness_replicates=3)
+    # Signed receipts carry a nonce and never repeat, so this is an unsigned LIMITED run.
+    cfg_det = _make_config(
+        tmp_path / "det", min_witness_replicates=3, evidence_floor=EvidenceLevel.LIMITED
+    )
     problem_det = cfg_det.tasks[0].problem
     det_out = _make_outcome(
         cfg_det,

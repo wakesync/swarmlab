@@ -104,6 +104,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.rlvr import RLVREnvClient, RLVREnvError, RLVREnvServer, verifiers_rollout_adapter
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
+from witness_signing import WITNESS_KEY, sign_reply
 
 
 def _close(actual: float, expected: float) -> bool:
@@ -160,6 +161,7 @@ class FakeWorker:
     verify_daemon_id: str | None = None
     environment_digest: str = "e" * 64
     on_verify: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+    signed: bool = False
 
     @property
     def url(self) -> str:
@@ -295,6 +297,8 @@ class FakeWorker:
                 "security_acceptance": True,
             }
             envelope.update(self.envelope_override)
+            if self.signed:
+                sign_reply(body, envelope)
             if self.on_verify is not None:
                 self.on_verify(body, envelope)
             return 200, envelope
@@ -3710,6 +3714,7 @@ def test_jail_failure_overrides_earlier_stop(
         witness_host=workers[1].node,
         async_witness=True,
         evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+        trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
     )
     runner = FleetRunner(config)
     acquire = runner.pool.wait_for_lane
@@ -3788,6 +3793,7 @@ def test_strict_health_cancel(
         witness_host=workers[1].node,
         async_witness=asynchronous,
         evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+        trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
     )
     runner = FleetRunner(config)
     acquire = runner.pool.wait_for_lane
@@ -4472,6 +4478,7 @@ def test_reserved_witness_failover(
     workers.append(FakeWorker(node="third", root=root).start())
     bad, peer = sorted(workers[1:], key=lambda w: w.url)
     bad.jailed_verify = peer.jailed_verify = True
+    bad.signed = peer.signed = True
     transport = failure.isnumeric() or failure == "offline"
     runner = FleetRunner(
         FleetConfig(
@@ -4484,6 +4491,7 @@ def test_reserved_witness_failover(
             worker_token=WORKER_TOKEN,
             witness_hosts=(bad.node, peer.node, " TYPO "),
             evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
             acquire_timeout_s=1,
         )
     )
@@ -4537,6 +4545,7 @@ def test_transport_retry_budget(
     workers.append(FakeWorker(node="third", root=root).start())
     bad, peer = sorted(workers[1:], key=lambda w: w.url)
     bad.jailed_verify = peer.jailed_verify = True
+    bad.signed = peer.signed = True
     gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
     runner = FleetRunner(
         FleetConfig(
@@ -4549,6 +4558,7 @@ def test_transport_retry_budget(
             worker_token=WORKER_TOKEN,
             witness_hosts=(bad.node, peer.node),
             evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
             acquire_timeout_s=1,
         )
     )
@@ -5022,8 +5032,8 @@ def test_reasoning_recorded_not_replayed(
 
 
 _OPEN_ROUTE = {
-    "served_model": "oss/model",
-    "provider_model": "vendor/model:free",
+    "served_model": "qwen/qwen3-coder",
+    "provider_model": "qwen/qwen3-coder:free",
     "rights_class": "open_weight_oss",
 }
 _QUARANTINED = {"rights_class": "closed_frontier_quarantined"}

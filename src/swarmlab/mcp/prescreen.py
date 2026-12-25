@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 
 from swarmlab.contracts import ProblemSpec
-from swarmlab.harness._secret_guard import detect_credential
+from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp.models import McpError
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 

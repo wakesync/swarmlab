@@ -1,8 +1,12 @@
 import difflib
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from swarmlab.adapters import cpu_perf_regression as cpu_pack
 from swarmlab.adapters.cpu_perf_regression import list_tasks, materialize_task, verify_candidate
 
 
@@ -111,8 +115,7 @@ def test_noop(tmp_path: Path) -> None:
 def test_invalid_report(tmp_path: Path, raw: str) -> None:
     from unittest.mock import patch
 
-    with patch("subprocess.run") as run:
-        run.return_value.stdout = raw
+    with patch.object(cpu_pack, "_run_worker", return_value=raw):
         result = verify_candidate(materialize_task("rolling", tmp_path), "pass")
         assert result.verdict == "fail" and not result.improved and result.error
 
@@ -144,3 +147,70 @@ def test_stdout_is_not_result_channel(tmp_path: Path) -> None:
     code = (root / "target.py").read_text().replace("    return", noise + "    return")
     result = verify_candidate(root, code)
     assert result.verdict == "pass" and result.speedup != 99.0
+
+
+def test_verifier_outage_is_not_a_wrong_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = materialize_task("rolling", tmp_path)
+    base = (root / "target.py").read_text()
+    for wrong in ("def solve(", "def solve(*args): return []", "--- bad patch", "x = '\ud800'"):
+        result = verify_candidate(root, wrong)
+        assert result.verdict == "fail" and result.infra_error is None, wrong
+
+    def no_spawn(*_args: object, **_kwargs: object) -> None:
+        raise OSError("no processes left")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cpu_pack.subprocess, "Popen", no_spawn)
+        result = verify_candidate(root, base)
+        assert result.verdict == "fail" and "no processes left" in (result.infra_error or "")
+
+    # The worker hides its own spawn failures in a normal report, for the baseline as well.
+    def broken(*_args: object) -> cpu_pack.Result:
+        return cpu_pack.Result(error="worker failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cpu_pack, "_bench", broken)
+        assert "baseline" in (verify_candidate(root, base).infra_error or "")
+
+
+def test_worker_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    code = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'while True: pass'])\n"
+        "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        cpu_pack._run_worker([sys.executable, "-c", code, str(pid_file)], "", 3)
+    stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
+
+    def running() -> bool:
+        # A killed process may stay a zombie until init reaps it, and may vanish mid-read.
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    deadline = time.monotonic() + 5
+    while running():
+        assert time.monotonic() < deadline, "the grandchild is still running"
+        time.sleep(0.05)
+
+
+def test_hanging_submission_is_a_wrong_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = materialize_task("rolling", tmp_path)
+    working = cpu_pack.Result(public_passed=True, hidden_passed=True)
+
+    def bench(_root: Path, source: str, _reps: int) -> cpu_pack.Result:
+        if source == "hang":
+            raise subprocess.TimeoutExpired("bench", 30)
+        return working
+
+    monkeypatch.setattr(cpu_pack, "_bench", bench)
+    result = verify_candidate(root, "hang")
+    assert result.verdict == "fail" and result.error and result.infra_error is None
