@@ -10,7 +10,8 @@ per line) or one JSON array of the same objects:
 - predictions: ``example_id`` and ``score`` in [0, 1], higher meaning "ended", for exactly
   the rows of the evaluated split.
 
-Unknown fields, null, and any other split name (so every held-out row) are refused.
+Unknown fields, null, and any other split name are refused. Only the split name is checked:
+a held-out row renamed to a public split is not detected.
 
 Two kinds of evidence stay apart. ``score_raw`` and ``run`` judge a FILE of predictions.
 ``probe_predictor`` judges a CALLABLE, because only something that can be called again
@@ -818,17 +819,20 @@ def _counts(c: Row) -> str:
 
 def render(report: Row) -> dict[str, bytes]:
     """Both files hold fixed text, numbers and digests only, never text from the inputs."""
-    data, metrics = report["dataset"], report["metrics"]
+    data, metrics, origin = report["dataset"], report["metrics"], report["provenance"]
     warnings = report["warnings"]
     amount = f" with {len(warnings)} warning{'s'[: len(warnings) - 1]}" if warnings else ""
     lines = [
         "# Turn-endpoint score",
         "",
-        f"**{report['verdict']}{amount}** ({report['provenance']['label']}, split `{data['evaluated_split']}`)",
+        f"**{report['verdict']}{amount}** (split `{data['evaluated_split']}`; declared label `{origin['label']}`, origin not verified)",
         "",
         *(f"- **WARNING** `{w['code']}`: {w['message']}" for w in warnings),
         *([""] if warnings else []),
         f"This verdict covers {report['verdict_covers']}.",
+        "",
+        f"Basis of the label `{origin['label']}`: {origin['basis']}.",
+        "This file cannot tell whether the evaluated rows are real, synthetic or altered, and the synthetic rows of the self-test say nothing about them.",
         "",
         f"- Evaluated rows: {data['evaluated_ended']} ended, {data['evaluated_not_ended']} not ended",
         f"- Dataset SHA-256: `{data['sha256'] or 'not available'}`",
