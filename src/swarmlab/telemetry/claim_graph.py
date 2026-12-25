@@ -29,9 +29,11 @@ Rules that refuse the graph, all applied to the status that was submitted:
 - ``UNRESOLVED_CONTRADICTION``: a consensus claim has an unresolved ``contradicts`` or
   ``fails_to_replicate`` edge of equal or higher certainty. Between two claims, ``contradicts``
   counts against both. It is resolved only by a :class:`Resolution` with a reason and a separate
-  citation: not the pin of the edge itself, not the same quote from the same source at another
-  locator, and no quote from a retracted source. Whether the reason is sound and the citation
-  relevant is not checked. A retraction of the contradicting source does not resolve it by itself.
+  citation: not the pin of the edge itself, not the same quote from the same work at another
+  locator or under another ID that the lineage connects to it, and no quote from a retracted source.
+  If the parent is not usable, such a connection stays open. Whether the reason is sound and the
+  citation relevant is not checked. A retraction of the contradicting source does not resolve it by
+  itself.
 - ``DEAD_END_MISMATCH``: ``refuted`` without an unresolved ``contradicts`` edge,
   ``failed_replication`` without an unresolved ``fails_to_replicate`` edge, or ``unreplicated`` with
   one or with a ``replicates`` edge.
@@ -88,7 +90,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self, cast, get_args
@@ -616,6 +618,9 @@ def _rows[M: BaseModel](
 # --- Rules --------------------------------------------------------------------------------------
 
 
+type _Node = tuple[str, str]  # ("locator" or "digest", value). One node of a work stands for it.
+
+
 @dataclass(frozen=True)
 class _Graph:
     """The checked tables, in ID order. ``None`` means missing or refused."""
@@ -624,6 +629,9 @@ class _Graph:
     edges: dict[str, Edge] | None
     resolutions: dict[str, Resolution] | None
     sources: dict[str, Source] | None
+    # The works that each source ID names in the lineage. An ID that is not here names its own.
+    works: Mapping[str, frozenset[_Node]]
+    works_known: bool  # False: a parent was given but is not usable.
 
     def retracted(self, pin: AnyPin) -> str | None:
         if isinstance(pin, CorpusQuote) and self.is_retracted(pin.source_id):
@@ -643,25 +651,41 @@ class _Graph:
     def resolved(self, *, if_unknown: bool = False) -> set[str]:
         """Adverse edges with a separate citation against them.
 
-        ``if_unknown`` says whether a quote counts when the status of its source is not known.
+        ``if_unknown`` says whether a quote counts when the status of its source is not known, or
+        when the same quote is cited from another ID that may name the same work.
         """
         edges = self.edges or {}
 
         def counts(resolution: Resolution) -> bool:
             edge, pin = edges.get(resolution.edge_id), resolution.pin
-            if edge is None or _same_citation(pin, edge.pin):
+            if edge is None or self.same_citation(pin, edge.pin):
                 return False
-            if self.sources is None and isinstance(pin, CorpusQuote):
+            if isinstance(pin, CorpusQuote) and (
+                self.sources is None or (not self.works_known and _same_words(pin, edge.pin))
+            ):
                 return if_unknown
             return self.retracted(pin) is None
 
         return {r.edge_id for r in (self.resolutions or {}).values() if counts(r)}
 
+    def same_citation(self, one: AnyPin, other: AnyPin) -> bool:
+        """Two quotes are one citation if the words and the work are the same, whatever its ID."""
+        if isinstance(one, CorpusQuote) and isinstance(other, CorpusQuote):
+            return _same_words(one, other) and (
+                one.source_id == other.source_id
+                or not self.works.get(one.source_id, frozenset()).isdisjoint(
+                    self.works.get(other.source_id, frozenset())
+                )
+            )
+        return one == other
 
-def _same_citation(one: AnyPin, other: AnyPin) -> bool:
-    if isinstance(one, CorpusQuote) and isinstance(other, CorpusQuote):
-        return (one.source_id, one.quote_sha256) == (other.source_id, other.quote_sha256)
-    return one == other
+
+def _same_words(one: AnyPin, other: AnyPin) -> bool:
+    return (
+        isinstance(one, CorpusQuote)
+        and isinstance(other, CorpusQuote)
+        and one.quote_sha256 == other.quote_sha256
+    )
 
 
 def _spread(edges: Iterable[Edge], starts: Callable[[Edge], bool]) -> dict[str, tuple[str, ...]]:
@@ -860,6 +884,7 @@ class _Lineage:
     identities: list[Identity]  # In a fixed order.
     reversed: list[str]  # Source IDs, see ``RETRACTION_REVERSED`` above.
     reused: list[str]  # Source IDs, see ``SOURCE_ID_REUSED`` above.
+    works: dict[str, frozenset[_Node]]  # By source ID. More than one only if it is reused.
 
 
 def _trace(earlier: Iterable[Identity], sources: Mapping[str, Source]) -> _Lineage:
@@ -870,10 +895,10 @@ def _trace(earlier: Iterable[Identity], sources: Mapping[str, Source]) -> _Linea
         records[key] = records.get(key, False) or source.status == "retracted"
 
     # Each record joins its locator and its digest. What hangs together is one work.
-    joined: dict[tuple[str, str], tuple[str, str]] = {}
+    joined: dict[_Node, _Node] = {}
 
-    def work(node: tuple[str, str]) -> tuple[str, str]:
-        path: list[tuple[str, str]] = []
+    def work(node: _Node) -> _Node:
+        path: list[_Node] = []
         while (above := joined.setdefault(node, node)) != node:
             path.append(node)
             node = above
@@ -886,7 +911,7 @@ def _trace(earlier: Iterable[Identity], sources: Mapping[str, Source]) -> _Linea
     retired = {work(("digest", key[2])) for key, retracted in records.items() if retracted}
 
     back: set[str] = set()
-    works: defaultdict[str, set[tuple[str, str]]] = defaultdict(set)
+    works: defaultdict[str, set[_Node]] = defaultdict(set)
     for source in sources.values():
         if source.status != "retracted" and work(("digest", source.content_sha256)) in retired:
             back.add(source.source_id)
@@ -912,6 +937,7 @@ def _trace(earlier: Iterable[Identity], sources: Mapping[str, Source]) -> _Linea
         ],
         reversed=sorted(back),
         reused=sorted(i for i, found in works.items() if len(found) > 1 and i not in back),
+        works={i: frozenset(found) for i, found in works.items()},
     )
 
 
@@ -1026,20 +1052,25 @@ def _published(document: Row) -> _Parent:
         _rows(inputs("edges"), Edge, "parent", found, published=True),
         _rows(inputs("resolutions"), Resolution, "parent", found, published=True),
         _rows(inputs("sources"), Source, "parent", found, published=True),
+        works={},  # Filled in below, once the identity records are checked.
+        works_known=True,
     )
     _check_references(rebuilt, found)
-    if found or not rebuilt.claims or rebuilt.sources is None:
+    claims = rebuilt.claims
+    if found or not claims or rebuilt.sources is None:
         raise ClaimGraphError("NOT_A_BASELINE")
-    _check_ceilings(rebuilt.claims.values(), found)
-    _check_evidence(rebuilt, found)
     listed = document["source_identities"]
-    if found or len(listed) > MAX_IDENTITIES or detect_in_object(listed) is not None:
+    if len(listed) > MAX_IDENTITIES or detect_in_object(listed) is not None:
         raise ClaimGraphError("NOT_A_BASELINE")
     identities = [Identity.model_validate(row) for row in listed]
     # Nothing came before a first baseline, so its records may not vouch for themselves.
     lineage = _trace([] if version == 1 else identities, rebuilt.sources)
+    rebuilt = replace(rebuilt, works=lineage.works)
+    _check_ceilings(claims.values(), found)
+    _check_evidence(rebuilt, found)
     if (
-        canonical_json_bytes(_graph_rows(rebuilt)) != canonical_json_bytes(graph)
+        found
+        or canonical_json_bytes(_graph_rows(rebuilt)) != canonical_json_bytes(graph)
         or canonical_json_bytes([i.model_dump(mode="json") for i in lineage.identities])
         != canonical_json_bytes(listed)
         or lineage.reversed
@@ -1248,7 +1279,17 @@ def build(
         if tables := _tables(raw_sources, "sources", ["sources"], found):
             source_table = _rows(tables[0], Source, "sources", found)
 
-    graph = _Graph(claim_table, edge_table, resolution_table, source_table)
+    trusted = None if parent is None else _load_parent(parent, found)
+    # Without the sources, the records of the parent alone still connect IDs to works.
+    traced = _trace(trusted.identities if trusted else [], source_table or {})
+    graph = _Graph(
+        claim_table,
+        edge_table,
+        resolution_table,
+        source_table,
+        works=traced.works,
+        works_known=parent is None or trusted is not None,
+    )
     before = len(found)
     _check_references(graph, found)
     linked = len(found) == before
@@ -1258,10 +1299,7 @@ def build(
         if edge_table is not None and resolution_table is not None and linked:
             _check_evidence(graph, found)
 
-    trusted = None if parent is None else _load_parent(parent, found)
-    lineage: _Lineage | None = None
-    if source_table is not None and (parent is None or trusted is not None):
-        lineage = _trace(trusted.identities if trusted else [], source_table)
+    lineage = traced if source_table is not None and graph.works_known else None
     if lineage is not None and trusted is not None:
         for source_id in lineage.reversed:
             found.refuse("RETRACTION_REVERSED", "sources", source_id)

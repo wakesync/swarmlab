@@ -1137,6 +1137,88 @@ def test_a_removed_source_is_remembered(world: World) -> None:
     assert report.document["findings"][0]["ids"] == ["s2"]
 
 
+def aliased(world: World) -> cg.ParentPin:
+    """The parent lists `s`. Then `s` gets a new digest, and `s2` has the old one elsewhere."""
+    pin = world.parent(world.build())
+    old = source("s")
+    world.sources = [
+        source("s", content_sha256=sha("v2")),
+        source("s2", content_sha256=old["content_sha256"]),
+        source("s3"),
+    ]
+    return pin
+
+
+@pytest.mark.parametrize("relation", ["contradicts", "fails_to_replicate"])
+@pytest.mark.parametrize(("cited", "alias"), [("s", "s2"), ("s2", "s")])
+def test_an_earlier_form_of_a_work_is_not_a_separate_resolution(
+    world: World, cited: str, alias: str, relation: str
+) -> None:
+    blocked = ("REFUSED", {"UNRESOLVED_CONTRADICTION"})
+    pin = aliased(world)
+    first = pin.path.read_bytes()
+    world.edges.append(edge("e2", "c", relation, cited))
+    same = world.edges[1]["pin"] | {"source_id": alias, "locator": "page 7"}
+    world.resolutions = [resolution("r", "e2", pin=same)]
+    assert outcome(world.build(parent=pin)) == blocked
+    # Honest: the same words in another work, or other words in this one.
+    for other in ({"source_id": "s3"}, {"quote_sha256": sha("other words")}):
+        world.put("parent.json", first)
+        world.resolutions = [resolution("r", "e2", pin=same | other)]
+        second = world.build(parent=pin)
+        assert outcome(second) == VALID
+        assert second.document["graph"]["edges"][1]["contradiction"] == "resolved"
+        # The next generation knows the alias only from the records of its parent.
+        world.resolutions = [resolution("r", "e2", pin=same)]
+        assert outcome(world.build(parent=world.parent(second))) == blocked
+    # Without the sources, those records still prove that both IDs name one work.
+    pin = world.parent(second)
+    world.save()[2].unlink()
+    report = world.build(save=False, parent=pin)
+    assert outcome(report) == ("REFUSED", {"INPUT_MISSING", "UNRESOLVED_CONTRADICTION"})
+
+
+def test_a_signed_parent_cannot_resolve_with_an_alias(world: World) -> None:
+    pin = aliased(world)
+    world.edges.append(edge("e2", "c", "contradicts", "s"))
+    same = world.edges[1]["pin"] | {"source_id": "s2"}
+    world.resolutions = [resolution("r", "e2", pin=same | {"quote_sha256": sha("other words")})]
+    second = world.build(parent=pin)
+    assert outcome(with_parent(world, resigned(second, unchanged))) == VALID
+    report = with_parent(world, resigned(second, in_row("resolutions", "pin", same)))
+    assert outcome(report) == ("REFUSED", {"PARENT_NOT_A_BASELINE"})
+
+
+def test_a_missing_parent_leaves_a_possible_alias_open(world: World) -> None:
+    pin = aliased(world)
+    world.edges.append(edge("e2", "c", "contradicts", "s"))
+    same = world.edges[1]["pin"] | {"source_id": "s2"}
+    world.resolutions = [resolution("r", "e2", pin=same)]
+    pin.path.unlink()
+    for status in ("consensus", "refuted"):  # One needs the resolution, the other its absence.
+        world.claims[0]["status"] = status
+        report = world.build(parent=pin)
+        assert outcome(report) == ("INCOMPLETE", {"INPUT_MISSING"})
+        assert report.document["graph"]["edges"][1]["contradiction"] == "unresolved"
+
+
+def test_a_retraction_still_reaches_every_alias(world: World) -> None:
+    pin = aliased(world)
+    world.edges = [edge("e", "c", "supports", "s2")]
+    second = world.build(parent=pin)
+    assert outcome(second) == VALID
+    pin = world.parent(second)
+    world.sources[0].update(status="retracted", retraction_notice="notice")
+    report = world.build(parent=pin)
+    assert outcome(report) == REVERSED
+    assert report.document["findings"][0]["ids"] == ["s2"]
+    world.sources[1].update(status="retracted", retraction_notice="notice")
+    report = world.build(parent=pin)
+    assert outcome(report) == VALID
+    assert reopened(report) == {"c": ["e"]}
+    assert claims_of(report)["c"]["status"] == "inconclusive"
+
+
 def test_a_source_id_always_names_one_work(world: World) -> None:
     pin = world.parent(world.build())
     world.sources = [source("s2", source_id="s")]
