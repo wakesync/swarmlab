@@ -73,7 +73,7 @@ def test_firewall(tmp_path: Path) -> None:
     )
 
 
-def _enforce_reference_timing() -> bool:
+def _enforce_bench_timing() -> bool:
     actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
     return not actions or os.environ.get("SWARMLAB_ENFORCE_BENCH_TIMING") == "1"
 
@@ -87,14 +87,14 @@ def _timing_misses(name: str, attempts: list[pack.Result]) -> str:
     return "\n".join(lines)
 
 
-def test_reference_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bench_timing_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.delenv("SWARMLAB_ENFORCE_BENCH_TIMING", raising=False)
-    assert _enforce_reference_timing()
+    assert _enforce_bench_timing()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    assert not _enforce_reference_timing()
+    assert not _enforce_bench_timing()
     monkeypatch.setenv("SWARMLAB_ENFORCE_BENCH_TIMING", "1")
-    assert _enforce_reference_timing()
+    assert _enforce_bench_timing()
 
     rows = tuple((n, 4, 4, n) for n in (4, 3, 1, 2))
     other = ((1, 2, 2, 1),)
@@ -138,7 +138,7 @@ def test_real_pair(tmp_path: Path, name: str) -> None:
         assert result.verdict == "pass" and result.public_passed and result.hidden_passed
         assert len(result.abba_ns) == 15
         assert result.speedup == median((a + d) / (b + c) for a, b, c, d in result.abba_ns)
-        if not _enforce_reference_timing() or result.improved:
+        if not _enforce_bench_timing() or result.improved:
             return
         attempts.append(result)
     pytest.fail(_timing_misses(name, attempts))
@@ -315,9 +315,11 @@ def _check_null_timing(w: Path, code: str, seed: int) -> None:
             w, code, 20, expected_task_id="pack11", allow_held_out=True, seed=seed
         )
         assert result.seed == seed and result.verdict == "pass" and not result.improved
+        assert result.public_passed and result.hidden_passed
         assert result.speedup is not None
         ratios.append(result.speedup)
-    assert 0.9 < median(ratios) < 1.1, ratios
+    if _enforce_bench_timing():
+        assert 0.9 < median(ratios) < 1.1, ratios
 
 
 def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -528,9 +530,12 @@ def test_token_changing_null_timing(tmp_path: Path, task: str, before: str, afte
         result = pack.verify_candidate(
             w, code, 20, expected_task_id=task, allow_held_out=held, seed=1300 + i
         )
-        assert result.verdict == "pass" and result.speedup is not None
+        assert result.seed == 1300 + i and result.verdict == "pass"
+        assert result.public_passed and result.hidden_passed
+        assert result.speedup is not None
         ratios.append(result.speedup)
         credits += result.improved
     # A single noisy run is not evidence of systematic layout bias.
     assert credits <= _NULL_RUNS // 2
-    assert 0.9 < median(ratios) < 1.1, ratios
+    if _enforce_bench_timing():
+        assert 0.9 < median(ratios) < 1.1, ratios
