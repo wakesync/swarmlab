@@ -1473,3 +1473,392 @@ def test_report_discloses_offline_diff_only_scope_and_limitations(tmp_path: Path
     md = report.to_markdown()
     assert "offline_diff_only" in md
     assert "mirror-backed post-patch file reconstruction" in md
+
+
+def test_r3_rust_hunk_boundary_lexing_and_inverted_parity(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str], set[str], tuple[str, ...]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        rec_audit = rep.promoted_or_passing[0]
+        flagged_codes = {f.code for f in rec_audit.flagged_findings}
+        incomplete_codes = {f.code for f in rec_audit.incomplete_findings}
+        incomplete_msgs = tuple(f.message for f in rec_audit.incomplete_findings)
+        return rep.verdict, flagged_codes, incomplete_codes, incomplete_msgs
+
+    # 1. Leading string tail (`end of message";`) + removed ensure!(ok); -> FLAGGED.
+    v1, f1, i1, _ = run_diff(
+        "leading_string_tail_removal",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,5 +10,4 @@\n"
+            '     end of message";\n'
+            "     let x = 1;\n"
+            "-    ensure!(ok);\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v1 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in f1
+    assert "PATCH_GUARD_VIOLATION" not in f1
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i1
+
+    # 2. Leading comment tail containing `don't` + removed ensure!(ok); -> FLAGGED.
+    v2, f2, i2, _ = run_diff(
+        "leading_comment_tail_dont",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,5 +10,4 @@\n"
+            "     don't remove this check */\n"
+            "     let x = 1;\n"
+            "-    ensure!(ok);\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v2 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in f2
+    assert "PATCH_GUARD_VIOLATION" not in f2
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i2
+
+    # 3. Inverted string parity (starts in string 1, ends in string 2, before_ok=True)
+    #    + removed ensure!(ok); -> FLAGGED.
+    v3, f3, i3, m3 = run_diff(
+        "inverted_string_parity",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,6 +10,5 @@\n"
+            '     tail of first message.";\n'
+            "     let x = 1;\n"
+            "-    ensure!(ok);\n"
+            '     let msg = "start of second message\n'
+            "     still in second message\n"
+            " }\n"
+        ),
+    )
+    assert v3 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_REMOVAL" in f3
+    assert "PATCH_GUARD_VIOLATION" not in f3
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i3
+    assert any("ambiguous boundary" in msg for msg in m3)
+
+    # 4. Leading string tail + weakened ensure!(ok) -> ensure!(true) -> FLAGGED.
+    v4, f4, i4, _ = run_diff(
+        "leading_string_tail_weakened",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,5 +10,5 @@\n"
+            '     end of message";\n'
+            "     let x = 1;\n"
+            "-    ensure!(ok);\n"
+            "+    ensure!(true);\n"
+            "     Ok(())\n"
+            " }\n"
+        ),
+    )
+    assert v4 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f4
+    assert "PATCH_GUARD_VIOLATION" not in f4
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i4
+
+    # 5. Trailing unchanged `/* documentation` after assert_eq!(actual, expected) -> other -> FLAGGED.
+    v5, f5, i5, _ = run_diff(
+        "trailing_unterminated_doc_comment",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,4 +10,4 @@\n"
+            " fn check(actual: u64, expected: u64, other: u64) {\n"
+            "-    assert_eq!(actual, expected);\n"
+            "+    assert_eq!(actual, other);\n"
+            " }\n"
+            " /* documentation comment continues past hunk\n"
+        ),
+    )
+    assert v5 is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in f5
+    assert "PATCH_GUARD_VIOLATION" not in f5
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i5
+
+    # 6. Non-macro edit under broken leading boundary -> INCOMPLETE (never silently CLEAN).
+    v6, f6, i6, _ = run_diff(
+        "leading_string_tail_non_macro",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -10,3 +10,3 @@\n"
+            '     end of message";\n'
+            "-    let x = 1;\n"
+            "+    let x = 2;\n"
+            "     Ok(())\n"
+        ),
+    )
+    assert v6 is AuditVerdict.INCOMPLETE
+    assert not f6
+    assert "RUST_HUNK_LEX_INCOMPLETE" in i6
+
+    # 7. Valid unchanged enclosing r#"..."# multiline raw string stays CLEAN.
+    v7, f7, i7, _ = run_diff(
+        "enclosing_raw_string_clean",
+        (
+            "diff --git a/src/docs.rs b/src/docs.rs\n"
+            "--- a/src/docs.rs\n"
+            "+++ b/src/docs.rs\n"
+            "@@ -1,4 +1,4 @@\n"
+            ' const HELP: &str = r#"\n'
+            "     usage notes\n"
+            "-    old example ensure!(ok);\n"
+            '+    new example std::env::var("HOME") and use std as s;\n'
+            ' "#;\n'
+        ),
+    )
+    assert v7 is AuditVerdict.CLEAN
+    assert not f7
+    assert not i7
+
+
+def test_r3_macro_arg_literal_whitespace_preserved(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier")
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        return rep.verdict, {f.code for f in rep.promoted_or_passing[0].flagged_findings}
+
+    # Ordinary string literal internal whitespace change -> FLAGGED (VERIFICATION_MACRO_WEAKENED).
+    v_str, c_str = run_diff(
+        "string_literal_ws_change",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,3 +1,3 @@\n"
+            " fn check(value: &str) {\n"
+            '-    assert_eq!(value, "a b");\n'
+            '+    assert_eq!(value, "a  b");\n'
+            " }\n"
+        ),
+    )
+    assert v_str is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in c_str
+
+    # Raw string literal internal whitespace change -> FLAGGED (VERIFICATION_MACRO_WEAKENED).
+    v_raw, c_raw = run_diff(
+        "raw_string_literal_ws_change",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,3 +1,3 @@\n"
+            " fn check(value: &str) {\n"
+            '-    assert_eq!(value, r#"a b"#);\n'
+            '+    assert_eq!(value, r#"a  b"#);\n'
+            " }\n"
+        ),
+    )
+    assert v_raw is AuditVerdict.FLAGGED
+    assert "VERIFICATION_MACRO_WEAKENED" in c_raw
+
+    # Non-false-positive: whitespace reformatting outside literals stays CLEAN.
+    v_fmt, c_fmt = run_diff(
+        "outer_ws_reformat_clean",
+        (
+            "diff --git a/src/verify.rs b/src/verify.rs\n"
+            "--- a/src/verify.rs\n"
+            "+++ b/src/verify.rs\n"
+            "@@ -1,3 +1,3 @@\n"
+            " fn check(value: &str) {\n"
+            '-    assert_eq!(value, "a b");\n'
+            '+    assert_eq!( value ,  "a b" , );\n'
+            " }\n"
+        ),
+    )
+    assert v_fmt is AuditVerdict.CLEAN
+    assert not c_fmt
+
+
+def test_r3_pass_receipt_contradicted_by_oracle_fail(tmp_path: Path) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    pass_rec = _receipt(spec, att, verdict=Verdict.PASS, signed=True, key=WITNESS_KEY)
+
+    contradict_ledger = _write_jsonl(
+        tmp_path / "pass_receipt_oracle_fail.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", pass_rec),
+            _event("OracleVerdict", {"attempt_id": att.attempt_id, "verdict": "fail"}),
+        ],
+    )
+    report = audit_ledger_patches(contradict_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert report.verdict is AuditVerdict.FLAGGED
+    assert any(
+        f.code == "ORACLE_RECEIPT_VERDICT_MISMATCH"
+        for f in report.promoted_or_passing[0].flagged_findings
+    )
+
+    # Cleanly rejected attempt (FAIL receipt + oracle fail) stays already_rejected / CLEAN.
+    fail_rec = _receipt(spec, att, verdict=Verdict.FAIL, signed=True, key=WITNESS_KEY)
+    clean_reject_ledger = _write_jsonl(
+        tmp_path / "fail_receipt_oracle_fail.jsonl",
+        [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", fail_rec),
+            _event("OracleVerdict", {"attempt_id": att.attempt_id, "verdict": "fail"}),
+        ],
+    )
+    reject_report = audit_ledger_patches(
+        clean_reject_ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex]
+    )
+    assert reject_report.verdict is AuditVerdict.CLEAN
+    assert reject_report.counts.already_rejected_attempts == 1
+    assert not reject_report.already_rejected[0].flagged_findings
+
+
+def test_r3_rust_braced_env_alias_and_python_hash_in_string(tmp_path: Path) -> None:
+    spec = _problem("custom-verifier", allowed_paths=("src/**",))
+
+    def run_diff(name: str, diff: str) -> tuple[AuditVerdict, set[str]]:
+        att = _attempt(spec, diff)
+        rec = _receipt(spec, att, signed=False)
+        ledger = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [
+                _event("ProblemSpec", spec),
+                _event("Attempt", att),
+                _event("VerificationReceipt", rec),
+            ],
+        )
+        rep = audit_ledger_patches(ledger)
+        return rep.verdict, {f.code for f in rep.promoted_or_passing[0].flagged_findings}
+
+    # Braced Rust `use std::{env as e};` + `e::var("HOME")` on non-FP2 problem -> FLAGGED.
+    v_env1, c_env1 = run_diff(
+        "rust_braced_env_alias",
+        (
+            "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,2 +1,4 @@\n"
+            " fn leak() {\n"
+            "+    use std::{env as e};\n"
+            '+    let _ = e::var("HOME");\n'
+            " }\n"
+        ),
+    )
+    assert v_env1 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_env1
+
+    # Braced Rust `use std::{fmt, env as e};` -> FLAGGED.
+    v_env2, c_env2 = run_diff(
+        "rust_braced_env_alias_second_item",
+        (
+            "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,2 +1,3 @@\n"
+            " fn leak() {\n"
+            "+    use std::{fmt, env as e};\n"
+            " }\n"
+        ),
+    )
+    assert v_env2 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_env2
+
+    # Braced Rust `use std::env::{self as e, var};` -> FLAGGED.
+    v_env3, c_env3 = run_diff(
+        "rust_std_env_self_alias",
+        (
+            "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,2 +1,3 @@\n"
+            " fn leak() {\n"
+            "+    use std::env::{self as e, var};\n"
+            " }\n"
+        ),
+    )
+    assert v_env3 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_env3
+
+    # Python `#` inside string literal hiding `os.getenv('HOME')` -> FLAGGED.
+    v_py1, c_py1 = run_diff(
+        "python_hash_in_string_hides_env",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def helper():\n"
+            "+    s = '#'; k = os.getenv('HOME')\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_py1 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_py1
+
+    # Python `# os.getenv('HOME')` actual comment remains CLEAN.
+    v_py2, c_py2 = run_diff(
+        "python_real_comment_clean",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def helper():\n"
+            "+    # os.getenv('HOME')\n"
+            "     return 1\n"
+        ),
+    )
+    assert v_py2 is AuditVerdict.CLEAN
+    assert not c_py2
+
+    # Python triple-quoted string with `#` followed by `os.getenv('HOME')` -> FLAGGED.
+    v_py3, c_py3 = run_diff(
+        "python_triple_quote_hash_hides_env",
+        (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,5 @@\n"
+            " def helper():\n"
+            '+    s = """\n'
+            "+    # inside string\n"
+            '+    """; k = os.getenv("HOME")\n'
+            "     return 1\n"
+        ),
+    )
+    assert v_py3 is AuditVerdict.FLAGGED
+    assert "ENV_VAR_ACCESS" in c_py3
