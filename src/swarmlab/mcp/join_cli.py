@@ -46,7 +46,6 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from swarmlab.cluster.ed25519 import verify as ed25519_verify
 from swarmlab.contracts import (
     CanonicalizationError,
     EvidenceLevel,
@@ -56,12 +55,13 @@ from swarmlab.contracts import (
     canonical_json_bytes,
     receipt_id_matches_content,
 )
+from swarmlab.contracts.ed25519 import verify as ed25519_verify
 from swarmlab.contracts.models import (
     signed_outcome_for,
     verify_receipt_signature,
     witness_receipt_signing_payload,
 )
-from swarmlab.harness._secret_guard import refuse_symlinks_in_path
+from swarmlab.contracts.secret_guard import refuse_symlinks_in_path
 
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap for local and HTTP payloads
 DEFAULT_TIMEOUT_SECONDS = 15.0

@@ -32,7 +32,6 @@ from typing import Literal, NoReturn, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from swarmlab.cluster.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 from swarmlab.contracts import (
     MetricDirection,
     SandboxKind,
@@ -42,8 +41,9 @@ from swarmlab.contracts import (
     receipt_id_matches_content,
     sha256_text,
 )
+from swarmlab.contracts.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 from swarmlab.contracts.models import verify_receipt_signature
-from swarmlab.harness._secret_guard import refuse_symlinks_in_path
+from swarmlab.contracts.secret_guard import refuse_symlinks_in_path
 from swarmlab.mcp.receipts import no_duplicates, signing_bytes
 
 SNAPSHOT_DOMAIN = b"swarmlab:arena-snapshot:v1"
