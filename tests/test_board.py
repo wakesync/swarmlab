@@ -1152,12 +1152,19 @@ def test_legacy_db_global_slot_index_migrates_to_per_run_scope(tmp_path: Path) -
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'slot_leases'"
             ).fetchall()
         }
-        lease_states = dict(conn.execute("SELECT lease_id, state FROM slot_leases").fetchall())
+        lease_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(slot_leases)").fetchall()
+        }
+        lease_rows = {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT lease_id, state, exclusive FROM slot_leases").fetchall()
+        }
     finally:
         conn.close()
     assert "idx_leases_active_physical" not in indexes
     assert "idx_leases_active_run_slot" in indexes
-    assert lease_states == {"lease-old": "active", "lease-new": "active"}
+    assert "exclusive" in lease_columns
+    assert lease_rows == {"lease-old": ("active", 0), "lease-new": ("active", 0)}
 
 
 def test_unscoped_coordinator_store_enforces_global_slot_exclusivity(tmp_path: Path) -> None:
@@ -1199,6 +1206,108 @@ def test_unscoped_coordinator_store_enforces_global_slot_exclusivity(tmp_path: P
     finally:
         conn.close()
     assert expired_state == ("expired",)
+
+
+def test_mixed_ownership_slot_exclusivity_is_symmetric(tmp_path: Path) -> None:
+    now = [100.0]
+    path = tmp_path / "mixed-exclusive.db"
+    with (
+        CoordinatorStateStore(path, clock=lambda: now[0]) as unscoped,
+        CoordinatorStateStore(path, run_id="run-b", clock=lambda: now[0]) as scoped,
+    ):
+        unscoped.register_placements([_shard("run-a", "node-0", "alpha", 0, 2)])
+        scoped.register_placements([_shard("run-b", "node-0", "alpha", 0, 2)])
+
+        # Direction A (release): unscoped exclusive lease blocks scoped on the same slot,
+        # while a different slot remains available, until released.
+        _lease(
+            unscoped, "run-a", "lease-a1", "agent-a1", "vm-a1", "alpha", "node-0", 0, expiry=200.0
+        )
+        with pytest.raises(ValueError, match="slot lease conflict"):
+            _lease(
+                scoped, "run-b", "lease-b1", "agent-b1", "vm-b1", "alpha", "node-0", 0, expiry=200.0
+            )
+        _lease(
+            scoped,
+            "run-b",
+            "lease-b-slot1",
+            "agent-b-slot1",
+            "vm-b-slot1",
+            "alpha",
+            "node-0",
+            1,
+            expiry=200.0,
+        )
+        assert unscoped.release_lease("lease-a1") is True
+        _lease(scoped, "run-b", "lease-b2", "agent-b2", "vm-b2", "alpha", "node-0", 0, expiry=200.0)
+
+        # Direction B (release): active scoped lease blocks unscoped on the same slot until
+        # released.
+        with pytest.raises(ValueError, match="slot lease conflict"):
+            _lease(
+                unscoped,
+                "run-a",
+                "lease-a2",
+                "agent-a2",
+                "vm-a2",
+                "alpha",
+                "node-0",
+                0,
+                expiry=250.0,
+            )
+        assert scoped.release_lease("lease-b2") is True
+
+        # Direction A (expiry): unscoped exclusive lease blocks scoped until it expires, then
+        # scoped reclaims the expired exclusive lease and acquires the slot.
+        _lease(
+            unscoped, "run-a", "lease-a3", "agent-a3", "vm-a3", "alpha", "node-0", 0, expiry=250.0
+        )
+        with pytest.raises(ValueError, match="slot lease conflict"):
+            _lease(
+                scoped, "run-b", "lease-b3", "agent-b3", "vm-b3", "alpha", "node-0", 0, expiry=300.0
+            )
+        now[0] = 250.0
+        _lease(scoped, "run-b", "lease-b4", "agent-b4", "vm-b4", "alpha", "node-0", 0, expiry=350.0)
+        assert unscoped.active_leases("run-a") == ()
+        assert len(scoped.active_leases("run-b")) == 1
+
+        # Direction B (expiry): active scoped lease blocks unscoped until it expires, then
+        # unscoped reclaims it globally and acquires the slot.
+        with pytest.raises(ValueError, match="slot lease conflict"):
+            _lease(
+                unscoped,
+                "run-a",
+                "lease-a4",
+                "agent-a4",
+                "vm-a4",
+                "alpha",
+                "node-0",
+                0,
+                expiry=400.0,
+            )
+        now[0] = 350.0
+        _lease(
+            unscoped, "run-a", "lease-a5", "agent-a5", "vm-a5", "alpha", "node-0", 0, expiry=450.0
+        )
+        assert scoped.active_leases("run-b") == ()
+        assert len(unscoped.active_leases("run-a")) == 1
+
+    conn = sqlite3.connect(path)
+    try:
+        rows = {
+            row[0]: (row[1], row[2])
+            for row in conn.execute(
+                "SELECT lease_id, state, exclusive FROM slot_leases "
+                "WHERE lease_id IN ('lease-a3', 'lease-b4', 'lease-a5')"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    assert rows == {
+        "lease-a3": ("expired", 1),
+        "lease-b4": ("expired", 0),
+        "lease-a5": ("active", 1),
+    }
 
 
 def _make_fleet_problem(tmp_path: Path) -> ProblemSpec:

@@ -903,11 +903,18 @@ class CoordinatorStateStore:
                 "lease_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, node_id TEXT NOT NULL, "
                 "slot_index INTEGER NOT NULL, cohort_id TEXT NOT NULL, agent_id TEXT NOT NULL, "
                 "vm_id TEXT NOT NULL, state TEXT NOT NULL, acquired_at REAL NOT NULL, "
-                "expires_at REAL NOT NULL)"
+                "expires_at REAL NOT NULL, exclusive INTEGER NOT NULL DEFAULT 0)"
             )
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(shards)")}
             if "budget_cap_micros" not in columns:
                 raise ValueError("legacy coordinator schema: archive it and start a fresh run")
+            lease_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(slot_leases)")
+            }
+            if "exclusive" not in lease_columns:
+                self._conn.execute(
+                    "ALTER TABLE slot_leases ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0"
+                )
             # Migrate legacy global (node_id, slot_index) active unique index to per-run scope
             # so concurrent or successor run-scoped owners on the same slot do not collide.
             legacy_idx = self._conn.execute(
@@ -1068,13 +1075,14 @@ class CoordinatorStateStore:
                     raise ValueError(
                         f"slot_index {slot_index} outside shard range [{start}, {start + count})"
                     )
+                now = self._clock()
                 if self._run_id is None:
                     # Unscoped owner enforces global physical-slot exclusivity across all runs.
                     self._conn.execute(
                         "UPDATE slot_leases SET state = 'expired' "
                         "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
                         "AND expires_at <= ?",
-                        (node_id, slot_index, self._clock()),
+                        (node_id, slot_index, now),
                     )
                     conflict = self._conn.execute(
                         "SELECT 1 FROM slot_leases "
@@ -1083,18 +1091,29 @@ class CoordinatorStateStore:
                     ).fetchone()
                     if conflict is not None:
                         raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                    exclusive = 1
                 else:
-                    # Run-scoped owner reclaims only its own expired leases; peer runs stay isolated.
+                    # Run-scoped owner reclaims its own expired leases and expired global
+                    # exclusive leases on the slot, while leaving peer runs isolated.
                     self._conn.execute(
                         "UPDATE slot_leases SET state = 'expired' "
-                        "WHERE run_id = ? AND node_id = ? AND slot_index = ? "
-                        "AND state = 'active' AND expires_at <= ?",
-                        (run_id, node_id, slot_index, self._clock()),
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND expires_at <= ? AND (run_id = ? OR exclusive = 1)",
+                        (node_id, slot_index, now, run_id),
                     )
+                    exclusive_conflict = self._conn.execute(
+                        "SELECT 1 FROM slot_leases "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND exclusive = 1 LIMIT 1",
+                        (node_id, slot_index),
+                    ).fetchone()
+                    if exclusive_conflict is not None:
+                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                    exclusive = 0
                 self._conn.execute(
                     "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
-                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at, exclusive) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
                     (
                         record.lease_id,
                         record.run_id,
@@ -1105,6 +1124,7 @@ class CoordinatorStateStore:
                         record.vm_id,
                         record.acquired_at,
                         record.expires_at,
+                        exclusive,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
