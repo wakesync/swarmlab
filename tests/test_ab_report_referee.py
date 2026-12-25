@@ -1,5 +1,7 @@
 """Referee charges, event labels and leg hints in the Phase 1 A/B audit."""
 
+import json
+import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -398,6 +400,28 @@ def test_two_judge_calls_on_two_turns(tmp_path: Path, tied: bool, stored: bool) 
     _expect(roots, tied, [])
 
 
+def _store(path: Path, run: str, rows: Sequence[Row], export: Path | None = None) -> None:
+    """Write rows through the shipped event store, and optionally its NDJSON export."""
+    with closing(TelemetryStore(path)) as store:
+        for row in rows:
+            kind = row.get("kind", "leg.completed")
+            store.append(
+                run,
+                kind=FLEET_EVENT_KINDS[kind],
+                tick=0,
+                ts_ms=row["ts_ms"],
+                payload={"event": kind, **project_fleet_payload(kind, row["payload"])},
+            )
+        if export is not None:
+            store.export_ndjson(run, export)
+
+
+def _stored(path: Path) -> list[Row]:
+    with closing(sqlite3.connect(path)) as db:
+        lines = db.execute("SELECT event_json FROM events ORDER BY seq").fetchall()
+    return [json.loads(line) for (line,) in lines]
+
+
 @both_verdicts
 def test_real_event_store(tmp_path: Path, tied: bool) -> None:
     events = [_event(_verdict("gate2_stop") | PAID, False)]
@@ -406,16 +430,62 @@ def test_real_event_store(tmp_path: Path, tied: bool) -> None:
         ledger = folder / "ledger.jsonl"
         rows = _events(ledger)
         ledger.unlink()
-        with closing(TelemetryStore(folder / "telemetry.sqlite")) as store:
-            for row in rows:
-                kind = row.get("kind", "leg.completed")
-                store.append(
-                    get(folder / "meta.json")["run_id"],
-                    kind=FLEET_EVENT_KINDS[kind],
-                    tick=0,
-                    ts_ms=row["ts_ms"],
-                    payload={"event": kind, **project_fleet_payload(kind, row["payload"])},
-                )
+        _store(folder / "telemetry.sqlite", get(folder / "meta.json")["run_id"], rows)
+    _expect(roots, tied, [])
+
+
+@both_verdicts
+@pytest.mark.parametrize("bad", ["neither", "telemetry.sqlite", "ledger.jsonl", "both"])
+@pytest.mark.parametrize(
+    ("case", "bill", "field", "issues"),
+    [
+        ("gate2_continue", PAID, "judge_calls", [INVALID, GAP]),
+        ("gate2_unavailable", NO_CALL, "judge_calls", [INVALID]),
+        ("gate2_continue", PAID, "turn", [MISPLACED, GAP]),
+        ("gate2_unavailable", NO_CALL, "turn", [MISPLACED]),
+    ],
+    ids=["paid_calls", "no_calls", "paid_turn", "no_call_turn"],
+)
+def test_dual_exports_need_strict_integers(
+    tmp_path: Path, tied: bool, bad: str, case: str, bill: Row, field: str, issues: list[str]
+) -> None:
+    # A decimal equals its integer, so comparing the files does not reveal it.
+    event = _event(_verdict(case) | bill, False)
+    roots = _with_referee(tmp_path / "ab", tied, 0.02 if bill is PAID else 0.2, [event])
+    for i, folder in enumerate(root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        valid = _events(ledger)
+        decimal = _events(ledger)
+        payload = next(row["payload"] for row in decimal if row.get("kind") == REFEREE[0])
+        payload[field] = float(payload[field])
+        ledger.unlink()
+        run = get(folder / "meta.json")["run_id"]
+        for name in ("telemetry.sqlite", "ledger.jsonl"):
+            rows = decimal if bad in (name, "both") else valid
+            if name == "telemetry.sqlite":
+                _store(folder / name, run, rows)
+            else:
+                _store(tmp_path / f"{i}.sqlite", run, rows, ledger)
+            path = folder / name
+            stored = _stored(path) if name == "telemetry.sqlite" else _events(path)
+            kept = next(row["payload"] for row in stored if "gate" in row["payload"])
+            assert type(kept[field]) is (float if rows is decimal else int)
+    _expect(roots, tied, [] if bad == "neither" else issues)
+
+
+@both_verdicts
+def test_dual_exports_compare_costs_by_value(tmp_path: Path, tied: bool) -> None:
+    roots = _with_referee(
+        tmp_path / "ab", tied, 0.2, [_event(_verdict("gate1_stop") | NO_CALL, False)]
+    )
+    for i, folder in enumerate(root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        ledger.unlink()
+        run = get(folder / "meta.json")["run_id"]
+        _store(folder / "telemetry.sqlite", run, rows)
+        next(row["payload"] for row in rows if row.get("kind") == REFEREE[0])["cost_usd"] = 0.0
+        _store(tmp_path / f"{i}.sqlite", run, rows, ledger)
     _expect(roots, tied, [])
 
 

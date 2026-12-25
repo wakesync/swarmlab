@@ -48,7 +48,9 @@ Evidence contract for a win:
   are unaffected by this rule. A pricing cost is derived from tokens and is not a
   confirmed invoice. Raw and metric.sample copies of one event, keyed by run,
   rollout and turn, are each validated and count once. Copies that differ are
-  refused. Every leg needs metered spend, except
+  refused. judge_calls and turn must be JSON integers in both telemetry.sqlite
+  and ledger.jsonl: a decimal such as 1.0 in either file withholds both verdicts
+  as if both files held it. Every leg needs metered spend, except
   trailing no_patch legs that made no call while rollout IDs attribute turns
   to all earlier legs. These cannot shift a promotion.
 * A win or TIE needs both served_model and provider_model from the sanitized
@@ -482,7 +484,21 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
         if not _same(expected, streams[1]):
             context["reason"] = "conflicting_event_copies"
             raise ValueError("conflicting exports")
+        _keep_invalid_integers(expected, streams[1])
     return streams[0] if streams else []
+
+
+def _keep_invalid_integers(kept: list[Row], dropped: list[Row]) -> None:
+    """Carry non-integer referee counts from an equal export into the one that is kept.
+
+    _same compares numbers by value, so 1 and 1.0 match. Later checks then see the
+    invalid type whichever file held it, and still count the event once.
+    """
+    for event, copy in zip(kept, dropped, strict=True):
+        if _is_referee(event["kind"], event["payload"]):
+            for field in ("judge_calls", "turn"):
+                if field in copy["payload"] and type(copy["payload"][field]) is not int:
+                    event["payload"][field] = copy["payload"][field]
 
 
 def _same(a: Any, b: Any) -> bool:
