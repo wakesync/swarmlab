@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -611,6 +612,27 @@ def test_hidden_char_cost_is_shared_and_fails_closed(
     text = "\n".join(t.extract_dead_ends(log).lines)
     assert "first" in text and "plain idea" in text and "[REDACTED]" in text
     assert "second" not in text
+
+
+def test_tag_word_scan_is_linear_and_keeps_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Counting:
+        scanned = 0
+
+        def match(self, text: str, pos: int) -> re.Match[str] | None:
+            found = pattern.match(text, pos)
+            self.scanned += found.end() - pos if found else 0
+            return found
+
+    pattern = t._WORD_REST
+    counter = Counting()
+    monkeypatch.setattr(t, "_WORD_REST", counter)
+    # Each tag was cut short by a hidden character, and all of them share one word.
+    word = "[REDACTED]\x00tail" * 2000
+    assert t.remove_hidden_chars(word, budget=t._Budget(0)) == "[REDACTED]"
+    assert 0 < counter.scanned <= len(word)
+    # A shared word end still covers every tail and stops at whitespace.
+    text = "a [REDACTED]\x00one[REDACTED]\x00two b [path]\x00three c [REDACTED]\x00 d"
+    assert t.remove_hidden_chars(text) == "a [REDACTED] b [path] c [REDACTED] d"
 
 
 def test_clean_keeps_ordinary_text() -> None:

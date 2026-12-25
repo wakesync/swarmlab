@@ -107,6 +107,7 @@ _IGNORABLE = re.compile(
 )
 _LINE_BREAKS = str.maketrans(dict.fromkeys("\x0b\x0c\x85\u2028\u2029", "\n"))
 _TAGS = re.compile(r"((?:\[REDACTED(?::[a-z_]+)?\]|\[path\])+)")
+_WORD_REST = re.compile(r"\S*")
 # Cost of checking one view is its length plus a fixed overhead.
 _VIEW_OVERHEAD = 256
 _MAX_TEXT_COST = 1 << 21
@@ -206,10 +207,14 @@ def remove_hidden_chars(
                 (m.start(), m.end(), REDACTED) for m in re.finditer(re.escape(secret), joined)
             )
     # An earlier scrub may have stopped at a hidden character and left the rest of a secret.
+    # Tags in one word share its end, so scan each word once however many tags it holds.
+    word_end = 0
     for tag in _TAGS.finditer(joined):
         if tag.end() in removed:
-            word = re.compile(r"\S*").match(joined, tag.end())
-            spans.append((tag.start(), word.end() if word else tag.end(), tag.group()))
+            if tag.end() > word_end:
+                word = _WORD_REST.match(joined, tag.end())
+                word_end = word.end() if word else len(joined)
+            spans.append((tag.start(), word_end, tag.group()))
     shared = budget or _Budget()
     floor = max(0, shared.remaining - _MAX_TEXT_COST)
     for view, offsets in _hidden_views(joined, cuts):
