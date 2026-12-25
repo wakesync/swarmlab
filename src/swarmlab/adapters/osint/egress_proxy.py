@@ -41,18 +41,23 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
    hash-chained :class:`ProxyReceiptLog` binding both exact bounded decoded
    text and whitespace-normalized text digests. Detecting a wholesale log
    rewrite requires anchoring ``head_chain_sha256`` externally.
-8. Text is decoded only with a fixed list of web charsets. The rule applies to
-   the selected ``Content-Type`` value: if a response has several such header
-   lines, only the first is read. A value with no parameter named exactly
-   ``charset`` is read as UTF-8. An explicit charset that is unknown,
+8. Text is decoded only with a fixed list of web charsets. Before decoding,
+   the live client checks all ``Content-Type`` lines of the final response,
+   including errors and redirects not followed. They must match exactly after
+   trimming only outer spaces and tabs. Different spellings (``utf-8``,
+   ``UTF-8``, ``utf8``) or a charset on only some lines are conflicts.
+   Identical lines count as one. A missing or empty header or a value with no
+   parameter named exactly ``charset`` defaults to UTF-8. Conflicting lines
+   raise :class:`EgressCharsetError`. An explicit charset that is unknown,
    unsupported, empty, repeated or otherwise malformed raises
    :class:`EgressCharsetError`, whatever the final status or body, and so does
    a value that leaves unclear whether it declares one. No receipt is recorded
    and the chain head does not move, but the request and its bytes stay
-   debited. Replaying a stored page applies the same rule: a cached page whose
-   charset is no longer supported is refused and must be fetched again, or
-   stays refused. Older versions took the first ``charset=`` anywhere in the
-   value, also in ``x-charset=`` or inside the quotes of another parameter.
+   debited. Offline replay sees only the one recorded value and applies the
+   charset rule to it. A cached page whose charset is no longer supported
+   must be fetched again or stay refused. Older versions took the first
+   ``charset=`` anywhere in the value, also in ``x-charset=`` or inside the
+   quotes of another parameter.
    Such a page may now be read differently. Its old receipt then fails the
    text digest check if the kept text changes. A change only beyond the length
    limit leaves the receipt valid, because the digests cover the kept text.
@@ -348,7 +353,7 @@ class EgressResponseTooLarge(EgressError):
 
 
 class EgressCharsetError(EgressError, ValueError):
-    """Raised when a response names a charset that is malformed or not supported.
+    """Raised for conflicting Content-Type lines or a malformed or unsupported charset.
 
     Also a :class:`ValueError`, so an offline replay can treat it as invalid input.
     """
@@ -1117,6 +1122,7 @@ class EgressTransport(Protocol):
     treated as trusted test or adapter boundaries. Runtime protocol checking
     validates interface shape, not whether a custom adapter eagerly reads body
     bytes inside ``open_stream()`` or honors the requested ``read(size)`` cap.
+    Adapters must preserve separate header lines in ``TransportStreamResponse.headers``.
     Production callers should use the default :class:`PinnedHttpTransport`.
     """
 
@@ -3115,6 +3121,14 @@ class SafeEgressClient:
                 # Re-verify tracker validity under the active lease before publishing a receipt.
                 self._assert_tracker_valid_for_receipt()
                 ts_ms = self._clock_ms()
+                # Once all lines agree, record() validates their shared charset before decoding.
+                content_types = {
+                    value.strip(" \t")
+                    for name, value in response.headers
+                    if name.lower() == "content-type"
+                }
+                if len(content_types) > 1:
+                    raise EgressCharsetError("conflicting Content-Type headers")
                 content_type = response.get_header("Content-Type") or ""
                 receipt = self._receipt_log.record(
                     agent_id=agent_id,
