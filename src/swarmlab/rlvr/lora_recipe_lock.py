@@ -31,8 +31,9 @@ What the checks cannot show:
 - The checkout is trusted: the trainer, the task packs and the code here come from it.
 - ``base_model_sha256`` must match across arms, but the trainer loads weights by name and
   nothing here hashes them.
-- Prompt digests find exact copies only. Edited copies need the near-duplicate checker,
-  ``scripts/check_gym_decontamination.py`` (lane 14, not merged when this was written).
+- Prompt digests find exact copies only: a whole system, user or assistant text, or a whole
+  reasoning text. Edited or embedded copies need the near-duplicate checker,
+  ``scripts/check_gym_decontamination.py``.
 - ``provider_model_verified`` and the Witness fields are claims in the rows. Arm D's final
   answer must be the patch its row binds, but receipt digests are checked only for form and
   reuse, not against receipts or signatures, and the reasoning is bound to nothing. Use
@@ -96,6 +97,8 @@ MAX_ROWS = 50_000
 MAX_INT_DIGITS = 18
 MAX_EXAMPLES = 20
 _SHA = re.compile(r"[0-9a-f]{64}")
+# How export_gym_sft joins reasoning and answer in think_tags mode.
+_THINK = re.compile(r"<think>\n(.*)\n</think>\n\n(.*)", re.DOTALL)
 _MALFORMED = (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError)
 
 type Code = Literal[
@@ -519,13 +522,27 @@ def _registered(row: Row, problems: Collection[str]) -> bool:
     return d.canonical_problem_id(row) in problems
 
 
+def _text(content: Any) -> str:
+    """The text of one message field, joining text parts."""
+    return content if isinstance(content, str) else "".join(p["text"] for p in content)
+
+
 def _turns(row: Row, *roles: str) -> Iterator[str]:
     """Digest the text of every turn with one of ``roles``, joining text parts."""
     for turn in _merged(row)["messages"]:
         if turn["role"] in roles:
-            content = turn["content"]
-            text = content if isinstance(content, str) else "".join(p["text"] for p in content)
-            yield g.digest(text)
+            yield g.digest(_text(turn["content"]))
+
+
+def _training_texts(row: Row) -> Iterator[str]:
+    """Digest every text the student sees or learns, with reasoning and answer apart."""
+    yield from _turns(row, "system", "user", "assistant")
+    for turn in _merged(row)["messages"]:
+        if turn["role"] == "assistant":
+            if turn.get("reasoning_content") is not None:
+                yield g.digest(_text(turn["reasoning_content"]))
+            if joined := _THINK.fullmatch(_text(turn["content"])):
+                yield from map(g.digest, joined.groups())
 
 
 def _held_out(arms: dict[str, list[Row]], tasks: Tasks, found: Findings) -> frozenset[str]:
@@ -552,7 +569,7 @@ def _contamination(row: Row, tasks: Tasks, prompts: frozenset[str]) -> Iterator[
         yield "marked never_train or eval_only"
     if any(p.get("split", "train") != "train" for p in parts):
         yield "marked with a split other than train"
-    if not prompts.isdisjoint(_turns(row, "system", "user")):
+    if not prompts.isdisjoint(_training_texts(row)):
         yield "held-out prompt"
 
 
@@ -673,7 +690,7 @@ def check_shards(
         counts[name] = len(rows)
         for i, row in enumerate(rows, 1):
             try:
-                hit = not prompts.isdisjoint(_turns(row, "system", "user"))
+                hit = not prompts.isdisjoint(_training_texts(row))
             except _MALFORMED:
                 found.add("SHARD_MISMATCH", f"{name}:{i}: unreadable messages")
                 continue
@@ -736,8 +753,9 @@ def _read_ablation(path: Path) -> dict[str, bytes]:
 def _read_export(path: Path) -> dict[str, bytes]:
     folder = _open_dir(path, "export directory")
     try:
-        names = ["export_manifest.json", *_shard_names()]
-        files = {n: _read_at(folder, n, MAX_JSONL_BYTES, n) for n in names}
+        limits = {"export_manifest.json": MAX_DOC_BYTES}
+        limits.update(dict.fromkeys(_shard_names(), MAX_JSONL_BYTES))
+        files = {n: _read_at(folder, n, limit, n) for n, limit in limits.items()}
         with os.scandir(folder) as entries:
             if any(entry.name not in files for entry in entries):
                 raise Refused("export directory: unexpected files")

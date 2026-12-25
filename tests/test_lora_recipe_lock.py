@@ -554,6 +554,40 @@ def test_held_out_prompt_in_text_parts_of_a_second_turn(case: Path) -> None:
     assert codes(case) == {"CONTAMINATION_DETECTED", "ABLATION_REFUSED"}
 
 
+@pytest.mark.parametrize("mode", ["think_tags", "field"])
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [
+        (B, "content"),
+        (C, "content"),
+        (B, "reasoning_content"),
+        (C, "reasoning_content"),
+        (D, "reasoning_content"),
+    ],
+)
+def test_held_out_prompt_in_the_completion(case: Path, name: str, field: str, mode: str) -> None:
+    """The student learns the completion. In think_tags mode a shard joins both fields."""
+    edit_row(case, name, lambda r: r["messages"][-1].update({field: held_out_task().prompt}))
+    shutil.rmtree(case / "export")
+    export_gym_sft(case / "ablation", case / "export", g.SEEDS, mode)
+    assert codes(case) == {"CONTAMINATION_DETECTED"}
+    lock = json.loads((case / "lock.json").read_text())
+    # Once in the source rows and once in each of the three shards.
+    assert lock["findings"]["CONTAMINATION_DETECTED"]["min_count"] == 4
+
+
+@pytest.mark.parametrize("name", [B, C])
+@pytest.mark.parametrize("field", ["content", "reasoning_content"])
+def test_held_out_prompt_in_text_parts_of_the_completion(case: Path, name: str, field: str) -> None:
+    text = held_out_task().prompt
+    parts = [dict(type="text", text=text[:9]), dict(type="text", text=text[9:])]
+    edit_row(case, name, lambda r: r["messages"][-1].update({field: parts}), export=True)
+    # The trainer refuses text parts, but the prompt must still be named.
+    assert codes(case) == {"CONTAMINATION_DETECTED", "ABLATION_REFUSED"}
+    lock = json.loads((case / "lock.json").read_text())
+    assert lock["findings"]["CONTAMINATION_DETECTED"]["min_count"] == 4
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -587,6 +621,25 @@ def test_shard_contamination_without_source_contamination(case: Path) -> None:
     rows[0]["messages"][0]["content"] = held_out_task().prompt
     dump(path, rows)
     assert codes(case) == {"CONTAMINATION_DETECTED", "SHARD_MISMATCH"}
+
+
+@pytest.mark.parametrize("arm", ["openfrontier", "unverified_matched"])
+@pytest.mark.parametrize("field", ["content", "reasoning_content"])
+@pytest.mark.parametrize("in_parts", [False, True])
+def test_shard_completion_contamination_without_source_contamination(
+    case: Path, arm: str, field: str, in_parts: bool
+) -> None:
+    path = case / "export" / f"arm_{arm}.seed-1.jsonl"
+    rows = d.read_rows(path)
+    text = held_out_task().prompt
+    parts = [dict(type="text", text=text[:9]), dict(type="text", text=text[9:])]
+    rows[0]["messages"][-1][field] = parts if in_parts else text
+    dump(path, rows)
+    assert codes(case) == {"CONTAMINATION_DETECTED", "SHARD_MISMATCH"}
+    lock = json.loads((case / "lock.json").read_text())
+    assert lock["findings"]["CONTAMINATION_DETECTED"]["first_examples"] == [
+        f"{path.name}:1: held-out prompt"
+    ]
 
 
 def drop(split: str) -> Edit:
@@ -1128,6 +1181,15 @@ def test_bad_arguments(case: Path, extra: list[str], capsys: pytest.CaptureFixtu
         cli.main(["--help"])
     assert stop.value.code == 0
     assert capsys.readouterr().out.startswith("usage: check_lora_recipe.py ")
+
+
+def test_export_manifest_has_the_document_limit(
+    case: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = case / "export/export_manifest.json"
+    path.write_bytes(path.read_bytes() + b" " * lrl.MAX_DOC_BYTES)
+    assert cli.main(args(case)) == 2
+    assert "export_manifest.json: file too large" in capsys.readouterr().err
 
 
 def test_limits(case: Path, monkeypatch: pytest.MonkeyPatch) -> None:
