@@ -57,7 +57,13 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from swarmlab.cluster.board import BoardError, BoardIntegrityError, BoardPost, post_digest
+from swarmlab.cluster.board import (
+    DEFAULT_MAX_BODY_CHARS,
+    BoardError,
+    BoardIntegrityError,
+    BoardPost,
+    post_digest,
+)
 from swarmlab.cluster.config import (
     ClusterStateSnapshot,
     FrontierUpdate,
@@ -1343,6 +1349,9 @@ class FleetConfig:
             if self.board_cross_run or self.board.cross_run:
                 if self.board.board_scope == "isolated":
                     raise ValueError("board_cross_run requires a non-isolated board scope")
+                # FleetBoardConfig defaults to 'fleet'; the CLI defaults to 'default'.
+                if not self.board.cohort_id or self.board.cohort_id in {"default", "fleet"}:
+                    raise ValueError("board_cross_run requires an explicit non-default cohort_id")
                 object.__setattr__(self, "board_cross_run", True)
                 object.__setattr__(self, "board", replace(self.board, cross_run=True))
             if self.board.board_scope == "isolated":
@@ -4018,7 +4027,7 @@ class FleetRunner:
     def _board_after(
         self, episode: BoardEpisode, problem_id: str, outcome: LiveRunOutcome, *, failed: bool
     ) -> None:
-        """Post FINDING, receipt-backed FAILURE, and frontier MILESTONE, then release the slot."""
+        """Post screen-only dead ends or receipt-backed updates, then release the slot."""
         board = self._board
         if board is None:
             return
@@ -4037,16 +4046,21 @@ class FleetRunner:
                 assert config is not None
                 # FleetBoard.post_failure requires a real receipt. Use its same
                 # scoped signing path, without manufacturing a verdict or ID.
-                post = board.store.post_coordinator_note(
-                    "dead end: screen only, no receipt; " + outcome.screen_dead_end,
-                    channel=FAILURES_CHANNEL,
-                    tags=("failure", "screen-rejected"),
-                    cohort_id=config.cohort_id,
-                    board_scope=config.board_scope,
-                    node_id=episode.board_node_id or board_node_id(episode.node_id),
-                )
-                episode.posts.append(post)
-                posted.append(post)
+                body = f"dead end: screen only, no receipt; problem={problem_id}; {outcome.screen_dead_end}"
+                try:
+                    post = board.store.post_coordinator_note(
+                        body[:DEFAULT_MAX_BODY_CHARS],
+                        channel=FAILURES_CHANNEL,
+                        tags=("failure", "screen-rejected"),
+                        cohort_id=config.cohort_id,
+                        board_scope=config.board_scope,
+                        node_id=episode.board_node_id or board_node_id(episode.node_id),
+                    )
+                except BoardError:
+                    logging.getLogger(__name__).warning("Screen dead-end post skipped")
+                else:
+                    episode.posts.append(post)
+                    posted.append(post)
             elif attempt is not None and receipt is not None:
                 # Text from an attempt rejected for cheating is never rebroadcast.
                 if receipt.verdict is not Verdict.REJECTED_HOSTILE:
@@ -4706,6 +4720,8 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
         raise ValueError(
             "--board-cross-run requires non-isolated --board-scope and --board-key-env seed"
         )
+    if cross_run and (not cohort or cohort in {"default", "fleet"}):
+        raise ValueError("--board-cross-run requires an explicit non-default --cohort-id")
     if raw_seed:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", raw_seed):
             raise ValueError(f"{key_env} must be a 64-hex Ed25519 seed")
