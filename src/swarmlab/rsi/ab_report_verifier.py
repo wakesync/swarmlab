@@ -29,6 +29,22 @@ Evidence contract for a win:
   IDs allow (legs can cost more: referee calls have no turn event). Every leg
   needs metered spend, except trailing no_patch legs that made no call while
   turns are attributed to all earlier legs. These cannot shift a promotion.
+* A win or TIE needs both served_model and provider_model from the sanitized
+  completion on every llm.turn, including escalation. Both must exactly name
+  the same model across the study, without alias or suffix normalization.
+  Attribute by rollout_id to leg_id, or by event order for
+  explicitly serial compact streams without rollout IDs. Require coverage of
+  every paid leg. Turn numbers, if present, start at 0 for each leg.
+  Failed verification or conflicting provenance in any event, status,
+  summary or meta withholds either verdict. The rights label
+  closed_frontier_quarantined alone neither proves nor
+  contradicts identity. This rights label stays unchanged; checking identity
+  gives no permission for training, export or reuse.
+  Trust completeness: referee spend and other calls not emitted as turns
+  within a covered leg cannot be checked. Recordings whose llm.turn events
+  lack either name, including all FleetRunner recordings made before it
+  wrote them, cannot certify a win or TIE.
+  Requested names and run or leg declarations never supply turn evidence.
 * Trusted, not authenticated: arm assignment, block independence, completeness,
   clock, IDs and accurate recording of event order; caller direction and
   single-source matching declarations
@@ -62,7 +78,9 @@ to <= 0, so lowering differences conservatively includes borderline subsets.
 One-sided paired sign flips on the sum,
 Bonferroni 1/40 each against A and B. Require better mean final verified scores
 too. Exact tied-rank Mann-Whitney tails are descriptive only (ignore pairing).
-At least six blocks even for TIE (overlapping areas and equal final scores).
+At least six blocks even for TIE (overlapping areas and equal final scores
+in every block with comparable model evidence). A TIE does not show that the
+arms are equivalent.
 Other clean results are inconclusive. Target defaults to baseline, inclusive.
 """
 
@@ -87,6 +105,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Never, cast
 
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.open_weight import is_closed_model
 from swarmlab.rsi.controlled_ab import MAX_BYTES, Row, canonical, sign_test
 
 ARMS = ("arm_a_strong_solo", "arm_b_uncoordinated_parallel", "arm_c_coordinated_swarm")
@@ -110,14 +129,28 @@ EXTRA = (
     "direction",
     "served_model",
 )
+MODEL_CROSS_CHECKS = (
+    "provider_model",
+    "provider_model_verified",
+    "rights_class",
+    "served_models",
+    "provider_models",
+)
 NOTE = (
     "VERIFIED_WIN means unsigned records agree and both paired tests passed. "
     "No Witness signatures checked. Router deltas include other traffic; cost uses leg spend. "
     "Each delta is positive for improvement. C vs control divides the gain by C router dollars. "
     "Model identifiers are SHA-256 fingerprints, not names. Free-text verdict_detail is unchecked. "
+    "A win or TIE requires both served_model and provider_model to name one identical model on every llm.turn (including escalation) and turns for every paid leg. "
+    "Failed verification or conflicting provenance can withhold either verdict. "
+    "The closed_frontier_quarantined rights label remains unchanged; identity checks give no permission for training, export or reuse. "
+    "Unemitted calls such as referees within covered legs are not checked. "
+    "Recordings whose llm.turn events lack either name, including all FleetRunner recordings made before it wrote them, cannot certify a win or TIE. "
+    "TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
     "Fleet totals allow 1e-7 USD rounding error."
 )
 RULE = (
+    "VERIFIED_WIN and TIE both require clear, identical model evidence as described in scope. "
     "C needs a better mean verified best and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
     "Block independence is assumed, not verified. Paired differences must be symmetric about zero under the null. "
     "A win does not establish a better population mean under skew. "
@@ -354,6 +387,10 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 "llm.turn",
             ) or set(p).intersection(REQUIRED + EXTRA):
                 rows.append(dict(kind=kind, ts_ms=ts, payload=p))
+            elif identity := {k: p[k] for k in MODEL_CROSS_CHECKS if k in p}:
+                # Compare provenance across exports without introducing new
+                # error or queue signals, or distinguishing otherwise copied runs.
+                rows.append(dict(kind=kind, ts_ms=ts, payload=identity, identity_only=True))
         streams.append(rows)
     if len(streams) == 2:
         expected = (
@@ -361,7 +398,9 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
             if any(e["kind"] != "leg.completed" for e in streams[1])
             else [e for e in streams[0] if e["kind"] == "leg.completed"]
         )
-        _require(_same(expected, streams[1]))
+        if not _same(expected, streams[1]):
+            context["reason"] = "conflicting_event_copies"
+            raise ValueError("conflicting exports")
     return streams[0] if streams else []
 
 
@@ -379,7 +418,84 @@ def _same(a: Any, b: Any) -> bool:
     return a == b
 
 
-def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
+def _ambiguous_model(p: Row, models: set[str]) -> bool:
+    """Mirror the router's bounded identifiers and quarantine, never resolve aliases."""
+    served = p.get("served_model")
+    provider = p.get("provider_model")
+    if served is not None and (
+        not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", served)
+        or served.lower() in ("unknown", "null", "none", "n/a")
+        or served.lower().startswith(("sk-", "tier:"))
+    ):
+        return True
+    if "provider_model" in p and (
+        not isinstance(provider, str)
+        or provider not in models
+        or (served is not None and provider != served)
+    ):
+        return True
+    if (
+        "rights_class" in p
+        and p["rights_class"] != "closed_frontier_quarantined"
+        and (
+            p["rights_class"] != "open_weight_oss"
+            or not served
+            or provider != served
+            or is_closed_model(served)
+        )
+    ):
+        return True
+    # Fleet leg aggregates can list several models even when only the last
+    # identity was copied into the singular fields.
+    return (
+        p.get("provider_model_verified", True) is not True
+        or p.get("served_models", served) != served
+        or p.get("provider_models", provider) != provider
+    )
+
+
+def _model_issues(
+    events: list[Row], status: Row, sources: list[Row], models: set[str]
+) -> list[str]:
+    """Cross-check declarations, but count only actual turn payloads as evidence."""
+    issues: set[str] = set()
+    if any(_ambiguous_model(p, models) for p in sources):
+        issues.add("ambiguous_model_provenance")
+    if len(models) > 1:
+        issues.add("mixed_served_models")
+
+    # Fleet streams can interleave rollouts. Only a declared serial stream can
+    # bind unlabelled turns to the next completion without guessing.
+    turns = [e["payload"] for e in events if e["kind"] == "llm.turn"]
+    recorded = sum(p.get("served_model") is not None for p in turns)
+    if not recorded:
+        issues.add("missing_served_model")
+    elif recorded < len(turns):
+        issues.add("partial_served_model")
+    # A provider declaration elsewhere cannot complete a one-sided turn.
+    if any(p.get("served_model") is not None and p.get("provider_model") is None for p in turns):
+        issues.add("missing_provider_model")
+    serial = _same(status.get("concurrency"), 1) and all("rollout_id" not in p for p in turns)
+    pending: Counter[str | None] = Counter()
+    for event in events:
+        p = event["payload"]
+        if event["kind"] == "llm.turn":
+            key = p.get("rollout_id")
+            if (key is None and not serial) or p.get("event", "llm.turn") != "llm.turn":
+                issues.add("ambiguous_turn_assignment")
+            if any(k in p and not _same(p[k], pending[key]) for k in ("turn", "turn_index")):
+                issues.add("incomplete_turn_sequence")
+            pending[key] += 1
+        elif event["kind"] == "leg.completed":
+            key = None if serial else p.get("leg_id")
+            if not pending.pop(key, 0) and p["spent_usd"] > 0:
+                issues.add("missing_leg_turns")
+    if pending:
+        issues.add("ambiguous_turn_assignment")
+    return sorted(issues)
+
+
+def _conditions(status: Row, meta: Row, events: list[Row], context: Row | None = None) -> Row:
     fields: Row = {}
     # FleetRunner omits the default floor on direct runs without a board.
     if "problem_digest" in status and "evidence_floor" not in status:
@@ -405,7 +521,12 @@ def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
             if v is None:
                 continue
             if k == "served_model":
-                models.add(hashlib.sha256(_text(v).encode()).hexdigest())
+                try:
+                    models.add(_text(v))
+                except ValueError:
+                    if context is not None:
+                        context["reason"] = "invalid_served_model"
+                    raise
                 continue
             if k in (
                 "episodes_target",
@@ -429,8 +550,9 @@ def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
             if k == "problem_digest":
                 _require(re.fullmatch("[a-f0-9]{64}", _text(v)))
             _require(_same(fields.setdefault(k, v), v))
+    fields["model_issues"] = _model_issues(events, status, sources, models)
     if models:
-        fields["served_model"] = sorted(models)
+        fields["served_model"] = sorted(hashlib.sha256(m.encode()).hexdigest() for m in models)
     return fields
 
 
@@ -1050,12 +1172,13 @@ def _block(
         if events:
             digest = hashlib.sha256()
             for event in events:
-                digest.update(json.dumps(event, sort_keys=True, default=str).encode())
+                if "identity_only" not in event:
+                    digest.update(json.dumps(event, sort_keys=True, default=str).encode())
             fingerprint = "rows:" + digest.hexdigest()
             _require(fingerprint not in seen)
             seen.add(fingerprint)
         context["file"] = "conditions"
-        config = _conditions(status, meta, events)
+        config = _conditions(status, meta, events, context)
         configs.append(config)
         _require(
             config.get("direction", "maximize" if up else "minimize")
@@ -1140,6 +1263,8 @@ def _block(
         result.update(
             arm=name,
             served_model_sha256=config.get("served_model"),
+            model_issues=config["model_issues"],
+            block=index,
             router_equiv_usd=usd,
             flags=sorted(local),
             **desc,
@@ -1299,6 +1424,11 @@ def audit(
                     flags.add("missing_conditions")
             else:
                 matching[k] = "matched"
+        arms = [arm for block in blocks for arm in block]
+        if matching["served_model"] == "mismatch":
+            for arm in arms:
+                if arm["served_model_sha256"]:
+                    arm["model_issues"].append("served_model_mismatch")
         if "mismatch" in matching.values():
             flags.add("COMPARISON_UNMATCHED")
             if not allow_unmatched:
@@ -1316,7 +1446,7 @@ def audit(
             if not flags:
                 tests = {ARMS[i]: _compare(blocks, i, up) for i in (0, 1)}
                 result["comparisons"] = tests
-                if len(blocks) >= 6:
+                if len(blocks) >= 6 and not any(arm["model_issues"] for arm in arms):
                     if all(t["significant"] for t in tests.values()):
                         result["verdict"] = "VERIFIED_WIN"
                     elif all(

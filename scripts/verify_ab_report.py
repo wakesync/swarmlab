@@ -1,4 +1,16 @@
-"""Audit one or more closed Phase 1 blocks. Each directory supplies all three arms."""
+"""Audit one or more closed Phase 1 blocks. Each directory supplies all three arms.
+A win or TIE needs both served_model and provider_model to name one identical
+model on every llm.turn (including escalation) and turns for every paid leg.
+Turn numbers, if present, start at 0. Requested names and summaries do not
+suffice. Failed verification or conflicting provenance can withhold either
+verdict. The closed_frontier_quarantined rights label remains unchanged;
+identity checks give no permission for training, export or reuse.
+Recordings whose llm.turn events lack either name, including all FleetRunner
+recordings made before it wrote them, cannot certify a win or TIE.
+Referee and other unrecorded calls
+within covered legs cannot be checked. TIE means equal best scores and
+overlapping cost areas in every block, not that the arms are equivalent.
+"""
 
 import argparse
 import sys
