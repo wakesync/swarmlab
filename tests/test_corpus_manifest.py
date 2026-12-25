@@ -896,6 +896,30 @@ def test_missing_log_still_scans_bodies(tmp_path: Path) -> None:
     assert result["verdict"] == "REFUSED" and result["findings"] == ["unsafe_body"]
 
 
+@pytest.mark.parametrize(
+    ("body", "verdict", "finding"),
+    [
+        (b"X-API-Key: " + b"x" * 16, "REFUSED", "unsafe_body"),
+        (b"intro\r\n\tapi-key:" + b"x" * 16 + b"\r\nend", "REFUSED", "unsafe_body"),
+        (b"\xff\nX-API-Key: " + b"x" * 16, "REFUSED", "unsafe_body"),
+        (b"Send the X-API-Key: header with each request.", "INCOMPLETE", "missing_log"),
+    ],
+)
+def test_missing_log_screens_api_key_headers(
+    tmp_path: Path, body: bytes, verdict: str, finding: str
+) -> None:
+    pin = _snapshot(tmp_path)
+    (tmp_path / LOG).unlink()
+    _write(_blob(tmp_path, body), body)
+    result = cm.build_corpus_manifest(tmp_path, pin)
+    assert result["verdict"] == verdict and finding in result["findings"]
+    assert "manifest" not in result
+    out = tmp_path / "out"
+    cm.write_corpus(out, result)
+    assert not (out / "corpus_manifest.json").exists()
+    assert all(b"x" * 16 not in file.read_bytes() for file in out.iterdir())
+
+
 def test_repeat_title_uses_first_group(tmp_path: Path) -> None:
     urls = tuple(f"https://example.org/{p}" for p in "aac")
     pin = _snapshot(tmp_path, (b"1", b"1", b"2"), (200,) * 3, locators=urls)

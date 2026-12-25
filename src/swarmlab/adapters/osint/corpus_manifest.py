@@ -257,6 +257,15 @@ def _replay(r: ProxyReceipt, raw: bytes, limit: int) -> tuple[str, ProxyReceipt]
     return text, replay
 
 
+def _screen_body(text: str) -> None:
+    """Apply one credential screen to receipted and missing-log bodies."""
+    _require(detect_credential(text, tokens_only=True) is None, "unsafe_body")
+    _require(
+        not re.search(r"(?im)^[ \t]*(?:x-)?api-key:[ \t]*[a-z0-9._~+/=-]{8,}[ \t]*\r?$", text),
+        "unsafe_body",
+    )
+
+
 def _verify_body(r: ProxyReceipt, raw: bytes, cap: int | None) -> tuple[int, bool]:
     _require(r.byte_length == len(raw), "body_length")
     text, replay = _replay(r, raw, 10_000_001)
@@ -264,11 +273,7 @@ def _verify_body(r: ProxyReceipt, raw: bytes, cap: int | None) -> tuple[int, boo
     # Binary bodies may include NULs. Do not treat them as embedded text terminators.
     if r.content_type.strip().lower().startswith("text/"):
         _require("\x00" not in text, "nul_in_text")
-    _require(detect_credential(text, tokens_only=True) is None, "unsafe_body")
-    _require(
-        not re.search(r"(?im)^[ \t]*(?:x-)?api-key:[ \t]*[a-z0-9._~+/=-]{8,}[ \t]*\r?$", text),
-        "unsafe_body",
-    )
+    _screen_body(text)
     clipped = text
     if cap is not None and len(text) > cap:
         clipped, replay = _replay(r, raw, cap)
@@ -312,10 +317,7 @@ def _bodies(
             for r in expected.get(name, []):
                 retained[r.receipt_id] = _verify_body(r, raw, cap)
             if not have_log:
-                _require(
-                    detect_credential(raw.decode(errors="replace"), tokens_only=True) is None,
-                    "unsafe_body",
-                )
+                _screen_body(raw.decode(errors="replace"))
         return retained
     finally:
         os.close(fd)
