@@ -1693,6 +1693,57 @@ def _live(
     )
 
 
+def test_screen_note_text_controls_and_paths() -> None:
+    from swarmlab.harness.live_agent import _screen_note_text
+
+    note = _screen_note_text(
+        "pass\x00word=hunter2/abcdefg9 sk-\x00"
+        + "a" * 48
+        + "\n\x00user: ~alice/private ~/private /opt/private/work src/core/loop.py 3/4",
+        400,
+    )
+    assert "hunter2" not in note and "abcdefg9" not in note and "a" * 16 not in note
+    assert "user:" not in note and "[REDACTED:prompt_label]" in note
+    assert note.endswith("[path] [path] [path] src/core/loop.py 3/4")
+
+
+def test_live_turn0_candidate_history(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    history = tmp_path / "candidate.jsonl"
+    record = {
+        "verdict": "fail",
+        "reason": "user: stale cache /opt/private",
+        "patch_summary": "password=hunter2/abcdefg9",
+    }
+    history.write_text(json.dumps(record) + "\n")
+    agent = _live(
+        problem,
+        tmp_path,
+        workers[0],
+        workers[1],
+        limits=AgentLimits(turn0_brief_enabled=True),
+        turn0_journal=history,
+        turn0_ledger_db=tmp_path / "missing.db",
+    )
+    brief = agent._build_live_turn0_brief(None, max_chars=4000)
+    assert "## Dead Ends (do not repeat)" in brief and "stale cache" in brief
+    assert "[path]" in brief and "[REDACTED]" in brief
+    for unsafe in ("hunter2", "abcdefg9", "user:", "private", str(tmp_path), "missing.db"):
+        assert unsafe not in brief
+    cap = brief.index("stale cache") + 5
+    assert len(agent._build_live_turn0_brief(None, max_chars=cap)) <= cap
+
+    target = history.rename(tmp_path / "target")
+    baseline = agent._build_live_turn0_brief(None, max_chars=4000)
+    assert "Dead Ends" not in baseline and str(tmp_path) not in baseline
+    history.symlink_to(target)
+    assert agent._build_live_turn0_brief(None, max_chars=4000) == baseline
+    history.unlink()
+    history.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    assert agent._build_live_turn0_brief(None, max_chars=4000) == baseline
+
+
 @dataclass
 class ScriptedSteps:
     steps: list[tuple[str, dict[str, object]]]
