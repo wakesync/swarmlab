@@ -835,9 +835,22 @@ class CoordinatorStateStore:
         self,
         db_path: Path | str,
         *,
+        run_id: str | None = None,
         clock: Callable[[], float] = time.time,
         nodes: Sequence[NodeCapacitySpec] | None = None,
     ) -> None:
+        if run_id is not None:
+            if type(run_id) is not str:
+                raise ValueError("run_id must be a non-empty string")
+            try:
+                run_id.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("run_id contains invalid UTF-8 characters") from exc
+            if not run_id.strip() or run_id != run_id.strip() or len(run_id) > 64:
+                raise ValueError(
+                    "run_id must be 1..64 non-blank characters without outer whitespace"
+                )
+        self._run_id: str | None = run_id
         # A supplied roster is authoritative, including an empty one.
         self._slot_limits: dict[str, int] | None = None
         if nodes is not None:
@@ -890,20 +903,56 @@ class CoordinatorStateStore:
                 "lease_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, node_id TEXT NOT NULL, "
                 "slot_index INTEGER NOT NULL, cohort_id TEXT NOT NULL, agent_id TEXT NOT NULL, "
                 "vm_id TEXT NOT NULL, state TEXT NOT NULL, acquired_at REAL NOT NULL, "
-                "expires_at REAL NOT NULL)"
+                "expires_at REAL NOT NULL, exclusive INTEGER NOT NULL DEFAULT 0)"
+            )
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(shards)")}
+            if "budget_cap_micros" not in columns:
+                raise ValueError("legacy coordinator schema: archive it and start a fresh run")
+            lease_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(slot_leases)")
+            }
+            if "exclusive" not in lease_columns:
+                self._conn.execute(
+                    "ALTER TABLE slot_leases ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0"
+                )
+            # Migrate legacy global (node_id, slot_index) active unique index to per-run scope
+            # so concurrent or successor run-scoped owners on the same slot do not collide.
+            legacy_idx = self._conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'index' AND name = 'idx_leases_active_physical'"
+            ).fetchone()
+            if legacy_idx is not None:
+                self._conn.execute("DROP INDEX idx_leases_active_physical")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_active_run_slot "
+                "ON slot_leases(run_id, node_id, slot_index) WHERE state = 'active'"
             )
             self._conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_active_physical "
+                "CREATE INDEX IF NOT EXISTS idx_leases_active_slot "
                 "ON slot_leases(node_id, slot_index) WHERE state = 'active'"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_leases_run_state ON slot_leases(run_id, state)"
             )
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(shards)")}
-            if "budget_cap_micros" not in columns:
-                raise ValueError("legacy coordinator schema: archive it and start a fresh run")
-            # One coordinator owns this database. Restart retires its old generations.
-            self._conn.execute("UPDATE slot_leases SET state='retired' WHERE state='active'")
+            if self._run_id is None:
+                # Unscoped owner takes the whole database: restart retires all active leases.
+                self._conn.execute("UPDATE slot_leases SET state='retired' WHERE state='active'")
+            else:
+                # Run-scoped owner fences only its own prior generations; peer runs keep leases.
+                self._conn.execute(
+                    "UPDATE slot_leases SET state='retired' WHERE run_id = ? AND state='active'",
+                    (self._run_id,),
+                )
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    def _require_run_scope(self, run_id: str) -> None:
+        if self._run_id is not None and run_id != self._run_id:
+            raise ValueError(
+                f"coordinator store is scoped to run_id={self._run_id!r}, got {run_id!r}"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -931,6 +980,7 @@ class CoordinatorStateStore:
             for supplied in placements:
                 # model_construct/model_copy can bypass validation at the caller.
                 placement = ShardPlacement.model_validate(vars(supplied))
+                self._require_run_scope(placement.run_id)
                 end = placement.slot_start + placement.slot_count
                 if end > self._slot_limit(placement.node_id):
                     raise ClusterCapacityError("shard range exceeds configured node capacity")
@@ -987,6 +1037,7 @@ class CoordinatorStateStore:
         expires_at: datetime,
         acquired_at: datetime | None = None,
     ) -> SlotLeaseRecord:
+        self._require_run_scope(run_id)
         if type(slot_index) is not int or slot_index < 0:
             raise ValueError("slot_index must be >= 0")
         if slot_index >= self._slot_limit(node_id):
@@ -1024,16 +1075,45 @@ class CoordinatorStateStore:
                     raise ValueError(
                         f"slot_index {slot_index} outside shard range [{start}, {start + count})"
                     )
-                # Retire expired active leases on this physical slot before claiming.
-                self._conn.execute(
-                    "UPDATE slot_leases SET state = 'expired' "
-                    "WHERE node_id = ? AND slot_index = ? AND state = 'active' AND expires_at <= ?",
-                    (node_id, slot_index, self._clock()),
-                )
+                now = self._clock()
+                if self._run_id is None:
+                    # Unscoped owner enforces global physical-slot exclusivity across all runs.
+                    self._conn.execute(
+                        "UPDATE slot_leases SET state = 'expired' "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND expires_at <= ?",
+                        (node_id, slot_index, now),
+                    )
+                    conflict = self._conn.execute(
+                        "SELECT 1 FROM slot_leases "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' LIMIT 1",
+                        (node_id, slot_index),
+                    ).fetchone()
+                    if conflict is not None:
+                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                    exclusive = 1
+                else:
+                    # Run-scoped owner reclaims its own expired leases and expired global
+                    # exclusive leases on the slot, while leaving peer runs isolated.
+                    self._conn.execute(
+                        "UPDATE slot_leases SET state = 'expired' "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND expires_at <= ? AND (run_id = ? OR exclusive = 1)",
+                        (node_id, slot_index, now, run_id),
+                    )
+                    exclusive_conflict = self._conn.execute(
+                        "SELECT 1 FROM slot_leases "
+                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
+                        "AND exclusive = 1 LIMIT 1",
+                        (node_id, slot_index),
+                    ).fetchone()
+                    if exclusive_conflict is not None:
+                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                    exclusive = 0
                 self._conn.execute(
                     "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
-                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at, exclusive) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
                     (
                         record.lease_id,
                         record.run_id,
@@ -1044,6 +1124,7 @@ class CoordinatorStateStore:
                         record.vm_id,
                         record.acquired_at,
                         record.expires_at,
+                        exclusive,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
@@ -1054,13 +1135,21 @@ class CoordinatorStateStore:
         if state == "active":
             raise ValueError("release_lease requires a non-active terminal state")
         with self._write_tx():
-            cur = self._conn.execute(
-                "UPDATE slot_leases SET state = ? WHERE lease_id = ? AND state = 'active'",
-                (state, lease_id),
-            )
+            if self._run_id is None:
+                cur = self._conn.execute(
+                    "UPDATE slot_leases SET state = ? WHERE lease_id = ? AND state = 'active'",
+                    (state, lease_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE slot_leases SET state = ? "
+                    "WHERE lease_id = ? AND run_id = ? AND state = 'active'",
+                    (state, lease_id, self._run_id),
+                )
             return cur.rowcount > 0
 
     def active_leases(self, run_id: str) -> tuple[SlotLeaseRecord, ...]:
+        self._require_run_scope(run_id)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT lease_id, run_id, node_id, slot_index, cohort_id, agent_id, vm_id, "
@@ -1092,6 +1181,7 @@ class CoordinatorStateStore:
         cohort_id: str,
         delta_usd: float,
     ) -> float:
+        self._require_run_scope(run_id)
         delta = usd_to_micros(delta_usd)
         with self._write_tx():
             cur = self._conn.execute(
@@ -1118,6 +1208,7 @@ class CoordinatorStateStore:
 
     def get_shard_budget(self, run_id: str, node_id: str, cohort_id: str) -> tuple[float, float]:
         """Return (budget_spent_usd, budget_cap_usd) for a registered shard."""
+        self._require_run_scope(run_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT spent_micros, budget_cap_micros FROM shards "

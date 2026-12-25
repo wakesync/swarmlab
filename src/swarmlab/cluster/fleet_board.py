@@ -415,7 +415,7 @@ class FleetBoard:
         self.run_id = run_id
         self._lock = threading.Lock()
         self._placed: set[str] = set()
-        self._coord = CoordinatorStateStore(config.db_path)
+        self._coord = CoordinatorStateStore(config.db_path, run_id=self.run_id)
         try:
             self._board = BoardStore(
                 config.db_path,
