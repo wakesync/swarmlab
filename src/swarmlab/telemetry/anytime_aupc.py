@@ -12,6 +12,11 @@ Reads a finished ``rsi/bakeoff.py`` study root without changing it:
 
 The older one-file-per-record ledger is not read.
 
+Here "anytime" refers to anytime performance-cost curves (AUPC), evaluated on a finished study. The
+decision is a fixed-sample paired bootstrap plus a conservative bounded-difference test. It is not
+anytime-valid: there is no sequential stopping rule and no confidence sequence. Fix the number of
+pairs in advance, and do not repeat the analysis on a growing study until a winner appears.
+
 ``rsi/controlled_ab.py`` (added to main by PR #250) answers a similar question another way. It runs
 a new trial through a trusted adapter, under one pack lock with fixed caps, holds the last best
 verified score to the cap, and applies a sign test to who won each seed. Use it when the trial can
@@ -49,6 +54,9 @@ These time checks assume that the coordinator's clock, which stamps attempts, re
 never steps back. If it does, a healthy run can lose axes or be excluded, because that looks the
 same as a wrong stamp. Only ``tick`` comes from a clock that cannot go back.
 
+The run's start must be its first event. A run that recorded anything earlier is excluded, even if
+that was only the runner's warning about a missing Witness host.
+
 What remains trusted is the interleaving that none of this fixes. An event that was moved and given
 a fitting new time is then not noticed if it still lies between its own episode's neighbouring
 events. That can shift a result: by a screen or a verdict, and by a model turn that no tool event
@@ -80,10 +88,12 @@ problem must agree on it. The launch record's ``observation_digest`` is not reco
 
 What the events can supply, per axis:
 
-- ``usd``: ``cost_usd`` of each model turn, summed in whole picodollars. Turns booked at a reserved
-  ceiling (``held``) have no known price. Failed calls and referee calls have no turn event. Both
-  make the axis unavailable, the second because the turns then miss the budget meter's total in
-  ``status.json``.
+- ``usd``: ``cost_usd`` of each model turn, summed in whole picodollars. Every call must have a
+  metered price, or unmetered work would look like a saving. The axis is therefore unavailable if
+  any turn is free, is booked at a reserved ceiling (``held``), or has a price of zero or a nominal
+  one of at most 1e-7 dollars. A failed call or a referee event makes it unavailable too, whatever
+  the budget meter says: neither has a turn event with a price. So does a run with model turns
+  whose total in ``status.json`` is zero.
 - ``tokens``: prompt plus completion tokens of each turn. The runner writes a missing count as 0,
   so a zero count makes the axis unavailable, as does a failed call or a referee event.
 - ``witness_calls``: verifications that a Witness answered, read from each receipt, and screens that
@@ -140,6 +150,7 @@ import random
 import re
 import shlex
 import sqlite3
+import stat
 from collections import Counter, defaultdict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -228,9 +239,16 @@ _UNITS: Final[dict[Axis, int]] = {
     "wall_s": 1000,
 }
 _METER_STEP: Final = 10**4  # status.json rounds the meter to eight decimals.
+# A paid turn at or below this many dollars has a placeholder price, not a metered one.
+_NOMINAL_USD: Final = 1e-7
 _EPSILON: Final = 1e-9  # Rounding noise must not decide a winner.
 # Fixed in advance, as conservative_p() requires.
 _BETS: Final = (0.5, 0.75, 0.95)
+ANYTIME_NOTE: Final = (
+    "Anytime refers to anytime performance-cost curves (AUPC), evaluated on a finished study. The "
+    "decision is a fixed-sample paired bootstrap plus a conservative bounded-difference test. It "
+    "is not anytime-valid: there is no sequential stopping rule and no confidence sequence."
+)
 # Held to the real functions by a test.
 POWER_NOTE: Final = (
     "The rule is safe but weak in small studies. On one fixed problem with independent pairs, "
@@ -303,6 +321,8 @@ class Plan:
             raise ComparisonRefused("unknown primary axis or metric")
         if not all(math.isfinite(value) for value in self.targets.values()):
             raise ComparisonRefused("targets must be finite")
+        if self.evidence_floor < EvidenceLevel.LIMITED:
+            raise ComparisonRefused("the evidence floor cannot be below limited")
         if self.min_replicates < 1:
             raise ComparisonRefused("at least one replicate is required")
         if not all(_HEX64.fullmatch(key) for key in self.trusted_keys):
@@ -564,13 +584,16 @@ def _database(
     name = relative.name
     try:
         path = confined(root, relative)
-        if not path.is_file():
-            raise _Unusable(f"no {name}")
 
         def stamp() -> tuple[int, int, int]:
+            try:
+                info = os.lstat(path)  # Never the target of a link that was swapped in.
+            except FileNotFoundError:
+                raise _Unusable(f"no {name}") from None
+            if not stat.S_ISREG(info.st_mode):
+                raise _Unusable(f"{name} is not a regular file")
             if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
                 raise _Unusable(f"{name} was not closed cleanly")
-            info = path.stat()
             return info.st_ino, info.st_size, info.st_mtime_ns
 
         before = stamp()
@@ -682,8 +705,9 @@ def _read_events(root: Path, launch: _Launch) -> list[SwarmEvent]:
         for run_id, body, digest in db.execute(
             "SELECT run_id, event_json, event_sha256 FROM events ORDER BY run_id, seq"
         ):
-            # Construction checks the digest against the content.
-            event = SwarmEvent.model_validate_json(body)
+            # Refuse repeated keys first: the digest covers only the value that a parser keeps.
+            # Construction then checks the digest against the content.
+            event = SwarmEvent.model_validate(_object(body))
             if event.event_sha256 != digest:
                 raise _Unusable("telemetry event does not match its digest")
             if not event.run_id == run_id == launch.run_id:
@@ -778,6 +802,14 @@ class _Run:
     def lack(self, reason: str, *axes: Axis) -> None:
         for axis in axes:
             self.missing.setdefault(axis, reason)
+
+    def lack_failed_call(self) -> None:
+        self.lack("a model call failed and its tokens are not recorded", "tokens")
+        self.lack("a model call failed and its price is not recorded", "usd")
+
+    def lack_referee(self) -> None:
+        self.lack("a referee ran and its tokens are not recorded", "tokens")
+        self.lack("a referee ran and its price is not recorded", "usd")
 
 
 def _supported(
@@ -899,6 +931,8 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
     first, last = lifecycle[phases.index("started")], events[-1]
     if last.payload.get("phase") != "finished" or last is not lifecycle[-1]:
         raise _Unusable("telemetry does not end with the run's finish")
+    if first is not events[0]:
+        raise _Unusable("telemetry has an event from before the run started")
     if first.payload.get("problems") != [launch.pack]:
         raise _Unusable("run did not work on exactly its launch problem")
     if _amount(first.payload.get("max_budget_usd")) != launch.budget:
@@ -922,7 +956,7 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
     late_verdict = False
     for event in events:
         data, name = event.payload, event.payload.get("event")
-        if event.ts_ms < clock and event.seq > first.seq:
+        if event.ts_ms < clock:
             run.lack("the clock went backwards", "wall_s")
         if event.tick < tick:
             # The one writer thread takes this from a clock that cannot go back.
@@ -944,8 +978,6 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
         known = turn or verdict or referee or leg or research
         if not known and name not in ("oracle.started", "witness.screen"):
             continue
-        if event.seq < first.seq:
-            raise _Unusable("an episode has an event from before the run started")
         if leg:
             completed.add(str(data.get("leg_id")))
             continue
@@ -980,7 +1012,7 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
             _add_turn(run, episode, data)
             continue
         if referee:
-            run.lack("a referee ran and its tokens are not recorded", "tokens")
+            run.lack_referee()
             if data.get("stop") is True:
                 run.referee_stops.add(episode.key)
             continue
@@ -1202,8 +1234,12 @@ def _add_turn(run: _Run, episode: _Episode, data: Mapping[str, object]) -> None:
     cost = _amount(data.get("cost_usd"))
     if not known or cost is None:
         run.lack("a model turn has no known price", "usd")
-    elif (source == "free" and cost > 0) or (source == "provider" and cost == 0):
+    elif (cost > 0) is (source == "free"):
         run.lack("a model turn contradicts itself about its price", "usd")
+    elif source == "free":
+        run.lack("a free model turn has no metered price", "usd")
+    elif cost <= _NOMINAL_USD:
+        run.lack("a model turn has only a nominal price", "usd")
     usd = _picodollars(min(cost or 0.0, MAX_USD))
     run.total["usd"] += usd
     prompt, completion = (
@@ -1242,9 +1278,12 @@ def _check_turns(run: _Run, episode: _Episode, attempt: Attempt) -> None:
     meta = attempt.metadata
     if meta.get("referee_stopped") == "true":
         run.referee_stops.add(episode.key)
-        run.lack("a referee ran and its tokens are not recorded", "tokens")
+        run.lack_referee()
     # A failed call is counted there, but it has no turn event.
-    turns = episode.turns + (meta.get("run_status") == "llm_error")
+    failed = meta.get("run_status") == "llm_error"
+    if failed:
+        run.lack_failed_call()
+    turns = episode.turns + failed
     stored = [meta.get(key) for key in ("turns", "prompt_tokens", "completion_tokens")]
     try:
         spent = _amount(float(meta.get("cost_usd", "")))
@@ -1332,13 +1371,16 @@ def _settle(
         if not episode.turns and leg.stop_reason not in _TURNLESS:
             run.lack("a model turn was not recorded", "usd", "tokens")
         if leg.stop_reason == "llm_error":
-            run.lack("a model call failed and its tokens are not recorded", "tokens")
+            run.lack_failed_call()
         if not _adds_up(leg.spent_usd, episode.usd, episode.turns):
             run.lack("model turns do not add up to an episode's recorded spend", "usd", "tokens")
     if status.spent_usd is None:
         run.lack("status.json does not confirm the total spend", "usd", "tokens")
     elif not _adds_up(status.spent_usd, run.total["usd"], run.cost_sources.total()):
         run.lack("model turns do not add up to the budget meter", "usd", "tokens")
+    elif status.spent_usd == 0 and run.cost_sources:
+        # Rounding to eight decimals can hide nominal prices.
+        run.lack("the budget meter shows no spend for the model turns", "usd")
     return status
 
 
@@ -1725,6 +1767,7 @@ def _notices(
     arms: tuple[ArmRuns, ArmRuns],
 ) -> list[str]:
     out = [
+        ANYTIME_NOTE,
         "Costs, event order and launch records come from the coordinator and are not signed.",
         "No study id is recorded. Matching names, seeds and digests cannot prove that these runs "
         "belong to one study.",

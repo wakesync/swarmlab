@@ -42,6 +42,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import random
 import shutil
 import sqlite3
@@ -679,10 +680,12 @@ def test_evidence_floors_of_the_caller_and_the_runner() -> None:
     strict = replace(PLAN, evidence_floor=EvidenceLevel.REPLICATED)
     assert _judge(spec(), attempt, receipts, PLAN) == (80.0, "")
     assert _judge(spec(), attempt, receipts, strict) == (None, low)
-    # The runner never accepts less than "limited", whatever the caller would allow.
+    # The runner never accepts less than "limited", so a plan cannot claim a lower floor.
     weak = [r.model_copy(update={"evidence_level": EvidenceLevel.EXPLORATORY}) for r in receipts]
-    lenient = replace(PLAN, evidence_floor=EvidenceLevel.UNTESTED)
-    assert _judge(spec(), attempt, weak, lenient) == (None, low)
+    assert _judge(spec(), attempt, weak, PLAN) == (None, low)
+    for level in (EvidenceLevel.UNTESTED, EvidenceLevel.EXPLORATORY):
+        with pytest.raises(ComparisonRefused, match="cannot be below limited"):
+            replace(PLAN, evidence_floor=level)
 
 
 def test_one_request_answered_twice_is_not_two_replicates() -> None:
@@ -872,7 +875,7 @@ def test_signature_does_not_cover_these_fields() -> None:
         (dict(tries=[replace(NO_SCORE, source="mystery")]), {"usd"}),
         (dict(tries=[replace(NO_SCORE, tokens=0)]), {"tokens"}),
         (dict(tries=[NO_SCORE], extra_spend=0.5), {"usd", "tokens"}),
-        (dict(tries=[NO_SCORE], legs=["llm_error"]), {"tokens"}),
+        (dict(tries=[NO_SCORE], legs=["llm_error"]), {"usd", "tokens"}),
         (dict(tries=[NO_SCORE, replace(NO_SCORE, seconds=-5)]), {"wall_s"}),
     ],
 )
@@ -889,13 +892,99 @@ def test_axis_without_a_record_is_null_with_a_reason(
         assert pair.excluded and pair.cost_saving is None and pair.horizon is None
 
 
-def test_free_turns_cost_nothing_but_count_tokens(study: Study) -> None:
+FREE = "a free model turn has no metered price"
+NOMINAL = "a model turn has only a nominal price"
+CONTRADICTS = "a model turn contradicts itself about its price"
+
+
+def test_free_turns_have_no_price_but_count_tokens(study: Study) -> None:
     free = Try(usd=0.0, source="free")
     study.run("x", 0, [free, replace(free, score=80.0)])
     study.run("y", 0, hit_at(2))
     report = analyze(study.root, PLAN)
-    assert axis(report).exclusions == {"a run used nothing on this axis": 1}
+    assert axis(report).exclusions == {f"X: {FREE}": 1}
     assert axis(report, "tokens").pairs[0].cost_x == 200
+
+
+@pytest.mark.parametrize(
+    ("usd", "source", "reason"),
+    [
+        (0.0, "free", FREE),
+        (0.0, "pricing", CONTRADICTS),
+        (0.0, "provider", CONTRADICTS),
+        (1e-13, "provider", NOMINAL),
+        (1e-13, "pricing", NOMINAL),
+        (1e-9, "provider", NOMINAL),
+        (1e-7, "pricing", NOMINAL),
+    ],
+)
+def test_unmetered_turns_never_win_on_dollars(
+    study: Study, usd: float, source: str, reason: str
+) -> None:
+    """X does nearly all of its work on an unmetered route, and pays for one turn."""
+    cheap = Try(usd=usd, source=source)
+    many(study, lambda _: [cheap] * 8 + [Try(score=80), Try()], lambda _: hit_at(9))
+    report = analyze(study.root, PLAN)
+    assert report.verdict == "insufficient_data"
+    assert axis(report).exclusions == {f"X: {reason}": MIN_PAIRS}
+    assert {c.verdict for c in axis(report).comparisons} == {"insufficient_data"}
+    # Its tokens were counted all the same.
+    assert axis(report, "tokens").usable_pairs == MIN_PAIRS
+
+
+@pytest.mark.parametrize("source", ["provider", "pricing"])
+def test_small_metered_prices_still_count(study: Study, source: str) -> None:
+    def cheap(tries: Sequence[Try]) -> list[Try]:
+        return [replace(item, usd=0.0001, source=source) for item in tries]
+
+    many(study, lambda _: cheap(hit_at(2)), lambda _: cheap(hit_at(8)))
+    assert analyze(study.root, PLAN).verdict == "x_better"
+
+
+def test_a_meter_without_spend_hides_dollars(study: Study, monkeypatch: pytest.MonkeyPatch) -> None:
+    nominal = [replace(item, usd=1e-9) for item in hit_at(1, 2)]
+    many(study, lambda _: nominal, lambda _: hit_at(9))
+    status = json.loads((study.root / "pool-x-latency-0" / "status.json").read_text())
+    assert status["budget"]["spent_usd"] == 0.0
+    report = analyze(study.root, PLAN)
+    assert axis(report).exclusions == {f"X: {NOMINAL}": MIN_PAIRS}
+    # The rounded total alone is enough, even if the price of each turn were accepted.
+    monkeypatch.setattr(anytime_aupc, "_NOMINAL_USD", 0.0)
+    report = analyze(study.root, PLAN)
+    reason = "X: the budget meter shows no spend for the model turns"
+    assert axis(report).exclusions == {reason: MIN_PAIRS}
+    assert report.verdict == "insufficient_data"
+
+
+@pytest.mark.parametrize("event", ["referee.verdict", "referee.error"])
+def test_unmetered_referees_never_win_on_dollars(study: Study, event: str) -> None:
+    many(study, lambda _: hit_at(2), lambda _: hit_at(9))
+    assert analyze(study.root, PLAN).verdict == "x_better"
+    for seed in range(MIN_PAIRS):
+        rewrite(study.root / f"pool-x-latency-{seed}", insert=("metric.sample", dict(event=event)))
+    report = analyze(study.root, PLAN)
+    assert report.verdict == "insufficient_data"
+    reason = "X: a referee ran and its price is not recorded"
+    assert axis(report).exclusions == {reason: MIN_PAIRS}
+
+
+@pytest.mark.parametrize("where", ["leg", "attempt"])
+def test_failed_calls_never_win_on_dollars(study: Study, where: str) -> None:
+    # The runner counts the failed call as a turn of the attempt, but sends no event for it.
+    failed = Try(score=80, metadata=dict(run_status="llm_error", turns="2"))
+    for seed in range(MIN_PAIRS):
+        if where == "leg":
+            study.run("x", seed, hit_at(2), legs=["llm_error"])
+        else:
+            # The leg says "submitted", so only the attempt shows the failure.
+            study.run("x", seed, [Try(), failed, *[Try()] * 8])
+        study.run("y", seed, hit_at(9))
+    report = analyze(study.root, PLAN)
+    assert report.verdict == "insufficient_data"
+    for name, what in (("usd", "price is"), ("tokens", "tokens are")):
+        reason = f"X: a model call failed and its {what} not recorded"
+        assert axis(report, name).exclusions == {reason: MIN_PAIRS}
+    assert axis(report, "wall_s").usable_pairs == MIN_PAIRS
 
 
 def test_unanswered_verification_hides_the_call_count(study: Study) -> None:
@@ -907,12 +996,12 @@ def test_unanswered_verification_hides_the_call_count(study: Study) -> None:
     assert axis(report, "witness_calls").usable_pairs == 0 and axis(report).usable_pairs == 1
 
 
-def test_referee_tokens_are_not_recorded(study: Study) -> None:
+def test_referee_tokens_and_price_are_not_recorded(study: Study) -> None:
     folder = study.run("x", 0, hit_at(2))
     study.run("y", 0, hit_at(2))
     rewrite(folder, insert=("metric.sample", dict(event="referee.verdict")))
     report = analyze(study.root, PLAN)
-    assert axis(report, "tokens").usable_pairs == 0 and axis(report).usable_pairs == 1
+    assert {a.axis for a in report.axes if a.exclusions} == {"usd", "tokens"}
 
 
 def _late_start(payload: dict[str, Any]) -> None:
@@ -927,8 +1016,7 @@ def _fewer_tokens(payload: dict[str, Any]) -> None:
 def test_lost_or_changed_turns_hide_cost(
     study: Study, change: Callable[[dict[str, Any]], object]
 ) -> None:
-    free = Try(usd=0.0, source="free", score=80.0)
-    folder = study.run("x", 0, [Try(), free])
+    folder = study.run("x", 0, hit_at(2, 2))
     study.run("y", 0, hit_at(2))
     edit_events(folder, change, "llm.turn")
     report = analyze(study.root, PLAN)
@@ -1400,12 +1488,14 @@ def test_screen_follows_its_own_research(
     begun = [start] if started else []
     write_events(folder, [first, turn, research, *begun, screen, verdict, *rest])
     lost = {a.axis for a in analyze(study.root, PLAN).axes if a.exclusions}
-    assert lost == ({"tokens"} if later == "referee.verdict" else set())
+    referee = later == "referee.verdict"
+    assert lost == ({"usd", "tokens"} if referee else set())
     write_events(folder, [first, turn, *begun, screen, research, verdict, *rest])
     report = analyze(study.root, PLAN)
     reason = "X: a screen precedes the end of its own research"
     assert axis(report, "witness_calls").exclusions == {reason: 1}
-    assert axis(report).usable_pairs == axis(report, "wall_s").usable_pairs == 1
+    assert axis(report).usable_pairs == (0 if referee else 1)
+    assert axis(report, "wall_s").usable_pairs == 1
 
 
 def test_writer_clock_cannot_go_back(study: Study) -> None:
@@ -1438,7 +1528,7 @@ def test_referee_stop_is_seen_without_its_event(study: Study) -> None:
     study.run("y", 0, hit_at(2))
     report = analyze(study.root, PLAN)
     assert report.x.referee_stopped_episodes == 1
-    assert axis(report, "tokens").usable_pairs == 0 and axis(report).usable_pairs == 1
+    assert {a.axis for a in report.axes if a.exclusions} == {"usd", "tokens"}
 
 
 def test_screens_count_as_calls_when_a_witness_answered(study: Study) -> None:
@@ -1642,6 +1732,34 @@ def _gap(folder: Path) -> None:
         db.execute("DELETE FROM events WHERE seq=2")
 
 
+def _repeat(old: str, new: str) -> Callable[[Path], None]:
+    """Repeat a key of the second event. The last value wins, so its digest still matches."""
+
+    def change(folder: Path) -> None:
+        with closing(sqlite3.connect(folder / "telemetry.sqlite")) as db, db:
+            ((body,),) = db.execute("SELECT event_json FROM events WHERE seq=2").fetchall()
+            assert old in body
+            changed = body.replace(old, new + old, 1)
+            SwarmEvent.model_validate_json(changed)  # A lenient parser accepts it.
+            db.execute("UPDATE events SET event_json=? WHERE seq=2", (changed,))
+
+    return change
+
+
+def _before_start(folder: Path) -> None:
+    """A sample from before the start, stamped a minute after it."""
+    first, *rest = read_events(folder)
+    late = dict(ts_ms=first.ts_ms + 60_000, kind=EventKind.METRIC_SAMPLE)
+    sample = first.model_copy(update=late | dict(payload=dict(event="metric.sample", value=1.0)))
+    write_events(folder, [sample, first, *rest])
+
+
+def _directory(folder: Path) -> None:
+    path = folder / "telemetry.sqlite"
+    path.unlink()
+    path.mkdir()
+
+
 def _unfinished(folder: Path) -> None:
     rewrite(folder, drop="run.lifecycle")
 
@@ -1687,6 +1805,14 @@ FOREIGN = "telemetry event belongs to another run, episode or problem"
         (_gone, "no ledger.sqlite3"),
         (_wal, "telemetry.sqlite was not closed cleanly"),
         (_tamper, "telemetry.sqlite is unreadable or fails its own checks"),
+        (_repeat('"seq":2', '"seq":2,'), "telemetry.sqlite is unreadable or fails its own checks"),
+        (_repeat('"seq":2', '"seq":9,'), "telemetry.sqlite is unreadable or fails its own checks"),
+        (
+            _repeat('"cost_usd":', '"cost_usd":0.5,'),
+            "telemetry.sqlite is unreadable or fails its own checks",
+        ),
+        (_before_start, "telemetry has an event from before the run started"),
+        (_directory, "telemetry.sqlite is not a regular file"),
         (_gap, "telemetry has missing events"),
         (_unfinished, "telemetry does not show one start and one finish"),
         (_no_verdict, "telemetry and ledger describe different attempts"),
@@ -1970,6 +2096,19 @@ def test_symlinks_and_oversized_input_are_refused(study: Study, tmp_path: Path) 
         analyze(study.root, PLAN)
 
 
+def test_database_replaced_by_a_link_to_itself_is_refused(study: Study, tmp_path: Path) -> None:
+    folder = study.run("x", 0, hit_at(2))
+    path, moved = folder / "telemetry.sqlite", tmp_path / "moved.sqlite"
+    relative = path.relative_to(study.root)
+    with (
+        pytest.raises(anytime_aupc._Unusable, match="not a regular file"),
+        anytime_aupc._database(study.root, relative, anytime_aupc._EVENT_TABLES),
+    ):
+        # The link leads to the same inode, size and time, so only the link itself differs.
+        path.rename(moved)
+        path.symlink_to(moved)
+
+
 @pytest.mark.parametrize(
     "limit", ["MAX_ROWS", "MAX_DECODED_BYTES", "MAX_SQL_TICKS", "MAX_DB_BYTES"]
 )
@@ -2149,6 +2288,26 @@ def test_power_note_matches_the_rule(study: Study) -> None:
         assert sentence in words
 
 
+def test_anytime_is_explained_everywhere(
+    study: Study, cli: Callable[..., int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It means performance-cost curves, not a test that may be repeated as data arrive."""
+    study.run("x", 0, hit_at(2))
+    study.run("y", 0, hit_at(2))
+    report = analyze(study.root, PLAN)
+    assert anytime_aupc.ANYTIME_NOTE in report.notices
+    assert anytime_aupc.ANYTIME_NOTE in render_markdown(report)
+    assert cli(study.root, "--help") == 0
+    for text in (anytime_aupc.__doc__ or "", capsys.readouterr().out, anytime_aupc.ANYTIME_NOTE):
+        words = " ".join(text.split())
+        for part in (
+            "anytime performance-cost curves (AUPC), evaluated on a finished study",
+            "fixed-sample paired bootstrap plus a conservative bounded-difference test",
+            "not anytime-valid: there is no sequential stopping rule and no confidence sequence",
+        ):
+            assert part in words
+
+
 def test_identical_small_savings_name_no_winner() -> None:
     found = _compare("usd", "cost_to_target", savings([[0.05] * MIN_PAIRS]), PLAN)
     assert found.ci_low is not None and found.ci_low > 0
@@ -2262,6 +2421,113 @@ def test_cli(
         assert cli(study.root, target=target) == 2
     assert cli(tmp_path / "absent") == 2
     assert not (tmp_path / "a").exists()
+
+
+@pytest.fixture
+def outputs(study: Study, tmp_path: Path) -> tuple[Path, Path]:
+    """A study to report on, and one empty directory for each kind of report."""
+    study.run("x", 0, hit_at(2))
+    study.run("y", 0, hit_at(2))
+    folders = tmp_path / "json", tmp_path / "markdown"
+    for folder in folders:
+        folder.mkdir()
+    return folders
+
+
+def write_both(cli: Callable[..., int], study: Study, folders: tuple[Path, Path]) -> int:
+    one, two = folders
+    return cli(study.root, "--json", str(one / "out.json"), "--markdown", str(two / "out.md"))
+
+
+def test_outputs_are_complete_and_leave_nothing_else(
+    study: Study,
+    outputs: tuple[Path, Path],
+    cli: Callable[..., int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert write_both(cli, study, outputs) == 0
+    report = analyze(study.root, PLAN)
+    files = outputs[0] / "out.json", outputs[1] / "out.md"
+    assert [f.read_text() for f in files] == [render_json(report), render_markdown(report)]
+    assert [[p.name for p in f.iterdir()] for f in outputs] == [["out.json"], ["out.md"]]
+    assert all(f.stat().st_mode & 0o133 == 0 and f.stat().st_nlink == 1 for f in files)
+    # A relative path may go through a real parent.
+    monkeypatch.chdir(outputs[0])
+    assert cli(study.root, "--json", "new.json", "--markdown", "../markdown/new.md") == 0
+    assert (outputs[1] / "new.md").read_text() == render_markdown(report)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to a read-only directory")
+def test_read_only_second_directory_leaves_no_first_report(
+    study: Study, outputs: tuple[Path, Path], cli: Callable[..., int]
+) -> None:
+    outputs[1].chmod(0o555)
+    try:
+        assert write_both(cli, study, outputs) == 2
+    finally:
+        outputs[1].chmod(0o755)
+    assert [list(folder.iterdir()) for folder in outputs] == [[], []]
+
+
+@pytest.mark.parametrize("failing", [1, 2, 3, 4])
+def test_failed_write_leaves_no_report(
+    study: Study,
+    outputs: tuple[Path, Path],
+    cli: Callable[..., int],
+    monkeypatch: pytest.MonkeyPatch,
+    failing: int,
+) -> None:
+    """Both files are synced after their text is written, then both directories."""
+    real, calls = os.fsync, itertools.count(1)
+
+    def fsync(fd: int) -> None:
+        if next(calls) == failing:
+            raise OSError("disk full")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    assert write_both(cli, study, outputs) == 2
+    assert next(calls) > failing
+    assert [list(folder.iterdir()) for folder in outputs] == [[], []]
+
+
+@pytest.mark.parametrize("taken", ["out.json", "out.md"])
+def test_file_created_meanwhile_is_kept(
+    study: Study,
+    outputs: tuple[Path, Path],
+    cli: Callable[..., int],
+    monkeypatch: pytest.MonkeyPatch,
+    taken: str,
+) -> None:
+    real = os.link
+    other = outputs[taken == "out.md"] / taken
+
+    def link(src: str, dst: str, **options: Any) -> None:
+        if dst == taken:
+            other.write_text("someone else's")
+        real(src, dst, **options)
+
+    monkeypatch.setattr(os, "link", link)
+    assert write_both(cli, study, outputs) == 2
+    assert other.read_text() == "someone else's"
+    assert [p for folder in outputs for p in folder.iterdir()] == [other]
+
+
+def test_linked_outputs_are_refused(
+    study: Study, outputs: tuple[Path, Path], tmp_path: Path, cli: Callable[..., int]
+) -> None:
+    real = outputs[0]
+    (real / "below").mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    dangling = outputs[1] / "dangling"
+    dangling.symlink_to(real / "target")
+    paths = (link / "out", link / "below" / "out", link / ".." / "out", dangling)
+    for path in paths:
+        for option in ("--json", "--markdown"):
+            assert cli(study.root, option, str(path)) == 2
+    assert [p.name for p in real.iterdir()] == ["below"] and not list((real / "below").iterdir())
+    assert dangling.is_symlink() and not (tmp_path / "out").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -2491,8 +2757,8 @@ def test_real_records_changed_one_at_a_time(real_study: RealStudy, tmp_path: Pat
     plan = Plan("x", "y", {"toy-score": 9.0}, "usd", "cost_to_target", min_replicates=2)
     healthy = analyze(root, plan)
     assert healthy.x.verified == 2 and healthy.y.verified == 1
-    assert {a.axis for a in healthy.axes if a.exclusions} == {"tokens"}  # Y's referee.
-    # That axis is null in any case, but a reason of X's own still shows up as a change.
+    assert {a.axis for a in healthy.axes if a.exclusions} == TURNS  # Y's referee.
+    # Those axes are null in any case, but a reason of X's own still shows up as a change.
     wrong: list[object] = []
     folders = {
         json.loads(f.read_text().splitlines()[0])["arm"]: root / f.stem
@@ -2623,7 +2889,9 @@ def test_real_records_changed_one_at_a_time(real_study: RealStudy, tmp_path: Pat
         report = analyze(copy, plan)
         assert report.x.unverified == {SEPARATE: 1} and report.x.verified == 1
         assert axis(report, "witness_calls").usable_pairs == 0
-        assert axis(report).pairs[0].end_x == axis(healthy).pairs[0].end_x
+        # Dollars are null here. test_a_copied_receipt_is_not_a_second_replicate checks those.
+        (before,), (after,) = axis(healthy, "wall_s").pairs, axis(report, "wall_s").pairs
+        assert after.end_x is not None and after.end_x == before.end_x
     assert not wrong, "\n".join(map(str, wrong))
 
 
