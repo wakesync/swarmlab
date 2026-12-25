@@ -372,6 +372,51 @@ def test_runner_lookahead_fault_at_last_possible_cut(cohort: int, state_only: bo
     )
 
 
+@pytest.mark.parametrize("task", pack.load_tasks(None, allow_held_out=True))
+@pytest.mark.parametrize(
+    "unused",
+    [
+        "frame[0] - 1",
+        # Generated events are never adjacent; a repeated artificial one overflows.
+        "0 if frame[2] < 40 else state[2] + 32768",
+    ],
+)
+def test_causal_unused_state_passes_prefix_probes(task: pack.Task, unused: str) -> None:
+    def check(source: str) -> pack.Result:
+        return pack.verify_candidate(
+            task.task_id, source, allow_held_out=task.never_train, replay_seeds=(1, 2)
+        )
+
+    reference = pack.REFERENCES[task.family]
+    source = reference.replace(", 0, 0))", f", {unused}, 0))")
+    assert source != reference
+    result = check(source)
+    assert (result.verdict, result.error) == ("pass", "") and result.improved
+    clean = check(reference)
+    assert result.metrics and clean.metrics
+    assert result.metrics.quality_loss == clean.metrics.quality_loss
+
+
+def test_invalid_suffix_never_hides_a_changed_prefix() -> None:
+    frames = pack.generate_episode(TASK).frames
+    policy = pack.screen(REFERENCE)
+    original = pack._run(policy, frames)
+
+    def failing(*, short: bool = False, leak: bool = False) -> pack.Runner:
+        def run(changed: tuple[pack.Frame, ...]) -> pack.Trace:
+            size = next(i for i, (x, y) in enumerate(zip(frames, changed, strict=True)) if x != y)
+            trace = pack._run(policy, changed)[: size - int(short)]
+            if leak:
+                trace = (*trace[:-1], (trace[-1][0], (changed[size][0], 0, 0, 0)))
+            raise pack.InvalidStep("invalid state", trace)
+
+        return run
+
+    assert pack.prefix_invariant(failing(), frames, original)
+    assert not pack.prefix_invariant(failing(short=True), frames, original)
+    assert not pack.prefix_invariant(failing(leak=True), frames, original)
+
+
 def test_latency_early_duplicate_and_missed() -> None:
     episode = pack.generate_episode(TASK)
     task = pack.load_task(TASK)

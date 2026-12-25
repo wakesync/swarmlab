@@ -345,6 +345,14 @@ type Trace = tuple[tuple[Action, State], ...]
 type Runner = Callable[[tuple[Frame, ...]], Trace]
 
 
+class InvalidStep(ValueError):
+    """A step left its output bounds. Keeps the trace completed before it."""
+
+    def __init__(self, reason: str, trace: Trace) -> None:
+        super().__init__(reason)
+        self.trace = trace
+
+
 def _run(policy: Policy, frames: tuple[Frame, ...]) -> Trace:
     # Immutable expression plan, fresh policy for every replay. Only primitive
     # current-frame and state values cross the boundary, never the iterator.
@@ -352,13 +360,21 @@ def _run(policy: Policy, frames: tuple[Frame, ...]) -> Trace:
     state: State = (0, 0, 0, 0)
     trace: list[tuple[Action, State]] = []
     for frame in frames:
-        action, state = step(frame, state)
+        try:
+            action, state = step(frame, state)
+        except ValueError as exc:
+            raise InvalidStep(str(exc), tuple(trace)) from exc
         trace.append((action, state))
     return tuple(trace)
 
 
 def prefix_invariant(run: Runner, frames: tuple[Frame, ...], original: Trace) -> bool:
-    """Compare mutations directly with the trace used for scoring."""
+    """Compare mutations directly with the trace used for scoring.
+
+    Artificial suffixes leave the generator's domain, so a causal policy may
+    leave its output bounds there. Only the unchanged prefix must be complete
+    and identical. Bounds on real frames are enforced by the scored run.
+    """
     n = len(frames)
     if len(original) != n or n < 6:
         return False
@@ -370,8 +386,13 @@ def prefix_invariant(run: Runner, frames: tuple[Frame, ...], original: Trace) ->
             ((0, 0, 0, 20),) * (n - cut - 1),
             ((90, 150, 85, 0),) * (n - cut - 1),
         ):
-            changed = run(prefix + tail)
-            if len(changed) != n or changed[: cut + 1] != original[: cut + 1]:
+            try:
+                changed = run(prefix + tail)
+                if len(changed) != n:
+                    return False
+            except InvalidStep as exc:
+                changed = exc.trace
+            if changed[: cut + 1] != original[: cut + 1]:
                 return False
     return True
 
