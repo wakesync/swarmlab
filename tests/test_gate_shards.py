@@ -57,7 +57,7 @@ def _capture_commands(
     return seen
 
 
-@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8])
+@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8, 10])
 def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
     tests_dir = ROOT / "tests"
     expected = sorted(
@@ -78,27 +78,28 @@ def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
 
 def test_partition_is_deterministic_and_ignores_input_order() -> None:
     files = gate._discover_test_files()
-    assert gate._partition_tests(files, 8) == gate._partition_tests(files[::-1], 8)
+    assert gate._partition_tests(files, 10) == gate._partition_tests(files[::-1], 10)
 
 
 def test_unmeasured_files_spread_evenly_despite_skewed_known_costs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    known = {f"tests/test_known_{i}.py": 100 for i in range(7)}
+    known = {f"tests/test_known_{i}.py": 100 for i in range(9)}
     monkeypatch.setattr(gate, "TEST_SECONDS", known)
-    new = [f"tests/test_new_{i}.py" for i in range(16)]
+    new = [f"tests/test_new_{i}.py" for i in range(20)]
     files = [*known, *new]
-    shards = gate._partition_tests(files, 8)
-    assert shards == gate._partition_tests(files[::-1], 8)
+    shards = gate._partition_tests(files, 10)
+    assert shards == gate._partition_tests(files[::-1], 10)
     assert sorted(name for shard in shards for name in shard) == sorted(files)
     assert all(len(set(shard).intersection(new)) == 2 for shard in shards)
 
 
-def test_eight_shards_are_balanced_by_recorded_seconds() -> None:
+def test_ten_shards_are_balanced_by_recorded_seconds() -> None:
     loads = [
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
-        for shard in gate._partition_tests(gate._discover_test_files(), 8)
+        for shard in gate._partition_tests(gate._discover_test_files(), 10)
     ]
+    assert max(loads) < 300, loads  # Leave half the 600s timeout free.
     assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
 
 
@@ -383,6 +384,10 @@ def test_ci_gates_check_cannot_pass_without_every_leg() -> None:
     assert set(jobs) == {"gate", "gates"}
     assert "if" not in jobs["gate"]
     assert jobs["gate"]["strategy"]["fail-fast"] is False
+    legs = jobs["gate"]["strategy"]["matrix"]["include"]
+    assert sorted(leg["args"] for leg in legs) == sorted(
+        ["static", *(f"test --shard {i}/10" for i in range(1, 11))]
+    )
     for job in jobs.values():
         assert "continue-on-error" not in job
         assert all("continue-on-error" not in step for step in job["steps"])
