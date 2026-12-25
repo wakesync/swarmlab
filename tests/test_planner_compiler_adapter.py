@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import random
 import stat
 import subprocess
 import sys
@@ -265,7 +266,10 @@ def test_missing_and_refusal(tmp_path: Path) -> None:
     args = _study(tmp_path)
     args["audit"].unlink()
     result = adapter.compile_plan(**args)
-    assert result["verdict"] == "INCOMPLETE" and result["schedule_checks"] == "not_evaluated"
+    assert (
+        result["verdict"] == "INCOMPLETE"
+        and result["schedule_checks"] == "no_schedule_refusal_only"
+    )
     args["control_label"] = "other"
     _refused(args, "arm_label_mismatch", "compiler:missing_audit", "compiler:unaudited_source")
     args = _study(tmp_path, n=6)
@@ -402,12 +406,13 @@ def test_missing_schedule_still_checks_targets_and_cap(tmp_path: Path) -> None:
     result = _refused(
         args,
         "problem_set_mismatch",
+        "arm_cap_shortfall",
         "budget_cap_mismatch",
         "compiler:missing_audit",
         "compiler:unaudited_source",
     )
     assert (
-        result["schedule_checks"] == "not_evaluated"
+        result["schedule_checks"] == "no_schedule_refusal_only"
         and result["hills"][0]["scheduled_blocks"] is None
     )
 
@@ -649,3 +654,227 @@ def test_both_shortfalls_are_lower_bounds(tmp_path: Path) -> None:
     )
     assert result["schedule_checks"] == "partial"
     assert all(a["shortfall_usd"] == "1/4" for a in result["hills"][0]["affordability"].values())
+
+
+def test_one_incomplete_problem_is_partial(tmp_path: Path) -> None:
+    args = _study(tmp_path, names=("a", "b"), costs=(0.1, 0.1))
+    pilot = json.loads(args["pilot"].read_bytes())
+    pilot["hills"][1]["pilot"][0]["runs"][0].pop("spend_usd")
+    _write(args["pilot"], pilot)
+    result = adapter.compile_plan(**args)
+    assert result["schedule_checks"] == "partial"
+    assert "reported shortfalls are lower bounds" in adapter.render(result)
+
+
+def test_unchecked_costs_are_partial(tmp_path: Path) -> None:
+    args = _study(tmp_path)
+    pilot = json.loads(args["pilot"].read_bytes())
+    pilot["hills"][0]["problem_pack"]["witness"] = "v2"
+    _write(args["pilot"], pilot)
+    assert _refused(args, "problem_pack_mismatch")["schedule_checks"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [("audit",), ("catalog",), ("catalog_sha256",), ("audit", "catalog", "catalog_sha256")],
+)
+@pytest.mark.parametrize("code", ["arm_cap_shortfall", "block_count_mismatch", None])
+def test_refusal_precedence(tmp_path: Path, missing: tuple[str, ...], code: str | None) -> None:
+    args = _study(tmp_path, costs=(0.6, 0.4) if code == "arm_cap_shortfall" else (0.3, 0.3))
+    if code == "block_count_mismatch":
+        pilot = json.loads(args["pilot"].read_bytes())
+        pilot["hills"][0]["planned_blocks"] = 13
+        _write(args["pilot"], pilot)
+    full = _refused(args, code) if code else _bound(args)
+    expected = set(full["findings"])
+    for key in missing:
+        args.pop(key)
+        expected.update(
+            {
+                "audit": ["compiler:missing_audit", "compiler:unaudited_source"],
+                "catalog": ["compiler:missing_catalog", "compiler:unknown_problem"],
+                "catalog_sha256": ["compiler:missing_catalog_pin"],
+            }[key]
+        )
+    result = adapter.compile_plan(**args)
+    assert result["verdict"] == ("REFUSED" if code else "INCOMPLETE")
+    assert result["findings"] == sorted(expected)
+    assert result["compiler"]["verdict"] == "INCOMPLETE"
+    assert result["schedule_checks"] == "no_schedule_refusal_only"
+    assert not result["blocks"] and result["hills"][0]["scheduled_blocks"] is None
+    assert "No schedule exists. Only refusal checks" in adapter.render(result)
+    assert "no pack match is established" in result["notice"]
+    costs = result["hills"][0]["affordability"]
+    assert costs["new"]["shortfall_usd"] is None
+    if code == "arm_cap_shortfall":
+        assert costs["old"] == dict(max_usd="3/5", shortfall_usd="1/10")
+    else:
+        assert costs["old"]["shortfall_usd"] is None
+
+
+def test_target_order_and_unfinished_without_catalog(tmp_path: Path) -> None:
+    # First target gets 12 extras, second gets 11. Both arms lack one unit
+    # only at the second target's smallest cap. Planner sorts in reverse order.
+    args = _study(
+        tmp_path, names=("a", "z"), targets=("z", "a"), cap=24.000046, costs=(0.500001, 0.500001)
+    )
+    pilot = json.loads(args["pilot"].read_bytes())
+    for run in pilot["hills"][0]["pilot"][0]["runs"]:
+        run["complete"] = False
+    _write(args["pilot"], pilot)
+    full = _refused(args, "arm_cap_shortfall", "planner:unfinished_run", "planner:over_budget_cap")
+    args.pop("catalog")
+    args.pop("audit")
+    result = _refused(
+        args,
+        *full["findings"],
+        "compiler:missing_catalog",
+        "compiler:unknown_problem",
+        "compiler:missing_audit",
+        "compiler:unaudited_source",
+    )
+    a, z = result["hills"]
+    assert a["affordability"] == full["hills"][0]["affordability"]
+    assert all(v["shortfall_usd"] == "1/1000000" for v in a["affordability"].values())
+    assert all(v["shortfall_usd"] is None for v in z["affordability"].values())
+
+
+def test_no_schedule_no_pack_or_unconfirmed_cost_claim(tmp_path: Path) -> None:
+    args = _study(tmp_path, costs=(0.75, 0.25))
+    pilot = json.loads(args["pilot"].read_bytes())
+    pilot["spend_basis"] = "router_total_pending"
+    pilot["hills"][0]["problem_pack"]["witness"] = "different"
+    _write(args["pilot"], pilot)
+    args.pop("audit")
+    result = adapter.compile_plan(**args)
+    assert result["verdict"] == "INCOMPLETE"
+    assert result["hills"][0]["affordability"] == dict(old=None, new=None)
+    pilot["arms"].append("third")
+    pilot["spend_basis"] = planner.ROUTER_BASES[0]
+    _write(args["pilot"], pilot)
+    result = _refused(
+        args,
+        "unsupported_multi_arm",
+        "planner:missing_arm_run",
+        "planner:arm_without_witness_jobs",
+        "compiler:missing_audit",
+        "compiler:unaudited_source",
+    )
+    assert result["hills"][0]["affordability"] is None
+
+
+@pytest.mark.parametrize("key", ["card", "pilot", "audit", "catalog", "reject"])
+def test_invalid_or_rejected_has_no_fallback(tmp_path: Path, key: str) -> None:
+    args = _study(tmp_path, costs=(0.6, 0.4))
+    if key == "reject":
+        audit = json.loads(args["audit"].read_bytes())
+        audit[0]["slop_verdict"] = "reject"
+        _write(args["audit"], audit)
+        code = "compiler:rejected_source"
+    else:
+        args[key].write_bytes(b"{")
+        code = ("planner:" if key == "pilot" else "compiler:") + "invalid_" + key
+        if key != "audit":
+            args.pop("audit")
+    result = adapter.compile_plan(**args)
+    assert result["verdict"] == "REFUSED" and code in result["findings"]
+    assert result["schedule_checks"] == "not_evaluated"
+    assert "arm_cap_shortfall" not in result["findings"]
+
+
+def test_changed_card_no_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    args = _study(tmp_path, costs=(0.6, 0.4))
+    args.pop("audit")
+    original = compiler.compile_plan
+
+    def changed(card: Path, **kwargs: Any) -> Row:
+        result = original(card, **kwargs)
+        card.write_bytes(card.read_bytes() + b" ")
+        return result
+
+    monkeypatch.setattr(compiler, "compile_plan", changed)
+    result = _refused(args, "input_changed", "compiler:missing_audit", "compiler:unaudited_source")
+    assert result["schedule_checks"] == "not_evaluated" and result["card_cap_usd"] is None
+    assert result["hills"][0]["affordability"] is None
+
+
+def test_random_audit_monotonicity(tmp_path: Path) -> None:
+    rng = random.Random(78)
+    seen: set[str] = set()
+    for _ in range(80):
+        names = tuple(rng.sample("abcd", rng.randint(1, 4)))
+        n = rng.randint(12, 20)
+        pairs = n * len(names)
+        args = _study(tmp_path, n=n, names=names, cap=pairs + 2 * rng.randrange(pairs) / 10**6)
+        pilot = json.loads(args["pilot"].read_bytes())
+        for hill in pilot["hills"]:
+            hill["planned_blocks"] += rng.choice([0, 0, 0, 1])
+            for run in hill["pilot"][0]["runs"]:
+                run["spend_usd"] = rng.choice([0.2, 0.5, 0.500001, 0.6])
+                run["complete"] = rng.randrange(5) != 0
+        _write(args["pilot"], pilot)
+        full = adapter.compile_plan(**args)
+        args.pop("audit")
+        partial = adapter.compile_plan(**args)
+        seen.add(full["verdict"])
+        assert partial["verdict"] == ("REFUSED" if full["verdict"] == "REFUSED" else "INCOMPLETE")
+        assert set(partial["findings"]) == {
+            *full["findings"],
+            "compiler:missing_audit",
+            "compiler:unaudited_source",
+        }
+        for before, after in zip(partial["hills"], full["hills"], strict=True):
+            for arm, amounts in after["affordability"].items():
+                assert before["affordability"][arm] == dict(
+                    amounts,
+                    shortfall_usd=None
+                    if amounts["shortfall_usd"] == "0"
+                    else amounts["shortfall_usd"],
+                )
+    assert seen == {"BOUND", "REFUSED", "INCOMPLETE"}
+
+
+def test_complete_report_bytes(tmp_path: Path) -> None:
+    # SHA-256 of binding.json followed by PLAN.md from 064e7a4.
+    for costs, expected in [
+        ((0.5, 0.5), "23c7c373479751b75eaa07a088e1d9373afb774e06f3b5db8e0939c2cbb44ac1"),
+        ((0.6, 0.4), "2ff84e86c08ecd0475aa664e8c13a11e7e1d2101732f93b5f6ac92310c4b5fa2"),
+    ]:
+        result = adapter.compile_plan(**_study(tmp_path, costs=costs))
+        out = tmp_path / result["verdict"]
+        adapter.publish(out, result)
+        assert (
+            hashlib.sha256(
+                (out / "binding.json").read_bytes() + (out / "PLAN.md").read_bytes()
+            ).hexdigest()
+            == expected
+        )
+
+
+@pytest.mark.parametrize("audited", [True, False])
+def test_derived_count_must_match_card(tmp_path: Path, audited: bool) -> None:
+    # Without planned_blocks the planner needs 12 blocks. The card has 20 seeds.
+    args = _study(tmp_path, n=20, cap=20, costs=(0.3, 0.3))
+    pilot = json.loads(args["pilot"].read_bytes())
+    pilot["hills"][0].pop("planned_blocks")
+    _write(args["pilot"], pilot)
+    missing: tuple[str, ...] = ()
+    if not audited:
+        args.pop("audit")
+        missing = ("compiler:missing_audit", "compiler:unaudited_source")
+    result = _refused(args, "block_count_mismatch", *missing)
+    assert result["hills"][0]["planned_blocks"] == 12
+
+
+def test_label_mismatch_keeps_shortfall_without_audit(tmp_path: Path) -> None:
+    args = _study(tmp_path, costs=(0.6, 0.4))
+    args.pop("audit")
+    args["control_label"] = "other"
+    result = _refused(
+        args,
+        "arm_cap_shortfall",
+        "arm_label_mismatch",
+        "compiler:missing_audit",
+        "compiler:unaudited_source",
+    )
+    assert "Null shortfalls and counts do not indicate a pass." in result["notice"]

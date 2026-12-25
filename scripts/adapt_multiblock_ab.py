@@ -18,7 +18,8 @@ class _Parser(argparse.ArgumentParser):
 def main() -> int:
     parser = _Parser(
         prog="adapt_multiblock_ab.py",
-        description=NOTICE,
+        description=NOTICE + " Without an audit, catalog or pin, card and pilot contradictions "
+        "can still refuse a binding. No schedule or pack match is inferred.",
         allow_abbrev=False,
         epilog="Exit codes: 0 BOUND, 1 REFUSED, 2 INCOMPLETE, 4 invalid arguments or I/O error.",
     )
