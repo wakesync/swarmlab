@@ -24,12 +24,13 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import stat
 import tempfile
 import unicodedata
-from collections.abc import Generator, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -37,6 +38,7 @@ from typing import cast
 from urllib.parse import unquote
 
 from swarmlab.contracts import EvidenceLevel, canonical_json_bytes
+from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ed25519 import verify
 from swarmlab.contracts.open_weight import is_closed_model
 from swarmlab.contracts.secret_guard import detect_credential, normalize_for_detection
@@ -134,30 +136,55 @@ def _read(parent: int, name: str, limit: int) -> bytes:
         return data
 
 
+def _discard(parent: int, staging: str, names: Iterable[str]) -> None:
+    # Reopen by staging name: once renamed it is absent, so a published report is never emptied.
+    with suppress(OSError):
+        folder = os.open(staging, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+        try:
+            for name in names:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=folder)
+        finally:
+            os.close(folder)
+        os.rmdir(staging, dir_fd=parent)
+
+
 def publish(output: Path, report: Report, *, release: Path) -> None:
-    """Reserve a fresh directory. Linux anonymous inodes: no cleanup by pathname."""
+    """Place both reports in a new directory in one step, never replacing an existing path.
+
+    A failure before the rename leaves no output. If only the final parent fsync
+    fails, this raises but the complete report stays in place.
+    """
     if output.name in ("", ".."):
         raise ValueError
     with _directory(output.parent) as parent, _directory(release) as source:
         if os.path.samestat(os.fstat(parent), os.fstat(source)):
             raise ValueError
-        os.mkdir(output.name, 0o700, dir_fd=parent)
-        dest = os.open(output.name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+        files = {
+            "preflight.md": report.markdown().encode(),
+            "preflight.json": (json.dumps(asdict(report), sort_keys=True) + "\n").encode(),
+        }
+        staging = f".wedge-preflight-{secrets.token_hex(8)}"
+        os.mkdir(staging, 0o700, dir_fd=parent)
         try:
-            for name, text in [
-                ("preflight.md", report.markdown()),
-                ("preflight.json", json.dumps(asdict(report), sort_keys=True) + "\n"),
-            ]:
-                fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=dest)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(text.encode())
-                    handle.flush()
-                    os.fsync(fd)
-                    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=dest, follow_symlinks=True)
-                os.fsync(dest)
-            os.fsync(parent)
-        finally:
-            os.close(dest)
+            folder = os.open(staging, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                for name, data in files.items():
+                    with os.fdopen(os.open(name, flags, 0o600, dir_fd=folder), "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+            # Name the parent by its open handle so a swapped path cannot redirect the rename.
+            base = Path(f"/proc/self/fd/{parent}")
+            atomic_place_new(base / staging, base / output.name)
+        except BaseException:
+            _discard(parent, staging, files)
+            raise
+        os.fsync(parent)
 
 
 def _hosts(path: Path | None) -> tuple[str, ...]:
@@ -460,7 +487,6 @@ def _policy(
     return bool(
         enabled
         and key
-        and re.fullmatch("[a-f0-9]{64}", key)
         and isinstance(sig, str)
         and re.fullmatch("[a-f0-9]{128}", sig)
         and override == {**body, "signature_hex": sig}
@@ -605,6 +631,8 @@ def preflight(
                 return Report("REFUSED", role, "key_mismatch")
     if missing := sorted(_REQUIRED - files.keys()):
         return Report("INCOMPLETE", missing[0], "missing_file")
+    if policy_pubkey is not None and not re.fullmatch("[a-f0-9]{64}", policy_pubkey):
+        return Report("REFUSED", "caller", "policy_key_syntax")
     if witness_pubkey is None or board_pubkey is None:
         return Report("INCOMPLETE", "caller", "missing_pin")
     if witness_pubkey == board_pubkey:

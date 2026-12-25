@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import subprocess
 import sys
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -577,18 +579,93 @@ def test_io(release: Path, tmp_path: Path) -> None:
 
 def test_no_overwrite_race(release: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dest = tmp_path / "reports"
-    link = os.link
+    report = check(release)
+    place = wedge.atomic_place_new
 
-    def race(src: str, dst: str, **kwargs: Any) -> None:
-        if dst == "preflight.json":
-            assert (dest / "preflight.md").is_file()
-            write(dest / dst, "other owner")
-        link(src, dst, **kwargs)
+    def race(staging: Path, output: Path) -> None:
+        assert {f.name for f in staging.iterdir()} == {"preflight.md", "preflight.json"}
+        assert staging.stat().st_mode & 0o777 == 0o700
+        assert not dest.exists()
+        dest.mkdir()
+        write(dest / "preflight.json", "other owner")
+        place(staging, output)
 
-    monkeypatch.setattr(os, "link", race)
+    monkeypatch.setattr(wedge, "atomic_place_new", race)
+    with pytest.raises(FileExistsError):
+        wedge.publish(dest, report, release=release)
+    assert [f.name for f in dest.iterdir()] == ["preflight.json"]
+    assert (dest / "preflight.json").read_text() == "other owner"
+    assert {f.name for f in tmp_path.iterdir()} == {"release", "reports"}
+    monkeypatch.undo()
+    (dest / "preflight.json").unlink()
+    dest.rmdir()
+    wedge.publish(dest, report, release=release)
+    assert_published(dest, report)
+
+
+def assert_published(dest: Path, report: wedge.Report) -> None:
+    assert {f.name for f in dest.iterdir()} == {"preflight.md", "preflight.json"}
+    assert (dest / "preflight.md").read_text() == report.markdown()
+    assert json.loads((dest / "preflight.json").read_bytes()) == asdict(report)
+    assert dest.stat().st_mode & 0o777 == 0o700
+    assert all(f.stat().st_mode & 0o777 == 0o600 for f in dest.iterdir())
+    assert {f.name for f in dest.parent.iterdir()} == {"release", dest.name}
+
+
+# Sync order: preflight.md, preflight.json, staging directory, then the parent.
+@pytest.mark.parametrize("failing", [1, 2, 3, 4])
+def test_failed_publication_is_never_partial(
+    release: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: int
+) -> None:
+    dest = tmp_path / "reports"
+    report = check(release)
+    fsync = os.fsync
+    calls = 0
+
+    def fail(fd: int) -> None:
+        nonlocal calls
+        calls += 1
+        assert dest.exists() == (calls == 4)
+        if calls == failing:
+            raise OSError(errno.EIO, "simulated")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="simulated"):
+        wedge.publish(dest, report, release=release)
+    assert calls == failing
+    monkeypatch.undo()
+    if failing < 4:
+        assert {f.name for f in tmp_path.iterdir()} == {"release"}
+        wedge.publish(dest, report, release=release)
+    assert_published(dest, report)
+
+
+@pytest.mark.parametrize("kind", ["directory", "file", "symlink"])
+def test_existing_output_is_untouched(release: Path, tmp_path: Path, kind: str) -> None:
+    dest = tmp_path / "reports"
+    if kind == "directory":
+        dest.mkdir()
+    elif kind == "file":
+        write(dest, "other owner")
+    else:
+        dest.symlink_to("absent")
+    before = dest.lstat()
     with pytest.raises(FileExistsError):
         wedge.publish(dest, check(release), release=release)
-    assert (dest / "preflight.json").read_text() == "other owner"
+    after = dest.lstat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_mode,
+        before.st_mtime_ns,
+    )
+    assert {f.name for f in tmp_path.iterdir()} == {"release", "reports"}
+
+
+@pytest.mark.parametrize("key", ["", "0" * 63, "A" * 64, "0" * 64 + "\n"])
+def test_policy_key_syntax_without_override(release: Path, key: str) -> None:
+    assert not (release / "override.json").exists()
+    assert check(release, policy=key).rule == "policy_key_syntax"
 
 
 def cli(*args: str) -> subprocess.CompletedProcess[str]:

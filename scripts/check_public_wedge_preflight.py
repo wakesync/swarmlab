@@ -1,4 +1,4 @@
-"""Check a public release offline; reserve a new report directory."""
+"""Check a public release offline; publish one new report directory."""
 
 import argparse
 import sys
