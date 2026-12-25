@@ -12,22 +12,24 @@ import sqlite3
 import stat
 import sys
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from itertools import islice
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
 from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.harness._secret_guard import (
+    REDACTED,
     detect_credential,
     redact_secrets,
     refuse_symlinks_in_path,
 )
 from swarmlab.harness.freehand import neutralize_prompt_labels
-from swarmlab.harness.scrub import ScrubError
+from swarmlab.harness.scrub import ScrubError, scrub_text
 
 _MAX_BYTES = 4 * 1024 * 1024
 _LINE = 65536
@@ -92,20 +94,159 @@ def _checked(text: str) -> str:
     return text
 
 
+_NOTE_PATH = re.compile(r"file://[^\s`]+|(?<![A-Za-z0-9._-])(?:~[A-Za-z0-9._-]*)?/[^\s`]+")
+
+
 def redact_note_paths(text: str) -> str:
-    return re.sub(
-        r"file://[^\s`]+|(?<![A-Za-z0-9._-])(?:~[A-Za-z0-9._-]*)?/[^\s`]+", "[path]", text
+    return _NOTE_PATH.sub("[path]", text)
+
+
+# Default-ignorable code points that Python calls printable.
+_IGNORABLE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+_LINE_BREAKS = str.maketrans(dict.fromkeys("\x0b\x0c\x85\u2028\u2029", "\n"))
+_TAGS = re.compile(r"((?:\[REDACTED(?::[a-z_]+)?\]|\[path\])+)")
+# Cost of checking one view is its length plus a fixed overhead.
+_VIEW_OVERHEAD = 256
+_MAX_TEXT_COST = 1 << 21
+_MAX_EXTRACT_COST = 1 << 24
+
+
+@dataclass
+class _Budget:
+    """Checking cost shared by many texts, so a long hostile journal stays cheap."""
+
+    remaining: int = _MAX_EXTRACT_COST
+
+
+def _hidden(char: str) -> bool:
+    return (
+        "\x1c" <= char <= "\x1f"
+        or not (char.isprintable() or char.isspace())
+        or _IGNORABLE.match(char) is not None
     )
 
 
-def _clean(text: str) -> str:
-    # Check both the original and the display form before any clipping.
+def _hidden_views(joined: str, cuts: Sequence[int]) -> Iterator[tuple[str, Sequence[int]]]:
+    """Yield readings of ``joined`` with a map from each view offset to a ``joined`` offset.
+
+    A removed character at a cut may have separated two tokens or split one. A token can
+    therefore begin at any cut, end at any cut, and run across the cuts in between.
+    """
+    size = len(joined)
+    bounds = [0, *cuts, size]
+    spaced = " ".join(joined[a:b] for a, b in pairwise(bounds))
+    offsets = [i for a, b in pairwise(bounds) for i in range(a, b + 1)]
+    yield spaced, offsets
+    for start in bounds[:-1]:
+        yield joined[start:], range(start, size + 1)
+    # Patterns with a right boundary contain no whitespace, so stay inside one word.
+    for word in re.finditer(r"\S+", joined):
+        inside = cuts[bisect_right(cuts, word.start()) : bisect_left(cuts, word.end())]
+        for i, end in enumerate(inside):
+            for start in (word.start(), *inside[:i]):
+                yield joined[start:end], range(start, end + 1)
+
+
+def _redacted_spans(view: str, redacted: str) -> list[tuple[int, int, str]] | None:
+    """Locate what tags replaced in ``view``, or None if it cannot be located."""
+    if redacted == view:
+        return []
+    parts = _TAGS.split(redacted)
+    kept, tags = parts[::2], parts[1::2]
+    if not tags:
+        return []
+    if not view.startswith(kept[0]) or not view.endswith(kept[-1]):
+        return None
+    # Kept text may occur more than once. Its leftmost and rightmost placements bound every
+    # valid one, so the gap between them always covers the replaced text.
+    begins = [len(kept[0])]
+    ends = [len(view) - len(kept[-1])]
+    for text in kept[1:-1]:
+        found = view.find(text, begins[-1])
+        if found < 0:
+            return None
+        begins.append(found + len(text))
+    for text in reversed(kept[1:-1]):
+        found = view.rfind(text, 0, ends[-1])
+        if found < 0:
+            return None
+        ends.append(found)
+    return list(zip(begins, reversed(ends), tags, strict=True))
+
+
+def remove_hidden_chars(
+    text: str,
+    sensitive_values: Sequence[str] = (),
+    *,
+    blank_credentials: bool = False,
+    budget: _Budget | None = None,
+) -> str:
+    """Normalize and drop invisible characters, redacting anything they prefixed or split.
+
+    Line breaks are kept. Text without invisible characters is only normalized, so callers
+    still apply their own scrubbing. Input that is too costly to check becomes a tag.
+    """
+    visible: list[str] = []
+    removed: set[int] = set()
+    for char in unicodedata.normalize("NFKC", text).translate(_LINE_BREAKS):
+        if _hidden(char):
+            removed.add(len(visible))
+        else:
+            visible.append(char)
+    joined = "".join(visible)
+    cuts = sorted(removed - {0, len(joined)})
+    if not cuts:
+        return joined
+    spans: list[tuple[int, int, str]] = []
+    for value in sensitive_values:
+        for secret in {value, unicodedata.normalize("NFKC", value)} - {""}:
+            spans.extend(
+                (m.start(), m.end(), REDACTED) for m in re.finditer(re.escape(secret), joined)
+            )
+    # An earlier scrub may have stopped at a hidden character and left the rest of a secret.
+    for tag in _TAGS.finditer(joined):
+        if tag.end() in removed:
+            word = re.compile(r"\S*").match(joined, tag.end())
+            spans.append((tag.start(), word.end() if word else tag.end(), tag.group()))
+    shared = budget or _Budget()
+    floor = max(0, shared.remaining - _MAX_TEXT_COST)
+    for view, offsets in _hidden_views(joined, cuts):
+        cost = len(view) + _VIEW_OVERHEAD
+        if shared.remaining - cost < floor:
+            return REDACTED
+        shared.remaining -= cost
+        if blank_credentials and detect_credential(view) is not None:
+            return REDACTED
+        # Align each scrubber on its own, so one tag's position cannot blur another's.
+        for scrubbed in (scrub_text(view)[0], neutralize_prompt_labels(view)):
+            found = _redacted_spans(view, scrubbed)
+            if found is None:
+                return REDACTED
+            spans.extend((offsets[start], offsets[end], tag) for start, end, tag in found)
+        spans.extend(
+            (offsets[m.start()], offsets[m.end()], "[path]") for m in _NOTE_PATH.finditer(view)
+        )
+    parts: list[str] = []
+    position = 0
+    for start, end, tag in sorted(spans, key=lambda s: (s[0], -s[1])):
+        if start >= position:
+            parts.extend((joined[position:start], tag))
+        position = max(position, end)
+    return "".join(parts) + joined[position:]
+
+
+def _clean(text: str, sensitive_values: Sequence[str] = (), budget: _Budget | None = None) -> str:
+    # Redact on the original boundaries, then again on the display form, before any clipping.
     try:
-        raw = unicodedata.normalize("NFKC", redact_secrets(text))
-        visible = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in raw)
-        single = neutralize_prompt_labels(" ".join(visible.split()))
-        single = redact_note_paths(redact_secrets(single)).replace("[REDACTED][path]", "[REDACTED]")
-        return redact_secrets(single.translate(str.maketrans("`~<>", "'-()")))
+        raw = redact_secrets(text, sensitive_values)
+        raw = remove_hidden_chars(raw, sensitive_values, blank_credentials=True, budget=budget)
+        raw = redact_note_paths(neutralize_prompt_labels(redact_secrets(raw, sensitive_values)))
+        single = neutralize_prompt_labels(" ".join(raw.split()))
+        single = redact_note_paths(redact_secrets(single, sensitive_values))
+        single = single.replace("[REDACTED][path]", "[REDACTED]")
+        return redact_secrets(single.translate(str.maketrans("`~<>", "'-()")), sensitive_values)
     except ScrubError:
         return "[REDACTED]"
 
@@ -448,7 +589,9 @@ _FAILURES = {
 }
 
 
-def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None:
+def _failure(
+    item: Record, sensitive_values: Sequence[str] = (), budget: _Budget | None = None
+) -> tuple[str, str] | Literal["infrastructure"] | None:
     if "payload" in item and item.get("kind") == "oracle.verdict":
         item = _object(item["payload"])
     hostile = any(
@@ -477,16 +620,17 @@ def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None
     reason = next((s for k in _REASONS if isinstance(s := item.get(k), str) and s.strip()), verdict)
     if not verdict.startswith("reject") and reason.strip().lower() in _INFRA:
         return "infrastructure"
-    cause = _VOLATILE.sub("{id}", _clean(reason))
+    cause = _VOLATILE.sub("{id}", _clean(reason, sensitive_values, budget))
     context: list[str] = []
     summary = item.get("patch_summary")
     if isinstance(summary, str) and not hostile and verdict != "rejected_hostile":
-        context.append(_span(_clean(summary), 80))
+        context.append(_span(_clean(summary, sensitive_values, budget), 80))
     files = item.get("files_touched", item.get("touched_paths"))
     if isinstance(files, str):
         files = [files]
     if isinstance(files, list) and len(cast(list[object], files)) <= 256:
-        paths = sorted({_clean(p) for p in cast(list[object], files) if isinstance(p, str)})
+        names = [p for p in cast(list[object], files) if isinstance(p, str)]
+        paths = sorted({_clean(p, sensitive_values, budget) for p in names})
         if paths:
             # Gate touched_paths can contain only paths accepted before the violation.
             label = "files in patch: " if "files_touched" in item else "other files in patch: "
@@ -500,9 +644,18 @@ def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None
 
 
 def extract_dead_ends(
-    journal: Path | None = None, ledger_db: Path | None = None, *, top_n: int = 5
+    journal: Path | None = None,
+    ledger_db: Path | None = None,
+    *,
+    top_n: int = 5,
+    sensitive_values: Iterable[str] = (),
 ) -> DeadEnds:
-    """Count explicit candidate failures only, not exec exits or infrastructure outcomes."""
+    """Count explicit candidate failures only, not exec exits or infrastructure outcomes.
+
+    Exact ``sensitive_values`` are redacted before clipping, which could leave a fragment.
+    """
+    secrets = tuple(sensitive_values)
+    budget = _Budget()
     infrastructure = 0
     counts: Counter[str] = Counter()
     examples: dict[str, str] = {}
@@ -517,7 +670,7 @@ def extract_dead_ends(
             continue
         for item in records:
             try:
-                failure = _failure(item)
+                failure = _failure(item, secrets, budget)
             except (ValueError, OverflowError, RecursionError):
                 continue
             if failure == "infrastructure":

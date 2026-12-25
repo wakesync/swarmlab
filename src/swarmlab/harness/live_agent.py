@@ -150,7 +150,11 @@ from swarmlab.harness.reference_bench import (
 )
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
-from swarmlab.harness.turn0_brief import extract_dead_ends, redact_note_paths
+from swarmlab.harness.turn0_brief import (
+    extract_dead_ends,
+    redact_note_paths,
+    remove_hidden_chars,
+)
 
 __all__ = [
     "BOARD_TOOL_NAME",
@@ -5510,13 +5514,9 @@ def _strip_format_chars(text: str) -> str:
 
 
 def _screen_note_text(text: str, limit: int) -> str:
-    def scrub(value: str) -> str:
-        return redact_note_paths(sanitize_untrusted_hint(value, sys.maxsize))
-
-    # Controls can delimit tokens or split one token. Screen both forms.
-    cleaned = scrub(re.sub(r"[\x85\x0b\x0c]", "\n", text))
-    cleaned = scrub(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", cleaned))
-    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", cleaned)
+    # Invisible characters can delimit tokens, split one token, or both at once.
+    cleaned = sanitize_untrusted_hint(remove_hidden_chars(text), sys.maxsize)
+    cleaned = redact_note_paths(cleaned)
     return " ".join(cleaned.split())[:limit]
 
 
@@ -7012,7 +7012,10 @@ class LiveMicroVMAgent:
             lines.append("Profile: " + sanitize_untrusted_hint(self._limits.profile_summary, 600))
         if self._turn0_journal is not None or self._turn0_ledger_db is not None:
             history = extract_dead_ends(
-                journal=self._turn0_journal, ledger_db=self._turn0_ledger_db, top_n=5
+                journal=self._turn0_journal,
+                ledger_db=self._turn0_ledger_db,
+                top_n=5,
+                sensitive_values=self._sensitive_values,
             )
             if history.lines:
                 lines.append("## Dead Ends (do not repeat)")
