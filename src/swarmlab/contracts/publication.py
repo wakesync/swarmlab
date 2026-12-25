@@ -11,6 +11,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import unicodedata
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
@@ -27,10 +28,10 @@ from .atomic import atomic_place_new
 from .hashing import canonical_json_bytes as encode
 from .hashing import compute_receipt_id
 from .models import (
+    EvidenceLevel,
     Verdict,
     VerificationReceipt,
     hostile_set_digest,
-    normalize_host_name,
     verify_receipt_signature,
 )
 from .secret_guard import detect_in_object, normalize_for_detection
@@ -52,7 +53,30 @@ Digest = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 Commit = Annotated[str, Field(pattern="^[a-f0-9]{40}$")]
 Text = Annotated[str, Field(pattern=r"\S")]
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
-Tier = Literal["executable", "animal", "mechanistic", "human_effect", "observational"]
+Tier = Literal[
+    "executable",
+    "computational",
+    "animal",
+    "mechanistic",
+    "human_effect",
+    "observational",
+    "rct",
+    "meta_analysis",
+    "empirical",
+]
+_HUMAN = {"human_effect", "observational", "rct", "meta_analysis"}
+_COMPUTE = {"measurement", "recomputation"}
+_ALLOWED = {
+    "executable": _COMPUTE,
+    "computational": _COMPUTE,
+    "human_effect": _HUMAN,
+    "observational": _HUMAN,
+    "rct": {"rct"},
+    "meta_analysis": {"meta_analysis"},
+    "animal": {"animal"},
+    "mechanistic": {"mechanistic"},
+    "empirical": _HUMAN | {"animal", "mechanistic", "empirical"},
+}
 Outcome = Literal[
     "promoted", "verified_not_promoted", "screened_out", "rejected", "no_patch", "infra_error"
 ]
@@ -201,7 +225,8 @@ class Ledger(Record):
 class Check(Record):
     version: Text
     inputs: list[Digest] = Field(min_length=1)
-    result: Literal["pass", "fail", "not_applicable", "skipped"] | None = None
+    result: Literal["pass", "fail", "not_applicable", "skipped", "lookup_failed"] | None = None
+    unaffected_reason: Text | None = None
     reason: Text | None = None
     affected_claims: list[Identifier] = Field(default_factory=list)
 
@@ -464,9 +489,19 @@ def _load(fd: int, m: Manifest) -> dict[str, bytes]:
 def _receipts(b: Bundle, pins: Collection[str], codes: set[str]) -> dict[str, VerificationReceipt]:
     lock = b.harness
     valid: dict[str, VerificationReceipt] = {}
+    accounted = {e.evidence for e in b.ledger.episodes.values()}
+    accounted.update(
+        edge.receipt_id
+        for claim in b.graph.claims.values()
+        if claim.status in ("refuted", "frontier")
+        for edge in claim.evidence
+        if isinstance(edge, Measurement)
+    )
     for r in b.receipts:
         if (
-            not verify_receipt_signature(r, trusted_pubkeys=pins, require_signed=True)
+            r.security_acceptance is not True
+            or r.sandbox_kind == "local_process"
+            or not verify_receipt_signature(r, trusted_pubkeys=pins, require_signed=True)
             or compute_receipt_id(r) != r.receipt_id
         ):
             codes.add(FORGED)
@@ -487,6 +522,8 @@ def _receipts(b: Bundle, pins: Collection[str], codes: set[str]) -> dict[str, Ve
             hostile_set_digest(lock.hostile_mutants) if lock.hostile_mutants else None,
         ):
             codes.add("RECEIPT_BINDING_MISMATCH")
+        if r.verdict == Verdict.FAIL and r.receipt_id not in accounted:
+            codes.add("DEAD_ENDS_UNACCOUNTED")
         valid[r.receipt_id] = r
     return valid
 
@@ -533,23 +570,30 @@ def _audit(b: Bundle, codes: set[str]) -> None:
             check.result == "not_applicable" and (not check.reason or name in required)
         ):
             codes.add("CHECK_NOT_RUN")
+        if check.result == "lookup_failed":
+            codes.add("CITATION_LOOKUP_FAILED" if name == "citations" else "CHECK_NOT_RUN")
         if check.result == "fail":
             if name in ("grim", "p_value"):
+                if not check.affected_claims and not check.unaffected_reason:
+                    codes.add(UNSUPPORTED)
                 for cid in check.affected_claims:
                     if cid not in b.graph.claims or name not in b.graph.claims[cid].disclosures:
                         codes.add(UNSUPPORTED)
             elif name == "citations":
-                codes.add("CITATION_LOOKUP_FAILED")
+                codes.add("PHANTOM_CITATION")
             else:
                 codes.add(UNSUPPORTED)
     data = b.model_dump(mode="json")
     text, _ = normalize_for_detection(json.dumps(data, ensure_ascii=False))
     if (
         detect_in_object(data)
-        or re.search(r"/(?:home|Users|root|private|var/lib)/|[A-Za-z]:\\+Users\\+", text)
+        or re.search(
+            r"/(?:home|Users|root|private|var|mnt|opt|etc|tmp)\b|[A-Za-z]:\\+Users\\+|\b[\w.+-]+@[\w.-]+\.\w+",
+            text,
+        )
         or (
-            not b.audit.consent_receipt
-            and re.search(
+            # No consent trust root in v0.1. Never accept self-asserted consent.
+            re.search(
                 r"personal[_ -]?(?:health|physiology)|heart[_ -]?rate|blood[_ -]?pressure|\bhrv\b|patient[_ -]?id",
                 text,
                 re.I,
@@ -557,15 +601,50 @@ def _audit(b: Bundle, codes: set[str]) -> None:
         )
     ):
         codes.add("SENSITIVE_CONTENT")
+    if b.metadata.heldout.status != "sealed" and (
+        b.metadata.heldout.sealed_runs or b.audit.sealed_ids or b.audit.sealed_digests
+    ):
+        codes.add("HELDOUT_LEAK")
     if b.metadata.heldout.status == "sealed":
+        if not any(
+            _visible(x).strip() for x in (*b.audit.prompts, *b.audit.traces, *b.audit.dev_data)
+        ):
+            codes.add("CHECK_NOT_RUN")
         items = b.audit.sealed_ids + b.audit.sealed_digests
         if not items or not b.metadata.heldout.split_sha256:
             codes.add("CHECK_NOT_RUN")
         data["audit"].pop("sealed_ids")
         data["audit"].pop("sealed_digests")
-        visible = json.dumps(data, ensure_ascii=False).casefold()
-        if any(json.dumps(item, ensure_ascii=False)[1:-1].casefold() in visible for item in items):
+        visible = _visible(json.dumps(data, ensure_ascii=False)).casefold()
+        if any(
+            _visible(json.dumps(item, ensure_ascii=False)[1:-1]).casefold() in visible
+            for item in items
+        ):
             codes.add("HELDOUT_LEAK")
+        digests = set(b.audit.sealed_digests)
+        if digests and _digest_leak(data, digests):
+            codes.add("HELDOUT_LEAK")
+
+
+def _visible(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf"
+    )
+
+
+def _digest_leak(value: Any, digests: set[str]) -> bool:
+    if isinstance(value, dict):
+        return any(_digest_leak(v, digests) for v in cast(dict[str, Any], value).values())
+    if isinstance(value, list):
+        return any(_digest_leak(v, digests) for v in cast(list[Any], value))
+    if not isinstance(value, str):
+        return False
+    text = _visible(value)
+    return any(
+        _sha(candidate.encode()) in digests
+        for part in (text, *text.splitlines(), *re.findall(r"[\w-]+", text), *text.split())
+        for candidate in (part, part.strip(), part.casefold())
+    )
 
 
 def _citation(c: Corpus, edge: Citation, claim: Claim, codes: set[str]) -> None:
@@ -585,27 +664,49 @@ def _citation(c: Corpus, edge: Citation, claim: Claim, codes: set[str]) -> None:
         return
     if s.retracted and sid not in claim.disclosures:
         codes.add("RETRACTED_SUPPORT")
-    if (claim.tier == "human_effect" and s.tier != "human_effect") or claim.tier == "executable":
-        codes.add("TIER_OVERREACH")
-    if edge.contradicts != (claim.status == "refuted"):
+    if claim.status != "frontier" and edge.contradicts != (claim.status == "refuted"):
         codes.add(UNSUPPORTED)
 
 
-def _claims(b: Bundle, receipts: dict[str, VerificationReceipt], codes: set[str]) -> None:
-    for line in b.report.splitlines():
-        if not line.strip():
-            continue
-        match = re.fullmatch(r"(.+?)\s+\[([\w.:-]+)\][.!?]?", line.strip())
-        if (
-            not match
-            or match[2] not in b.graph.claims
-            or re.search(r"[.!?]\s|\[[\w.:-]+\]", match[1])
+def _report_line(line: str, claims: Collection[str]) -> bool:
+    line = line.strip()
+    if not line:
+        return True
+    if line[-1] in ".!?":
+        line = line[:-1]
+    body, _, suffix = line.rpartition("[")
+    return bool(
+        body
+        and body[-1].isspace()
+        and suffix.endswith("]")
+        and suffix[:-1] in claims
+        and not re.search(r"[.!?]\s|\[[\w.:-]+\]", body.rstrip())
+    )
+
+
+def _claims(
+    b: Bundle,
+    receipts: dict[str, VerificationReceipt],
+    codes: set[str],
+    registry: Mapping[str, str],
+) -> None:
+    for sid, source in b.corpus.sources.items():
+        if sid in b.corpus.lookup_failed:
+            codes.add("CITATION_LOOKUP_FAILED")
+        if _sha(source.text.encode()) != source.sha256 or (
+            (sid in b.corpus.registry or sid not in b.corpus.lookup_failed)
+            and b.corpus.registry.get(sid) != source.title
         ):
+            codes.add("PHANTOM_CITATION")
+    for line in b.report.splitlines():
+        if not _report_line(line, b.graph.claims):
             codes.add(UNSUPPORTED)
     for claim in b.graph.claims.values():
         hosts: set[str] = set()
         keys: set[str] = set()
-        runs: set[tuple[str | None, str | None]] = set()
+        runs: set[str] = set()
+        nonces: set[str] = set()
+        independent = claim.status == "independently_replicated"
         if (
             not claim.evidence
             or (claim.status == "frontier" and not claim.prediction)
@@ -613,6 +714,15 @@ def _claims(b: Bundle, receipts: dict[str, VerificationReceipt], codes: set[str]
         ):
             codes.add(UNSUPPORTED)
         for edge in claim.evidence:
+            if isinstance(edge, Citation):
+                source = b.corpus.sources.get(edge.source_id)
+                kind = source.tier if source else None
+            else:
+                kind = "measurement" if isinstance(edge, Measurement) else "recomputation"
+                if b.metadata.track_class == "empirical":
+                    codes.add("TIER_OVERREACH")
+            if kind and kind not in _ALLOWED[claim.tier]:
+                codes.add("TIER_OVERREACH")
             if isinstance(edge, Citation):
                 _citation(b.corpus, edge, claim, codes)
             elif isinstance(edge, Recomputed):
@@ -623,29 +733,45 @@ def _claims(b: Bundle, receipts: dict[str, VerificationReceipt], codes: set[str]
                 if not r:
                     codes.add(FORGED)
                     continue
-                if r.verdict != (Verdict.FAIL if claim.status == "refuted" else Verdict.PASS):
+                if not (claim.status == "frontier" and r.verdict == Verdict.FAIL) and r.verdict != (
+                    Verdict.FAIL if claim.status == "refuted" else Verdict.PASS
+                ):
                     codes.add(UNSUPPORTED)
-                host = normalize_host_name(r.daemon_id or "")
+                key = (r.signer_pubkey_hex or "").lower()
+                host = registry.get(key, registry.get(r.daemon_id or "", "")).strip().casefold()
                 if host:
                     hosts.add(host)
-                keys.add(r.signer_pubkey_hex or "")
-                runs.add((r.signer_pubkey_hex, r.request_nonce))
+                keys.add(key)
+                if independent and (
+                    r.evidence_level != EvidenceLevel.VERIFIED_ORACLE
+                    or r.run_id in runs
+                    or r.request_nonce in nonces
+                ):
+                    codes.add("QUORUM_INCOMPLETE")
+                runs.add(r.run_id or "")
+                nonces.add(r.request_nonce or "")
         if b.metadata.track_class == "executable" and (
             not b.harness or len(runs) < b.harness.replicate_count
         ):
             codes.add(UNSUPPORTED)
-        if claim.status == "independently_replicated" and min(len(hosts), len(keys)) < 2:
+        if independent and min(len(hosts), len(keys), len(runs), len(nonces)) < 2:
             codes.add("QUORUM_INCOMPLETE")
 
 
 def _key_values(pins: Collection[str]) -> Collection[str]:
+    if isinstance(pins, str):
+        return [pins]
     if isinstance(pins, Mapping):
         return cast(Mapping[str, str], pins).values()
     return pins
 
 
 def _verify(
-    fd: int, publishers: Collection[str], witnesses: Collection[str], codes: set[str]
+    fd: int,
+    publishers: Collection[str],
+    witnesses: Collection[str],
+    codes: set[str],
+    registry: Mapping[str, str],
 ) -> None:
     try:
         raw = _read(fd, MANIFEST)
@@ -669,8 +795,11 @@ def _verify(
     except ERRORS:
         codes.add(INVALID)
         return
+    if INVALID in codes:
+        return
     if sig.public_key_hex not in publishers:
         codes.add("UNTRUSTED_PUBLISHER")
+        return
     witness_keys = _key_values(witnesses)
     if (set(publishers) | {sig.public_key_hex}) & {k.strip().lower() for k in witness_keys}:
         codes.add(FORGED)
@@ -702,20 +831,25 @@ def _verify(
         codes.add("CHECK_NOT_RUN")
     _ledger(b, codes)
     _audit(b, codes)
-    _claims(b, _receipts(b, witnesses, codes), codes)
+    _claims(b, _receipts(b, witnesses, codes), codes, registry)
 
 
 def verify_srps_bundle(
-    path: Path, *, trusted_publisher_keys: Collection[str], trusted_witness_keys: Collection[str]
+    path: Path,
+    *,
+    trusted_publisher_keys: Collection[str],
+    trusted_witness_keys: Collection[str],
+    witness_host_registry: Mapping[str, str] | None = None,
 ) -> Result:
     codes: set[str] = set()
     try:
         with _directory(path) as fd:
             try:
-                _verify(fd, trusted_publisher_keys, trusted_witness_keys, codes)
+                publishers = {k.strip().lower() for k in _key_values(trusted_publisher_keys)}
+                _verify(fd, publishers, trusted_witness_keys, codes, witness_host_registry or {})
             except ERRORS:
                 codes.add(MISMATCH)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return Result(verdict="UNUSABLE", codes=[])
     except ERRORS:
         codes.add(MISMATCH)

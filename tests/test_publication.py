@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,12 @@ def digest(text: str) -> str:
     return sha256(text.encode()).hexdigest()
 
 
-def receipt() -> VerificationReceipt:
+def receipt(
+    key: ed25519.Ed25519KeyPair = WITNESS_KEY,
+    run_id: str | None = None,
+    nonce: str | None = None,
+    **changes: Any,
+) -> VerificationReceipt:
     problem = ProblemSpec.model_validate(
         dict(
             problem_id="task",
@@ -63,7 +69,14 @@ def receipt() -> VerificationReceipt:
             evidence_level=3,
         )
     )
-    return sign_receipt(r, problem, attempt)
+    return sign_receipt(
+        VerificationReceipt.model_validate(r.model_dump() | changes),
+        problem,
+        attempt,
+        key=key,
+        run_id=run_id,
+        nonce=nonce,
+    )
 
 
 def fixture(executable: bool = False) -> dict[str, Any]:
@@ -138,6 +151,7 @@ def fixture(executable: bool = False) -> dict[str, Any]:
             included=["s"],
         ),
         audit=dict(
+            prompts=["public"],
             sealed_ids=["hidden-42"],
             checks={
                 name: dict(version="1", inputs=[D], result="pass")
@@ -310,6 +324,7 @@ def test_files_and_trust(tmp_path: Path) -> None:
 def test_disclosure_and_precedence(tmp_path: Path) -> None:
     obj = fixture()
     check = obj["audit"]["checks"]["grim"] = dict(version="1", inputs=[D], result="fail")
+    check["unaffected_reason"] = "unrelated sample"
     build(tmp_path / "a", obj)
     assert verify(tmp_path / "a").exit_code == 0
     check["affected_claims"] = ["c"]
@@ -357,14 +372,209 @@ def test_cli(tmp_path: Path) -> None:
     key.chmod(0o600)
     spec.write_text(json.dumps(fixture(True)))
     run("build", spec, "--publisher-seed", key, "--output-dir", out)
+    registry = tmp_path / "hosts"
+    registry.write_text(json.dumps({WITNESS_KEY.public_key_hex: "one"}))
     assert "VALID" in run(
         "verify",
         out,
         "--trusted-publisher-key",
         PUB.public_key_hex,
+        "--witness-host-registry",
+        registry,
         "--trusted-witness-key",
         WITNESS_KEY.public_key_hex,
         "--output-dir",
         report,
     )
     assert (report / "verification.md").is_file() and (report / "verification.json").is_file()
+
+
+def checked(tmp_path: Path, obj: dict[str, Any]) -> p.Result:
+    build(tmp_path / "out", obj)
+    return verify(tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    "tier",
+    [
+        "animal",
+        "mechanistic",
+        "human_effect",
+        "rct",
+        "meta_analysis",
+        "observational",
+        "empirical",
+        "computational",
+    ],
+)
+@pytest.mark.parametrize("recompute", [True, False])
+def test_world_boundary(tmp_path: Path, tier: str, recompute: bool) -> None:
+    obj = fixture(True)
+    claim = obj["graph"]["claims"]["c"]
+    claim["tier"] = tier
+    if tier == "computational":
+        obj["metadata"]["track_class"] = "empirical"
+    if recompute:
+        obj["harness"]["recomputations"] = {"x": D}
+        claim["evidence"] = [dict(recomputation_id="x")]
+    assert "TIER_OVERREACH" in checked(tmp_path, obj).codes
+
+
+@pytest.mark.parametrize("tier", ["human_effect", "observational", "rct", "meta_analysis"])
+@pytest.mark.parametrize("source", ["animal", "mechanistic", "executable"])
+def test_citation_boundary(tmp_path: Path, tier: str, source: str) -> None:
+    obj = fixture()
+    obj["graph"]["claims"]["c"]["tier"] = tier
+    obj["corpus"]["sources"]["s"]["tier"] = source
+    assert "TIER_OVERREACH" in checked(tmp_path, obj).codes
+
+
+@pytest.mark.parametrize("mode", ["ok", "missing", "same", "run_id", "nonce", "limited"])
+def test_hosts(tmp_path: Path, mode: str) -> None:
+    obj = fixture(True)
+    other = ed25519.keypair_from_seed(b"z" * 32)
+    a = receipt(evidence_level=4)
+    b = receipt(
+        other,
+        run_id=a.run_id if mode == "run_id" else None,
+        nonce=a.request_nonce if mode == "nonce" else None,
+        evidence_level=3 if mode == "limited" else 4,
+        daemon_id="e" * 32,
+    )
+    obj["receipts"] = [r.model_dump(mode="json") for r in (a, b)]
+    obj["graph"]["claims"]["c"].update(
+        status="independently_replicated", evidence=[dict(receipt_id=r.receipt_id) for r in (a, b)]
+    )
+    path = tmp_path / "out"
+    build(path, obj)
+    keys = [WITNESS_KEY.public_key_hex, other.public_key_hex]
+    hosts = {keys[0]: "one", keys[1]: "one" if mode == "same" else "two"}
+    result = p.verify_srps_bundle(
+        path,
+        trusted_publisher_keys=PUB.public_key_hex,
+        trusted_witness_keys=keys,
+        witness_host_registry=None if mode == "missing" else hosts,
+    )
+    assert result.codes == ([] if mode == "ok" else ["QUORUM_INCOMPLETE"])
+
+
+def test_security(tmp_path: Path) -> None:
+    obj = fixture(True)
+    r = receipt(
+        security_acceptance=False,
+        sandbox_kind="local_process",
+        allow_unsandboxed_reason="test",
+        evidence_level=2,
+    )
+    obj["receipts"] = [r.model_dump(mode="json")]
+    obj["graph"]["claims"]["c"]["evidence"] = [dict(receipt_id=r.receipt_id)]
+    assert p.FORGED in checked(tmp_path, obj).codes
+
+
+@pytest.mark.parametrize("mode", ["empty", "digest", "invisible", "contradiction"])
+def test_sealed(tmp_path: Path, mode: str) -> None:
+    obj = fixture()
+    audit = obj["audit"]
+    if mode == "empty":
+        audit["prompts"] = []
+    elif mode == "contradiction":
+        obj["metadata"]["heldout"]["status"] = "not_applicable"
+    else:
+        audit["traces"] = ["see hid\u200bden-42."]
+        if mode == "digest":
+            audit.update(sealed_ids=[], sealed_digests=[digest("hidden-42")])
+    assert checked(tmp_path, obj).codes == ["CHECK_NOT_RUN" if mode == "empty" else "HELDOUT_LEAK"]
+
+
+def test_linear() -> None:
+    line = "Result" + " " * 50000 + "[c]"
+    start = time.process_time()
+    assert p._report_line(line, {"c"})
+    assert time.process_time() - start < 0.01
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_stop(tmp_path: Path, invalid: bool) -> None:
+    path = tmp_path / "out"
+    build(path, fixture())
+    (path / "report.md").unlink()
+    if invalid:
+        f = path / p.MANIFEST
+        f.write_bytes(f.read_bytes().replace(b"1.020", b"1.021"))
+    assert p.verify_srps_bundle(path, trusted_publisher_keys=[], trusted_witness_keys=[]).codes == [
+        p.INVALID if invalid else "UNTRUSTED_PUBLISHER"
+    ]
+
+
+@pytest.mark.parametrize("name", ["grim", "p_value", "citations", "lookup"])
+def test_checks(tmp_path: Path, name: str) -> None:
+    obj = fixture()
+    obj["audit"]["checks"]["citations" if name == "lookup" else name] = dict(
+        version="1", inputs=[D], result="lookup_failed" if name == "lookup" else "fail"
+    )
+    assert checked(tmp_path, obj).codes == [
+        {"citations": "PHANTOM_CITATION", "lookup": "CITATION_LOOKUP_FAILED"}.get(
+            name, p.UNSUPPORTED
+        )
+    ]
+
+
+@pytest.mark.parametrize("bad", ["title", "sha256"])
+def test_unused(tmp_path: Path, bad: str) -> None:
+    obj = fixture()
+    obj["corpus"]["sources"]["extra"] = dict(obj["corpus"]["sources"]["s"], study_id="two") | {
+        bad: D
+    }
+    obj["corpus"]["registry"]["extra"] = "Study"
+    for key in ("screened", "included"):
+        obj["ledger"][key].append("extra")
+    assert checked(tmp_path, obj).codes == ["PHANTOM_CITATION"]
+
+
+def test_unused_failure(tmp_path: Path) -> None:
+    obj = fixture(True)
+    obj["receipts"].append(
+        receipt(verdict="fail", metric_value=None, evidence_level=0).model_dump(mode="json")
+    )
+    assert checked(tmp_path, obj).codes == ["DEAD_ENDS_UNACCOUNTED"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["/mnt/a", "/opt/a", "/root", "/var/a", "/etc/a", "/tmp/a", "test@example.org", "heart rate"],
+)
+def test_sensitive(tmp_path: Path, value: str) -> None:
+    obj = fixture()
+    obj["audit"].update(consent_receipt="x", prompts=[value])
+    assert "SENSITIVE_CONTENT" in checked(tmp_path, obj).codes
+
+
+@pytest.mark.parametrize("status", ["frontier", "consensus"])
+def test_conflict(tmp_path: Path, status: str) -> None:
+    obj = fixture()
+    claim = obj["graph"]["claims"]["c"]
+    claim.update(status=status, prediction="repeat")
+    claim["evidence"].append(dict(claim["evidence"][0], contradicts=True))
+    assert checked(tmp_path, obj).codes == ([] if status == "frontier" else [p.UNSUPPORTED])
+
+
+def test_keys_paths(tmp_path: Path) -> None:
+    path = tmp_path / "out"
+    build(path, fixture())
+    pub = " " + PUB.public_key_hex.upper() + " "
+    assert (
+        p.verify_srps_bundle(path, trusted_publisher_keys=pub, trusted_witness_keys=[]).exit_code
+        == 0
+    )
+    assert (
+        p.FORGED
+        in p.verify_srps_bundle(
+            path,
+            trusted_publisher_keys=[pub, WITNESS_KEY.public_key_hex.upper()],
+            trusted_witness_keys=[WITNESS_KEY.public_key_hex],
+        ).codes
+    )
+    assert verify(Path("../bundle")).exit_code == 4
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    assert verify(link).codes == [p.MISMATCH]

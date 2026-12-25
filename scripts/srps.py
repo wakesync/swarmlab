@@ -33,6 +33,11 @@ def main() -> int:
     build.add_argument("--output-dir", type=Path, required=True)
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
+    verify.add_argument(
+        "--witness-host-registry",
+        type=Path,
+        help="JSON mapping Witness public key or daemon ID to physical host ID",
+    )
     verify.add_argument("--trusted-publisher-key", action="append", required=True)
     verify.add_argument("--trusted-witness-key", action="append", default=[])
     verify.add_argument("--output-dir", type=Path)
@@ -43,8 +48,14 @@ def main() -> int:
             seed = bytes.fromhex(read_input(args.publisher_seed, private=True).decode())
             print(build_srps_bundle(bundle, args.output_dir, seed))
             return 0
+        registry = (
+            parse(read_input(args.witness_host_registry)) if args.witness_host_registry else {}
+        )
+        if not all(isinstance(v, str) and v.strip() for v in registry.values()):
+            return 4
         result = verify_srps_bundle(
             args.bundle,
+            witness_host_registry=registry,
             trusted_publisher_keys=args.trusted_publisher_key,
             trusted_witness_keys=args.trusted_witness_key,
         )
