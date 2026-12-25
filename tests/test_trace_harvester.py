@@ -4705,6 +4705,66 @@ def test_evidence_ownerless_row_keeps_its_ancestry(
         assert kept.get("ancestor_evidence_incomplete") is (True if damaged else None)
 
 
+@pytest.mark.parametrize("where", ["append", "index"])
+@pytest.mark.parametrize(
+    ("masked", "parents", "unknown"),
+    [
+        (False, ["absent_priv"], 1),
+        (False, ["old_priv"], 0),
+        (True, ["absent_priv"], 1),
+        (True, ["old_priv"], 0),
+        # The raw and exported spelling name one ancestor.
+        (True, ["absent_priv", "absent_[REDACTED]"], 1),
+        (True, ["old_priv", "old_[REDACTED]"], 0),
+    ],
+)
+def test_unknown_parents_counts_ancestry_of_ownerless_row(
+    tmp_path: Path, where: str, masked: bool, parents: list[str], unknown: int
+) -> None:
+    run, prior = tmp_path / "run", tmp_path / "prior"
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("priv",) if masked else ())
+    _make_problem(run)
+    for aid in ("old_priv", "leaf_priv"):
+        _make_attempt(run, attempt_id=aid)
+        _make_receipt(run, attempt_id=aid, receipt_id=aid[:4] + "proof")
+    row = {
+        "record_id": compute_record_id("leaf_priv", "leafproof"),
+        "receipt_id": "leafproof",
+        "lineage_attempt_ids": parents,
+    }
+    prior.write_text(json.dumps(row) + "\n")
+    report = harvest_to_jsonl(
+        [run],
+        prior if where == "append" else tmp_path / "out",
+        cfg,
+        append_dedup=where == "append",
+        existing_index=prior if where == "index" else None,
+    )
+    assert report.unknown_parents == unknown
+    assert report.quarantined == report.quarantined_descendants == 0
+
+
+@pytest.mark.parametrize(
+    ("masked", "root"), [(False, "leaf_priv"), (True, "leaf_priv"), (True, "leaf_[REDACTED]")]
+)
+def test_unknown_parents_ignores_ownerless_row_naming_itself(
+    tmp_path: Path, masked: bool, root: str
+) -> None:
+    run, index = tmp_path / "run", tmp_path / "index"
+    cfg = HarvestConfig(min_replicates=1, extra_secrets=("priv",) if masked else ())
+    _make_problem(run)
+    # Only the receipt remains, so the owner is not a known attempt.
+    _make_receipt(run, attempt_id="leaf_priv", receipt_id="leafproof")
+    row = {
+        "record_id": compute_record_id("leaf_priv", "leafproof"),
+        "receipt_id": "leafproof",
+        "root_attempt_id": root,
+    }
+    index.write_text(json.dumps(row))
+    report = harvest_to_jsonl([run], tmp_path / "out", cfg, existing_index=index)
+    assert report.unknown_parents == 0
+
+
 def test_evidence_ownerless_row_names_raw_id_of_masked_parent(tmp_path: Path) -> None:
     run, child, out = tmp_path / "run", tmp_path / "child", tmp_path / "out"
     cfg = HarvestConfig(min_replicates=1)

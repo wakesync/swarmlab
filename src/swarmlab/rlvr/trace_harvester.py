@@ -3700,11 +3700,19 @@ def _finish_harvest(
 ) -> list[HarvestedTrace]:
     quarantine = counters.quarantine
     known = {redact_secrets(aid, extras) for aid in quarantine.attempts}
-    counters.unknown_parents = len(
-        {redact_secrets(aid, extras) for aid in quarantine.lineage.children} - known
-    )
     quarantine.resolve(extras)
     quarantine.resolve_evidence(extras)
+    # Count only now: a prior row without attempt_id adds its ancestors once its
+    # owner is recovered. If it names that owner in the other spelling, the edge
+    # joins the owner to itself and is not an ancestor.
+    counters.unknown_parents = len(
+        {
+            redact_secrets(aid, extras)
+            for aid, children in quarantine.lineage.children.items()
+            if children - {aid}
+        }
+        - known
+    )
     quarantine.resolve_ancestors(traces)
     direct = {identity for kind, identity in quarantine.blocked if kind == "attempt"}
     # Ownership is symmetric; ancestry is not. Resolve them separately so a
