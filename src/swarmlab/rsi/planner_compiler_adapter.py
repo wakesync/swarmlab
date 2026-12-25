@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.harness_policy import loads_strict_json
@@ -32,6 +32,12 @@ NOTICE = (
     "Offline only. BOUND means the plans match under the caller's declared arm mapping. "
     "It does not approve the study or guarantee an effect. COMPILED alone is not approval. "
     "The files cannot verify the label-to-setting mapping. Nothing is executed."
+)
+
+REFUSAL_NOTICE = (
+    " No schedule exists. Only refusal checks ran against the card. "
+    "A binding would require the same packs; no pack match is established. "
+    "Null shortfalls and counts do not indicate a pass."
 )
 
 # Descriptor walk and bounded read adapted from hypothesis_ab_compiler._parent and
@@ -73,9 +79,13 @@ def _read(path: Path) -> bytes:
             os.close(fd)
 
 
-def _verified_trials(
-    path: Path, compiled: Row, failures: set[str]
-) -> tuple[Fraction, list[str]] | None:
+class _Trials(NamedTuple):
+    cap: Fraction
+    targets: list[str]
+    refusal_caps: dict[str, list[int]]
+
+
+def _verified_trials(path: Path, compiled: Row, failures: set[str]) -> _Trials | None:
     expected = compiled["inputs_sha256"].get("card")
     if not expected or "invalid_card" in compiled["findings"]:
         return None
@@ -97,10 +107,17 @@ def _verified_trials(
     text = raw.decode("utf8")
     card = compiler.HypothesisCard.model_validate(loads_strict_json(text))
     try:
-        card.allocations()
+        allocations = card.allocations()
     except ValueError as exc:
         if str(exc) not in ("unmatchable_cap", "lossy_design_cap"):
             return None
+        allocations = []
+    refusal_caps: dict[str, list[int]] = {}
+    if compiled["verdict"] == "INCOMPLETE" and allocations:
+        # allocations() is problem-major in card order, not planner sort order.
+        width = len(card.seeds)
+        for i, name in enumerate(card.target_problems):
+            refusal_caps[name] = allocations[i * width : (i + 1) * width]
     cap = Fraction(json.loads(text, parse_float=Decimal)["budget_cap_usd"])
     units = cap * compiler.UNIT
     if units.denominator != 1:
@@ -109,7 +126,7 @@ def _verified_trials(
         failures.add("odd_micro_usd")
     if units < 2 * card.episodes_per_arm:
         failures.add("cap_too_small")
-    return cap, card.target_problems
+    return _Trials(cap, card.target_problems, refusal_caps)
 
 
 def _affordability(
@@ -145,7 +162,7 @@ def _compare(
     planned: Row,
     compiled: Row,
     mapping: Row,
-    trials: tuple[Fraction, list[str]] | None,
+    trials: _Trials | None,
     failures: set[str],
 ) -> list[Row]:
     source = planned["input"]
@@ -159,10 +176,10 @@ def _compare(
     cap = source["budget_cap_usd"]
     if cap is None:
         failures.add("missing_pilot_cap")
-    elif trials and Fraction(cap) != trials[0]:
+    elif trials and Fraction(cap) != trials.cap:
         failures.add("budget_cap_mismatch")
     hills = {h["problem_pack"]["problem"]: h for h in source["hills"]}
-    if not compiled["blocks"] and trials and set(trials[1]) != hills.keys():
+    if not compiled["blocks"] and trials and set(trials.targets) != hills.keys():
         failures.add("problem_set_mismatch")
     by_problem: dict[str, list[int]] = {}
     mismatched: set[str] = set()
@@ -175,23 +192,31 @@ def _compare(
             failures.add("problem_pack_mismatch")
     if compiled["blocks"] and by_problem.keys() != hills.keys():
         failures.add("problem_set_mismatch")
+    # Any binding must use the pilot pack for this name. A different pack
+    # would itself preclude binding, never repair a count or cost conflict.
+    scheduled = bool(compiled["blocks"])
+    limits = by_problem if scheduled or not trials else trials.refusal_caps
     reports: list[Row] = []
     for row in planned["hills"]:
         name = row["problem"]
-        caps = by_problem.get(name, [])
-        counts = len(caps) if compiled["blocks"] else None
+        caps = limits.get(name, [])
+        counts = len(caps) if limits else None
         if counts is not None and row["blocks"] is not None and counts != row["blocks"]:
             failures.add("block_count_mismatch")
         costs = None
         if caps and pair and name not in mismatched:
             costs = _affordability(
-                source, hills[name], caps, failures, projected=row["spend_usd"] is not None
+                source,
+                hills[name],
+                caps,
+                failures,
+                projected=scheduled and row["spend_usd"] is not None,
             )
         reports.append(
             dict(
                 problem=name,
                 planned_blocks=row["blocks"],
-                scheduled_blocks=counts,
+                scheduled_blocks=counts if scheduled else None,
                 affordability=costs,
                 pilot_costs_projected=row["spend_usd"] is not None,
                 promise=row["promise"],
@@ -237,7 +262,11 @@ def compile_plan(
         (c for h in hills for c in h["findings"]),
     )
     checks = "not_evaluated"
-    if compiled["blocks"] and hills:
+    notice = NOTICE
+    if hills and trials and trials.refusal_caps:
+        checks = "no_schedule_refusal_only"
+        notice += REFUSAL_NOTICE
+    elif compiled["blocks"] and hills:
         checks = (
             "evaluated"
             if all(h["pilot_costs_projected"] and h["affordability"] for h in hills)
@@ -245,7 +274,7 @@ def compile_plan(
         )
     body: Row = dict(
         schema="planner-compiler-binding/v1",
-        notice=NOTICE,
+        notice=notice,
         verdict=verdict,
         findings=sorted(findings),
         caller_declared_mapping=mapping,
@@ -253,7 +282,7 @@ def compile_plan(
             k: planned[k] for k in ("verdict", "input_sha256", "plan_sha256", "design", "notes")
         },
         compiler={k: compiled[k] for k in ("verdict", "inputs_sha256", "plan_sha256")},
-        card_cap_usd=str(trials[0]) if trials else None,
+        card_cap_usd=str(trials.cap) if trials else None,
         hills=hills,
         schedule_checks=checks,
         blocks=[
@@ -272,7 +301,7 @@ def render(result: Row) -> str:
     lines = [
         f"# Two-arm binding: {result['verdict']}",
         "",
-        NOTICE,
+        result["notice"],
         "",
         f"Caller declaration: `{canonical(result['caller_declared_mapping'])}`",
         f"Planner: {result['planner']['verdict']}. Compiler: {result['compiler']['verdict']}.",
