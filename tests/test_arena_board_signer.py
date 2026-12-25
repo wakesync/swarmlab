@@ -232,7 +232,10 @@ def test_registry_matches_the_real_packs() -> None:
             f"{pack}:{name}": bs.PublicProblem(MetricDirection.MAXIMIZE) for name in names
         }
     assert {pack: dict(problems) for pack, problems in bs.PUBLIC_PACKS.items()} == expected
-    assert set(bs.PUBLIC_PACKS) == {path.name for path in PROBLEMS.iterdir()}
+    unpublished = {"turn-endpoint-v1"}  # Synthetic fixture, not a public arena pack.
+    inventory = {path.name for path in PROBLEMS.iterdir()}
+    assert unpublished <= inventory
+    assert set(bs.PUBLIC_PACKS) == inventory - unpublished
 
 
 @pytest.mark.parametrize("pack", sorted(bs.PUBLIC_PACKS))
