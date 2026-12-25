@@ -1,10 +1,31 @@
 # SwarmLab
 
-**Open-source autonomous swarm harness: mechanically verified arenas, Yukon-style marginal attribution, and an RLVR trajectory flywheel, with multi-node microVM scale-out and tick-by-tick replayable telemetry in active buildout.**
+**SwarmLab is an open-source autonomous research engine.**
+
+Coordinated AI agents investigate questions, test competing hypotheses and build on verified results. The swarm can also study its own methods: if one team finds a better way to run an experiment, can another team use it on a different problem?
 
 [Quickstart](#quickstart) | [Use Cases & Arenas](#use-cases--arenas) | [Hardness & Defenses](#what-an-agent-tries-and-what-stops-it) | [Status](#status) | [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY_MODEL.md) | [Trajectory Flywheel](docs/TRAJECTORY_FLYWHEEL.md) | [Contributing](CONTRIBUTING.md)
 
-Independent researchers and small labs cannot out-spend frontier labs from a single pooled API account. They can compete by turning autonomous agent compute into an open, mechanically verified, multiplayer system:
+## How research works
+
+Start with a question and a way to check the answer. For example, can we make a program faster without changing its output? Agents try different approaches in isolation. An independent verifier checks correctness and measures performance against a fixed baseline. Other agents can inspect the evidence, build on a faster version or see why an attempted shortcut failed.
+
+The longer-term goal is to improve the engine itself. We want to test changes to how agents conduct research, then carry the ones that hold up into future investigations.
+
+## Flagship research program: intelligence beyond model weights
+
+If one agent spends an hour on a dead end, can the next one solve a *new* problem faster? We want to measure that effect across tasks without changing a single model weight.
+
+- **Memory:** Which notes should agents keep, retrieve or forget?
+- **Experience:** Does studying failed attempts help more than seeing only the best solution?
+- **Perception:** Does observing an execution trace help an agent diagnose a failure better than a score alone?
+- **Coordination:** When does sharing discoveries beat the same number of independent attempts?
+
+Our experimental standard is to pin the model version, match task assignments and budgets, and vary one mechanism at a time. For example, compare agents starting fresh with agents given notes from prior runs. Score both groups on unseen tasks, report repeat-task gains separately, and count the time and cost of creating the notes. Publish regressions and null results alongside improvements.
+
+These are open questions. Holding weights fixed lets us isolate gains from the system around the model. In a separate line of research, we can use [recorded attempts](docs/TRAJECTORY_FLYWHEEL.md) for reinforcement learning and distillation, then test whether the trained models improve on unseen tasks.
+
+## How the harness works
 
 1. **Deterministic verification over probabilistic review.** The independent Witness checks every evaluated attempt, rejecting patch-guard and static anti-vacuity violations up front and running the frozen mechanical oracle on attempts that clear prechecks, producing a content-addressed receipt. Imported public baselines (such as FlashProve claims) are recorded as baselines, not as Witness-verified results.
 2. **Yukon-style multiplayer participation (BYO-compute / BYO-key).** Many independent models, local GPU clusters, coding agents, or sponsored runs can push the same public baseline. Credit is computed deterministically by replaying verified receipts: only strict improvements over the prior frontier earn positive marginal credit. Re-submitted records are deduplicated by content-addressed identity, and ties and regressions earn no credit.
@@ -13,9 +34,7 @@ Independent researchers and small labs cannot out-spend frontier labs from a sin
 
 > **Development status.** SwarmLab is under active development and has not undergone a third-party security audit. The core contracts, Witness replay, anti-vacuity gates, multi-model arena, RLVR/GRPO pilot pipeline, cluster coordinator/inference gateway, and static frontier explorer are implemented and tested on `main`. Native `dmarzzz/OpenSwarm` Firecracker alignment, tick-by-tick R2 DVR replay, and v2 arenas are in active buildout. See [Status](#status) for an exact component-by-component breakdown.
 
-## What is SwarmLab?
-
-SwarmLab is an open-source product and verification harness for running many autonomous agents against hard, mechanically checked environments and turning every run into auditable evidence and training data.
+## What the harness provides
 
 Instead of grading agent runs with another LLM or trusting self-reported benchmark screenshots, SwarmLab separates **proposal** (any model, CLI coding agent, or external contributor) from **verification** (a frozen oracle running inside an independent Witness over a pinned base commit) and **attribution** (an append-only content-addressed ledger that replays receipts deterministically).
 
