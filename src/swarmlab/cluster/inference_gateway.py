@@ -1104,6 +1104,10 @@ class InferenceGatewayServer:
                 raise ValueError("gateway is pinned to a different run")
             self._slot_runs[slot_id] = run_id
 
+    def unbind_slot_run(self, slot_id: str) -> None:
+        with self._lock:
+            self._slot_runs.pop(slot_id, None)
+
     def slot_run(self, slot_id: str) -> str | None:
         with self._lock:
             return self._slot_runs.get(slot_id, self.config.run_id)
@@ -1326,7 +1330,7 @@ class InferenceGatewayServer:
         outbound_headers: dict[str, str] = {}
         for key, value in request_headers.items():
             lower = key.lower()
-            if lower in _ALLOWED_OUTBOUND_HEADERS:
+            if lower in _ALLOWED_OUTBOUND_HEADERS and "\r" not in value and "\n" not in value:
                 outbound_headers[key] = value
         trusted_run = self.config.run_id or run_id
         if trusted_run is not None:

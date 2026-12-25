@@ -1298,3 +1298,31 @@ def test_cancelled_final_gateway_reset_stops_ticker(tmp_path: Path) -> None:
     assert runner._phase == "stopped"
     assert tickers and not any(t.is_alive() for t in tickers)
     assert not slots.active_leases()
+
+
+def test_run_binding_only_during_successful_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=100_000) as gateway:
+        pool = GatewaySlotPool(gateway, run_id="retired", slot_prefix="")
+
+        def fail(slot_id: str) -> None:
+            raise RuntimeError(slot_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway, "reset_slot_budget", fail)
+            with pytest.raises(GatewayLeaseError, match="setup failed"):
+                pool.acquire("shared", "failed")
+            assert gateway.slot_run("shared") is None
+        lease = pool.acquire("shared", "ok")
+        assert gateway.slot_run("shared") == "retired"
+        assert pool.release(lease)
+        assert gateway.slot_run("shared") is None
+        client = OpenAICompatibleLLMClient(
+            gateway.url + "/v1",
+            MODEL,
+            api_key=gateway.slot_token("shared"),
+            max_tokens=64,
+            timeout_s=10.0,
+        )
+        client.complete([{"role": "user", "content": "hi"}])
+        assert upstream.run_ids == [""]

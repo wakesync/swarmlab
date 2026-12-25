@@ -1353,6 +1353,8 @@ class FleetConfig:
             )
         ):
             raise ValueError("invalid relay policy")
+        if type(self.require_note_delivery) is not bool:
+            raise ValueError("require_note_delivery must be a bool")
         if type(self.board_cross_run) is not bool:
             raise ValueError("board_cross_run must be a bool")
         if self.board_cross_run and self.board is None:

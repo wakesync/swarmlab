@@ -5935,7 +5935,7 @@ class _EpisodeBoardState:
 
     observed_posts: dict[int, str] = field(default_factory=dict[int, str])
     reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
-    injected_count: int = 0
+    injected_seqs: set[int] = field(default_factory=set[int])
     tool_read_calls: int = 0
 
     def record(
@@ -5949,7 +5949,7 @@ class _EpisodeBoardState:
         post_hashes: Sequence[str],
     ) -> dict[str, object]:
         if source in ("initial", "digest"):
-            self.injected_count += len(post_seqs)
+            self.injected_seqs.update(post_seqs)
         for idx, seq in enumerate(post_seqs):
             if seq not in self.observed_posts:
                 digest = post_hashes[idx] if idx < len(post_hashes) else ""
@@ -6558,6 +6558,7 @@ class LiveMicroVMAgent:
         self.pending_submission = None
         self._saved_refined_diff = None
         self._saved_refined_reason = None
+        self._consecutive_length_retries = 0
         self._refinement_deadline_turn = None
         diff: DiffResult | None = None
         finished = False
@@ -6799,7 +6800,7 @@ class LiveMicroVMAgent:
                     ):
                         if not turn_failed:
                             failed_or_stalled_turns += 1
-                        if not will_escalate_next:
+                        if not will_escalate_next and messages[-1]["role"] != "user":
                             messages.append(
                                 {
                                     "role": "user",
@@ -6826,7 +6827,8 @@ class LiveMicroVMAgent:
             outcome.observed_board_seqs = tuple(board_state.observed_posts.keys())
             outcome.observed_board_hashes = tuple(board_state.observed_posts.values())
             outcome.board_reads = list(board_state.reads)
-            outcome.board_notes_injected_count = board_state.injected_count
+            outcome.board_notes_injected_count = len(board_state.injected_seqs)
+            outcome.read_board_calls = board_state.tool_read_calls
             with contextlib.suppress(WorkerError):
                 self._worker.delete_session(session.session_id)
             self._emit("vm.session", {"phase": "deleted", "node": session.node})
@@ -7290,16 +7292,20 @@ class LiveMicroVMAgent:
             )
         )
         if not calls:
-            if completion.finish_reason == "length":
-                if (
-                    outcome.length_truncation_retries >= MAX_LENGTH_RETRIES
-                    or turn + 1 >= limits.max_turns
-                    or (
-                        self._refinement_deadline_turn is not None
-                        and turn >= self._refinement_deadline_turn
-                    )
-                ):
-                    return True, False, True, False
+            truncated = completion.finish_reason == "length"
+            if truncated and not (completion.content or "").strip():
+                assistant["content"] = "[response truncated at token limit before tool call]"
+            if not truncated:
+                self._consecutive_length_retries = 0
+            if (
+                truncated
+                and self._consecutive_length_retries < MAX_LENGTH_RETRIES
+                and turn + 1 < limits.max_turns
+                and (
+                    self._refinement_deadline_turn is None or turn < self._refinement_deadline_turn
+                )
+            ):
+                self._consecutive_length_retries += 1
                 outcome.length_truncation_retries += 1
                 messages.append(
                     {
@@ -7315,6 +7321,7 @@ class LiveMicroVMAgent:
                 }
             )
             return False, False, True, False
+        self._consecutive_length_retries = 0
         finished = False
         edited = False
         turn_failed = False
@@ -7336,7 +7343,6 @@ class LiveMicroVMAgent:
                     finished=False,
                 )
             elif call.name == BOARD_TOOL_NAME:
-                outcome.read_board_calls += 1
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )

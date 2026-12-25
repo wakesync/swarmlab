@@ -661,6 +661,7 @@ def test_read_board_rate_limit_byte_cap_and_sanitization_in_live_agent(
     assert outcome.status == "submitted"
     assert outcome.verdict is Verdict.PASS
     assert len(calls) == MAX_BOARD_READS_PER_EPISODE
+    assert outcome.read_board_calls == MAX_BOARD_READS_PER_EPISODE
     assert BOARD_TOOL_NAME in (chat.seen_tools[0] or [])
     assert "read_board(" in str(chat.seen_messages[0][0]["content"])
 
