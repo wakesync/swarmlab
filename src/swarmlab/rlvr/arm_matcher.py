@@ -507,13 +507,23 @@ def _is_container(
     return isinstance(value, dict | list | tuple)
 
 
+def _scalar_cost(value: object) -> int:
+    if isinstance(value, str):
+        return len(value) + 2
+    if isinstance(value, bool) or value is None:
+        return 5
+    if isinstance(value, int):
+        return value.bit_length() // 3 + 2
+    if isinstance(value, float):
+        return 24
+    return 1
+
+
 def _tree_cost(value: object, limit: int) -> int | None:
     """Return the unrolled JSON tree cost of ``value``, or None past ``limit``."""
-    if isinstance(value, str):
-        cost = len(value) + 1
-        return cost if cost <= limit else None
     if not _is_container(value):
-        return 1 if limit >= 1 else None
+        cost = _scalar_cost(value)
+        return cost if cost <= limit else None
     # Post-order DP over container IDs computes the exact unrolled tree cost in O(DAG size).
     # Keep containers alive in ``seen`` so IDs cannot be reused during the walk.
     seen: dict[int, object] = {}
@@ -533,14 +543,8 @@ def _tree_cost(value: object, limit: int) -> int | None:
                 if total > limit:
                     return None
                 for key, item in node.items():
-                    total += (len(key) + 1) if isinstance(key, str) else 1
-                    total += (
-                        len(item) + 1
-                        if isinstance(item, str)
-                        else costs[id(item)]
-                        if _is_container(item)
-                        else 1
-                    )
+                    total += _scalar_cost(key)
+                    total += costs[id(item)] if _is_container(item) else _scalar_cost(item)
                     if total > limit:
                         return None
             else:
@@ -548,13 +552,7 @@ def _tree_cost(value: object, limit: int) -> int | None:
                 if total > limit:
                     return None
                 for item in node:
-                    total += (
-                        len(item) + 1
-                        if isinstance(item, str)
-                        else costs[id(item)]
-                        if _is_container(item)
-                        else 1
-                    )
+                    total += costs[id(item)] if _is_container(item) else _scalar_cost(item)
                     if total > limit:
                         return None
             costs[node_id] = total
@@ -594,6 +592,7 @@ class _Reader:
         self.edits: set[str] = set()
         self.complete = True
         self._left = _MAX_DECODED_CHARS
+        self._digest_left = _MAX_DECODED_CHARS
         self._calls: list[str] = []
         self._stack: list[tuple[object, int, bool]] = []
         self._seen: set[tuple[str, bool]] = set()
@@ -647,16 +646,14 @@ class _Reader:
         self.complete = self.complete and self._left >= 0
 
     def _digest(self, value: object) -> str | None:
-        """Hash ``value`` if its unrolled JSON tree fits the remaining decode budget."""
+        """Hash ``value`` if its unrolled JSON tree fits the remaining digest budget."""
         if not self.complete:
             return None
-        cost = _tree_cost(value, self._left)
+        cost = _tree_cost(value, self._digest_left)
         if cost is None:
             self.complete = False
             return None
-        self._charge(cost)
-        if not self.complete:
-            return None
+        self._digest_left -= cost
         try:
             return _digest(value)
         except RecursionError:

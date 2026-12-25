@@ -1106,6 +1106,29 @@ def test_match_files_rejects_duplicate_key_dag_row_with_decode_limit(
     tmp_path: Path, tool_name: str
 ) -> None:
     payload = f'{{"name":"{tool_name}","arguments":' + '{"a":' * 40 + '"x"' + ',"a":1}' * 40 + "}"
+    _assert_decode_limit(tmp_path, payload)
+
+
+def test_large_integer_dag_fails_closed(tmp_path: Path) -> None:
+    leaf = "[" + ",".join(["9" * 999] * 1900) + "]"
+    payload = '{"name":"read_file","arguments":' + '{"a":' * 11 + leaf + ',"a":1}' * 11 + "}"
+    started = time.monotonic()
+    found = m._decoded(dict(messages=[dict(role="assistant", content=payload)]))
+    elapsed = time.monotonic() - started
+    assert not found.complete
+    assert elapsed < 0.1, elapsed
+    _assert_decode_limit(tmp_path, payload)
+
+
+def test_large_write_has_independent_digest_budget() -> None:
+    arguments = dict(path="out.txt", content="x" * 1_000_000)
+    payload = json.dumps(dict(name="write_file", arguments=arguments))
+    found = m._decoded(dict(messages=[dict(role="assistant", content=payload)]))
+    assert found.complete
+    assert found.edits
+
+
+def _assert_decode_limit(tmp_path: Path, payload: str) -> None:
     arms = pool(3, ("ledger",))
     hostile = arms["swarmlab_verified"][0]
     hostile["messages"][1]["content"] = payload
