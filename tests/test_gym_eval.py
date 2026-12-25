@@ -284,8 +284,11 @@ def _bundle_rows() -> Splits:
     }
 
 
-def _bundle_ablation(root: Path, held: Splits) -> Path:
-    """Answer every held-out row and run the real ablation builder."""
+def _bundle_ablation(root: Path, held: Splits, turns: Splits | None = None) -> Path:
+    """Answer every held-out row and run the real ablation builder.
+
+    ``turns`` replaces the answer to the first row of a split.
+    """
     source = root / "source"
     source.mkdir(parents=True)
     events: list[g.Row] = []
@@ -320,13 +323,20 @@ def _bundle_ablation(root: Path, held: Splits) -> Path:
             arm.append(answered(f"{name}-{i}", model, [dict(role="user", content=family)], fields))
         export(source / f"{name}.jsonl", arm)
     for split, rows in held.items():
-        export(
-            source / h.SPLIT_FILES[split],
-            [
-                answered(f"{split}-{i}", "qwen", h.evaluation_messages(row), row)
-                for i, row in enumerate(rows)
-            ],
-        )
+        done = [
+            answered(f"{split}-{i}", "qwen", h.evaluation_messages(row), row)
+            for i, row in enumerate(rows)
+        ]
+        if turns and split in turns:
+            # The builder requires one router request for each assistant turn.
+            first = done[0]
+            event = next(e for e in events if e["request_id"] == first["request_id"])
+            replies = sum(turn["role"] == "assistant" for turn in turns[split])
+            extra = [f"{first['request_id']}-turn-{n}" for n in range(1, replies)]
+            events += [{**event, "request_id": request} for request in extra]
+            first["request_ids"] = [first["request_id"], *extra]
+            first["messages"][2:] = turns[split]
+        export(source / h.SPLIT_FILES[split], done)
     export(root / "events", events)
     d.build_ablation(source, root / "events", root / "built", g.STUDENT)
     for path in (root / "built").iterdir():
@@ -529,6 +539,48 @@ def test_messages_must_start_with_the_bundle_prompt(
         manifest = _bundle_ablation(tmp_path / "hinted", _bundle_rows())
     with pytest.raises(ValueError, match="row differs"):
         g.preflight(manifest, full[1])
+
+
+REPLY: g.Row = dict(role="assistant", content="patch", reasoning_content="plan")
+HINT: g.Row = dict(role="user", content="Hint.")
+TOOL: g.Row = dict(role="tool", content="output", tool_call_id="c1")
+CALL: g.Row = dict(name="bash", arguments="{}")
+CALLS: list[g.Row] = [dict(id="c1", type="function", function=CALL)]
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        pytest.param([HINT, REPLY], id="user-before-reply"),
+        pytest.param([REPLY, HINT], id="user-after-reply"),
+        pytest.param([REPLY, REPLY], id="second-reply"),
+        pytest.param([TOOL, REPLY], id="tool-before-reply"),
+        pytest.param([{**REPLY, "tool_calls": CALLS}, TOOL, REPLY], id="tool-loop"),
+        pytest.param([{**REPLY, "tool_calls": CALLS}], id="tool-calls"),
+        pytest.param([{**REPLY, "content": "", "tool_calls": CALLS}], id="only-tool-calls"),
+        pytest.param([{**REPLY, "tool_calls": CALLS[:0]}], id="empty-tool-calls"),
+        pytest.param([{**REPLY, "function_call": CALL}], id="function-call"),
+        pytest.param([{**REPLY, "tools": CALLS}], id="tools"),
+        pytest.param([{**REPLY, "content": [dict(type="text", text="patch")]}], id="parts"),
+        pytest.param([{**REPLY, "reasoning_content": CALLS}], id="reasoning-not-text"),
+    ],
+)
+def test_single_shot_row_holds_one_plain_reply(
+    full: tuple[Path, Path], tmp_path: Path, turns: list[g.Row]
+) -> None:
+    manifest = _bundle_ablation(tmp_path / "changed", _bundle_rows(), {h.HARNESS: turns})
+    with pytest.raises(ValueError, match=f"{h.HARNESS}: expected one assistant reply"):
+        g.preflight(manifest, full[1])
+
+
+def test_repo_row_may_hold_a_multi_turn_tool_session(
+    full: tuple[Path, Path], tmp_path: Path
+) -> None:
+    turns = [{**REPLY, "tool_calls": CALLS}, TOOL, HINT, {**REPLY, "content": "finished"}]
+    manifest = _bundle_ablation(tmp_path / "session", _bundle_rows(), {h.REPO: turns})
+    gym = g.preflight(manifest, full[1])
+    assert gym.arms["repo"][0]["messages"][2:] == turns
+    assert gym.splits is not None and len(gym.splits[h.REPO]) == 12
 
 
 def test_each_held_out_set_needs_its_own_mode(full: tuple[Path, Path], manifest: Path) -> None:

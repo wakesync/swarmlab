@@ -72,6 +72,21 @@ def _refuse_train_tasks(tasks: list[str]) -> None:
         raise ValueError("train or unknown Gym task in a held-out split")
 
 
+def _is_single_shot(messages: list[Row]) -> bool:
+    """True if one plain assistant reply, with no tool call, follows the two prompt turns."""
+    if len(messages) != 3:
+        return False
+    reply = messages[2]
+    content: object = reply.get("content")
+    return (
+        reply.get("role") == "assistant"
+        and isinstance(content, str)
+        and bool(content.strip())
+        and set(reply) <= {"role", "content", "reasoning_content"}
+        and isinstance(reply.get("reasoning_content"), str | None)
+    )
+
+
 def _bind_bundle(bundle: Path, arms: dict[str, list[Row]]) -> tuple[str, dict[str, list[str]]]:
     """Verify a bundle and require one unedited held-out row for each of its rows."""
     from swarmlab.rlvr import heldout_eval_packs as h
@@ -102,6 +117,10 @@ def _bind_bundle(bundle: Path, arms: dict[str, list[Row]]) -> tuple[str, dict[st
                 :2
             ] != h.evaluation_messages(want):
                 raise ValueError(f"{split}: row differs from the held-out bundle")
+            # Multi-turn rows may continue after the prompt. Single-shot rows may not.
+            interaction = want["expected_verifier_contract"]["interaction"]
+            if interaction == h.SINGLE_SHOT.interaction and not _is_single_shot(row["messages"]):
+                raise ValueError(f"{split}: expected one assistant reply without tools")
         splits[split] = sorted(wanted)
     return sha, splits
 
