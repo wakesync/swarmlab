@@ -228,7 +228,11 @@ def test_zero_cost_still_needs_a_valid_record(
 @both_verdicts
 @both_shapes
 @pytest.mark.parametrize("case", ["gate2_continue", "gate2_invalid", "error"])
-@pytest.mark.parametrize("bill", [{"judge_calls": 1}, _bill(1, None, "pricing"), {}])
+@pytest.mark.parametrize(
+    "bill",
+    [{"judge_calls": 1, "cost_source": "unknown"}, {"cost_source": "unknown"}, {}],
+    ids=["one_call", "unknown_calls", "legacy"],
+)
 def test_unknown_cost_withholds_even_if_balanced(
     tmp_path: Path, tied: bool, stored: bool, case: str, bill: Row
 ) -> None:
@@ -236,6 +240,38 @@ def test_unknown_cost_withholds_even_if_balanced(
     event = _event(payload | bill, stored, REFEREE[case == "error"])
     _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [UNPRICED])
     _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [GAP, UNPRICED])
+
+
+@both_verdicts
+@both_shapes
+def test_custom_hook_with_unknown_calls(tmp_path: Path, tied: bool, stored: bool) -> None:
+    custom = _verdict("gate2_continue") | dict(gate="custom", cost_source="unknown")
+    event = _event(custom, stored)
+    _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [UNPRICED])
+    _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [GAP, UNPRICED])
+    copies = [_event(custom, False), _event(custom, True)]
+    _expect(_with_referee(tmp_path / "copies", tied, 0.2, copies), tied, [UNPRICED])
+
+
+@both_verdicts
+@both_shapes
+@pytest.mark.parametrize(
+    "bill",
+    [
+        {"judge_calls": 0, "cost_source": "unknown"},
+        {"judge_calls": 2, "cost_source": "unknown"},
+        {"cost_usd": 0.18, "cost_source": "unknown"},
+        _bill(1, 0.18, "unknown"),
+        _bill(1, 0, "unknown"),
+        {"judge_calls": 1},
+        {"judge_calls": 1, "cost_source": "pricing"},
+        {"cost_source": "pricing"},
+    ],
+)
+def test_malformed_unknown_cost(tmp_path: Path, tied: bool, stored: bool, bill: Row) -> None:
+    event = _event(_verdict("gate2_invalid") | bill, stored)
+    _expect(_with_referee(tmp_path / "balanced", tied, 0.2, [event]), tied, [INVALID])
+    _expect(_with_referee(tmp_path / "gap", tied, 0.02, [event]), tied, [INVALID, GAP])
 
 
 @both_verdicts

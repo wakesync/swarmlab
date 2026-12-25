@@ -37,8 +37,10 @@ Evidence contract for a win:
   call has a zero cost with no_call. gate2_stop and gate2_continue need one call,
   gate1_stop none; gate2_fallback and referee.error allow either. Other gates
   emit no event. Any other event withholds both verdicts and explains no spend,
-  even if the leg balances. So does a call without a cost, or a recording that
-  predates these fields. A pricing cost is derived from tokens and is not a
+  even if the leg balances. cost_source unknown always withholds both verdicts:
+  one call without a cost_usd, or neither judge_calls nor cost_usd when a custom
+  hook cannot state one call count. So does a recording that predates these
+  fields. A pricing cost is derived from tokens and is not a
   confirmed invoice. Raw and metric.sample copies of one event, keyed by run,
   rollout and turn, are each validated and count once. Copies that differ are
   refused. Every leg needs metered spend, except
@@ -551,6 +553,10 @@ def _referee_charge(kind: str, p: Row) -> tuple[Fraction, str | None]:
     cost, calls = p.get("cost_usd"), p.get("judge_calls")
     if cost is not None:
         _require(_number(cost) >= 0)
+    source = p.get("cost_source")
+    if source == "unknown" and cost is None and calls is None:
+        # A custom hook may use its own gate and make several calls, or not know how many.
+        return Fraction(), "unpriced_referee_spend"
     if kind == "referee.error":
         allowed = (0, 1) if "gate" not in p else ()
     else:
@@ -562,18 +568,19 @@ def _referee_charge(kind: str, p: Row) -> tuple[Fraction, str | None]:
             return invalid
     if not allowed or "step" in p:
         return invalid
-    if cost is None and calls is None:
+    if cost is None and calls is None and source is None:
         # Recordings made before the accounting fields existed.
         return Fraction(), "unpriced_referee_spend"
     if type(calls) is not int or calls not in allowed:
         return invalid
     if cost is None:
-        return Fraction(), "unpriced_referee_spend" if calls else "invalid_referee_evidence"
+        # For example an HTTP error, or a positive cost reported on a free route.
+        return (Fraction(), "unpriced_referee_spend") if calls and source == "unknown" else invalid
     if not calls:
         sources = ("no_call",) if not cost else ()
     else:
         sources = ("provider", "pricing") if cost else ("free", "not_billed")
-    return (_number(cost), None) if p.get("cost_source") in sources else invalid
+    return (_number(cost), None) if source in sources else invalid
 
 
 def _serial_turns(events: list[Row], status: Row) -> bool:
