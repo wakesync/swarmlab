@@ -1,10 +1,25 @@
 # SwarmLab
 
-**Open-source autonomous swarm harness: mechanically verified arenas, Yukon-style marginal attribution, and an RLVR trajectory flywheel, with multi-node microVM scale-out and tick-by-tick replayable telemetry in active buildout.**
+**How much can agents learn with fixed model weights?**
+
+SwarmLab is an open-source research harness for testing how the system around a model changes what it can do. Agents propose solutions in isolated environments. An independent verifier checks their work against fixed tests and records the results for replay.
 
 [Quickstart](#quickstart) | [Use Cases & Arenas](#use-cases--arenas) | [Hardness & Defenses](#what-an-agent-tries-and-what-stops-it) | [Status](#status) | [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY_MODEL.md) | [Trajectory Flywheel](docs/TRAJECTORY_FLYWHEEL.md) | [Contributing](CONTRIBUTING.md)
 
-Independent researchers and small labs cannot out-spend frontier labs from a single pooled API account. They can compete by turning autonomous agent compute into an open, mechanically verified, multiplayer system:
+## Research goal
+
+If one agent spends an hour on a dead end, can the next one solve a *new* problem faster? We want to measure that effect across tasks without changing a single model weight.
+
+- **Memory:** Which notes should agents keep, retrieve or forget?
+- **Experience:** Does studying failed attempts help more than seeing only the best solution?
+- **Perception:** Does observing an execution trace help an agent diagnose a failure better than a score alone?
+- **Coordination:** When does sharing discoveries beat the same number of independent attempts?
+
+Our experimental standard is to pin the model version, match task assignments and budgets, and vary one mechanism at a time. For example, compare agents starting fresh with agents given notes from prior runs. Score both groups on unseen tasks, report repeat-task gains separately, and count the time and cost of creating the notes. Publish regressions and null results alongside improvements.
+
+These are research questions, not claims of demonstrated gains. Training on exported trajectories is a separate experiment from measuring what improves with fixed weights.
+
+## How the harness works
 
 1. **Deterministic verification over probabilistic review.** The independent Witness checks every evaluated attempt, rejecting patch-guard and static anti-vacuity violations up front and running the frozen mechanical oracle on attempts that clear prechecks, producing a content-addressed receipt. Imported public baselines (such as FlashProve claims) are recorded as baselines, not as Witness-verified results.
 2. **Yukon-style multiplayer participation (BYO-compute / BYO-key).** Many independent models, local GPU clusters, coding agents, or sponsored runs can push the same public baseline. Credit is computed deterministically by replaying verified receipts: only strict improvements over the prior frontier earn positive marginal credit. Re-submitted records are deduplicated by content-addressed identity, and ties and regressions earn no credit.
