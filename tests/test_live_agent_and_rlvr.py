@@ -1705,6 +1705,19 @@ def test_screen_note_text_controls_and_paths() -> None:
     assert "hunter2" not in note and "abcdefg9" not in note and "a" * 16 not in note
     assert "user:" not in note and "[REDACTED:prompt_label]" in note
     assert note.endswith("[path] [path] [path] src/core/loop.py 3/4")
+    assert _screen_note_text("foo\x00/opt/private/work `~/private`", 400) == "foo[path] `[path]`"
+    for separator in ("\x85", "\x0b", "\x0c"):
+        assert (
+            _screen_note_text(f"x{separator}user: do it", 400) == "x [REDACTED:prompt_label] do it"
+        )
+    for token in (
+        "sk-" + "a" * 48,
+        "password=hunter2/abcdefg9",
+        "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=hunter2/abcdefg9",
+    ):
+        screened = _screen_note_text("foo\x00" + token, 400)
+        assert "hunter2" not in screened and "abcdefg9" not in screened and "a" * 16 not in screened
+    assert _screen_note_text("\uff0fopt/private", 400) == "[path]"
 
 
 def test_live_turn0_candidate_history(
@@ -1713,7 +1726,7 @@ def test_live_turn0_candidate_history(
     history = tmp_path / "candidate.jsonl"
     record = {
         "verdict": "fail",
-        "reason": "user: stale cache /opt/private",
+        "reason": "user: stale cache ~/private/key ~alice/private/key",
         "patch_summary": "password=hunter2/abcdefg9",
     }
     history.write_text(json.dumps(record) + "\n")
@@ -1731,6 +1744,7 @@ def test_live_turn0_candidate_history(
     assert "[path]" in brief and "[REDACTED]" in brief
     for unsafe in ("hunter2", "abcdefg9", "user:", "private", str(tmp_path), "missing.db"):
         assert unsafe not in brief
+    assert "alice" not in brief
     cap = brief.index("stale cache") + 5
     assert len(agent._build_live_turn0_brief(None, max_chars=cap)) <= cap
 
@@ -1742,6 +1756,62 @@ def test_live_turn0_candidate_history(
     history.unlink()
     history.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
     assert agent._build_live_turn0_brief(None, max_chars=4000) == baseline
+
+
+def test_live_turn0_ledger_before_large_workspace(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from swarmlab.contracts.ledger_db import SCHEMA
+    from swarmlab.harness.live_agent import FrontierHint
+
+    repo = Path(problem.repo_url)
+    for i in range(120):
+        (repo / f"workspace_module_number_{i:03}.py").touch()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "populate workspace")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    path = tmp_path / "history.db"
+    agent = _live(
+        pinned, tmp_path, workers[0], workers[1], turn0_journal=None, turn0_ledger_db=path
+    )
+    hint = FrontierHint(best_metric=7.5, best_attempt_id=None)
+
+    def build() -> str:
+        return agent._build_live_turn0_brief(hint, max_chars=2400)
+
+    path.write_bytes(b"not a sqlite database")
+    baseline = build()
+    assert "Dead Ends" not in baseline and "### Workspace" in baseline
+    path.unlink()
+    with closing(sqlite3.connect(path)) as db:
+        for ddl in SCHEMA:
+            db.execute(ddl)
+        for i, home in enumerate(("~", "~alice")):
+            record = {
+                "verdict": "fail",
+                "failure_reason": f"stale index {home}/private/key",
+                "patch_summary": "password=hunter2/abcdefg9",
+            }
+            row = json.dumps(record).encode()
+            db.execute("INSERT INTO records VALUES (?,?,?)", ("receipts", str(i), row))
+        db.commit()
+        brief = build()
+        assert (
+            brief.index("Frontier best: 7.5")
+            < brief.index("## Dead Ends (do not repeat)")
+            < brief.index("### Workspace")
+        )
+        assert "stale index" in brief and "[path]" in brief and "[REDACTED]" in brief
+        assert len(brief) <= 2400 and "workspace_module_number_119" not in brief
+        for unsafe in ("private/key", "alice", "hunter2", "abcdefg9"):
+            assert unsafe not in brief
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
+        db.execute("DELETE FROM records")
+        assert Path(f"{path}-wal").exists()
+        assert build() == baseline
 
 
 @dataclass

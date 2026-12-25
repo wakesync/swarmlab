@@ -92,12 +92,19 @@ def _checked(text: str) -> str:
     return text
 
 
+def redact_note_paths(text: str) -> str:
+    return re.sub(
+        r"file://[^\s`]+|(?<![A-Za-z0-9._-])(?:~[A-Za-z0-9._-]*)?/[^\s`]+", "[path]", text
+    )
+
+
 def _clean(text: str) -> str:
     # Check both the original and the display form before any clipping.
     try:
         raw = unicodedata.normalize("NFKC", redact_secrets(text))
         visible = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in raw)
         single = neutralize_prompt_labels(" ".join(visible.split()))
+        single = redact_note_paths(redact_secrets(single)).replace("[REDACTED][path]", "[REDACTED]")
         return redact_secrets(single.translate(str.maketrans("`~<>", "'-()")))
     except ScrubError:
         return "[REDACTED]"
@@ -115,10 +122,10 @@ def _safe_line(prefix: str, detail: str = "", fallback: str = "[REDACTED]") -> s
 def _span(clean: str, limit: int | None = None) -> str:
     if limit and len(clean) > limit:
         end = limit - 3
-        tag = "[REDACTED]"
         start = clean.rfind("[", 0, end)
-        if start >= 0 and start + len(tag) > end and clean.startswith(tag, start):
-            end = start
+        for tag in ("[REDACTED]", "[path]"):
+            if start >= 0 and start + len(tag) > end and clean.startswith(tag, start):
+                end = start
         clean = clean[:end] + "..."
     span = "`" + (clean or "[empty]") + "`"
     return span if detect_credential(span) is None else "`[REDACTED]`"

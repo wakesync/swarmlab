@@ -54,6 +54,7 @@ import shlex
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -149,7 +150,7 @@ from swarmlab.harness.reference_bench import (
 )
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
-from swarmlab.harness.turn0_brief import extract_dead_ends
+from swarmlab.harness.turn0_brief import extract_dead_ends, redact_note_paths
 
 __all__ = [
     "BOARD_TOOL_NAME",
@@ -5509,10 +5510,12 @@ def _strip_format_chars(text: str) -> str:
 
 
 def _screen_note_text(text: str, limit: int) -> str:
-    # Normalize and redact credentials before replacing paths that may overlap them.
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
-    cleaned = sanitize_untrusted_hint(text, max(4000, len(text)))
-    cleaned = re.sub(r"file://\S+|(?<![A-Za-z0-9._-])(?:~[A-Za-z0-9._-]*)?/\S+", "[path]", cleaned)
+    def scrub(value: str) -> str:
+        return redact_note_paths(sanitize_untrusted_hint(value, sys.maxsize))
+
+    # Controls can delimit tokens or split one token. Screen both forms.
+    cleaned = scrub(re.sub(r"[\x85\x0b\x0c]", "\n", text))
+    cleaned = scrub(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", cleaned))
     cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", cleaned)
     return " ".join(cleaned.split())[:limit]
 
@@ -7007,6 +7010,13 @@ class LiveMicroVMAgent:
                 lines.append(format_host_telemetry_brief(hint.best_host_telemetry, label="Best"))
         if self._limits.profile_summary:
             lines.append("Profile: " + sanitize_untrusted_hint(self._limits.profile_summary, 600))
+        if self._turn0_journal is not None or self._turn0_ledger_db is not None:
+            history = extract_dead_ends(
+                journal=self._turn0_journal, ledger_db=self._turn0_ledger_db, top_n=5
+            )
+            if history.lines:
+                lines.append("## Dead Ends (do not repeat)")
+                lines.extend(f"- {_screen_note_text(line, 400)}" for line in history.lines)
         if self._source.repo_path:
             tree = _list_pinned_tree_files(
                 Path(self._source.repo_path),
@@ -7021,13 +7031,6 @@ class LiveMicroVMAgent:
                 if files:
                     lines.append("### Workspace")
                     lines.extend(f"- {item}" for item in files)
-        if self._turn0_journal is not None or self._turn0_ledger_db is not None:
-            history = extract_dead_ends(
-                journal=self._turn0_journal, ledger_db=self._turn0_ledger_db, top_n=5
-            )
-            if history.lines:
-                lines.append("## Dead Ends (do not repeat)")
-                lines.extend(f"- {_screen_note_text(line, 400)}" for line in history.lines)
         return self._scrub_turn0_brief("\n".join(lines), max_chars)
 
     def _shape_tool_feedback(
