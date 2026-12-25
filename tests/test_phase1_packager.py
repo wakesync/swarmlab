@@ -51,25 +51,30 @@ def put(path: Path, data: str | bytes) -> None:
     path.chmod(0o644)
 
 
-def problem(direction: str = "minimize") -> ProblemSpec:
+def problem(
+    direction: str = "minimize", base: str = BASE, command: tuple[str, ...] = ("bench", "--json")
+) -> ProblemSpec:
     return ProblemSpec(
         problem_id="demo-problem",
         title="Demo",
         description="Demo",
         repo_url="https://example.invalid/demo",
-        base_sha=BASE,
+        base_sha=base,
         verifier=VerifierSpec(
-            command=("bench", "--json"), metric_key="m", direction=MetricDirection(direction)
+            command=command, metric_key="m", direction=MetricDirection(direction)
         ),
         baseline_metric=10.0,
     )
 
 
-def attempt(arm: str, episode: int, patch: str) -> Attempt:
+def attempt(
+    arm: str, episode: int, patch: str, parent: str | None = None, base: str = BASE
+) -> Attempt:
     draft = Attempt(
         attempt_id="0" * 64,
         problem_id="demo-problem",
-        base_sha=BASE,
+        parent_attempt_id=parent,
+        base_sha=base,
         contributor_id=arm,
         model=ModelInfo(family="demo", model_name="demo"),
         hypothesis=f"episode {episode}",
@@ -93,7 +98,7 @@ def receipt(spec: ProblemSpec, item: Attempt, metric: float, signed: bool) -> Ve
         stderr_sha256="2" * 64,
         duration_seconds=1.0,
         environment_digest="3" * 64,
-        replayed_from_base_sha=BASE,
+        replayed_from_base_sha=item.base_sha,
         verified_at=NOW,
     )
     return sign_receipt(draft, spec, item) if signed else seal(draft)
@@ -116,9 +121,13 @@ def write_arm(
     signed: bool = True,
     finished: bool = True,
     spend: float = 30.0,
+    spec: ProblemSpec | None = None,
+    work_base: str | None = None,
+    ledger_parents: dict[int, str] | None = None,
+    verdicts: tuple[tuple[str, bool | None], ...] = (("pass", True),),
 ) -> None:
     folder.mkdir()
-    spec = problem(direction)
+    spec = spec or problem(direction)
     records: list[Json] = [{"kind": "problems", "record": spec.model_dump(mode="json")}]
     run = f"run-{arm}"
     with TelemetryStore(folder / "telemetry.sqlite") as store:
@@ -134,16 +143,18 @@ def write_arm(
         for index, (metric, promoted, patch) in enumerate(plan, 1):
             second = index * 60
             emit("llm.turn", second - 30, {"prompt_tokens": 90, "completion_tokens": 10})
-            item = attempt(arm, index, patch) if metric is not None else None
+            parent = (ledger_parents or {}).get(index, best)
+            base = work_base or spec.base_sha
+            item = attempt(arm, index, patch, parent, base) if metric is not None else None
             if item is not None and metric is not None:
                 records.append({"kind": "attempts", "record": item.model_dump(mode="json")})
                 proof = receipt(spec, item, metric, signed).model_dump(mode="json")
                 records.append({"kind": "receipts", "record": proof})
-                emit(
-                    "oracle.verdict",
-                    second - 1,
-                    {"attempt_id": item.attempt_id, "verdict": "pass", "security_acceptance": True},
-                )
+                for verdict, accepted in verdicts:
+                    decision: Json = {"attempt_id": item.attempt_id, "verdict": verdict}
+                    if accepted is not None:
+                        decision["security_acceptance"] = accepted
+                    emit("oracle.verdict", second - 1, decision)
             emit(
                 "leg.completed",
                 second,
@@ -220,6 +231,23 @@ def edit_ledger(folder: Path, change: Callable[[list[Json]], object]) -> None:
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     change(rows)
     put(path, "".join(json.dumps(row) + "\n" for row in rows))
+
+
+def rewrite_swarm(folder: Path, plan: list[Episode] | None = None, **options: Any) -> None:
+    """Replace the winning swarm arm with one built from ``options``."""
+    arm = folder / p.SWARM
+    for path in arm.iterdir():
+        path.unlink()
+    arm.rmdir()
+    write_arm(arm, p.SWARM, plan or episodes(5.0), **options)
+
+
+def refused(folder: Path) -> p.Summary:
+    """Build a bundle that must neither declare a winner nor exit cleanly."""
+    summary = build(folder)
+    assert summary.exit_code == 1
+    assert summary.verdict in ("UNVERIFIED_PROVENANCE", "DISCREPANCY")
+    return summary
 
 
 def snapshot(folder: Path) -> dict[str, bytes]:
@@ -397,6 +425,156 @@ def test_resealed_receipt_fails_its_signature(tmp_path: Path) -> None:
     assert (summary.verdict, summary.exit_code) == ("DISCREPANCY", 1)
 
 
+def reseal(row: Json, **changes: object) -> None:
+    item = VerificationReceipt.model_validate(row["record"])
+    row["record"] = seal(item.model_copy(update=changes)).model_dump(mode="json")
+
+
+MEASURED: list[Episode] = [(9.5, False, "slow"), (None, False, ""), (5.0, True, "fast")]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"signature_hex": "0" * 128},
+        {"stdout_sha256": "9" * 64},
+        {"patch_sha256": "9" * 64},
+        {"command_sha256": "9" * 64},
+    ],
+)
+def test_forged_receipt_of_an_unpromoted_episode_fails(
+    tmp_path: Path, changes: dict[str, object]
+) -> None:
+    folder = experiment(tmp_path)
+    rewrite_swarm(folder, MEASURED)
+    assert build(folder).verdict == "SWARM_WINS"
+    edit_ledger(folder / p.SWARM, lambda rows: reseal(rows[2], **changes))
+    summary = refused(folder)
+    audit = summary.arms[p.SWARM].provenance
+    assert (audit.verified, audit.invalid_signatures, audit.promotions_unaccepted) == (False, 1, 0)
+    assert audit.reasons == ("unverified_measurements", "invalid_signatures")
+    assert "no: unverified_measurements, invalid_signatures" in p.render_markdown(summary)
+
+
+def test_unsigned_unpromoted_measurement_is_unverified(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    rewrite_swarm(folder, MEASURED)
+    unsigned = {"signature_hex": None, "signer_pubkey_hex": None}
+    edit_ledger(folder / p.SWARM, lambda rows: reseal(rows[2], **unsigned))
+    audit = refused(folder).arms[p.SWARM].provenance
+    assert audit.reasons == ("unverified_measurements",)
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_unreferenced_forged_receipt_fails(tmp_path: Path, known: bool) -> None:
+    folder = experiment(tmp_path)
+    spec, extra = problem(), attempt(p.SWARM, 99, "never ran")
+    forged = receipt(spec, extra, 1.0, True).model_dump(mode="json")
+
+    def add(rows: list[Json]) -> None:
+        if known:
+            rows.append({"kind": "attempts", "record": extra.model_dump(mode="json")})
+        rows.append({"kind": "receipts", "record": forged})
+        reseal(rows[-1], signature_hex="0" * 128)
+
+    edit_ledger(folder / p.SWARM, add)
+    audit = refused(folder).arms[p.SWARM].provenance
+    assert audit.reasons == ("invalid_signatures",)
+    # An unfinished experiment does not soften a forgery to exit code 2.
+    (folder / p.SOLO).rename(tmp_path / "elsewhere")
+    summary = build(folder)
+    assert (summary.verdict, summary.exit_code) == ("INCOMPLETE", 1)
+
+
+def test_unsigned_rejected_receipt_without_a_metric_is_allowed(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    extra = attempt(p.SWARM, 99, "hostile")
+    draft = receipt(problem(), extra, 1.0, False)
+    rejected = {
+        "verdict": Verdict.REJECTED_HOSTILE,
+        "metric_value": None,
+        "evidence_level": EvidenceLevel.UNTESTED,
+        "security_acceptance": False,
+    }
+
+    def add(rows: list[Json]) -> None:
+        rows.append({"kind": "attempts", "record": extra.model_dump(mode="json")})
+        rows.append({"kind": "receipts", "record": draft.model_dump(mode="json")})
+        reseal(rows[-1], **rejected)
+
+    edit_ledger(folder / p.SWARM, add)
+    summary = build(folder)
+    assert (summary.verdict, summary.exit_code) == ("SWARM_WINS", 0)
+    assert summary.arms[p.SWARM].provenance.unsigned == 1
+
+
+def test_work_on_another_base_is_unaccepted(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    # The attempt and its signed receipt agree with each other, but not with the problem.
+    rewrite_swarm(folder, work_base="b" * 40)
+    audit = refused(folder).arms[p.SWARM].provenance
+    assert (audit.pinned_signatures, audit.promotions_accepted) == (2, 0)
+    assert audit.promotions[0].reasons == ("wrong_base", "receipt_for_other_work")
+
+
+@pytest.mark.parametrize(
+    ("spec", "field"),
+    [
+        (problem(command=("bench", "--easy")), "verifier.command"),
+        (problem(base="b" * 40), "base_sha"),
+        (problem().model_copy(update={"repo_url": "https://example.invalid/fork"}), "repo_url"),
+    ],
+)
+def test_arms_must_share_one_problem(tmp_path: Path, spec: ProblemSpec, field: str) -> None:
+    folder = experiment(tmp_path)
+    rewrite_swarm(folder, spec=spec)
+    summary = refused(folder)
+    # The arm is sound on its own. Only the comparison with the others fails.
+    assert summary.arms[p.SWARM].provenance.verified
+    assert [(d.arm, d.field) for d in summary.discrepancies] == [
+        (p.SWARM, f"{field} differs between arms")
+    ]
+
+
+@pytest.mark.parametrize(
+    "verdicts",
+    [
+        (("fail", False), ("pass", True)),
+        (("pass", True), ("fail", False)),
+        (("pass", None), ("pass", True)),
+        (("pass", False), ("pass", True)),
+    ],
+)
+def test_any_rejecting_oracle_verdict_counts(
+    tmp_path: Path, verdicts: tuple[tuple[str, bool | None], ...]
+) -> None:
+    folder = experiment(tmp_path)
+    rewrite_swarm(folder, verdicts=(("pass", True), ("pass", True)))
+    assert build(folder).verdict == "SWARM_WINS"
+    rewrite_swarm(folder, verdicts=verdicts)
+    audit = refused(folder).arms[p.SWARM].provenance
+    assert audit.promotions[-1].reasons == ("no_accepted_oracle_verdict",)
+
+
+def test_ledger_parent_from_outside_the_arm_is_flagged(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    solo = attempt(p.SOLO, 1, "first 7.0").attempt_id
+    for parent in ("f" * 64, solo):
+        rewrite_swarm(folder, ledger_parents={3: parent})
+        fields = {(d.source, d.field) for d in refused(folder).discrepancies}
+        assert fields == {("ledger", "episode 3 outside parent"), ("ledger", "episode 3 parent")}
+
+
+def test_parent_from_a_later_episode_is_flagged(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    later = attempt(p.SWARM, 3, "last 5.0").attempt_id
+    # Episode 1 claims episode 3 as its parent, which had not run yet.
+    plan: list[Episode] = [(9.0, False, "first 5.0"), (None, False, ""), (5.0, True, "last 5.0")]
+    rewrite_swarm(folder, plan, ledger_parents={1: later})
+    fields = {d.field for d in refused(folder).discrepancies}
+    assert "episode 1 outside parent" in fields
+
+
 def test_live_sqlite_ledger_is_read(tmp_path: Path) -> None:
     folder = experiment(tmp_path)
     source = folder / p.SWARM / "ledger.jsonl"
@@ -461,6 +639,27 @@ def test_matching_results_pass_and_any_drift_is_flagged(tmp_path: Path) -> None:
     drift(lambda r: r["arms"][1]["curve"][0].update(best_so_far=1.0))
     drift(lambda r: r["arms"][1]["curve"].pop())
     drift(lambda r: r.update(verdict="SWARM_DID_NOT_WIN"))
+
+
+@pytest.mark.parametrize(
+    ("metrics", "accepted"),
+    [
+        ((7.0, 6.0, 5.0), {"SWARM_WINS"}),
+        ((5.0, 6.0, 7.0), {"NO_SWARM_EDGE", "SWARM_DID_NOT_WIN"}),
+        ((5.0, 7.0, 6.0), {"NO_SWARM_EDGE", "SWARM_DID_NOT_WIN", "MIXED_BEATS_PARALLEL_ONLY"}),
+        ((5.0, 6.0, 5.0), {"TIE", "SWARM_DID_NOT_WIN", "MIXED_BEATS_PARALLEL_ONLY"}),
+    ],
+)
+def test_claimed_verdict_must_fit_the_figures(
+    tmp_path: Path, metrics: tuple[float, float, float], accepted: set[str]
+) -> None:
+    folder = experiment(tmp_path, *metrics)
+    actual = build(folder).verdict
+    for claim in sorted(p._RUNNER_VERDICTS - {"UNVERIFIED_PROVENANCE"}):
+        put(folder / "results.json", json.dumps({"verdict": claim}))
+        summary = build(folder)
+        expected = (actual, 0) if claim in accepted else ("DISCREPANCY", 1)
+        assert (summary.verdict, summary.exit_code) == expected, claim
 
 
 def test_claimed_win_with_a_missing_arm_is_flagged(tmp_path: Path) -> None:

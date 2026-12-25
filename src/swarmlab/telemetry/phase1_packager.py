@@ -813,8 +813,10 @@ def _signature(receipt: VerificationReceipt, ledger: Ledger, pubkeys: tuple[str,
         return "unsigned"
     attempt = ledger.attempts.get(receipt.attempt_id)
     problem = ledger.problems.get(receipt.problem_id)
-    patch = sha256_text(attempt.patch_diff) if attempt else None
-    command = sha256_text(shlex.join(problem.verifier.command)) if problem else None
+    if attempt is None or problem is None:
+        return "invalid"  # The signed patch and command have nothing to be checked against.
+    patch = sha256_text(attempt.patch_diff)
+    command = sha256_text(shlex.join(problem.verifier.command))
 
     def valid(keys: tuple[str, ...] | None) -> bool:
         return verify_receipt_signature(
@@ -839,25 +841,31 @@ def _provenance(
         by_attempt[receipt.attempt_id].append(receipt)
         if receipt.request_nonce is not None:
             audit.claim(name, "witness replay", receipt.request_nonce)
-    verdicts = {
-        str(event.payload.get("attempt_id")): cast(Object, event.payload)
-        for event in events.of(EventKind.ORACLE_VERDICT)
-    }
+    verdicts: dict[str, list[Object]] = defaultdict(list)
+    for event in events.of(EventKind.ORACLE_VERDICT):
+        verdicts[str(event.payload.get("attempt_id"))].append(cast(Object, event.payload))
+    problem = book.problems.get(audit.config.problem_id)
 
     def problems(leg: _Leg) -> list[str]:
         """Explain why the evidence for one passing attempt is not acceptable."""
         found: list[str] = []
         attempt = book.attempts.get(leg.attempt_id or "")
         receipts = by_attempt.get(leg.attempt_id or "", [])
-        verdict = verdicts.get(leg.attempt_id or "", {})
-        if verdict.get("verdict") != "pass" or verdict.get("security_acceptance") is not True:
+        decisions = verdicts.get(leg.attempt_id or "", [])
+        # One rejection outweighs any number of passes, whatever their order.
+        if not decisions or any(
+            d.get("verdict") != "pass" or d.get("security_acceptance") is not True
+            for d in decisions
+        ):
             found.append("no_accepted_oracle_verdict")
-        if audit.config.problem_id not in book.problems:
+        if problem is None:
             found.append("missing_problem")
         if attempt is None:
             found.append("missing_attempt")
         elif attempt.problem_id != audit.config.problem_id:
             found.append("wrong_problem")
+        elif problem is not None and attempt.base_sha != problem.base_sha:
+            found.append("wrong_base")
         if not receipts:
             return [*found, "missing_receipt"]
         if len(receipts) < leg.replicates:
@@ -871,7 +879,7 @@ def _provenance(
             found.append("receipt_not_accepted")
         if any(
             r.problem_id != audit.config.problem_id
-            or (attempt is not None and r.replayed_from_base_sha != attempt.base_sha)
+            or (problem is not None and r.replayed_from_base_sha != problem.base_sha)
             for r in receipts
         ):
             found.append("receipt_for_other_work")
@@ -883,9 +891,12 @@ def _provenance(
         return found
 
     promotions: list[Promotion] = []
-    supported = False
+    supported, unverified = False, False
     for episode, leg in enumerate(legs, 1):
-        if leg.metric is None or leg.attempt_id is None:
+        if leg.metric is None:
+            continue
+        if leg.attempt_id is None:
+            unverified = True
             continue
         receipts = by_attempt.get(leg.attempt_id, [])
         values = [r.metric_value for r in receipts if r.metric_value is not None]
@@ -902,6 +913,8 @@ def _provenance(
             promotions.append(
                 Promotion(episode, leg.attempt_id, leg.metric, ids, not reasons, tuple(reasons))
             )
+        elif reasons:
+            unverified = True  # The curve publishes this number too.
     counts = Counter(signatures.values())
     accepted = sum(p.accepted for p in promotions)
     problems_found: list[str] = []
@@ -909,6 +922,10 @@ def _provenance(
         problems_found.append("no_verified_metric")
     if accepted != len(promotions):
         problems_found.append("unaccepted_promotions")
+    if unverified:
+        problems_found.append("unverified_measurements")
+    if counts["invalid"]:
+        problems_found.append("invalid_signatures")
     if events.runtime != SourceRuntime.SWARMLAB_FIRECRACKER.value:
         problems_found.append("runtime_not_firecracker")
     return Provenance(
@@ -970,6 +987,48 @@ def _check_design(name: str, events: Events, audit: _Audit) -> bool:
         if None not in (cap, config.max_budget_usd) and cap != config.max_budget_usd:
             audit.differ("config.json", name, "max_budget_usd", config.max_budget_usd, cap)
     return finished
+
+
+def _check_lineage(name: str, legs: Sequence[_Leg], ledger: Ledger | None, audit: _Audit) -> None:
+    """A parent from elsewhere means the arm did not start from the shared baseline."""
+    own = {leg.attempt_id for leg in legs}
+    earlier: set[str] = set()
+    for episode, leg in enumerate(legs, 1):
+        # An episode with no attempt names only its seed. It can fail before the seed's
+        # own episode is logged, so for it any attempt of this arm will do.
+        allowed = own if leg.attempt_id is None else earlier
+        if leg.parent_id is not None and leg.parent_id not in allowed:
+            audit.differ("telemetry.sqlite", name, f"episode {episode} outside parent", None, None)
+        attempt = ledger.attempts.get(leg.attempt_id or "") if ledger else None
+        if attempt is not None:
+            parent = attempt.parent_attempt_id
+            if parent is not None and parent not in earlier:
+                audit.differ("ledger", name, f"episode {episode} outside parent", None, None)
+            if parent != leg.parent_id:
+                audit.differ("ledger", name, f"episode {episode} parent", None, None)
+        if leg.attempt_id is not None:
+            earlier.add(leg.attempt_id)
+
+
+def _check_problems(ledgers: dict[str, Ledger], audit: _Audit) -> None:
+    """Every arm must have worked on the same code with the same verifier."""
+    first: Object | None = None
+    for name, ledger in ledgers.items():
+        problem = ledger.problems.get(audit.config.problem_id)
+        if problem is None:
+            continue
+        identity: Object = {
+            "repo_url": problem.repo_url,
+            "base_sha": problem.base_sha,
+            "verifier.command": problem.verifier.command,
+            "verifier.metric_key": problem.verifier.metric_key,
+            "verifier.direction": problem.verifier.direction,
+        }
+        first = first or identity
+        for key, value in identity.items():
+            if value != first[key]:
+                # The values can hold paths, so only the field is named.
+                audit.differ("ledger", name, f"{key} differs between arms", None, None)
 
 
 def _compute_arm(
@@ -1051,11 +1110,8 @@ def _compute_arm(
             if not reasons:
                 audit.differ("telemetry.sqlite", name, "frontier best", value, best)
             break
-    own = {leg.attempt_id for leg in legs}
-    for episode, leg in enumerate(legs, 1):
-        # A parent from elsewhere means the arm did not start from the shared baseline.
-        if not reasons and leg.parent_id is not None and leg.parent_id not in own:
-            audit.differ("telemetry.sqlite", name, f"episode {episode} outside parent", None, None)
+    if not reasons:
+        _check_lineage(name, legs, ledger, audit)
     problem = ledger.problems.get(config.problem_id) if ledger else None
     if problem and problem.baseline_metric not in (None, config.baseline):
         audit.differ("ledger", name, "baseline", problem.baseline_metric, config.baseline)
@@ -1205,7 +1261,8 @@ class Summary:
 
     @property
     def exit_code(self) -> int:
-        if self.discrepancies or self.verdict == "UNVERIFIED_PROVENANCE":
+        forged = any(arm.provenance.invalid_signatures for arm in self.arms.values())
+        if self.discrepancies or forged or self.verdict == "UNVERIFIED_PROVENANCE":
             return EXIT_REFUSED
         return EXIT_INCOMPLETE if self.verdict == "INCOMPLETE" else EXIT_OK
 
@@ -1284,10 +1341,12 @@ def _check_verdict(claimed: object, final: Comparison | None, audit: _Audit) -> 
     actual = "INCOMPLETE" if final is None else final.outcome
     if label in (actual, "UNVERIFIED_PROVENANCE"):
         return
-    if final is not None and label != "INCOMPLETE":
-        # The runner ignores the noise floor and calls every other result a loss.
-        strict = min(final.advantage_over_solo, final.advantage_over_parallel) > 0
-        if label != "other" and strict == (label == "SWARM_WINS"):
+    if final is not None:
+        # Two older labels have no counterpart here. Each still has to fit the figures.
+        solo, parallel = final.advantage_over_solo, final.advantage_over_parallel
+        if label == "SWARM_DID_NOT_WIN" and min(solo, parallel) <= 0:
+            return
+        if label == "MIXED_BEATS_PARALLEL_ONLY" and parallel > 0 >= solo:
             return
     audit.differ("results.json", None, "verdict", label, actual)
 
@@ -1356,6 +1415,8 @@ def build_summary(
     direction = _direction(config, loaded.values())
     minimize = direction == MetricDirection.MINIMIZE.value
     audit = _Audit(config, minimize, tuple(witness_pubkeys))
+    ledgers = {n: loaded[n].ledger for n in ARMS if n in loaded}
+    _check_problems({n: book for n, book in ledgers.items() if book is not None}, audit)
     arms: dict[str, Arm] = {}
     for name in ARMS:
         item = loaded.get(name)
