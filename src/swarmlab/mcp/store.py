@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import json
 import os
 import sqlite3
 from collections.abc import Callable, Generator, Mapping
@@ -148,9 +149,12 @@ def _cas(conn: sqlite3.Connection, lease_id: str, old: str, new: str) -> bool:
 class McpStore:
     """One short-lived connection per operation, so it is safe to share across threads."""
 
-    def __init__(self, path: Path, receipt_public_key_hex: str) -> None:
+    def __init__(
+        self, path: Path, receipt_public_key_hex: str, *, running_lease_ttl_s: int = 120
+    ) -> None:
         self.path = path
         self.receipt_public_key_hex = receipt_public_key_hex
+        self._running_lease_ttl_s = running_lease_ttl_s
         with contextlib.closing(sqlite3.connect(path, timeout=5.0)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
         with self._tx(guarded=False) as conn:
@@ -441,23 +445,91 @@ class McpStore:
     ) -> bool:
         return self.claim_submission(sub, worker, now, ttl, max_running=max_running) == "started"
 
-    def heartbeat(self, lease: str, worker: str, now: float) -> bool:
+    def _heartbeat_ttl(
+        self,
+        conn: sqlite3.Connection,
+        bounty_id: str,
+        *,
+        running_lease_ttl_s: int | None = None,
+        bounties: Mapping[str, BountySpec] | None = None,
+    ) -> int:
+        ttl_limit = (
+            self._running_lease_ttl_s if running_lease_ttl_s is None else running_lease_ttl_s
+        )
+        if bounties is not None:
+            spec = bounties.get(bounty_id)
+            return min(spec.verification_seconds, ttl_limit) if spec is not None else ttl_limit
+        row = conn.execute(
+            "SELECT spec_json FROM bounties WHERE bounty_id = ?",
+            (bounty_id,),
+        ).fetchone()
+        if row is None:
+            return ttl_limit
+        spec_data = json.loads(str(row["spec_json"]))
+        verification_seconds = spec_data.get("verification_seconds")
+        if isinstance(verification_seconds, int) and not isinstance(verification_seconds, bool):
+            return min(verification_seconds, ttl_limit)
+        return ttl_limit
+
+    def heartbeat(
+        self,
+        lease: str,
+        worker: str,
+        now: float,
+        *,
+        running_lease_ttl_s: int | None = None,
+        bounties: Mapping[str, BountySpec] | None = None,
+    ) -> bool:
         with self._tx() as conn:
+            row = conn.execute(
+                "SELECT bounty_id FROM leases WHERE lease_id = ?",
+                (lease,),
+            ).fetchone()
+            if row is None:
+                return False
+            heartbeat_ttl = self._heartbeat_ttl(
+                conn,
+                str(row["bounty_id"]),
+                running_lease_ttl_s=running_lease_ttl_s,
+                bounties=bounties,
+            )
             cur = conn.execute(
                 "UPDATE leases SET heartbeat_at=? WHERE lease_id=? AND state='running'"
-                " AND worker_id=? AND expires_at>?",
-                (now, lease, worker, now),
+                " AND worker_id=? AND expires_at>? AND heartbeat_at IS NOT NULL"
+                " AND (? - heartbeat_at) < ?",
+                (now, lease, worker, now, now, heartbeat_ttl),
             )
             return cur.rowcount == 1
 
-    def heartbeat_submission(self, submission_id: str, worker_id: str, now: float) -> bool:
+    def heartbeat_submission(
+        self,
+        submission_id: str,
+        worker_id: str,
+        now: float,
+        *,
+        running_lease_ttl_s: int | None = None,
+        bounties: Mapping[str, BountySpec] | None = None,
+    ) -> bool:
         """Refresh liveness for an actively running submission owned by ``worker_id``."""
         with self._tx() as conn:
+            row = conn.execute(
+                "SELECT l.lease_id, l.bounty_id FROM submissions s"
+                " JOIN leases l USING (lease_id) WHERE s.submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            heartbeat_ttl = self._heartbeat_ttl(
+                conn,
+                str(row["bounty_id"]),
+                running_lease_ttl_s=running_lease_ttl_s,
+                bounties=bounties,
+            )
             cur = conn.execute(
-                "UPDATE leases SET heartbeat_at=? WHERE lease_id = ("
-                " SELECT lease_id FROM submissions WHERE submission_id = ?"
-                ") AND state='running' AND worker_id=? AND expires_at>?",
-                (now, submission_id, worker_id, now),
+                "UPDATE leases SET heartbeat_at=? WHERE lease_id=? AND state='running'"
+                " AND worker_id=? AND expires_at>? AND heartbeat_at IS NOT NULL"
+                " AND (? - heartbeat_at) < ?",
+                (now, str(row["lease_id"]), worker_id, now, now, heartbeat_ttl),
             )
             return cur.rowcount == 1
 
@@ -496,7 +568,7 @@ class McpStore:
         evidence: str | None,
         now: float,
         *,
-        running_lease_ttl_s: int = 120,
+        running_lease_ttl_s: int | None = None,
         allow_deadline_timeout: bool = False,
     ) -> Submission:
         """Score against the frontier and store the receipt, in one transaction.
@@ -505,6 +577,9 @@ class McpStore:
         another process finished first, or the worker's running lease expired, its result
         is rejected and the current row is returned unchanged.
         """
+        ttl_limit = (
+            self._running_lease_ttl_s if running_lease_ttl_s is None else running_lease_ttl_s
+        )
         with self._tx() as conn:
             self._expire(conn, now)
             row = conn.execute(
@@ -513,7 +588,7 @@ class McpStore:
                 " WHERE l.lease_id = ?",
                 (submission.lease_id,),
             ).fetchone()
-            heartbeat_ttl = min(spec.verification_seconds, running_lease_ttl_s)
+            heartbeat_ttl = min(spec.verification_seconds, ttl_limit)
             lease_valid = old_state != "running" or (
                 row["worker_id"] == submission.worker_id
                 and row["heartbeat_at"] is not None
@@ -635,9 +710,12 @@ class McpStore:
         *,
         active_worker_ids: set[str],
         bounties: Mapping[str, BountySpec],
-        running_lease_ttl_s: int = 120,
+        running_lease_ttl_s: int | None = None,
     ) -> list[Submission]:
         """Fence orphaned or lease-expired workers and charge each crash exactly once."""
+        ttl_limit = (
+            self._running_lease_ttl_s if running_lease_ttl_s is None else running_lease_ttl_s
+        )
         reclaimed: list[Submission] = []
         with self._tx() as conn:
             rows = conn.execute(
@@ -646,9 +724,7 @@ class McpStore:
             for lease, token, deadline, beat, bounty_id in rows:
                 spec = bounties.get(bounty_id)
                 heartbeat_ttl = (
-                    min(spec.verification_seconds, running_lease_ttl_s)
-                    if spec is not None
-                    else running_lease_ttl_s
+                    min(spec.verification_seconds, ttl_limit) if spec is not None else ttl_limit
                 )
                 fresh = beat is not None and now - float(beat) < heartbeat_ttl
                 if float(deadline) > now and fresh:

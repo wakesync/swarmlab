@@ -108,13 +108,17 @@ class BountyService:
         clock: Callable[[], float] = time.time,
     ) -> None:
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._limits = limits or Limits()
         self._key = load_or_create_key(state_dir)
-        self.store = McpStore(state_dir / DATABASE_FILE, self._key.public_key_hex)
+        self.store = McpStore(
+            state_dir / DATABASE_FILE,
+            self._key.public_key_hex,
+            running_lease_ttl_s=self._limits.running_lease_ttl_s,
+        )
         self._bounties = {b.bounty_id: b for b in bounties}
         for bounty in bounties:
             self.store.add_bounty(bounty)
         self._witness = witness
-        self._limits = limits or Limits()
         self._deposits = deposits or NoDeposit()
         # A key this server can sign with must never vouch for attested evals.
         self._runner_keys = frozenset(attested_runner_keys) - {self._key.public_key_hex}
@@ -122,7 +126,10 @@ class BountyService:
         self.principal = principal
         self._clock = clock
         self._scheduled: set[str] = set()
-        self._deferred: set[str] = set()
+        # Synchronous submit_patch(background=False) failures at a given attempt count
+        # stay caller-retried on this instance until recover(), background submit, or a
+        # peer/reclaim advances the row.
+        self._sync_failed: dict[str, int] = {}
         self._closed = False
         self._schedule_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self._limits.workers)
@@ -141,6 +148,7 @@ class BountyService:
         with self._schedule_lock:
             if self._closed or submission.submission_id in self._scheduled:
                 return
+            self._sync_failed.pop(submission.submission_id, None)
             self._pool.submit(self._process, submission)
             self._scheduled.add(submission.submission_id)
 
@@ -150,7 +158,13 @@ class BountyService:
                 return
         if self.store.running_count() >= self._limits.workers:
             return
-        for sub in self.store.queued():
+        queued = self.store.queued()
+        queued_attempts = {sub.submission_id: sub.witness_attempts for sub in queued}
+        with self._schedule_lock:
+            for sid, failed_attempts in list(self._sync_failed.items()):
+                if queued_attempts.get(sid) != failed_attempts:
+                    self._sync_failed.pop(sid, None)
+        for sub in queued:
             if sub.bounty_id not in self._bounties:
                 continue
             with self._workers_lock:
@@ -160,9 +174,13 @@ class BountyService:
                 self._finalize(sub, "queued", Verdict.ERROR, None, "Witness crash limit reached")
                 continue
             with self._schedule_lock:
-                eligible = sub.witness_attempts == 0 or sub.submission_id in self._deferred
-            if eligible:
-                self._schedule(sub)
+                if (
+                    self._closed
+                    or sub.submission_id in self._scheduled
+                    or self._sync_failed.get(sub.submission_id) == sub.witness_attempts
+                ):
+                    continue
+            self._schedule(sub)
 
     def expire(self, *, dispatch: bool = True) -> None:
         now = self._clock()
@@ -189,8 +207,11 @@ class BountyService:
         """Finish submissions that were queued when an earlier process stopped."""
         self.expire(dispatch=False)
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
+        with self._schedule_lock:
+            for submission in pending:
+                self._sync_failed.pop(submission.submission_id, None)
         for submission in pending:
-            self._run_witness(submission)
+            self._run_witness_once(submission)
         self._settle()
         return len(pending)
 
@@ -335,7 +356,16 @@ class BountyService:
                 )
                 submission = self._reload(submission)
             if submission.state == "queued":
-                submission = self._run_witness(submission)
+                submission, busy = self._run_witness_once(submission)
+                with self._schedule_lock:
+                    if (
+                        not busy
+                        and submission.state == "queued"
+                        and submission.witness_attempts > 0
+                    ):
+                        self._sync_failed[submission.submission_id] = submission.witness_attempts
+                    else:
+                        self._sync_failed.pop(submission.submission_id, None)
             return self._status(submission)
         finally:
             with self._workers_lock:
@@ -426,8 +456,6 @@ class BountyService:
                 )
             submission, busy = self._run_witness_once(submission)
             if busy:
-                with self._schedule_lock:
-                    self._deferred.add(submission.submission_id)
                 return False
             if submission.state != "queued":
                 return True
@@ -472,7 +500,7 @@ class BountyService:
                         return self._reload(submission), True
                     self._slot_cond.wait(timeout=0.05)
             with self._schedule_lock:
-                self._deferred.discard(submission.submission_id)
+                self._sync_failed.pop(submission.submission_id, None)
             return self._run_registered(submission, spec, worker, ttl), False
         finally:
             with self._workers_lock:

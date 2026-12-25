@@ -1854,3 +1854,203 @@ def test_r2_p2_1_heartbeat_failure_fences_local_worker(
     finally:
         release.set()
         svc.close()
+
+
+# --- R3 review closures (Trigger A, Trigger B, stale heartbeat renewal) --------
+
+
+def test_r3_p1_recover_busy_and_requeued_nonzero_attempt_drains(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """R3 Trigger A: nonzero-attempt rows hitting busy or transient failure in recover() drain cleanly."""
+    limits = Limits(workers=1, max_witness_attempts=3, retry_delay_ms=1)
+    seed = make_service(tmp_path / "busy", clock, offline, limits)
+    try:
+        # Both rows fail once synchronously -> queued with witness_attempts == 1.
+        submit(seed, ruler_patch(RULER_70), "alice")
+        submit(seed, ruler_patch(RULER_55), "bob")
+        queued = {s.contributor_id: s for s in seed.store.queued()}
+        alice, bob = queued["alice"], queued["bob"]
+        assert alice.witness_attempts == 1 and bob.witness_attempts == 1
+
+        # External worker occupies the single global slot while svc.recover() runs.
+        assert seed.store.start(alice, "remote-1", clock(), 1800)
+        alice_running = seed.store.find(submission_id=alice.submission_id)
+        assert alice_running is not None
+
+        svc = make_service(tmp_path / "busy", clock, sample_witness(), limits)
+        try:
+            svc.recover()
+            bob_after_recover = svc.store.find(submission_id=bob.submission_id)
+            assert bob_after_recover is not None
+            assert bob_after_recover.state == "queued"
+            assert bob_after_recover.witness_attempts == 1
+
+            # External worker finishes Alice, freeing the slot; get_receipt() drains Bob.
+            seed._finalize(alice_running, "running", Verdict.FAIL, None, "done")
+            assert svc.store.running_count() == 0
+            svc.get_receipt(GetReceiptArgs(submission_id=bob.submission_id))
+        finally:
+            svc.close()
+
+        bob_final = svc.get_receipt(GetReceiptArgs(submission_id=bob.submission_id))
+        assert bob_final["status"] == "verified"
+        assert svc.store.current_best()[GOLOMB.bounty_id] == 55.0
+    finally:
+        seed.close()
+
+    # Sub-case: recover() fails once and requeues (witness_attempts == 2); next get_receipt() drains.
+    seed2 = make_service(tmp_path / "retry", clock, offline, limits)
+    try:
+        submit(seed2, ruler_patch(RULER_55), "alice")
+        sub = seed2.store.queued()[0]
+        assert sub.witness_attempts == 1
+
+        calls = 0
+
+        def fail_once_then_pass(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient witness hiccup")
+            return sample_witness()(problem, attempt)
+
+        svc2 = make_service(tmp_path / "retry", clock, fail_once_then_pass, limits)
+        try:
+            svc2.recover()
+            mid = svc2.store.find(submission_id=sub.submission_id)
+            assert mid is not None and mid.state == "queued" and mid.witness_attempts == 2
+            svc2.get_receipt(GetReceiptArgs(submission_id=sub.submission_id))
+        finally:
+            svc2.close()
+
+        done = svc2.get_receipt(GetReceiptArgs(submission_id=sub.submission_id))
+        assert done["status"] == "verified"
+        assert calls == 2
+    finally:
+        seed2.close()
+
+
+def test_r3_p1_non_offering_peer_reclaim_drains_on_offering_peer(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """R3 Trigger B: non-offering peer reclaims dead worker; offering peer drains via get_receipt()."""
+    limits = Limits(workers=1, max_witness_attempts=3, retry_delay_ms=1, running_lease_ttl_s=120)
+    seed = make_service(tmp_path, clock, offline, limits)
+    offering = make_service(tmp_path, clock, sample_witness(), limits)
+    other = BountyService(
+        tmp_path / "state", [SIDON], offline, principal=None, limits=limits, clock=clock
+    )
+    try:
+        submit(seed, ruler_patch(RULER_55), "bob")
+        bob = seed.store.queued()[0]
+        assert bob.witness_attempts == 1
+        assert seed.store.start(bob, "remote-dead", clock(), 1800)
+
+        # Non-offering peer reclaims the stale running row, bumps witness_attempts -> 2, and skips it.
+        clock.now += 121
+        other.expire()
+        reclaimed = offering.store.find(submission_id=bob.submission_id)
+        assert reclaimed is not None
+        assert reclaimed.state == "queued"
+        assert reclaimed.worker_id is None
+        assert reclaimed.witness_attempts == 2
+
+        # Offering peer drains the reclaimed nonzero-attempt row via get_receipt()/expire().
+        offering.get_receipt(GetReceiptArgs(submission_id=bob.submission_id))
+    finally:
+        offering.close()
+        other.close()
+        seed.close()
+
+    final = offering.get_receipt(GetReceiptArgs(submission_id=bob.submission_id))
+    assert final["status"] == "verified"
+    assert offering.store.current_best()[GOLOMB.bounty_id] == 55.0
+
+
+def test_r3_p2_stale_heartbeat_renewal_rejected_before_reclaim(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """R3 P2: renewing heartbeat at/after heartbeat TTL fails before reclaim() and blocks finalize()."""
+    limits = Limits(workers=1, running_lease_ttl_s=60)
+    svc = make_service(tmp_path / "ttl", clock, offline, limits)
+    try:
+        submit(svc, ruler_patch(RULER_55), "alice")
+        sub = svc.store.queued()[0]
+        worker = "remote-stalled"
+        assert (
+            svc.store.claim_submission(
+                sub, worker, clock(), GOLOMB.verification_seconds, max_running=1
+            )
+            == "started"
+        )
+        running = svc.store.find(submission_id=sub.submission_id)
+        assert running is not None and running.heartbeat_at is not None
+
+        # Strictly before TTL (< 60s): renewal succeeds and refreshes heartbeat_at.
+        clock.now += 59
+        assert svc.store.heartbeat_submission(running.submission_id, worker, clock()) is True
+        refreshed = svc.store.find(submission_id=sub.submission_id)
+        assert refreshed is not None and refreshed.heartbeat_at == clock()
+        last_valid_beat = refreshed.heartbeat_at
+
+        # At exact TTL boundary (now - heartbeat_at == 60) BEFORE reclaim() and hard expires_at:
+        clock.now += 60
+        assert svc.store.heartbeat(running.lease_id, worker, clock()) is False
+        assert svc.store.heartbeat_submission(running.submission_id, worker, clock()) is False
+
+        # Past TTL boundary (now - heartbeat_at == 65) still BEFORE reclaim() and hard expires_at:
+        clock.now += 5
+        assert svc.store.heartbeat(running.lease_id, worker, clock()) is False
+        assert svc.store.heartbeat_submission(running.submission_id, worker, clock()) is False
+
+        still_stale = svc.store.find(submission_id=sub.submission_id)
+        assert still_stale is not None
+        assert still_stale.state == "running"
+        assert still_stale.heartbeat_at == last_valid_beat
+
+        def forbidden(best: float, eligible: bool) -> McpReceipt:
+            pytest.fail("stale worker must never publish a receipt")
+
+        rejected = svc.store.finalize(
+            still_stale,
+            "running",
+            GOLOMB,
+            forbidden,
+            None,
+            clock(),
+            running_lease_ttl_s=limits.running_lease_ttl_s,
+        )
+        assert rejected.state == "running"
+        assert rejected.receipt is None
+        assert svc.store.current_best()[GOLOMB.bounty_id] == 80.0
+    finally:
+        svc.close()
+
+    # Short bounty verification_seconds (< running_lease_ttl_s) caps heartbeat freshness too.
+    short_spec = GOLOMB.model_copy(update={"verification_seconds": 30})
+    svc_short = BountyService(
+        tmp_path / "short",
+        [short_spec],
+        offline,
+        principal=None,
+        limits=Limits(workers=1, running_lease_ttl_s=120),
+        clock=clock,
+    )
+    try:
+        submit(svc_short, ruler_patch(RULER_55), "alice", short_spec)
+        short_sub = svc_short.store.queued()[0]
+        assert svc_short.store.start(short_sub, "remote-short", clock(), 1800)
+        clock.now += 30
+        assert svc_short.store.heartbeat(short_sub.lease_id, "remote-short", clock()) is False
+        assert (
+            svc_short.store.heartbeat_submission(short_sub.submission_id, "remote-short", clock())
+            is False
+        )
+        # Retired bounty view (empty bounties mapping) falls back to running_lease_ttl_s (120s).
+        assert (
+            svc_short.store.heartbeat(short_sub.lease_id, "remote-short", clock(), bounties={})
+            is True
+        )
+    finally:
+        svc_short.close()
