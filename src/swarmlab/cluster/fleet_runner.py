@@ -66,7 +66,14 @@ from swarmlab.cluster.config import (
     RolloutTelemetry,
 )
 from swarmlab.cluster.ed25519 import generate_keypair, keypair_from_seed
-from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig, board_slug
+from swarmlab.cluster.fleet_board import (
+    FAILURES_CHANNEL,
+    BoardEpisode,
+    FleetBoard,
+    FleetBoardConfig,
+    board_node_id,
+    board_slug,
+)
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
     board_post_event,
@@ -1268,6 +1275,7 @@ class FleetConfig:
     max_consecutive_errors: int = 20
     # Signed board wiring (findings + coordinator FAILURE dead ends). None = no board.
     board: FleetBoardConfig | None = None
+    board_cross_run: bool = False
     # Signed-board sharing is independent of the relay prompt. Only the
     # code+summary arm includes the previous hypothesis and diff directly.
     share_frontier_summary: bool = True
@@ -1327,7 +1335,16 @@ class FleetConfig:
             )
         ):
             raise ValueError("invalid relay policy")
+        if type(self.board_cross_run) is not bool:
+            raise ValueError("board_cross_run must be a bool")
+        if self.board_cross_run and self.board is None:
+            raise ValueError("board_cross_run requires a board")
         if self.board is not None:
+            if self.board_cross_run or self.board.cross_run:
+                if self.board.board_scope == "isolated":
+                    raise ValueError("board_cross_run requires a non-isolated board scope")
+                object.__setattr__(self, "board_cross_run", True)
+                object.__setattr__(self, "board", replace(self.board, cross_run=True))
             if self.board.board_scope == "isolated":
                 object.__setattr__(self, "share_frontier_summary", False)
             elif len({task.problem.problem_id for task in self.tasks}) > 1:
@@ -4008,7 +4025,29 @@ class FleetRunner:
         posted: list[BoardPost] = []
         try:
             attempt, receipt = outcome.attempt, outcome.receipt
-            if attempt is not None and receipt is not None:
+            if (
+                outcome.status == "screen_rejected"
+                and outcome.screen_rejected
+                and outcome.screen_dead_end
+                and not outcome.infrastructure_error
+                and receipt is None
+                and not failed
+            ):
+                config = self._config.board
+                assert config is not None
+                # FleetBoard.post_failure requires a real receipt. Use its same
+                # scoped signing path, without manufacturing a verdict or ID.
+                post = board.store.post_coordinator_note(
+                    "dead end: screen only, no receipt; " + outcome.screen_dead_end,
+                    channel=FAILURES_CHANNEL,
+                    tags=("failure", "screen-rejected"),
+                    cohort_id=config.cohort_id,
+                    board_scope=config.board_scope,
+                    node_id=episode.board_node_id or board_node_id(episode.node_id),
+                )
+                episode.posts.append(post)
+                posted.append(post)
+            elif attempt is not None and receipt is not None:
                 # Text from an attempt rejected for cheating is never rebroadcast.
                 if receipt.verdict is not Verdict.REJECTED_HOSTILE:
                     finding = board.post_finding(episode, attempt)
@@ -4071,6 +4110,7 @@ class FleetRunner:
         return {
             "cohort_id": config.cohort_id,
             "board_scope": config.board_scope,
+            "cross_run": config.cross_run,
             "board_arm": board_arm_name(config.board_scope, share),
             "share_frontier_summary": share,
             "evidence_floor": self._config.evidence_floor.name.lower(),
@@ -4578,6 +4618,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Signed board SQLite database (coordinator-private). Omit for no board.",
     )
     parser.add_argument(
+        "--board-cross-run",
+        action="store_true",
+        help="Read signed notes across runs with the same cohort, shared scope and key.",
+    )
+    parser.add_argument(
         "--board-scope",
         choices=BOARD_SCOPE_CHOICES,
         default=None,
@@ -4639,7 +4684,10 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
     db = cast(Path | None, getattr(args, "board_db", None))
     scope = cast(str | None, getattr(args, "board_scope", None))
     cohort = cast(str | None, getattr(args, "cohort_id", None))
+    cross_run = getattr(args, "board_cross_run", False)
     if db is None:
+        if cross_run:
+            raise ValueError("--board-cross-run requires --board-db")
         if scope is not None or cohort is not None:
             raise ValueError("--board-scope and --cohort-id require --board-db")
         return None, True
@@ -4654,6 +4702,10 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
         raise ValueError("--run-id must be a lowercase board slug of at most 64 characters")
     key_env = str(getattr(args, "board_key_env", "") or "")
     raw_seed = os.environ.get(key_env, "").strip() if key_env else ""
+    if cross_run and (board_scope == "isolated" or not raw_seed):
+        raise ValueError(
+            "--board-cross-run requires non-isolated --board-scope and --board-key-env seed"
+        )
     if raw_seed:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", raw_seed):
             raise ValueError(f"{key_env} must be a 64-hex Ed25519 seed")
@@ -4673,6 +4725,7 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
         keypair=keypair,
         cohort_id="default" if cohort is None else cohort,
         board_scope=board_scope,
+        cross_run=cross_run,
     )
     return board, share_summary
 

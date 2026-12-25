@@ -5837,6 +5837,9 @@ class LiveRunOutcome:
 
     turn_provenance: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
 
+    # Only populated for a completed, trusted screen with negative evidence.
+    screen_dead_end: str | None = None
+
     @property
     def provenance(self) -> dict[str, str]:
         # Missing evidence on even one turn taints an otherwise attributed episode.
@@ -7770,6 +7773,18 @@ class LiveMicroVMAgent:
                     else:
                         outcome.status = "screen_rejected"
                         outcome.screen_rejected = True
+                        # A timeout, missing attestation or malformed output is not
+                        # evidence against an idea. Never forward raw diagnostics.
+                        if screen.security_acceptance and (
+                            (screen.passed and screen_reason.startswith("screen metric "))
+                            or re.fullmatch(r"screen exited nonzero \(-?\d+\)", screen_reason)
+                        ):
+                            idea = re.sub(r"/\S+", "[path]", attempt.hypothesis)
+                            idea = " ".join(sanitize_untrusted_hint(idea, 320).split())
+                            quoted = idea.replace('"', "'")
+                            outcome.screen_dead_end = (
+                                f'{screen_reason[:128]} untrusted_agent_hypothesis="{quoted}"'
+                            )
                     return
 
         def evaluate() -> tuple[VerificationReceipt, WitnessTrace]:
