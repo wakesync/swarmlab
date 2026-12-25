@@ -34,7 +34,13 @@ from swarmlab.cluster.portfolio_cli import (
 )
 from swarmlab.cluster.portfolio_daemon import WorkerHealthPoller
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
-from swarmlab.core.portfolio import PoolHeadroom
+from swarmlab.cluster.witness_admission import WitnessAdmissionGate
+from swarmlab.core.portfolio import (
+    HillSpec,
+    PoolHeadroom,
+    WorkerCapability,
+    allocate_portfolio,
+)
 
 
 def _write_json(path: Path, data: Mapping[str, object]) -> Path:
@@ -1860,3 +1866,615 @@ def test_http_r3_replay_idempotency_immediate_epoch_invalidation_and_first_probe
         assert app.supervisor.get_hill("h1").active_slots == 0
         assert app.supervisor.get_hill("h1").consecutive_stalls == 0
         assert app.supervisor.get_hill("h1").recent_improvements == 1
+
+
+# ---------------------------------------------------------------------------
+# Track identity, track floors, and Witness fairness by track (Blueprint PR #3)
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_manifest_and_saved_state_without_track_fields_load_identically(
+    tmp_path: Path,
+) -> None:
+    # 1) Legacy manifest JSON with no track_id and no track_floors loads cleanly.
+    manifest_path = _write_json(tmp_path / "legacy-manifest.json", _sample_manifest_dict())
+    manifest = load_manifest(manifest_path)
+    assert manifest.track_floors == {}
+    hill_a = manifest.hills[0]
+    assert hill_a.track_id is None
+    assert hill_a.effective_track_id == "hill-a"
+    spec_a = hill_a.to_hill_spec()
+    assert spec_a.track_id is None
+    assert spec_a.effective_track_id == "hill-a"
+
+    # Default Witness admission group falls back to hill_id for legacy manifests.
+    adm_dir = str(tmp_path / "adm")
+    legacy_hill_with_budget = HillConfig(
+        hill_id="hill-a",
+        problem_id="prob-a",
+        problem_path="/srv/problems/a.yaml",
+        ledger_dir="/srv/ledgers/a",
+        model="openai/gpt-5",
+        max_budget_usd=2.0,
+    )
+    assert legacy_hill_with_budget.track_id is None
+    assert legacy_hill_with_budget.effective_track_id == "hill-a"
+    argv_a = validate_default_fleet_argv(legacy_hill_with_budget, witness_admission_dir=adm_dir)
+    parsed_a = fleet_runner.build_parser().parse_args(argv_a[3:])
+    assert parsed_a.witness_admission_group == "hill-a"
+
+    # 2) Legacy v1 saved state JSON (missing "track_id" on hills) loads cleanly and
+    # preserves runtime progress counters.
+    legacy_state_path = tmp_path / "legacy-state.json"
+    legacy_state: dict[str, object] = {
+        "version": 1,
+        "hills": [
+            {
+                "hill_id": "hill-a",
+                "problem_id": "prob-a",
+                "required_hardware": "cpu",
+                "required_tags": ["avx2", "linux"],
+                "min_slots": 0,
+                "max_slots": 4,
+                "priority": 10,
+                "paused": False,
+                "consecutive_stalls": 2,
+                "recent_improvements": 3,
+                "stall_pause_threshold": 12,
+                "active_slots": 0,
+                "inference_tier": "frontier",
+                "infra_error_pause_threshold": 5,
+                "consecutive_infra_errors": 0,
+                "infra_error_count": 0,
+                "backpressure_count": 0,
+                "backpressure_streak": 0,
+                "backpressure_reason": "",
+                "recent_stderr_tails": [],
+            },
+            {
+                "hill_id": "hill-b",
+                "problem_id": "prob-b",
+                "required_hardware": "cpu",
+                "required_tags": [],
+                "min_slots": 0,
+                "max_slots": 2,
+                "priority": 5,
+                "paused": True,
+                "consecutive_stalls": 0,
+                "recent_improvements": 1,
+                "stall_pause_threshold": 12,
+                "active_slots": 0,
+                "inference_tier": "oss",
+                "infra_error_pause_threshold": 5,
+                "consecutive_infra_errors": 0,
+                "infra_error_count": 0,
+                "backpressure_count": 0,
+                "backpressure_streak": 0,
+                "backpressure_reason": "",
+                "recent_stderr_tails": [],
+            },
+        ],
+        "slots": [],
+        "reservations": [],
+        "worker_daemon_ids": {},
+        "worker_epochs": {},
+    }
+    _write_json(legacy_state_path, legacy_state)
+
+    reg = WorkerRegistry()
+    app = PortfolioDaemonApp(
+        manifest,
+        state_path=legacy_state_path,
+        registry=reg,
+        health_poller=_noop_poller(reg),
+        headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=reg.epoch),
+    )
+    try:
+        restored_a = app.supervisor.get_hill("hill-a")
+        restored_b = app.supervisor.get_hill("hill-b")
+        assert restored_a.track_id is None
+        assert restored_a.effective_track_id == "hill-a"
+        assert restored_a.consecutive_stalls == 2
+        assert restored_a.recent_improvements == 3
+        assert restored_b.paused is True
+        assert restored_b.recent_improvements == 1
+
+        # Rollback compatibility: saving state for default-track hills omits "track_id".
+        app.supervisor.save_state(legacy_state_path)
+        saved_raw = cast(dict[str, Any], json.loads(legacy_state_path.read_text(encoding="utf-8")))
+        for hill_entry in cast(list[dict[str, Any]], saved_raw["hills"]):
+            assert "track_id" not in hill_entry
+    finally:
+        app.close()
+
+    # 3) Explicit track_id equal to hill_id also omits track_id on save for rollback safety;
+    # distinct explicit track_id persists and reloads cleanly, and manifest stays authoritative.
+    tracked_state = tmp_path / "tracked-state.json"
+    tracked_manifest = PortfolioManifest(
+        hills=(
+            HillConfig("hill-a", "prob-a", track_id="track-alpha", max_slots=4, priority=10),
+            HillConfig("hill-b", "prob-b", track_id="hill-b", max_slots=2, priority=5),
+        ),
+        workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=4),),
+    )
+    reg2 = WorkerRegistry()
+    app2 = PortfolioDaemonApp(
+        tracked_manifest,
+        state_path=tracked_state,
+        registry=reg2,
+        health_poller=_noop_poller(reg2),
+        headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=reg2.epoch),
+    )
+    try:
+        app2.supervisor.record_episode_outcome("hill-a", improved=True, release_slot=False)
+        app2.supervisor.save_state(tracked_state)
+        saved_tracked = cast(dict[str, Any], json.loads(tracked_state.read_text(encoding="utf-8")))
+        by_id = {h["hill_id"]: h for h in cast(list[dict[str, Any]], saved_tracked["hills"])}
+        assert by_id["hill-a"]["track_id"] == "track-alpha"
+        assert "track_id" not in by_id["hill-b"]
+    finally:
+        app2.close()
+
+    # Reload with manifest updating hill-a back to default track_id=None: preserves stats.
+    reg3 = WorkerRegistry()
+    app3 = PortfolioDaemonApp(
+        PortfolioManifest(
+            hills=(
+                HillConfig("hill-a", "prob-a", max_slots=4, priority=10),
+                HillConfig("hill-b", "prob-b", max_slots=2, priority=5),
+            ),
+            workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=4),),
+        ),
+        state_path=tracked_state,
+        registry=reg3,
+        health_poller=_noop_poller(reg3),
+        headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=reg3.epoch),
+    )
+    try:
+        reloaded_a = app3.supervisor.get_hill("hill-a")
+        assert reloaded_a.track_id is None
+        assert reloaded_a.effective_track_id == "hill-a"
+        assert reloaded_a.recent_improvements == 1
+    finally:
+        app3.close()
+
+
+def test_allocate_portfolio_track_floors_under_scarcity_and_determinism() -> None:
+    hill_fast = HillSpec(
+        "h-fast",
+        "p-fast",
+        "cpu",
+        max_slots=8,
+        priority=10,
+        recent_improvements=10,
+        track_id="track-a",
+    )
+    hill_flat = HillSpec(
+        "h-flat",
+        "p-flat",
+        "cpu",
+        max_slots=8,
+        priority=1,
+        recent_improvements=0,
+        consecutive_stalls=3,
+        track_id="track-b",
+    )
+    workers = [
+        WorkerCapability("w1", "cpu", frozenset(), max_slots=3, active_slots=0),
+        WorkerCapability("w2", "cpu", frozenset(), max_slots=2, active_slots=0),
+    ]
+    headroom = PoolHeadroom(frontier_slots=5, oss_slots=0)
+
+    # Without track_floors, the rapidly improving track starves the flat track.
+    legacy_plan = allocate_portfolio([hill_fast, hill_flat], workers, headroom)
+    assert legacy_plan.slots_by_hill == {"h-fast": 5, "h-flat": 0}
+
+    # With track_floors, BOTH tracks reach their guaranteed floor of 2 and slack goes to track-a.
+    floors = {"track-a": 2, "track-b": 2}
+    plan = allocate_portfolio([hill_fast, hill_flat], workers, headroom, track_floors=floors)
+    assert plan.slots_by_hill == {"h-fast": 3, "h-flat": 2}
+    assert plan.total_allocated == 5
+    assert all(slots >= 0 for slots in plan.slots_by_hill.values())
+    assert sum(plan.slots_by_hill.values()) <= headroom.total_slots
+
+    # Determinism across input permutations.
+    plan_rev = allocate_portfolio(
+        [hill_flat, hill_fast],
+        list(reversed(workers)),
+        headroom,
+        track_floors={"track-b": 2, "track-a": 2},
+    )
+    assert plan_rev == plan
+
+    # Within a multi-hill track, per-hill min_slots is satisfied first, then marginal gain.
+    hills_multi = [
+        HillSpec("a-min", "p1", "cpu", min_slots=1, max_slots=4, priority=1, track_id="track-a"),
+        HillSpec("a-top", "p2", "cpu", min_slots=0, max_slots=4, priority=20, track_id="track-a"),
+        HillSpec("b-one", "p3", "cpu", min_slots=0, max_slots=4, priority=1, track_id="track-b"),
+    ]
+    multi_plan = allocate_portfolio(
+        hills_multi,
+        [WorkerCapability("w1", "cpu", frozenset(), max_slots=4, active_slots=0)],
+        PoolHeadroom(frontier_slots=4, oss_slots=0),
+        track_floors={"track-a": 2, "track-b": 2},
+    )
+    assert multi_plan.slots_by_hill == {"a-min": 1, "a-top": 1, "b-one": 2}
+
+    # Multi-tick active_slots accounting: track-a already has 2 active slots (at its floor),
+    # so 2 newly free slots go to track-b to reach its floor of 2.
+    hills_tick2 = [
+        HillSpec(
+            "h-fast",
+            "p-fast",
+            "cpu",
+            max_slots=8,
+            priority=10,
+            recent_improvements=10,
+            active_slots=2,
+            track_id="track-a",
+        ),
+        HillSpec(
+            "h-flat",
+            "p-flat",
+            "cpu",
+            max_slots=8,
+            priority=1,
+            active_slots=0,
+            track_id="track-b",
+        ),
+    ]
+    plan_tick2 = allocate_portfolio(
+        hills_tick2,
+        [WorkerCapability("w1", "cpu", frozenset(), max_slots=4, active_slots=2)],
+        PoolHeadroom(frontier_slots=2, oss_slots=0),
+        track_floors={"track-a": 2, "track-b": 2},
+    )
+    assert plan_tick2.slots_by_hill == {"h-fast": 0, "h-flat": 2}
+
+
+def test_portfolio_daemon_app_enforces_track_floors_and_reports_status(tmp_path: Path) -> None:
+    manifest_path = _write_json(
+        tmp_path / "tracked-portfolio.json",
+        {
+            "track_floors": {"track-a": 2, "track-b": 2},
+            "hills": [
+                {
+                    "hill_id": "a1",
+                    "track_id": "track-a",
+                    "problem_id": "prob-a1",
+                    "max_slots": 6,
+                    "priority": 10,
+                },
+                {
+                    "hill_id": "a2",
+                    "track_id": "track-a",
+                    "problem_id": "prob-a2",
+                    "max_slots": 6,
+                    "priority": 5,
+                },
+                {
+                    "hill_id": "b1",
+                    "track_id": "track-b",
+                    "problem_id": "prob-b1",
+                    "max_slots": 6,
+                    "priority": 1,
+                },
+            ],
+            "workers": [
+                {"worker_id": "w1", "url": "http://127.0.0.1:18910", "max_slots": 5},
+            ],
+        },
+    )
+    manifest = load_manifest(manifest_path)
+    assert manifest.track_floors == {"track-a": 2, "track-b": 2}
+
+    reg = WorkerRegistry()
+    runner = DryRunDispatchRunner(epoch_resolver=reg.epoch)
+    app = PortfolioDaemonApp(
+        manifest,
+        registry=reg,
+        health_poller=_noop_poller(reg),
+        headroom_probe=lambda: PoolHeadroom(5, 0),
+        dispatcher=runner,
+        clock=lambda: 100.0,
+    )
+    try:
+        # Make a1 improve rapidly while b1 stalls.
+        for _ in range(6):
+            app.supervisor.record_episode_outcome("a1", improved=True, release_slot=False)
+        for _ in range(3):
+            app.supervisor.record_episode_outcome("b1", improved=False, release_slot=False)
+
+        tick = app.run_tick()
+        assert tick.plan.total_allocated == 5
+        track_a_slots = tick.plan.slots_by_hill["a1"] + tick.plan.slots_by_hill["a2"]
+        track_b_slots = tick.plan.slots_by_hill["b1"]
+        assert track_a_slots == 3
+        assert track_b_slots == 2
+
+        status = app.status_snapshot()
+        assert "\u2014" not in json.dumps(status)
+        assert status["track_floors"] == {"track-a": 2, "track-b": 2}
+        assert status["tracks"] == [
+            {
+                "track_id": "track-a",
+                "floor_slots": 2,
+                "active_slots": 3,
+                "hill_ids": ["a1", "a2"],
+                "witness_admission_group": "track-a",
+            },
+            {
+                "track_id": "track-b",
+                "floor_slots": 2,
+                "active_slots": 2,
+                "hill_ids": ["b1"],
+                "witness_admission_group": "track-b",
+            },
+        ]
+        hills_status = {h["hill_id"]: h for h in cast(list[dict[str, Any]], status["hills"])}
+        assert hills_status["a1"]["track_id"] == "track-a"
+        assert hills_status["a2"]["track_id"] == "track-a"
+        assert hills_status["b1"]["track_id"] == "track-b"
+    finally:
+        app.close()
+
+
+def test_witness_fairness_by_track_four_hills_vs_one_hill(tmp_path: Path) -> None:
+    adm_dir = tmp_path / "witness-adm"
+    hills = [
+        HillConfig(
+            hill_id=f"a{i}",
+            track_id="track-a",
+            problem_id=f"p-a{i}",
+            problem_path=f"/tmp/a{i}.yaml",
+            ledger_dir=f"/tmp/ledger-a{i}",
+            model="openai/gpt-5",
+            max_budget_usd=2.0,
+        )
+        for i in range(1, 5)
+    ] + [
+        HillConfig(
+            hill_id="b1",
+            track_id="track-b",
+            problem_id="p-b1",
+            problem_path="/tmp/b1.yaml",
+            ledger_dir="/tmp/ledger-b1",
+            model="openai/gpt-5",
+            max_budget_usd=2.0,
+        )
+    ]
+
+    # 1) Dispatcher passes --witness-admission-group <track_id> for every hill.
+    groups_by_hill: dict[str, str] = {}
+    for hill in hills:
+        argv = validate_default_fleet_argv(hill, witness_admission_dir=str(adm_dir))
+        parsed = fleet_runner.build_parser().parse_args(argv[3:])
+        assert parsed.witness_admission_group == hill.effective_track_id
+        groups_by_hill[hill.hill_id] = str(parsed.witness_admission_group)
+
+    assert groups_by_hill == {
+        "a1": "track-a",
+        "a2": "track-a",
+        "a3": "track-a",
+        "a4": "track-a",
+        "b1": "track-b",
+    }
+
+    # 2) SubprocessDispatchRunner command_template also renders {track_id}.
+    sub_runner = SubprocessDispatchRunner(
+        {h.hill_id: h for h in hills},
+        lambda _h, _imp, _w, _ep, _did: None,
+        command_template=("echo", "{hill_id}", "{track_id}"),
+    )
+    assert sub_runner._build_argv("a3", "w1", "http://127.0.0.1:18910") == [
+        "echo",
+        "a3",
+        "track-a",
+    ]
+
+    # 3) Real WitnessAdmissionGate fairness: 4 hills in track-a share 1 admission group,
+    # so track-a gets 1 turn per cycle against track-b instead of 4 turns to 1.
+    gate = WitnessAdmissionGate(adm_dir, limit=1, default_timeout_s=10.0, poll_interval_s=0.005)
+    host = "witness-host-1"
+    order: list[tuple[str, str]] = []
+    order_lock = threading.Lock()
+    enrolled = threading.Barrier(6)
+
+    def wait_one(hill_id: str, group: str) -> None:
+        enrolled.wait(timeout=5.0)
+        with gate.acquire(host, group=group, timeout_s=5.0):
+            with order_lock:
+                order.append((hill_id, group))
+            time.sleep(0.015)
+
+    # Hold the single Witness slot initially as track-a so track-a has a fresher grant mtime
+    # than track-b, then enroll all 4 track-a hills + track-b simultaneously.
+    threads: list[threading.Thread] = []
+    with gate.acquire(host, group="track-a", timeout_s=5.0):
+        for hill in hills:
+            t = threading.Thread(
+                target=wait_one,
+                args=(hill.hill_id, groups_by_hill[hill.hill_id]),
+                daemon=True,
+            )
+            t.start()
+            threads.append(t)
+        enrolled.wait(timeout=5.0)
+        # Allow all 5 waiters to enroll their ticket files under the held slot.
+        host_dir = gate.host_dir(host)
+        deadline = time.monotonic() + 3.0
+        while len(list(host_dir.glob("wait-*"))) < 5 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(list(host_dir.glob("wait-*"))) == 5
+
+    # Track B must run FIRST after Track A's initial turn even though 4 Track A hills are queued.
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    assert len(order) == 5
+    assert order[0] == ("b1", "track-b")
+
+    # Second cycle: track-b contends again while multiple track-a hills wait; they alternate 1:1.
+    cycle_order: list[str] = []
+
+    def track_b_loop(turns: int) -> None:
+        for _ in range(turns):
+            with gate.acquire(host, group="track-b", timeout_s=5.0):
+                with order_lock:
+                    cycle_order.append("track-b")
+                time.sleep(0.02)
+
+    def track_a_hill(hill_id: str) -> None:
+        with gate.acquire(host, group=groups_by_hill[hill_id], timeout_s=5.0):
+            with order_lock:
+                cycle_order.append("track-a")
+            time.sleep(0.02)
+
+    with gate.acquire(host, group="track-a", timeout_s=5.0):
+        tb = threading.Thread(target=track_b_loop, args=(3,), daemon=True)
+        ta = [
+            threading.Thread(target=track_a_hill, args=(f"a{i}",), daemon=True) for i in range(1, 5)
+        ]
+        tb.start()
+        for t in ta:
+            t.start()
+        deadline = time.monotonic() + 3.0
+        while len(list(host_dir.glob("wait-*"))) < 5 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(list(host_dir.glob("wait-*"))) == 5
+
+    tb.join(timeout=5.0)
+    for t in ta:
+        t.join(timeout=5.0)
+    assert len(cycle_order) == 7
+    # First 6 turns alternate strictly 1:1 between track-b and track-a before the 4th track-a runs.
+    assert cycle_order[:6] == ["track-b", "track-a", "track-b", "track-a", "track-b", "track-a"]
+
+
+def test_track_identity_and_track_floors_edge_cases(tmp_path: Path) -> None:
+    # 1) Invalid track_id values rejected everywhere (HillSpec, HillConfig, load_manifest, floors).
+    for bad_tid in ("", "   ", "../escape", "bad track", "a/b", "a..b", ".leading", 123):
+        with pytest.raises(ValueError, match="track_id"):
+            HillSpec("h1", "p1", "cpu", track_id=cast(str, bad_tid))
+        with pytest.raises(ValueError, match="track_id"):
+            HillConfig("h1", "p1", track_id=cast(str, bad_tid))
+
+    bad_manifest_path = _write_json(
+        tmp_path / "bad-track-id.json",
+        {"hills": [{"hill_id": "h1", "problem_id": "p1", "track_id": "../bad"}]},
+    )
+    with pytest.raises(ValueError, match="track_id"):
+        load_manifest(bad_manifest_path)
+
+    # 2) Negative, boolean, or non-int track_floors rejected (manifest and allocate_portfolio).
+    h1 = HillSpec("h1", "p1", "cpu", max_slots=4, track_id="track-a")
+    h2 = HillSpec("h2", "p2", "cpu", max_slots=4, track_id="track-b")
+    w1 = WorkerCapability("w1", "cpu", frozenset(), max_slots=4, active_slots=0)
+    for bad_floor in (-1, True, 1.5, "2"):
+        with pytest.raises(ValueError):
+            allocate_portfolio(
+                [h1, h2],
+                [w1],
+                PoolHeadroom(4, 0),
+                track_floors={"track-a": cast(int, bad_floor)},
+            )
+        bad_floor_manifest = _write_json(
+            tmp_path / "bad-floor.json",
+            {
+                "hills": [{"hill_id": "h1", "problem_id": "p1", "track_id": "track-a"}],
+                "track_floors": {"track-a": bad_floor},
+            },
+        )
+        with pytest.raises(ValueError):
+            load_manifest(bad_floor_manifest)
+
+    # 3) Unknown track_id in track_floors rejected.
+    with pytest.raises(ValueError, match="unknown track_id"):
+        allocate_portfolio(
+            [h1],
+            [w1],
+            PoolHeadroom(4, 0),
+            track_floors={"track-missing": 1},
+        )
+    with pytest.raises(ValueError, match="unknown track_id"):
+        PortfolioManifest(
+            hills=(HillConfig("h1", "p1", track_id="track-a"),),
+            track_floors={"track-missing": 1},
+        )
+
+    # 4) Infeasible track_floors: sum(floors) > total_slots fails closed.
+    # Headroom-scarce:
+    with pytest.raises(ValueError, match="exceeds available total slots"):
+        allocate_portfolio(
+            [h1, h2],
+            [WorkerCapability("w1", "cpu", frozenset(), max_slots=8, active_slots=0)],
+            PoolHeadroom(frontier_slots=3, oss_slots=0),
+            track_floors={"track-a": 2, "track-b": 2},
+        )
+    # Worker-scarce:
+    with pytest.raises(ValueError, match="exceeds available total slots"):
+        allocate_portfolio(
+            [h1, h2],
+            [WorkerCapability("w1", "cpu", frozenset(), max_slots=3, active_slots=0)],
+            PoolHeadroom(frontier_slots=8, oss_slots=0),
+            track_floors={"track-a": 2, "track-b": 2},
+        )
+    # Manifest worker capacity infeasible:
+    with pytest.raises(ValueError, match="exceeds total rollout worker slots"):
+        PortfolioManifest(
+            hills=(
+                HillConfig("h1", "p1", track_id="track-a", max_slots=4),
+                HillConfig("h2", "p2", track_id="track-b", max_slots=4),
+            ),
+            workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=3),),
+            track_floors={"track-a": 2, "track-b": 2},
+        )
+    # Manifest total hill max_slots infeasible:
+    with pytest.raises(ValueError, match="exceeds total hill max_slots"):
+        PortfolioManifest(
+            hills=(
+                HillConfig("h1", "p1", track_id="track-a", max_slots=1),
+                HillConfig("h2", "p2", track_id="track-b", max_slots=1),
+            ),
+            track_floors={"track-a": 2, "track-b": 2},
+        )
+
+    # 5) Paused track releases its unused floor cleanly to slack.
+    h_paused = HillSpec("h-paused", "p1", "cpu", max_slots=4, paused=True, track_id="track-a")
+    h_active = HillSpec("h-active", "p2", "cpu", max_slots=4, track_id="track-b")
+    plan_paused = allocate_portfolio(
+        [h_paused, h_active],
+        [WorkerCapability("w1", "cpu", frozenset(), max_slots=4, active_slots=0)],
+        PoolHeadroom(frontier_slots=4, oss_slots=0),
+        track_floors={"track-a": 2, "track-b": 2},
+    )
+    assert plan_paused.slots_by_hill == {"h-paused": 0, "h-active": 4}
+    assert plan_paused.paused_hills == ("h-paused",)
+
+    # 6) Exhausted track (max_slots < floor) releases unused floor cleanly to slack.
+    h_capped = HillSpec("h-capped", "p1", "cpu", max_slots=1, track_id="track-a")
+    h_open = HillSpec("h-open", "p2", "cpu", max_slots=6, track_id="track-b")
+    plan_capped = allocate_portfolio(
+        [h_capped, h_open],
+        [WorkerCapability("w1", "cpu", frozenset(), max_slots=5, active_slots=0)],
+        PoolHeadroom(frontier_slots=5, oss_slots=0),
+        track_floors={"track-a": 3, "track-b": 2},
+    )
+    assert plan_capped.slots_by_hill == {"h-capped": 1, "h-open": 4}
+
+    # 7) Single-track default compatibility (track_id omitted defaults to hill_id).
+    solo = HillSpec("solo-hill", "p-solo", "cpu", max_slots=4)
+    assert solo.effective_track_id == "solo-hill"
+    w_solo = WorkerCapability("w1", "cpu", frozenset(), max_slots=4, active_slots=0)
+    plan_solo_legacy = allocate_portfolio([solo], [w_solo], PoolHeadroom(3, 0))
+    plan_solo_floor = allocate_portfolio(
+        [solo],
+        [w_solo],
+        PoolHeadroom(3, 0),
+        track_floors={"solo-hill": 2},
+    )
+    assert plan_solo_legacy.slots_by_hill == {"solo-hill": 3}
+    assert plan_solo_floor.slots_by_hill == {"solo-hill": 3}

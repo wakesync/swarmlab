@@ -35,23 +35,26 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from dataclasses import replace as _replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import Any, BinaryIO, cast
 from urllib.parse import urlsplit
 
 from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.portfolio_daemon import (
+    MAX_STATE_BYTES,
     DispatchedSlot,
     PortfolioSupervisor,
     RouterHeadroomProbe,
     RouterHeadroomSnapshot,
     SupervisorTickResult,
     WorkerHealthPoller,
+    adjust_headroom_for_active_rollouts,
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
@@ -61,7 +64,13 @@ from swarmlab.cluster.witness_admission import (
     WitnessAdmissionGate,
 )
 from swarmlab.cluster.worker_daemon import resolve_build_sha
-from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
+from swarmlab.core.portfolio import (
+    HillSpec,
+    InferenceTier,
+    PoolHeadroom,
+    allocate_portfolio,
+    validate_track_id,
+)
 
 __all__ = [
     "DEFAULT_DRAIN_TIMEOUT_S",
@@ -111,11 +120,13 @@ _MANIFEST_KEYS = frozenset(
         "witness_admission_dir",
         "witness_admission_limit",
         "witness_admission_timeout_s",
+        "track_floors",
     }
 )
 _HILL_KEYS = frozenset(
     {
         "hill_id",
+        "track_id",
         "problem_id",
         "required_hardware",
         "required_tags",
@@ -146,6 +157,7 @@ _WORKER_KEYS = frozenset(
     }
 )
 _VALID_TIERS: frozenset[str] = frozenset({"frontier", "oss", "any"})
+_EMPTY_TRACK_FLOORS: Mapping[str, int] = MappingProxyType({})
 
 
 class ControlNotFoundError(Exception):
@@ -204,6 +216,30 @@ def _require_optional_path_str(value: object, name: str) -> str | None:
     if value is None:
         return None
     return _require_nonempty_str(value, name)
+
+
+def _require_optional_track_id(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    return validate_track_id(value, name)
+
+
+def _require_track_floors(value: object, name: str) -> Mapping[str, int]:
+    mapping = _require_mapping(value, name)
+    clean: dict[str, int] = {}
+    for raw_tid, raw_floor in mapping.items():
+        tid = validate_track_id(raw_tid, f"{name} key")
+        clean[tid] = _require_int(raw_floor, f"{name}[{tid!r}]", minimum=0)
+    return MappingProxyType(dict(sorted(clean.items())))
+
+
+def _require_nonneg_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return result
 
 
 def _require_str_no_nul(value: object, name: str) -> str:
@@ -341,9 +377,11 @@ class HillConfig:
     max_budget_usd: float | None = None
     extra_args: tuple[str, ...] = ()
     infra_error_pause_threshold: int = 5
+    track_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.hill_id, "hill_id")
+        _require_optional_track_id(self.track_id, "track_id")
         _require_nonempty_str(self.problem_id, "problem_id")
         _require_nonempty_str(self.required_hardware, "required_hardware")
         tags = _require_tags(self.required_tags, "required_tags")
@@ -372,6 +410,11 @@ class HillConfig:
         # Verify HillSpec construction eagerly so manifest errors surface on load.
         self.to_hill_spec()
 
+    @property
+    def effective_track_id(self) -> str:
+        """Resolved track identifier, defaulting to ``hill_id`` when omitted."""
+        return self.hill_id if self.track_id is None else self.track_id
+
     def to_hill_spec(self) -> HillSpec:
         """Build a validated Layer-0 ``HillSpec`` from this configuration."""
         return HillSpec(
@@ -386,6 +429,7 @@ class HillConfig:
             infra_error_pause_threshold=self.infra_error_pause_threshold,
             stall_pause_threshold=self.stall_pause_threshold,
             inference_tier=self.inference_tier,
+            track_id=self.track_id,
         )
 
 
@@ -470,6 +514,7 @@ class PortfolioManifest:
     witness_admission_dir: str | None = None
     witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
+    track_floors: Mapping[str, int] = field(default_factory=lambda: _EMPTY_TRACK_FLOORS)
 
     def __post_init__(self) -> None:
         hills = _validate_tuple_of(self.hills, HillConfig, "hills")
@@ -485,6 +530,30 @@ class PortfolioManifest:
             if worker.worker_id in seen_workers:
                 raise ValueError(f"duplicate worker_id in manifest: {worker.worker_id!r}")
             seen_workers.add(worker.worker_id)
+
+        clean_floors = _require_track_floors(self.track_floors, "track_floors")
+        known_tracks = {hill.effective_track_id for hill in hills}
+        for tid in clean_floors:
+            if tid not in known_tracks:
+                raise ValueError(f"track_floors contains unknown track_id: {tid!r}")
+        total_floors = sum(clean_floors.values())
+        if total_floors > 0:
+            total_hill_max_slots = sum(hill.max_slots for hill in hills)
+            if total_floors > total_hill_max_slots:
+                raise ValueError(
+                    f"sum of track_floors ({total_floors}) exceeds total hill max_slots "
+                    f"({total_hill_max_slots})"
+                )
+            if any(not worker.witness_only for worker in workers):
+                rollout_worker_slots = sum(
+                    worker.max_slots for worker in workers if not worker.witness_only
+                )
+                if total_floors > rollout_worker_slots:
+                    raise ValueError(
+                        f"sum of track_floors ({total_floors}) exceeds total rollout worker "
+                        f"slots ({rollout_worker_slots})"
+                    )
+        object.__setattr__(self, "track_floors", clean_floors)
 
         if self.router_url is not None:
             _validate_http_url(self.router_url, "router_url")
@@ -592,6 +661,7 @@ def _parse_hill_config(entry: object, index: int) -> HillConfig:
             )
         ),
         extra_args=_require_extra_args(data.get("extra_args", ()), f"hills[{index}].extra_args"),
+        track_id=_require_optional_track_id(data.get("track_id"), f"hills[{index}].track_id"),
     )
 
 
@@ -642,6 +712,12 @@ def load_manifest(path: Path | str) -> PortfolioManifest:
     router_url = (
         None if raw_router is None else _validate_http_url(raw_router, "manifest.router_url")
     )
+    raw_track_floors = root.get("track_floors")
+    track_floors: Mapping[str, int] = (
+        _EMPTY_TRACK_FLOORS
+        if raw_track_floors is None
+        else _require_track_floors(raw_track_floors, "manifest.track_floors")
+    )
     return PortfolioManifest(
         hills=hills,
         workers=workers,
@@ -670,6 +746,7 @@ def load_manifest(path: Path | str) -> PortfolioManifest:
             root.get("witness_admission_timeout_s", DEFAULT_WITNESS_ADMISSION_TIMEOUT_S),
             "manifest.witness_admission_timeout_s",
         ),
+        track_floors=track_floors,
     )
 
 
@@ -843,7 +920,7 @@ def _default_fleet_argv(
                 "--witness-admission-timeout-s",
                 str(witness_admission_timeout_s),
                 "--witness-admission-group",
-                hill.hill_id,
+                hill.effective_track_id,
             ]
         )
     return argv
@@ -907,6 +984,7 @@ def _render_command_template(
 ) -> list[str]:
     replacements: dict[str, str] = {
         "{hill_id}": hill.hill_id,
+        "{track_id}": hill.effective_track_id,
         "{problem_id}": hill.problem_id,
         "{worker_id}": worker_id,
         "{worker_url}": worker_url,
@@ -1731,6 +1809,278 @@ def _parse_worker_mutations_from_state(
     return registered, drained, deregistered
 
 
+class _TrackAwarePortfolioSupervisor(PortfolioSupervisor):
+    """PortfolioSupervisor subclass enforcing optional track floors and rollback-safe state.
+
+    Rollback compatibility note:
+        Older ``PortfolioSupervisor.load_state`` builds ``HillSpec(**fields)`` and
+        rejects unknown keys such as ``track_id``. To preserve rollback safety for
+        legacy and default-track manifests, ``save_state`` omits ``track_id`` when it
+        is ``None`` or equal to ``hill_id``. When distinct explicit ``track_id``
+        values are configured, operators should back up state files before rollout.
+    """
+
+    def __init__(
+        self,
+        registry: WorkerRegistry,
+        dispatcher: Callable[[str, str, str], object],
+        *,
+        health_poller: WorkerHealthPoller | None = None,
+        headroom_probe: Callable[[], PoolHeadroom] | None = None,
+        worker_ttl_s: float = 60.0,
+        track_floors: Mapping[str, int] | None = None,
+    ) -> None:
+        super().__init__(
+            registry,
+            dispatcher,
+            health_poller=health_poller,
+            headroom_probe=headroom_probe,
+            worker_ttl_s=worker_ttl_s,
+        )
+        self._track_floors: Mapping[str, int] = (
+            _EMPTY_TRACK_FLOORS
+            if not track_floors
+            else MappingProxyType(dict(sorted(track_floors.items())))
+        )
+
+    def tick(
+        self,
+        now: float | None = None,
+        *,
+        headroom: PoolHeadroom | RouterHeadroomSnapshot | None = None,
+    ) -> SupervisorTickResult:
+        if not self._track_floors:
+            return super().tick(now=now, headroom=headroom)
+
+        with self._ticks:
+            if self.poller:
+                self.poller.poll(now)
+
+            router_snapshot: RouterHeadroomSnapshot | None = None
+            raw_headroom: PoolHeadroom | None = None
+            if headroom is None:
+                if isinstance(self.probe, RouterHeadroomProbe):
+                    router_snapshot = self.probe.probe_snapshot()
+                    if router_snapshot is None:
+                        raw_headroom = self.probe.fallback
+                elif self.probe is not None:
+                    raw_headroom = self.probe()
+                else:
+                    raw_headroom = PoolHeadroom(0, 0)
+            elif isinstance(headroom, RouterHeadroomSnapshot):
+                router_snapshot = headroom
+            else:
+                raw_headroom = headroom
+
+            ts = time.time() if now is None else _require_nonneg_float(now, "now")
+            with self._lock:
+                snapshots = self.registry.snapshot(now=ts, ttl_s=self.worker_ttl_s)
+                by_id = {s.record.worker_id: s for s in snapshots}
+                self._reclaim_stale_workers_locked(by_id)
+
+                if router_snapshot is not None:
+                    f_active, o_active, a_active = self._tracked_rollouts_by_tier_locked()
+                    effective_headroom = adjust_headroom_for_active_rollouts(
+                        router_snapshot,
+                        frontier_active=f_active,
+                        oss_active=o_active,
+                        any_active=a_active,
+                    )
+                else:
+                    assert raw_headroom is not None
+                    effective_headroom = raw_headroom
+
+                tracked: Counter[str] = Counter()
+                for (_, worker, _), count in self._slots.items():
+                    tracked[worker] += count
+                workers = [
+                    s.capability.with_tracked(tracked[s.record.worker_id]) for s in snapshots
+                ]
+                plan = allocate_portfolio(
+                    self._hills.values(),
+                    workers,
+                    effective_headroom,
+                    track_floors=self._track_floors,
+                )
+                self._tick_seq += 1
+                tick_num = self._tick_seq
+                batch: list[DispatchedSlot] = []
+                for h, placements in sorted(plan.assignments.items()):
+                    for w, n in sorted(placements.items()):
+                        if not n:
+                            continue
+                        snap = by_id[w]
+                        self._slots[h, w, snap.epoch] += n
+                        self._worker_identities[w] = (
+                            snap.epoch,
+                            snap.record.metadata.get("daemon_id", ""),
+                        )
+                        hill = self._hills[h]
+                        self._hills[h] = _replace(hill, active_slots=hill.active_slots + n)
+                        for _ in range(n):
+                            self._dispatch_seq += 1
+                            did = f"d-{tick_num}-{self._dispatch_seq}"
+                            self._reservations[did] = (h, w, snap.epoch)
+                            batch.append(
+                                DispatchedSlot(
+                                    h,
+                                    w,
+                                    snap.record.url,
+                                    snap.epoch,
+                                    dispatch_id=did,
+                                )
+                            )
+
+            sent: list[tuple[str, str, str]] = []
+            sent_slots: list[DispatchedSlot] = []
+            errors: list[str] = []
+            processed = 0
+            try:
+                for item in batch:
+                    if item.dispatch_id is None:
+                        processed += 1
+                        continue
+                    with self._lock:
+                        reservation = self._reservations.get(item.dispatch_id)
+                        hill = self._hills.get(item.hill_id)
+                        if (
+                            reservation is None
+                            or reservation[2] != self.registry.epoch(item.worker_id)
+                            or hill is None
+                            or hill.is_paused
+                        ):
+                            if reservation is not None:
+                                self._consume_reservation_locked(item.dispatch_id)
+                            processed += 1
+                            continue
+                    try:
+                        self.dispatcher(item.hill_id, item.worker_id, item.url)
+                    except Exception as exc:
+                        tail = repr(exc)
+                        with self._lock:
+                            if item.dispatch_id in self._reservations:
+                                self._consume_reservation_locked(item.dispatch_id)
+                            self._record_infra_error_locked(item.hill_id, tail)
+                        errors.append(f"{item.hill_id}/{item.worker_id}: {exc!r}")
+                        processed += 1
+                    else:
+                        sent.append((item.hill_id, item.worker_id, item.url))
+                        sent_slots.append(item)
+                        processed += 1
+            finally:
+                if processed < len(batch):
+                    with self._lock:
+                        for pending_item in batch[processed:]:
+                            self._release(
+                                pending_item.hill_id,
+                                pending_item.worker_id,
+                                worker_epoch=pending_item.worker_epoch,
+                                dispatch_id=pending_item.dispatch_id,
+                            )
+
+            return SupervisorTickResult(
+                plan,
+                tuple(sent),
+                tuple(errors),
+                effective_headroom,
+                sum(w.healthy for w in workers),
+                ts,
+                dispatched_slots=tuple(sent_slots),
+            )
+
+    def save_state(
+        self,
+        path: Path | str,
+        *,
+        extra: Mapping[str, object] | None = None,
+    ) -> Path:
+        target = Path(path)
+        if target.is_symlink():
+            raise ValueError(f"refusing to overwrite symlink state path: {target}")
+        if target.exists() and target.is_dir():
+            raise ValueError(f"state path is a directory: {target}")
+        reserved_keys = frozenset(
+            {
+                "version",
+                "hills",
+                "slots",
+                "reservations",
+                "worker_daemon_ids",
+                "worker_epochs",
+            }
+        )
+        extra_map: Mapping[str, object] | None = None
+        if extra is not None:
+            extra_map = _require_mapping(extra, "extra")
+            overlap = set(extra_map.keys()) & reserved_keys
+            if overlap:
+                raise ValueError(f"extra state keys collide with reserved keys: {sorted(overlap)}")
+        with self._lock:
+            slot_rows = [
+                [h, w, n, ep]
+                for (h, w, ep), n in sorted(
+                    self._slots.items(),
+                    key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
+                )
+            ]
+            reservation_rows = [
+                [did, h, w, ep] for did, (h, w, ep) in sorted(self._reservations.items())
+            ]
+            serialized_hills: list[dict[str, object]] = []
+            for h in self._hills.values():
+                row: dict[str, object] = dict(asdict(h), required_tags=sorted(h.required_tags))
+                if h.track_id is None or h.track_id == h.hill_id:
+                    row.pop("track_id", None)
+                serialized_hills.append(row)
+            state: dict[str, object] = {
+                "version": 1,
+                "hills": serialized_hills,
+                "slots": slot_rows,
+                "reservations": reservation_rows,
+                "worker_daemon_ids": {
+                    w: daemon_id
+                    for w, (_, daemon_id) in sorted(self._worker_identities.items())
+                    if daemon_id
+                },
+                "worker_epochs": {
+                    w: epoch
+                    for w, (epoch, _) in sorted(self._worker_identities.items())
+                    if epoch is not None
+                },
+            }
+            if extra_map is not None:
+                state.update(extra_map)
+        raw = json.dumps(state).encode("utf-8")
+        if len(raw) > MAX_STATE_BYTES:
+            raise ValueError("state too large")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp = Path(handle.name)
+            try:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        try:
+            if target.is_symlink():
+                raise ValueError(f"refusing to overwrite symlink state path: {target}")
+            if target.exists() and target.is_dir():
+                raise ValueError(f"state path is a directory: {target}")
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return target
+
+
 class PortfolioDaemonApp:
     """Runnable 24/7 portfolio supervisor daemon composing registry, poller, probe, and HTTP control."""
 
@@ -1910,12 +2260,13 @@ class PortfolioDaemonApp:
         else:
             effective_probe = self._unconstrained_headroom
 
-        self.supervisor = PortfolioSupervisor(
+        self.supervisor: PortfolioSupervisor = _TrackAwarePortfolioSupervisor(
             self.registry,
             self.dispatcher,
             health_poller=None,
             headroom_probe=effective_probe,
             worker_ttl_s=self.worker_ttl_s,
+            track_floors=manifest.track_floors,
         )
 
         if has_state_file and self.state_path is not None:
@@ -2209,6 +2560,9 @@ class PortfolioDaemonApp:
                     "oss_slots": last.headroom.oss_slots,
                 },
             }
+        hills_by_track: dict[str, list[HillSpec]] = {}
+        for h in hills:
+            hills_by_track.setdefault(h.effective_track_id, []).append(h)
         return {
             "ok": True,
             "ticks": self.ticks,
@@ -2218,6 +2572,17 @@ class PortfolioDaemonApp:
                 "limit": self.witness_admission_limit,
                 "timeout_s": self.witness_admission_timeout_s,
             },
+            "track_floors": dict(sorted(self.manifest.track_floors.items())),
+            "tracks": [
+                {
+                    "track_id": tid,
+                    "floor_slots": self.manifest.track_floors.get(tid, 0),
+                    "active_slots": sum(h.active_slots for h in track_hills),
+                    "hill_ids": [h.hill_id for h in track_hills],
+                    "witness_admission_group": tid,
+                }
+                for tid, track_hills in sorted(hills_by_track.items())
+            ],
             "recent_completion_errors": (
                 list(self.dispatcher.completion_errors)
                 if isinstance(self.dispatcher, SubprocessDispatchRunner)
@@ -2226,6 +2591,7 @@ class PortfolioDaemonApp:
             "hills": [
                 {
                     "hill_id": h.hill_id,
+                    "track_id": h.effective_track_id,
                     "problem_id": h.problem_id,
                     "required_hardware": h.required_hardware,
                     "required_tags": sorted(h.required_tags),
