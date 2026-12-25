@@ -5941,7 +5941,19 @@ def test_quarantine_failed_deletion_removes_the_rest(tmp_path: Path, stuck: str)
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "closed", "unknown", "orphan", "teacher", "unverified"]
+    "case",
+    [
+        "missing",
+        "closed",
+        "unknown",
+        "orphan",
+        "teacher",
+        "unverified",
+        "conflict",
+        "nested",
+        "message",
+        "teacher_dict",
+    ],
 )
 def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
     parent = _make_trace_dict(attempt_id="parent")
@@ -5953,6 +5965,16 @@ def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
             parent.update(teacher_model="claude-opus-5-6")
         else:
             parent.update(provider_model_verified=False)
+    if case in ("conflict", "nested", "message", "teacher_dict"):
+        parent = _make_open_trace(attempt_id="parent")
+        parent["provider_model_verified"] = True
+        if case == "message":
+            parent["messages"] = [{"model": "claude-opus-5-6"}]
+        elif case == "teacher_dict":
+            parent["teacher"] = {"name": "claude-opus-5-6"}
+        else:
+            denied = {"provider_model_verified": False}
+            parent["metadata"] = denied if case == "conflict" else {"provenance": denied}
     if case == "closed":
         parent.update(rights_class="open_weight_oss", served_models=["qwen", "claude"])
     if case == "unknown":
@@ -5967,7 +5989,7 @@ def test_open_child_requires_open_parent(tmp_path: Path, case: str) -> None:
     path.write_text(raw + "\n" + json.dumps(child))
     report = build_corpus(path, tmp_path / "out")
     assert report.quarantined_descendants == 1
-    assert report.records_valid == int(case in ("missing", "unverified"))
+    assert report.records_valid == int(case in ("missing", "unverified", "conflict", "nested"))
 
 
 def test_utf8_preflight_invalidates_stale_corpus(tmp_path: Path) -> None:
@@ -5979,3 +6001,33 @@ def test_utf8_preflight_invalidates_stale_corpus(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="UTF-8"):
         build_corpus(path, out)
     assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_redacted_uncertain_parent_collision(tmp_path: Path, legacy: bool) -> None:
+    parent = _make_open_trace(attempt_id="sec_parent")
+    if legacy:
+        del parent["rights_class"]
+    else:
+        parent["provider_model_verified"] = False
+    child = _make_open_trace(attempt_id="sec_child", tool_trace=_episode("childbody"))
+    child.update(parent_attempt_id="sec_parent", provider_model_verified=True)
+    path = tmp_path / "rows"
+    path.write_text("\n".join(map(json.dumps, [parent, child])))
+    out = tmp_path / "out"
+    report = build_corpus(path, out, BridgeConfig(extra_secrets=("sec_parent", "sec_child")))
+    assert report.records_valid == 0
+    for name in ("sft_train.jsonl", "sft_val.jsonl", "rlvr_tasks.jsonl"):
+        assert not (out / name).read_bytes()
+
+
+def test_split_key_ignores_quarantined_only_ancestor(tmp_path: Path) -> None:
+    clean = _make_open_trace(attempt_id="att_open")
+    closed = _make_open_trace(attempt_id="zz_closed")
+    closed.update(parent_attempt_id="00_closed_parent", tags=["closed_model_non_gym"])
+    path = tmp_path / "rows"
+    path.write_text("\n".join(map(json.dumps, [clean, closed])))
+    out = tmp_path / "out"
+    build_corpus(path, out, BridgeConfig(val_ratio=0))
+    row = json.loads((out / "sft_train.jsonl").read_text())
+    assert row["metadata"]["split_key"] == "att_open"

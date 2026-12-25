@@ -271,15 +271,18 @@ _GYM_MARKERS = frozenset(
 
 
 def _open_parent(obj: Mapping[str, object]) -> bool:
-    fields = {
-        **(_as_dict(obj.get("witness_meta")) or {}),
-        **(_as_dict(obj.get("metadata")) or {}),
-        **obj,
-    }
+    witness = _as_dict(obj.get("witness_meta")) or {}
+    metadata = _as_dict(obj.get("metadata")) or {}
+    for location in (obj, metadata, witness):
+        current: Mapping[str, object] | None = location
+        while current is not None:
+            if current.get("provider_model_verified", True) is not True:
+                return False
+            current = _as_dict(current.get("provenance"))
+    fields = {**witness, **metadata, **obj}
     served = open_identity(fields.get("served_model"))
     return (
         fields.get("rights_class") == "open_weight_oss"
-        and fields.get("provider_model_verified", True) is True
         and served is not None
         and served == open_identity(fields.get("provider_model"))
     )
@@ -329,8 +332,15 @@ def is_gym_quarantined(source: dict[str, object]) -> bool:
                     "provider_models",
                 }:
                     for model in _as_list(item) or [item]:
-                        name = (_as_dict(model) or {}).get("model_name", model)
-                        if isinstance(name, str) and is_closed_model(name):
+                        info = _as_dict(model) or {}
+                        names = (
+                            model,
+                            info.get("model_name"),
+                            info.get("name"),
+                            info.get("model"),
+                            info.get("model_id"),
+                        )
+                        if any(isinstance(name, str) and is_closed_model(name) for name in names):
                             return True
                 if key in _GYM_MARKERS and item is not False:
                     return True
@@ -349,7 +359,8 @@ def is_gym_quarantined(source: dict[str, object]) -> bool:
                     or isinstance(item, str)
                     or "rights" in key
                     or key in _LABEL_KEYS
-                    or key in {"metadata", "witness_meta", "provenance", "turn_provenance"}
+                    or key
+                    in {"metadata", "witness_meta", "provenance", "turn_provenance", "messages"}
                 ) and tagged(item, depth + 1):
                     return True
         return False
@@ -381,32 +392,33 @@ class QuarantineLineage:
         child = child.strip()
         for ancestor in ancestors:
             if ancestor and ancestor.strip() and ancestor.strip() != child:
-                self.children.setdefault(ancestor.strip(), set()).add(child)
+                # Compare raw IDs first: distinct relatives can redact to one ID.
+                parent = self.aliases.get(ancestor.strip(), ancestor.strip())
+                self.children.setdefault(parent, set()).add(self.aliases.get(child, child))
 
     def observe(
         self, obj: Mapping[str, object], *, source: str, redact_with: Sequence[str] | None = None
     ) -> None:
-        def identity(value: str) -> str:
-            value = value.strip()
-            if redact_with is None:
-                return value
-            safe = redact_secrets(value, redact_with)
-            if safe != value:
-                self.aliases[value] = safe
-            return safe
 
         def ids(key: str) -> list[str]:
             value = obj.get(key)
-            return [
-                identity(item)
+            raw = [
+                item.strip()
                 for item in _as_list(value) or [value]
                 if isinstance(item, str) and item.strip()
             ]
+            if redact_with is not None:
+                for item in raw:
+                    safe = redact_secrets(item, redact_with)
+                    if safe != item:
+                        self.aliases[item] = safe
+            return raw
 
         children = ids("attempt_id")
-        self.present.update(children)
+        exported = [self.aliases.get(child, child) for child in children]
+        self.present.update(exported)
         if redact_with is not None and not _open_parent(obj):
-            self.uncertain.update(children)
+            self.uncertain.update(exported)
         chain = ids("lineage_attempt_ids")
         # The harvester writes nearest parent first. This also recovers
         # edges for ancestors whose own rows predate lineage export.
@@ -1184,11 +1196,13 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             continue
 
         receipt_id = _as_nonempty_str(obj.get("receipt_id"))
-        stem = ("receipt", entry.stem)
-        counters.quarantine.observe(obj, source=f"{entry.name}:1", fallback=stem)
-        if not receipt_id:
-            counters.quarantine.blocked.add(stem)
-            index.tainted_receipt_ids.add(entry.stem)
+        stem = entry.stem.strip()
+        counters.quarantine.observe(obj, source=f"{entry.name}:1", fallback=("receipt", stem))
+        if not receipt_id or receipt_id.strip() != stem:
+            for suspect in (stem, receipt_id, receipt_id.strip() if receipt_id else None):
+                if suspect is not None:
+                    counters.quarantine.blocked.add(("receipt", suspect))
+                    index.tainted_receipt_ids.add(suspect)
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
         problem_id = _as_nonempty_str(obj.get("problem_id"))
         verdict = _as_nonempty_str(obj.get("verdict"))

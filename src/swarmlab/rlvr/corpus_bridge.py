@@ -1660,7 +1660,7 @@ def _compute_split_keys_by_attempt(
     Lineage and patches are unioned over ``all_traces`` (every parsed trace, a superset
     of ``pools``), because a rejected trace can still connect two exported families.
 
-    Every connected component is keyed by ``min(attempt_ids_in_class)`` so the
+    Every connected component is keyed by ``min(eligible_ids_in_class)`` so the
     assignment is strictly transitive and independent of input record order.
     Singleton attempts without parents/ancestors, duplicate chats, or duplicate
     patches keep their exact original ``attempt_id`` split key.
@@ -1686,21 +1686,25 @@ def _compute_split_keys_by_attempt(
             else:
                 parent[rl] = rr
 
-    attempt_nodes: set[str] = set()
+    candidates: set[str] = set()
 
     def _register_attempt(aid: str) -> tuple[str, str]:
         node = ("att", aid)
         parent.setdefault(node, node)
-        attempt_nodes.add(aid)
         return node
 
     def _union_lineage(trace: _ParsedTrace) -> tuple[str, str]:
+        eligible = trace.attempt_id.strip() not in excluded
+        if eligible:
+            candidates.add(trace.attempt_id)
         att_node = _register_attempt(trace.attempt_id)
         if not _is_unionable_attempt_id(trace.attempt_id):
             return att_node
         for anc in (trace.parent_attempt_id, trace.root_attempt_id, *trace.lineage_attempt_ids):
             if _is_unionable_attempt_id(anc):
                 assert anc is not None
+                if eligible:
+                    candidates.add(anc)
                 anc_node = _register_attempt(anc)
                 _union(att_node, anc_node)
         return att_node
@@ -1738,7 +1742,7 @@ def _compute_split_keys_by_attempt(
                     _union(att_node, chat_node)
 
     members_by_root: dict[tuple[str, str], list[str]] = {}
-    for aid in attempt_nodes:
+    for aid in candidates:
         # Split keys are exported, so never name a group after a quarantined owner.
         if aid.strip() in excluded:
             continue

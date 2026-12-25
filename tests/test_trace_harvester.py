@@ -1530,7 +1530,7 @@ def test_receipt_attribution_replicate_consistency_and_provenance(tmp_path: Path
             security_acceptance=True,
         )
     _write_json(
-        run_dir / "ledger" / "receipts" / "39-malformed.json",
+        run_dir / "ledger" / "receipts" / f"39{'0' * 30}.json",
         {
             "receipt_id": "39" + "0" * 30,
             "attempt_id": att_corrupt_rep,
@@ -3480,3 +3480,16 @@ def test_uncertain_parent_and_child_share_redaction(tmp_path: Path) -> None:
         tmp_path, HarvestConfig(min_replicates=1, extra_secrets=("sec_parent", "sec_child"))
     )
     assert not traces
+
+
+def test_mismatched_receipt_blocks_family(tmp_path: Path) -> None:
+    _make_problem(tmp_path)
+    _make_attempt(tmp_path, attempt_id="parent")
+    _make_attempt(tmp_path, attempt_id="child", parent_attempt_id="parent")
+    _make_receipt(tmp_path, attempt_id="parent", receipt_id="other")
+    _make_receipt(tmp_path, attempt_id="child", receipt_id="childproof")
+    config = HarvestConfig(min_replicates=1)
+    assert len(harvest_run(tmp_path, config)[0]) == 2
+    receipt = tmp_path / "ledger/receipts/other.json"
+    receipt.rename(receipt.with_name("proof.json"))
+    assert not harvest_run(tmp_path, config)[0]
