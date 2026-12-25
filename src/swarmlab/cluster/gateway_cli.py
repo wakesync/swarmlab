@@ -110,6 +110,7 @@ def load_gateway(path: Path, environ: Mapping[str, str]) -> InferenceGatewayServ
         if slot_tok == key or key in slot_tok or slot_tok in key:
             raise ValueError("upstream key cannot match or overlap a guest token")
     config = InferenceGatewayConfig(
+        run_id=settings.get("SWARMLAB_RUN_ID"),
         bind_host=host,
         bind_port=int(settings.get("SWARMLAB_GATEWAY_PORT", "18900")),
         upstream_base_url=url,

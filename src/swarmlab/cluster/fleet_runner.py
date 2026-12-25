@@ -1315,8 +1315,20 @@ class FleetConfig:
     niche_archive_path: Path | None = None
     harness_policy: HarnessPolicy | None = None
     escalation_llm_factory: LLMFactory | None = None
+    scout_episodes: int = 0
+    require_note_delivery: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.scout_episodes) is not int or self.scout_episodes < 0:
+            raise ValueError("scout_episodes must be a non-negative integer")
+        if self.require_note_delivery and (
+            self.handoff in ("code", "none")
+            or self.board is None
+            or self.board.board_scope == "isolated"
+        ):
+            raise ValueError(
+                "--require-note-delivery requires a shared board and a notes-enabled handoff"
+            )
         if self.gateway is not None and self.escalation_llm_factory is not None:
             raise ValueError("escalation_llm_factory cannot be combined with gateway mode")
         if self.niche_axis not in _NICHE_AXIS_CHOICES:
@@ -1461,6 +1473,10 @@ class FleetSummary:
     scan_timeouts: int = 0
     consecutive_scan_timeouts: int = 0
     promoted: int = 0
+    board_notes_injected_count: int = 0
+    board_post_ids_observed: set[int] = field(default_factory=set[int])
+    read_board_calls: int = 0
+    length_truncation_retries: int = 0
     deferred: int = 0
     cost_usd: float = 0.0
     stop_reason: str = ""
@@ -1495,6 +1511,10 @@ class FleetSummary:
             "consecutive_scan_timeouts": self.consecutive_scan_timeouts,
             "scan_timeout_reason": SCAN_TIMEOUT if self.scan_timeouts else None,
             "promoted": self.promoted,
+            "board_notes_injected_count": self.board_notes_injected_count,
+            "board_post_ids_observed": sorted(self.board_post_ids_observed),
+            "read_board_calls": self.read_board_calls,
+            "length_truncation_retries": self.length_truncation_retries,
             "deferred": self.deferred,
             "cost_usd": round(self.cost_usd, 8),
             "stop_reason": self.stop_reason,
@@ -1707,6 +1727,9 @@ class FleetRunner:
         self.generation = secrets.token_hex(4)
         self._phase = "running"
         self._summary = FleetSummary()
+        self._scout_completed = 0
+        self._scouting = config.scout_episodes > 0
+        self._scout_done = threading.Condition(self._lock)
         self._replays: ThreadPoolExecutor | None = None
         self._pool.witness_concurrency = config.witness_concurrency
         self._board_window_s = 0.0
@@ -1973,6 +1996,7 @@ class FleetRunner:
             )
             self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
             self._stop.set()
+            self._scout_done.notify_all()
             escalated = self._phase == "escalated"
             if escalated:
                 self._cancel_replay.set()
@@ -2373,7 +2397,14 @@ class FleetRunner:
     # -- episodes ---------------------------------------------------------
 
     def _claim_episode(self) -> int | None:
-        with self._lock:
+        with self._scout_done:
+            # Include queued witnesses: returning from run_episode is not verification.
+            while (
+                self._scouting
+                and self._summary.episodes_started > self._scout_completed
+                and not self._stop.is_set()
+            ):
+                self._scout_done.wait()
             if self._stop.is_set():
                 return None
             if not self._config.daemon:
@@ -2395,6 +2426,7 @@ class FleetRunner:
     def _defer(self, reason: str, *, backpressure: bool = False) -> None:
         with self._lock:
             self._summary.episodes_started -= 1
+            self._scout_done.notify_all()
             self._summary.deferred += 1
             if not backpressure:
                 self._consecutive_errors += 1
@@ -3139,6 +3171,7 @@ class FleetRunner:
             self._budget_stop_check(outcome)
             if board_failed:
                 self.stop("board finalization failed")
+        self._complete_scout()
         self.write_status()
         return outcome
 
@@ -3164,6 +3197,10 @@ class FleetRunner:
             if queued:
                 self._pending -= 1
             summary.episodes_finished += 1
+            summary.board_notes_injected_count += outcome.board_notes_injected_count
+            summary.board_post_ids_observed.update(outcome.observed_board_seqs)
+            summary.read_board_calls += outcome.read_board_calls
+            summary.length_truncation_retries += outcome.length_truncation_retries
             summary.cost_usd += outcome.cost_usd
             key = verdict.value if verdict is not None else outcome.status
             summary.verdicts[key] = summary.verdicts.get(key, 0) + 1
@@ -3275,6 +3312,7 @@ class FleetRunner:
             "problem_id": problem.problem_id,
             **leg.model_dump(),
             **outcome.provenance,
+            **outcome.delivery_metrics(),
             "metric": outcome.candidate.metric if outcome.candidate else None,
             "promoted": leg.improved,
             "stretch_tier": leg.hint_tier,
@@ -3286,6 +3324,24 @@ class FleetRunner:
             leg_payload["seed_niche_key"] = seed_niche_key
             leg_payload["result_niche_key"] = result_niche_key
         self._emit("leg.completed", leg_payload)
+
+    def _complete_scout(self) -> None:
+        with self._scout_done:
+            if self._scouting:
+                self._scout_completed += 1
+                if self._summary.promoted or self._scout_completed >= self._config.scout_episodes:
+                    self._scouting = False
+                    self._emit(
+                        "run.lifecycle",
+                        {
+                            "phase": "scout_completed",
+                            "reason": "first_promotion"
+                            if self._summary.promoted
+                            else "scout_budget_reached",
+                            "episodes": self._scout_completed,
+                        },
+                    )
+                self._scout_done.notify_all()
 
     def _niche_reference_for_patch(self, patch_diff: str) -> NicheReference | None:
         """Return niche escalation target for ``patch_diff``, or None if not niche-eligible."""
@@ -3520,6 +3576,10 @@ class FleetRunner:
                         claimed[index] = True
                     try:
                         self._worker_loop(index)
+                    except BaseException:
+                        if self._scouting:
+                            self.stop("scout worker failed")
+                        raise
                     finally:
                         done[index].set()
 
@@ -4417,6 +4477,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--launch-stagger-s", type=float, default=0.0, help="Seconds between initial worker starts"
     )
+    parser.add_argument(
+        "--scout-episodes",
+        type=int,
+        default=0,
+        help="Serialize opening episodes until first promotion or this many completions",
+    )
+    parser.add_argument(
+        "--require-note-delivery",
+        action="store_true",
+        help="Require a shared board and notes-enabled handoff",
+    )
     parser.add_argument("--concurrency", type=int, default=6)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--episodes", type=int, help="Run exactly N episodes, then exit.")
@@ -4897,6 +4968,7 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
 def _referee_hook_factory_from_args(
     args: argparse.Namespace,
     *,
+    run_id: str,
     tasks: Sequence[FleetTask],
     llm_url: str,
     api_key_env: str | None,
@@ -4974,6 +5046,7 @@ def _referee_hook_factory_from_args(
             referee_base_url,
             referee_model,
             api_key_env=referee_api_key_env,
+            extra_headers={"X-SwarmLab-Run-Id": run_id},
             pricing=prices.get(referee_model),
             is_free_route=referee_model in free,
             timeout_s=30.0,
@@ -5044,6 +5117,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             llm_url,
             model,
             api_key_env=api_key_env,
+            extra_headers={"X-SwarmLab-Run-Id": run_id},
             pricing=prices.get(model),
             is_free_route=model in free,
             max_tokens=max_tokens,
@@ -5068,6 +5142,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
                 llm_url,
                 esc_model,
                 api_key_env=api_key_env,
+                extra_headers={"X-SwarmLab-Run-Id": run_id},
                 pricing=prices.get(esc_model),
                 is_free_route=esc_model in free,
                 max_tokens=max_tokens,
@@ -5122,6 +5197,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
     referee_hook_factory = _referee_hook_factory_from_args(
         args,
         tasks=tasks,
+        run_id=run_id,
         llm_url=llm_url,
         api_key_env=api_key_env,
         prices=prices,
@@ -5148,6 +5224,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         llm_factory=llm_factory,
         ledger_root=Path(args.ledger),
         concurrency=int(args.concurrency),
+        scout_episodes=getattr(args, "scout_episodes", 0),
+        require_note_delivery=getattr(args, "require_note_delivery", False),
         launch_stagger_s=float(args.launch_stagger_s),
         episodes=None if args.daemon else int(args.episodes),
         daemon=bool(args.daemon),

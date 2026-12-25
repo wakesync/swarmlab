@@ -922,6 +922,9 @@ def test_shared_notes_arm_shares_findings_failures_and_frontier_metadata_without
     ep2_traj = next(t for t in trajectories if t.attempt_id == ep2_attempt.attempt_id)
     transcript_path = tmp_path / "ledger" / "transcripts" / f"{ep2_traj.trajectory_id}.json"
     transcript_doc = json.loads(transcript_path.read_text(encoding="utf-8"))
+    assert transcript_doc["transcript"]["board_post_ids_observed"] == observed_seqs
+    assert transcript_doc["transcript"]["read_board_calls"] == 3
+    assert transcript_doc["transcript"]["board_notes_injected_count"] > 0
     assert transcript_doc["transcript"]["observed_board_seqs"] == observed_seqs
     assert transcript_doc["transcript"]["observed_board_hashes"] == observed_hashes
     assert len(transcript_doc["transcript"]["board_reads"]) == 4

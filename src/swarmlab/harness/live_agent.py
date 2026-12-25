@@ -255,6 +255,7 @@ SESSION_AFFINITY_HEADER = "X-Session-Affinity"
 MAX_SESSION_AFFINITY_CHARS = 256
 GUEST_REPO_DIR = "/work/repo"
 TOOL_NAMES: tuple[str, ...] = ("bash", "read_file", "write_file", "edit_file", "search", "finish")
+MAX_LENGTH_RETRIES = 1
 BOARD_TOOL_NAME = "read_board"
 type BoardKindFilter = Literal["all", "finding", "failure", "frontier"]
 VALID_BOARD_KINDS: tuple[BoardKindFilter, ...] = ("all", "finding", "failure", "frontier")
@@ -5869,9 +5870,13 @@ class LiveRunOutcome:
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    board_notes_injected_count: int = 0
+    read_board_calls: int = 0
+    length_truncation_retries: int = 0
     observed_board_seqs: tuple[int, ...] = ()
     observed_board_hashes: tuple[str, ...] = ()
     board_reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
     # Host-attested hardware profile of the selected Witness replay (or screen).
     host_telemetry: HostTelemetrySummary | None = None
 
@@ -5879,6 +5884,15 @@ class LiveRunOutcome:
 
     # Only populated for a completed, trusted screen with negative evidence.
     screen_dead_end: str | None = None
+
+    def delivery_metrics(self) -> dict[str, object]:
+        # Sequence numbers are the signed board's run-local post identifiers.
+        return {
+            "board_notes_injected_count": self.board_notes_injected_count,
+            "board_post_ids_observed": list(self.observed_board_seqs),
+            "read_board_calls": self.read_board_calls,
+            "length_truncation_retries": self.length_truncation_retries,
+        }
 
     @property
     def provenance(self) -> dict[str, str]:
@@ -5921,6 +5935,7 @@ class _EpisodeBoardState:
 
     observed_posts: dict[int, str] = field(default_factory=dict[int, str])
     reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    injected_count: int = 0
     tool_read_calls: int = 0
 
     def record(
@@ -5933,6 +5948,8 @@ class _EpisodeBoardState:
         post_seqs: Sequence[int],
         post_hashes: Sequence[str],
     ) -> dict[str, object]:
+        if source in ("initial", "digest"):
+            self.injected_count += len(post_seqs)
         for idx, seq in enumerate(post_seqs):
             if seq not in self.observed_posts:
                 digest = post_hashes[idx] if idx < len(post_hashes) else ""
@@ -6511,6 +6528,7 @@ class LiveMicroVMAgent:
         if (
             hint is not None
             and hint.handoff in ("code+notes", "code+summary")
+            and hint.board_notes
             and hint.board_post_seqs
         ):
             initial_entry = board_state.record(
@@ -6808,6 +6826,7 @@ class LiveMicroVMAgent:
             outcome.observed_board_seqs = tuple(board_state.observed_posts.keys())
             outcome.observed_board_hashes = tuple(board_state.observed_posts.values())
             outcome.board_reads = list(board_state.reads)
+            outcome.board_notes_injected_count = board_state.injected_count
             with contextlib.suppress(WorkerError):
                 self._worker.delete_session(session.session_id)
             self._emit("vm.session", {"phase": "deleted", "node": session.node})
@@ -7010,7 +7029,9 @@ class LiveMicroVMAgent:
                 lines.append(format_host_telemetry_brief(hint.best_host_telemetry, label="Best"))
         if self._limits.profile_summary:
             lines.append("Profile: " + sanitize_untrusted_hint(self._limits.profile_summary, 600))
-        if self._turn0_journal is not None or self._turn0_ledger_db is not None:
+        if not (hint and hint.handoff in ("code", "none")) and (
+            self._turn0_journal is not None or self._turn0_ledger_db is not None
+        ):
             history = extract_dead_ends(
                 journal=self._turn0_journal,
                 ledger_db=self._turn0_ledger_db,
@@ -7269,6 +7290,24 @@ class LiveMicroVMAgent:
             )
         )
         if not calls:
+            if completion.finish_reason == "length":
+                if (
+                    outcome.length_truncation_retries >= MAX_LENGTH_RETRIES
+                    or turn + 1 >= limits.max_turns
+                    or (
+                        self._refinement_deadline_turn is not None
+                        and turn >= self._refinement_deadline_turn
+                    )
+                ):
+                    return True, False, True, False
+                outcome.length_truncation_retries += 1
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Your reply hit the token limit without a tool call. Invoke the next tool immediately or call finish concisely.",
+                    }
+                )
+                return False, False, True, False
             messages.append(
                 {
                     "role": "user",
@@ -7297,6 +7336,7 @@ class LiveMicroVMAgent:
                     finished=False,
                 )
             elif call.name == BOARD_TOOL_NAME:
+                outcome.read_board_calls += 1
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )
@@ -7631,6 +7671,7 @@ class LiveMicroVMAgent:
             "run_status": outcome.status,
             "turns": str(outcome.turns),
             "tool_calls": str(outcome.tool_calls),
+            **{k: json.dumps(v) for k, v in outcome.delivery_metrics().items()},
             "session_node": session.node,
             "session_daemon_id": session.daemon_id,
             "cost_usd": f"{outcome.cost_usd:.8f}",
@@ -8030,6 +8071,7 @@ class LiveMicroVMAgent:
                 "touched_paths": list(trace.gate.touched_paths),
             },
             "exec_journal": list(self._journal.events),
+            **outcome.delivery_metrics(),
             "board_reads": list(outcome.board_reads),
             "observed_board_seqs": list(outcome.observed_board_seqs),
             "observed_board_hashes": list(outcome.observed_board_hashes),

@@ -525,6 +525,7 @@ def test_cli_referee_model_wires_base_url_and_api_key_env(
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
+            captured["run_id"] = self.headers.get("X-SwarmLab-Run-Id")
             raw = self.rfile.read(length)
             captured["path"] = self.path
             captured["auth"] = self.headers.get("Authorization")
@@ -562,6 +563,14 @@ def test_cli_referee_model_wires_base_url_and_api_key_env(
         args = build_parser().parse_args(
             [
                 *_base_cli_args(tmp_path),
+                "--run-id",
+                "trusted-test-run",
+                "--scout-episodes",
+                "1",
+                "--llm-url",
+                f"http://127.0.0.1:{port}/v1",
+                "--api-key-env",
+                "CUSTOM_REF_KEY",
                 "--referee-enabled",
                 "--referee-model",
                 "openai:tier:referee",
@@ -590,7 +599,11 @@ def test_cli_referee_model_wires_base_url_and_api_key_env(
         assert res.confidence == 92
         assert captured["path"] == "/v1/chat/completions"
         assert captured["auth"] == "Bearer ref-secret-token-12345"
+        assert captured.pop("run_id") == cfg.run_id == "trusted-test-run"
+        assert cfg.scout_episodes == 1
         assert captured["body"]["model"] == "openai:tier:referee"
+        cfg.llm_factory(0).complete([{"role": "user", "content": "test"}])
+        assert captured["run_id"] == cfg.run_id
     finally:
         httpd.shutdown()
         httpd.server_close()

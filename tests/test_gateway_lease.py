@@ -893,6 +893,7 @@ class Upstream:
 
     usage_tokens: int = 5000
     calls: int = 0
+    run_ids: list[str] = field(default_factory=list[str])
     session_keys: list[str] = field(default_factory=list[str])
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -926,6 +927,7 @@ class Upstream:
                 raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 with owner.lock:
                     owner.calls += 1
+                    owner.run_ids.append(self.headers.get("X-SwarmLab-Run-Id", ""))
                     owner.session_keys.append(self.headers.get("X-SwarmLab-Session-Key", ""))
                 data = owner.reply(json.loads(raw))
                 self.send_response(200)
@@ -1014,6 +1016,7 @@ def test_sequential_runners_reusing_run_id_never_replay_each_other(
             nonces.append(slots.nonce)
             generations.append(runner.generation)
         events = gateway.telemetry_events()
+    assert upstream.run_ids == ["same-run"] * upstream.calls
     # With identical episode IDs, only the nonce separates the turn keys.
     assert nonces[0] != nonces[1]
     assert (generations[0] == generations[1]) is fixed_generation

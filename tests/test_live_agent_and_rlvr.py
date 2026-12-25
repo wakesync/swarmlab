@@ -5126,9 +5126,18 @@ def test_relay_quorum(
 
 @pytest.mark.parametrize("mode", ["code", "none"])
 def test_code_handoff_blocks_board(
-    mode: Literal["code", "none"], tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+    mode: Literal["code", "none"],
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from swarmlab.harness.live_agent import FrontierHint
+
+    def reject_history(**kwargs: object) -> None:
+        pytest.fail("prose history read")
+
+    monkeypatch.setattr("swarmlab.harness.live_agent.extract_dead_ends", reject_history)
 
     events: list[str] = []
 
@@ -5143,6 +5152,9 @@ def test_code_handoff_blocks_board(
         tmp_path,
         *workers[:2],
         board_reader=reject,
+        limits=AgentLimits(turn0_brief_enabled=True),
+        turn0_journal=tmp_path / "journal",
+        turn0_ledger_db=tmp_path / "ledger.db",
         on_event=record_event,
     )
     outcome = agent.run(
@@ -5714,3 +5726,40 @@ def test_guest_edit_cmd_length_cap_is_recoverable(
         assert ok.ok and (tmp_path / "src/big.py").read_text() == "x = 2\n"
     finally:
         workers[0].sessions.pop(sid)
+
+
+@pytest.mark.parametrize(("turns", "lengths", "expected"), [(1, 1, 0), (6, 6, 1), (6, 1, 1)])
+def test_length_retry(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    turns: int,
+    lengths: int,
+    expected: int,
+) -> None:
+    original = ScriptedSteps.complete
+    replies = 0
+
+    def complete(self: ScriptedSteps, *args: Any, **kwargs: Any) -> ChatCompletion:
+        nonlocal replies
+        replies += 1
+        if replies <= lengths:
+            return ChatCompletion(
+                content="partial",
+                tool_calls=(),
+                usage=LLMUsage(1, 1, 2, 0.0, "free"),
+                finish_reason="length",
+                latency_ms=1,
+                model="steps",
+            )
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ScriptedSteps, "complete", complete)
+    result = _live(problem, tmp_path, *workers[:2], limits=AgentLimits(max_turns=turns)).run()
+    assert result.length_truncation_retries == expected
+    assert json.dumps(result.messages).count("hit the token limit") == expected
+    if lengths >= turns:
+        assert replies == min(2, turns)
+    else:
+        assert result.attempt and result.attempt.metadata["length_truncation_retries"] == "1"
