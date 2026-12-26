@@ -652,6 +652,62 @@ def test_shared_parent(tmp_path: Path) -> None:
     assert result.returncode == 4 and "Unsafe output parent" in result.stderr
 
 
+def test_cli_promotion_contract(tmp_path: Path) -> None:
+    prose, example = cli("--help").stdout.split(
+        "Python example (pass the command and its arguments without --out-dir):\n"
+    )
+    contract = " ".join(prose.split())
+    for rule in (
+        "Automation: promote only if this script exits 0 and its entire stdout is "
+        "PROMOTE_CHECKPOINT with at most one final newline. Otherwise do not promote.",
+        "Capture stdout directly and keep stderr separate.",
+        "Check the script's own exit status, never the pipeline's.",
+        "Use a fresh --out-dir each time. diff.json is for audit only, never a fallback.",
+        "A reused folder can contain an old promoting report even after a failed run.",
+        "--help and -h exit 0 without comparing checkpoints.",
+        "A pipeline like | tee without pipefail can hide the script's failure.",
+        "Using local or export with command substitution can mask the exit status.",
+        "The example exits 0 only for promotion.",
+    ):
+        assert rule in contract
+
+    producer = """import sys
+from pathlib import Path
+_, text, status, flag, folder = sys.argv
+out = Path(folder)
+assert flag == "--out-dir" and not out.exists()
+out.mkdir()
+print("noise:", out, file=sys.stderr)
+sys.stdout.buffer.write(text.encode())
+sys.exit(int(status))
+"""
+    good = "PROMOTE_CHECKPOINT"
+    for text, status, promote in (
+        (good, 0, True),
+        (good + "\n", 0, True),
+        (good + "\n\n", 0, False),
+        (good + "\r\n", 0, False),
+        (good + " ", 0, False),
+        (good + "\nHOLD\n", 0, False),
+        ("HOLD\n", 0, False),
+        ("", 0, False),
+        (good + "\n", 1, False),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-c", example, sys.executable, "-c", producer, text, str(status)],
+            env={**os.environ, "TMPDIR": str(tmp_path)},
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.stdout == (b"promote\n" if promote else b"do not promote\n")
+        assert result.returncode == (0 if promote else 1)
+        noise, audit = result.stderr.decode().splitlines()
+        folder = Path(noise.removeprefix("noise: "))
+        assert folder.is_relative_to(tmp_path) and folder.is_dir()
+        assert audit == f"Audit folder, if written: {folder}"
+
+
 def test_cli(pair: Pair, tmp_path: Path) -> None:
     help_text = cli("--help")
     assert help_text.returncode == 0 and "unsigned" in help_text.stdout
