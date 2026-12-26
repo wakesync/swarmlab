@@ -1304,6 +1304,8 @@ class FleetConfig:
     witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
     witness_admission_group: str | None = None
+    stale_patch_policy: str = "reject"
+    stale_patch_threshold: float = 0.0
     witness_screen: WitnessScreenPolicy | None = None
     witness_futility_stop: bool = False
     referee_hook: TurnRefereeHook | None = None
@@ -1404,6 +1406,15 @@ class FleetConfig:
             raise ValueError(
                 "allow_same_host_witness cannot be combined with verified_oracle evidence_floor"
             )
+        if (
+            self.stale_patch_policy not in ("reject", "rebase", "port")
+            or not 0 <= self.stale_patch_threshold <= 1
+        ):
+            raise ValueError("invalid stale patch policy or fractional threshold")
+        if self.stale_patch_policy != "reject" and (
+            self.witness_screen is None or self.handoff == "none"
+        ):
+            raise ValueError("stale salvage requires Witness screening and code handoff")
         if self.witness_screen is not None and self.allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
         if self.witness_screen is not None and self.allow_same_host_witness:
@@ -1498,6 +1509,16 @@ class FleetSummary:
     # Worker slots that ended with an exception, as "slot-NN: ErrorType".
     slot_failures: list[str] = field(default_factory=list[str])
 
+    stale_patches_saved: int = 0
+
+    stale_rebase_merged: int = 0
+
+    stale_port_attempted: int = 0
+
+    stale_port_succeeded: int = 0
+
+    stale_skipped_dominated: int = 0
+
     def note_infrastructure(self, reason: str) -> None:
         """Keep the first reason, but let a real failure replace backpressure."""
         if self.infrastructure_error in (None, *BACKPRESSURE_REASONS):
@@ -1505,6 +1526,11 @@ class FleetSummary:
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
+            "stale_patches_saved": self.stale_patches_saved,
+            "stale_rebase_merged": self.stale_rebase_merged,
+            "stale_port_attempted": self.stale_port_attempted,
+            "stale_port_succeeded": self.stale_port_succeeded,
+            "stale_skipped_dominated": self.stale_skipped_dominated,
             "episodes_started": self.episodes_started,
             "episodes_finished": self.episodes_finished,
             "submitted": self.submitted,
@@ -3077,6 +3103,9 @@ class FleetRunner:
                     sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
                     board_reader=board_reader,
                     policy=self._policy,
+                    stale_policy=self._config.stale_patch_policy,
+                    stale_threshold=self._config.stale_patch_threshold,
+                    current_frontier=lambda: self.frontier_hint(problem.problem_id),
                     witness_screen=self._config.witness_screen,
                     referee_hook=(
                         self._config.referee_hook_factory()
@@ -3190,6 +3219,7 @@ class FleetRunner:
         finally:
             self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id
+        hint = outcome.leg_hint or hint
         outcome.leg_hint = (
             replace(
                 hint,
@@ -3355,6 +3385,11 @@ class FleetRunner:
             summary = self._summary
             if own is not None:
                 self._settle_pending(own)
+            summary.stale_patches_saved += outcome.stale_counts["stale_patches_saved"]
+            summary.stale_rebase_merged += outcome.stale_counts["stale_rebase_merged"]
+            summary.stale_port_attempted += outcome.stale_counts["stale_port_attempted"]
+            summary.stale_port_succeeded += outcome.stale_counts["stale_port_succeeded"]
+            summary.stale_skipped_dominated += outcome.stale_counts["stale_skipped_dominated"]
             summary.episodes_finished += 1
             summary.board_notes_injected_count += outcome.board_notes_injected_count
             summary.board_post_ids_observed.update(outcome.observed_board_seqs)
@@ -4728,6 +4763,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Regular non-symlink UTF-8 file (truncated at 4096 bytes) for v2 profile summary text.",
     )
     parser.add_argument(
+        "--stale-patch-policy", choices=("reject", "rebase", "port"), default="reject"
+    )
+    parser.add_argument(
+        "--stale-patch-threshold",
+        type=float,
+        default=0.0,
+        help="Fraction slower than local parent allowed before salvage (0..1)",
+    )
+    parser.add_argument(
         "--witness-screen-cmd",
         default=None,
         help="Optional Tier 1 fast isolated Witness screen command (parsed with shlex.split).",
@@ -5486,6 +5530,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
+        stale_patch_policy=getattr(args, "stale_patch_policy", "reject"),
+        stale_patch_threshold=getattr(args, "stale_patch_threshold", 0.0),
         witness_screen=witness_screen,
         witness_futility_stop=bool(getattr(args, "witness_futility_stop", False)),
         referee_hook_factory=referee_hook_factory,

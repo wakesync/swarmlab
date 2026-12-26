@@ -123,6 +123,7 @@ On a coordinator, `swarmlab gc` sweeps only the temporary directories of the Ope
 ## Playbooks
 
 - [JobTicket v7 replay and continuity](design/jobticket-v7-p2-resolutions.md)
+- [Stale patch salvage](design/stale-patch-salvage.md)
 - [v2 sandbox and Cedar policy architecture (proposed)](specs/v2-sandbox-policy-architecture.md)
 
 Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
