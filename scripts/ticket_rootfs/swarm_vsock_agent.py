@@ -27,8 +27,8 @@ PORT = 5000
 MAX_REQUEST = 65536
 # Two streams at six JSON bytes per character stay under the host's 8 MiB reply cap.
 MAX_STREAM = 640 * 1024
-# The longest command the worker daemon accepts is 1800 seconds.
-MAX_TIMEOUT = 3600
+# Only formal PID 1 opts in. The host still enforces the configured worker ceiling.
+MAX_TIMEOUT = 18000 if os.environ.get("SWARMLAB_FORMAL_GUEST") == "1" else 3600
 # Same text as TRUNCATION_MARKER in src/swarmlab/sandbox/protocol.py.
 TRUNCATION_MARKER = "swarm-vsock-agent: output truncated"
 ENV_FILE = Path("/etc/swarmlab-guest.env")

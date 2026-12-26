@@ -237,7 +237,7 @@ def test_anomalies() -> None:
 
 @pytest.mark.parametrize("enable_pmu", [False, True])
 def test_window(tmp_path: Path, enable_pmu: bool) -> None:
-    daemon = MagicMock(cores=(), active_verifies=1, node="test", enable_pmu=enable_pmu)
+    daemon = MagicMock(stage_mib=0, cores=(), active_verifies=1, node="test", enable_pmu=enable_pmu)
     daemon._acquire.return_value = None
     daemon._reserve_resources.return_value = (1, 1)
     daemon._workspace.return_value = nullcontext((tmp_path, "a" * 40, True))

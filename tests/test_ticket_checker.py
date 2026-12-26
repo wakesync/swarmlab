@@ -879,3 +879,12 @@ def test_guest_agent_reaps_the_dropped_user_after_a_timeout(tmp_path: Path) -> N
     assert log.read_text().splitlines() == ["bash -c true"]
     assert run("sleep 30", str(tmp_path), 0.5, env, (str(fake),))["exit_code"] == 124
     assert log.read_text().splitlines()[1:] == ["bash -c sleep 30", "bash -c kill -KILL -1"]
+
+
+def test_formal_guest_timeout_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SWARMLAB_FORMAL_GUEST", "1")
+    agent = run_path(str(RECIPE / "swarm_vsock_agent.py"))
+    assert agent["MAX_TIMEOUT"] == 18000
+    handle = cast(Callable[[bytes, dict[str, str]], object], agent["handle"])
+    with pytest.raises(ValueError, match="invalid timeout"):
+        handle(b'{"cmd":"true","timeout":18001}\n', {})

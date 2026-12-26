@@ -112,21 +112,16 @@ def test_unknown_track_fails_closed(name: str) -> None:
     assert caught.value.code == 2
 
 
-def test_plan_reports_worker_limits_that_block_the_witness() -> None:
-    errors = runner.worker_limit_errors(runner.build_problem(DEFAULT_TRACK))
-    assert any("mem_mib=24576" in error for error in errors)
-    assert any("timeout_s=14940" in error for error in errors)
-
-
 def test_worker_limits_include_the_fleet_vm_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     problem = runner.build_problem(DEFAULT_TRACK)
+    assert runner.worker_limit_errors(problem) == []
+    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 32768)
+    assert runner.worker_limit_errors(problem) == []
+    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 32769)
     errors = runner.worker_limit_errors(problem)
-    assert any("VMShape" in error and "128..8192" in error for error in errors)
+    assert any("VMShape" in error for error in errors)
+    assert any("/v1/verify rejects mem_mib" in error for error in errors)
     assert set(errors) <= set(_blockers())
-    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 8192)
-    assert not any("VMShape" in error for error in runner.worker_limit_errors(problem))
-    monkeypatch.setattr(runner, "WITNESS_MEM_MIB", 8193)
-    assert any("VMShape" in error for error in runner.worker_limit_errors(problem))
 
 
 def _blockers(*extra: str) -> list[str]:
