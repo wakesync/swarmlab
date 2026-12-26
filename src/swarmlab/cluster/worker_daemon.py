@@ -53,6 +53,7 @@ from swarmlab.contracts.models import (
     witness_receipt_signing_payload,
 )
 from swarmlab.contracts.witness_output import observe_verifier_output
+from swarmlab.contracts.worker_limits import MAX_EXEC_CMD_CHARS
 from swarmlab.core.hibernation import EventSink, SessionCapabilities, ThinkPhase
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
@@ -552,7 +553,7 @@ def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
 
 class _Exec(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    cmd: str = Field(min_length=1, max_length=65535)
+    cmd: str = Field(min_length=1, max_length=MAX_EXEC_CMD_CHARS)
     cwd: str = Field(default="/work/repo", min_length=1, max_length=4096)
     timeout_s: int = Field(default=120, ge=1, le=18000)
 

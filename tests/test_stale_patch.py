@@ -12,8 +12,10 @@ import pytest
 
 from swarmlab.cluster.fleet_runner import FleetRunner
 from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.worker_daemon import _Exec
 from swarmlab.harness import live_agent as live
 from swarmlab.harness import stale_patch as stale
+from swarmlab.rlvr.trace_harvester import _MutableCounters, _verify_transcript
 from swarmlab.rsi.ab_report_verifier import _reconcile_turns
 from test_map_elites_fleet import _make_config, _make_outcome
 from test_two_stage_witness import (
@@ -26,6 +28,7 @@ from test_two_stage_witness import (
 
 
 def test_archive(tmp_path: Path) -> None:
+    tmp_path.chmod(0o2700)
     digest = ""
     for _ in range(2):
         digest = stale.archive(tmp_path, "base", "parent", "content")
@@ -189,7 +192,21 @@ class TestAgentStub(live.LiveMicroVMAgent):
 
 
 @pytest.mark.parametrize(
-    "case", ["success", "advance", "prose", "budget", "edit", "added", "niche", "build", "llm"]
+    "case",
+    [
+        "success",
+        "advance",
+        "prose",
+        "budget",
+        "edit",
+        "added",
+        "niche",
+        "build",
+        "llm",
+        "nested",
+        "medium",
+        "large",
+    ],
 )
 def test_episode(tmp_path: Path, case: str) -> None:
     cfg = _make_config(tmp_path / "fleet", niche_archive=False)
@@ -201,7 +218,7 @@ def test_episode(tmp_path: Path, case: str) -> None:
     latest = live.FrontierHint(
         1,
         parent,
-        seed_patch=_sample_patch(value="3"),
+        seed_patch=_sample_patch(value="3" * {"medium": 69000, "large": 130000}.get(case, 1)),
         seed_attempt_id=parent,
         seed_niche_key="app.py",
         seed_parent_metric=1,
@@ -211,6 +228,7 @@ def test_episode(tmp_path: Path, case: str) -> None:
 
     class Guest(StubWorker):
         def exec(self, session_id: str, cmd: str, *, timeout_s: int = 120) -> live.ExecResult:
+            _Exec(cmd=cmd, timeout_s=timeout_s)
             val = next(outputs)
             fail = (
                 case == "build"
@@ -234,6 +252,8 @@ def test_episode(tmp_path: Path, case: str) -> None:
 
     finish = _tool_turn("finish", {"summary": "done"})
     reply = "prose" if case == "prose" else '[{"path":"app.py","old":"missing","new":"ok"}]'
+    if case == "nested":
+        reply = "[" * 23000
     model = "qwen/qwen3-coder"
     chat = Chat(
         [
@@ -292,6 +312,11 @@ def test_episode(tmp_path: Path, case: str) -> None:
         assert out.status == {"budget": "budget_exhausted", "llm": "llm_error"}.get(
             case, "no_patch"
         ), out.error
+        if case in ("nested", "medium", "large"):
+            runner = RecordingRunner(_make_config(tmp_path / "account", niche_archive=False))
+            runner._account(problem, out)
+            assert runner._consecutive_errors == 0
+            assert chat.calls == (2 if case == "nested" else 1)
         return
     assert agent.pending_submission, (out.status, out.stale_counts, list(outputs), chat.calls)
     if case == "advance":
@@ -303,7 +328,17 @@ def test_episode(tmp_path: Path, case: str) -> None:
     assert out.attempt and out.attempt.parent_attempt_id == parent
     if case == "niche":
         return
-    assert out.leg_hint == latest and out.messages[-1]["content"] == reply
+    assert out.leg_hint == latest and out.port_messages[-1]["content"] == reply
+    assert out.trajectory and out.transcript_path
+    assert (
+        json.loads(out.transcript_path.read_text())["transcript"]["port_messages"]
+        == out.port_messages
+    )
+    steps = [dict(step.model_dump(), tool=step.tool_name) for step in out.trajectory.steps]
+    assert (
+        _verify_transcript(cfg.ledger_root, out.trajectory.model_dump(), steps, _MutableCounters())
+        == "verified"
+    )
     out.leg_id = out.attempt.attempt_id
     runner = RecordingRunner(_make_config(tmp_path / "account", niche_archive=False))
     runner._account(cfg.tasks[0].problem, out)

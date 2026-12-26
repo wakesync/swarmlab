@@ -6305,6 +6305,7 @@ class LiveRunOutcome:
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    port_messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     board_notes_injected_count: int = 0
     read_board_calls: int = 0
     length_truncation_retries: int = 0
@@ -7066,7 +7067,10 @@ class LiveMicroVMAgent:
             outcome.turns += 1
             if not record_turn(response, turn):
                 raise LLMClientError("escalation model crossed data rights lane")
-            messages.extend([request, {"role": "assistant", "content": response.content or ""}])
+            # The tool-free port is a separate conversation, not a native tool turn.
+            outcome.port_messages.extend(
+                [request, {"role": "assistant", "content": response.content or ""}]
+            )
             return (response.content or "").strip()
 
         referee_baseline = self._effective_baseline_metric()
@@ -7404,7 +7408,7 @@ class LiveMicroVMAgent:
                             latest.best_attempt_id,
                             diff.diff,
                         )
-                    except (ValueError, ReplayDeferred, OSError):
+                    except (ValueError, RecursionError, ReplayDeferred, OSError):
                         outcome.status = "no_patch"
                         return outcome
                     except BudgetExceededError as exc:
@@ -8714,6 +8718,7 @@ class LiveMicroVMAgent:
         )
         transcript: dict[str, object] = {
             "messages": messages,
+            **({"port_messages": outcome.port_messages} if outcome.port_messages else {}),
             **({"turn_provenance": outcome.turn_provenance} if outcome.provenance else {}),
             "status": outcome.status,
             "session_node": session.node,

@@ -8,8 +8,9 @@ import os
 import re
 import secrets
 import shlex
-import stat
 from pathlib import Path
+
+from swarmlab.contracts.worker_limits import MAX_EXEC_CMD_CHARS
 
 COUNTERS = (
     "stale_patches_saved",
@@ -32,7 +33,7 @@ def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
             os.close(fd)
             fd = child
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
             raise PermissionError("unsafe submission archive")
         digest = hashlib.sha256(patch.encode()).hexdigest()
         name = secrets.token_hex(16)
@@ -138,6 +139,6 @@ def command(
     cmd = shlex.join(
         ["python3", "-I", "-c", _SCRIPT, json.dumps([base, seed, submitted, best, edits])]
     )
-    if len(cmd.encode()) > 120000:
+    if len(cmd) > MAX_EXEC_CMD_CHARS:
         raise ValueError("stale patch too large")
     return cmd
