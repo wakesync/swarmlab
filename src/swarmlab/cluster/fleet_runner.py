@@ -1304,6 +1304,8 @@ class FleetConfig:
     witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
     witness_admission_group: str | None = None
+    stale_patch_policy: str = "reject"
+    stale_patch_threshold: float = 0.0
     witness_screen: WitnessScreenPolicy | None = None
     witness_futility_stop: bool = False
     referee_hook: TurnRefereeHook | None = None
@@ -1404,6 +1406,15 @@ class FleetConfig:
             raise ValueError(
                 "allow_same_host_witness cannot be combined with verified_oracle evidence_floor"
             )
+        if (
+            self.stale_patch_policy not in ("reject", "rebase", "port")
+            or not 0 <= self.stale_patch_threshold <= 1
+        ):
+            raise ValueError("invalid stale patch policy or fractional threshold")
+        if self.stale_patch_policy != "reject" and (
+            self.witness_screen is None or self.handoff == "none"
+        ):
+            raise ValueError("stale salvage requires Witness screening and code handoff")
         if self.witness_screen is not None and self.allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
         if self.witness_screen is not None and self.allow_same_host_witness:
@@ -3077,6 +3088,9 @@ class FleetRunner:
                     sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
                     board_reader=board_reader,
                     policy=self._policy,
+                    stale_policy=self._config.stale_patch_policy,
+                    stale_threshold=self._config.stale_patch_threshold,
+                    current_frontier=lambda: self.frontier_hint(problem.problem_id),
                     witness_screen=self._config.witness_screen,
                     referee_hook=(
                         self._config.referee_hook_factory()
@@ -4728,6 +4742,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Regular non-symlink UTF-8 file (truncated at 4096 bytes) for v2 profile summary text.",
     )
     parser.add_argument(
+        "--stale-patch-policy", choices=("reject", "rebase", "port"), default="reject"
+    )
+    parser.add_argument(
+        "--stale-patch-threshold",
+        type=float,
+        default=0.0,
+        help="Fraction slower than local parent allowed before salvage (0..1)",
+    )
+    parser.add_argument(
         "--witness-screen-cmd",
         default=None,
         help="Optional Tier 1 fast isolated Witness screen command (parsed with shlex.split).",
@@ -5486,6 +5509,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
+        stale_patch_policy=getattr(args, "stale_patch_policy", "reject"),
+        stale_patch_threshold=getattr(args, "stale_patch_threshold", 0.0),
         witness_screen=witness_screen,
         witness_futility_stop=bool(getattr(args, "witness_futility_stop", False)),
         referee_hook_factory=referee_hook_factory,

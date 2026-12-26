@@ -324,6 +324,9 @@ def test_tier1_screen_rejection_skips_tier2_and_never_promotes(
         nonlocal tier1_calls, tier2_calls
         if cmd == screen_cmd_str:
             tier1_calls += 1
+            saved = list((tmp_path / "ledger" / "submitted-patches").glob("*.json"))
+            assert len(saved) == 1
+            assert json.loads(saved[0].read_text())["patch_diff"] == _sample_patch()
             return screen_exit, screen_stdout, False, True
         if cmd == full_cmd_str:
             tier2_calls += 1
