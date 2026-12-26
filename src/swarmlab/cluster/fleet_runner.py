@@ -1509,6 +1509,16 @@ class FleetSummary:
     # Worker slots that ended with an exception, as "slot-NN: ErrorType".
     slot_failures: list[str] = field(default_factory=list[str])
 
+    stale_patches_saved: int = 0
+
+    stale_rebase_merged: int = 0
+
+    stale_port_attempted: int = 0
+
+    stale_port_succeeded: int = 0
+
+    stale_skipped_dominated: int = 0
+
     def note_infrastructure(self, reason: str) -> None:
         """Keep the first reason, but let a real failure replace backpressure."""
         if self.infrastructure_error in (None, *BACKPRESSURE_REASONS):
@@ -1516,6 +1526,11 @@ class FleetSummary:
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
+            "stale_patches_saved": self.stale_patches_saved,
+            "stale_rebase_merged": self.stale_rebase_merged,
+            "stale_port_attempted": self.stale_port_attempted,
+            "stale_port_succeeded": self.stale_port_succeeded,
+            "stale_skipped_dominated": self.stale_skipped_dominated,
             "episodes_started": self.episodes_started,
             "episodes_finished": self.episodes_finished,
             "submitted": self.submitted,
@@ -3204,6 +3219,7 @@ class FleetRunner:
         finally:
             self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id
+        hint = outcome.leg_hint or hint
         outcome.leg_hint = (
             replace(
                 hint,
@@ -3369,6 +3385,11 @@ class FleetRunner:
             summary = self._summary
             if own is not None:
                 self._settle_pending(own)
+            summary.stale_patches_saved += outcome.stale_counts["stale_patches_saved"]
+            summary.stale_rebase_merged += outcome.stale_counts["stale_rebase_merged"]
+            summary.stale_port_attempted += outcome.stale_counts["stale_port_attempted"]
+            summary.stale_port_succeeded += outcome.stale_counts["stale_port_succeeded"]
+            summary.stale_skipped_dominated += outcome.stale_counts["stale_skipped_dominated"]
             summary.episodes_finished += 1
             summary.board_notes_injected_count += outcome.board_notes_injected_count
             summary.board_post_ids_observed.update(outcome.observed_board_seqs)

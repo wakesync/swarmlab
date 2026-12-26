@@ -1,12 +1,14 @@
 """Stale submission helpers. Git and candidate builds run only in a disposable worker VM."""
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import shlex
-import tempfile
+import stat
 from pathlib import Path
 
 COUNTERS = (
@@ -19,14 +21,34 @@ COUNTERS = (
 
 
 def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
-    directory = root / "submitted-patches"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    digest = hashlib.sha256(patch.encode()).hexdigest()
-    with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf8", delete=False) as f:
-        json.dump(dict(base_sha=base, parent_attempt_id=parent, sha256=digest, patch_diff=patch), f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, f"{f.name}-{digest}.json")
+    directory = root.absolute() / "submitted-patches"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(directory.anchor, flags)
+    try:
+        for part in directory.parts[1:]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=fd)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("unsafe submission archive")
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        name = secrets.token_hex(16)
+        with os.fdopen(
+            os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd),
+            "w",
+            encoding="utf8",
+        ) as f:
+            json.dump(
+                dict(base_sha=base, parent_attempt_id=parent, sha256=digest, patch_diff=patch), f
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, f"{name}-{digest}.json", src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
     return digest
 
 
