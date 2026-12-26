@@ -1078,6 +1078,8 @@ class ClusterWorkerDaemon:
             ):
                 raise ValueError("repo allowlist requires credential-free HTTPS URLs")
         self.pool = pool or FirecrackerSnapshotPool()
+        if stage_mib > 0 and self.pool.jailer is None:
+            raise ValueError("stage disk requires a jailer")
         if backend is None:
             self.backend = FirecrackerBackend(
                 kernel_path=self.pool.kernel,

@@ -3885,6 +3885,30 @@ def test_commit_golf_worker_limits(root: Path, monkeypatch: pytest.MonkeyPatch) 
         d.close()
 
 
+@pytest.mark.parametrize("size", [False, True, 0.0, 32.0, -1, 31, 65537])
+def test_session_rejects_invalid_stage_size(root: Path, size: object) -> None:
+    with pytest.raises(ValueError, match="stage_mib"):
+        FirecrackerInteractiveSession(
+            "stage", root, root, root, root, 1, 2048, None, stage_mib=cast(int, size)
+        )
+
+
+@pytest.mark.parametrize("size", [False, 0.0])
+def test_pool_rejects_non_integer_zero(
+    root: Path, monkeypatch: pytest.MonkeyPatch, size: object
+) -> None:
+    p = pool(root, monkeypatch)
+    with pytest.raises(ValueError, match="stage_mib"):
+        p.create(stage_mib=cast(int, size))
+
+
+def test_stage_requires_jailer_at_startup(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="requires a jailer"):
+        ClusterWorkerDaemon(
+            token=TEST_TOKEN, pool=pool(root, monkeypatch), jailed_verify=True, stage_mib=32
+        )
+
+
 @pytest.mark.parametrize("stage_mib", [0, 32768])
 def test_commit_golf_stage_drive(
     root: Path, monkeypatch: pytest.MonkeyPatch, stage_mib: int

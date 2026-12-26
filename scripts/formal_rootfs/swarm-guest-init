@@ -23,6 +23,7 @@ ip link set lo up
 
 finish() {
   sync
+  umount /srv/commit-benchmark-stage 2>/dev/null || true
   umount /work 2>/dev/null
   python3 -c 'import ctypes; ctypes.CDLL(None).reboot(0x01234567)'
   echo b >/proc/sysrq-trigger

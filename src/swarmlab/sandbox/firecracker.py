@@ -1310,8 +1310,27 @@ class _GatewayBridge:
             worker.join()
 
 
+def _format_ext4(argv: list[str], *, pass_fds: tuple[int, ...] = ()) -> None:
+    with tempfile.TemporaryFile() as errors:
+        done = subprocess.run(
+            argv,
+            pass_fds=pass_fds,
+            check=False,
+            timeout=120,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+        )
+        if done.returncode:
+            size = errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, size - _MAX_TOOL_STDERR_BYTES))
+            tail = errors.read(_MAX_TOOL_STDERR_BYTES).decode(errors="replace").strip()
+            raise HostToolError(done.returncode, argv, stderr=tail)
+
+
 class FirecrackerInteractiveSession:
     """One jailed Firecracker VM. Device paths resolve inside the chroot root."""
+
+    stage_mib: int = 0
 
     def __init__(
         self,
@@ -1340,6 +1359,8 @@ class FirecrackerInteractiveSession:
         artifact_digest: str | None = None,
         snapshot_memory: bool = False,
     ) -> None:
+        if type(stage_mib) is not int or (stage_mib != 0 and not 32 <= stage_mib <= 65536):
+            raise ValueError("invalid stage_mib")
         if not _VM_ID_RE.fullmatch(vm_id):
             raise ValueError("invalid vm identifier")
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
@@ -1722,21 +1743,23 @@ class FirecrackerInteractiveSession:
     def prepare_stage_disk(self) -> None:
         # Format only the exclusively created inode. The VM run directory owns
         # its lifetime, including failed boots.
-        if not self.jailed or not 32 <= self.stage_mib <= 65536:
+        if not self.jailed or type(self.stage_mib) is not int or not 32 <= self.stage_mib <= 65536:
             raise ValueError("invalid jailed stage disk")
-        with (self.run_dir / "stage.ext4").open("xb") as disk:
-            fd = disk.fileno()
+        fd = os.open(
+            str(self.run_dir / "stage.ext4"),
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
             os.fchmod(fd, 0o600)
             os.ftruncate(fd, self.stage_mib << 20)
-            subprocess.run(
+            _format_ext4(
                 [_host_tool("mke2fs"), "-q", "-F", "-t", "ext4", f"/proc/self/fd/{fd}"],
                 pass_fds=(fd,),
-                check=True,
-                timeout=120,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
             )
             os.fchown(fd, self.jailer_uid, self.jailer_gid)
+        finally:
+            os.close(fd)
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
@@ -1766,15 +1789,7 @@ class FirecrackerInteractiveSession:
                 str(disk),
                 f"{self.work_mib}M",
             ]
-            with tempfile.TemporaryFile() as errors:
-                done = subprocess.run(
-                    argv, check=False, timeout=120, stdout=subprocess.DEVNULL, stderr=errors
-                )
-                if done.returncode:
-                    size = errors.seek(0, os.SEEK_END)
-                    errors.seek(max(0, size - _MAX_TOOL_STDERR_BYTES))
-                    tail = errors.read(_MAX_TOOL_STDERR_BYTES).decode(errors="replace").strip()
-                    raise HostToolError(done.returncode, argv, stderr=tail)
+            _format_ext4(argv)
         if self.jailed:
             os.chown(disk, self.jailer_uid, self.jailer_gid)
             os.chmod(disk, 0o600)
@@ -1995,7 +2010,7 @@ class FirecrackerInteractiveSession:
             },
         )
         drives = [("rootfs", "rootfs.ext4", True), ("work", "work.ext4", False)]
-        if self.stage_mib:
+        if getattr(self, "stage_mib", 0):
             drives.append(("stage", "stage.ext4", False))
         for name, path, root in drives:
             self.api(
@@ -2021,7 +2036,7 @@ class FirecrackerInteractiveSession:
                         "cmd": 'test "$(id -u)" = 1000 && grep -q "^/dev/vdb /work ext4 " /proc/mounts && sync'
                         + (
                             ' && grep -q "^/dev/vdc /srv/commit-benchmark-stage ext4 rw," /proc/mounts && test -w /srv/commit-benchmark-stage'
-                            if self.stage_mib
+                            if getattr(self, "stage_mib", 0)
                             else ""
                         ),
                         "cwd": "/work/repo",
@@ -3151,9 +3166,10 @@ class FirecrackerSnapshotPool:
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        if type(stage_mib) is not int:
+            raise ValueError("invalid stage_mib")
         if stage_mib and (
-            type(stage_mib) is not int
-            or not 32 <= stage_mib <= 65536
+            not 32 <= stage_mib <= 65536
             or self.jailer is None
             or use_snapshot
             or restore_only

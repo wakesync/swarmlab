@@ -7,6 +7,7 @@ comes from the code that builds it for real VMs.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import signal
@@ -188,7 +189,10 @@ def test_default_limits_are_the_worker_daemon_limits() -> None:
     schema = request.model_json_schema()["properties"]
     assert schema["vcpus"]["maximum"] == rm.DEFAULT_MAX_VCPU_COUNT
     assert schema["mem_mib"]["minimum"] == rm.MIN_MEM_SIZE_MIB
-    assert schema["mem_mib"]["maximum"] == rm.DEFAULT_MAX_MEM_SIZE_MIB
+    # The request schema allows opt-in larger workers; the daemon enforces its own cap.
+    assert schema["mem_mib"]["maximum"] == 32768
+    params = inspect.signature(worker_daemon.ClusterWorkerDaemon).parameters
+    assert params["max_mem_mib"].default == rm.DEFAULT_MAX_MEM_SIZE_MIB
 
 
 def test_squashfs_and_wrong_format(bundle: Bundle) -> None:
