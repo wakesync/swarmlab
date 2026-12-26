@@ -19,6 +19,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+CI_SHARDS = 14
 
 
 def _load_gate() -> Any:
@@ -57,7 +58,7 @@ def _capture_commands(
     return seen
 
 
-@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8, 10])
+@pytest.mark.parametrize("total", [1, 2, 3, 4, 6, 8, 10, CI_SHARDS])
 def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
     tests_dir = ROOT / "tests"
     expected = sorted(
@@ -78,7 +79,7 @@ def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
 
 def test_partition_is_deterministic_and_ignores_input_order() -> None:
     files = gate._discover_test_files()
-    assert gate._partition_tests(files, 10) == gate._partition_tests(files[::-1], 10)
+    assert gate._partition_tests(files, CI_SHARDS) == gate._partition_tests(files[::-1], CI_SHARDS)
 
 
 def test_unmeasured_files_spread_evenly_despite_skewed_known_costs(
@@ -94,10 +95,10 @@ def test_unmeasured_files_spread_evenly_despite_skewed_known_costs(
     assert all(len(set(shard).intersection(new)) == 2 for shard in shards)
 
 
-def test_ten_shards_are_balanced_by_recorded_seconds() -> None:
+def test_ci_shards_are_balanced_by_recorded_seconds() -> None:
     loads = [
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
-        for shard in gate._partition_tests(gate._discover_test_files(), 10)
+        for shard in gate._partition_tests(gate._discover_test_files(), CI_SHARDS)
     ]
     assert max(loads) < 300, loads  # Leave half the 600s timeout free.
     assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
@@ -386,7 +387,7 @@ def test_ci_gates_check_cannot_pass_without_every_leg() -> None:
     assert jobs["gate"]["strategy"]["fail-fast"] is False
     legs = jobs["gate"]["strategy"]["matrix"]["include"]
     assert sorted(leg["args"] for leg in legs) == sorted(
-        ["static", *(f"test --shard {i}/10" for i in range(1, 11))]
+        ["static", *(f"test --shard {i}/{CI_SHARDS}" for i in range(1, CI_SHARDS + 1))]
     )
     for job in jobs.values():
         assert "continue-on-error" not in job
