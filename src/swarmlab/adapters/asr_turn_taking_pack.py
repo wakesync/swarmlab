@@ -13,18 +13,54 @@ reaches zero quality loss on this synthetic generator. No spend read.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import operator
 import random
 import re
 import secrets
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
 from typing import Literal
 
+from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
+from swarmlab.sandbox.patch_guard import PatchGuardResult, inspect_unified_diff
+
 PACK_ID = "asr-turn-taking-pack-v1"
+PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
+DEFAULT_REPO_URL = "https://github.com/wakesync/swarmlab"
+DEFAULT_TASK_ID = "train_joint_turn_policy_0"
+DEFAULT_REPLAY_SEEDS: tuple[int, int] = (111, 222)
+DEFAULT_METRIC_KEY = "turn_taking_loss"
+DEFAULT_TIMEOUT_SECONDS = 120
+MAX_PACK_FILE_BYTES = 256 * 1024
+
+ALLOWED_PATHS: tuple[str, ...] = ("problems/asr-turn-taking-pack-v1/target.py",)
+PATCH_PATHS: tuple[str, ...] = ALLOWED_PATHS
+FROZEN_PATHS: tuple[str, ...] = (
+    "problems/asr-turn-taking-pack-v1/bench.py",
+    "problems/asr-turn-taking-pack-v1/manifest.json",
+    "problems/asr-turn-taking-pack-v1/lock.json",
+    "problems/asr-turn-taking-pack-v1/README.md",
+    "src/**",
+    "scripts/**",
+    "tests/**",
+    "docs/**",
+    "specs/**",
+)
+FILE_SHA256: dict[str, str] = {
+    "README.md": "4710ad02de29007b198f54379fa056a5449f6e994f6eff52f9cf5b008cea5f6f",
+    "bench.py": "fbf18c33ed82d4a3db8a763f119694ab5ea20b15077221c52073cb9b3877df50",
+    "manifest.json": "f9d818dd9013794b5bd5f34864223ee00227dc4a649389eaa528d33bb4bbd896",
+    "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b",
+}
+_NICHE_LATENCY_LABELS: tuple[str, str, str] = ("fast", "mid", "slow")
+_NICHE_FIR_LABELS: tuple[str, str, str] = ("zero", "low", "edge")
 FAMILIES = ("streaming_vad", "eot_endpointing", "bargein_backchannel", "joint_turn_policy")
 MAX_CANDIDATE_BYTES = 2048
 FRAME_MS = 20
@@ -569,3 +605,242 @@ def verify_candidate(
         sum(map(len, traces)),
         cohorts,
     )
+
+
+class AsrTurnTakingPackError(ValueError):
+    """The checked-in pack differs from its code-pinned lock."""
+
+
+def validate_replay_seeds(seeds: Seeds) -> Seeds:
+    """Validate a deterministic (jitter, ood) pair of distinct 63-bit seeds."""
+    if type(seeds) is not tuple or len(seeds) != 2 or _seed(seeds[0]) == _seed(seeds[1]):
+        raise ValueError("invalid replay seeds")
+    return seeds
+
+
+def format_niche_descriptor(coords: tuple[int, int]) -> str:
+    """Render a stable MAP-Elites niche label from ``(latency_bin, fir_bin)``."""
+    lat_bin, fir_bin = coords
+    if not (0 <= lat_bin <= 2 and 0 <= fir_bin <= 2):
+        raise ValueError("niche coordinates out of range")
+    return f"latency_{_NICHE_LATENCY_LABELS[lat_bin]}__fir_{_NICHE_FIR_LABELS[fir_bin]}"
+
+
+def format_rejected_json(
+    task: Task,
+    *,
+    error: str,
+    reason: str = "",
+    candidate_sha256: str = "",
+    seeds: Seeds | None = None,
+) -> dict[str, object]:
+    """Build a fail-closed single-line FleetRunner rejection payload."""
+    payload: dict[str, object] = {
+        "candidate_sha256": candidate_sha256,
+        "canonical_task_id": task.canonical_id,
+        "causality_checked": False,
+        "causality_passed": False,
+        "error": error,
+        "family": task.family,
+        "frame_count": 0,
+        "improved": False,
+        "never_train": task.never_train,
+        "ok": False,
+        "seeds": list(seeds) if seeds is not None else [],
+        "task_id": task.task_id,
+        "verdict": "fail",
+    }
+    if reason:
+        payload["reason"] = reason
+    return payload
+
+
+def _exact_metrics_dict(row: Metrics) -> dict[str, object]:
+    return {
+        "false_interruption_rate": str(row.false_interruption_rate),
+        "missed_turn_rate": str(row.missed_turn_rate),
+        "niche": list(row.niche),
+        "overlap_error": str(row.overlap_error),
+        "p50_eot_latency_ms": row.p50_eot_latency_ms,
+        "p95_eot_latency_ms": row.p95_eot_latency_ms,
+        "quality_loss": str(row.quality_loss),
+        "rtfx": str(row.rtfx),
+        "turn_taking_loss": str(row.turn_taking_loss),
+        "vad_error": str(row.vad_error),
+    }
+
+
+def format_fleet_stdout(task: Task, source: str, result: Result) -> dict[str, object]:
+    """Build a FleetRunner ``json_stdout`` payload with Pareto metrics and niche descriptor."""
+    digest = hashlib.sha256(source.encode("ascii")).hexdigest()
+    causality_checked = result.error in ("", "causality_violation", "quality_gate")
+    causality_passed = result.error in ("", "quality_gate")
+    payload: dict[str, object] = {
+        "candidate_sha256": digest,
+        "canonical_task_id": task.canonical_id,
+        "causality_checked": causality_checked,
+        "causality_passed": causality_passed,
+        "error": result.error,
+        "family": task.family,
+        "frame_count": result.frame_count,
+        "improved": result.improved,
+        "never_train": task.never_train,
+        "ok": result.verdict == "pass",
+        "seeds": [result.seeds[0], result.seeds[1]],
+        "task_id": task.task_id,
+        "verdict": result.verdict,
+    }
+    if result.verdict == "pass" and result.metrics is not None and result.baseline is not None:
+        m = result.metrics
+        b = result.baseline
+        lat_bin, fir_bin = m.niche
+        payload.update(
+            {
+                "baseline_quality_loss": float(b.quality_loss),
+                "baseline_turn_taking_loss": float(b.turn_taking_loss),
+                "exact_metrics": _exact_metrics_dict(m),
+                "false_interruption_rate": float(m.false_interruption_rate),
+                "missed_turn_rate": float(m.missed_turn_rate),
+                "niche": format_niche_descriptor(m.niche),
+                "niche_coords": [lat_bin, fir_bin],
+                "niche_fir_bin": fir_bin,
+                "niche_latency_bin": lat_bin,
+                "overlap_error": float(m.overlap_error),
+                "p50_eot_latency_ms": m.p50_eot_latency_ms,
+                "p95_eot_latency_ms": m.p95_eot_latency_ms,
+                "quality_loss": float(m.quality_loss),
+                "rtfx": float(m.rtfx),
+                "turn_taking_loss": float(m.turn_taking_loss),
+                "vad_error": float(m.vad_error),
+            }
+        )
+    elif result.metrics is not None:
+        payload["failed_metrics"] = _exact_metrics_dict(result.metrics)
+    return payload
+
+
+def baseline_metric_for_task(
+    task_id: str = DEFAULT_TASK_ID,
+    *,
+    replay_seeds: Seeds = DEFAULT_REPLAY_SEEDS,
+    allow_held_out: bool = False,
+) -> float:
+    """Measure the deterministic baseline ``turn_taking_loss`` for one task and seed pair."""
+    task = load_task(task_id, allow_held_out=allow_held_out)
+    validated_seeds = validate_replay_seeds(replay_seeds)
+    result = verify_candidate(
+        task.task_id,
+        BASELINES[task.family],
+        allow_held_out=allow_held_out,
+        replay_seeds=validated_seeds,
+    )
+    if result.verdict != "pass" or result.metrics is None:
+        raise ValueError(f"baseline failed verification for {task.task_id}: {result.error}")
+    return float(result.metrics.turn_taking_loss)
+
+
+def build_asr_turn_taking_problem(
+    *,
+    task_id: str = DEFAULT_TASK_ID,
+    base_sha: str = "0" * 40,
+    repo_url: str = DEFAULT_REPO_URL,
+    replay_seeds: Seeds = DEFAULT_REPLAY_SEEDS,
+    patch_paths: Sequence[str] | None = None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    include_baseline_metric: bool = True,
+) -> ProblemSpec:
+    """Build a FleetRunner-compatible ``ProblemSpec`` for ``asr-turn-taking-pack-v1``.
+
+    Held-out tasks are rejected fail-closed so training specs can never target
+    the sealed evaluation split.
+    """
+    task = load_task(task_id, allow_held_out=False)
+    validated_seeds = validate_replay_seeds(replay_seeds)
+    allowed = ALLOWED_PATHS if patch_paths is None else tuple(patch_paths)
+    if not allowed:
+        raise ValueError("patch_paths must be non-empty")
+    baseline = (
+        baseline_metric_for_task(task.task_id, replay_seeds=validated_seeds)
+        if include_baseline_metric
+        else None
+    )
+    return ProblemSpec(
+        problem_id=PACK_ID,
+        title=f"Guardian Angel streaming turn-taking ({task.task_id})",
+        description=(
+            "Minimize turn_taking_loss of a causal streaming step(frame, state) policy in "
+            "problems/asr-turn-taking-pack-v1/target.py across public, jitter, and OOD cohorts "
+            "while satisfying hard quality gates (FIR <= 8%, MTR <= 5%, VAD error <= 10%, "
+            "overlap error <= 10%), AST/size bounds, and strict prefix-invariance causality."
+        ),
+        repo_url=repo_url,
+        base_sha=base_sha,
+        allowed_paths=allowed,
+        frozen_paths=FROZEN_PATHS,
+        verifier=VerifierSpec(
+            command=(
+                "python3",
+                "-B",
+                "problems/asr-turn-taking-pack-v1/bench.py",
+                "--task",
+                task.task_id,
+                "--replay-seeds",
+                str(validated_seeds[0]),
+                str(validated_seeds[1]),
+            ),
+            timeout_seconds=timeout_seconds,
+            metric_key=DEFAULT_METRIC_KEY,
+            direction=MetricDirection.MINIMIZE,
+            parse_mode="json_stdout",
+        ),
+        baseline_metric=baseline,
+        tags=(
+            PACK_ID,
+            "asr-turn-taking",
+            task.family,
+            f"task:{task.task_id}",
+            "causal-prefix-invariant",
+            "cpu_firecracker",
+        ),
+    )
+
+
+def validate_candidate_patch(
+    patch_diff: str, *, problem: ProblemSpec | None = None
+) -> PatchGuardResult:
+    """Check that a candidate diff touches only the editable streaming policy."""
+    spec = build_asr_turn_taking_problem() if problem is None else problem
+    return inspect_unified_diff(patch_diff, spec.allowed_paths, spec.frozen_paths)
+
+
+def render_asr_turn_taking_lock() -> str:
+    """Render the canonical ``problems/asr-turn-taking-pack-v1/lock.json`` text."""
+    spec = build_asr_turn_taking_problem().model_dump(mode="json")
+    lock = {
+        "file_sha256": FILE_SHA256,
+        "kind": "swarmlab.asr_turn_taking_lock.v1",
+        "pack_id": PACK_ID,
+        "pack_version": 1,
+        "spec_sha256": canonical_sha256(["swarmlab:asr-turn-taking-spec:v1", spec]),
+    }
+    return json.dumps(lock, indent=2, sort_keys=True) + "\n"
+
+
+def verify_asr_turn_taking_pack(pack_dir: Path, lock_path: Path) -> None:
+    """Verify fail-closed that ``problems/asr-turn-taking-pack-v1`` matches its lock."""
+    lock = render_asr_turn_taking_lock().encode("utf-8")
+    expected = {**FILE_SHA256, "lock.json": hashlib.sha256(lock).hexdigest()}
+    if pack_dir.is_symlink() or not pack_dir.is_dir() or lock_path != pack_dir / "lock.json":
+        raise AsrTurnTakingPackError("pack is not a real directory with its own lock.json")
+    if {entry.name for entry in pack_dir.iterdir()} != set(expected):
+        raise AsrTurnTakingPackError(f"{PACK_ID} must contain exactly {sorted(expected)}")
+    for name, digest in expected.items():
+        path = pack_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise AsrTurnTakingPackError(f"not a regular file: {name}")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_PACK_FILE_BYTES + 1)
+        if len(data) > MAX_PACK_FILE_BYTES:
+            raise AsrTurnTakingPackError(f"{name} exceeds {MAX_PACK_FILE_BYTES} bytes")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise AsrTurnTakingPackError(f"{name} differs from its pinned digest")

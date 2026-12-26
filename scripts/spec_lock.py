@@ -28,6 +28,7 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarmlab.adapters import turn_endpoint
+from swarmlab.adapters.asr_turn_taking_pack import verify_asr_turn_taking_pack
 from swarmlab.adapters.flashprove import (
     FlashProveAdapterError,
     build_flashprove_cpu_verifier_problem,
@@ -309,6 +310,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
             for name in ("flashprove", *FP2_PACKS)
         },
         "algo-opt-pack-v1": _verify_algo_opt_pack,
+        "asr-turn-taking-pack-v1": verify_asr_turn_taking_pack,
         "cpu-perf-regression-v1": _verify_cpu_pack,
         "rust-perf-pack-v1": lambda pdir, _lpath: verify_rust_perf_lock(pdir),
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
@@ -329,6 +331,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
 
 PINNED_PACK_NAMES: tuple[str, ...] = (
     "algo-opt-pack-v1",
+    "asr-turn-taking-pack-v1",
     "cpu-perf-regression-v1",
     "rust-perf-pack-v1",
     "dafny-repair-mini",

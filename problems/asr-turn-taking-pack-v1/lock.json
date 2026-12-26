@@ -1,0 +1,12 @@
+{
+  "file_sha256": {
+    "README.md": "4710ad02de29007b198f54379fa056a5449f6e994f6eff52f9cf5b008cea5f6f",
+    "bench.py": "fbf18c33ed82d4a3db8a763f119694ab5ea20b15077221c52073cb9b3877df50",
+    "manifest.json": "f9d818dd9013794b5bd5f34864223ee00227dc4a649389eaa528d33bb4bbd896",
+    "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b"
+  },
+  "kind": "swarmlab.asr_turn_taking_lock.v1",
+  "pack_id": "asr-turn-taking-pack-v1",
+  "pack_version": 1,
+  "spec_sha256": "578e2997f1c2da119901fc67f27d376a13748973d436ddae651707d512013528"
+}
