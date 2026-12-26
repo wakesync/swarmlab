@@ -6,14 +6,24 @@ the jailed Witness.
 
 ## Editable Surface
 
-Only `problems/asr-turn-taking-pack-v1/target.py` is editable. All other pack
-files (`bench.py`, `manifest.json`, `lock.json`, `README.md`), adapters
-(`src/**`), verifier scripts (`scripts/**`), and tests (`tests/**`) are frozen.
+Each advertised task family has its own editable baseline target file under
+`problems/asr-turn-taking-pack-v1/`:
 
-## Streaming Policy Contract (`target.py`)
+- `joint_turn_policy`: `problems/asr-turn-taking-pack-v1/target.py`
+- `streaming_vad`: `problems/asr-turn-taking-pack-v1/target_streaming_vad.py`
+- `eot_endpointing`: `problems/asr-turn-taking-pack-v1/target_eot_endpointing.py`
+- `bargein_backchannel`: `problems/asr-turn-taking-pack-v1/target_bargein_backchannel.py`
 
-`target.py` must be a pure ASCII file (at most 2048 bytes, no comments or
-imports) defining a single causal function:
+For any single task `ProblemSpec`, `allowed_paths` permits editing **only** that
+task's family target file. All sibling family target files, other pack files
+(`bench.py`, `manifest.json`, `lock.json`, `README.md`), adapters (`src/**`),
+verifier scripts (`scripts/**`), tests (`tests/**`), docs (`docs/**`), and specs
+(`specs/**`) are frozen.
+
+## Streaming Policy Contract (`target*.py`)
+
+Each editable target file must be a pure ASCII file (at most 2048 bytes, no
+comments or imports) defining a single causal function:
 
 ```python
 def step(frame, state):
@@ -48,10 +58,11 @@ Both pooled metrics and every individual cohort must satisfy all hard gates:
 - `vad_error <= 0.10`
 - `overlap_error <= 0.10`
 
-`bench.py` emits a single-line JSON object to stdout containing
-`turn_taking_loss`, raw Pareto metrics (`p50_eot_latency_ms`,
-`p95_eot_latency_ms`, `false_interruption_rate`, `missed_turn_rate`,
-`vad_error`, `overlap_error`, `rtfx`), and a MAP-Elites niche descriptor over
+`bench.py` resolves the task's family target file automatically from `--task`
+and emits a single-line JSON object to stdout containing `turn_taking_loss`,
+raw Pareto metrics (`p50_eot_latency_ms`, `p95_eot_latency_ms`,
+`false_interruption_rate`, `missed_turn_rate`, `vad_error`, `overlap_error`,
+`rtfx`), and a MAP-Elites niche descriptor over
 `(p95_eot_latency_ms, false_interruption_rate)` bins.
 
 ## Local Execution
@@ -68,7 +79,21 @@ Emit the pinned `ProblemSpec` JSON for `FleetRunner`:
 python3 -B scripts/verify_asr_turn_taking.py --emit-problem-json
 ```
 
-Note: this v1 pack uses the deterministic synthetic streaming generator for fast
-offline CPU verification and does not transfer directly to real speech corpora.
+## Benchmark Scope and Oracle Visibility Boundary
+
+`asr-turn-taking-pack-v1` is a **public-control synthetic benchmark**, not a
+hidden-oracle evaluation when an agent has full-repository read access. The
+deterministic synthetic generator and public control/reference policies live in
+the repository adapter (`src/swarmlab/adapters/asr_turn_taking_pack.py`) and
+test suite (`tests/`).
+
+The pack-local directory (`problems/asr-turn-taking-pack-v1/`) is kept free of
+reference/control parameters and solution implementations. Any blind or sealed
+evaluation run must mount pack-local files only
+(`problems/asr-turn-taking-pack-v1/`), without exposing
+`src/swarmlab/adapters/` or `tests/`.
+
+Results on this deterministic synthetic streaming generator are for fast
+offline CPU verification and do not transfer directly to real speech corpora.
 Held-out splits require explicit `--allow-held-out` opt-in and must never be
 used for training.

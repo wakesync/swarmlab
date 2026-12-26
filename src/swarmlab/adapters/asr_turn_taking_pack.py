@@ -40,28 +40,65 @@ DEFAULT_METRIC_KEY = "turn_taking_loss"
 DEFAULT_TIMEOUT_SECONDS = 120
 MAX_PACK_FILE_BYTES = 256 * 1024
 
-ALLOWED_PATHS: tuple[str, ...] = ("problems/asr-turn-taking-pack-v1/target.py",)
-PATCH_PATHS: tuple[str, ...] = ALLOWED_PATHS
-FROZEN_PATHS: tuple[str, ...] = (
-    "problems/asr-turn-taking-pack-v1/bench.py",
-    "problems/asr-turn-taking-pack-v1/manifest.json",
-    "problems/asr-turn-taking-pack-v1/lock.json",
-    "problems/asr-turn-taking-pack-v1/README.md",
-    "src/**",
-    "scripts/**",
-    "tests/**",
-    "docs/**",
-    "specs/**",
+FAMILIES: tuple[str, ...] = (
+    "streaming_vad",
+    "eot_endpointing",
+    "bargein_backchannel",
+    "joint_turn_policy",
 )
+FAMILY_TARGET_FILENAMES: dict[str, str] = {
+    "streaming_vad": "target_streaming_vad.py",
+    "eot_endpointing": "target_eot_endpointing.py",
+    "bargein_backchannel": "target_bargein_backchannel.py",
+    "joint_turn_policy": "target.py",
+}
+
+
+def target_filename_for_family(family: str) -> str:
+    """Return the pack-local editable baseline target filename for a task family."""
+    filename = FAMILY_TARGET_FILENAMES.get(family)
+    if filename is None:
+        raise ValueError(f"unknown family: {family}")
+    return filename
+
+
+def target_path_for_family(family: str) -> str:
+    """Return the repository-relative editable target path for a task family."""
+    return f"problems/{PACK_ID}/{target_filename_for_family(family)}"
+
+
+def frozen_paths_for_family(family: str) -> tuple[str, ...]:
+    """Return frozen paths for a task family, keeping all sibling family targets frozen."""
+    target_filename_for_family(family)
+    sibling_targets = tuple(target_path_for_family(other) for other in FAMILIES if other != family)
+    return (
+        "problems/asr-turn-taking-pack-v1/bench.py",
+        "problems/asr-turn-taking-pack-v1/manifest.json",
+        "problems/asr-turn-taking-pack-v1/lock.json",
+        "problems/asr-turn-taking-pack-v1/README.md",
+        *sibling_targets,
+        "src/**",
+        "scripts/**",
+        "tests/**",
+        "docs/**",
+        "specs/**",
+    )
+
+
+ALLOWED_PATHS: tuple[str, ...] = (target_path_for_family("joint_turn_policy"),)
+PATCH_PATHS: tuple[str, ...] = ALLOWED_PATHS
+FROZEN_PATHS: tuple[str, ...] = frozen_paths_for_family("joint_turn_policy")
 FILE_SHA256: dict[str, str] = {
-    "README.md": "4710ad02de29007b198f54379fa056a5449f6e994f6eff52f9cf5b008cea5f6f",
-    "bench.py": "fbf18c33ed82d4a3db8a763f119694ab5ea20b15077221c52073cb9b3877df50",
-    "manifest.json": "f9d818dd9013794b5bd5f34864223ee00227dc4a649389eaa528d33bb4bbd896",
+    "README.md": "04f900a95f4972b9073f3a80908888ecba6789255d63e9e9e2b84d998f7469d0",
+    "bench.py": "8a894595a4762d6eda0c3d59fd0b5d427a245e42ad8691083a13754d6644f76f",
+    "manifest.json": "386f851eef91d4685d5dc7f1070c967d395909e6f16f9e01c0561c5371a2949a",
     "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b",
+    "target_bargein_backchannel.py": "9d485e4ac466901e5b7eb5c117a6c17b56ce2ce868c9fb477177118617958cd1",
+    "target_eot_endpointing.py": "d6f04c7a888322c1c86437edf8767415f19693fa57d8978e5796b7a672350c3d",
+    "target_streaming_vad.py": "7ce8886f7d6a03829d46613d7e6f91bdd1e4e253109a5430ead80214ae2a4f4c",
 }
 _NICHE_LATENCY_LABELS: tuple[str, str, str] = ("fast", "mid", "slow")
 _NICHE_FIR_LABELS: tuple[str, str, str] = ("zero", "low", "edge")
-FAMILIES = ("streaming_vad", "eot_endpointing", "bargein_backchannel", "joint_turn_policy")
 MAX_CANDIDATE_BYTES = 2048
 FRAME_MS = 20
 MAX_OPS = 128
@@ -756,9 +793,11 @@ def build_asr_turn_taking_problem(
     """
     task = load_task(task_id, allow_held_out=False)
     validated_seeds = validate_replay_seeds(replay_seeds)
-    allowed = ALLOWED_PATHS if patch_paths is None else tuple(patch_paths)
+    task_target = target_path_for_family(task.family)
+    allowed = (task_target,) if patch_paths is None else tuple(patch_paths)
     if not allowed:
         raise ValueError("patch_paths must be non-empty")
+    frozen = frozen_paths_for_family(task.family)
     baseline = (
         baseline_metric_for_task(task.task_id, replay_seeds=validated_seeds)
         if include_baseline_metric
@@ -768,15 +807,15 @@ def build_asr_turn_taking_problem(
         problem_id=PACK_ID,
         title=f"Guardian Angel streaming turn-taking ({task.task_id})",
         description=(
-            "Minimize turn_taking_loss of a causal streaming step(frame, state) policy in "
-            "problems/asr-turn-taking-pack-v1/target.py across public, jitter, and OOD cohorts "
-            "while satisfying hard quality gates (FIR <= 8%, MTR <= 5%, VAD error <= 10%, "
-            "overlap error <= 10%), AST/size bounds, and strict prefix-invariance causality."
+            f"Minimize turn_taking_loss of a causal streaming step(frame, state) policy in "
+            f"{task_target} across public, jitter, and OOD cohorts while satisfying hard "
+            "quality gates (FIR <= 8%, MTR <= 5%, VAD error <= 10%, overlap error <= 10%), "
+            "AST/size bounds, and strict prefix-invariance causality."
         ),
         repo_url=repo_url,
         base_sha=base_sha,
         allowed_paths=allowed,
-        frozen_paths=FROZEN_PATHS,
+        frozen_paths=frozen,
         verifier=VerifierSpec(
             command=(
                 "python3",
@@ -816,12 +855,22 @@ def validate_candidate_patch(
 def render_asr_turn_taking_lock() -> str:
     """Render the canonical ``problems/asr-turn-taking-pack-v1/lock.json`` text."""
     spec = build_asr_turn_taking_problem().model_dump(mode="json")
+    train_specs = [
+        build_asr_turn_taking_problem(
+            task_id=task.task_id,
+            include_baseline_metric=False,
+        ).model_dump(mode="json")
+        for task in load_tasks("train")
+    ]
     lock = {
         "file_sha256": FILE_SHA256,
         "kind": "swarmlab.asr_turn_taking_lock.v1",
         "pack_id": PACK_ID,
         "pack_version": 1,
         "spec_sha256": canonical_sha256(["swarmlab:asr-turn-taking-spec:v1", spec]),
+        "train_specs_sha256": canonical_sha256(
+            ["swarmlab:asr-turn-taking-train-specs:v1", train_specs]
+        ),
     }
     return json.dumps(lock, indent=2, sort_keys=True) + "\n"
 

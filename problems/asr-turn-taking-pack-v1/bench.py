@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Frozen FleetRunner verifier for problems/asr-turn-taking-pack-v1.
 
-Evaluates a causal streaming policy (defaulting to sibling ``target.py``) under
-the AST/size sandbox guard, multi-cohort quality gates (public, jitter, OOD),
-and strict prefix-invariance causality probe, then emits a single-line JSON
-object on stdout compatible with SwarmLab's ``json_stdout`` Witness parser.
+Evaluates a causal streaming policy (defaulting to the sibling target file for
+the selected task's family: ``target.py`` for ``joint_turn_policy``,
+``target_streaming_vad.py``, ``target_eot_endpointing.py``, or
+``target_bargein_backchannel.py``) under the AST/size sandbox guard,
+multi-cohort quality gates (public, jitter, OOD), and strict prefix-invariance
+causality probe, then emits a single-line JSON object on stdout compatible with
+SwarmLab's ``json_stdout`` Witness parser.
 
 Exit codes:
   0: candidate passed all gates and causality probes
@@ -108,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         "--candidate",
         type=Path,
         default=None,
-        help="Optional path to candidate source (default: sibling target.py).",
+        help="Optional path to candidate source (default: sibling target file for task family).",
     )
     parser.add_argument(
         "--allow-held-out",
@@ -124,7 +127,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional deterministic pair of 63-bit replay seeds.",
     )
     args = parser.parse_args(argv)
-    candidate_path = _PACK_DIR / "target.py" if args.candidate is None else args.candidate
 
     try:
         task = pack.load_task(args.task, allow_held_out=args.allow_held_out)
@@ -133,6 +135,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if seeds is not None:
             pack.validate_replay_seeds(seeds)
+        candidate_path = (
+            _PACK_DIR / pack.target_filename_for_family(task.family)
+            if args.candidate is None
+            else args.candidate
+        )
     except ValueError:
         sys.stderr.write("verification unavailable\n")
         return 4

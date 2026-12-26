@@ -168,37 +168,149 @@ def test_baseline_runs_cleanly_and_emits_valid_json_stdout() -> None:
         assert key in obs.metrics
 
 
-def test_hidden_control_strictly_beats_baseline_without_leaking_into_pack(tmp_path: Path) -> None:
-    # Editable and agent-visible files must not leak the optimal oracle/control.
-    for name in ("target.py", "README.md", "manifest.json", "bench.py"):
+@pytest.mark.parametrize(
+    "task_id",
+    [task.task_id for task in pack.load_tasks("train")],
+)
+def test_every_advertised_train_task_passes_unmodified_verifier_at_baseline(
+    task_id: str,
+) -> None:
+    task = pack.load_task(task_id, allow_held_out=False)
+    spec = pack.build_asr_turn_taking_problem(task_id=task.task_id)
+    expected_target = pack.target_path_for_family(task.family)
+    assert spec.allowed_paths == (expected_target,)
+    assert expected_target not in spec.frozen_paths
+    assert expected_target not in verifier_command_targets(spec)
+
+    gate = PatchGuardGate()
+    assert gate.inspect(spec, _unified_diff(expected_target)).ok is True
+    for other_family in pack.FAMILIES:
+        if other_family == task.family:
+            continue
+        sibling = pack.target_path_for_family(other_family)
+        assert sibling in spec.frozen_paths
+        bad = gate.inspect(spec, _unified_diff(sibling))
+        assert bad.ok is False
+        assert bad.verdict is Verdict.REJECTED_HOSTILE
+
+    env = {
+        "PATH": os.pathsep.join(
+            [str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)]
+        ),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(ROOT / "src"),
+    }
+    res = subprocess.run(
+        spec.verifier.command,
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, (task_id, res.stdout, res.stderr)
+    lines = res.stdout.splitlines()
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["ok"] is True
+    assert payload["verdict"] == "pass"
+    assert payload["error"] == ""
+    assert payload["task_id"] == task.task_id
+    assert payload["family"] == task.family
+    assert payload["improved"] is False
+
+    obs = observe_verifier_output(
+        res.stdout,
+        exit_code=res.returncode,
+        timed_out=False,
+        command=spec.verifier.command,
+        problem_id=spec.problem_id,
+        metric_key=spec.verifier.metric_key,
+        parse_mode=spec.verifier.parse_mode,
+    )
+    assert obs.outcome == "pass"
+    assert obs.metric_value is not None
+    assert spec.baseline_metric is not None
+    assert math.isclose(payload["turn_taking_loss"], spec.baseline_metric, abs_tol=1e-12)
+    assert math.isclose(obs.metric_value, spec.baseline_metric, abs_tol=1e-12)
+
+
+def test_public_control_strictly_beats_baseline_and_pack_documents_visibility_boundary(
+    tmp_path: Path,
+) -> None:
+    """Verify honest public-control framing and clean pack-local isolation.
+
+    ``asr-turn-taking-pack-v1`` is a public-control synthetic benchmark (matching
+    ``asr_turn_taking_pack.py``), not a hidden-oracle evaluation when an agent
+    has full-repository read access. Pack-local files nevertheless omit
+    reference/control implementations and parameters so blind or sealed runs can
+    mount ``problems/asr-turn-taking-pack-v1/`` alone without exposing
+    ``src/swarmlab/adapters/`` or ``tests/``.
+    """
+    train_tasks = pack.load_tasks("train")
+    assert len(train_tasks) == 12
+
+    manifest = json.loads((PACK_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["train_tasks"] == [task.task_id for task in train_tasks]
+    assert manifest["editable_path_scope"] == "one_per_task_family"
+    assert manifest["editable_paths_by_family"] == {
+        family: pack.target_path_for_family(family) for family in pack.FAMILIES
+    }
+    for family in pack.FAMILIES:
+        rep_task = f"train_{family}_0"
+        assert math.isclose(
+            manifest["baseline_metrics_by_family"][family],
+            pack.baseline_metric_for_task(rep_task),
+            abs_tol=1e-12,
+        )
+
+    visibility = manifest["oracle_visibility"]
+    assert visibility["benchmark_class"] == "public_control_synthetic"
+    assert visibility["hidden_oracle_under_full_repo_read"] is False
+    assert visibility["pack_local_free_of_reference_solutions"] is True
+    mount_note = visibility["blind_run_mount_requirement"]
+    assert "problems/asr-turn-taking-pack-v1/" in mount_note
+    assert "src/swarmlab/adapters/" in mount_note
+    assert "tests/" in mount_note
+
+    readme_text = (PACK_DIR / "README.md").read_text(encoding="utf-8")
+    assert "public-control synthetic benchmark" in readme_text
+    assert "not a" in readme_text and "hidden-oracle evaluation" in readme_text
+    assert "src/swarmlab/adapters/" in readme_text
+    assert "tests/" in readme_text
+
+    # Pack-local files must stay free of reference/control implementations and parameters.
+    for name in pack.FILE_SHA256:
         text = (PACK_DIR / name).read_text(encoding="utf-8")
         assert "control(" not in text
         assert "delay_ms=20" not in text
         assert "REFERENCES" not in text
         assert "== 20" not in text
 
-    # Test-fixture-only optimal control beats baseline cleanly via bench.py.
-    oracle_file = tmp_path / "oracle_fixture.py"
-    oracle_file.write_text(pack.control("joint_turn_policy", delay_ms=20), encoding="ascii")
-    oracle_file.chmod(0o644)
-    res = _run_bench(
-        "--task",
-        pack.DEFAULT_TASK_ID,
-        "--candidate",
-        str(oracle_file),
-        "--replay-seeds",
-        str(SEEDS[0]),
-        str(SEEDS[1]),
-    )
-    assert res.returncode == 0
-    payload = json.loads(res.stdout)
-    assert payload["ok"] is True
-    assert payload["improved"] is True
-    assert payload["turn_taking_loss"] < payload["baseline_turn_taking_loss"]
-    assert payload["p50_eot_latency_ms"] == 0
-    assert payload["p95_eot_latency_ms"] == 0
-    assert payload["niche"] == "latency_fast__fir_zero"
-    assert payload["niche_coords"] == [0, 0]
+    # Public synthetic control strictly beats the checked-in baseline on every family.
+    for family in pack.FAMILIES:
+        control_file = tmp_path / f"control_{family}.py"
+        control_file.write_text(pack.control(family, delay_ms=20), encoding="ascii")
+        control_file.chmod(0o644)
+        res = _run_bench(
+            "--task",
+            f"train_{family}_0",
+            "--candidate",
+            str(control_file),
+            "--replay-seeds",
+            str(SEEDS[0]),
+            str(SEEDS[1]),
+        )
+        assert res.returncode == 0
+        payload = json.loads(res.stdout)
+        assert payload["ok"] is True
+        assert payload["improved"] is True
+        assert payload["turn_taking_loss"] < payload["baseline_turn_taking_loss"]
+        assert payload["p50_eot_latency_ms"] == 0
+        assert payload["p95_eot_latency_ms"] == 0
+        assert payload["niche"] == "latency_fast__fir_zero"
+        assert payload["niche_coords"] == [0, 0]
 
 
 @pytest.mark.parametrize("state_only", [False, True])
@@ -370,6 +482,9 @@ def test_problem_spec_validates_against_fleet_runner_contract() -> None:
         "problems/asr-turn-taking-pack-v1/manifest.json",
         "problems/asr-turn-taking-pack-v1/lock.json",
         "problems/asr-turn-taking-pack-v1/README.md",
+        "problems/asr-turn-taking-pack-v1/target_streaming_vad.py",
+        "problems/asr-turn-taking-pack-v1/target_eot_endpointing.py",
+        "problems/asr-turn-taking-pack-v1/target_bargein_backchannel.py",
         "src/swarmlab/adapters/asr_turn_taking_pack.py",
         "scripts/verify_asr_turn_taking.py",
         "tests/test_asr_turn_taking_pack.py",

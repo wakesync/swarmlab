@@ -1,14 +1,30 @@
 {
   "baseline_metric": 0.49375,
+  "baseline_metrics_by_family": {
+    "bargein_backchannel": 0.48828125,
+    "eot_endpointing": 0.88828125,
+    "joint_turn_policy": 0.49375,
+    "streaming_vad": 0.49375
+  },
   "default_replay_seeds": [
     111,
     222
   ],
   "default_task_id": "train_joint_turn_policy_0",
   "direction": "minimize",
+  "editable_path_scope": "one_per_task_family",
   "editable_paths": [
-    "problems/asr-turn-taking-pack-v1/target.py"
+    "problems/asr-turn-taking-pack-v1/target.py",
+    "problems/asr-turn-taking-pack-v1/target_bargein_backchannel.py",
+    "problems/asr-turn-taking-pack-v1/target_eot_endpointing.py",
+    "problems/asr-turn-taking-pack-v1/target_streaming_vad.py"
   ],
+  "editable_paths_by_family": {
+    "bargein_backchannel": "problems/asr-turn-taking-pack-v1/target_bargein_backchannel.py",
+    "eot_endpointing": "problems/asr-turn-taking-pack-v1/target_eot_endpointing.py",
+    "joint_turn_policy": "problems/asr-turn-taking-pack-v1/target.py",
+    "streaming_vad": "problems/asr-turn-taking-pack-v1/target_streaming_vad.py"
+  },
   "hard_gates": {
     "false_interruption_rate_max": 0.08,
     "missed_turn_rate_max": 0.05,
@@ -27,6 +43,12 @@
       "41..80",
       ">80"
     ]
+  },
+  "oracle_visibility": {
+    "benchmark_class": "public_control_synthetic",
+    "blind_run_mount_requirement": "Mount only pack-local files under problems/asr-turn-taking-pack-v1/; do not expose src/swarmlab/adapters/ or tests/.",
+    "hidden_oracle_under_full_repo_read": false,
+    "pack_local_free_of_reference_solutions": true
   },
   "pack_id": "asr-turn-taking-pack-v1",
   "pack_version": 1,

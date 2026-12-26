@@ -1,12 +1,16 @@
 {
   "file_sha256": {
-    "README.md": "4710ad02de29007b198f54379fa056a5449f6e994f6eff52f9cf5b008cea5f6f",
-    "bench.py": "fbf18c33ed82d4a3db8a763f119694ab5ea20b15077221c52073cb9b3877df50",
-    "manifest.json": "f9d818dd9013794b5bd5f34864223ee00227dc4a649389eaa528d33bb4bbd896",
-    "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b"
+    "README.md": "04f900a95f4972b9073f3a80908888ecba6789255d63e9e9e2b84d998f7469d0",
+    "bench.py": "8a894595a4762d6eda0c3d59fd0b5d427a245e42ad8691083a13754d6644f76f",
+    "manifest.json": "386f851eef91d4685d5dc7f1070c967d395909e6f16f9e01c0561c5371a2949a",
+    "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b",
+    "target_bargein_backchannel.py": "9d485e4ac466901e5b7eb5c117a6c17b56ce2ce868c9fb477177118617958cd1",
+    "target_eot_endpointing.py": "d6f04c7a888322c1c86437edf8767415f19693fa57d8978e5796b7a672350c3d",
+    "target_streaming_vad.py": "7ce8886f7d6a03829d46613d7e6f91bdd1e4e253109a5430ead80214ae2a4f4c"
   },
   "kind": "swarmlab.asr_turn_taking_lock.v1",
   "pack_id": "asr-turn-taking-pack-v1",
   "pack_version": 1,
-  "spec_sha256": "578e2997f1c2da119901fc67f27d376a13748973d436ddae651707d512013528"
+  "spec_sha256": "97b6d79ff9240706a096ac0bd653252ef49fce0af2a4177e8792db72df159ac4",
+  "train_specs_sha256": "2807415f458ab7d4edb3ffc276a6dea5f386ca34f8932990b85502aafe761ac3"
 }

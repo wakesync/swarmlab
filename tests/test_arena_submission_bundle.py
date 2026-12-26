@@ -299,7 +299,8 @@ def _signer_accepts(pack: str, receipt: VerificationReceipt, trust: sbv.Trust) -
 
 
 def test_the_catalogue_is_complete() -> None:
-    unpublished = {"turn-endpoint-v1"}  # Synthetic fixture, not a public arena pack.
+    # Synthetic fixtures, not public arena packs.
+    unpublished = {"asr-turn-taking-pack-v1", "turn-endpoint-v1"}
     inventory = {path.name for path in PROBLEMS.iterdir()}
     assert unpublished <= inventory
     assert {pack for pack, _ in PUBLIC} == inventory - unpublished
