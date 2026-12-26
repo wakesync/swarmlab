@@ -1305,6 +1305,7 @@ class _TelemetryIndex:
         self.leg_by_attempt: dict[str, _TaggedPayload] = {}
         self.screen_by_attempt: dict[str, _TaggedPayload] = {}
         self.provenance_by_rollout: dict[str, dict[str, set[str]]] = {}
+        self.turn_names_by_rollout: dict[str, dict[str, set[str]]] = {}
         self.model_by_rollout: dict[str, str] = {}
         self.trace_by_rollout: dict[str, list[_TaggedTraceEntry]] = {}
         self.trace_by_attempt: dict[str, list[_TaggedTraceEntry]] = {}
@@ -2353,11 +2354,13 @@ def _load_telemetry(
             continue
 
         if rollout_id is not None and not is_niche_reference:
+            is_turn = "llm.turn" in (kind_raw, event_obj.get("kind"), event_name)
             for source in (event_obj, payload):
                 for key, values in _provenance(source).items():
-                    index.provenance_by_rollout.setdefault(rollout_id, {}).setdefault(
-                        key, set()
-                    ).update(values)
+                    target = index.provenance_by_rollout
+                    if is_turn and key in ("served_model", "provider_model"):
+                        target = index.turn_names_by_rollout
+                    target.setdefault(rollout_id, {}).setdefault(key, set()).update(values)
         if rollout_id is not None and model_id is not None:
             model_candidates.setdefault(rollout_id, set()).add(model_id)
 
@@ -3650,11 +3653,13 @@ def _harvest_single_run(
 
         # Keep the requested model separate. Omit conflicting attributions.
         candidates: dict[str, set[str]] = {}
+        turn_names: dict[str, set[str]] = {}
         if (
             rollout_id is not None
             and not is_ambiguous_attempt
             and rollout_id not in telemetry.ambiguous_rollouts
         ):
+            turn_names = telemetry.turn_names_by_rollout.get(rollout_id, {})
             candidates = {
                 k: set(v) for k, v in telemetry.provenance_by_rollout.get(rollout_id, {}).items()
             }
@@ -3665,7 +3670,9 @@ def _harvest_single_run(
         ):
             for key, values in fields.items():
                 candidates.setdefault(key, set[str]()).update(values)
+        # A turn can contradict a name, never supply a missing one.
         for key, values in candidates.items():
+            values.update(turn_names.get(key, ()))
             if len(values) == 1:
                 witness_meta[key] = redact_secrets(next(iter(values)), effective_extras)
 

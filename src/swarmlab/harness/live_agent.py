@@ -2031,6 +2031,10 @@ class ChatCompletion:
     served_model: str | None = None
     provider_model: str | None = None
     rights_class: str | None = None
+    # The reply cast doubt on its own names. ``rights_class`` does not always show that.
+    identity_disputed: bool = False
+    # The router said outright that its model check failed. Never set from other doubt.
+    verification_failed: bool = False
 
     def provenance(self, secrets: Sequence[str] = ()) -> dict[str, str]:
         # Custom ChatClients must pass the same guard before publication.
@@ -2310,6 +2314,128 @@ def _is_verified_open_turn(turn: Mapping[str, str]) -> bool:
         and (served := open_identity(turn.get("served_model"))) is not None
         and served == open_identity(turn.get("provider_model"))
     )
+
+
+def _identity_disputed(
+    meta: object, headers: Sequence[tuple[str, str]], rights: str | None
+) -> bool:
+    """Whether a reply failed its model check or claimed open rights it did not keep.
+
+    ``_router_fields`` keeps neither fact under a closed or absent label. Rights decisions
+    rest on its output, so this is carried beside the label and never changes it.
+    """
+    fields = cast(dict[str, object], meta) if isinstance(meta, dict) else {}
+    sent = [(k.lower(), v) for k, v in headers]
+    claims = [fields.get("rights_class"), *(v for k, v in sent if k == "x-swarmlab-rights-class")]
+    return (
+        fields.get("provider_model_verified", True) is not True
+        or any(k == "x-swarmlab-provider-model-verified" and v.lower() != "true" for k, v in sent)
+        or ("open_weight_oss" in claims and rights != "open_weight_oss")
+    )
+
+
+# A whole string, with the colon if it is a key, or a bracket. Possessive, so never quadratic.
+_JSON_TOKEN = re.compile(r'("[^"\\]*+(?:\\.[^"\\]*+)*+")(?:\s*+(:))?|[\[{]|[\]}]')
+
+
+def _sent_members(text: str, start: int, wanted: Collection[str]) -> list[tuple[str, int, int]]:
+    """Key and value span of each wanted direct member of the object at ``start``, as sent.
+
+    ``text`` must already have been decoded once, so it is known to be valid JSON. Everything
+    deeper is skipped by counting brackets, which needs neither recursion nor copies.
+    """
+    found: list[tuple[str, int, int]] = []
+    key, begin, depth = "", 0, 0
+    for token in _JSON_TOKEN.finditer(text, start):
+        if token[1] is None:
+            depth += 1 if token[0] in "[{" else -1
+        ends = depth == 0
+        if ends or (depth == 1 and token[2]):
+            if key in wanted:
+                found.append((key, begin, token.start()))
+            if ends:
+                break
+            key, begin = json.loads(token[1]), token.end()
+    return found
+
+
+def _reread_identity(text: str) -> tuple[bool, bool]:
+    """Whether a reply disputes its own identity by repetition, and whether any check failed.
+
+    Ordinary decoding keeps the last value of a repeated member, so an earlier failed check
+    or other name would vanish. This looks at the text again and leaves that decoding alone.
+    Values compare as JSON, so ``true`` and ``1`` differ. Values too deep to compare are
+    disputed, but that is no failed check.
+    """
+
+    def value(begin: int, end: int) -> str:
+        return text[begin:end].strip().removesuffix(",").rstrip()
+
+    def differ(values: list[str]) -> bool:
+        if len(values) < 2:
+            return False
+        try:
+            return len({json.dumps(json.loads(v), sort_keys=True) for v in values}) > 1
+        except RecursionError:
+            return True
+
+    check = "provider_model_verified"
+    spans = _sent_members(text, 0, ("swarmlab_meta",))
+    blocks = [value(begin, end) for _, begin, end in spans]
+    disputed, failed = differ(blocks), False
+    for (_, begin, _), block in zip(spans, blocks, strict=True):
+        if block.startswith("{"):
+            sent: dict[str, list[str]] = {}
+            for key, first, last in _sent_members(text, begin, (*_ROUTER_KEYS, check)):
+                sent.setdefault(key, []).append(value(first, last))
+            failed = failed or "false" in sent.get(check, [])
+            disputed = disputed or any(differ(values) for values in sent.values())
+    return disputed, failed
+
+
+def _verification_failed(meta: object, headers: Sequence[tuple[str, str]]) -> bool:
+    """Whether the body says JSON ``false`` or a header says ``false``. Nothing else counts."""
+    fields = cast(dict[str, object], meta) if isinstance(meta, dict) else {}
+    return fields.get("provider_model_verified") is False or any(
+        k.lower() == "x-swarmlab-provider-model-verified" and v.lower() == "false"
+        for k, v in headers
+    )
+
+
+# Not model names, in any case. Same list as ``_concrete`` in rlvr/distill.py, which this
+# layer may not import. ``tier:`` prefixes are routing aliases.
+_PLACEHOLDER_NAMES = frozenset({"unknown", "null", "none", "n/a"})
+
+
+def _observed_identity(completion: ChatCompletion, turn: Mapping[str, str]) -> dict[str, object]:
+    """Return both model names for ``llm.turn``, or nothing unless they are clear evidence.
+
+    An explicit failed check is recorded as ``provider_model_verified: false`` instead.
+
+    ``turn`` is ``completion.provenance(...)``, which bounds and scrubs every name. The names
+    must be equal as written. This concerns identity only and grants no data rights: a closed
+    label is neither evidence nor doubt.
+    """
+    # A custom client can set anything. Only real booleans count, and only False is clean.
+    failed, disputed = cast(
+        tuple[object, object], (completion.verification_failed, completion.identity_disputed)
+    )
+    if failed is True:
+        return {"provider_model_verified": False}
+    name, rights = turn.get("served_model"), turn.get("rights_class")
+    if (
+        name is None
+        or name.lower() in _PLACEHOLDER_NAMES
+        or name.lower().startswith("tier:")
+        or turn.get("provider_model") != name
+        or failed is not False
+        or disputed is not False
+        or rights == "unverified_quarantined"
+        # A custom client's label was replaced, for example open rights on a closed name.
+        or rights != completion.rights_class
+    ):
+        return {}
+    return {"served_model": name, "provider_model": name}
 
 
 def validate_escalation_rights_lane(primary_model: str, escalation_model: str) -> None:
@@ -2778,10 +2904,18 @@ class OpenAICompatibleLLMClient:
             note_uncertain_attempt()
         latency_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
-            obj = _as_dict(json.loads(raw.decode("utf-8")), "chat completion")
+            text = raw.decode("utf-8")
+            obj = _as_dict(json.loads(text), "chat completion")
         except (UnicodeDecodeError, ValueError, RecursionError):
             raise LLMClientError("chat completions returned invalid JSON") from None
-        return self._parse_completion(obj, latency_ms, reserved, response_headers)
+        completion = self._parse_completion(obj, latency_ms, reserved, response_headers)
+        # Only ``llm.turn`` reads these flags. Rights and billing keep the last-value decoding.
+        disputed, failed = _reread_identity(text)
+        return replace(
+            completion,
+            identity_disputed=completion.identity_disputed or disputed,
+            verification_failed=completion.verification_failed or failed,
+        )
 
     def _parse_completion(
         self,
@@ -2842,6 +2976,10 @@ class OpenAICompatibleLLMClient:
             served_model=provenance.get("served_model"),
             provider_model=provenance.get("provider_model"),
             rights_class=provenance.get("rights_class"),
+            identity_disputed=_identity_disputed(
+                obj.get("swarmlab_meta"), headers, provenance.get("rights_class")
+            ),
+            verification_failed=_verification_failed(obj.get("swarmlab_meta"), headers),
             content=content,
             reasoning_content=reasoning,
             tool_calls=tuple(calls),
@@ -6978,6 +7116,8 @@ class LiveMicroVMAgent:
                         "cost_source": completion.usage.cost_source,
                         "latency_ms": completion.latency_ms,
                         "tool_calls": [c.name for c in completion.tool_calls],
+                        # Unclear stays absent. Never fall back to a requested name.
+                        **_observed_identity(completion, turn_prov),
                     },
                 )
                 if not escalated and turn_prov.get("rights_class") == "open_weight_oss":
