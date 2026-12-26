@@ -4416,7 +4416,7 @@ def test_replay_barrier_failure(
     failure = MemoryError("replay barrier")
 
     def make_event() -> threading.Event:
-        if sys._getframe(1).f_code is FleetRunner.run_episode.__code__ and runner._pending:
+        if sys._getframe(1).f_code is FleetRunner._run_admitted.__code__ and runner._pending:
             raise failure
         return event()
 

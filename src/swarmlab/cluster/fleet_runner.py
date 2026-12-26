@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import itertools
 import json
 import logging
 import math
@@ -46,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -1495,6 +1495,8 @@ class FleetSummary:
     witness_verify_wall_ms: float = 0.0
     witness_429_retries: int = 0
     infrastructure_error: str | None = None
+    # Worker slots that ended with an exception, as "slot-NN: ErrorType".
+    slot_failures: list[str] = field(default_factory=list[str])
 
     def note_infrastructure(self, reason: str) -> None:
         """Keep the first reason, but let a real failure replace backpressure."""
@@ -1539,6 +1541,8 @@ class FleetSummary:
         if self.infrastructure_error and not self.promoted and not self.submitted:
             out["infra_error"] = True
             out["infra_error_reason"] = self.infrastructure_error
+        if self.slot_failures:
+            out["slot_failures"] = list(self.slot_failures)
         return out
 
 
@@ -1610,7 +1614,12 @@ class _TelemetryWriter:
             store.close()
 
     def close(self) -> None:
-        self._queue.put(None)
+        while self._thread.is_alive():  # A dead writer never makes room.
+            try:
+                self._queue.put(None, timeout=0.5)
+                break
+            except queue.Full:
+                continue
         self._thread.join(timeout=30)
 
 
@@ -1631,6 +1640,32 @@ class _ActiveRollout:
     tokens: int = 0
     attempt_id: str | None = None
     last_line: str = ""
+
+
+@dataclass
+class _Admission:
+    """Sole owner of everything one claimed episode number holds, until it is settled.
+
+    Nothing is ever handed to a second owner. Each field is cleared before its release, so
+    an error in or after a release can never lead to a second one, which would take the
+    reservation of another slot.
+    """
+
+    task: FleetTask
+    rollout_id: str
+    agent_id: str
+    vm_id: str
+    reservation: WitnessReservation
+    accepted: bool = False  # The number is spent and must not be returned.
+    lease: GatewaySlotLease | None = None
+    node: NodeState | None = None
+    witness: NodeState | None = None
+    board_episode: BoardEpisode | None = None
+    queued: bool = False  # Counted in FleetRunner._pending.
+    board_started: float = 0.0
+    board_notes: str = ""
+    board_post_seqs: tuple[int, ...] = ()
+    board_post_hashes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1763,10 +1798,12 @@ class FleetRunner:
         )
         self._relay: dict[str, relay.RelayState] = {}
         self._frontiers: dict[str, _Frontier] = {}
-        self._task_cycle = itertools.cycle(
-            [t for t in config.tasks for _ in range(max(1, t.weight))]
-        )
-        self._episode_counter = itertools.count()
+        # The episode number is the whole assignment: it selects the task here and the
+        # model in the client factories. A deferral hands back the number itself.
+        self._task_plan = tuple(t for t in config.tasks for _ in range(max(1, t.weight)))
+        self._issued = 0  # Numbers ever handed out. Never goes down.
+        self._returned: deque[int] = deque()  # Issued, not started, claimable again.
+        self._deferred_slots: set[str] = set()
         self._consecutive_errors = 0
         self._telemetry: _TelemetryWriter | None = None
         self._started_at = _now_iso()
@@ -1970,41 +2007,74 @@ class FleetRunner:
         with self._lock:
             if self._phase == "stopped":
                 return
-            self._phase = lifecycle.drain(self._phase, stop=True, force=True)
+            # First: every replay wait polls it, so no failure below can strand one.
             self._cancel_replay.set()
+            self._phase = lifecycle.drain(self._phase, stop=True, force=True)
         self._pool.wake_waiters()
         if self._gateway_slots is not None:
             self._gateway_slots.stop()
 
     def _begin_drain(self) -> None:
-        with self._lock:
-            if (
-                self._replays is not None
-                and self._phase == "draining_stop"
-                and self._drain_timer is None
-            ):
-                self._drain_timer = threading.Timer(
-                    self._config.witness_drain_s, self._cancel_waiters
-                )
-                self._drain_timer.daemon = True
-                self._drain_timer.start()
+        unbounded = False
+        try:
+            with self._lock:
+                if (
+                    self._replays is None
+                    or self._phase != "draining_stop"
+                    or self._drain_timer is not None
+                ):
+                    return
+                unbounded = True
+                timer = threading.Timer(self._config.witness_drain_s, self._cancel_waiters)
+                timer.daemon = True
+                timer.start()
+                self._drain_timer = timer
+                unbounded = False
+        except Exception as exc:
+            logging.getLogger(__name__).error("Drain timer failed, cancelling now: %r", exc)
+        finally:
+            if unbounded:
+                self._cancel_waiters()  # Nobody else would.
+
+    @contextlib.contextmanager
+    def _stop_on_error(
+        self, reason: str, *, clean: type[Exception] | tuple[()] = ()
+    ) -> Generator[None]:
+        """Stop the run if acquiring or releasing something shared raises.
+
+        The result is then unclear. What is lost cannot be returned, and another slot
+        could wait for it forever. ``clean`` errors say for certain that nothing is held.
+        """
+        try:
+            yield
+        except BaseException as exc:
+            if not isinstance(exc, clean):
+                self.stop(reason)
+            raise
 
     def stop(self, reason: str = "stopped", *, cancel_replays: bool = False) -> None:
         with self._lock:
             if self._phase == "stopped":
                 return
-            self._summary.stop_reason = lifecycle.reason_after(
-                self._summary.stop_reason, reason, _JAIL_ERROR
-            )
-            self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
             self._stop.set()
-            self._scout_done.notify_all()
-            escalated = self._phase == "escalated"
-            if escalated:
+            self._launch_done.set()
+            if cancel_replays:
                 self._cancel_replay.set()
-        self._pool.wake_waiters()
-        self._launch_done.set()
-        self._begin_drain()
+            self._scout_done.notify_all()
+            try:
+                self._summary.stop_reason = lifecycle.reason_after(
+                    self._summary.stop_reason, reason, _JAIL_ERROR
+                )
+                self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
+            except BaseException:
+                self._cancel_replay.set()  # No drain will follow to bound the replay waits.
+                raise
+            escalated = self._phase == "escalated"
+        try:
+            # Before the wakeup: only this bounds the wait for a replay permit.
+            self._begin_drain()
+        finally:
+            self._pool.wake_waiters()
         # Signal dispatch runs on a worker, outside the runner lock.
         if self._gateway_slots is not None:
             if escalated:
@@ -2398,7 +2468,15 @@ class FleetRunner:
 
     # -- episodes ---------------------------------------------------------
 
-    def _claim_episode(self) -> int | None:
+    def _claim_episode(self, slot: str) -> int | None:
+        """Take the oldest returned episode number, or issue a new one.
+
+        A new number is issued if none waits, or once to a slot right after its own
+        deferral, so a number that cannot be admitted does not block the rest. That
+        preference ends when all ``episodes`` numbers are issued. In a daemon it pauses
+        while more than ``concurrency`` numbers wait, which bounds the numbers issued but
+        not started, waiting or claimed, to ``2 * concurrency``.
+        """
         with self._scout_done:
             # Include queued witnesses: returning from run_episode is not verification.
             while (
@@ -2415,8 +2493,28 @@ class FleetRunner:
                     self._launch_done.set()
                 if self._summary.episodes_started >= target:
                     return None
-            self._summary.episodes_started += 1
-            return next(self._episode_counter)
+            deferred = slot in self._deferred_slots
+            self._deferred_slots.discard(slot)
+            may_issue = (
+                len(self._returned) <= self._config.concurrency
+                if self._config.daemon
+                else self._issued < (self._config.episodes or 0)
+            )
+            if self._returned and not (deferred and may_issue):
+                index = self._returned.popleft()
+            else:
+                index = self._issued
+                self._issued += 1
+            self._summary.episodes_started = self._issued - len(self._returned)
+            return index
+
+    def _give_back(self, index: int, slot: str) -> None:
+        """Return a claimed number whose episode did not start. Call once per claim."""
+        with self._lock:
+            self._returned.append(index)
+            self._deferred_slots.add(slot)
+            self._summary.episodes_started = self._issued - len(self._returned)
+            self._scout_done.notify_all()
 
     def _budget_stop_check(self, outcome: LiveRunOutcome) -> None:
         if self._budget.exhausted:
@@ -2427,8 +2525,6 @@ class FleetRunner:
 
     def _defer(self, reason: str, *, backpressure: bool = False) -> None:
         with self._lock:
-            self._summary.episodes_started -= 1
-            self._scout_done.notify_all()
             self._summary.deferred += 1
             if not backpressure:
                 self._consecutive_errors += 1
@@ -2437,84 +2533,152 @@ class FleetRunner:
             )
         if too_many:
             self.stop(reason)
-        else:
-            self._stop.wait(self._config.idle_backoff_s)
 
     def run_episode(self, index: int, slot: str) -> LiveRunOutcome | None:
-        with self._lock:
-            task = next(self._task_cycle)
-        problem = task.problem
-        rollout_id = f"{self._config.run_id}-{self.generation}-{index:06d}"
-        hint: FrontierHint | None = None
-        agent_id = f"{slot}-{self.generation}-{index:06d}"
-        vm_id = episode_vm_id(rollout_id)
-        cohort = self._cohort_id()
-        strict = self._config.evidence_floor == EvidenceLevel.VERIFIED_ORACLE
-        if strict and not self._pool.has_jailed_witness(self._config.acquire_timeout_s):
-            self.stop(_JAIL_ERROR)
-            with self._lock:
-                self._summary.episodes_started = max(0, self._summary.episodes_started - 1)
-            return None
-        lease: GatewaySlotLease | None = None
-        if self._gateway_slots is not None:
+        own: _Admission | None = None
+        try:
+            rollout_id = f"{self._config.run_id}-{self.generation}-{index:06d}"
+            own = _Admission(
+                task=self._task_plan[index % len(self._task_plan)],
+                rollout_id=rollout_id,
+                agent_id=f"{slot}-{self.generation}-{index:06d}",
+                vm_id=episode_vm_id(rollout_id),
+                reservation=WitnessReservation(
+                    require_jailed=self._config.evidence_floor == EvidenceLevel.VERIFIED_ORACLE
+                ),
+            )
+            if self._admit(own, slot):
+                own.accepted = True
+                return self._run_admitted(own, index, slot)
+        finally:
+            # Every exit releases what is still owned. The number goes back last, so a
+            # retry never meets a reservation of this attempt.
             try:
-                lease = self._gateway_slots.acquire(slot, rollout_id)
+                if own is not None:
+                    try:
+                        self._board_abandon(own)
+                    finally:
+                        # A queued replay owns the witness it reserves, and settles itself.
+                        if not own.queued:
+                            self._release_owned(own)
+            finally:
+                if own is None or not own.accepted:
+                    self._give_back(index, slot)
+        self._stop.wait(self._config.idle_backoff_s)
+        return None
+
+    def _release_witness(self, own: _Admission, *, failed: bool = False) -> None:
+        witness, own.witness = own.witness, None
+        if witness is not None:
+            with self._stop_on_error("witness release failed"):
+                self._pool.release(witness, failed=failed, witness=True)
+
+    def _release_owned(self, own: _Admission, *, failed: bool = False) -> None:
+        """Release gateway, witness and worker, each even if another release raises."""
+        try:
+            with self._lock:
+                self._active.pop(own.rollout_id, None)
+            lease, own.lease = own.lease, None
+            with self._stop_on_error("gateway release failed"):
+                self._release_gateway_lease(lease)
+        finally:
+            try:
+                self._release_witness(own, failed=own.reservation.failed)
+            finally:
+                node, own.node = own.node, None
+                if node is not None:
+                    with self._stop_on_error("worker release failed"):
+                        self._pool.release(node, failed=failed)
+
+    def _settle_pending(self, own: _Admission) -> None:
+        with self._lock:
+            if own.queued:
+                own.queued = False
+                self._pending -= 1
+
+    def _admit(self, own: _Admission, slot: str) -> bool:
+        """Reserve everything one episode needs, or return False if it cannot start."""
+        stopped = self._stop.is_set
+        strict = own.reservation.require_jailed
+        if strict and not self._pool.has_jailed_witness(
+            self._config.acquire_timeout_s, stopped=stopped
+        ):
+            if not stopped():
+                self.stop(_JAIL_ERROR)
+            return False
+        if self._gateway_slots is not None:
+            before = self._gateway_slots.active_leases()
+            try:
+                own.lease = self._gateway_slots.acquire(slot, own.rollout_id)
             except GatewaySlotBusyError:
                 # Ordinary contention, like a busy witness lane: wait, do not count it.
                 self._defer("gateway slot busy", backpressure=True)
-                return None
+                return False
             except GatewayLeaseError:
-                self._defer("gateway slot unavailable")
-                return None
-        try:
-            pair = self._pool.acquire_research(
-                timeout_s=self._config.acquire_timeout_s,
-                allow_same_node_witness=self._config.allow_same_node_witness,
-                allow_same_host_witness=self._config.allow_same_host_witness,
-                require_jailed=strict,
-            )
-        except BaseException:
-            self._release_gateway_lease(lease)
-            raise
-        if pair is None:
-            self._release_gateway_lease(lease)
+                if not stopped():
+                    self._defer("gateway slot unavailable")
+                return False
+            except BaseException:
+                # The lease may exist. Take it to release it, but only the one made here.
+                slot_id = self._gateway_slots.slot_id_for(slot)
+                for lease in self._gateway_slots.active_leases():
+                    if (lease.slot_id, lease.episode_id) == (slot_id, own.rollout_id):
+                        if all(lease is not old for old in before):
+                            own.lease = lease
+                        break
+                raise
+        pair = self._pool.acquire_research(
+            timeout_s=self._config.acquire_timeout_s,
+            allow_same_node_witness=self._config.allow_same_node_witness,
+            allow_same_host_witness=self._config.allow_same_host_witness,
+            require_jailed=strict,
+            stopped=stopped,
+        )
+        if pair is not None:
+            own.node, own.witness = pair
+        if stopped():
+            # Cancelled, not deferred. A pair reserved meanwhile must not start either.
+            return False
+        if own.node is None:
             healthy_work = self._pool.has_healthy_work()
             self._defer(
                 "no independent witness daemon" if healthy_work else "no healthy worker capacity",
                 backpressure=healthy_work and self._pool.lane_busy(require_jailed=strict),
             )
-            return None
-        node, witness = pair
-        reservation = WitnessReservation(require_jailed=strict)
-        failed = False
-        submission: Callable[[], None] | None = None
-        board_episode: BoardEpisode | None = None
-        board_started = time.monotonic()
-        board_notes = ""
-        board_post_seqs: tuple[int, ...] = ()
-        board_post_hashes: tuple[str, ...] = ()
+            return False
+        own.board_started = time.monotonic()
         try:
-            board_episode, board_notes, board_post_seqs, board_post_hashes = self._board_open(
-                rollout_id, agent_id, vm_id, node.node_id, slot
-            )
-        except Exception as exc:
+            self._board_open(own, own.node.node_id, slot)
+        except BaseException as exc:
             # Fail closed: never run an agent on unverified or unauthorized board state.
-            self._release_gateway_lease(lease)
-            if witness is not None:
-                self._pool.release(witness, witness=True)
-            self._pool.release(node)
-            with self._lock:
-                self._summary.episodes_started -= 1
-                if busy := lock_timeout(exc):
-                    self._summary.note_infrastructure(busy)
-            reason = (
+            # Stop before the number goes back: its board lease ID cannot be used twice.
+            self.stop(
                 "board integrity failure"
                 if isinstance(exc, BoardIntegrityError)
                 else f"board unavailable: {type(exc).__name__}"
             )
-            self.stop(reason)
-            return None
+            if not isinstance(exc, Exception):
+                raise
+            with self._lock:
+                if busy := lock_timeout(exc):
+                    self._summary.note_infrastructure(busy)
+            return False
+        return True
+
+    def _run_admitted(self, own: _Admission, index: int, slot: str) -> LiveRunOutcome | None:
+        task = own.task
+        problem = task.problem
+        rollout_id, agent_id, vm_id = own.rollout_id, own.agent_id, own.vm_id
+        # For identity and RPCs only. Release goes through ``own``.
+        node = own.node
+        assert node is not None
+        reservation = own.reservation
+        strict = reservation.require_jailed
+        hint: FrontierHint | None = None
+        failed = False
+        submission: Callable[[], None] | None = None
         try:
+            cohort = self._cohort_id()
             # A stop prevents new episodes, not already accepted replays.
             replay_stop = (
                 self._cancel_replay if self._replays or self._witness_admission else self._stop
@@ -2535,23 +2699,22 @@ class FleetRunner:
                 raise WorkerError(_JAIL_ERROR)
 
             def retry_witness(end: float) -> RemoteWorkerClient:
-                nonlocal witness
-                assert witness is not None
-                rejected.add(witness.url)
-                self._pool.release(witness, failed=True, witness=True)
-                witness = None
+                assert own.witness is not None
+                rejected.add(own.witness.url)
+                self._release_witness(own, failed=True)
                 remaining = min(self._config.acquire_timeout_s, end - time.monotonic())
                 if remaining > 0:
-                    witness = self._pool.acquire_witness(
-                        node,
-                        timeout_s=remaining,
-                        require_jailed=strict,
-                        stopped=cancelled,
-                        excluded=frozenset(rejected),
-                    )
+                    with self._stop_on_error("witness reservation failed"):
+                        own.witness = self._pool.acquire_witness(
+                            node,
+                            timeout_s=remaining,
+                            require_jailed=strict,
+                            stopped=cancelled,
+                            excluded=frozenset(rejected),
+                        )
                 if cancelled():
                     raise ReplayDeferred
-                if witness is None:
+                if own.witness is None:
                     exhausted(end)
                 return witness_client(end)
 
@@ -2563,8 +2726,8 @@ class FleetRunner:
             admission_failure: str | None = None
             admission_message: str | None = None
             admission_deadline = float("inf")
-            if board_episode and self._config.board:
-                admission_deadline = board_started + self._board_window_s
+            if own.board_episode and self._config.board:
+                admission_deadline = own.board_started + self._board_window_s
             screen_cmd_text = (
                 shlex.join(self._config.witness_screen.command)
                 if self._config.witness_screen is not None
@@ -2607,7 +2770,7 @@ class FleetRunner:
                         "rollout_id": rollout_id,
                         "problem_id": problem.problem_id,
                         "witness_node_id": (
-                            witness.node_id if witness is not None else node.node_id
+                            own.witness.node_id if own.witness is not None else node.node_id
                         ),
                         **timing.to_payload(),
                         "discarded_primary_runs": (
@@ -2641,27 +2804,27 @@ class FleetRunner:
                     raise ReplayDeferred from exc
 
             def reserve_client(end: float) -> RemoteWorkerClient:
-                nonlocal witness
                 fresh: WorkerHealth | None = None
                 lane_start = time.monotonic()
-                if witness is None and self._pool.witness_host is not None:
+                if own.witness is None and self._pool.witness_host is not None:
                     try:
-                        witness = self._pool.wait_for_lane(
-                            node,
-                            self._config.acquire_timeout_s,
-                            replay_stop.is_set,
-                            deadline_s=(
-                                min(
-                                    self._config.witness_admission_timeout_s,
-                                    max(0.0, admission_deadline - lane_start),
-                                )
-                                if self._witness_admission
-                                else self._config.witness_drain_s
-                                if self._replays
-                                else None
-                            ),
-                            require_jailed=strict,
-                        )
+                        with self._stop_on_error("witness reservation failed", clean=WorkerError):
+                            own.witness = self._pool.wait_for_lane(
+                                node,
+                                self._config.acquire_timeout_s,
+                                replay_stop.is_set,
+                                deadline_s=(
+                                    min(
+                                        self._config.witness_admission_timeout_s,
+                                        max(0.0, admission_deadline - lane_start),
+                                    )
+                                    if self._witness_admission
+                                    else self._config.witness_drain_s
+                                    if self._replays
+                                    else None
+                                ),
+                                require_jailed=strict,
+                            )
                     except WorkerError as exc:
                         if self._witness_admission and isinstance(exc, _LaneDeadline):
                             on_admission_timing(
@@ -2690,17 +2853,16 @@ class FleetRunner:
                     def interrupted() -> bool:
                         return cancelled() or (bool(rejected) and time.monotonic() >= deadline)
 
-                    while witness is not None and not cancelled():
+                    while own.witness is not None and not cancelled():
                         fresh = None
                         try:
-                            health = witness_rpc(interrupted, witness.client.health)
+                            health = witness_rpc(interrupted, own.witness.client.health)
                         except WorkerProtocolError:
                             raise
                         except (ReplayDeferred, WorkerError):
                             health = None
                         if interrupted():
-                            self._pool.release(witness, witness=True)
-                            witness = None
+                            self._release_witness(own)
                             if cancelled():
                                 raise ReplayDeferred
                             raise WorkerError("alternate witness health deadline exceeded")
@@ -2709,10 +2871,10 @@ class FleetRunner:
                             health
                             and health.ok
                             and health.jailed_verify is True
-                            and health.daemon_id == witness.reserved_daemon
+                            and health.daemon_id == own.witness.reserved_daemon
                             and health.daemon_id != node.daemon_id
-                            and health.node.strip().lower() == witness.reserved_host
-                            and (not hosts or witness.reserved_host in hosts)
+                            and health.node.strip().lower() == own.witness.reserved_host
+                            and (not hosts or own.witness.reserved_host in hosts)
                             and self._pool.pin_witness_pubkey(
                                 health.daemon_id, health.witness_pubkey_hex
                             )
@@ -2724,9 +2886,8 @@ class FleetRunner:
                             if replay_stop.wait(min(0.5, remaining)):
                                 raise ReplayDeferred
                             continue
-                        rejected.add(witness.url)
-                        self._pool.release(witness, failed=True, witness=True)
-                        witness = None
+                        rejected.add(own.witness.url)
+                        self._release_witness(own, failed=True)
                         remaining = deadline - time.monotonic()
                         if (
                             len(hosts) < 2
@@ -2738,31 +2899,32 @@ class FleetRunner:
                             )
                         ):
                             break
-                        witness = self._pool.acquire_witness(
-                            node,
-                            timeout_s=remaining,
-                            require_jailed=True,
-                            stopped=cancelled,
-                            excluded=frozenset(rejected),
-                        )
+                        with self._stop_on_error("witness reservation failed"):
+                            own.witness = self._pool.acquire_witness(
+                                node,
+                                timeout_s=remaining,
+                                require_jailed=True,
+                                stopped=cancelled,
+                                excluded=frozenset(rejected),
+                            )
                     if cancelled():
                         raise ReplayDeferred
-                    if witness is None:
+                    if own.witness is None:
                         exhausted(end)
-                if witness is not None:
-                    reservation.host = witness.reserved_host
-                    reservation.daemon_id = witness.reserved_daemon
+                if own.witness is not None:
+                    reservation.host = own.witness.reserved_host
+                    reservation.daemon_id = own.witness.reserved_daemon
                     # Never the mutable pool snapshot: a probe may replace it meanwhile.
                     reservation.pubkey_hex = (
                         fresh.witness_pubkey_hex
                         if fresh is not None
-                        else self._pool.pinned_witness_pubkey(witness.reserved_daemon)
+                        else self._pool.pinned_witness_pubkey(own.witness.reserved_daemon)
                     )
-                raw_client = witness.client if witness is not None else node.client
+                raw_client = own.witness.client if own.witness is not None else node.client
                 if self._witness_admission is not None:
-                    target = witness if witness is not None else node
+                    target = own.witness if own.witness is not None else node
                     host_key = (
-                        (target.reserved_host if witness is not None else "")
+                        (target.reserved_host if own.witness is not None else "")
                         or (target.node_name or "").strip().lower()
                         or target.url
                     )
@@ -2781,7 +2943,7 @@ class FleetRunner:
                     )
                 return raw_client
 
-            llm = self._episode_llm(index, lease)
+            llm = self._episode_llm(index, own.lease)
             model_name = llm.model_info.model_name
             active = _ActiveRollout(
                 rollout_id=rollout_id,
@@ -2825,7 +2987,7 @@ class FleetRunner:
                 if kind in ("oracle.started", "oracle.verdict", "witness.screen", "witness.saved"):
                     # Witness placement is recorded separately from research placement.
                     extra["witness_node_id"] = (
-                        witness.node_id if witness is not None else node.node_id
+                        own.witness.node_id if own.witness is not None else node.node_id
                     )
                 self._emit(
                     kind,
@@ -2851,9 +3013,9 @@ class FleetRunner:
                 )
                 hint = self._with_board_notes(
                     base_episode_hint,
-                    board_notes,
-                    board_post_seqs=board_post_seqs,
-                    board_post_hashes=board_post_hashes,
+                    own.board_notes,
+                    board_post_seqs=own.board_post_seqs,
+                    board_post_hashes=own.board_post_hashes,
                 )
                 if self._config.handoff in ("code", "none") and hint:
                     hint = replace(
@@ -2865,8 +3027,8 @@ class FleetRunner:
                         frontier_niches_summary="",
                     )
                 board_reader = (
-                    self._make_board_reader(board_episode)
-                    if board_episode is not None
+                    self._make_board_reader(own.board_episode)
+                    if own.board_episode is not None
                     and self._config.handoff in ("code+notes", "code+summary")
                     else None
                 )
@@ -3026,12 +3188,7 @@ class FleetRunner:
             )
             failed = outcome.infrastructure_error is None
         finally:
-            self._release_gateway_lease(lease)
-            with self._lock:
-                self._active.pop(rollout_id, None)
-            if witness is not None:
-                self._pool.release(witness, failed=reservation.failed, witness=True)
-            self._pool.release(node, failed=failed)
+            self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id
         outcome.leg_hint = (
             replace(
@@ -3072,44 +3229,48 @@ class FleetRunner:
                         outcome.status = "worker_error"
                         outcome.error = f"submission failed: {type(exc).__name__}"
                     finally:
-                        if witness is not None:
-                            self._pool.release(witness, failed=reservation.failed, witness=True)
-                        self._finish(
-                            problem,
-                            board_episode,
-                            outcome,
-                            outcome.status == "worker_error"
-                            and outcome.infrastructure_error is None,
-                            queued=True,
-                        )
+                        try:
+                            self._release_witness(own, failed=reservation.failed)
+                        finally:
+                            try:
+                                self._finish(
+                                    problem,
+                                    own,
+                                    outcome,
+                                    outcome.status == "worker_error"
+                                    and outcome.infrastructure_error is None,
+                                )
+                            finally:
+                                # Inside the reporting block: nobody reads this future.
+                                with self._stop_on_error("replay permit failed"):
+                                    self._capacity.release()
                 except BaseException as exc:
                     with self._lock:
                         self._replay_error = self._replay_error or exc
                     self.stop("witness finalization failed")
                 finally:
-                    try:
-                        self._capacity.release()
-                    finally:
-                        with self._lock:
-                            done.set()
-                            self._active_replays.remove(done)
+                    with self._lock:
+                        self._settle_pending(own)
+                        done.set()
+                        self._active_replays.remove(done)
 
-            acquired = queued = False
+            acquired = False
             done: threading.Event | None = None
             try:
                 with self._lock:
                     self._waiting += 1
                 try:
                     while not self._cancel_replay.is_set():
-                        if self._capacity.acquire(timeout=0.05):
-                            acquired = True
+                        with self._stop_on_error("replay permit failed"):
+                            acquired = self._capacity.acquire(timeout=0.05)
+                        if acquired:
                             break
                 finally:
                     with self._lock:
                         self._waiting -= 1
                         if acquired:
                             self._pending += 1
-                            queued = True
+                            own.queued = True
                 if acquired:
                     done = threading.Event()
                     with self._lock:
@@ -3122,17 +3283,19 @@ class FleetRunner:
                             self._active_replays.discard(done)
                     outcome.status = "worker_error"
                     outcome.error = f"replay setup failed: {type(exc).__name__}"
-                    self._finish(problem, board_episode, outcome, True, queued=queued)
+                    self._finish(problem, own, outcome, True)
                 except BaseException as cleanup:
                     raise exc from cleanup
                 finally:
+                    self._settle_pending(own)
                     if acquired:
-                        self._capacity.release()
+                        with self._stop_on_error("replay permit failed"):
+                            self._capacity.release()
                 raise
             if done is None:
                 outcome.status = "worker_error"
                 outcome.error = "witness replay deferred: drain expired"
-                return self._finish(problem, board_episode, outcome, True)
+                return self._finish(problem, own, outcome, True)
 
             try:
                 self._replays.submit(replay, submission)
@@ -3148,28 +3311,22 @@ class FleetRunner:
                 if not isinstance(exc, Exception):
                     raise
             return None
-        return self._finish(problem, board_episode, outcome, failed)
+        return self._finish(problem, own, outcome, failed)
 
     def _finish(
-        self,
-        problem: ProblemSpec,
-        board_episode: BoardEpisode | None,
-        outcome: LiveRunOutcome,
-        failed: bool,
-        *,
-        queued: bool = False,
+        self, problem: ProblemSpec, own: _Admission, outcome: LiveRunOutcome, failed: bool
     ) -> LiveRunOutcome:
         board_failed = False
         try:
-            if board_episode is not None:
-                self._board_after(board_episode, problem.problem_id, outcome, failed=failed)
+            if own.board_episode is not None:
+                self._board_after(own, problem.problem_id, outcome, failed=failed)
         except Exception:
             board_failed = True
             raise
         finally:
             # Preserve the outcome and budget stop reason before the board
             # exception reaches future.result(). Stop sibling workers too.
-            self._account(problem, outcome, queued=queued)
+            self._account(problem, outcome, own=own)
             self._budget_stop_check(outcome)
             if board_failed:
                 self.stop("board finalization failed")
@@ -3191,13 +3348,13 @@ class FleetRunner:
             self._gateway_slots.release(lease)
 
     def _account(
-        self, problem: ProblemSpec, outcome: LiveRunOutcome, *, queued: bool = False
+        self, problem: ProblemSpec, outcome: LiveRunOutcome, *, own: _Admission | None = None
     ) -> None:
         verdict = outcome.verdict
         with self._lock:
             summary = self._summary
-            if queued:
-                self._pending -= 1
+            if own is not None:
+                self._settle_pending(own)
             summary.episodes_finished += 1
             summary.board_notes_injected_count += outcome.board_notes_injected_count
             summary.board_post_ids_observed.update(outcome.observed_board_seqs)
@@ -3331,6 +3488,7 @@ class FleetRunner:
         with self._scout_done:
             if self._scouting:
                 self._scout_completed += 1
+                self._scout_done.notify_all()
                 if self._summary.promoted or self._scout_completed >= self._config.scout_episodes:
                     self._scouting = False
                     self._emit(
@@ -3343,7 +3501,6 @@ class FleetRunner:
                             "episodes": self._scout_completed,
                         },
                     )
-                self._scout_done.notify_all()
 
     def _niche_reference_for_patch(self, patch_diff: str) -> NicheReference | None:
         """Return niche escalation target for ``patch_diff``, or None if not niche-eligible."""
@@ -3499,10 +3656,27 @@ class FleetRunner:
             return
         slot = f"slot-{slot_index:02d}"
         while not self._stop.is_set():
-            index = self._claim_episode()
+            index = self._claim_episode(slot)
             if index is None:
                 return
             self.run_episode(index, slot)
+
+    def _slot_failed(self, slot_index: int, exc: BaseException) -> None:
+        """Report a dead slot now: other slots go on, and a daemon may never return."""
+        slot, error = f"slot-{slot_index:02d}", type(exc).__name__
+        with self._lock:
+            self._summary.slot_failures.append(f"{slot}: {error}")
+        logging.getLogger(__name__).error("Worker %s ended with %s", slot, error)
+        self._emit("run.lifecycle", {"phase": "warning", "failed_slot": slot, "error_type": error})
+
+    def _end_reason(self) -> str:
+        """Why a run ended that nobody stopped."""
+        if self._summary.slot_failures:
+            return f"worker {self._summary.slot_failures[0]}"
+        if self._config.daemon:
+            return "stopped"
+        complete = self._summary.episodes_started >= (self._config.episodes or 0)
+        return "episodes complete" if complete else "episodes incomplete"
 
     def run(self) -> FleetSummary:
         config = self._config
@@ -3578,9 +3752,12 @@ class FleetRunner:
                         claimed[index] = True
                     try:
                         self._worker_loop(index)
-                    except BaseException:
-                        if self._scouting:
-                            self.stop("scout worker failed")
+                    except BaseException as exc:
+                        try:
+                            if self._scouting:
+                                self.stop("scout worker failed")
+                        finally:
+                            self._slot_failed(index, exc)
                         raise
                     finally:
                         done[index].set()
@@ -3628,9 +3805,7 @@ class FleetRunner:
                         if self._drain_timer is not None:
                             self._drain_timer.cancel()
                         if not self._summary.stop_reason:
-                            self._summary.stop_reason = (
-                                "episodes complete" if not config.daemon else "stopped"
-                            )
+                            self._summary.stop_reason = self._end_reason()
                         final = self._summary.to_dict()
                     self._emit(
                         "run.lifecycle",
@@ -3718,34 +3893,52 @@ class FleetRunner:
         if board is not None:
             board.close()
 
-    def _board_open(
-        self, rollout_id: str, agent_id: str, vm_id: str, node_id: str, slot: str
-    ) -> tuple[BoardEpisode | None, str, tuple[int, ...], tuple[str, ...]]:
+    def _board_open(self, own: _Admission, node_id: str, slot: str) -> None:
         """Lease + slot + verified scope-filtered read; raises BoardError to fail closed."""
         board = self._board
         if board is None:
-            return None, "", (), ()
-        slot_index = int(slot.rsplit("-", 1)[-1])
-        episode = board.open_episode(
-            lease_id=rollout_id,
-            agent_id=agent_id,
-            vm_id=vm_id,
+            return
+        own.board_episode = board.open_episode(
+            lease_id=own.rollout_id,
+            agent_id=own.agent_id,
+            vm_id=own.vm_id,
             node_id=node_id,
-            slot_index=slot_index,
+            slot_index=int(slot.rsplit("-", 1)[-1]),
         )
-        try:
-            posts = board.read_notes(episode)
-        except BaseException:
-            board.close_episode(episode, failed=True)
-            raise
+        posts = board.read_notes(own.board_episode)
         with self._lock:
             self._board_stats["reads"] += 1
-        notes, kept = board.render_notes(
+        own.board_notes, kept = board.render_notes(
             posts, strip_diff_summary=not self._config.share_frontier_summary
         )
-        post_seqs = tuple(post.seq for post in kept)
-        post_hashes = tuple(post_digest(post) for post in kept)
-        return episode, notes, post_seqs, post_hashes
+        own.board_post_seqs = tuple(post.seq for post in kept)
+        own.board_post_hashes = tuple(post_digest(post) for post in kept)
+
+    def _board_abandon(self, own: _Admission) -> None:
+        """Close a board episode that ends before finalization, as failed."""
+        if own.board_episode is None:
+            return
+        try:
+            if not own.accepted:
+                # The number goes back, but its board lease ID was issued and is spent.
+                self.stop("board unavailable: admission failed")
+        finally:
+            # Must not replace the error that ended the episode. An interrupt still does.
+            with contextlib.suppress(Exception):
+                self._board_close(own, failed=True)
+
+    def _board_close(self, own: _Admission, *, failed: bool) -> None:
+        board, episode = self._board, own.board_episode
+        own.board_episode = None
+        if board is None or episode is None:
+            return
+        try:
+            board.close_episode(episode, failed=failed)
+        except BaseException as exc:
+            logging.getLogger(__name__).error(
+                "Board lease %s was not closed: %r", episode.lease_id, exc
+            )
+            raise
 
     def _make_board_reader(self, episode: BoardEpisode) -> BoardReader | None:
         """Build a mid-episode verified board reader; returns None for isolated arms."""
@@ -3872,10 +4065,6 @@ class FleetRunner:
                 ):
                     unusable.add(candidate_entry.attempt_id)
                     continue
-                self._niche_inflight[candidate_entry.attempt_id] = (
-                    self._niche_inflight.get(candidate_entry.attempt_id, 0) + 1
-                )
-                self._niche_wave_selected.add(candidate_entry.attempt_id)
                 reservation = _NicheReservation(
                     attempt_id=candidate_entry.attempt_id,
                     niche_key=candidate_entry.niche_key,
@@ -3889,6 +4078,11 @@ class FleetRunner:
                     if include_overview
                     else ""
                 )
+                # Last, so that an error above leaves no seed marked in use.
+                self._niche_inflight[candidate_entry.attempt_id] = (
+                    self._niche_inflight.get(candidate_entry.attempt_id, 0) + 1
+                )
+                self._niche_wave_selected.add(candidate_entry.attempt_id)
                 return candidate_entry, verified_attempt, niches_summary, reservation
 
     def _commit_niche_reservation(self, reservation: _NicheReservation) -> None:
@@ -3963,44 +4157,62 @@ class FleetRunner:
         with self._lock:
             base_hint = self.frontier_hint(problem.problem_id)
             stalls = self._relay.get(problem.problem_id, relay.RelayState()).stalls
-        hint = base_hint
-        reservation: _NicheReservation | None = None
+        chosen = None
         if cfg.niche_archive and cfg.handoff != "none":
             chosen = self._reserve_niche_seed(
                 problem, slot, exclude_attempt_ids=exclude_attempt_ids
             )
+        try:
+            return self._build_frontier_hint(
+                problem, slot, base_hint, stalls, chosen, exclude_attempt_ids
+            )
+        except BaseException:
             if chosen is not None:
-                entry, attempt, niches_summary, reservation = chosen
-                summary = ""
-                if cfg.share_frontier_summary and cfg.handoff == "code+summary":
-                    diff = attempt.patch_diff
-                    if len(diff) > _HINT_DIFF_CHARS:
-                        diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
-                    summary = sanitize_untrusted_hint(
-                        f"niche {entry.niche_key} attempt {attempt.attempt_id[:16]} "
-                        f"by {attempt.contributor_id} (metric {entry.metric}): "
-                        f"{attempt.hypothesis[:600]}\nverified diff:\n{diff}"
-                    )
-                global_best_metric = base_hint.best_metric if base_hint is not None else None
-                global_best_attempt_id = (
-                    base_hint.best_attempt_id if base_hint is not None else None
+                self._release_niche_reservation(chosen[3], remove_from_wave=True)
+            raise
+
+    def _build_frontier_hint(
+        self,
+        problem: ProblemSpec,
+        slot: int,
+        base_hint: FrontierHint | None,
+        stalls: int,
+        chosen: tuple[NicheEntry, Attempt, str, _NicheReservation] | None,
+        exclude_attempt_ids: frozenset[str],
+    ) -> tuple[FrontierHint | None, _NicheReservation | None]:
+        cfg = self._config
+        hint = base_hint
+        reservation: _NicheReservation | None = None
+        if chosen is not None:
+            entry, attempt, niches_summary, reservation = chosen
+            summary = ""
+            if cfg.share_frontier_summary and cfg.handoff == "code+summary":
+                diff = attempt.patch_diff
+                if len(diff) > _HINT_DIFF_CHARS:
+                    diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
+                summary = sanitize_untrusted_hint(
+                    f"niche {entry.niche_key} attempt {attempt.attempt_id[:16]} "
+                    f"by {attempt.contributor_id} (metric {entry.metric}): "
+                    f"{attempt.hypothesis[:600]}\nverified diff:\n{diff}"
                 )
-                hint = FrontierHint(
-                    best_metric=global_best_metric,
-                    best_attempt_id=global_best_attempt_id,
-                    summary=summary,
-                    handoff=cfg.handoff,
-                    seed_patch=attempt.patch_diff,
-                    seed_attempt_id=entry.attempt_id,
-                    seed_niche_key=entry.niche_key,
-                    seed_primary_path=entry.descriptor.primary_path,
-                    seed_parent_metric=entry.metric,
-                    frontier_niches_summary=niches_summary,
-                    best_host_telemetry=(
-                        base_hint.best_host_telemetry if base_hint is not None else None
-                    ),
-                    seed_host_telemetry=self.host_telemetry_for(entry.attempt_id),
-                )
+            global_best_metric = base_hint.best_metric if base_hint is not None else None
+            global_best_attempt_id = base_hint.best_attempt_id if base_hint is not None else None
+            hint = FrontierHint(
+                best_metric=global_best_metric,
+                best_attempt_id=global_best_attempt_id,
+                summary=summary,
+                handoff=cfg.handoff,
+                seed_patch=attempt.patch_diff,
+                seed_attempt_id=entry.attempt_id,
+                seed_niche_key=entry.niche_key,
+                seed_primary_path=entry.descriptor.primary_path,
+                seed_parent_metric=entry.metric,
+                frontier_niches_summary=niches_summary,
+                best_host_telemetry=(
+                    base_hint.best_host_telemetry if base_hint is not None else None
+                ),
+                seed_host_telemetry=self.host_telemetry_for(entry.attempt_id),
+            )
         if not hint:
             self._release_niche_reservation(reservation, remove_from_wave=True)
             return None, None
@@ -4087,11 +4299,11 @@ class FleetRunner:
         )
 
     def _board_after(
-        self, episode: BoardEpisode, problem_id: str, outcome: LiveRunOutcome, *, failed: bool
+        self, own: _Admission, problem_id: str, outcome: LiveRunOutcome, *, failed: bool
     ) -> None:
         """Post screen-only dead ends or receipt-backed updates, then release the slot."""
-        board = self._board
-        if board is None:
+        board, episode = self._board, own.board_episode
+        if board is None or episode is None:
             return
         posted: list[BoardPost] = []
         try:
@@ -4158,7 +4370,7 @@ class FleetRunner:
                     if milestone is not None:
                         posted.append(milestone)
         finally:
-            board.close_episode(episode, failed=failed)
+            self._board_close(own, failed=failed)
         for post in posted:
             if "milestone" in post.tags:
                 kind = "milestones"
