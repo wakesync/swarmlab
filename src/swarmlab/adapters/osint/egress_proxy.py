@@ -37,10 +37,27 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
    explicitly opted in on policy, and cross-origin redirects rebuild outgoing
    headers strictly from safe policy defaults.
 7. Every completed response is streamed under the single wall-clock deadline
-   and byte cap, then recorded into an append-only, hash-chained
-   :class:`ProxyReceiptLog` binding both exact bounded decoded text and
-   whitespace-normalized text digests. Detecting a wholesale log rewrite
-   requires anchoring ``head_chain_sha256`` externally.
+   and byte cap, then (unless rule 8 refuses it) recorded into an append-only,
+   hash-chained :class:`ProxyReceiptLog` binding both exact bounded decoded
+   text and whitespace-normalized text digests. Detecting a wholesale log
+   rewrite requires anchoring ``head_chain_sha256`` externally.
+8. Text is decoded only with a fixed list of web charsets. The rule applies to
+   the selected ``Content-Type`` value: if a response has several such header
+   lines, only the first is read. A value with no parameter named exactly
+   ``charset`` is read as UTF-8. An explicit charset that is unknown,
+   unsupported, empty, repeated or otherwise malformed raises
+   :class:`EgressCharsetError`, whatever the final status or body, and so does
+   a value that leaves unclear whether it declares one. No receipt is recorded
+   and the chain head does not move, but the request and its bytes stay
+   debited. Replaying a stored page applies the same rule: a cached page whose
+   charset is no longer supported is refused and must be fetched again, or
+   stays refused. Older versions took the first ``charset=`` anywhere in the
+   value, also in ``x-charset=`` or inside the quotes of another parameter.
+   Such a page may now be read differently. Its old receipt then fails the
+   text digest check if the kept text changes. A change only beyond the length
+   limit leaves the receipt valid, because the digests cover the kept text.
+   Remaining risk: a wrong label that names a supported charset can still hide
+   text from checks on the decoded text. The raw bytes are not screened here.
 """
 
 from __future__ import annotations
@@ -77,6 +94,7 @@ __all__ = [
     "DnsResolver",
     "EgressBudgetExceeded",
     "EgressBudgetTracker",
+    "EgressCharsetError",
     "EgressConnectError",
     "EgressError",
     "EgressIncompleteBodyError",
@@ -134,7 +152,85 @@ DEFAULT_DENIED_DOMAINS: tuple[str, ...] = MANDATORY_DENIED_DOMAINS
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$")
 _CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$", re.ASCII)
-_CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
+# One parameter: name, quoted value, other text. A double quote is only allowed around a value,
+# directly after the first "=" of a named parameter. If spaces come before the quote, some parsers
+# do not treat it as one, so that value may not contain a semicolon or an escape. Possessive
+# repeats keep the time linear.
+_PARAMETER = (
+    r';[ \t]*+(?:([^;="]++)=("(?:[^"\\]|\\.)*+"|[ \t]++"[^";\\]*+")?+)?+'
+    r'([^;"]*+)'
+)
+_PARAMETER_RE = re.compile(_PARAMETER)
+_CONTENT_TYPE_RE = re.compile(rf'[^;"]*+(?:{_PARAMETER})*+')
+# The whole word "charset" where it may be meant as a declaration but is not a plain parameter
+# name: it starts a parameter without "=", or "=" follows it after a wrong or missing separator.
+_UNCLEAR_CHARSET_RE = re.compile(
+    r"^;charset(?![!#$%&'+.^_`|~0-9a-z-])"
+    r"|(?<![!#$%&'*+.^_`|~0-9a-z-])charset(?:\*[0-9*]*+)?[ \t]*+=",
+    re.ASCII | re.IGNORECASE,
+)
+_CHARSET_LABEL_RE = re.compile(r"""(["']?)([a-z0-9_.:-]+)\1""", re.ASCII | re.IGNORECASE)
+# Labels of the WHATWG Encoding Standard that Python also knows, each with the codec Python uses
+# for it. Page input is only ever a key here and never reaches a Python codec lookup.
+_PAGE_CODECS: dict[str, str] = {
+    label: codec
+    for codec, labels in {
+        "utf-8": "utf-8 utf8",
+        "utf-16": "utf-16",
+        "utf-16-le": "utf-16le",
+        "utf-16-be": "utf-16be",
+        "ascii": "ansi_x3.4-1968 ascii us-ascii",
+        "iso8859-1": "cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 iso_8859-1 "
+        "iso_8859-1:1987 l1 latin1",
+        "iso8859-2": "csisolatin2 iso-8859-2 iso-ir-101 iso8859-2 iso_8859-2 iso_8859-2:1987 "
+        "l2 latin2",
+        "iso8859-3": "csisolatin3 iso-8859-3 iso-ir-109 iso8859-3 iso_8859-3 iso_8859-3:1988 "
+        "l3 latin3",
+        "iso8859-4": "csisolatin4 iso-8859-4 iso-ir-110 iso8859-4 iso_8859-4 iso_8859-4:1988 "
+        "l4 latin4",
+        "iso8859-5": "csisolatincyrillic cyrillic iso-8859-5 iso-ir-144 iso8859-5 iso_8859-5 "
+        "iso_8859-5:1988",
+        "iso8859-6": "arabic asmo-708 csisolatinarabic ecma-114 iso-8859-6 iso-ir-127 iso8859-6 "
+        "iso_8859-6 iso_8859-6:1987",
+        "iso8859-7": "csisolatingreek ecma-118 elot_928 greek greek8 iso-8859-7 iso-ir-126 "
+        "iso8859-7 iso_8859-7 iso_8859-7:1987",
+        "iso8859-8": "csisolatinhebrew hebrew iso-8859-8 iso-ir-138 iso8859-8 iso_8859-8 "
+        "iso_8859-8:1988",
+        "iso8859-9": "csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso_8859-9 iso_8859-9:1989 "
+        "l5 latin5",
+        "iso8859-10": "csisolatin6 iso-8859-10 iso-ir-157 iso8859-10 l6 latin6",
+        "iso8859-11": "iso-8859-11 iso8859-11",
+        "iso8859-13": "iso-8859-13 iso8859-13",
+        "iso8859-14": "iso-8859-14 iso8859-14",
+        "iso8859-15": "iso-8859-15 iso8859-15 iso_8859-15 l9",
+        "iso8859-16": "iso-8859-16",
+        "tis-620": "tis-620",
+        "cp866": "866 cp866 csibm866 ibm866",
+        "cp1250": "cp1250 windows-1250",
+        "cp1251": "cp1251 windows-1251",
+        "cp1252": "cp1252 windows-1252",
+        "cp1253": "cp1253 windows-1253",
+        "cp1254": "cp1254 windows-1254",
+        "cp1255": "cp1255 windows-1255",
+        "cp1256": "cp1256 windows-1256",
+        "cp1257": "cp1257 windows-1257",
+        "cp1258": "cp1258 windows-1258",
+        "koi8-r": "cskoi8r koi8-r koi8_r",
+        "koi8-u": "koi8-u",
+        "mac-roman": "macintosh",
+        "gb2312": "chinese csiso58gb231280 gb2312 iso-ir-58",
+        "gbk": "gbk",
+        "gb18030": "gb18030",
+        "big5": "big5 csbig5",
+        "big5hkscs": "big5-hkscs",
+        "euc_jp": "euc-jp",
+        "iso2022_jp": "csiso2022jp iso-2022-jp",
+        "shift_jis": "csshiftjis shift-jis shift_jis sjis",
+        "cp932": "ms932 ms_kanji",
+        "euc_kr": "euc-kr korean ks_c_5601-1987 ksc5601",
+    }.items()
+    for label in labels.split()
+}
 _WHITESPACE_RE = re.compile(r"\s+")
 _REQUIRED_TLS_VERIFY_FLAGS: int = ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
 
@@ -249,6 +345,13 @@ class EgressIncompleteBodyError(EgressTransportError):
 
 class EgressResponseTooLarge(EgressError):
     """Raised when a streamed HTTP response exceeds the byte size cap."""
+
+
+class EgressCharsetError(EgressError, ValueError):
+    """Raised when a response names a charset that is malformed or not supported.
+
+    Also a :class:`ValueError`, so an offline replay can treat it as invalid input.
+    """
 
 
 class ReceiptLogTamperedError(EgressError):
@@ -1751,17 +1854,35 @@ def normalize_response_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", unified).strip()
 
 
+def _page_codec(content_type: str) -> str:
+    """Return the fixed codec for a page, or UTF-8 if ``content_type`` declares no charset.
+
+    Only a parameter whose whole name is ``charset`` declares one.
+    """
+    if "charset" not in content_type.lower():
+        return "utf-8"
+    values: list[str] = []
+    others = [content_type.partition(";")[0]]
+    for name, quoted, rest in _PARAMETER_RE.findall(content_type):
+        if name.rstrip(" \t").lower() == "charset":
+            values.append((quoted + rest).strip(" \t"))
+        else:
+            others.append(f";{name}={rest}" if name else f";{rest}")
+    clear = _CONTENT_TYPE_RE.fullmatch(content_type) is not None and not any(
+        map(_UNCLEAR_CHARSET_RE.search, others)
+    )
+    if clear and not values:
+        return "utf-8"
+    label = _CHARSET_LABEL_RE.fullmatch(values[0]) if clear and len(values) == 1 else None
+    codec = _PAGE_CODECS.get(label[2].lower()) if label is not None else None
+    if codec is None:
+        # Never put the page's own charset name in the message.
+        raise EgressCharsetError("response charset is malformed or not supported")
+    return codec
+
+
 def _decode_bounded_text(body: bytes, content_type: str, max_chars: int) -> str:
-    encoding = "utf-8"
-    match = _CHARSET_RE.search(content_type)
-    if match is not None:
-        candidate = match.group(1).strip()
-        try:
-            b"".decode(candidate)
-            encoding = candidate
-        except LookupError:
-            encoding = "utf-8"
-    decoded = body.decode(encoding, errors="replace")
+    decoded = body.decode(_page_codec(content_type), errors="replace")
     if len(decoded) > max_chars:
         return decoded[:max_chars]
     return decoded
@@ -1911,7 +2032,11 @@ class ProxyReceiptLog:
         content_type: str,
         body: bytes,
     ) -> ProxyReceipt:
-        """Record an immutable receipt and bounded decoded text into the hash chain."""
+        """Record an immutable receipt and bounded decoded text into the hash chain.
+
+        Raises :class:`EgressCharsetError` before anything is recorded if ``content_type``
+        names a charset that is malformed or not supported.
+        """
         body_sha256 = hashlib.sha256(body).hexdigest()
         decoded_text = _decode_bounded_text(body, content_type, self._max_stored_text_chars)
         raw_text_sha256 = sha256_text(decoded_text)
