@@ -1613,3 +1613,62 @@ def test_async_board_slot_reuse_rejected(
             witness_host=workers[1].node,
         )
     assert not workers[0].created
+
+
+@pytest.mark.parametrize(
+    ("opening", "reason"), [([4], "first_promotion"), ([-5, -6], "scout_budget_reached")]
+)
+def test_scout_then_fan_out(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    opening: list[int],
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    values = [*opening, 7, 8]
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: NoteChat(values[i % len(values)], []),
+        ledger_root=tmp_path / "ledger",
+        concurrency=2,
+        episodes=len(values),
+        max_budget_usd=5,
+        telemetry_db=tmp_path / "events.db",
+        worker_token=WORKER_TOKEN,
+        board=_board_config(tmp_path),
+        scout_episodes=2,
+        require_note_delivery=True,
+    )
+    with pytest.raises(ValueError, match="require_note_delivery must be a bool"):
+        replace(config, require_note_delivery=1)
+    with pytest.raises(ValueError, match="scout_episodes"):
+        replace(config, scout_episodes=-1)
+    for mode in ("none", "code"):
+        with pytest.raises(ValueError, match="require-note-delivery"):
+            replace(config, handoff=mode)
+    with pytest.raises(ValueError, match="require-note-delivery"):
+        replace(config, board=_board_config(tmp_path, board_scope="isolated"))
+    runner = FleetRunner(config)
+    run = runner.run_episode
+    barrier = threading.Barrier(2, timeout=10)
+
+    def observe(index: int, slot: str) -> LiveRunOutcome | None:
+        assert runner.summary.episodes_finished == min(index, len(opening))
+        if len(opening) <= index < len(values):
+            barrier.wait()
+        return run(index, slot)
+
+    monkeypatch.setattr(runner, "run_episode", observe)
+    summary = runner.run()
+    assert summary.episodes_finished == len(values)
+    assert summary.board_notes_injected_count and summary.board_post_ids_observed
+    with TelemetryStore(tmp_path / "events.db") as store:
+        assert [
+            e.payload["reason"]
+            for e in store.iter_events(config.run_id)
+            if e.payload.get("phase") == "scout_completed"
+        ] == [reason]

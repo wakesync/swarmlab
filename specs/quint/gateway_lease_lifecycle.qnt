@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/gateway_lease.py, src/swarmlab/cluster/gateway_lease.py
-// last_checked_digest: 06a965cb62f2429e91a5b0ee164a8d972d668a71b2cee62af1576688e127ed3c
+// last_checked_digest: 932c0189e8bdc9aadd3e42347a3853f5ee638b2b11179c0e79099d83d8ff32be
 // One exclusive slot, two assignments, two simultaneous attempts, two keys per epoch.
 // Reset IO is hidden while the authority claim is still held. Rejections stutter.
 module gateway_lease_lifecycle {

@@ -55,6 +55,8 @@ from swarmlab.harness.live_agent import (
     ModelInfo,
     ModelPricing,
     OpenAICompatibleLLMClient,
+    note_uncertain_attempt,
+    observe_judge_call,
     supports_reasoning_effort,
     supports_session_affinity,
     supports_temperature,
@@ -440,6 +442,9 @@ class GatewaySlotPool:
                 # Fresh wall clock, token counters and accounting epoch for this
                 # episode. Late settlements from a previous epoch are dropped.
                 self._authority.reset_slot_budget(slot_id)
+                bind_run = getattr(self._authority, "bind_slot_run", None)
+                if bind_run is not None:
+                    bind_run(slot_id, self._run_id)
             except BaseException as exc:
                 _unclaim(id(self._authority), self._owner, slot_id)
                 if not isinstance(exc, Exception) or isinstance(exc, GatewayLeaseError):
@@ -505,6 +510,9 @@ class GatewaySlotPool:
         """
         slot_id = state.lease.slot_id
         try:
+            unbind = getattr(self._authority, "unbind_slot_run", None)
+            if unbind is not None:
+                unbind(slot_id)
             # The next acquire re-arms the slot anyway; release must not fail.
             with contextlib.suppress(Exception):
                 self._authority.reset_slot_budget(slot_id)
@@ -661,6 +669,7 @@ class GatewayChatClient:
         """Index of the next turn; advances only after a successful completion."""
         return self._turn
 
+    @observe_judge_call
     def complete(
         self,
         messages: Sequence[Mapping[str, object]],
@@ -705,6 +714,7 @@ class GatewayChatClient:
                         or _DEADLINE_EXPIRED in str(exc)
                     ):
                         raise
+                    note_uncertain_attempt()
                     attempt += 1
                     if self._backoff:
                         self._sleep(self._backoff)
