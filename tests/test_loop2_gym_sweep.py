@@ -270,6 +270,31 @@ def test_only_train_tasks_are_loaded_by_default(tmp_path: Path) -> None:
         s.load_tasks(list(s.PACKS), "held_out")
 
 
+def test_task_filter_sweeps_only_the_named_train_tasks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first, second = (task.problem_id for task in s.load_tasks(list(s.PACKS))[:2])
+    only = ("--task", second, "--task", first, "--task", second)
+    assert s.main(_args(tmp_path, *only), Router()) == 0
+    assert sorted(row["problem_id"] for row in _rows(tmp_path)) == sorted([first, second])
+    # The task list is part of the run identity, so a resume may not change it.
+    assert "other settings" in _refused(_args(tmp_path), capsys)
+
+
+@pytest.mark.parametrize("kind", ["held_out", "unknown", "empty", "other_pack"])
+def test_task_filter_refuses_anything_but_a_train_task_of_the_packs(
+    kind: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    train = s.load_tasks(list(s.PACKS))
+    held = s.load_tasks(list(s.PACKS), "held_out", allow_held_out=True)
+    pack = train[0].problem_id.split(":")[0]
+    other = next(t.problem_id for t in train if not t.problem_id.startswith(pack + ":"))
+    name = dict(held_out=held[0].problem_id, unknown="no:task", empty="", other_pack=other)[kind]
+    argv = _args(tmp_path / "out", "--pack", pack, "--task", train[0].problem_id, "--task", name)
+    assert "--task names no train task" in _refused(argv, capsys)
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("held", [None, "out", "out/held", "."])
 def test_held_out_needs_its_own_directory(
     held: str | None, tmp_path: Path, capsys: pytest.CaptureFixture[str]

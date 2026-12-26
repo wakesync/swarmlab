@@ -53,6 +53,11 @@ def main() -> None:
         action="store_true",
         help="Leave out families that cannot serve all arms instead of refusing to match",
     )
+    parser.add_argument(
+        "--allow-convergent-answers",
+        action="store_true",
+        help="Let two arms give the same answer if their reasoning is separate, as build-ablation does",
+    )
     args = parser.parse_args()
     try:
         report = match_files(
@@ -62,6 +67,7 @@ def main() -> None:
             tolerance=args.tolerance,
             rows_per_family=args.rows_per_family,
             drop_families=args.drop_families,
+            allow_convergent=args.allow_convergent_answers,
         )
     except InfeasibleMatchError as exc:
         print(json.dumps(exc.report, sort_keys=True), file=sys.stderr)

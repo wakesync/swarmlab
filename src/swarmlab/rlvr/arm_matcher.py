@@ -60,6 +60,12 @@ Rules:
    This is stricter than ``build_ablation``, which accepts one answer in two arms when both
    rows show separate reasoning. Rows of a block that joins two families and two arms are
    rejected.
+   ``allow_convergent`` relaxes this: two arms may give one answer or edit if every turn of
+   both rows has reasoning, their turn counts match and no reasoning is common. A task with
+   one obvious fix needs this, because its rows form a single block. ``build_ablation`` asks
+   the same of equal answers. Here it also covers unwrapped answers and edits, so a copied
+   trace cannot pass by rewording the text around its patch.
+   The arm grouping of rule 2 and the held-out firewall are unchanged.
 4. Every arm gets the same number of rows from each family. Families are compared together
    with their pack. A family that cannot serve all arms makes the match infeasible unless
    the caller allows dropping it. So does a family whose rows spell ``problem_family`` in
@@ -1250,22 +1256,32 @@ def _readings(row: Row) -> list[_Speech]:
         ]
 
 
-def _arm_groups(rows: Sequence[Row]) -> list[int]:
-    """Group rows that ``build_ablation`` would not accept in two arms, transitively."""
-    keys: list[set[Hashable]] = [set(_id_links(row)) for row in rows]
-    by_answer: dict[str, list[tuple[int, _Speech]]] = {}
-    for i, row in enumerate(rows):
-        for said in _readings(row):
-            for answer in said.answers:
-                by_answer.setdefault(answer, []).append((i, said))
-    for answer, members in by_answer.items():
+def _copy_keys(claims: Iterable[tuple[int, Hashable, _Speech]], size: int) -> list[set[Hashable]]:
+    """Return keys that join rows which claim one thing without separate reasoning."""
+    keys: list[set[Hashable]] = [set() for _ in range(size)]
+    by_claim: dict[Hashable, list[tuple[int, _Speech]]] = {}
+    for i, claim, said in claims:
+        by_claim.setdefault(claim, []).append((i, said))
+    for claim, members in by_claim.items():
         # Rows are copies unless each has reasoning on every turn, their turn counts match
         # and no reasoning is common. One row that breaks the first two joins them all.
         whole = not all(said.reasoned for _, said in members)
         whole = whole or len({len(said.thoughts) for _, said in members}) > 1
         for i, said in members:
-            keys[i] |= {("copy", answer, t) for t in ([""] if whole else said.thoughts)}
-    return _components(keys)
+            keys[i] |= {("copy", claim, t) for t in ([""] if whole else said.thoughts)}
+    return keys
+
+
+def _arm_groups(rows: Sequence[Row]) -> list[int]:
+    """Group rows that ``build_ablation`` would not accept in two arms, transitively."""
+    claims = (
+        (i, answer, said)
+        for i, row in enumerate(rows)
+        for said in _readings(row)
+        for answer in said.answers
+    )
+    copies = _copy_keys(claims, len(rows))
+    return _components([{*_id_links(row), *keys} for row, keys in zip(rows, copies, strict=True)])
 
 
 def _blocks(
@@ -1278,6 +1294,24 @@ def _blocks(
             for group, said, made in zip(groups, answers, edits, strict=True)
         ]
     )
+
+
+def _copy_blocks(
+    rows: Sequence[Row],
+    groups: Sequence[int],
+    answers: Sequence[Iterable[str]],
+    edits: Sequence[Iterable[str]],
+) -> list[int]:
+    """Join groups as ``_blocks`` does, but only where the reasoning is not separate."""
+    unreasoned = [_Speech(frozenset(), ("",))]
+    claims = (
+        (i, claim, said)
+        for i, row in enumerate(rows)
+        for said in _readings(row) or unreasoned
+        for claim in (*answers[i], *(("edit", edit) for edit in edits[i]))
+    )
+    copies = _copy_keys(claims, len(rows))
+    return _components([{group, *keys} for group, keys in zip(groups, copies, strict=True)])
 
 
 @dataclass(frozen=True)
@@ -1584,6 +1618,8 @@ def verify_match(
     held_out_repo: Sequence[Row],
     held_out_harness: Sequence[Row],
     tolerance: Fraction = DEFAULT_TOLERANCE,
+    *,
+    allow_convergent: bool = False,
 ) -> None:
     """Recheck finished arms from their rows alone, without any search state.
 
@@ -1619,7 +1655,12 @@ def verify_match(
         said.answers | _unwrapped_answers(row, exact=True)
         for said, row in zip(speech, flat, strict=True)
     ]
-    blocks = _blocks(groups, answers, [found.edits for found in decoded])
+    edits = [found.edits for found in decoded]
+    blocks = (
+        _copy_blocks(flat, groups, answers, edits)
+        if allow_convergent
+        else _blocks(groups, answers, edits)
+    )
     if len(set(zip(blocks, (arm for arm, _ in rows), strict=True))) != len(set(blocks)):
         raise ValueError("two arms share an answer or a solution edit")
     validate_splits(flat, list(held_out_repo), list(held_out_harness))
@@ -1641,6 +1682,7 @@ def match_arms(
     rows_per_family: int | None = None,
     drop_families: bool = False,
     max_steps: int = DEFAULT_MAX_STEPS,
+    allow_convergent: bool = False,
 ) -> MatchResult:
     """Select matched arms, or raise ``InfeasibleMatchError`` with the achieved numbers.
 
@@ -1745,7 +1787,11 @@ def match_arms(
         for i, row in enumerate(rows)
     ]
     edits, none = links.edits[: len(rows)], [frozenset[str]()] * len(rows)
-    every_block = _blocks(groups, said, edits)
+    every_block = (
+        _copy_blocks(rows, groups, said, edits)
+        if allow_convergent
+        else _blocks(groups, said, edits)
+    )
     tied_by_answer = _tied(_blocks(groups, said, none), groups, eligible, arm_of)
     tied_by_edit = _tied(_blocks(groups, none, edits), groups, eligible, arm_of)
     ties = {"rows_tied_by_answers": tied_by_answer, "rows_tied_by_edits": tied_by_edit}
@@ -1799,6 +1845,7 @@ def match_arms(
         "tolerance": float(tolerance),
         "tolerance_metric": "(max - min) / max over the three arm token totals",
         "rows_per_family": rows_per_family,
+        "allow_convergent": allow_convergent,
         "inputs": {
             **{
                 arm: {"rows": len(arms[arm]), "set_sha256": _digest_rows(arms[arm])}
@@ -1841,6 +1888,7 @@ def match_arms(
         },
         # Otherwise usable rows that one arm at most can draw on, because rows of another arm
         # give the same answer or make the same edit. Rows tied by identifiers are left out.
+        # The counts ignore reasoning, so with ``allow_convergent`` some tied rows are usable.
         "shared_between_arms": {
             **{name: len(found) for name, found in ties.items()},
             "answer_blocks": len(set(tied_by_answer.values())),
@@ -1936,7 +1984,9 @@ def match_arms(
     if not _within(list(totals.values()), tolerance):
         why = "no better swap found" if stopped == "local_optimum" else "work limit reached"
         raise _infeasible(f"token spread above tolerance, search ended: {stopped} ({why})", report)
-    verify_match(final, held_out_repo, held_out_harness, tolerance)
+    verify_match(
+        final, held_out_repo, held_out_harness, tolerance, allow_convergent=allow_convergent
+    )
     return MatchResult(chosen, _checked({**report, "status": "matched"}))
 
 
@@ -2002,6 +2052,7 @@ def match_files(
     tolerance: Fraction = DEFAULT_TOLERANCE,
     rows_per_family: int | None = None,
     drop_families: bool = False,
+    allow_convergent: bool = False,
 ) -> Row:
     """Match the arm files in ``source`` and publish them with a report as a new directory.
 
@@ -2024,6 +2075,7 @@ def match_files(
         tolerance=tolerance,
         rows_per_family=rows_per_family,
         drop_families=drop_families,
+        allow_convergent=allow_convergent,
     )
     files = {ARM_FILES[arm]: _encode_rows(rows) for arm, rows in result.arms.items()}
     files[REPORT_FILE] = (_json(result.report, ensure_ascii=True) + "\n").encode()

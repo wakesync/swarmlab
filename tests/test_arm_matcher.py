@@ -2384,3 +2384,102 @@ def test_failed_publish_leaves_nothing(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(OSError, match="rename failed"):
         m.match_files(source, events, tmp_path / "out")
     assert {p.name for p in tmp_path.iterdir()} == before
+
+
+def one_answer(size: int = 6) -> Arms:
+    arms = pool(size, ("ledger",))
+    for rows in arms.values():
+        for row in rows:
+            row["messages"][1]["content"] = "return x"
+    return arms
+
+
+def test_convergent_answers_match_only_on_request_and_then_build(tmp_path: Path) -> None:
+    arms = one_answer()
+    with pytest.raises(m.InfeasibleMatchError, match="distinct answers"):
+        run(arms)
+    for i, row in enumerate(row for rows in arms.values() for row in rows):
+        row["token_count"] = 100 + i % 3
+    source, events = write_source(tmp_path, arms)
+    out = tmp_path / "out"
+    report = m.match_files(
+        source, events, out, tolerance=Fraction(0), rows_per_family=3, allow_convergent=True
+    )
+    assert report["allow_convergent"] and report["exact_match"]
+    for name in m.HELD_OUT_FILES:
+        (out / name).write_bytes((source / name).read_bytes())
+    manifest = d.build_ablation(out, events, tmp_path / "built", "qwen")
+    assert manifest["convergent_answer_rows"] == 6
+
+
+@pytest.mark.parametrize("reasoning", ["the same thought", None])
+def test_convergent_rows_still_need_separate_reasoning(reasoning: str | None) -> None:
+    arms = one_answer()
+    for rows in arms.values():
+        for row in rows:
+            row["messages"][1]["reasoning_content"] = reasoning
+    with pytest.raises(m.InfeasibleMatchError):
+        run(arms, allow_convergent=True)
+
+
+WRAPPED = ("```diff\n{}```", "{}", "Here is the fix:\n```diff\n{}```")
+ONE_EDIT = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+
+
+def one_edit() -> Arms:
+    """The same patch in every row, in different prose per arm, so no two answers are equal."""
+    arms = pool(2, ("ledger",))
+    for wrapping, rows in zip(WRAPPED, arms.values(), strict=True):
+        for row in rows:
+            row["token_count"] = 100
+            row["messages"][1]["content"] = wrapping.format(ONE_EDIT)
+    return arms
+
+
+def test_convergent_edits_need_separate_reasoning_too() -> None:
+    arms = one_edit()
+    with pytest.raises(m.InfeasibleMatchError):
+        run(arms)
+    result = run(arms, allow_convergent=True)
+    assert all(len(rows) == 2 for rows in result.arms.values())
+    m.verify_match(result.arms, REPO, HARNESS, allow_convergent=True)
+    with pytest.raises(ValueError, match="share an answer or a solution edit"):
+        m.verify_match(result.arms, REPO, HARNESS)
+
+
+@pytest.mark.parametrize("reasoning", ["the same thought", None])
+def test_rewrapped_copy_is_refused_with_convergent_answers(reasoning: str | None) -> None:
+    arms = one_edit()
+    for arm, rows in arms.items():
+        del rows[1:]
+        if reasoning or arm != "swarmlab_verified":
+            rows[0]["messages"][1]["reasoning_content"] = reasoning
+    with pytest.raises(m.InfeasibleMatchError):
+        run(arms, allow_convergent=True)
+    with pytest.raises(ValueError, match="share an answer or a solution edit"):
+        m.verify_match(arms, REPO, HARNESS, allow_convergent=True)
+
+
+@pytest.mark.parametrize("wrapping", WRAPPED)
+def test_convergent_answers_do_not_relax_the_firewall(wrapping: str) -> None:
+    arms, reply = one_edit(), copy.deepcopy(REPO[0])
+    reply["messages"][1]["content"] = wrapping.format(ONE_EDIT)
+    trusted = events_for(*arms.values(), [reply], HARNESS)
+    with pytest.raises(m.InfeasibleMatchError) as error:
+        m.match_arms(arms, [reply], HARNESS, trusted, allow_convergent=True)
+    assert all(found == {"held_out_link": 2} for found in error.value.report["rejected"].values())
+    with pytest.raises(ValueError, match="held-out data"):
+        m.verify_match(arms, [reply], HARNESS, allow_convergent=True)
+
+
+def test_convergent_answers_flag_reaches_the_matcher(tmp_path: Path) -> None:
+    arms = one_answer()
+    for row in (row for rows in arms.values() for row in rows):
+        row["token_count"] = 100
+    source, events = write_source(tmp_path, arms)
+    command = [sys.executable, "-B", str(SCRIPT), str(source), "--events", str(events), "--out"]
+    refused = subprocess.run([*command, str(tmp_path / "no")], capture_output=True, text=True)
+    assert refused.returncode != 0 and not (tmp_path / "no").exists()
+    command += [str(tmp_path / "yes"), "--allow-convergent-answers"]
+    subprocess.run(command, capture_output=True, text=True, check=True)
+    assert json.loads((tmp_path / "yes" / m.REPORT_FILE).read_text())["allow_convergent"] is True
