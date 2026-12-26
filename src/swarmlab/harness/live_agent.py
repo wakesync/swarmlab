@@ -1348,8 +1348,8 @@ class VMShape:
     work_mib: int = 512
 
     def __post_init__(self) -> None:
-        if not 1 <= self.vcpus <= 8 or not 128 <= self.mem_mib <= 8192:
-            raise ValueError("vcpus must be 1..8 and mem_mib 128..8192")
+        if not 1 <= self.vcpus <= 8 or not 128 <= self.mem_mib <= 32768:
+            raise ValueError("vcpus must be 1..8 and mem_mib 128..32768")
         if not 32 <= self.work_mib <= 4096:
             raise ValueError("work_mib must be 32..4096")
 

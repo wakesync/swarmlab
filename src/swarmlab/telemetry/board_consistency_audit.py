@@ -1,5 +1,18 @@
 """Offline consistency of one to eight signed arena-snapshot-v1 files, oldest first per pack.
 
+Use one pin per problem (pack ID and problem ID) for the whole series.
+Every snapshot must match the pin for each problem it lists. When a pack
+changes, split only that pack's snapshots at the change. Keep other packs
+whole. This advice applies to snapshots with one pack. A signed snapshot
+with several packs cannot be split by pack without a new signature.
+Audit each part with its own pin and, if using --receipts, only its own
+receipts. A refusal from using one pin across versions does not show that
+any board is invalid. This tool does not compare versions. There are no
+checks for order, removals or regressions between separate runs. If a pack
+returns to an earlier pin, one run with that pin still compares the verified
+snapshots before and after the change. It skips the snapshots that fail the
+pin check and refuses the series.
+
 Use the real board_signer wire format, not an unsigned ranked export. Supply board
 and Witness keys and Arena verifier pins independently. This auditor defines two
 optional sidecars (no dedicated writer): an unsigned, externally SHA-256 pinned

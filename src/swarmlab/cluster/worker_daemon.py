@@ -462,7 +462,7 @@ class _Repo(BaseModel):
     repo_url: str | None = None
     base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     vcpus: int = Field(default=2, ge=1, le=8)
-    mem_mib: int = Field(default=2048, ge=128, le=8192)
+    mem_mib: int = Field(default=2048, ge=128, le=32768)
 
     @model_validator(mode="after")
     def check_source(self) -> _Repo:
@@ -517,7 +517,7 @@ class _Verify(_Repo):
     work_mib: int = Field(default=LEGACY_RUNNER_WORK_MIB, ge=32, le=4096)
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
-    timeout_s: int = Field(default=120, ge=1, le=1800)
+    timeout_s: int = Field(default=120, ge=1, le=18000)
     request_nonce: str | None = Field(
         default=None, min_length=16, max_length=128, pattern=r"^[0-9a-zA-Z_-]+$"
     )
@@ -554,7 +554,7 @@ class _Exec(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     cmd: str = Field(min_length=1, max_length=65535)
     cwd: str = Field(default="/work/repo", min_length=1, max_length=4096)
-    timeout_s: int = Field(default=120, ge=1, le=1800)
+    timeout_s: int = Field(default=120, ge=1, le=18000)
 
 
 class _Think(BaseModel):
@@ -996,6 +996,9 @@ class ClusterWorkerDaemon:
         repo_root: Path = Path("/srv/persist/repos"),
         allowed_repo_urls: tuple[str, ...] = (),
         max_sessions: int = 4,
+        max_mem_mib: int = 8192,
+        max_timeout_s: int = 1800,
+        stage_mib: int = 0,
         hardware: str = "cpu_firecracker",
         tags: tuple[str, ...] = (),
         gpu_pool: GpuSlotPool | None = None,
@@ -1025,6 +1028,17 @@ class ClusterWorkerDaemon:
         witness_keypair: Ed25519KeyPair | None = None,
         witness_key_path: Path | None = None,
     ) -> None:
+        if type(max_mem_mib) is not int or not 128 <= max_mem_mib <= 32768:
+            raise ValueError("invalid --max-mem-mib")
+        if type(max_timeout_s) is not int or not 1 <= max_timeout_s <= 18000:
+            raise ValueError("invalid --max-timeout-s")
+        if type(stage_mib) is not int or (
+            stage_mib and not (jailed_verify and 32 <= stage_mib <= 65536)
+        ):
+            raise ValueError("--stage-mib requires --jailed-verify and 32..65536 MiB")
+        self.max_mem_mib = max_mem_mib
+        self.max_timeout_s = max_timeout_s
+        self.stage_mib = stage_mib
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
         if hibernation_config is not None and (exclusive_verify or ticket_enforcer is not None):
@@ -1064,6 +1078,8 @@ class ClusterWorkerDaemon:
             ):
                 raise ValueError("repo allowlist requires credential-free HTTPS URLs")
         self.pool = pool or FirecrackerSnapshotPool()
+        if stage_mib > 0 and self.pool.jailer is None:
+            raise ValueError("stage disk requires a jailer")
         if backend is None:
             self.backend = FirecrackerBackend(
                 kernel_path=self.pool.kernel,
@@ -2159,7 +2175,14 @@ class ClusterWorkerDaemon:
             work_mib=req.work_mib if self.thin is None else 0,
         )
 
+    def _check_limits(self, req: _Create | _Verify | _Exec) -> None:
+        if isinstance(req, _Repo) and req.mem_mib > self.max_mem_mib:
+            raise _HTTPError(400, "mem_mib exceeds worker limit")
+        if isinstance(req, (_Verify, _Exec)) and req.timeout_s > self.max_timeout_s:
+            raise _HTTPError(400, "timeout_s exceeds worker limit")
+
     def _create(self, req: _Create) -> dict[str, object]:
+        self._check_limits(req)
         try:
             self._acquire(verify=False)
         except _HTTPError:
@@ -2296,6 +2319,7 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        self._check_limits(req)
         if self.jailed_verify:
             return self._verify_jailed(req)
         if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
@@ -2437,7 +2461,7 @@ class ClusterWorkerDaemon:
         try:
             req_mem, req_disk = self._reserve_resources(
                 req.mem_mib,
-                req.work_mib,
+                req.work_mib + self.stage_mib,
                 include_snapshot_cache=False,
                 has_repo=has_repo,
                 artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
@@ -2485,6 +2509,7 @@ class ClusterWorkerDaemon:
                         vcpus=req.vcpus,
                         mem_mib=req.mem_mib,
                         work_mib=req.work_mib,
+                        stage_mib=self.stage_mib,
                         use_snapshot=False,
                         pinned_cpu=cpu,
                         bridge_gateway=False,
@@ -2561,7 +2586,14 @@ class ClusterWorkerDaemon:
             except ValidationError as exc:
                 raise _HTTPError(502, "invalid runner receipt") from exc
             environment_digest = canonical_sha256(
-                ["jailed-verify-v1", artifact_digest, req.vcpus, req.mem_mib, req.work_mib]
+                [
+                    "jailed-verify-v1",
+                    artifact_digest,
+                    req.vcpus,
+                    req.mem_mib,
+                    req.work_mib,
+                    *(["stage", self.stage_mib] if self.stage_mib else []),
+                ]
             )
             patch_sha256 = hashlib.sha256(req.patch.encode("utf-8")).hexdigest()
             verify_cmd_sha256 = hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest()
@@ -2718,6 +2750,8 @@ class ClusterWorkerDaemon:
         assert controller is not None
         # Reject a bad request before it can wake anything.
         req = _Exec.model_validate_json(raw) if action == "exec" else None
+        if req is not None:
+            self._check_limits(req)
         vm = controller.begin_op(sid)
         lost = False
         gpu: GpuLease | None = None
@@ -3087,6 +3121,7 @@ class ClusterWorkerDaemon:
                 executing = True
                 return slot.vm.git_diff()
             req = _Exec.model_validate_json(raw)
+            self._check_limits(req)
             executing = True
             start = time.monotonic()
             result = slot.vm.exec(self._gpu_command(slot.gpu, req.cmd), req.cwd, req.timeout_s)
@@ -3272,6 +3307,14 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="Pinned one-vCPU exclusive jailed replays, independent of max-sessions",
     )
+    parser.add_argument("--max-mem-mib", type=int, default=8192)
+    parser.add_argument("--max-timeout-s", type=int, default=1800)
+    parser.add_argument(
+        "--stage-mib",
+        type=int,
+        default=0,
+        help="Private commit.golf ext4 per jailed verification (0 disables)",
+    )
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
@@ -3440,6 +3483,9 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=args.repo_root,
         allowed_repo_urls=tuple(args.allow_repo_url),
         max_sessions=args.max_sessions,
+        max_mem_mib=args.max_mem_mib,
+        max_timeout_s=args.max_timeout_s,
+        stage_mib=args.stage_mib,
         hardware=args.hardware,
         tags=tuple(args.worker_tag),
         gpu_pool=gpu_pool,

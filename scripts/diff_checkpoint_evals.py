@@ -26,6 +26,33 @@ def main() -> int:
                 *diff.LIMITS,
                 *diff.METHOD,
                 "Exit: 0 promote, 1 refused, 2 hold/incomplete, 4 CLI or I/O error.",
+                r"""
+Automation: promote only if this script exits 0 and its entire stdout is
+PROMOTE_CHECKPOINT with at most one final newline. Otherwise do not promote.
+Capture stdout directly and keep stderr separate.
+Check the script's own exit status, never the pipeline's.
+Use a fresh --out-dir each time. diff.json is for audit only, never a fallback.
+
+A reused folder can contain an old promoting report even after a failed run.
+--help and -h exit 0 without comparing checkpoints.
+A pipeline like | tee without pipefail can hide the script's failure.
+Using local or export with command substitution can mask the exit status.
+
+The example exits 0 only for promotion.
+Python example (pass the command and its arguments without --out-dir):
+import subprocess
+import sys
+import tempfile
+
+out = tempfile.mkdtemp() + "/report"
+run = subprocess.run([*sys.argv[1:], "--out-dir", out], stdout=subprocess.PIPE)
+promote = run.returncode == 0 and run.stdout in (
+    b"PROMOTE_CHECKPOINT",
+    b"PROMOTE_CHECKPOINT\n",
+)
+print("promote" if promote else "do not promote")
+print("Audit folder, if written:", out, file=sys.stderr)
+sys.exit(0 if promote else 1)""",
             )
         ),
     )

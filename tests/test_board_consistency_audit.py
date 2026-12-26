@@ -310,6 +310,31 @@ def _cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_help_names_series_pin_rule() -> None:
+    text = " ".join(_cli("--help").stdout.split())
+    assert "one pin per pack and problem ID for the whole series" in text
+    assert "split only that pack's snapshots at the change. Keep other packs whole." in text
+    assert "This advice applies to snapshots with one pack." in text
+    assert (
+        "A signed snapshot with several packs cannot be split by pack without a new signature."
+        in text
+    )
+    assert (
+        "Audit each part with its own pin and, if using --receipts, only its own receipts." in text
+    )
+    assert (
+        "A refusal from using one pin across versions does not show that any board is invalid."
+        in text
+    )
+    assert "This tool does not compare versions." in text
+    assert "There are no checks for order, removals or regressions between separate runs." in text
+    assert (
+        "If a pack returns to an earlier pin, one run with that pin still compares the "
+        "verified snapshots before and after the change." in text
+    )
+    assert "It skips the snapshots that fail the pin check and refuses the series." in text
+
+
 def test_cli(tmp_path: Path) -> None:
     help_text = _cli("--help")
     assert help_text.returncode == 0 and "unsigned" in help_text.stdout

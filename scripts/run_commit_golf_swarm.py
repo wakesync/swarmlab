@@ -331,8 +331,8 @@ def build_plan(args: argparse.Namespace) -> dict[str, object]:
     blockers += worker_limit_errors(problem)
     if not args.stage_volume_ready:
         blockers.append(
-            f"guests get no writable volume at {DEFAULT_STAGE_ROOT}: the Firecracker boot "
-            "attaches only rootfs and work drives. Pass --stage-volume-ready once it does"
+            f"guests get no writable volume at {DEFAULT_STAGE_ROOT}: configure jailed Witness workers "
+            "with --stage-mib, then confirm with --stage-volume-ready"
         )
     blockers += _isolation_errors(args.worker, args.witness_host)
     blockers += _budget_errors(args.max_budget_usd, args.per_run_budget_usd)

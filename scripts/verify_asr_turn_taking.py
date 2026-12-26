@@ -126,19 +126,75 @@ def metrics(row: pack.Metrics | None) -> dict[str, object] | None:
     return {**values, "niche": row.niche, "quality_loss": str(row.quality_loss)}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = Parser(
         prog="verify_asr_turn_taking.py",
         description=NOTICE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    parser.add_argument("--task", required=True, help="e.g. train_streaming_vad_0")
-    parser.add_argument("--candidate", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--task", help="e.g. train_streaming_vad_0")
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--allow-held-out", action="store_true")
     parser.add_argument("--replay-seeds", nargs=2, type=int)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--json-stdout",
+        action="store_true",
+        help="Emit single-line FleetRunner json_stdout to stdout.",
+    )
+    parser.add_argument(
+        "--emit-problem-json",
+        action="store_true",
+        help="Emit a FleetRunner ProblemSpec JSON object to stdout and exit.",
+    )
+    parser.add_argument(
+        "--base-sha",
+        default="0" * 40,
+        help="Base commit SHA for --emit-problem-json (default: 40 zeros).",
+    )
+    parser.add_argument(
+        "--repo-url",
+        default=pack.DEFAULT_REPO_URL,
+        help="Repository URL for --emit-problem-json.",
+    )
+    args = parser.parse_args(argv)
+    if args.emit_problem_json:
+        if args.allow_held_out or args.candidate is not None or args.out_dir is not None:
+            print("invalid arguments", file=sys.stderr)
+            return 4
+        try:
+            task_id = pack.DEFAULT_TASK_ID if args.task is None else args.task
+            seeds = (
+                pack.DEFAULT_REPLAY_SEEDS
+                if args.replay_seeds is None
+                else (args.replay_seeds[0], args.replay_seeds[1])
+            )
+            problem = pack.build_asr_turn_taking_problem(
+                task_id=task_id,
+                base_sha=args.base_sha,
+                repo_url=args.repo_url,
+                replay_seeds=seeds,
+            )
+            print(
+                json.dumps(
+                    problem.model_dump(mode="json"),
+                    sort_keys=True,
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+        except ValueError:
+            print("verification unavailable", file=sys.stderr)
+            return 4
+        return 0
+    if (
+        args.task is None
+        or args.candidate is None
+        or (args.out_dir is None and not args.json_stdout)
+    ):
+        print("invalid arguments", file=sys.stderr)
+        return 4
     try:
         task = pack.load_task(args.task, allow_held_out=args.allow_held_out)
         source = read_source(args.candidate)
@@ -146,30 +202,34 @@ def main() -> int:
         result = pack.verify_candidate(
             task.task_id, source, allow_held_out=args.allow_held_out, replay_seeds=seeds
         )
-        publish(
-            args.out_dir,
-            {
-                "notice": NOTICE,
-                "task": task.canonical_id,
-                "never_train": task.never_train,
-                "candidate_sha256": hashlib.sha256(source.encode()).hexdigest(),
-                "seeds": result.seeds,
-                "verdict": result.verdict,
-                "error": result.error,
-                "improved": result.improved,
-                "metrics": metrics(result.metrics),
-                "baseline": metrics(result.baseline),
-                "cohorts": {
-                    key: metrics(m)
-                    for key, m in zip(
-                        ("public", "jitter", "ood") if result.cohorts else (),
-                        result.cohorts,
-                        strict=True,
-                    )
+        if args.out_dir is not None:
+            publish(
+                args.out_dir,
+                {
+                    "notice": NOTICE,
+                    "task": task.canonical_id,
+                    "never_train": task.never_train,
+                    "candidate_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    "seeds": result.seeds,
+                    "verdict": result.verdict,
+                    "error": result.error,
+                    "improved": result.improved,
+                    "metrics": metrics(result.metrics),
+                    "baseline": metrics(result.baseline),
+                    "cohorts": {
+                        key: metrics(m)
+                        for key, m in zip(
+                            ("public", "jitter", "ood") if result.cohorts else (),
+                            result.cohorts,
+                            strict=True,
+                        )
+                    },
+                    "frames": result.frame_count,
                 },
-                "frames": result.frame_count,
-            },
-        )
+            )
+        if args.json_stdout:
+            payload = pack.format_fleet_stdout(task, source, result)
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
     except (OSError, ValueError, OverflowError):
         print("verification unavailable", file=sys.stderr)
         return 4
