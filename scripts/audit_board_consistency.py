@@ -61,7 +61,10 @@ def main(argv: list[str] | None = None) -> int:
         nargs=5,
         required=True,
         metavar=("PACK", "PROBLEM", "PACK_SHA256", "LOCK_SHA256", "DIRECTION"),
-        help="repeat per problem; manifest (else lock) and lock file hashes, minimize/maximize",
+        help=(
+            "one pin per pack and problem ID for the whole series; "
+            "manifest (else lock) and lock file hashes, minimize/maximize"
+        ),
     )
     parser.add_argument(
         "--manifest", type=Path, help="explicit deny lists; absence means incomplete"
