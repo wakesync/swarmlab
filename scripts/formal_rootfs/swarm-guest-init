@@ -32,6 +32,15 @@ if ! mount -t ext4 -o rw,noatime,nosuid,nodev /dev/vdb /work; then
   echo "swarm-guest-init: no work disk" >/dev/console
   finish
 fi
+if [ -b /dev/vdc ]; then
+  stage=/srv/commit-benchmark-stage
+  if ! { [ ! -L /srv ] && [ ! -L "$stage" ] && [ -d "$stage" ] &&
+         mount -t ext4 -o rw,noatime,nosuid,nodev /dev/vdc "$stage" &&
+         chown golf:golf "$stage" && chmod 0700 "$stage"; }; then
+    finish
+    exit 1
+  fi
+fi
 chown 1000:1000 /work
 chmod 0755 /work
 if [ -d /work/repo ]; then
@@ -40,7 +49,7 @@ if [ -d /work/repo ]; then
 fi
 
 if [[ " $(cat /proc/cmdline) " == *" swarm.mode=vsockd "* ]]; then
-  swarm-vsock-agent
+  SWARMLAB_FORMAL_GUEST=1 swarm-vsock-agent
   finish
 fi
 

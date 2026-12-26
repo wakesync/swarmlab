@@ -1325,6 +1325,7 @@ class FirecrackerInteractiveSession:
         base_sha: str | None,
         *,
         work_mib: int = 512,
+        stage_mib: int = 0,
         jailer: Path | None = JAILER,
         jailer_uid: int = DEFAULT_JAILER_UID_BASE,
         jailer_gid: int = DEFAULT_JAILER_GID_BASE,
@@ -1353,6 +1354,7 @@ class FirecrackerInteractiveSession:
         self.vcpus = vcpus
         self.mem_mib = mem_mib
         self.work_mib = work_mib
+        self.stage_mib = stage_mib
         self.base_sha = base_sha
         self.jailer_uid = jailer_uid
         self.jailer_gid = jailer_gid
@@ -1440,7 +1442,9 @@ class FirecrackerInteractiveSession:
         if self.jailer is None:
             raise RuntimeError("jailer is not configured")
         tmpfs_work_mib = (
-            self.work_mib if not self.thin_work and is_memory_backed_fs(self.chroot_base) else 0
+            (self.work_mib + self.stage_mib)
+            if not self.thin_work and is_memory_backed_fs(self.chroot_base)
+            else 0
         )
         # Admission reserves mem_mib + mem_overhead_mib and budgets tmpfs snapshot
         # disk separately. Cache/restore memcgs can charge snapshot file pages
@@ -1715,6 +1719,25 @@ class FirecrackerInteractiveSession:
                         self.exec(f"rm -f {archive}", rpc_limit=2)
                 raise
 
+    def prepare_stage_disk(self) -> None:
+        # Format only the exclusively created inode. The VM run directory owns
+        # its lifetime, including failed boots.
+        if not self.jailed or not 32 <= self.stage_mib <= 65536:
+            raise ValueError("invalid jailed stage disk")
+        with (self.run_dir / "stage.ext4").open("xb") as disk:
+            fd = disk.fileno()
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, self.stage_mib << 20)
+            subprocess.run(
+                [_host_tool("mke2fs"), "-q", "-F", "-t", "ext4", f"/proc/self/fd/{fd}"],
+                pass_fds=(fd,),
+                check=True,
+                timeout=120,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.fchown(fd, self.jailer_uid, self.jailer_gid)
+
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
             staging, _ = self.stage_work_disk_private(snapshot_disk)
@@ -1971,7 +1994,10 @@ class FirecrackerInteractiveSession:
                 "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro quiet init=/sbin/swarm-guest-init swarm.mode=vsockd",
             },
         )
-        for name, path, root in [("rootfs", "rootfs.ext4", True), ("work", "work.ext4", False)]:
+        drives = [("rootfs", "rootfs.ext4", True), ("work", "work.ext4", False)]
+        if self.stage_mib:
+            drives.append(("stage", "stage.ext4", False))
+        for name, path, root in drives:
             self.api(
                 "PUT",
                 "/drives/" + name,
@@ -1992,7 +2018,12 @@ class FirecrackerInteractiveSession:
             try:
                 raw = self._rpc(
                     {
-                        "cmd": 'test "$(id -u)" = 1000 && grep -q "^/dev/vdb /work ext4 " /proc/mounts && sync',
+                        "cmd": 'test "$(id -u)" = 1000 && grep -q "^/dev/vdb /work ext4 " /proc/mounts && sync'
+                        + (
+                            ' && grep -q "^/dev/vdc /srv/commit-benchmark-stage ext4 rw," /proc/mounts && test -w /srv/commit-benchmark-stage'
+                            if self.stage_mib
+                            else ""
+                        ),
                         "cwd": "/work/repo",
                         "timeout": 2,
                     },
@@ -3111,6 +3142,7 @@ class FirecrackerSnapshotPool:
         vcpus: int = 2,
         mem_mib: int = 2048,
         work_mib: int = 512,
+        stage_mib: int = 0,
         use_snapshot: bool = True,
         restore_only: bool = False,
         thin: tuple[DmThinPool, int] | None = None,
@@ -3119,6 +3151,16 @@ class FirecrackerSnapshotPool:
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        if stage_mib and (
+            type(stage_mib) is not int
+            or not 32 <= stage_mib <= 65536
+            or self.jailer is None
+            or use_snapshot
+            or restore_only
+            or thin is not None
+            or bridge_gateway
+        ):
+            raise ValueError("stage requires fresh isolated jailed boot")
         if thin is not None:
             if self.jailer is None or self._launcher is not None or restore_only:
                 raise ValueError("thin disks require fresh jailed boot")
@@ -3218,6 +3260,7 @@ class FirecrackerSnapshotPool:
                         mem_mib,
                         base_sha,
                         work_mib=work_mib,
+                        stage_mib=stage_mib,
                         jailer=pinned_art.files.get("jailer"),
                         jailer_uid=uid,
                         jailer_gid=gid,
@@ -3298,6 +3341,8 @@ class FirecrackerSnapshotPool:
                             vm.prepare_work_disk(None, workspace)
                         else:
                             vm.allow_thin_disk(vm.stage_work_disk_thin(*thin))
+                        if stage_mib:
+                            vm.prepare_stage_disk()
                         vm.boot()
                     try:
                         vm.ready(reseed=restore)

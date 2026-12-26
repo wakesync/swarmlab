@@ -3694,9 +3694,13 @@ def test_witness_pool_admission(root: Path, monkeypatch: pytest.MonkeyPatch) -> 
         jailed_verify=True,
         exclusive_verify=True,
         verify_slots=2,
+        max_mem_mib=24576,
+        max_timeout_s=14940,
+        stage_mib=32768,
     )
 
     def fail(*args: object, **kwargs: object) -> None:
+        assert args == (24576, 32768 + 512)
         assert d._health()["free_verify_slots"] == 0
         with pytest.raises(worker_daemon._HTTPError):
             d._acquire(verify=True)
@@ -3709,7 +3713,11 @@ def test_witness_pool_admission(root: Path, monkeypatch: pytest.MonkeyPatch) -> 
         assert d._health()["free_verify_slots"] == 2
         assert d._acquire(verify=True) == 1
         with pytest.raises(ValueError, match="reservation failed"):
-            d._verify(worker_daemon._Verify(verify_cmd="true", vcpus=1))
+            d._verify(
+                worker_daemon._Verify(
+                    verify_cmd="true", vcpus=1, mem_mib=24576, timeout_s=14940, work_mib=512
+                )
+            )
         assert d._health()["free_verify_slots"] == 1
         assert d._acquire(verify=True) == 2
     finally:
@@ -3854,3 +3862,70 @@ def test_restart_orphan_pins(
         assert d._health()["available_verify_slots"] == 2
     finally:
         d.close()
+
+
+def test_commit_golf_worker_limits(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = pool(root, monkeypatch)
+    d = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=p, backend=backend(root))
+    try:
+        request = worker_daemon._Verify(verify_cmd="true", mem_mib=24576, timeout_s=14940)
+        with pytest.raises(worker_daemon._HTTPError, match="mem_mib"):
+            d._verify(request)
+        with pytest.raises(worker_daemon._HTTPError, match="timeout_s"):
+            d._check_limits(worker_daemon._Exec(cmd="true", timeout_s=14940))
+        with pytest.raises(ValueError):
+            worker_daemon._Verify(verify_cmd="true", timeout_s=18001)
+        with pytest.raises(ValueError):
+            worker_daemon._Verify(verify_cmd="true", mem_mib=32769)
+        with pytest.raises(ValueError):
+            ClusterWorkerDaemon(token=TEST_TOKEN, stage_mib=4096)
+        with pytest.raises(ValueError):
+            ClusterWorkerDaemon(token=TEST_TOKEN, jailed_verify=True, stage_mib=65537)
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("stage_mib", [0, 32768])
+def test_commit_golf_stage_drive(
+    root: Path, monkeypatch: pytest.MonkeyPatch, stage_mib: int
+) -> None:
+    tool = executable(root / "tool", "#!/bin/sh\nexit 1\n")
+    vm = FirecrackerInteractiveSession(
+        "stage", root / "runs", tool, tool, tool, 1, 24576, None, jailer=tool, stage_mib=stage_mib
+    )
+    api_mock = Mock()
+    monkeypatch.setattr(vm, "api", api_mock)
+    monkeypatch.setattr(vm, "stage_readonly", Mock())
+    vm.boot()
+    drives = [c.args[2] for c in api_mock.call_args_list if c.args[1].startswith("/drives/")]
+    assert [d["drive_id"] for d in drives] == ["rootfs", "work"] + (["stage"] if stage_mib else [])
+    if stage_mib:
+        assert drives[-1] == {
+            "drive_id": "stage",
+            "path_on_host": "stage.ext4",
+            "is_root_device": False,
+            "is_read_only": False,
+        }
+        vm.run_dir.mkdir(parents=True)
+        (vm.run_dir / "stage.ext4").symlink_to(tool)
+        with pytest.raises(FileExistsError):
+            vm.prepare_stage_disk()
+        (vm.run_dir / "stage.ext4").unlink()
+        vm.stage_mib = 32
+        monkeypatch.setattr(os, "fchown", Mock())
+        vm.prepare_stage_disk()
+        disk = vm.run_dir / "stage.ext4"
+        assert disk.stat().st_size == 32 << 20
+        assert stat.S_IMODE(disk.stat().st_mode) == 0o600
+        with disk.open("rb") as image:
+            image.seek(1024 + 56)
+            assert image.read(2) == b"\x53\xef"
+        rpc = Mock(return_value=b'{"exit_code":0,"stdout":"","stderr":"","elapsed_ms":1}')
+        monkeypatch.setattr(vm, "_rpc", rpc)
+        monkeypatch.setattr(vm, "_is_alive", lambda: True)
+        vm.ready()
+        assert "/dev/vdc /srv/commit-benchmark-stage ext4 rw," in rpc.call_args.args[0]["cmd"]
+        monkeypatch.setattr(vm, "_is_alive", lambda: False)
+        vm.cgroup_dir = None
+        vm.close()
+        assert not disk.exists()
