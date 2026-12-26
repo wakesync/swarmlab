@@ -986,6 +986,16 @@ def test_r7_p0_3_python_function_signatures_preserved_and_secrets_preserve_close
     assert find_leaks(tel_b) == 0
 
 
+def _best_seconds(fn: Callable[[str], object], text: str) -> float:
+    """Fastest of three runs. A pause on a shared runner slows one run, not the algorithm."""
+    samples: list[float] = []
+    for _ in range(3):
+        start = time.perf_counter()
+        fn(text)
+        samples.append(time.perf_counter() - start)
+    return min(samples)
+
+
 def test_r7_p1_pct_format_parser_is_linear_without_backtracking() -> None:
     """Deterministic % format parser handles adversarial zero runs in < 10 ms."""
     evil = "password=%" + ("0" * 2000) + "!"
@@ -1368,12 +1378,7 @@ def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            t0 = time.perf_counter()
-            fn(s_2k)
-            d_2k = time.perf_counter() - t0
-            t1 = time.perf_counter()
-            fn(s_8k)
-            d_8k = time.perf_counter() - t1
+            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
             assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
             assert d_8k < max(0.25, d_2k * 7.0), (
                 f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
@@ -1544,12 +1549,7 @@ def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            t0 = time.perf_counter()
-            fn(s_2k)
-            d_2k = time.perf_counter() - t0
-            t1 = time.perf_counter()
-            fn(s_8k)
-            d_8k = time.perf_counter() - t1
+            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
             assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
             assert d_8k < max(0.25, d_2k * 7.0), (
                 f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
@@ -2260,12 +2260,7 @@ def test_issue198_nested_quotes_and_jsonl_scale_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            t0 = time.perf_counter()
-            fn(s_2k)
-            d_2k = time.perf_counter() - t0
-            t1 = time.perf_counter()
-            fn(s_8k)
-            d_8k = time.perf_counter() - t1
+            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
             assert d_8k < 1.0, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
             assert d_8k < max(0.25, d_2k * 7.0), (
                 f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
