@@ -22,9 +22,12 @@ from swarmlab.core.referee import BenchSample, RefereeConfig, RefereeDecision
 from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
+    ChatCompletion,
     TurnRefereeHook,
     TurnRefereeInput,
     TurnRefereeResult,
+    note_referee_adapter,
+    observe_judge_call,
 )
 from swarmlab.harness.referee import (
     MAX_RECENT_STEPS,
@@ -305,13 +308,20 @@ def _build_judge(
     if _is_chat_client(llm_client):
         client = llm_client
 
+        @observe_judge_call
+        def complete(messages: list[Message], *, budget: BudgetMeter | None) -> ChatCompletion:
+            # Preserve late binding for failover and instrumented clients.
+            return client.complete(messages, tools=None, budget=budget)
+
         def _judge(messages: list[Message]) -> str:
             active_budget = budget_getter() if budget_getter is not None else budget
-            completion = client.complete(messages, tools=None, budget=active_budget)
+            completion = complete(messages, budget=active_budget)
             return completion.content or ""
 
         return _judge
     if callable(llm_client):
+        # Opaque string judges need not make a client call. Observe any real
+        # completions inside them, rather than counting the callback as one.
         return llm_client
     raise TypeError("llm_client must implement ChatClient.complete or be a callable judge")
 
@@ -363,7 +373,15 @@ def make_two_gate_referee_factory(
         )
         per_problem: dict[str, TwoGateReferee] = {}
 
+        # _build_judge passes opaque callables through by identity. Avoid a
+        # second lookup of a potentially stateful complete descriptor.
+        calls_observable = (
+            episode_judge is None or policy.gate1_only or episode_judge is not llm_client
+        )
+
         def _hook(turn_input: TurnRefereeInput) -> TurnRefereeResult:
+            if calls_observable:
+                note_referee_adapter(_hook)
             previous_budget = active_budget[0]
             if turn_input.budget is not None:
                 active_budget[0] = turn_input.budget

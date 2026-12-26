@@ -67,7 +67,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import lru_cache, partial
+from functools import lru_cache, partial, wraps
 from http.client import HTTPException, HTTPMessage, IncompleteRead
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, TypeGuard, cast
@@ -1813,6 +1813,7 @@ class BudgetMeter:
             raise ValueError("cap_usd must be a finite non-negative number")
         self._cap = float(cap_usd)
         self._parent = parent
+        self.judge_turn: _JudgeTurn | None = None
         self._spent = 0.0
         self._reserved = 0.0
         self._held = 0.0
@@ -1865,20 +1866,37 @@ class BudgetMeter:
         if not math.isfinite(amount_usd) or amount_usd < 0:
             raise ValueError("reservation must be finite and non-negative")
         with self._lock:
-            if self._overrun > 0.0 or self._spent + self._reserved + amount_usd > self._cap:
-                return False
-            self._reserved += amount_usd
+            admitted = not (
+                self._overrun > 0.0 or self._spent + self._reserved + amount_usd > self._cap
+            )
+            if admitted:
+                self._reserved += amount_usd
+        if not admitted:
+            self._note_refusal()
+            return False
         if self._parent is not None and not self._parent.reserve(amount_usd):
             with self._lock:
                 self._reserved = max(0.0, self._reserved - amount_usd)
+            self._note_refusal()
             return False
+        if (turn := self.judge_turn) is not None:
+            turn.reserved()
         return True
+
+    @staticmethod
+    def _note_refusal() -> None:
+        # Neither the local nor the parent meter lock is held here.
+        if (frame := _judge_frame.get()) is not None and (turn := _judge_turn.get()) is not None:
+            with turn.lock:
+                frame.reserve_refused = True
 
     def settle(self, reserved_usd: float, actual_usd: float) -> None:
         """Replace a reservation with the reconciled cost (invalid costs hold the ceiling)."""
         if not math.isfinite(actual_usd) or actual_usd < 0:
             self.hold(reserved_usd)
             return
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "settled", actual_usd)
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
             self._spent += actual_usd
@@ -1889,6 +1907,8 @@ class BudgetMeter:
 
     def release(self, reserved_usd: float) -> None:
         """Refund a reservation for a call that was provably never billed."""
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "released")
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
         if self._parent is not None:
@@ -1896,6 +1916,8 @@ class BudgetMeter:
 
     def hold(self, reserved_usd: float) -> None:
         """Book the full reservation as spent for an ambiguous, possibly billed call."""
+        if (turn := self.judge_turn) is not None:
+            turn.booking(self, "held")
         with self._lock:
             self._reserved = max(0.0, self._reserved - reserved_usd)
             self._spent += reserved_usd
@@ -1921,9 +1943,13 @@ class LLMClientError(RuntimeError):
     else is ``"ambiguous"`` and holds the reservation.
     """
 
-    def __init__(self, message: str, *, billing: BillingState = "ambiguous") -> None:
+    def __init__(
+        self, message: str, *, billing: BillingState = "ambiguous", pre_send: bool = False
+    ) -> None:
         super().__init__(message)
         self.billing: BillingState = billing
+        # A definite HTTP rejection may release a reservation but is not pre-send.
+        self.pre_send = pre_send
 
 
 @dataclass(frozen=True)
@@ -2005,12 +2031,269 @@ class ChatCompletion:
     served_model: str | None = None
     provider_model: str | None = None
     rights_class: str | None = None
+    # The reply cast doubt on its own names. ``rights_class`` does not always show that.
+    identity_disputed: bool = False
+    # The router said outright that its model check failed. Never set from other doubt.
+    verification_failed: bool = False
 
     def provenance(self, secrets: Sequence[str] = ()) -> dict[str, str]:
         # Custom ChatClients must pass the same guard before publication.
         return _router_fields(
             {k: v for k in _ROUTER_KEYS if (v := getattr(self, k)) is not None}, (), secrets
         )
+
+
+type _JudgeCost = tuple[str, float]
+
+
+@dataclass
+class _JudgeFrame:
+    """One complete on this context's call stack, possibly wrapping other clients."""
+
+    metered: bool
+    finished: bool = False
+    reserve_refused: bool = False
+    children: bool = False
+    sent: bool = False
+    booking: Literal["settled", "released", "held"] | None = None
+    settled: float | None = None
+
+
+@dataclass
+class _JudgeTurn:
+    """Observe a synchronous hook, including workers it joins before returning.
+
+    A plain thread can be associated through the episode's own meter, never
+    its fleet parent. Work using neither that meter nor the hook context is
+    invisible. A worker starting after the hook returns cannot be attributed
+    retroactively; a reused meter alone identifies only its current scope.
+    A call ending in another turn or a reserve/release without an observed
+    call leaves an unknown event even on a silent gate. Neither excludes an
+    unseen send. A client given a budget must book in this turn: unbooked
+    replies (including cache hits) cannot prove even a zero cost. A quota
+    exception proves no send only with a refused reservation in that call.
+    Checking remaining_usd directly or forwarding a refusal from a plain
+    thread gives unknown. Excess open reservations also leave an unknown
+    event, even on a silent gate; their amounts never supply a price.
+    """
+
+    hook: TurnRefereeHook
+    meter: BudgetMeter
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    known_zero: bool = False
+    calls: int = 0
+    pending: int = 0
+    billable: int = 0
+    uncertain: bool = False
+    incomplete: bool = False
+    meter_only: bool = False
+    boundaries: int = 0
+    evidence: _JudgeCost | None = None
+    open_reservations: int = 0
+
+    def reserved(self) -> None:
+        """An unobserved client's send is visible only by its open reservation."""
+        with self.lock:
+            self.open_reservations += 1
+
+    def booking(
+        self,
+        meter: BudgetMeter,
+        kind: Literal["settled", "released", "held"],
+        amount: float | None = None,
+    ) -> None:
+        # A side channel (for example, a hook's own HTTP client) may settle
+        # alongside observed calls. Never use its meter movement as a price.
+        frame = _judge_frame.get()
+        with self.lock:
+            # A booking may close an earlier turn's reservation. Do not let
+            # it offset a later send that is still in flight at snapshot.
+            if self.open_reservations:
+                self.open_reservations -= 1
+            else:
+                self.incomplete = True
+            # A shallow copy can carry the same turn pointer but settle on
+            # another meter. Only this episode meter can corroborate usage.
+            if meter is not self.meter or _judge_turn.get() is not self or frame is None:
+                self.incomplete = True
+            elif frame.booking is not None:
+                self.uncertain = True
+            else:
+                frame.booking = kind
+                frame.settled = amount
+
+    def finish(
+        self, frame: _JudgeFrame, parent: _JudgeFrame | None, refused: bool, cost: _JudgeCost | None
+    ) -> None:
+        with self.lock:
+            frame.finished = True
+            self.pending -= 1
+            # A settlement can contradict the usage, never supply it.
+            if frame.booking is not None:
+                frame.sent = True
+                if (
+                    frame.children
+                    or frame.booking == "held"
+                    or cost is None
+                    or (frame.booking == "released") != (cost[0] == "not_billed")
+                    or (frame.booking == "settled" and frame.settled != cost[1])
+                ):
+                    self.uncertain = True
+            if not frame.children and not refused:
+                # A joined hedge may finish after its parent has propagated
+                # a refusal. Never retract this leaf's evidence with the parent.
+                if frame.metered and frame.booking is None:
+                    self.uncertain = True
+                frame.sent = True
+                if cost is None or cost[0] != "not_billed":
+                    self.billable += 1
+                self.evidence = cost
+            if refused and not frame.children and not frame.reserve_refused:
+                # Only a refused reservation shows that nothing was sent.
+                frame.sent = True
+                self.uncertain = True
+            if parent is not None:
+                parent.sent |= frame.sent
+            if refused and not frame.sent:
+                if parent is None:
+                    self.calls -= 1
+                return
+            # A wrapper must account for its inner sends, not just return
+            # the last completion. A pre-send refusal alone is safe to retry.
+            if (
+                cost is None
+                or not frame.sent
+                or cost != self.evidence
+                or self.billable > 1
+                or (self.billable and cost[0] == "not_billed")
+            ):
+                self.uncertain = True
+
+    def snapshot(self) -> tuple[bool, dict[str, object]]:
+        """Freeze evidence before a late worker can change the event."""
+        with self.lock:
+            if self.open_reservations > self.pending:
+                self.incomplete = True
+            # A booking is either in flight, unmatched, uncertain, or has
+            # left leaf evidence. A later refusal cannot erase any of these.
+            observed = bool(
+                self.calls
+                or self.pending
+                or self.incomplete
+                or self.uncertain
+                or self.evidence is not None
+            )
+            # Only the installed adapter can attest zero, and only in the
+            # absence of any send, booking, pending work or ambiguous attempt.
+            if not observed and self.known_zero:
+                return False, {"judge_calls": 0, "cost_usd": 0.0, "cost_source": "no_call"}
+            return observed, self._fields()
+
+    def _fields(self) -> dict[str, object]:
+        # A worker without a copied context has no nesting information.
+        # Do not guess how it relates to another boundary on this turn.
+        if self.incomplete or self.calls != 1 or (self.meter_only and self.boundaries > 1):
+            return {"cost_source": "unknown"}
+        if self.pending or self.uncertain or self.evidence is None:
+            return {"judge_calls": 1, "cost_source": "unknown"}
+        # One resolved outer call, agreeing at every layer. Paid/free need
+        # valid usage and, when metered, a matching settlement. Not billed
+        # needs only pre-send failures and, when metered, a release.
+        source, cost = self.evidence
+        return {"judge_calls": 1, "cost_usd": cost, "cost_source": source}
+
+
+_judge_turn = contextvars.ContextVar[_JudgeTurn | None]("judge_turn", default=None)
+_judge_frame = contextvars.ContextVar[_JudgeFrame | None]("judge_frame", default=None)
+
+
+def note_referee_adapter(hook: TurnRefereeHook) -> None:
+    """Only the exact hook installed on the agent may attest to skipping a call."""
+    if (turn := _judge_turn.get()) is not None:
+        with turn.lock:
+            if turn.hook is hook:
+                turn.known_zero = True
+            else:
+                turn.boundaries += 1
+
+
+def note_uncertain_attempt() -> None:
+    """A later successful retry cannot explain an earlier ambiguous bill."""
+    if (turn := _judge_turn.get()) is not None:
+        with turn.lock:
+            turn.uncertain = True
+            if (frame := _judge_frame.get()) is not None:
+                frame.sent = True
+
+
+def _judge_cost(result: object) -> _JudgeCost | None:
+    usage: object = getattr(result, "usage", None)
+    if isinstance(usage, LLMUsage):
+        source, cost = usage.cost_source, usage.cost_usd
+        if type(cost) in (float, int) and (
+            (source == "free" and cost == 0)
+            or (source in ("provider", "pricing") and 0 < cost <= sys.float_info.max)
+        ):
+            return source, float(cost)
+    return None
+
+
+def observe_judge_call[**P](send: Callable[P, ChatCompletion]) -> Callable[P, ChatCompletion]:
+    """Count outer completions, but check billing evidence at every layer."""
+
+    @wraps(send)
+    def observed(*args: P.args, **kwargs: P.kwargs) -> ChatCompletion:
+        turn = _judge_turn.get()
+        meter_only = turn is None
+        budget = kwargs.get("budget")
+        if turn is None and isinstance(budget, BudgetMeter):
+            turn = budget.judge_turn
+        if turn is None:
+            return send(*args, **kwargs)
+        parent = _judge_frame.get()
+        # A wrapper must not be able to discard the booking requirement
+        # by dropping the budget on its inner call.
+        frame = _JudgeFrame(metered=budget is not None or (parent is not None and parent.metered))
+        with turn.lock:
+            turn.pending += 1
+            if parent is None:
+                turn.calls += 1
+                turn.boundaries += 1
+                turn.meter_only |= meter_only
+            elif parent.finished:
+                # A callback can re-enter a copied context after complete
+                # returned. It cannot be treated as a retry of that call.
+                turn.incomplete = True
+            else:
+                parent.children = True
+        scope = _judge_turn.set(turn)
+        token = _judge_frame.set(frame)
+        refused = False
+        cost = None
+        try:
+            result = send(*args, **kwargs)
+            # A custom usage property must not change the result of the hook.
+            with contextlib.suppress(Exception):
+                cost = _judge_cost(result)
+            return result
+        except BudgetExceededError:
+            refused = True
+            raise
+        except LLMClientError as exc:
+            # Optional metadata must never replace the original exception.
+            with contextlib.suppress(Exception):
+                if (
+                    getattr(exc, "pre_send", False) is True
+                    and getattr(exc, "billing", None) == "not_billed"
+                ):
+                    cost = ("not_billed", 0.0)
+            raise
+        finally:
+            _judge_frame.reset(token)
+            _judge_turn.reset(scope)
+            turn.finish(frame, parent, refused, cost)
+
+    return observed
 
 
 _ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
@@ -2031,6 +2314,128 @@ def _is_verified_open_turn(turn: Mapping[str, str]) -> bool:
         and (served := open_identity(turn.get("served_model"))) is not None
         and served == open_identity(turn.get("provider_model"))
     )
+
+
+def _identity_disputed(
+    meta: object, headers: Sequence[tuple[str, str]], rights: str | None
+) -> bool:
+    """Whether a reply failed its model check or claimed open rights it did not keep.
+
+    ``_router_fields`` keeps neither fact under a closed or absent label. Rights decisions
+    rest on its output, so this is carried beside the label and never changes it.
+    """
+    fields = cast(dict[str, object], meta) if isinstance(meta, dict) else {}
+    sent = [(k.lower(), v) for k, v in headers]
+    claims = [fields.get("rights_class"), *(v for k, v in sent if k == "x-swarmlab-rights-class")]
+    return (
+        fields.get("provider_model_verified", True) is not True
+        or any(k == "x-swarmlab-provider-model-verified" and v.lower() != "true" for k, v in sent)
+        or ("open_weight_oss" in claims and rights != "open_weight_oss")
+    )
+
+
+# A whole string, with the colon if it is a key, or a bracket. Possessive, so never quadratic.
+_JSON_TOKEN = re.compile(r'("[^"\\]*+(?:\\.[^"\\]*+)*+")(?:\s*+(:))?|[\[{]|[\]}]')
+
+
+def _sent_members(text: str, start: int, wanted: Collection[str]) -> list[tuple[str, int, int]]:
+    """Key and value span of each wanted direct member of the object at ``start``, as sent.
+
+    ``text`` must already have been decoded once, so it is known to be valid JSON. Everything
+    deeper is skipped by counting brackets, which needs neither recursion nor copies.
+    """
+    found: list[tuple[str, int, int]] = []
+    key, begin, depth = "", 0, 0
+    for token in _JSON_TOKEN.finditer(text, start):
+        if token[1] is None:
+            depth += 1 if token[0] in "[{" else -1
+        ends = depth == 0
+        if ends or (depth == 1 and token[2]):
+            if key in wanted:
+                found.append((key, begin, token.start()))
+            if ends:
+                break
+            key, begin = json.loads(token[1]), token.end()
+    return found
+
+
+def _reread_identity(text: str) -> tuple[bool, bool]:
+    """Whether a reply disputes its own identity by repetition, and whether any check failed.
+
+    Ordinary decoding keeps the last value of a repeated member, so an earlier failed check
+    or other name would vanish. This looks at the text again and leaves that decoding alone.
+    Values compare as JSON, so ``true`` and ``1`` differ. Values too deep to compare are
+    disputed, but that is no failed check.
+    """
+
+    def value(begin: int, end: int) -> str:
+        return text[begin:end].strip().removesuffix(",").rstrip()
+
+    def differ(values: list[str]) -> bool:
+        if len(values) < 2:
+            return False
+        try:
+            return len({json.dumps(json.loads(v), sort_keys=True) for v in values}) > 1
+        except RecursionError:
+            return True
+
+    check = "provider_model_verified"
+    spans = _sent_members(text, 0, ("swarmlab_meta",))
+    blocks = [value(begin, end) for _, begin, end in spans]
+    disputed, failed = differ(blocks), False
+    for (_, begin, _), block in zip(spans, blocks, strict=True):
+        if block.startswith("{"):
+            sent: dict[str, list[str]] = {}
+            for key, first, last in _sent_members(text, begin, (*_ROUTER_KEYS, check)):
+                sent.setdefault(key, []).append(value(first, last))
+            failed = failed or "false" in sent.get(check, [])
+            disputed = disputed or any(differ(values) for values in sent.values())
+    return disputed, failed
+
+
+def _verification_failed(meta: object, headers: Sequence[tuple[str, str]]) -> bool:
+    """Whether the body says JSON ``false`` or a header says ``false``. Nothing else counts."""
+    fields = cast(dict[str, object], meta) if isinstance(meta, dict) else {}
+    return fields.get("provider_model_verified") is False or any(
+        k.lower() == "x-swarmlab-provider-model-verified" and v.lower() == "false"
+        for k, v in headers
+    )
+
+
+# Not model names, in any case. Same list as ``_concrete`` in rlvr/distill.py, which this
+# layer may not import. ``tier:`` prefixes are routing aliases.
+_PLACEHOLDER_NAMES = frozenset({"unknown", "null", "none", "n/a"})
+
+
+def _observed_identity(completion: ChatCompletion, turn: Mapping[str, str]) -> dict[str, object]:
+    """Return both model names for ``llm.turn``, or nothing unless they are clear evidence.
+
+    An explicit failed check is recorded as ``provider_model_verified: false`` instead.
+
+    ``turn`` is ``completion.provenance(...)``, which bounds and scrubs every name. The names
+    must be equal as written. This concerns identity only and grants no data rights: a closed
+    label is neither evidence nor doubt.
+    """
+    # A custom client can set anything. Only real booleans count, and only False is clean.
+    failed, disputed = cast(
+        tuple[object, object], (completion.verification_failed, completion.identity_disputed)
+    )
+    if failed is True:
+        return {"provider_model_verified": False}
+    name, rights = turn.get("served_model"), turn.get("rights_class")
+    if (
+        name is None
+        or name.lower() in _PLACEHOLDER_NAMES
+        or name.lower().startswith("tier:")
+        or turn.get("provider_model") != name
+        or failed is not False
+        or disputed is not False
+        or rights == "unverified_quarantined"
+        # A custom client's label was replaced, for example open rights on a closed name.
+        or rights != completion.rights_class
+    ):
+        return {}
+    return {"served_model": name, "provider_model": name}
 
 
 def validate_escalation_rights_lane(primary_model: str, escalation_model: str) -> None:
@@ -2403,6 +2808,7 @@ class OpenAICompatibleLLMClient:
             payload["usage"] = {"include": True}
         return payload
 
+    @observe_judge_call
     def complete(
         self,
         messages: Sequence[Mapping[str, object]],
@@ -2460,8 +2866,10 @@ class OpenAICompatibleLLMClient:
         request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         secrets = (self._api_key,) if self._api_key else ()
         started = time.monotonic()
+        opened = False
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
+                opened = True
                 response_headers = list(getattr(response, "headers", {}).items())
                 raw = _read_bounded(cast(IO[bytes], response), self._max_response_bytes)
         except urllib.error.HTTPError as exc:
@@ -2479,10 +2887,12 @@ class OpenAICompatibleLLMClient:
             raise LLMClientError(
                 f"chat completions unreachable: {type(reason).__name__}",
                 billing="not_billed" if refused else "ambiguous",
+                pre_send=refused and not opened and not hasattr(request, "redirect_dict"),
             ) from None
         except ConnectionRefusedError:
             raise LLMClientError(
-                "chat completions unreachable: ConnectionRefusedError", billing="not_billed"
+                "chat completions unreachable: ConnectionRefusedError",
+                billing="not_billed",
             ) from None
         except OSError as exc:
             raise LLMClientError(
@@ -2490,12 +2900,22 @@ class OpenAICompatibleLLMClient:
             ) from None
         except ValueError:
             raise LLMClientError("chat completions response exceeds size limit") from None
+        if hasattr(request, "redirect_dict"):
+            note_uncertain_attempt()
         latency_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
-            obj = _as_dict(json.loads(raw.decode("utf-8")), "chat completion")
+            text = raw.decode("utf-8")
+            obj = _as_dict(json.loads(text), "chat completion")
         except (UnicodeDecodeError, ValueError, RecursionError):
             raise LLMClientError("chat completions returned invalid JSON") from None
-        return self._parse_completion(obj, latency_ms, reserved, response_headers)
+        completion = self._parse_completion(obj, latency_ms, reserved, response_headers)
+        # Only ``llm.turn`` reads these flags. Rights and billing keep the last-value decoding.
+        disputed, failed = _reread_identity(text)
+        return replace(
+            completion,
+            identity_disputed=completion.identity_disputed or disputed,
+            verification_failed=completion.verification_failed or failed,
+        )
 
     def _parse_completion(
         self,
@@ -2556,6 +2976,10 @@ class OpenAICompatibleLLMClient:
             served_model=provenance.get("served_model"),
             provider_model=provenance.get("provider_model"),
             rights_class=provenance.get("rights_class"),
+            identity_disputed=_identity_disputed(
+                obj.get("swarmlab_meta"), headers, provenance.get("rights_class")
+            ),
+            verification_failed=_verification_failed(obj.get("swarmlab_meta"), headers),
             content=content,
             reasoning_content=reasoning,
             tool_calls=tuple(calls),
@@ -2584,6 +3008,16 @@ class OpenAICompatibleLLMClient:
         known_completion = completion or 0
         known_total = total if total is not None else known_prompt + known_completion
         if self._free:
+            # The booking stays free even when the wire evidence contradicts it.
+            reported = usage.get("cost", 0)
+            if (
+                prompt is None
+                or completion is None
+                or ("total_tokens" in usage and total is None)
+                or type(reported) not in (float, int)
+                or reported != 0
+            ):
+                note_uncertain_attempt()
             return LLMUsage(known_prompt, known_completion, known_total, 0.0, "free")
         provider_cost = usage.get("cost")
         if (
@@ -6682,6 +7116,8 @@ class LiveMicroVMAgent:
                         "cost_source": completion.usage.cost_source,
                         "latency_ms": completion.latency_ms,
                         "tool_calls": [c.name for c in completion.tool_calls],
+                        # Unclear stays absent. Never fall back to a requested name.
+                        **_observed_identity(completion, turn_prov),
                     },
                 )
                 if not escalated and turn_prov.get("rights_class") == "open_weight_oss":
@@ -6719,34 +7155,50 @@ class LiveMicroVMAgent:
                         budget=self._budget,
                     )
                     before_referee_usd = self._budget.spent_usd
+                    judge = _JudgeTurn(self._referee_hook, self._budget)
+                    self._budget.judge_turn = judge
+                    token = _judge_turn.set(judge)
                     try:
-                        raw_result = cast(object, self._referee_hook(referee_input))
+                        try:
+                            raw_result = cast(object, self._referee_hook(referee_input))
+                        finally:
+                            self._budget.judge_turn = None
+                            _judge_turn.reset(token)
                         if not isinstance(raw_result, TurnRefereeResult):
                             raise TypeError(
                                 f"expected TurnRefereeResult, got {type(raw_result).__name__}"
                             )
                         referee_result = raw_result
                     except Exception as exc:
+                        _, judge_fields = judge.snapshot()
                         self._emit(
                             "referee.error",
                             {
+                                **judge_fields,
                                 "turn": outcome.turns,
                                 "error": type(exc).__name__,
                                 "detail": _diagnostic(str(exc)),
                             },
                         )
                     else:
+                        observed, judge_fields = judge.snapshot()
                         scrubbed_reason = _diagnostic(
                             referee_result.reason.replace("\x00", ""), self._sensitive_values
                         )
-                        if referee_result.stop or referee_result.gate not in (
-                            "gate1_pass",
-                            "disabled",
-                            "gate2_throttled",
+                        if (
+                            observed
+                            or referee_result.stop
+                            or referee_result.gate
+                            not in (
+                                "gate1_pass",
+                                "disabled",
+                                "gate2_throttled",
+                            )
                         ):
                             self._emit(
                                 "referee.verdict",
                                 {
+                                    **judge_fields,
                                     "turn": outcome.turns,
                                     "max_turns": limits.max_turns,
                                     "tool_calls": outcome.tool_calls,
