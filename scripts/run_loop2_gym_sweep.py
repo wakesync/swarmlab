@@ -673,6 +673,8 @@ class Settings:
     out_dir: Path
     held_out_dir: Path | None
     tokenizer: Path | None
+    # Train problem IDs to sweep. Empty means every task of the packs.
+    only: tuple[str, ...] = ()
 
     def body(self, task: GymTask) -> bytes:
         return json.dumps(
@@ -688,7 +690,12 @@ class Settings:
         return self.rates.nano(wire_prompt_token_upper_bound(self.body(task), 1), self.max_tokens)
 
     def tasks(self) -> dict[Split, list[GymTask]]:
-        lanes: dict[Split, list[GymTask]] = {"train": load_tasks(self.packs)}
+        train = load_tasks(self.packs)
+        if unknown := set(self.only) - {task.problem_id for task in train}:
+            raise ValueError(f"--task names no train task: {', '.join(sorted(unknown))}")
+        if self.only:
+            train = [task for task in train if task.problem_id in self.only]
+        lanes: dict[Split, list[GymTask]] = {"train": train}
         if self.held_out_dir is not None:
             lanes["held_out"] = load_tasks(self.packs, "held_out", allow_held_out=True)
         return lanes
@@ -1254,6 +1261,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("--teacher", required=True, help="Exact open-weight checkpoint the router must report")
     add("--route", help="Router model name, oss:<backend>. Default: oss:<teacher>")
     add("--pack", action="append", choices=sorted(PACKS), help="Repeatable. Default: all packs")
+    add("--task", action="append", help="Repeatable train task as pack:task. Default: all tasks")
     add("--out-dir", required=True, type=Path)
     add("--max-budget-usd", required=True, type=_positive_float)
     add("--max-episodes", required=True, type=_positive_int)
@@ -1309,6 +1317,7 @@ def parse_settings(args: argparse.Namespace) -> Settings:
         out_dir=out,
         held_out_dir=held,
         tokenizer=args.student_tokenizer,
+        only=tuple(dict.fromkeys(args.task or ())),
     )
 
 
