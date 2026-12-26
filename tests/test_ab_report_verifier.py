@@ -162,8 +162,36 @@ def check(blocks: list[Path], **options: Any) -> Row:
     return audit(blocks, direction="minimize", **options)
 
 
+def _record_turns(roots: list[Path]) -> None:
+    """Add synthetic served-model evidence to each compact paid leg."""
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        turns: list[Row] = []
+        for row in rows:
+            if row.get("kind", "leg.completed") == "leg.completed":
+                leg = row["payload"]
+                key = leg.setdefault("leg_id", str(len(turns)))
+                turns.append(
+                    dict(
+                        kind="llm.turn",
+                        ts_ms=1050000,
+                        payload=dict(
+                            turn=0,
+                            rollout_id=key,
+                            cost_usd=leg["spent_usd"],
+                            served_model="scripted",
+                            provider_model="scripted",
+                            cost_source="provider",
+                        ),
+                    )
+                )
+        _save(ledger, turns + rows)
+
+
 def test_exact_block_statistics(tmp_path: Path) -> None:
     blocks = fixture(tmp_path, 6, report=True)
+    _record_turns(blocks)
     one = check(blocks[:1], target="6")
     assert one["verdict"] == "INCONCLUSIVE" and not one["flags"]
     a, _, c = one["blocks"][0]
@@ -191,11 +219,13 @@ def test_tied_rank_and_magnitude() -> None:
 
 def test_both_controls_and_tie(tmp_path: Path) -> None:
     tied = fixture(tmp_path / "tie", 6, (6, 6, 6))
+    _record_turns(tied)
     assert check(tied[:1])["verdict"] == "INCONCLUSIVE"
     assert check(tied)["verdict"] == "TIE"
     assert check(fixture(tmp_path / "solo", 6, (4, 7, 5)))["verdict"] == "INCONCLUSIVE"
     assert check(fixture(tmp_path / "parallel", 6, (7, 4, 5)))["verdict"] == "INCONCLUSIVE"
     high = fixture(tmp_path / "high", 6, (11, 12, 13))
+    _record_turns(high)
     assert audit(high, direction="maximize")["verdict"] == "VERIFIED_WIN"
 
 
@@ -863,12 +893,27 @@ def _turns(
             dict(
                 kind="llm.turn",
                 ts_ms=1050000,
-                payload=dict(turn=0, cost_usd=cost, **({"rollout_id": str(i)} if ids else {})),
+                payload=dict(
+                    turn=0,
+                    served_model="scripted",
+                    provider_model="scripted",
+                    cost_source="provider",
+                    cost_usd=cost,
+                    **({"rollout_id": str(i)} if ids else {}),
+                ),
             )
             for i, cost in enumerate(costs)
             if cost >= 0
         ]
-        _save(folder / "ledger.jsonl", turns + rows)
+        if not ids:
+            # Serial compact stream: no rollout IDs for per-leg cost reconciliation.
+            status["concurrency"] = 1
+            for i, turn in enumerate(turns):
+                turn["ts_ms"] = rows[i]["ts_ms"]
+            rows = [event for i, leg in enumerate(rows) for event in [*turns[i : i + 1], leg]]
+        else:
+            rows = turns + rows
+        _save(folder / "ledger.jsonl", rows)
         put(folder / "status.json", status)
     return check(roots)
 
@@ -911,17 +956,114 @@ def test_unmetered_leg_cannot_pose_as_trailing_leg_without_calls(
 def test_turn_costs_cannot_exceed_booked_legs(tmp_path: Path, ids: bool) -> None:
     matched = _turns(fixture(tmp_path / "matched", 6, (7, 7, 6)), (0.1, 0.2), ids=ids)
     assert matched["verdict"] == "VERIFIED_WIN" and not matched["flags"]
-    # Referee spend is booked on the leg without a turn event.
-    referee = _turns(fixture(tmp_path / "referee", 6, (7, 7, 6)), (0.05, 0.2), ids=ids)
-    assert referee["verdict"] == "VERIFIED_WIN" and not referee["flags"]
     double = _turns(fixture(tmp_path / "double", 6, (7, 7, 6)), (0.3, 0.3), ids=ids)
     assert double["verdict"] == "INCONCLUSIVE" and double["flags"] == ["turn_spend_mismatch"]
 
 
-def test_turn_costs_cannot_move_between_legs(tmp_path: Path) -> None:
-    # The totals agree, but the cost of the first leg was booked after its promotion.
-    result = _turns(fixture(tmp_path, 6, (7, 7, 6)), (0.2, 0.1))
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("costs", [(0.25, 0.05), (0.2, 0.1), (0.05, 0.25)])
+def test_turn_costs_cannot_move_between_legs(
+    tmp_path: Path, tied: bool, ids: bool, costs: tuple[float, float]
+) -> None:
+    # Legs book 0.10 then 0.20. Totals agree, but one leg cannot pay for its own turns.
+    scores = (6, 6, 6) if tied else (7, 7, 6)
+    honest = _turns(fixture(tmp_path / "honest", 6, scores), (0.1, 0.2), ids=ids)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    result = _turns(fixture(tmp_path / "moved", 6, scores), costs, ids=ids)
     assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert all(
+        # The other leg is left with spend that its turns do not explain.
+        arm["flags"] == ["turn_spend_mismatch"] and arm["model_issues"] == ["unexplained_leg_spend"]
+        for block in result["blocks"]
+        for arm in block
+    )
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("leg_ids", [False, True])
+def test_serial_turn_costs_in_one_arm(tmp_path: Path, tied: bool, leg_ids: bool) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    _turns(roots, (0.1, 0.2), ids=False)
+    if not leg_ids:
+        for folder in (root / arm for root in roots for arm in ARMS):
+            rows = _events(folder / "ledger.jsonl")
+            status = get(folder / "status.json")
+            for leg in [row["payload"] for row in rows] + status["summary"]["legs"]:
+                leg.pop("leg_id", None)
+            _save(folder / "ledger.jsonl", rows)
+            put(folder / "status.json", status)
+    ledger = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    # Several turns in one leg add up, and stay within its booked spend.
+    rows[0]["payload"]["cost_usd"] = 0.05
+    rows.insert(1, dict(rows[0], payload=dict(rows[0]["payload"], turn=1)))
+    _save(ledger, rows)
+    honest = check(roots)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    rows[1]["payload"]["cost_usd"] = 0.1
+    rows[3]["payload"]["cost_usd"] = 0.15
+    _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert [arm["flags"] for arm in result["blocks"][-1]] == [[], [], ["turn_spend_mismatch"]]
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize(
+    ("cost", "gap"), [(0.02, True), (0.1999998, True), (0.19999995, False), (0.2, False)]
+)
+def test_turns_must_explain_leg_spend(
+    tmp_path: Path, tied: bool, ids: bool, cost: float, gap: bool
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    honest = _turns(roots, (0.1, 0.2), ids=ids)
+    ledger = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    turn = [row for row in rows if row.get("kind") == "llm.turn"][1]
+    turn["payload"]["cost_usd"] = cost
+    _save(ledger, rows)
+    result = check(roots)
+    arm = result["blocks"][-1][2]
+    assert not result["flags"] and result["comparisons"] == honest["comparisons"]
+    if gap:
+        assert result["verdict"] == "INCONCLUSIVE"
+        assert arm["model_issues"] == ["unexplained_leg_spend"]
+        assert Fraction(arm["unexplained_spend_usd"]) == Fraction("0.2") - Fraction(str(cost))
+    else:
+        assert result["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+        assert not arm["model_issues"] and Fraction(arm["unexplained_spend_usd"]) == 0
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("ids", [False, True], ids=["serial", "rollout_ids"])
+@pytest.mark.parametrize("other", ["sibling", "unknown", None, 7])
+def test_turn_payload_from_another_run(
+    tmp_path: Path, tied: bool, ids: bool, other: str | int | None
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 6))
+    _turns(roots, (0.1, 0.2), ids=ids)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        rows = _events(folder / "ledger.jsonl")
+        for row in rows:
+            if row.get("kind") == "llm.turn":
+                row["payload"]["run_id"] = get(folder / "meta.json")["run_id"]
+        _save(folder / "ledger.jsonl", rows)
+    honest = check(roots)
+    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    folder = roots[-1] / ARMS[2]
+    rows = _events(folder / "ledger.jsonl")
+    turn = next(row for row in rows if row.get("kind") == "llm.turn")
+    if other == "sibling":
+        other = get(roots[-1] / ARMS[0] / "meta.json")["run_id"]
+    turn["payload"]["run_id"] = other
+    _save(folder / "ledger.jsonl", rows)
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(
+        arm=ARMS[2], block=6, file="ledger.jsonl", reason="conflicting_turn_run_id"
+    )
 
 
 @pytest.mark.slow
@@ -934,6 +1076,20 @@ def test_real_fleet_tail_without_budget_for_a_call(
             last = get(root / arm / "status.json")["summary"]["legs"][-1]
             assert (last["stop_reason"], last["spent_usd"]) == ("no_patch", 0)
             assert last["attempt_id"] is None and last["leg_best"] is None
+            # Synthetic turn provenance: the current event writer omits it.
+            with closing(sqlite3.connect(root / arm / "telemetry.sqlite")) as db:
+                for (line,) in db.execute(
+                    "SELECT event_json FROM events WHERE kind='llm.turn'"
+                ).fetchall():
+                    event = json.loads(line)
+                    event["payload"].update(served_model="scripted", provider_model="scripted")
+                    del event["event_sha256"]
+                    event["event_sha256"] = canonical_sha256(event)
+                    db.execute(
+                        "UPDATE events SET event_json=?,event_sha256=? WHERE seq=?",
+                        (canonical_json(event), event["event_sha256"], event["seq"]),
+                    )
+                db.commit()
     result = audit(roots, direction="maximize")
     assert result["verdict"] == "VERIFIED_WIN" and not result["flags"]
 
@@ -1060,6 +1216,7 @@ def test_unpromoted_pass_and_copied_rows(tmp_path: Path) -> None:
         s = get(folder / "status.json")
         s["summary"]["legs"][0]["stop_reason"] = "verified"
         put(folder / "status.json", s)
+    _record_turns(roots)
     result = check(roots, target="2")
     assert result["verdict"] == "TIE"
     c = result["blocks"][0][2]
@@ -1174,6 +1331,7 @@ def test_rounding_unknown_billing_and_exhaustion(tmp_path: Path) -> None:
                 _save(ledger, rows)
                 s["summary"]["legs"].reverse()
             put(path, s)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
     assert not check(roots)["flags"]
     roots = fixture(tmp_path / "billing", 6)
@@ -1312,6 +1470,7 @@ def test_required_fields_from_meta(tmp_path: Path, field: str) -> None:
             m[field] = s.pop(field)
             put(path, s)
             put(path.with_name("meta.json"), m)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
     meta = roots[0] / ARMS[1] / "meta.json"
     m = get(meta)
@@ -1342,6 +1501,7 @@ def test_oracle_median_and_level(tmp_path: Path) -> None:
     s["summary"]["legs"][1]["stop_reason"] = "submitted"
     put(folder / "status.json", s)
     _save(ledger, rows)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
     oracle["evidence_level"] = 2
     _save(ledger, rows)
@@ -1514,6 +1674,7 @@ def test_leg_id_order(tmp_path: Path, concurrency: int) -> None:
     _save(folder / "ledger.jsonl", rows)
     s["concurrency"] = concurrency
     put(folder / "status.json", s)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
     s["summary"]["legs"] = [row["payload"] for row in reversed(rows)]
     put(folder / "status.json", s)
@@ -1591,6 +1752,7 @@ def test_verified_control_holds_baseline(tmp_path: Path) -> None:
         s = get(folder / "status.json")
         s["summary"].update(best={"p": 10}, promoted=0, legs=[e["payload"] for e in rows])
         put(folder / "status.json", s)
+    _record_turns(roots)
     result = check(roots)
     assert result["verdict"] == "VERIFIED_WIN"
     a = result["blocks"][0][0]
@@ -1627,6 +1789,7 @@ def test_cost_rounding_needs_independent_mirror(tmp_path: Path) -> None:
     curve = body["arms"][0]["curve"]
     curve[1]["cum_list_usd"] = 0.30001
     put(report, body)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
     path = roots[0] / ARMS[0] / "status.json"
     s = get(path)
@@ -1716,6 +1879,7 @@ def test_floor_and_more_reads_than_notes(tmp_path: Path) -> None:
             if name == ARMS[2]:
                 s.update(board=dict(reads=3), evidence_floor="limited")
             put(path, s)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
 
 
@@ -1814,6 +1978,7 @@ def test_one_leg_ties_and_margin_boundary(tmp_path: Path) -> None:
             status["summary"].update(episodes_finished=1, cost_usd=cost, legs=[rows[0]["payload"]])
             status["budget"].update(spent_usd=cost, remaining_usd=1 - cost)
             put(folder / "status.json", status)
+    _record_turns(roots)
     result = check(roots)
     assert result["verdict"] == "TIE" and not result["flags"]
     t = result["comparisons"][ARMS[0]]
@@ -1825,10 +1990,10 @@ def test_one_leg_ties_and_margin_boundary(tmp_path: Path) -> None:
     # Two radii meet at exactly 2e-7 here. One more nanodollar is a loss.
     path = roots[-1] / ARMS[2] / "ledger.jsonl"
     rows = _events(path)
-    rows[0]["payload"]["spent_usd"] = 0.300000201
+    rows[-1]["payload"]["spent_usd"] = 0.300000201
     _save(path, rows)
     status = get(path.with_name("status.json"))
-    status["summary"]["legs"] = [rows[0]["payload"]]
+    status["summary"]["legs"] = [rows[-1]["payload"]]
     put(path.with_name("status.json"), status)
     result = check(roots)
     assert result["verdict"] == "INCONCLUSIVE" and result["comparisons"][ARMS[0]]["losses"] == 1
@@ -1872,6 +2037,7 @@ def test_equal_intervals_distinct_histories(tmp_path: Path, change: str) -> None
                 s["summary"]["legs"] = [row["payload"] for row in rows]
                 put(folder / "status.json", s)
             _save(folder / "ledger.jsonl", rows)
+    _record_turns(roots)
     assert check(roots)["verdict"] == "VERIFIED_WIN"
 
 
@@ -2010,3 +2176,622 @@ def test_flips_use_every_lower_endpoint(area: int, radius: int, p: Fraction) -> 
     scores = [arm(100) for _ in range(4)] + [arm(4), arm(4), arm(area, radius)]
     result = verifier._compare([[arm(0), arm(0), score] for score in scores], 0, True)
     assert result["sign_flip_p"] == p and result["significant"] == (p <= Fraction(1, 40))
+
+
+@pytest.mark.slow
+def test_real_writers_other_model_in_c(
+    tmp_path: Path,
+    toy_problem: ProblemSpec,
+    toy_workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers: list[tuple[int, str]] = []
+
+    class Chat(fleet_test.NoteChat):
+        def complete(
+            self,
+            messages: Sequence[Any],
+            *,
+            tools: Sequence[Any] | None = None,
+            budget: BudgetMeter | None = None,
+        ) -> ChatCompletion:
+            answer = super().complete(messages, tools=tools, budget=budget)
+            # In the tail fixture only 6,7 (controls) and 8,9 (C) get budget.
+            model = "bigger-model" if self.value >= 8 else "scripted"
+            answer = replace(answer, model=model)
+            answers.append((self.value, answer.model))
+            return answer
+
+    monkeypatch.setattr(fleet_test, "NoteChat", Chat)
+    roots = _fleet(tmp_path, toy_problem, toy_workers, tail=True)
+    assert (
+        answers
+        == (
+            ([(6, "scripted")] * 2 + [(7, "scripted")] * 2) * 2
+            + [(8, "bigger-model")] * 2
+            + [(9, "bigger-model")] * 2
+        )
+        * 6
+    )
+    for folder in (root / arm for root in roots for arm in ARMS):
+        with closing(sqlite3.connect(folder / "telemetry.sqlite")) as db:
+            turns = [
+                json.loads(line)["payload"]
+                for (line,) in db.execute("SELECT event_json FROM events WHERE kind='llm.turn'")
+            ]
+            assert len(turns) == 4 and all("served_model" not in turn for turn in turns)
+    result = audit(roots, direction="maximize")
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["conditions"]["served_model"] == "not recorded"
+    assert all(
+        arm["model_issues"] == ["missing_served_model"]
+        for block in result["blocks"]
+        for arm in block
+    )
+
+
+@pytest.mark.parametrize("scope", ["turn", "arm", "block", "all_mixed", "declaration"])
+def test_mixed_served_models(tmp_path: Path, scope: str) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    for root in roots if scope == "all_mixed" else roots[-1:]:
+        for arm in ARMS if scope in ("block", "all_mixed") else ARMS[2:]:
+            ledger = root / arm / "ledger.jsonl"
+            rows = _events(ledger)
+            if scope == "declaration":
+                path = ledger.with_name("meta.json")
+                put(path, dict(get(path), served_model="Scripted"))
+            else:
+                for row in rows[: 1 if scope in ("turn", "all_mixed") else 2]:
+                    row["payload"].update(served_model="Scripted", provider_model="Scripted")
+                _save(ledger, rows)
+    result = check(roots)
+    assert "Scripted" not in json.dumps(result)
+    c = result["blocks"][-1][2]
+    assert c["block"] == 6 and c["arm"] == ARMS[2]
+    if scope == "all_mixed":
+        assert result["verdict"] == "INCONCLUSIVE" and not result["errors"] and not result["flags"]
+        assert c["model_issues"] == ["mixed_served_models"]
+        assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
+    else:
+        assert result["verdict"] == "REFUSED" and result["errors"] == ["unmatched_conditions"]
+        assert "served_model_mismatch" in c["model_issues"]
+        if scope in ("turn", "declaration"):
+            assert "mixed_served_models" in c["model_issues"]
+    assert check(roots, allow_unmatched=True)["verdict"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"served_model": None}, "partial_served_model"),
+        ({"served_model": "unknown"}, "ambiguous_model_provenance"),
+        ({"provider_model": "Scripted"}, "ambiguous_model_provenance"),
+        ({"provider_model_verified": False}, "ambiguous_model_provenance"),
+        (
+            {"rights_class": "closed_frontier_quarantined", "provider_model": "other"},
+            "ambiguous_model_provenance",
+        ),
+        ({"rights_class": "unverified_quarantined"}, "ambiguous_model_provenance"),
+        (
+            {"rights_class": "open_weight_oss", "provider_model": "other"},
+            "ambiguous_model_provenance",
+        ),
+        ({"served_models": "second,scripted"}, "ambiguous_model_provenance"),
+        ({"provider_models": "second,scripted"}, "ambiguous_model_provenance"),
+        ({"rollout_id": None}, "ambiguous_turn_assignment"),
+        ({"turn": 1}, "incomplete_turn_sequence"),
+        ({"turn_index": 3}, "incomplete_turn_sequence"),
+        ({}, "missing_leg_turns"),
+    ],
+)
+def test_turn_evidence(tmp_path: Path, change: Row, reason: str) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    ledger = roots[3] / ARMS[1] / "ledger.jsonl"
+    rows = _events(ledger)
+    if change:
+        rows[1]["payload"].update(change)
+    else:
+        del rows[1]
+    _save(ledger, rows)
+    result = check(roots)
+    arm = result["blocks"][3][1]
+    assert arm["block"] == 4 and arm["arm"] == ARMS[1] and reason in arm["model_issues"]
+    assert result["verdict"] == (
+        "REFUSED" if change.get("served_model") == "unknown" else "INCONCLUSIVE"
+    )
+    assert "Scripted" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("value", ["", "   ", 12, False, [], {}])
+def test_invalid_served_model(tmp_path: Path, value: object) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    ledger = roots[0] / ARMS[0] / "ledger.jsonl"
+    rows = _events(ledger)
+    rows[0]["payload"]["served_model"] = value
+    _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(
+        arm=ARMS[0], block=1, file="conditions", reason="invalid_served_model"
+    )
+
+
+@pytest.mark.parametrize("source", ["none", "requested", "provider", "meta", "status", "leg"])
+def test_no_turn_identity(tmp_path: Path, source: str) -> None:
+    roots = fixture(tmp_path, 6)
+    if source != "none":
+        _record_turns(roots)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        for row in rows:
+            p = row["payload"]
+            p.pop("served_model", None)
+            p.pop("provider_model", None)
+            if source == "requested":
+                p.update(
+                    model="x",
+                    model_name="x",
+                    contributor_id="x",
+                    router="x",
+                    config={"served_model": "x"},
+                )
+            if source == "provider":
+                p["provider_model"] = "x"
+            if source == "leg" and "kind" not in row:
+                p["served_model"] = "x"
+        _save(ledger, rows)
+        if source in ("meta", "status"):
+            path = folder / f"{source}.json"
+            put(path, dict(get(path), served_model="x"))
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert all(
+        "missing_served_model" in arm["model_issues"] for block in result["blocks"] for arm in block
+    )
+    assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("difference", ["served_model", "provider_model_verified", "kind", "ts_ms"])
+def test_turn_exports_disagree(tmp_path: Path, tied: bool, difference: str) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (8, 7, 5))
+    _record_turns(roots)
+    folder = roots[-1] / ARMS[2]
+    ledger = folder / "ledger.jsonl"
+    rows = _events(ledger)
+    if difference != "served_model":
+        rows.insert(
+            0,
+            dict(
+                kind="x.custom", ts_ms=rows[0]["ts_ms"], payload=dict(provider_model_verified=True)
+            ),
+        )
+        _save(ledger, rows)
+    run = get(folder / "meta.json")["run_id"]
+    with closing(sqlite3.connect(folder / "telemetry.sqlite")) as db:
+        db.execute("CREATE TABLE events(run_id,seq,kind,event_json)")
+        for i, row in enumerate(rows, 1):
+            db.execute(
+                "INSERT INTO events VALUES (?,?,?,?)",
+                (run, i, row.get("kind", "leg.completed"), json.dumps(row)),
+            )
+        db.commit()
+    assert check(roots)["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    if difference == "kind":
+        rows[0]["kind"] = "llm.error"
+    elif difference == "ts_ms":
+        rows[0]["ts_ms"] -= 1
+    elif difference == "provider_model_verified":
+        rows[0]["payload"]["provider_model_verified"] = False
+    else:
+        rows[1]["payload"]["served_model"] = "other"
+    _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(
+        arm=ARMS[2], block=6, file="ledger.jsonl", reason="conflicting_event_copies"
+    )
+
+
+def test_model_evidence_cli(tmp_path: Path) -> None:
+    args = [sys.executable, str(Path("scripts/verify_ab_report.py").resolve())]
+    help_text = subprocess.run(
+        [*args, "--help"], cwd="/", text=True, capture_output=True, check=True
+    ).stdout
+    assert all(term in help_text for term in ("served_model", "llm.turn", "FleetRunner", "Referee"))
+    assert "provider_model" in help_text and "equivalent" in help_text
+    # argparse wraps the description at any space.
+    flat = " ".join(help_text.split())
+    assert "Writer prerequisite" in flat and "does not yet write" in flat
+    assert "judge_calls, cost_usd and cost_source" in flat and "confirmed invoice" in flat
+    roots = fixture(tmp_path, 6)
+    out = tmp_path / "out"
+    run = subprocess.run(
+        [*args, *roots, "--direction", "minimize", "--out", out],
+        cwd="/",
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    result = json.loads(run.stdout)
+    assert result == get(out / "audit.json") and result["verdict"] == "INCONCLUSIVE"
+    assert "missing_served_model" in (out / "audit.md").read_text()
+
+
+@pytest.mark.parametrize("model", ["unknown", "bad name", "x" * 257, "sk" + "-example"])
+def test_unusable_identity_everywhere(tmp_path: Path, model: str) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        for turn in rows[:2]:
+            turn["payload"].update(served_model=model, provider_model=model)
+        _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["blocks"][0][0]["model_issues"] == ["ambiguous_model_provenance"]
+
+
+def test_second_turn_missing_identity(tmp_path: Path) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    ledger = roots[-1] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    first = rows[0]["payload"]
+    first["cost_usd"] = 0.05
+    second = dict(first, turn=1, provider_model="scripted")
+    rows.insert(1, dict(rows[0], payload=second))
+    _save(ledger, rows)
+    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    del second["served_model"]
+    _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["blocks"][-1][2]["model_issues"] == ["partial_served_model"]
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict", "issue"),
+    [
+        ("complete", "TIE", None),
+        ("no_turns", "INCONCLUSIVE", "missing_leg_turns"),
+        ("unnamed", "INCONCLUSIVE", "missing_served_model"),
+        ("partial", "INCONCLUSIVE", "partial_served_model"),
+        ("mixed", "INCONCLUSIVE", "mixed_served_models"),
+        ("different", "REFUSED", "served_model_mismatch"),
+    ],
+)
+def test_tie_requires_comparable_models(
+    tmp_path: Path, case: str, verdict: str, issue: str | None
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6))
+    if case != "no_turns":
+        _record_turns(roots)
+        for root in roots:
+            for arm in ARMS:
+                path = root / arm / "ledger.jsonl"
+                rows = _events(path)
+                if case == "unnamed":
+                    for turn in rows[:2]:
+                        del turn["payload"]["served_model"]
+                elif case == "partial" and root == roots[-1] and arm == ARMS[2]:
+                    del rows[0]["payload"]["served_model"]
+                elif case == "mixed":
+                    rows[0]["payload"].update(served_model="other", provider_model="other")
+                elif case == "different" and arm == ARMS[2]:
+                    for turn in rows[:2]:
+                        turn["payload"].update(served_model="other", provider_model="other")
+                _save(path, rows)
+    result = check(roots)
+    assert result["verdict"] == verdict
+    if issue:
+        assert issue in result["blocks"][-1][2]["model_issues"]
+    if verdict != "REFUSED":
+        assert all(t["ties"] == 6 for t in result["comparisons"].values())
+
+
+@pytest.mark.parametrize(
+    ("case", "issue"),
+    [
+        ("no_concurrency", "ambiguous_turn_assignment"),
+        ("parallel", "ambiguous_turn_assignment"),
+        ("late", "ambiguous_turn_assignment"),
+        ("pending", "missing_leg_turns"),
+        ("cheap", "missing_leg_turns"),
+        ("provider", "ambiguous_model_provenance"),
+        ("closed", "ambiguous_model_provenance"),
+    ],
+)
+def test_turn_assignment_and_provenance(tmp_path: Path, case: str, issue: str) -> None:
+    roots = fixture(tmp_path, 6)
+    _record_turns(roots)
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        first, second, a, b = rows
+        if case in ("no_concurrency", "parallel"):
+            for turn, leg in ((first, a), (second, b)):
+                del turn["payload"]["rollout_id"]
+                turn["ts_ms"] = leg["ts_ms"]
+            rows = [first, a, second, b]
+            if case == "parallel":
+                path = folder / "status.json"
+                put(path, dict(get(path), concurrency=2))
+        elif case == "late":
+            first["payload"]["cost_usd"] = 0.05
+            extra = dict(first["payload"])
+            del extra["turn"]
+            rows.append(dict(first, ts_ms=b["ts_ms"], payload=extra))
+        elif case in ("pending", "cheap"):
+            # The second turn cannot cover a cheap first leg, even if already pending.
+            rows = [second, a, b] if case == "pending" else [a, dict(second, ts_ms=a["ts_ms"]), b]
+        elif case == "provider":
+            a["payload"]["provider_model"] = "other"
+        elif case == "closed":
+            for turn in (first, second):
+                turn["payload"].update(
+                    served_model="claude-opus-5-6",
+                    provider_model="claude-opus-5-6",
+                    rights_class="open_weight_oss",
+                )
+        _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert issue in result["blocks"][0][0]["model_issues"]
+    assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
+
+
+_CLOSED = "closed_frontier_quarantined"
+_OPEN = "open_weight_oss"
+_CLOSED_NAME = "claude-opus-5-6"
+_OPEN_NAME = "qwen/qwen3-coder"
+
+
+_IDENTITY_CASES: list[tuple[str, str, str | None, Row]] = [
+    *[
+        (
+            f"placeholder {placeholder} vs {valid}",
+            valid,
+            None,
+            {"served_model": placeholder, "provider_model": placeholder},
+        )
+        for placeholder, valid in (
+            ("NuLL", "null-model"),
+            ("NONE", "nonesuch-7b"),
+            ("n/A", "local/none-7b"),
+            ("TiEr:work", "tiered-7b"),
+            ("openai:tier:swarm", "openai:tiered-7b"),
+            ("OpenAI:TiEr:swarm", "openai:frontier:swarm"),
+            ("openai/tier:swarm", "openai/my-tier:free"),
+            ("router/openai:tier:swarm", "router/openai:gpt-tier"),
+        )
+    ],
+    ("only served_model", _OPEN_NAME, None, {"provider_model": None}),
+    ("only provider_model", _OPEN_NAME, None, {"served_model": None}),
+    (
+        "closed label without names",
+        _CLOSED_NAME,
+        _CLOSED,
+        {"served_model": None, "provider_model": None},
+    ),
+    ("different names", _OPEN_NAME, None, {"provider_model": "other"}),
+    ("names differing only in case", _OPEN_NAME, None, {"provider_model": _OPEN_NAME.upper()}),
+    (
+        "open model whose provider adds :free",
+        _OPEN_NAME,
+        _OPEN,
+        {"provider_model": _OPEN_NAME + ":free"},
+    ),
+    ("unknown in served_model", _OPEN_NAME, None, {"served_model": "Unknown"}),
+    ("unknown in provider_model", _OPEN_NAME, None, {"provider_model": "UNKNOWN"}),
+    (
+        "unknown in both",
+        _OPEN_NAME,
+        None,
+        {"served_model": "unknown", "provider_model": "unknown"},
+    ),
+    (
+        "failed verification with a closed label",
+        _CLOSED_NAME,
+        _CLOSED,
+        {"provider_model_verified": False},
+    ),
+    (
+        "failed verification with an open label",
+        _OPEN_NAME,
+        _OPEN,
+        {"provider_model_verified": False},
+    ),
+    ("failed verification with no label", _OPEN_NAME, None, {"provider_model_verified": False}),
+    ("turn without names - closed label on leg", _CLOSED_NAME, _CLOSED, {}),
+    ("turn without names - no label on leg", _OPEN_NAME, None, {}),
+    ("unverified_quarantined", _OPEN_NAME, None, {"rights_class": "unverified_quarantined"}),
+    ("closed name labelled open", _CLOSED_NAME, _CLOSED, {"rights_class": _OPEN}),
+    (
+        "requested name present but observed names missing",
+        _OPEN_NAME,
+        None,
+        {"served_model": None, "provider_model": None},
+    ),
+    (
+        "one turn of several without evidence although the leg summary names the model",
+        _OPEN_NAME,
+        None,
+        {},
+    ),
+    ("bare closed label on leg cannot hide missing turn", _CLOSED_NAME, _CLOSED, {}),
+]
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize(
+    ("case", "model", "rights", "change"),
+    _IDENTITY_CASES,
+    ids=[case[0] for case in _IDENTITY_CASES],
+)
+def test_identity_contract(
+    tmp_path: Path, tied: bool, case: str, model: str, rights: str | None, change: Row
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (8, 7, 5))
+    _record_turns(roots)
+    # L75 emits only the two names. Its leg summaries may still contain rights.
+    identity: Row = dict(served_model=model, provider_model=model)
+    if rights is not None:
+        identity["rights_class"] = rights
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        for turn in rows[:2]:
+            p = turn["payload"]
+            p.update(identity)
+            if "provider_model_verified" in change:
+                p["provider_model_verified"] = True
+            if case.startswith("requested"):
+                p.update(model=model, model_name=model, contributor_id=model)
+            if not change:
+                p.pop("rights_class", None)
+        if not change:
+            if case.startswith("bare closed"):
+                rows[2]["payload"]["rights_class"] = _CLOSED
+            else:
+                rows[2]["payload"].update(identity)
+            rows[0]["payload"]["cost_usd"] = 0.05
+            rows.insert(1, dict(rows[0], payload=dict(rows[0]["payload"], turn=1)))
+        _save(ledger, rows)
+    positive = check(roots)
+    assert positive["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    for folder in (root / arm for root in roots for arm in ARMS):
+        ledger = folder / "ledger.jsonl"
+        rows = _events(ledger)
+        if change:
+            for turn in rows[:2]:
+                for key, value in change.items():
+                    if value is None:
+                        del turn["payload"][key]
+                    else:
+                        turn["payload"][key] = value
+        else:
+            for key in ("served_model", "provider_model"):
+                del rows[1]["payload"][key]
+        _save(ledger, rows)
+    negative = check(roots)
+    assert negative["verdict"] == "INCONCLUSIVE"
+    assert negative["comparisons"] == positive["comparisons"]
+    assert all(arm["model_issues"] for block in negative["blocks"] for arm in block)
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        ("llm.error", {"provider_model_verified": False}),
+        pytest.param(
+            "llm.error", {"provider_model_verified": None}, id="llm.error-null-verification"
+        ),
+        pytest.param(
+            "llm.error",
+            {"provider_model": "scripted", "provider_model_verified": False},
+            id="llm.error-matching-provider-failed-verification",
+        ),
+        ("vm.lifecycle", {"provider_model": "other"}),
+        ("oracle.started", {"rights_class": "unverified_quarantined"}),
+        ("witness.screen", {"served_models": "scripted,other"}),
+        ("vm.lifecycle", {"provider_models": "scripted,other"}),
+        ("llm.turn", {"provider_model": None}),
+        ("llm.turn", {"provider_model_verified": None}),
+        ("llm.turn", {"provider_model_verified": 1}),
+        ("llm.turn", {"provider_model_verified": "true"}),
+        ("llm.turn", {"rights_class": "public_domain"}),
+        ("status.json", {"provider_model_verified": False}),
+        ("status.summary", {"provider_model_verified": False}),
+        ("meta.json", {"provider_model_verified": False}),
+    ],
+)
+def test_single_run_identity_conflict(tmp_path: Path, tied: bool, source: str, change: Row) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (8, 7, 5))
+    _record_turns(roots)
+    folder = roots[-1] / ARMS[2]
+    ledger = folder / "ledger.jsonl"
+    rows = _events(ledger)
+    if source not in ("status.json", "status.summary", "meta.json", "llm.turn"):
+        # A rights label alone in another event is neutral.
+        rows.insert(
+            0, dict(kind=source, ts_ms=rows[0]["ts_ms"], payload=dict(rights_class=_CLOSED))
+        )
+        _save(ledger, rows)
+    positive = check(roots)
+    assert positive["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    missing = source == "llm.turn" and "provider_model" in change
+    if source == "status.summary":
+        path = folder / "status.json"
+        status = get(path)
+        status["summary"].update(change)
+        put(path, status)
+    elif source in ("status.json", "meta.json"):
+        path = folder / source
+        put(path, {**get(path), **change})
+    else:
+        if missing:
+            del rows[0]["payload"]["provider_model"]
+        elif source == "llm.turn":
+            rows[0]["payload"].update(change)
+        else:
+            rows[0]["payload"] = change
+        _save(ledger, rows)
+    result = check(roots)
+    assert result["verdict"] == "INCONCLUSIVE" and result["comparisons"] == positive["comparisons"]
+    assert result["blocks"][-1][2]["model_issues"] == [
+        "missing_provider_model" if missing else "ambiguous_model_provenance"
+    ]
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize("all_blocks", [False, True], ids=["one", "all"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("provider_model", "scripted"),
+        ("provider_model_verified", True),
+        ("rights_class", _CLOSED),
+        ("served_models", "scripted"),
+        ("provider_models", "scripted"),
+    ],
+)
+def test_identity_only_event_cannot_hide_copy(
+    tmp_path: Path, tied: bool, all_blocks: bool, field: str, value: object
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 5))
+    _record_turns(roots)
+    for root in roots if all_blocks else roots[-1:]:
+        rows = _events(root / ARMS[0] / "ledger.jsonl")
+        extra = dict(kind="x.custom", ts_ms=rows[0]["ts_ms"], payload={field: value})
+        _save(root / ARMS[1] / "ledger.jsonl", [extra, *rows])
+    result = check(roots)
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == dict(
+        block=1 if all_blocks else 6, arm=ARMS[1], file="ledger.jsonl"
+    )
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
+@pytest.mark.parametrize(
+    ("kind", "signal"),
+    [("llm.error", {"outcome": "error"}), ("tool.exec", {"queue_wait_ms": 1500})],
+)
+def test_identity_only_event_does_not_supply_signals(
+    tmp_path: Path, tied: bool, kind: str, signal: Row
+) -> None:
+    roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 5))
+    _record_turns(roots)
+    original = check(roots)
+    assert original["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    ledger = roots[0] / ARMS[2] / "ledger.jsonl"
+    rows = _events(ledger)
+    extra = dict(kind=kind, ts_ms=rows[0]["ts_ms"], payload=dict(signal, rights_class=_CLOSED))
+    _save(ledger, [extra, *rows])
+    assert check(roots) == original

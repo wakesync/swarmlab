@@ -26,9 +26,68 @@ Evidence contract for a win:
   allow 1e-7 USD float error; curve costs may round to four decimals (0.00005)
   only with independent exact per-leg spend in status. Area ends at the cap.
   Model turn costs may not exceed booked leg spend, in total or per leg when
-  IDs allow (legs can cost more: referee calls have no turn event). Every leg
-  needs metered spend, except trailing no_patch legs that made no call while
-  turns are attributed to all earlier legs. These cannot shift a promotion.
+  rollout IDs or declared serial order attribute them.
+  FleetRunner books each leg as its completed model turns plus referee spend.
+  A win or TIE therefore needs recorded turn costs and referee charges to
+  explain every leg within 1e-7 USD. Every referee event must state how many
+  judge calls it made and what they cost. Its rollout_id is its leg_id, and its
+  turn N follows llm.turn N-1 of that leg, before the leg completes.
+  judge_calls is the integer 0 or 1. One call has a positive cost_usd with
+  cost_source provider or pricing, or a zero cost with free or not_billed. No
+  call has a zero cost with no_call. gate2_stop and gate2_continue need one call,
+  gate1_stop none; gate2_fallback and referee.error allow either. Other gates
+  emit no event. Any other event withholds both verdicts and explains no spend,
+  even if the leg balances. cost_source unknown always withholds both verdicts:
+  one call without a cost_usd, or neither judge_calls nor cost_usd when a custom
+  hook cannot state one call count. A judge call that succeeds after an
+  unresolved timed-out attempt is one call of unknown cost.
+  Compatibility: a referee event without cost_source has an unknown cost,
+  whatever its gate, judge_calls or cost_usd, even if the leg balances and the
+  referee looks free. Older recordings with referee events therefore keep their
+  descriptive statistics but cannot certify. Recordings without referee events
+  are unaffected by this rule. A pricing cost is derived from tokens and is not a
+  confirmed invoice. Raw and metric.sample copies of one event, keyed by run,
+  rollout and turn, are each validated and count once. Copies that differ are
+  refused. judge_calls and turn must be JSON integers in both telemetry.sqlite
+  and ledger.jsonl: a decimal such as 1.0 in either file withholds both verdicts
+  as if both files held it. A metric.sample whose name starts with
+  referee_verdict, or is referee_error, is a referee event even if its
+  payload.event is missing or unrelated. If the event label or metric name is
+  missing or they disagree, or the name disagrees with the action, the event
+  withholds both verdicts and explains no spend. Every leg needs metered spend, except
+  trailing no_patch legs that made no call while rollout IDs attribute turns
+  to all earlier legs. These cannot shift a promotion.
+* A win or TIE needs both served_model and provider_model from the sanitized
+  completion on every llm.turn, including escalation. Both must exactly name
+  the same model across the study, without alias or suffix normalization.
+  A routing alias such as tier:x or openai:tier:x names no model, even if both
+  fields match.
+  Attribute by rollout_id to leg_id, or by event order for
+  explicitly serial compact streams without rollout IDs. Require coverage of
+  every paid leg. Turn numbers, if present, start at 0 for each leg.
+  A turn or referee payload naming a run_id other than its enclosing run is refused.
+  So is a payload.event that contradicts a counted event kind. A leg_id on a turn or
+  referee event must name the leg that order or rollout_id assigns it to.
+  Failed verification or conflicting provenance in any event, status,
+  summary or meta withholds either verdict. The rights label
+  closed_frontier_quarantined alone neither proves nor
+  contradicts identity. This rights label stays unchanged; checking identity
+  gives no permission for training, export or reuse.
+  Every llm.turn needs cost_source provider or pricing. When billing is
+  ambiguous, for example after a timeout, BudgetMeter books the whole
+  reservation as spent. That amount balances the leg but is not a known cost.
+  A turn labelled held, or any charge with an absent or unknown source, withholds
+  both verdicts.
+  Writer trust limit: a writer that derives a cost from BudgetMeter.spent_usd
+  and labels a held reservation provider or pricing cannot be detected here,
+  because the leg books the same amount. Writers must take the cost and source
+  from the completion usage, or write unknown without a cost.
+  Trust completeness: calls that were neither emitted nor booked on a leg
+  cannot be checked, nor can the model behind a referee charge that names none.
+  Writer prerequisite: FleetRunner does not yet write either name on llm.turn,
+  or judge_calls, cost_usd and cost_source on referee events. Until it does, its
+  recordings cannot certify a win or TIE. Earlier recordings never can.
+  Requested names and run or leg declarations never supply turn evidence.
 * Trusted, not authenticated: arm assignment, block independence, completeness,
   clock, IDs and accurate recording of event order; caller direction and
   single-source matching declarations
@@ -62,7 +121,9 @@ to <= 0, so lowering differences conservatively includes borderline subsets.
 One-sided paired sign flips on the sum,
 Bonferroni 1/40 each against A and B. Require better mean final verified scores
 too. Exact tied-rank Mann-Whitney tails are descriptive only (ignore pairing).
-At least six blocks even for TIE (overlapping areas and equal final scores).
+At least six blocks even for TIE (overlapping areas and equal final scores
+in every block with comparable model evidence). A TIE does not show that the
+arms are equivalent.
 Other clean results are inconclusive. Target defaults to baseline, inclusive.
 """
 
@@ -87,6 +148,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Never, cast
 
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.open_weight import is_closed_model
 from swarmlab.rsi.controlled_ab import MAX_BYTES, Row, canonical, sign_test
 
 ARMS = ("arm_a_strong_solo", "arm_b_uncoordinated_parallel", "arm_c_coordinated_swarm")
@@ -110,14 +172,52 @@ EXTRA = (
     "direction",
     "served_model",
 )
+MODEL_CROSS_CHECKS = (
+    "provider_model",
+    "provider_model_verified",
+    "rights_class",
+    "served_models",
+    "provider_models",
+)
+REFEREE = ("referee.verdict", "referee.error")
+# Judge calls that each emitted gate allows. Other gates emit no event.
+GATE_CALLS = {
+    "gate1_stop": (0,),
+    "gate2_stop": (1,),
+    "gate2_continue": (1,),
+    "gate2_fallback": (0, 1),
+}
+# Kinds this audit counts. The event store keeps each of these names, except
+# referee events, which it writes as metric.sample with the name in payload.event.
+COUNTED_KINDS = (
+    "leg.completed",
+    "llm.turn",
+    "oracle.verdict",
+    "frontier.update",
+    "run.lifecycle",
+    "board.post",
+    "board.read",
+    *REFEREE,
+)
 NOTE = (
     "VERIFIED_WIN means unsigned records agree and both paired tests passed. "
     "No Witness signatures checked. Router deltas include other traffic; cost uses leg spend. "
     "Each delta is positive for improvement. C vs control divides the gain by C router dollars. "
     "Model identifiers are SHA-256 fingerprints, not names. Free-text verdict_detail is unchecked. "
+    "A win or TIE requires both served_model and provider_model to name one identical model on every llm.turn (including escalation) and turns for every paid leg. "
+    "Failed verification or conflicting provenance can withhold either verdict. "
+    "The closed_frontier_quarantined rights label remains unchanged; identity checks give no permission for training, export or reuse. "
+    "Recorded turn costs and priced referee events must explain each leg's booked spend within 1e-7 USD; unexplained_spend_usd reports the rest and withholds either verdict. "
+    "A referee event without cost_source, as in older recordings, has an unknown cost and withholds either verdict even if totals balance; descriptive statistics remain. "
+    "Each referee event must record judge_calls, cost_usd and cost_source consistent with its gate, before its leg completed; otherwise it withholds either verdict. Matching copies count once and differing copies are refused. A pricing cost is derived from tokens, not a confirmed invoice. "
+    "Every llm.turn needs cost_source provider or pricing; held, unknown or absent sources withhold either verdict. Writer trust limit: a held timeout reservation mislabelled provider or pricing cannot be detected, because the leg books the same amount. "
+    "Calls neither emitted nor booked on a leg are not checked. "
+    "Writer prerequisite: FleetRunner does not yet write either model name on llm.turn, or judge_calls, cost_usd and cost_source on referee events, so its recordings cannot certify a win or TIE until it does. "
+    "TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
     "Fleet totals allow 1e-7 USD rounding error."
 )
 RULE = (
+    "VERIFIED_WIN and TIE both require clear, identical model evidence as described in scope. "
     "C needs a better mean verified best and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
     "Block independence is assumed, not verified. Paired differences must be symmetric about zero under the null. "
     "A win does not establish a better population mean under skew. "
@@ -320,6 +420,7 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
     context["file"] = "ledger.jsonl"
     ledger = _read(fd, "ledger.jsonl")
     streams: list[list[Row]] = []
+    copies: dict[tuple[str, int], Row] = {}
     for kind_name, source in (
         ("telemetry.sqlite", _sqlite(db, run) if db is not None else None),
         ("ledger.jsonl", _jsonl(ledger) if ledger is not None else None),
@@ -337,11 +438,32 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 flags.add("clock_step_back")
             last = ts
             p = _row(e["payload"])
+            if not _consistent_label(kind, p):
+                context["reason"] = "conflicting_event_kind"
+                raise ValueError("payload names another event kind")
             if kind == "leg.completed":
                 if "metric" not in p:
                     context["field"] = "metric"
                     raise ValueError("missing leg metric")
-                _require(p.get("run_id", run) == run and p.get("event", kind) == kind)
+                _require(p.get("run_id", run) == run)
+            referee = _referee_kind(kind, p)
+            if (kind == "llm.turn" or referee is not None) and p.get("run_id", run) != run:
+                context["reason"] = "conflicting_turn_run_id"
+                raise ValueError("turn from another run")
+            if referee is not None:
+                # Raw and stored copies share one shape. Keep every copy for validation.
+                event = _referee_event(referee, p)
+                key = (p.get("rollout_id"), p.get("turn"))
+                if (
+                    type(key[0]) is str
+                    and type(key[1]) is int
+                    and not _same(copies.setdefault(cast(tuple[str, int], key), event), event)
+                ):
+                    context["reason"] = "conflicting_referee_copies"
+                    raise ValueError("referee copies differ")
+                bad_label = _mislabelled(kind, referee, p)
+                rows.append(dict(event, ts_ms=ts, identity_only=True, bad_label=bad_label))
+                continue
             if kind in (
                 "leg.completed",
                 "frontier.update",
@@ -354,6 +476,11 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 "llm.turn",
             ) or set(p).intersection(REQUIRED + EXTRA):
                 rows.append(dict(kind=kind, ts_ms=ts, payload=p))
+            elif set(p).intersection(MODEL_CROSS_CHECKS):
+                identity = {k: p[k] for k in MODEL_CROSS_CHECKS if k in p}
+                # Compare provenance across exports without introducing new
+                # error or queue signals, or distinguishing otherwise copied runs.
+                rows.append(dict(kind=kind, ts_ms=ts, payload=identity, identity_only=True))
         streams.append(rows)
     if len(streams) == 2:
         expected = (
@@ -361,8 +488,24 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
             if any(e["kind"] != "leg.completed" for e in streams[1])
             else [e for e in streams[0] if e["kind"] == "leg.completed"]
         )
-        _require(_same(expected, streams[1]))
+        if not _same(expected, streams[1]):
+            context["reason"] = "conflicting_event_copies"
+            raise ValueError("conflicting exports")
+        _keep_invalid_integers(expected, streams[1])
     return streams[0] if streams else []
+
+
+def _keep_invalid_integers(kept: list[Row], dropped: list[Row]) -> None:
+    """Carry non-integer referee counts from an equal export into the one that is kept.
+
+    _same compares numbers by value, so 1 and 1.0 match. Later checks then see the
+    invalid type whichever file held it, and still count the event once.
+    """
+    for event, copy in zip(kept, dropped, strict=True):
+        if _is_referee(event["kind"], event["payload"]):
+            for field in ("judge_calls", "turn"):
+                if field in copy["payload"] and type(copy["payload"][field]) is not int:
+                    event["payload"][field] = copy["payload"][field]
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -379,7 +522,197 @@ def _same(a: Any, b: Any) -> bool:
     return a == b
 
 
-def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
+def _ambiguous_model(p: Row, models: set[str]) -> bool:
+    """Mirror the router's bounded identifiers and quarantine, never resolve aliases."""
+    served = p.get("served_model")
+    provider = p.get("provider_model")
+    if served is not None and (
+        not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}", served)
+        or served.lower() in ("unknown", "null", "none", "n/a")
+        or served.lower().startswith("sk-")
+        # A routing alias, with or without provider prefixes, can serve any model.
+        or re.search(r"(?:^|[:/@+])tier:", served.lower())
+    ):
+        return True
+    if "provider_model" in p and (
+        not isinstance(provider, str)
+        or provider not in models
+        or (served is not None and provider != served)
+    ):
+        return True
+    if (
+        "rights_class" in p
+        and p["rights_class"] != "closed_frontier_quarantined"
+        and (
+            p["rights_class"] != "open_weight_oss"
+            or not served
+            or provider != served
+            or is_closed_model(served)
+        )
+    ):
+        return True
+    # Fleet leg aggregates can list several models even when only the last
+    # identity was copied into the singular fields.
+    return (
+        p.get("provider_model_verified", True) is not True
+        or p.get("served_models", served) != served
+        or p.get("provider_models", provider) != provider
+    )
+
+
+def _referee_kind(kind: str, p: Row) -> str | None:
+    """Name the referee event in a raw record or in the metric sample stored for it.
+
+    Like the trace harvester, accept the metric name when payload.event is missing
+    or names something else.
+    """
+    if kind != "metric.sample":
+        return kind if kind in REFEREE else None
+    if p.get("event") in REFEREE:
+        return _text(p["event"])
+    name = p.get("name")
+    if type(name) is not str:
+        return None
+    if name.startswith("referee_verdict"):
+        return "referee.verdict"
+    return "referee.error" if name == "referee_error" else None
+
+
+def _is_referee(kind: str, p: Row) -> bool:
+    return _referee_kind(kind, p) is not None
+
+
+def _mislabelled(kind: str, referee: str, p: Row) -> bool:
+    """Report a referee record whose event or metric name is not what the store writes."""
+    if p.get("event", kind) != referee:
+        return True
+    if kind != "metric.sample" and "name" not in p:
+        return False
+    names = ("referee_error",)
+    if referee == "referee.verdict":
+        names = ("referee_verdict", f"referee_verdict:{p.get('action')}")
+    return p.get("name") not in names
+
+
+def _consistent_label(kind: str, p: Row) -> bool:
+    """Refuse a counted event whose kind and payload.event name different things."""
+    label = p.get("event", kind)
+    return (
+        label == kind
+        or (kind == "metric.sample" and label in REFEREE)
+        or (kind not in COUNTED_KINDS and label not in COUNTED_KINDS)
+    )
+
+
+def _referee_event(referee: str, p: Row) -> Row:
+    """Undo the fields that the event store adds, so that copies can be compared."""
+    added = {"event", "run_id", "value"}
+    if _same(p.get("step"), p.get("turn")):
+        added.add("step")
+    if str(p.get("name")).startswith("referee_"):
+        added.add("name")
+    return dict(
+        kind=referee,
+        payload={k: v for k, v in p.items() if k not in added},
+    )
+
+
+def _referee_charge(kind: str, p: Row) -> tuple[Fraction, str | None]:
+    """Return what a referee event booked and why it cannot support a verdict, if so."""
+    invalid = Fraction(), "invalid_referee_evidence"
+    cost, calls = p.get("cost_usd"), p.get("judge_calls")
+    if cost is not None:
+        _require(_number(cost) >= 0)
+    source = p.get("cost_source")
+    if "cost_source" not in p:
+        # Recordings made before this field cannot show that a referee was free.
+        return Fraction(), "unpriced_referee_spend"
+    if source == "unknown" and cost is None and calls is None:
+        # A custom hook may use its own gate and make several calls, or not know how many.
+        return Fraction(), "unpriced_referee_spend"
+    if kind == "referee.error":
+        allowed = (0, 1) if "gate" not in p else ()
+    else:
+        gate, action, stop = p.get("gate"), p.get("action"), p.get("stop")
+        allowed = GATE_CALLS.get(gate, ()) if type(gate) is str else ()
+        stops = gate in ("gate1_stop", "gate2_stop")
+        actions = ("stop_plateau", "stop_regressed") if stops else ("continue",)
+        if stop is not stops or action not in actions:
+            return invalid
+    if not allowed or "step" in p:
+        return invalid
+    if type(calls) is not int or calls not in allowed:
+        return invalid
+    if cost is None:
+        # For example an HTTP error, a success after a timed-out attempt, or a
+        # positive cost reported on a free route.
+        return (Fraction(), "unpriced_referee_spend") if calls and source == "unknown" else invalid
+    if not calls:
+        sources = ("no_call",) if not cost else ()
+    else:
+        sources = ("provider", "pricing") if cost else ("free", "not_billed")
+    return (_number(cost), None) if source in sources else invalid
+
+
+def _serial_turns(events: list[Row], status: Row) -> bool:
+    """Only a declared serial stream without rollout IDs can attribute turns by order."""
+    return _same(status.get("concurrency"), 1) and all(
+        "rollout_id" not in e["payload"]
+        for e in events
+        if e["kind"] == "llm.turn" or _is_referee(e["kind"], e["payload"])
+    )
+
+
+def _leg_keys(events: list[Row], serial: bool) -> Iterator[tuple[Row, Any]]:
+    """Pair each turn, referee event and completed leg with a key shared within a leg.
+
+    Serial calls belong to the next completion, so the key is that leg's position.
+    """
+    position = 0
+    for event in events:
+        if event["kind"] == "llm.turn" or _is_referee(event["kind"], event["payload"]):
+            yield event, position if serial else event["payload"].get("rollout_id")
+        elif event["kind"] == "leg.completed":
+            yield event, position if serial else event["payload"].get("leg_id")
+            position += 1
+
+
+def _model_issues(
+    events: list[Row], serial: bool, sources: list[Row], models: set[str]
+) -> list[str]:
+    """Cross-check declarations, but count only actual turn payloads as evidence."""
+    issues: set[str] = set()
+    if any(_ambiguous_model(p, models) for p in sources):
+        issues.add("ambiguous_model_provenance")
+    if len(models) > 1:
+        issues.add("mixed_served_models")
+
+    turns = [e["payload"] for e in events if e["kind"] == "llm.turn"]
+    recorded = sum(p.get("served_model") is not None for p in turns)
+    if not recorded:
+        issues.add("missing_served_model")
+    elif recorded < len(turns):
+        issues.add("partial_served_model")
+    # A provider declaration elsewhere cannot complete a one-sided turn.
+    if any(p.get("served_model") is not None and p.get("provider_model") is None for p in turns):
+        issues.add("missing_provider_model")
+    pending: Counter[Any] = Counter()
+    for event, key in _leg_keys(events, serial):
+        p = event["payload"]
+        if event["kind"] == "llm.turn":
+            if key is None:
+                issues.add("ambiguous_turn_assignment")
+            if any(k in p and not _same(p[k], pending[key]) for k in ("turn", "turn_index")):
+                issues.add("incomplete_turn_sequence")
+            pending[key] += 1
+        elif event["kind"] == "leg.completed" and not pending.pop(key, 0) and p["spent_usd"] > 0:
+            issues.add("missing_leg_turns")
+    if pending:
+        issues.add("ambiguous_turn_assignment")
+    return sorted(issues)
+
+
+def _conditions(status: Row, meta: Row, events: list[Row], context: Row | None = None) -> Row:
     fields: Row = {}
     # FleetRunner omits the default floor on direct runs without a board.
     if "problem_digest" in status and "evidence_floor" not in status:
@@ -405,7 +738,12 @@ def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
             if v is None:
                 continue
             if k == "served_model":
-                models.add(hashlib.sha256(_text(v).encode()).hexdigest())
+                try:
+                    models.add(_text(v))
+                except ValueError:
+                    if context is not None:
+                        context["reason"] = "invalid_served_model"
+                    raise
                 continue
             if k in (
                 "episodes_target",
@@ -429,8 +767,10 @@ def _conditions(status: Row, meta: Row, events: list[Row]) -> Row:
             if k == "problem_digest":
                 _require(re.fullmatch("[a-f0-9]{64}", _text(v)))
             _require(_same(fields.setdefault(k, v), v))
+    serial = fields["serial_turns"] = _serial_turns(events, status)
+    fields["model_issues"] = _model_issues(events, serial, sources, models)
     if models:
-        fields["served_model"] = sorted(models)
+        fields["served_model"] = sorted(hashlib.sha256(m.encode()).hexdigest() for m in models)
     return fields
 
 
@@ -514,31 +854,89 @@ def _score(leg: Row, oracle: Row | None, flags: set[str]) -> tuple[str, Fraction
     return reason, None
 
 
-def _reconcile_turns(events: list[Row], legs: list[Row], flags: set[str]) -> int:
-    """Check turn costs against booked legs. Return the number of trailing zero-call legs."""
-    costs: dict[str | None, Fraction] = {}
-    for event in events:
+def _reconcile_turns(
+    events: list[Row], legs: list[Row], serial: bool, flags: set[str], issues: set[str]
+) -> tuple[int, Fraction]:
+    """Check recorded charges against booked legs.
+
+    Return the number of trailing zero-call legs and the spend no charge explains.
+    """
+    costs: dict[Any, Fraction] = {}
+    referees: dict[Any, Fraction] = {}
+    booked: dict[Any, Fraction] = {}
+    last_turn: dict[Any, Any] = {}
+    counted: set[tuple[Any, int]] = set()
+    refereed: set[Any] = set()
+    hints: list[tuple[Any, Any]] = []
+    leg_ids: dict[Any, Any] = {}
+    for event, key in _leg_keys(events, serial):
+        p = event["payload"]
+        if not serial and key is not None:
+            _text(key)
+        if event["kind"] == "leg.completed":
+            booked[key] = _number(p["spent_usd"])
+            leg_ids[key] = p.get("leg_id")
+            continue
+        if "leg_id" in p:
+            hints.append((key, p["leg_id"]))
         if event["kind"] == "llm.turn":
-            p = event["payload"]
-            rollout = p.get("rollout_id")
-            key = None if rollout is None else _text(rollout)
+            last_turn[key] = p.get("turn")
+            if p.get("cost_source") not in ("provider", "pricing"):
+                # A held cost is the reservation ceiling, not what the call cost.
+                issues.add("unsettled_turn_cost")
             # Unpriced turns are already flagged as unmetered.
             costs[key] = costs.get(key, Fraction()) + _number(p.get("cost_usd") or 0)
+            continue
+        # Every copy is validated. Equal copies then count once.
+        refereed.add(key)
+        charge, issue = _referee_charge(event["kind"], p)
+        if event["bad_label"]:
+            charge, issue = Fraction(), "invalid_referee_evidence"
+        if issue is not None:
+            issues.add(issue)
+        turn = p.get("turn")
+        if (
+            "rollout_id" not in p
+            or key in booked
+            or type(turn) is not int
+            or not _same(last_turn.get(key), turn - 1)
+        ):
+            # Order alone cannot place a referee call, and a completed leg cannot pay for one.
+            issues.add("ambiguous_referee_assignment")
+        elif issue is None and (key, turn) not in counted:
+            counted.add((key, turn))
+            referees[key] = referees.get(key, Fraction()) + charge
+    if not refereed <= booked.keys():
+        issues.add("ambiguous_referee_assignment")
+    if any(key not in leg_ids or not _same(hint, leg_ids[key]) for key, hint in hints):
+        issues.add("conflicting_leg_id")
     total = sum((_number(leg["spent_usd"]) for leg in legs), Fraction())
-    over = sum(costs.values(), Fraction()) > total + COST_EPS
-    booked: dict[str, Fraction] = {}
-    if all("leg_id" in leg for leg in legs):
-        booked = {_text(leg["leg_id"]): _number(leg["spent_usd"]) for leg in legs}
+    charged = {
+        key: costs.get(key, Fraction()) + referees.get(key, Fraction())
+        for key in costs.keys() | referees.keys()
+    }
+    over = sum(charged.values(), Fraction()) > total + COST_EPS
+    if None in booked:
+        # Without every leg ID, only the total can be checked.
+        booked = {}
+        gaps = {None: total - sum(charged.values(), Fraction())}
+    else:
         over |= any(
             cost > booked.get(key, Fraction()) + COST_EPS
-            for key, cost in costs.items()
+            for key, cost in charged.items()
             if key is not None
         )
+        gaps = {key: cost - charged.get(key, Fraction()) for key, cost in booked.items()}
     if over:
         flags.add("turn_spend_mismatch")
+    gaps = {key: gap for key, gap in gaps.items() if gap > COST_EPS}
+    unexplained = sum(gaps.values(), Fraction())
+    if gaps:
+        issues.add("unexplained_leg_spend")
     # Absent turns prove nothing unless every recorded turn names a known leg.
-    if not costs or not costs.keys() <= booked.keys():
-        return 0
+    # Serial order shows where a turn went, not that a leg without one made no call.
+    if serial or not costs or not costs.keys() <= booked.keys():
+        return 0, unexplained
     tail = 0
     for leg in reversed(legs):
         if (
@@ -549,7 +947,9 @@ def _reconcile_turns(events: list[Row], legs: list[Row], flags: set[str]) -> int
         ):
             break
         tail += 1
-    return tail if all(leg["leg_id"] in costs for leg in legs[: len(legs) - tail]) else 0
+    if not all(leg["leg_id"] in costs for leg in legs[: len(legs) - tail]):
+        tail = 0
+    return tail, unexplained
 
 
 def _compute(
@@ -596,7 +996,11 @@ def _compute(
                     config.setdefault("baseline_metric", p["best_metric"])
                     == _number(p["best_metric"])
                 )
-    called = len(legs) - _reconcile_turns(events, [e["payload"] for e in legs], flags)
+    issues = set(config["model_issues"])
+    tail, unexplained = _reconcile_turns(
+        events, [e["payload"] for e in legs], config["serial_turns"], flags, issues
+    )
+    called = len(legs) - tail
     baseline = config.get("baseline_metric")
     cap = config.get("max_budget_usd")
     if target is None:
@@ -706,6 +1110,8 @@ def _compute(
         target=target,
         niche_count=len(niches),
         spend_usd=spend,
+        unexplained_spend_usd=unexplained,
+        model_issues=sorted(issues),
         aupc=aupc,
         aupc_radius=None
         if best is None or baseline is None or cap is None
@@ -1050,12 +1456,13 @@ def _block(
         if events:
             digest = hashlib.sha256()
             for event in events:
-                digest.update(json.dumps(event, sort_keys=True, default=str).encode())
+                if "identity_only" not in event:
+                    digest.update(json.dumps(event, sort_keys=True, default=str).encode())
             fingerprint = "rows:" + digest.hexdigest()
             _require(fingerprint not in seen)
             seen.add(fingerprint)
         context["file"] = "conditions"
-        config = _conditions(status, meta, events)
+        config = _conditions(status, meta, events, context)
         configs.append(config)
         _require(
             config.get("direction", "maximize" if up else "minimize")
@@ -1140,6 +1547,7 @@ def _block(
         result.update(
             arm=name,
             served_model_sha256=config.get("served_model"),
+            block=index,
             router_equiv_usd=usd,
             flags=sorted(local),
             **desc,
@@ -1299,6 +1707,11 @@ def audit(
                     flags.add("missing_conditions")
             else:
                 matching[k] = "matched"
+        arms = [arm for block in blocks for arm in block]
+        if matching["served_model"] == "mismatch":
+            for arm in arms:
+                if arm["served_model_sha256"]:
+                    arm["model_issues"].append("served_model_mismatch")
         if "mismatch" in matching.values():
             flags.add("COMPARISON_UNMATCHED")
             if not allow_unmatched:
@@ -1316,7 +1729,7 @@ def audit(
             if not flags:
                 tests = {ARMS[i]: _compare(blocks, i, up) for i in (0, 1)}
                 result["comparisons"] = tests
-                if len(blocks) >= 6:
+                if len(blocks) >= 6 and not any(arm["model_issues"] for arm in arms):
                     if all(t["significant"] for t in tests.values()):
                         result["verdict"] = "VERIFIED_WIN"
                     elif all(
