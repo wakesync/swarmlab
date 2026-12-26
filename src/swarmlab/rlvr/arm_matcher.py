@@ -224,6 +224,7 @@ def _key(value: object) -> str:
 
 
 def _fold(text: str) -> str:
+    """Ignore case and whitespace, as ``distill`` does. Folded texts are compared for equality."""
     return " ".join(text.casefold().split())
 
 
@@ -1257,7 +1258,11 @@ def _readings(row: Row) -> list[_Speech]:
 
 
 def _copy_keys(claims: Iterable[tuple[int, Hashable, _Speech]], size: int) -> list[set[Hashable]]:
-    """Return keys that join rows which claim one thing without separate reasoning."""
+    """Return keys that join rows which claim one thing without separate reasoning.
+
+    Reasoning is common only if two whole turns are equal after ``_fold``, as in ``distill``.
+    This is not a similarity test: a near-duplicate with one word changed counts as separate.
+    """
     keys: list[set[Hashable]] = [set() for _ in range(size)]
     by_claim: dict[Hashable, list[tuple[int, _Speech]]] = {}
     for i, claim, said in claims:
@@ -1667,8 +1672,10 @@ def verify_match(
     firewall = _external([*held_out_repo, *held_out_harness])
     if any(firewall.overlap(row) for row in flat):
         raise ValueError("an output row shares a scope with held-out data")
-    reached = _firewall_groups([*flat, *held_out_repo, *held_out_harness]).full
-    if not set(reached[: len(flat)]).isdisjoint(reached[len(flat) :]):
+    links = _firewall_groups([*flat, *held_out_repo, *held_out_harness])
+    if any(i >= len(flat) for i in links.unread):
+        raise ValueError(f"unusable held-out rows: {_UNREAD}")
+    if not set(links.full[: len(flat)]).isdisjoint(links.full[len(flat) :]):
         raise ValueError("an output row shares a link or a reply with held-out data")
 
 

@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from fractions import Fraction
-from itertools import combinations, pairwise, product
+from itertools import chain, combinations, pairwise, product
 from pathlib import Path
 from typing import cast
 
@@ -2470,6 +2470,73 @@ def test_convergent_answers_do_not_relax_the_firewall(wrapping: str) -> None:
     assert all(found == {"held_out_link": 2} for found in error.value.report["rejected"].values())
     with pytest.raises(ValueError, match="held-out data"):
         m.verify_match(arms, [reply], HARNESS, allow_convergent=True)
+
+
+@pytest.mark.parametrize("allow_convergent", [False, True])
+@pytest.mark.parametrize("harness", [False, True])
+def test_verify_match_refuses_a_held_out_row_it_cannot_read(
+    allow_convergent: bool, harness: bool
+) -> None:
+    arms = run(pool(1)).arms
+    m.verify_match(arms, REPO, HARNESS, allow_convergent=allow_convergent)
+    repo, chunks = copy.deepcopy((REPO, HARNESS))
+    (chunks if harness else repo)[0]["messages"][1]["reasoning_content"] = "[" * 200_000
+    with pytest.raises(ValueError, match="unusable held-out rows: decode_limit"):
+        m.verify_match(arms, repo, chunks, allow_convergent=allow_convergent)
+
+
+@pytest.mark.parametrize("by_edit", [False, True])
+@pytest.mark.parametrize(
+    ("thoughts", "separate"),
+    [
+        (["read the loop", "cache the sum"], True),
+        # Equality is exact after folding, so one changed word makes a turn separate.
+        (["scan the input twice", "drop the outer copy"], True),
+        (["scan the input", "cache the sum"], False),
+        (["read the loop", "  DROP the\nouter  loop "], False),
+        # A common turn counts wherever it stands.
+        (["drop the outer loop", "cache the sum"], False),
+        (["read the loop", None], False),
+        ([None, "cache the sum"], False),
+        (["cache the sum"], False),
+        (["read the loop", "cache the sum", "check it"], False),
+    ],
+)
+def test_convergent_reasoning_is_compared_on_every_turn(
+    thoughts: list[str | None], separate: bool, by_edit: bool
+) -> None:
+    arms = one_edit() if by_edit else one_answer(1)
+    told: dict[str, list[str | None]] = {
+        "openfrontier": ["scan the input", "drop the outer loop"],
+        "unverified_matched": thoughts,
+        "swarmlab_verified": ["profile it", "hoist the constant"],
+    }
+    for arm, rows in arms.items():
+        del rows[1:]
+        user, last = rows[0]["messages"]
+        *early, final = told[arm]
+        # Only the final answer is common. The earlier ones differ, so they tie nothing.
+        turns = [
+            {"role": "assistant", "content": f"{arm} step {i}", "reasoning_content": thought}
+            for i, thought in enumerate(early)
+        ]
+        rows[0]["messages"] = [user, *turns, {**last, "reasoning_content": final}]
+        # The router must attest one request per turn.
+        rows[0]["request_ids"] += [f"{rows[0]['request_id']}-{i}" for i in range(len(early))]
+        rows[0]["token_count"] = 100
+    events = events_for_all([*chain(*arms.values()), *REPO, *HARNESS])
+    if separate:
+        result = m.match_arms(arms, REPO, HARNESS, events, allow_convergent=True)
+        assert all(len(rows) == 1 for rows in result.arms.values())
+        m.verify_match(result.arms, REPO, HARNESS, allow_convergent=True)
+        return
+    with pytest.raises(m.InfeasibleMatchError) as error:
+        m.match_arms(arms, REPO, HARNESS, events, allow_convergent=True)
+    # Every row is usable by itself. Only the reasoning ties two arms together.
+    assert not any(error.value.report["rejected"].values())
+    refusal = "share an answer or a solution edit" if by_edit else "share an identifier or content"
+    with pytest.raises(ValueError, match=refusal):
+        m.verify_match(arms, REPO, HARNESS, allow_convergent=True)
 
 
 def test_convergent_answers_flag_reaches_the_matcher(tmp_path: Path) -> None:
