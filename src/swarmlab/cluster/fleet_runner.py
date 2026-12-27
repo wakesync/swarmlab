@@ -2346,6 +2346,7 @@ class FleetRunner:
                 "cap_usd": self._budget.cap_usd,
                 "spent_usd": round(self._budget.spent_usd, 8),
                 "remaining_usd": round(self._budget.remaining_usd, 8),
+                "held_calls": self._budget.held_calls,
             },
             "summary": summary,
             "nodes": [
