@@ -451,7 +451,7 @@ def test_problem_spec_validates_against_fleet_runner_contract() -> None:
     spec = pack.build_asr_turn_taking_problem(base_sha="a" * 40)
     round_tripped = ProblemSpec.model_validate_json(spec.model_dump_json())
     assert round_tripped == spec
-    assert spec.problem_id == pack.PACK_ID
+    assert spec.problem_id == f"{pack.PACK_ID}.{pack.DEFAULT_TASK_ID}"
     assert spec.allowed_paths == ("problems/asr-turn-taking-pack-v1/target.py",)
     assert "problems/asr-turn-taking-pack-v1/bench.py" in spec.frozen_paths
     assert "src/**" in spec.frozen_paths
