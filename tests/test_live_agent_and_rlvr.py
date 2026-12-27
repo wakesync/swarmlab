@@ -5893,3 +5893,12 @@ def test_refused_board_read_not_counted(
     ).run(FrontierHint(None, None, handoff="code+notes"))
     assert "board read refused" in str(result.messages)
     assert result.read_board_calls == 0
+
+
+def test_delete_session_allows_for_cgroup_drain() -> None:
+    client = RemoteWorkerClient("http://127.0.0.1:1")
+    with patch.object(client._opener, "open") as request:
+        request.return_value.__enter__.return_value.read.return_value = b'{"ok":true}'
+        client.delete_session("a" * 32)
+    assert request.call_args.args[0].get_method() == "DELETE"
+    assert request.call_args.kwargs["timeout"] == 90.0
