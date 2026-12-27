@@ -2150,6 +2150,94 @@ def test_session_cleanup_on_boot_failure(root: Path, monkeypatch: pytest.MonkeyP
         d.close()
 
 
+class _DrainClock:
+    def __init__(self, cgroup: Path, *, drain_after: float | None = None) -> None:
+        self.cgroup = cgroup
+        self.drain_after = drain_after
+        self.now = 0.0
+        self.killed_at: float | None = None
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        if self.killed_at is None and (self.cgroup / "cgroup.kill").read_text() == "1":
+            self.killed_at = self.now
+        self.now = round(self.now + seconds, 6)
+        if (
+            self.killed_at is not None
+            and self.drain_after is not None
+            and self.now >= self.killed_at + self.drain_after
+        ):
+            (self.cgroup / "cgroup.events").write_text("populated 0\n")
+
+
+@pytest.mark.parametrize("path", ["close", "reclaim", "sweep"])
+def test_late_cgroup_drain(root: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        vm_id = "vm-latedrain"
+        cg = p.cgroup_root / p.parent_cgroup / vm_id
+        cg.mkdir(parents=True)
+        (cg / "cgroup.procs").touch()
+        (cg / "cgroup.events").write_text("populated 1\n")
+        (cg / "cgroup.kill").touch()
+        clock = _DrainClock(cg, drain_after=3.0)
+        monkeypatch.setattr(firecracker, "time", clock)
+        real_rmdir = os.rmdir
+
+        def cgroupfs_rmdir(directory: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+            if Path(directory) == cg:
+                assert (cg / "cgroup.events").read_text() == "populated 0\n"
+                for control in cg.iterdir():
+                    control.unlink()
+            real_rmdir(directory, dir_fd=dir_fd)
+
+        monkeypatch.setattr(firecracker.os, "rmdir", cgroupfs_rmdir)
+        if path == "reclaim":
+            assert firecracker.reclaim_vm(p.cgroup_root, p.parent_cgroup, vm_id)
+        else:
+            uid, gid = p._alloc_uid_gid()
+            p.records.mkdir(mode=0o700, exist_ok=True)
+            record = p.records / f"{vm_id}.json"
+            vm = FirecrackerInteractiveSession(
+                vm_id,
+                root / "run",
+                p.firecracker,
+                p.kernel,
+                p.rootfs,
+                1,
+                24576,
+                None,
+                jailer=executable(root / "jailer", "#!/bin/sh\nexit 0\n"),
+                jailer_uid=uid,
+                jailer_gid=gid,
+                parent_cgroup=p.parent_cgroup,
+                cgroup_root=p.cgroup_root,
+                record_path=record,
+                owner_id=p.owner_id,
+                namespace_root=p.ramdisk,
+                on_close=lambda clean: p._release_uid(uid, clean=clean, cgroup_dir=cg),
+            )
+            vm.run_dir.mkdir(parents=True)
+            vm._persist_record()
+            assert record.is_file()
+            if path == "close":
+                vm.close()
+                assert vm.teardown_clean
+                assert p._alloc_uid_gid() == (uid, gid)
+            else:
+                assert p.sweep_orphans() == 1
+            assert uid not in p.quarantined_uids
+            assert not vm.jail_dir.exists()
+            assert not record.exists()
+        assert not cg.exists()
+        assert clock.killed_at is not None
+        assert clock.now - clock.killed_at == 3.0
+    finally:
+        p.close()
+
+
 def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2198,7 +2286,9 @@ def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
             cgroup_root=cg_root,
             on_close=lambda clean: p._release_uid(uid1, clean=clean, cgroup_dir=cg1),
         )
-        s1.close()
+        with monkeypatch.context() as mp:
+            mp.setattr(firecracker, "time", _DrainClock(cg1))
+            s1.close()
         assert kill_calls == []
         assert not s1.teardown_clean
         assert uid1 in p.quarantined_uids
@@ -2227,7 +2317,12 @@ def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
             cgroup_root=cg_root,
             on_close=lambda clean: p._release_uid(uid2, clean=clean, cgroup_dir=cg2),
         )
-        s2.close()
+        clock = _DrainClock(cg2)
+        with monkeypatch.context() as mp:
+            mp.setattr(firecracker, "time", clock)
+            s2.close()
+        assert clock.killed_at is not None
+        assert clock.now - clock.killed_at == 60.0
         assert kill_calls == []
         assert not s2.teardown_clean
         assert uid2 in p.quarantined_uids

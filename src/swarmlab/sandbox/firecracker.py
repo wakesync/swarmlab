@@ -76,6 +76,8 @@ DEFAULT_JAILER_GID_BASE = 60000
 DEFAULT_PARENT_CGROUP = "swarmlab-fc"
 THIN_POLICY = Path("/usr/local/libexec/swarmlab-thin-policy")
 DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
+# Releasing a 24 GiB VM after cgroup.kill can take several seconds. Poll until empty.
+_CGROUP_DRAIN_TIMEOUT_S = 60.0
 MAX_REPLY = 8 << 20
 _SNAPSHOT_FILES = ("vmstate", "mem", "work.ext4")
 _VM_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -558,7 +560,7 @@ def is_memory_backed_fs(path: Path) -> bool:
     return best_fstype in ("tmpfs", "ramfs")
 
 
-def _kill_cgroup(cgroup_dir: Path, *, timeout: float = 1.0) -> bool:
+def _kill_cgroup(cgroup_dir: Path, *, timeout: float = _CGROUP_DRAIN_TIMEOUT_S) -> bool:
     """Terminate all tasks strictly via cgroup v2 cgroup.kill; never enumerate/kill raw PIDs."""
     if cgroup_dir.is_symlink():
         return False
