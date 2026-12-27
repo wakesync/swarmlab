@@ -456,6 +456,21 @@ def test_spend(tmp_path: Path) -> None:
         cached = a.spend([dict(row, equiv_cost_usd=price)], status, [turn], 1)
         assert cached and cached["equiv_usd"] == price and cached["held_usd"] == 0
     assert a.spend([row], status, [turn], 0.5) is None
+    for invalid in (None, False, -1, 0.0):
+        assert (
+            a.spend([row], dict(status, budget=dict(spent_usd=1, held_calls=invalid)), [turn], 2)
+            is None
+        )
+    assert (
+        a.spend(
+            [row, dict(row, prompt_tokens=7)],
+            dict(status, budget=dict(spent_usd=1, held_calls=1)),
+            [turn],
+            2,
+        )
+        is None
+    )
+    assert a.spend([row], status, [dict(turn, cost_source="held")], 2) is None
     held = dict(status, budget=dict(spent_usd=2, held_calls=1))
     assert a.spend([row], held, [turn], 2) is None
     assert a.spend([row, dict(UNAVAILABLE, run_id="mine", paid_nusd=1)], held, [turn], 2) is None
@@ -1182,7 +1197,9 @@ def test_fleet_status_counts_held_calls(study: Row, tmp_path: Path) -> None:
     assert cast(Row, runner.status()["budget"])["held_calls"] == 1
 
 
-@pytest.mark.parametrize("other", ["cap", "local429", "lost", "port", "missing", "answered_hold"])
+@pytest.mark.parametrize(
+    "other", ["cap", "local429", "lost", "port", "missing", "zero_count", "answered_hold"]
+)
 def test_late_503(study: Row, tmp_path: Path, other: str) -> None:
     # The eleventh request failed after a long conversation. Its single
     # reservation exceeds three times the cost of 8192 output tokens.
@@ -1230,6 +1247,8 @@ def test_late_503(study: Row, tmp_path: Path, other: str) -> None:
     )
     if other == "missing":
         del budget["held_calls"]
+    if other == "zero_count":
+        budget["held_calls"] = 0
     status = dict(
         run_id=job.run_id,
         budget=budget,
@@ -1247,7 +1266,61 @@ def test_late_503(study: Row, tmp_path: Path, other: str) -> None:
         dict(run_id=job.run_id, status_digest=canonical_sha256(status), returncode=0),
     )
     cost = a.reconcile(job, s, calls, False)
-    if lost or other == "missing":
+    if lost or other in ("missing", "zero_count"):
         assert cost is None
     else:
         assert cost and math.isclose(cost["held_usd"], 0.558) and cost["equiv_usd"] == 0.5
+
+
+@pytest.mark.parametrize("route", ["free-model", ":free", "mixed"])
+@pytest.mark.parametrize("tail", ["missing", "torn", "clean", "503", "late"])
+def test_zero_value_holds(study: Row, tmp_path: Path, route: str, tail: str) -> None:
+    if route == "free-model":
+        study["fleet"]["free-model"] = ["m"]
+    else:
+        study["models"] = ["m:free", "m"] if route == "mixed" else ["m:free"]
+    s = a.Study.model_validate(study)
+    _, jobs, _ = a.plan(s, tmp_path)
+    j = jobs[0]
+    d = j.directory
+    d.mkdir()
+    usage = dict(prompt_tokens=10, completion_tokens=5)
+    with TelemetryStore(d / "telemetry.sqlite") as db:
+        db.append(
+            j.run_id,
+            kind="llm.turn",
+            tick=1,
+            ts_ms=1,
+            model_id=j.models[0],
+            payload=dict(
+                rollout_id=j.run_id + "-1234abcd-000000", cost_usd=0, cost_source="free", **usage
+            ),
+        )
+    status = dict(
+        run_id=j.run_id,
+        budget=dict(spent_usd=0.0, held_calls=int(tail != "clean")),
+        summary=dict(
+            stop_reason="episodes complete", cost_usd=0, legs=[dict(attempt_id=None, spent_usd=0)]
+        ),
+    )
+    a.create(d / "status.json", status)
+    a.create(d / "finished.json", dict(run_id=j.run_id, status_digest=canonical_sha256(status)))
+    event = dict(run_id=j.run_id, id=1, http=200, paid_nusd=0, equiv_cost_usd=0.25, **usage)
+    extra = {
+        "torn": '{"http":',
+        "503": json.dumps(dict(UNAVAILABLE, run_id=j.run_id)),
+        "late": json.dumps(dict(event, id=2, prompt_tokens=12)),
+    }
+    log = tmp_path / "router.jsonl"
+    log.write_text(json.dumps(event) + "\n" + extra.get(tail, ""))
+    calls = a.router_rows(log, {j.run_id})
+    assert calls.unfinished == (tail == "torn")
+    cost = a.reconcile(j, s, calls[j.run_id], calls.unfinished)
+    if tail in ("missing", "torn") or (tail == "late" and route == "mixed"):
+        assert cost is None
+    else:
+        assert cost and cost["held_usd"] == 0 and cost["lost_replies"] == int(tail == "late")
+        assert cost["equiv_usd"] == (0.5 if tail == "late" else 0.25)
+        if tail == "late":
+            # One zero-value hold cannot explain two lost replies.
+            assert a.reconcile(j, s, [*calls[j.run_id], dict(event, id=3)], False) is None

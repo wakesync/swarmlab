@@ -663,10 +663,15 @@ def spend(
     turns: list[Row],
     cap: float,
     ledger_usage: dict[str, Row] | None = None,
+    *,
+    free_only: bool = False,
 ) -> Row | None:
     """Separate router charges from the conservative Fleet reservation book."""
     try:
         if calls is None:
+            return None
+        count = status["budget"].get("held_calls")
+        if type(count) is not int or count < 0:
             return None
         result = charges(calls, status["run_id"])
 
@@ -701,11 +706,16 @@ def spend(
         if (
             booked > cap + tolerance
             or held < -tolerance
-            or (held > tolerance and type(status["budget"].get("held_calls")) is not int)
             or max(abs(t - priced) for t in (nonnegative(summary["cost_usd"]), legs)) > tolerance
         ):
             return None
-        if (held > tolerance and not (result["may_hold"] or lost)) or (lost and held <= tolerance):
+        # Holds on free routes count even when their dollar amount is zero.
+        # Answered turns booked as held already have their own router rows.
+        unmatched = count - sum(t.get("cost_source") == "held" for t in turns)
+        ambiguous = sum(e["http"] >= 500 or e["http"] in (408, 499) for e in calls)
+        if not lost <= unmatched <= ambiguous + lost or (held > tolerance and not unmatched):
+            return None
+        if lost and held <= tolerance and not free_only:
             return None
         return dict(
             **result,
@@ -783,7 +793,8 @@ def reconcile(job: Job, s: Study, calls: list[Row], unfinished: bool) -> Row | N
         if unfinished:
             return None
         if never_called(job, s):
-            return charges(calls, job.run_id)
+            count = status["budget"].get("held_calls")
+            return charges(calls, job.run_id) if type(count) is int and count == 0 else None
         # Only a booked hold can explain a zero-turn outage here.
         if not status["budget"]["spent_usd"]:
             return None
@@ -794,15 +805,10 @@ def reconcile(job: Job, s: Study, calls: list[Row], unfinished: bool) -> Row | N
             aid = transcript["attempt_id"]
             if recorded := transcript["transcript"].get("usage"):
                 usage[aid] = dict(recorded, rollout_id=rollouts[aid])
-    result = spend(calls, status, turns, job.budget, usage)
-    if result and result["held_usd"]:
-        # One row must not explain the holds of several calls: a lost row may be a
-        # charge. An answered turn without usage is a hold with its own row.
-        held = status["budget"]["held_calls"] - sum(t.get("cost_source") == "held" for t in turns)
-        ambiguous = sum(e["http"] >= 500 or e["http"] in (408, 499) for e in calls)
-        if held > ambiguous + result["lost_replies"]:
-            return None
-    return result
+    # The lost reply has no recorded turn to identify its requested route.
+    # A zero-dollar hold is sufficient only if every possible model is free.
+    free_only = all(m.endswith(":free") or m in s.fleet.get("free-model", ()) for m in job.models)
+    return spend(calls, status, turns, job.budget, usage, free_only=free_only)
 
 
 def accounting(attempt: Attempt, s: Study, router: RouterRows) -> Row:
