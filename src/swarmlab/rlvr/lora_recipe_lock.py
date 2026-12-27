@@ -14,9 +14,9 @@ What the evidence is:
   rows without publishing, and every shard must have the digest that run produces. The trainer
   does not read these shards.
 - **Registry**: the output of ``scripts/run_loop2_gym_sweep.py --dry-run-plan
-  --include-held-out``. It must equal the ``Task`` set that the caller derives from the pack
-  files, and the row checks use that derived set, never the submitted one. The sweep does not
-  cover ``algo-opt-pack-v1``, so that pack is refused.
+  --include-held-out`` with ``--pack`` for every pack of the sweep. It must equal the ``Task``
+  set that the caller derives from the pack files, and the row checks use that derived set,
+  never the submitted one. Any pack that the sweep does not cover is refused.
 
 Every value in the lock describes the whole supplied input, or is null because it could not be
 computed, or has a name that says otherwise: ``pack_*`` comes from the task packs, and

@@ -134,7 +134,7 @@ def recipe_for(gym: g.Gym) -> Row:
         batch_size=1,
         dtype="bfloat16",
         seeds=[1, 2, 3],
-        run_step_count=960,
+        run_step_count=len(gym.arms["B"]) * 3,
         run_token_count=gym.budget * 3,
     )
     names = ("B_openfrontier", "C_unverified_matched", "D_swarmlab_verified")
@@ -145,16 +145,15 @@ def recipe_for(gym: g.Gym) -> Row:
     )
 
 
-@pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("built")
-    packs = tuple(sweep.PACKS)
-    train = sweep.load_tasks(packs)
+def build(root: Path, samples: int, train_packs: tuple[str, ...] = sweep.DEFAULT_PACKS) -> Path:
+    """Write every input of the lock, with ``samples`` rows per family in each arm."""
+    packs = sweep.DEFAULT_PACKS
+    train = sweep.load_tasks(train_packs)
     held = sweep.load_tasks(packs, "held_out", allow_held_out=True)
     corpus = {
-        "openfrontier": _rows("open", train, 20, "deepseek-r1"),
-        "unverified": _rows("unverified", train, 20, "qwen"),
-        "sft_train": _rows("verified", train, 20, "qwen"),
+        "openfrontier": _rows("open", train, samples, "deepseek-r1"),
+        "unverified": _rows("unverified", train, samples, "qwen"),
+        "sft_train": _rows("verified", train, samples, "qwen"),
         "held_out_repo": _rows("repo", [t for t in held if t.pack == packs[0]], 1, "qwen"),
         "held_out_harness": _rows("harness", [t for t in held if t.pack != packs[0]], 1, "qwen"),
     }
@@ -182,6 +181,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
             *("--teacher", "deepseek-v4.1-flash", "--out-dir", str(root / "sweep")),
             *("--include-held-out", "--held-out-out-dir", str(root / "sweep-held")),
             *("--max-budget-usd", "1", "--max-episodes", "1"),
+            *(arg for pack in sweep.PACKS for arg in ("--pack", pack)),
         ],
         cwd=ROOT,
         check=True,
@@ -192,6 +192,11 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
     gym = g.preflight(root / "ablation/manifest.json")
     (root / "recipe.json").write_text(json.dumps(recipe_for(gym)))
     return root
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return build(tmp_path_factory.mktemp("built"), 20)
 
 
 @pytest.fixture
@@ -269,7 +274,7 @@ def audit(case: Path, lock: Row) -> None:
         plan = None
     expected.update(
         training_plan=json.loads(json.dumps(plan)),
-        required_max_steps=plan and 9 * 960,
+        required_max_steps=plan and 9 * 3 * len(rows(f"ablation/{D}")),
         ablation_manifest_sha256=plan and manifest["sha256"],
     )
     mode = json.loads((case / "export/export_manifest.json").read_text()).get("reasoning_mode")
@@ -360,9 +365,9 @@ def test_clean_lock(case: Path, capsys: pytest.CaptureFixture[str]) -> None:
     registry = lock["registry"]
     assert registry["sha256"] == sha256_text((case / "registry.json").read_text())
     assert [registry[k] for k in ("tasks", "pack_train_tasks", "pack_held_out_tasks")] == [
-        24,
-        16,
-        8,
+        80,
+        44,
+        36,
     ]
     assert lock["base_model_sha256"] == "a" * 64
     receipts = sorted(r["witness_receipt_id"] for r in d.read_rows(case / "ablation" / D))
@@ -374,6 +379,53 @@ def test_clean_lock(case: Path, capsys: pytest.CaptureFixture[str]) -> None:
     after = {p: p.read_bytes() for p in case.rglob("*") if p.is_file()}
     assert {p for p in after if p not in before} == {case / "lock.json", case / "again.json"}
     assert all(after[p] == data for p, data in before.items())
+
+
+def test_nine_rows_per_family(tmp_path: Path) -> None:
+    case = build(tmp_path, 9)
+    assert cli.main(args(case)) == 0
+    lock = json.loads((case / "lock.json").read_text())
+    audit(case, lock)
+    assert lock["arms"]["D_swarmlab_verified"]["rows"] == 144
+    assert {run["steps"] for run in lock["training_plan"]["runs"]} == {432}
+    assert lock["required_max_steps"] == 9 * 432
+    # A recipe for the first dataset does not fit this one.
+    stale = json.loads((case / "recipe.json").read_text())
+    for name in ("B_openfrontier", "C_unverified_matched", "D_swarmlab_verified"):
+        stale["arms"][name]["run_step_count"] = 960
+    (case / "recipe.json").write_text(json.dumps(stale))
+    (case / "lock.json").unlink()
+    assert codes(case) == {"TRAINER_MISMATCH"}
+
+
+PYTHON_PACKS = (*sweep.DEFAULT_PACKS, "algo-opt-pack-v1")
+
+
+@pytest.mark.parametrize(("packs", "families"), [(PYTHON_PACKS, 32), (tuple(sweep.PACKS), 44)])
+def test_more_families(tmp_path: Path, packs: tuple[str, ...], families: int) -> None:
+    """The registry always names all four packs."""
+    case = build(tmp_path, 2, packs)
+    assert cli.main(args(case)) == 0
+    lock = json.loads((case / "lock.json").read_text())
+    audit(case, lock)
+    assert lock["registry"]["pack_train_tasks"] == 44
+    assert lock["arms"]["D_swarmlab_verified"]["rows"] == 2 * families
+    assert lock["required_max_steps"] == 9 * 3 * 2 * families
+
+
+@pytest.mark.parametrize("pack", ["algo-opt-pack-v1", "rust-perf-pack-v1"])
+def test_held_out_task_of_a_new_pack_never_trains(case: Path, pack: str) -> None:
+    task = sweep.load_tasks([pack], "held_out", allow_held_out=True)[0]
+    edit_row(case, B, lambda r: r.update(pack_id=pack, problem_id=task.problem_id))
+    assert "CONTAMINATION_DETECTED" in codes(case)
+
+
+def test_registry_must_name_every_pack(case: Path) -> None:
+    def edit(raw: Row) -> None:
+        raw["tasks"] = [t for t in raw["tasks"] if not t["problem_id"].startswith("rust-")]
+
+    edit_json(case / "registry.json", edit)
+    assert codes(case) == {"REGISTRY_MISMATCH"}
 
 
 def test_field_mode_export(case: Path) -> None:
@@ -599,7 +651,9 @@ def test_held_out_prompt_in_text_parts_of_the_completion(case: Path, name: str, 
 )
 def test_held_out_markers(case: Path, change: Row) -> None:
     edit_row(case, D, lambda r: r.update(change))
-    assert codes(case) == {"CONTAMINATION_DETECTED"}
+    # The trainer itself refuses never_train, but reads neither of the other markers.
+    refused = {"ABLATION_REFUSED"} if "never_train" in change else set[str]()
+    assert codes(case) == {"CONTAMINATION_DETECTED"} | refused
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
@@ -655,8 +709,8 @@ def test_registry_with_wrong_prompt_digests(case: Path) -> None:
     assert codes(case) == {"REGISTRY_MISMATCH"}
     lock = json.loads((case / "lock.json").read_text())
     assert lock["findings"]["REGISTRY_MISMATCH"]["first_examples"] == [
-        "24 supplied entries do not match a pack task",
-        "24 pack tasks have no matching entry",
+        "80 supplied entries do not match a pack task",
+        "80 pack tasks have no matching entry",
     ]
     # The real prompt is still found, although neither the registry nor a held-out row has it.
     task = held_out_task()
@@ -687,7 +741,7 @@ def test_pack_tasks_come_from_the_sweep_loaders() -> None:
     assert found == {
         (t.problem_id, t.split, t.split == "held_out", sha256_text(t.prompt)) for t in train + held
     }
-    assert len(found) == 24
+    assert len(found) == 80
 
 
 def test_unverifiable_packs(
@@ -706,7 +760,7 @@ def fullwidth(text: str) -> str:
 
 
 ALIASES: list[Callable[[Any], str]] = [
-    lambda t: "algo-opt-pack-v1:suffix_match",
+    lambda t: "turn-endpoint-v1:suffix_match",
     lambda t: f"{t.pack}:{fullwidth(t.task_id)}",
     lambda t: f"{t.pack}:{t.task_id.upper()}",
     lambda t: f" {t.pack}:{t.task_id}",
@@ -727,7 +781,7 @@ def test_registry_refuses_other_packs_and_spellings(
 
 
 def test_unsupported_pack_row(case: Path) -> None:
-    pack = "algo-opt-pack-v1"
+    pack = "turn-endpoint-v1"
     change = dict(pack_id=pack, problem_id=f"{pack}:suffix_match")
     edit_row(case, B, lambda r: r.update(change), export=True)
     assert codes(case) == {"UNREGISTERED_TASK"}
@@ -813,10 +867,10 @@ def test_registry_must_cover_every_task(case: Path) -> None:
     lock = json.loads((case / "lock.json").read_text())
     registry = lock["registry"]
     assert lock["findings"]["REGISTRY_MISMATCH"] == dict(
-        min_count=1, first_examples=["16 pack tasks have no matching entry"]
+        min_count=1, first_examples=["44 pack tasks have no matching entry"]
     )
     assert registry["sha256"] == sha256_text((case / "registry.json").read_text())
-    assert (registry["tasks"], registry["pack_train_tasks"]) == (8, 16)
+    assert (registry["tasks"], registry["pack_train_tasks"]) == (36, 44)
 
 
 def test_registry_must_cover_the_held_out_files(case: Path) -> None:

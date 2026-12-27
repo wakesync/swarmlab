@@ -726,6 +726,8 @@ def _row_gaps(
             gaps.append((key, str(exc)))
     if arm is None:
         return gaps
+    if data.get("never_train", False) is not False:
+        gaps.append(("never_train", "held-out row in a training arm"))
     count = data.get("token_count")
     if type(count) is not int or count <= 0:
         gaps.append(("token_count", "missing or not a positive integer"))
