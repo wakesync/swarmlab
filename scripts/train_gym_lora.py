@@ -2,6 +2,7 @@
 Supply --base-predictions in eval_gym_student format (A only). Dry plans use
 builder student_tokenizer counts; live runs retokenize and refuse any mismatch.
 Budget caps process wall time at supplied all-in hourly rate, not instance lifetime.
+Steps per run are the rows per arm in the manifest times the epochs.
 Max steps is aggregate across all nine runs; partial experiments are refused.
 """
 
@@ -52,8 +53,10 @@ def plan(gym: g.Gym, steps: int) -> g.Row:
                 raise ValueError("missing D reasoning")
             if row.get("token_count_method", "student_tokenizer") != "student_tokenizer":
                 raise ValueError("invalid count method")
+    # Each step trains on one row. preflight has bound both counts to the manifest.
+    tokens = {a: sum(row["token_count"] for row in gym.arms[a]) for a in "BCD"}
     runs: list[g.Row] = [
-        dict(arm=a, seed=s, steps=320 * EPOCHS, tokens=gym.budget * EPOCHS)
+        dict(arm=a, seed=s, steps=len(gym.arms[a]) * EPOCHS, tokens=tokens[a] * EPOCHS)
         for a in "BCD"
         for s in g.SEEDS
     ]

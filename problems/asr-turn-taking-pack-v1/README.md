@@ -4,6 +4,10 @@ Causal streaming voice activity detection, end-of-turn (EOT) endpointing, and
 barge-in / backchannel disambiguation benchmark pack wired for `FleetRunner` and
 the jailed Witness.
 
+**Pipeline smoke only until the pack is decoupled from the `swarmlab` repo.** Agents with a full
+`swarmlab` checkout can read the reference policies in `src/`, so scores from such
+runs say nothing about a model or a coordination arm.
+
 ## Editable Surface
 
 Each advertised task family has its own editable baseline target file under

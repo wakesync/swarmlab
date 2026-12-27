@@ -186,20 +186,22 @@ def _build_custom_manifest(
     root: Path,
     models: dict[str, str],
     family_fn: dict[str, Callable[[int], str]] | None = None,
+    per_family: int = 20,
+    families: int = 16,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     events: list[g.Row] = []
     for name in ("openfrontier", "unverified", "sft_train", "held_out_repo", "held_out_harness"):
         held = name.startswith("held")
         rows: list[g.Row] = []
-        for i in range(4 if held else 320):
+        for i in range(4 if held else families * per_family):
             key = f"{name}-{i}"
             if held:
                 family = key
             elif family_fn and name in family_fn:
                 family = family_fn[name](i)
             else:
-                family = f"train-{i // 20}"
+                family = f"train-{i // per_family}"
             model = models.get(name, "deepseek-r1" if name == "openfrontier" else "qwen")
             common = dict(
                 served_model=model,
@@ -260,6 +262,196 @@ def test_teacher_tags_and_family_casefold(tmp_path: Path) -> None:
         family_fn={"unverified": _upper_first},
     )
     assert g.preflight(tagged_cd).budget == 320 * 32
+
+
+MODELS = {"openfrontier": "deepseek-r1", "unverified": "qwen", "sft_train": "qwen"}
+
+
+type Arms = dict[str, list[g.Row]]
+type Edit = Callable[[g.Row, Arms], object]
+
+
+def _edited(manifest: Path, edit: Edit) -> Path:
+    """Change training rows or manifest fields and bind them again."""
+    m = json.loads(manifest.read_text())
+    del m["sha256"]
+    arms = {a: d.read_rows(manifest.parent / g.FILES[a]) for a in "BCD"}
+    edit(m, arms)
+    for a, rows in arms.items():
+        path = manifest.parent / g.FILES[a]
+        export(path, rows)
+        m["splits"][path.name] = dict(rows=len(rows), sha256=g.digest(path.read_text()))
+    m["sha256"] = g.digest(g.canonical(m))
+    manifest.write_text(g.canonical(m))
+    return manifest
+
+
+def _dry_plan(manifest: Path, tmp_path: Path, steps: int) -> subprocess.CompletedProcess[str]:
+    base = tmp_path / "base"
+    export(base, [r for r in predictions(g.preflight(manifest)) if r["arm"] == "A"])
+    return subprocess.run(
+        [
+            *(sys.executable, "-B", str(ROOT / "scripts/train_gym_lora.py"), "--dry-run-plan"),
+            *("--manifest", str(manifest), "--base-predictions", str(base)),
+            *("--max-steps", str(steps), "--max-budget-usd", "25", "--usd-per-hour", "2"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(("families", "per_family"), [(16, 9), (44, 9), (16, 1)])
+def test_steps_follow_the_manifest(tmp_path: Path, families: int, per_family: int) -> None:
+    rows = families * per_family
+    manifest = _build_custom_manifest(
+        tmp_path / "built", MODELS, per_family=per_family, families=families
+    )
+    total = 9 * 3 * rows
+    done = _dry_plan(manifest, tmp_path, total)
+    assert done.returncode == 0, done.stderr
+    runs = json.loads(done.stdout)["runs"]
+    assert [(r["arm"], r["seed"]) for r in runs] == [(a, s) for a in "BCD" for s in g.SEEDS]
+    assert {(r["steps"], r["tokens"]) for r in runs} == {(3 * rows, 3 * 32 * rows)}
+    short = _dry_plan(manifest, tmp_path, total - 1)
+    assert short.returncode == 2 and "max-steps below full protocol" in short.stderr
+
+
+def test_plan_of_the_first_dataset_is_unchanged(manifest: Path, tmp_path: Path) -> None:
+    """The 16 x 20 plan, byte for byte as the trainer printed it when 320 was fixed."""
+    done = _dry_plan(manifest, tmp_path, 8640)
+    plan = json.loads(done.stdout)
+    assert done.stdout == g.canonical(plan) + "\n"
+    assert plan.pop("manifest_sha256") == g.preflight(manifest).sha
+    assert plan.pop("base_sha256") == g.digest(g.canonical(d.read_rows(tmp_path / "base")))
+    lora = dict(lora_alpha=32, lora_dropout=0.0, r=16, task_type="CAUSAL_LM")
+    assert plan == dict(
+        batch_size=1,
+        dtype="bfloat16",
+        epochs=3,
+        lora=dict(lora, target_modules=["q_proj", "v_proj"]),
+        lr=0.0002,
+        max_budget_usd=25.0,
+        max_seconds=45000,
+        optimizer="AdamW",
+        runs=[dict(arm=a, seed=s, steps=960, tokens=30720) for a in "BCD" for s in (1, 2, 3)],
+        student="Qwen/Qwen3.5-4B",
+        usd_per_hour=2.0,
+    )
+
+
+def _set(arm: str, **fields: object) -> Edit:
+    return lambda _m, arms: arms[arm][0].update(fields)
+
+
+def _drop_family(names: str) -> Edit:
+    def edit(_m: g.Row, arms: Arms) -> None:
+        for a in names:
+            arms[a] = [r for r in arms[a] if r["problem_family"] != "train-3"]
+
+    return edit
+
+
+def _move_one_row(_m: g.Row, arms: Arms) -> None:
+    """Every arm keeps the same families and counts, but the families are unequal."""
+    for rows in arms.values():
+        next(r for r in rows if r["problem_family"] == "train-1")["problem_family"] = "train-0"
+
+
+def _rename_families(_m: g.Row, arms: Arms) -> None:
+    for row in arms["D"]:
+        row["problem_family"] += "-other"
+
+
+MISMATCHES: list[tuple[Edit, str]] = [
+    (lambda _m, arms: arms["B"].pop(), "rows per family"),
+    (_drop_family("C"), "rows per family"),
+    (_move_one_row, "rows per family"),
+    (_rename_families, "rows per family"),
+    (_drop_family("BCD"), "at least 16"),
+    (_set("C", token_count=33), "token budget"),
+    (_set("C", token_count=31), "token budget"),
+    (_set("D", witness_verified=False), "Witness lane"),
+    (_set("C", witness_verified=True), "Witness lane"),
+    (_set("C", served_model="deepseek-r1", provider_model="deepseek-r1"), "teacher"),
+    (_set("C", rights_class="unknown"), "GREEN"),
+    (_set("B", never_train=True), "never_train"),
+]
+
+
+@pytest.mark.parametrize(("edit", "reason"), MISMATCHES)
+def test_nine_rows_per_family_must_still_match(tmp_path: Path, edit: Edit, reason: str) -> None:
+    manifest = _build_custom_manifest(tmp_path / "built", MODELS, per_family=9)
+    assert len(g.preflight(manifest).arms["B"]) == 144
+    with pytest.raises(ValueError, match=reason):
+        g.preflight(_edited(manifest, edit))
+
+
+def test_row_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = _build_custom_manifest(tmp_path / "built", MODELS, per_family=2)
+    monkeypatch.setattr(g, "MAX_ARM_ROWS", 32)
+    g.preflight(manifest)
+    monkeypatch.setattr(g, "MAX_ARM_ROWS", 31)
+    with pytest.raises(ValueError, match="more than 31 rows"):
+        g.preflight(manifest)
+
+
+def _tolerance(value: object) -> Edit:
+    return lambda m, _arms: m.update(token_tolerance=value)
+
+
+def test_only_the_manifest_can_allow_a_token_tolerance(tmp_path: Path) -> None:
+    """144 rows of 32 tokens are 4608, so 1 % allows a gap of 46 tokens."""
+    manifest = _build_custom_manifest(tmp_path / "built", MODELS, per_family=9)
+    _edited(manifest, _set("C", token_count=1))
+    with pytest.raises(ValueError, match="token budget"):
+        g.preflight(manifest)
+    _edited(manifest, _tolerance(0.01))
+    done = _dry_plan(manifest, tmp_path, 9 * 432)
+    assert {r["arm"]: r["tokens"] for r in json.loads(done.stdout)["runs"]} == {
+        "B": 3 * 4608,
+        "C": 3 * 4577,
+        "D": 3 * 4608,
+    }
+
+    def gap(tokens: int) -> Edit:
+        def edit(_m: g.Row, arms: Arms) -> None:
+            arms["C"][0]["token_count"], arms["C"][1]["token_count"] = 1, 63 - tokens
+
+        return edit
+
+    g.preflight(_edited(manifest, gap(46)))
+    with pytest.raises(ValueError, match="token budget"):
+        g.preflight(_edited(manifest, gap(47)))
+    for bad in (-0.01, 0.0200001, 0.021, 1, 10**400, True, "0.01", None):
+        with pytest.raises(ValueError, match="invalid token tolerance"):
+            g.preflight(_edited(manifest, _tolerance(bad)))
+    # JSON cannot carry these through the manifest hash, so ask the rule itself.
+    _edited(manifest, gap(46))
+    arms = g.preflight(_edited(manifest, _tolerance(0.01))).arms
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="invalid token tolerance"):
+            g._check_tokens(arms, dict(training_budget=4608, token_tolerance=bad))
+
+
+@pytest.mark.parametrize(("gap", "accepted"), [(0, True), (92, True), (93, False)])
+def test_the_largest_tolerance_is_two_percent(tmp_path: Path, gap: int, accepted: bool) -> None:
+    """The float 0.02 is a little above 1/50. Two percent of 4600 tokens is exactly 92."""
+
+    def edit(m: g.Row, arms: Arms) -> None:
+        m.update(token_tolerance=0.02, training_budget=4600)
+        for rows in arms.values():
+            rows[0]["token_count"] = 24
+        for row in arms["C"][1:5]:
+            row["token_count"] -= gap // 4
+        arms["C"][5]["token_count"] -= gap % 4
+
+    manifest = _edited(_build_custom_manifest(tmp_path / "built", MODELS, per_family=9), edit)
+    if accepted:
+        assert g.preflight(manifest).budget == 4600
+    else:
+        with pytest.raises(ValueError, match="invalid token budget"):
+            g.preflight(manifest)
 
 
 # The 24-task, three-pack held-out bundle. Model answers and grades are synthetic.

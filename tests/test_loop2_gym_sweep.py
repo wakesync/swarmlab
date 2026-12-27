@@ -8,6 +8,7 @@ import json
 import socket
 import sys
 import threading
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from swarmlab.adapters import algo_opt_pack as algo
 from swarmlab.adapters import cpu_perf_regression as cpu
 from swarmlab.adapters import oss_ticket_pack as oss
 from swarmlab.harness._secret_guard import detect_in_object
@@ -182,6 +184,36 @@ def test_dry_run_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     commands = " ".join(step["command"] for step in plan["next_commands"])
     for script in ("witness_verify_pack.py", "run_distill_ablation.py", "eval_gym_student.py"):
         assert script in commands
+
+
+def test_all_packs_give_44_train_families(tmp_path: Path) -> None:
+    out, held = tmp_path / "out", tmp_path / "held"
+    packs = [arg for pack in s.PACKS for arg in ("--pack", pack)]
+    argv = _args(out, *packs, "--include-held-out", "--held-out-out-dir", str(held))
+    assert s.main(argv, Router()) == 0
+    rows, never = _rows(out), _rows(held)
+    train = Counter(row["pack_id"] for row in rows)
+    assert train == {
+        "cpu-perf-regression-v1": 8,
+        "oss-ticket-pack-v1": 8,
+        "algo-opt-pack-v1": 16,
+        "rust-perf-pack-v1": 12,
+    }
+    assert len({row["problem_family"] for row in rows}) == 44
+    assert all(row["never_train"] is False for row in rows)
+    assert all(row["never_train"] is True for row in never)
+    assert not {r["problem_id"] for r in rows} & {r["problem_id"] for r in never}
+    d.validate_splits(rows, never, [])
+
+
+def test_new_packs_are_opt_in(tmp_path: Path) -> None:
+    """A sweep that began before they were added must still resume with the same command."""
+    old = ("--pack", "cpu-perf-regression-v1", "--pack", "oss-ticket-pack-v1")
+    # One router for both runs: a freed one can pass its id(), and so its request IDs, to the next.
+    router = Router()
+    assert s.main(_args(tmp_path, *old, episodes="1"), router) == 0
+    assert s.main(_args(tmp_path), router) == 0
+    assert len(_rows(tmp_path)) == 16
 
 
 def test_dry_run_plan_respects_the_episode_cap(
@@ -565,6 +597,13 @@ def test_prompts_hold_only_public_files() -> None:
         if task.pack == "cpu-perf-regression-v1":
             hidden = (cpu.PACK / task.task_id / "hidden_tests.py").read_text()
             assert hidden not in task.prompt
+        elif task.pack == "algo-opt-pack-v1":
+            hidden = (algo.PACK / task.task_id / "hidden_tests.py").read_text()
+            assert hidden not in task.prompt
+        elif task.pack == "rust-perf-pack-v1":
+            folder = ROOT / "problems" / task.pack
+            assert (folder / task.task_id / "reference.rs").read_text() not in task.prompt
+            assert (folder / "bench.rs").read_text() not in task.prompt
         else:
             cases = json.loads((oss.PACK / task.task_id / "cases.json").read_text())
             assert all(json.dumps(case["inputs"]) not in task.prompt for case in cases["hidden"])

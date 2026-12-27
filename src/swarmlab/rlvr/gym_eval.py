@@ -3,6 +3,12 @@
 Hashes detect changes, not authorship. Receipt IDs are references, not signature checks.
 One base checkpoint (seed 0), three adapters per arm (seeds 1..3).
 
+The training arms may have any number of rows up to ``MAX_ARM_ROWS``, but it must be the same
+in B, C and D, with the same families, and the same number of rows in every family. Token
+totals must be equal. Only the manifest can relax that, with ``token_tolerance``: the largest
+allowed ``(max - min) / max`` over the three arms, where ``training_budget`` is the maximum.
+No builder writes that field yet, and the exporter and the eval card still need equal totals.
+
 Two held-out sets are accepted. ``preflight(manifest)`` takes the eight-task, two-pack set,
 which ``evaluate`` scores as one group. ``preflight(manifest, bundle)`` takes the 24-task,
 three-pack set of a ``heldout_eval_packs`` bundle, which ``evaluate_splits`` scores as two
@@ -33,6 +39,10 @@ FILES = dict(
 SEEDS = (1, 2, 3)
 STUDENT = "Qwen/Qwen3.5-4B"
 SAMPLES = 32
+MIN_FAMILIES = 16
+# 44 train tasks in the Gym packs, at the 64 rows per family that arm_matcher allows.
+MAX_ARM_ROWS = 44 * 64
+MAX_TOKEN_TOLERANCE = Fraction(1, 50)
 
 
 def canonical(value: object) -> str:
@@ -125,6 +135,37 @@ def _bind_bundle(bundle: Path, arms: dict[str, list[Row]]) -> tuple[str, dict[st
     return sha, splits
 
 
+def _check_families(arms: dict[str, list[Row]]) -> None:
+    """Require one family set, with one row count for every family of every training arm."""
+    families = [
+        Counter(str(r["problem_family"]).strip().casefold() for r in arms[a]) for a in "BCD"
+    ]
+    if any(counts != families[0] for counts in families) or len(set(families[0].values())) != 1:
+        raise ValueError("expected the same families and rows per family in every arm")
+    if len(families[0]) < MIN_FAMILIES:
+        raise ValueError(f"expected at least {MIN_FAMILIES} families")
+    if len(arms["B"]) > MAX_ARM_ROWS:
+        raise ValueError(f"more than {MAX_ARM_ROWS} rows per arm")
+
+
+def _check_tokens(arms: dict[str, list[Row]], manifest: Row) -> int:
+    """Require equal token totals, or totals within the tolerance that the manifest carries."""
+    budget, tolerance = manifest["training_budget"], manifest.get("token_tolerance", 0)
+    if type(tolerance) not in (int, float) or not 0 <= tolerance <= 1:
+        raise ValueError("invalid token tolerance")
+    # The decimal text, because the float 0.02 is a little more than 1/50.
+    allowed = Fraction(str(tolerance))
+    if allowed > MAX_TOKEN_TOLERANCE:
+        raise ValueError("invalid token tolerance")
+    counts = {a: [r["token_count"] for r in arms[a]] for a in "BCD"}
+    if any(type(n) is not int or n <= 0 for arm in counts.values() for n in arm):
+        raise ValueError("invalid token budget")
+    totals = [sum(arm) for arm in counts.values()]
+    if max(totals) != budget or max(totals) - min(totals) > allowed * max(totals):
+        raise ValueError("invalid token budget")
+    return budget
+
+
 def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
     """Check an ablation. The 24-task set is accepted only with its held-out bundle."""
     (manifest,) = d.read_rows(path)
@@ -149,13 +190,11 @@ def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
             raise ValueError("non-GREEN export")
         arms[arm] = [{**r.get("metadata", {}), **r} for r in rows]
     d.validate_splits(arms["B"] + arms["C"] + arms["D"], arms["repo"], arms["harness"])
+    if any(r.get("never_train", False) is not False for a in "BCD" for r in arms[a]):
+        raise ValueError("never_train row in a training arm")
     teachers: dict[str, set[str]] = {}
-    families: Counter[str] = Counter()
+    _check_families(arms)
     for a in "BCD":
-        counts = Counter(str(r["problem_family"]).strip().casefold() for r in arms[a])
-        if len(counts) != 16 or set(counts.values()) != {20} or (families and counts != families):
-            raise ValueError("expected matched 16 x 20 families")
-        families = counts
         teachers[a] = {
             re.sub(r"[:@][a-z0-9._-]+$", "", str(r["served_model"]).strip().lower().split("/")[-1])
             for r in arms[a]
@@ -166,13 +205,9 @@ def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
         or teachers["B"] == teachers["D"]
     ):
         raise ValueError("expected one shared C/D teacher and distinct B teacher")
-    budget = manifest["training_budget"]
-    for arm in "BCD":
-        rows = arms[arm]
-        counts = [r["token_count"] for r in rows]
-        if any(type(n) is not int or n <= 0 for n in counts) or sum(counts) != budget:
-            raise ValueError("invalid token budget")
-        if arm != "B" and any(r["witness_verified"] is not (arm == "D") for r in rows):
+    budget = _check_tokens(arms, manifest)
+    for arm in "CD":
+        if any(r["witness_verified"] is not (arm == "D") for r in arms[arm]):
             raise ValueError("incorrect Witness lane")
     tasks = sorted({d.canonical_problem_id(r) or "" for r in arms["repo"] + arms["harness"]})
     if heldout_bundle is not None:

@@ -67,6 +67,15 @@ def target_path_for_family(family: str) -> str:
     return f"problems/{PACK_ID}/{target_filename_for_family(family)}"
 
 
+def problem_id_for_task(task: Task) -> str:
+    """Return the ledger identity of one task.
+
+    Ledgers, frontiers and signed receipts are keyed by ``problem_id``. Tasks differ in
+    editable file, verifier command and baseline, so they must never share one.
+    """
+    return f"{PACK_ID}.{task.task_id}"
+
+
 def frozen_paths_for_family(family: str) -> tuple[str, ...]:
     """Return frozen paths for a task family, keeping all sibling family targets frozen."""
     target_filename_for_family(family)
@@ -89,7 +98,7 @@ ALLOWED_PATHS: tuple[str, ...] = (target_path_for_family("joint_turn_policy"),)
 PATCH_PATHS: tuple[str, ...] = ALLOWED_PATHS
 FROZEN_PATHS: tuple[str, ...] = frozen_paths_for_family("joint_turn_policy")
 FILE_SHA256: dict[str, str] = {
-    "README.md": "04f900a95f4972b9073f3a80908888ecba6789255d63e9e9e2b84d998f7469d0",
+    "README.md": "2c3a4c024e53d933c4a8623aed02fe81f6ac98e82985c00efa5a3a8d12308f37",
     "bench.py": "8a894595a4762d6eda0c3d59fd0b5d427a245e42ad8691083a13754d6644f76f",
     "manifest.json": "386f851eef91d4685d5dc7f1070c967d395909e6f16f9e01c0561c5371a2949a",
     "target.py": "2e434055f6b25e394436122535de8a6bde889649b634e488b599be86c919ea7b",
@@ -804,7 +813,7 @@ def build_asr_turn_taking_problem(
         else None
     )
     return ProblemSpec(
-        problem_id=PACK_ID,
+        problem_id=problem_id_for_task(task),
         title=f"Guardian Angel streaming turn-taking ({task.task_id})",
         description=(
             f"Minimize turn_taking_loss of a causal streaming step(frame, state) policy in "

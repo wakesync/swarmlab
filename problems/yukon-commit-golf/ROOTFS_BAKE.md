@@ -15,13 +15,13 @@ This checklist builds a deterministic, network-disabled read-only ext4 rootfs im
 - `Zouuup/landrun` pin: `811cfff51ceaf3d9843708aa6d22e9b84ccac8b4` (requires Go 1.24+ during bake only)
 - Guest OS kernel/init prerequisites (matching `scripts/vm-setup.sh` and `verifier/verify.py`):
   - Ubuntu 26.04 base with `systemd >= 257` (`PrivatePIDs`)
-  - Linux Landlock LSM enabled (`/sys/kernel/security/lsm` contains `landlock`, ABI `>= 3`)
+  - Linux Landlock LSM enabled (`/sys/kernel/security/lsm` contains `landlock`, ABI `>= 8`). Measured: 6.1.102 has no Landlock (`ENOSYS`), 6.8 with ABI 4 makes `landrun` hang, 7.0 with ABI 8 works. The version name proves nothing, so the worker measures the ABI in the guest before each verification
   - Non-root judge user `golf` with home `/srv/golf` (note: `ProtectSystem=strict` excludes `/home`, so keep the judge home and repo under `/srv`)
   - Memory budget: >= 24 GiB guest RAM (upstream `verify.py` sets `MemoryMax=24 GiB`, `MemorySwapMax=0`, `CPUAffinity` pinned to 2 CPUs)
 
 ## 2. Offline Bake Steps (Run on Builder Host with Controlled Egress)
 
-1. Provision base Ubuntu 26.04 rootfs with `git`, `curl`, `ca-certificates`, `python3` (>= 3.12), `gcc`, `make`, `zstd`, `systemd` (>= 257), and Go (>= 1.24, removable after building `landrun`).
+1. Provision base Ubuntu 26.04 rootfs with `git`, `curl`, `ca-certificates`, `python3` (>= 3.12), `gcc`, `make`, `zstd`, `kmod`, `systemd` (>= 257), and Go (>= 1.24, removable after building `landrun`).
 2. Create the unprivileged judge user under `/srv/golf` and the writable overlay staging parent `/srv/commit-benchmark-stage` (must be outside `/tmp`, `/var/tmp`, `/dev/shm`, and `/home` because upstream `verifier/verify.py` enforces `PrivateTmp=yes`, `TemporaryFileSystem=/dev/shm`, and `ProtectSystem=strict`, and needs enough free disk space for a full staging copy of `/srv/commit-benchmark` including `.lake`):
    ```bash
    useradd --create-home --home-dir /srv/golf --shell /bin/bash golf
@@ -40,13 +40,21 @@ This checklist builds a deterministic, network-disabled read-only ext4 rootfs im
      bash -lc 'cd /srv/commit-benchmark && bash scripts/setup.sh'
    ```
 6. Strip bake-only credentials, shell history, Go caches, and temporary `.work/` directories; keep `/srv/golf/.elan`, `/srv/commit-benchmark/.lake`, and `/srv/commit-benchmark/verifier/.tools` intact.
-7. Seal into a read-only ext4 image (`commit-golf-v1.ext4`) and record its SHA-256 alongside `problems/yukon-commit-golf/lock.json`. At Firecracker guest boot, mount a writable volume (with enough disk space for a full `.lake` copy) at `/srv/commit-benchmark-stage` owned by `golf:golf`.
+7. Install the SwarmLab guest runtime from this checkout. The files are shared with the ticket guest, except for the environment. `check_commit_golf_rootfs.py` compares their content:
+   ```bash
+   install -D -o root -g root -m 0755 scripts/ticket_rootfs/swarm-guest-init <rootfs>/usr/sbin/swarm-guest-init
+   install -D -o root -g root -m 0755 scripts/ticket_rootfs/swarm_vsock_agent.py <rootfs>/usr/local/bin/swarm-vsock-agent
+   install -D -o root -g root -m 0644 scripts/commit_golf_rootfs/guest.env <rootfs>/etc/swarmlab-guest.env
+   install -d -o root -g root -m 0755 <rootfs>/work
+   ```
+   If the guest kernel has vsock as a module (Ubuntu kernels do), the image also needs `kmod` and the modules in `/usr/lib/modules/<release>`, where `<release>` equals the name inside the kernel file (`Linux version ...`). Copy them from an unpacked `linux-modules` package, never unpack it onto `<rootfs>` because `/lib` is a symlink there, then run `depmod -b <rootfs> <release>`: the package has no `modules.dep`. `docs/playbooks/commit-golf-witness.md` has the commands. At boot the init mounts the stage disk, a tmpfs on `/var/lib/systemd` and `securityfs`, then starts systemd with the agent as a service. None of this writes to the image.
+8. Seal into a read-only ext4 image (`commit-golf-v1.ext4`) and record its SHA-256 alongside `problems/yukon-commit-golf/lock.json`. At Firecracker guest boot, mount a writable volume (with enough disk space for a full `.lake` copy) at `/srv/commit-benchmark-stage` owned by `golf:golf`.
 
 ## 3. Offline Preflight & Determinism Verification Checklist
 
 Run inside a Firecracker guest booted from `commit-golf-v1.ext4` with NO network interface (`--network=none`):
 
-- [ ] `systemctl --version` reports `>= 257` and `/sys/kernel/security/lsm` includes `landlock`.
+- [ ] `systemctl --version` reports `>= 257` and `/sys/kernel/security/lsm` includes `landlock`, with ABI `>= 8`.
 - [ ] `python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "verifier"); from verify import linux_preflight, tools_env; linux_preflight(tools_env(Path(".").resolve()))'` exits `0` as user `golf`.
 - [ ] `git rev-parse HEAD` equals `2cd59c35e476e9280d63cc929d7e83a7658b3592` and `git status --porcelain` is clean.
 - [ ] Running the locked wrapper on baseline `commit-golf-64-32-pareto` directly against `/srv/commit-benchmark`:

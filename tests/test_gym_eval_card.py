@@ -255,6 +255,19 @@ def test_card_matches_the_real_evaluator(inputs: Inputs) -> None:
     assert card.training["B"] == e.TrainingArm("openfrontier", 320, 10240, {"deepseek-r1": 320})
 
 
+def test_nine_rows_per_family(inputs: Inputs, built: Path) -> None:
+    def edit(file: str, rows: list[Row]) -> None:
+        if not file.startswith("held"):
+            rows[:] = [row for i, row in enumerate(rows) if i % 20 < 9]
+
+    inputs.manifest = copy_sources(built, inputs.root, edit)
+    inputs.rebind()
+    card = inputs.card()
+    assert card.claim == "verification"
+    assert card.training["D"] == e.TrainingArm("swarmlab_verified", 144, 4608, {"qwen3-32b": 144})
+    assert "| 144 | 4608 |" in e.markdown(card)
+
+
 def test_failed_verdict_is_copied(inputs: Inputs) -> None:
     for row in inputs.rows:
         if row["arm"] == "D":
@@ -818,7 +831,7 @@ def test_row_and_byte_limits_apply_before_preflight(
         raise AssertionError("preflight was called")
 
     monkeypatch.setattr(g, "preflight", never)
-    limits = {"A": 0, "B": 320, "C": 320, "D": 320, "repo": 10000, "harness": 10000}
+    limits = {"A": 0, "B": 2816, "C": 2816, "D": 2816, "repo": 10000, "harness": 10000}
     for key, limit in limits.items():
         path = inputs.manifest.parent / g.FILES[key]
         original = path.read_bytes()

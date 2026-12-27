@@ -73,8 +73,8 @@ MAX_GRADE_BYTES = 8 * 1024 * 1024
 # The same limit as sft_export, the other reader of these files.
 MAX_SPLIT_BYTES = 64 * 1024 * 1024
 MAX_HELD_OUT_ROWS = 10000
-# preflight requires 16 families of 20 rows in each trained arm and none in the base.
-MAX_ROWS = {"A": 0, "B": 320, "C": 320, "D": 320}
+# preflight has the same limit for each trained arm and requires an empty base.
+MAX_ROWS = {"A": 0, **dict.fromkeys("BCD", g.MAX_ARM_ROWS)}
 MAX_MEASURE = 10**12
 
 # The builder compares arms in this order, which decides the convergence count.

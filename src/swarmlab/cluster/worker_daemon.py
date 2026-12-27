@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
+from swarmlab.adapters.yukon_commit_golf import MIN_LANDLOCK_ABI, is_commit_golf_request
 from swarmlab.contracts.fp2 import fp2_screen_command_allowed
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import (
@@ -72,6 +73,7 @@ from swarmlab.sandbox.firecracker import (
     _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
     reclaim_vm,
+    validate_kernel,
 )
 from swarmlab.sandbox.flashprove_mirror import build_narrow_mirror, fp2_budget
 from swarmlab.sandbox.gpu_slot_pool import (
@@ -451,6 +453,79 @@ def _vm_isolation(vm: FirecrackerInteractiveSession) -> tuple[bool, int]:
     if len(roots) != 1 or not roots[0].is_read_only or config.interfaces:
         raise _HTTPError(502, "unexpected VM isolation configuration")
     return roots[0].is_read_only, len(config.interfaces)
+
+
+# Runs in the guest as the judge user. 444 is landlock_create_ruleset on every architecture,
+# and flag 1 asks for the ABI version.
+_COMMIT_GOLF_PROBE = """
+import ctypes, json
+libc = ctypes.CDLL(None, use_errno=True)
+abi = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint(1))
+try:
+    with open("/sys/kernel/security/lsm") as handle:
+        lsm = "landlock" in handle.read().strip().split(",")
+except OSError:
+    lsm = False
+print(json.dumps({"landlock_abi": abi, "landlock_lsm": lsm}))
+"""
+
+
+class _CommitGolfGuest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    landlock_abi: int
+    landlock_lsm: bool
+
+    def problem(self) -> str | None:
+        if self.landlock_abi < MIN_LANDLOCK_ABI:
+            found = self.landlock_abi if self.landlock_abi > 0 else "no Landlock"
+            return f"guest Landlock ABI must be >= {MIN_LANDLOCK_ABI}, measured {found}"
+        if not self.landlock_lsm:
+            return "/sys/kernel/security/lsm in the guest does not list landlock"
+        return None
+
+
+def _commit_golf_preflight(vm: FirecrackerInteractiveSession, timeout_s: int) -> int:
+    """Refuse a guest that cannot run the commit.golf judge; return the remaining budget.
+
+    A refusal is a worker error, never a verifier FAIL for the candidate.
+    """
+    start = time.monotonic()
+
+    def remaining() -> int:
+        budget = timeout_s - math.ceil(time.monotonic() - start)
+        if budget < 1:
+            raise _HTTPError(504, "commit.golf preflight: exhausted the timeout budget")
+        return budget
+
+    def probe(name: str, command: str, limit: int) -> CommandResult:
+        prefix = f"commit.golf preflight: {name}"
+        try:
+            result = vm.exec(command, timeout_s=limit)
+        except GuestTimeoutError as exc:
+            raise _HTTPError(500, f"{prefix} probe timed out") from exc
+        except GuestTransportError as exc:
+            raise _HTTPError(500, f"{prefix} probe lost the guest") from exc
+        if result.exit_code != 0:
+            detail = "".join(c if c.isprintable() else " " for c in result.stderr[:200]).strip()
+            message = f"{prefix} probe failed with exit code {result.exit_code}"
+            raise _HTTPError(500, f"{message}: {detail}" if detail else message)
+        return result
+
+    result = probe(
+        "Landlock", f"python3 -I -B -c {shlex.quote(_COMMIT_GOLF_PROBE)}", min(timeout_s, 30)
+    )
+    try:
+        problem = _CommitGolfGuest.model_validate_json(result.stdout).problem()
+    except ValidationError:
+        problem = "Landlock probe returned invalid output"
+    if problem is not None:
+        raise _HTTPError(500, f"commit.golf preflight: {problem}")
+    probe(
+        "systemd user manager",
+        "/usr/bin/systemd-run --user --wait --pipe -p PrivatePIDs=yes true",
+        min(remaining(), 30),
+    )
+    return remaining()
 
 
 class MirrorError(RuntimeError):
@@ -1084,6 +1159,7 @@ class ClusterWorkerDaemon:
         if backend is None:
             self.backend = FirecrackerBackend(
                 kernel_path=self.pool.kernel,
+                kernel_sha256=self.pool.kernel_sha256,
                 rootfs_path=self.pool.rootfs,
                 artifact_cache=self.pool.artifact_cache,
             )
@@ -2320,6 +2396,10 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        # Without the stage disk the judge fails on the read-only image, which would look
+        # like a verdict on the candidate. Only jailed workers can have a stage disk.
+        if not self.stage_mib and is_commit_golf_request(req.problem_id, req.verify_cmd):
+            raise _HTTPError(500, "commit.golf needs a worker with --jailed-verify and --stage-mib")
         self._check_limits(req)
         if self.jailed_verify:
             return self._verify_jailed(req)
@@ -2520,8 +2600,11 @@ class ClusterWorkerDaemon:
                             self.pins = self.pins.activate(cpu)
                 root_read_only, nic_count = _vm_isolation(vm)
                 verify_timeout_s = req.timeout_s
+                # Only commit.golf workers have a stage disk.
+                if self.stage_mib:
+                    verify_timeout_s = _commit_golf_preflight(vm, verify_timeout_s)
                 if setup is not None:
-                    verify_timeout_s = self._jailed_setup(vm, setup, req.timeout_s)
+                    verify_timeout_s = self._jailed_setup(vm, setup, verify_timeout_s)
                 from swarmlab.sandbox.host_telemetry import (
                     HostTelemetryCollector,
                     detect_telemetry_anomalies,
@@ -3326,6 +3409,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Read-only guest rootfs ext4 image path (default: <ramdisk>/flashprove-rootfs.ext4).",
     )
     parser.add_argument(
+        "--kernel",
+        type=Path,
+        default=None,
+        help="Uncompressed guest kernel (vmlinux) for every VM of this worker. Needs "
+        "--kernel-sha256 (default: <ramdisk>/vmlinux-6.1.102).",
+    )
+    parser.add_argument("--kernel-sha256", default=None, help="Required digest of --kernel.")
+    parser.add_argument(
         "--patch-path",
         action="append",
         default=None,
@@ -3452,6 +3543,13 @@ def main(argv: list[str] | None = None) -> int:
         rootfs_path = args.rootfs
     else:
         rootfs_path = args.ramdisk / "flashprove-rootfs.ext4"
+    if (args.kernel is None) != (args.kernel_sha256 is None):
+        parser.error("--kernel and --kernel-sha256 must be used together")
+    if args.kernel is not None:
+        try:
+            validate_kernel(args.kernel, args.kernel_sha256)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(f"--kernel: {exc}")
     patch_paths = tuple(cast(list[str], args.patch_path or [])) or DEFAULT_ALLOWED_PATHS
     frozen_paths = tuple(cast(list[str], args.frozen_path or [])) or DEFAULT_FROZEN_PATHS
     token = os.environ.get("SWARMLAB_WORKER_TOKEN", "")
@@ -3466,7 +3564,8 @@ def main(argv: list[str] | None = None) -> int:
         ramdisk=args.ramdisk,
         gateway_port=args.gateway_port,
         rootfs_path=rootfs_path,
-        kernel_path=args.ramdisk / "vmlinux-6.1.102",
+        kernel_path=args.kernel or args.ramdisk / "vmlinux-6.1.102",
+        kernel_sha256=args.kernel_sha256,
     )
     daemon = ClusterWorkerDaemon(
         args.host,
@@ -3478,6 +3577,7 @@ def main(argv: list[str] | None = None) -> int:
         pool=pool,
         backend=FirecrackerBackend(
             kernel_path=pool.kernel,
+            kernel_sha256=pool.kernel_sha256,
             rootfs_path=pool.rootfs,
             artifact_cache=pool.artifact_cache,
         ),
