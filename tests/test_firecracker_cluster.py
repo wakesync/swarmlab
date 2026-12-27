@@ -2161,7 +2161,8 @@ class _DrainClock:
         return self.now
 
     def sleep(self, seconds: float) -> None:
-        if self.killed_at is None and (self.cgroup / "cgroup.kill").read_text() == "1":
+        kill = self.cgroup / "cgroup.kill"
+        if self.killed_at is None and kill.exists() and kill.read_text() == "1":
             self.killed_at = self.now
         self.now = round(self.now + seconds, 6)
         if (
@@ -2170,6 +2171,19 @@ class _DrainClock:
             and self.now >= self.killed_at + self.drain_after
         ):
             (self.cgroup / "cgroup.events").write_text("populated 0\n")
+
+
+def _simulate_cgroup_rmdir(cg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_rmdir = os.rmdir
+
+    def cgroupfs_rmdir(directory: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
+        if Path(directory) == cg:
+            assert (cg / "cgroup.events").read_text() == "populated 0\n"
+            for control in cg.iterdir():
+                control.unlink()
+        real_rmdir(directory, dir_fd=dir_fd)
+
+    monkeypatch.setattr(firecracker.os, "rmdir", cgroupfs_rmdir)
 
 
 @pytest.mark.parametrize("path", ["close", "reclaim", "sweep"])
@@ -2184,16 +2198,7 @@ def test_late_cgroup_drain(root: Path, monkeypatch: pytest.MonkeyPatch, path: st
         (cg / "cgroup.kill").touch()
         clock = _DrainClock(cg, drain_after=3.0)
         monkeypatch.setattr(firecracker, "time", clock)
-        real_rmdir = os.rmdir
-
-        def cgroupfs_rmdir(directory: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
-            if Path(directory) == cg:
-                assert (cg / "cgroup.events").read_text() == "populated 0\n"
-                for control in cg.iterdir():
-                    control.unlink()
-            real_rmdir(directory, dir_fd=dir_fd)
-
-        monkeypatch.setattr(firecracker.os, "rmdir", cgroupfs_rmdir)
+        _simulate_cgroup_rmdir(cg, monkeypatch)
         if path == "reclaim":
             assert firecracker.reclaim_vm(p.cgroup_root, p.parent_cgroup, vm_id)
         else:
@@ -2221,6 +2226,10 @@ def test_late_cgroup_drain(root: Path, monkeypatch: pytest.MonkeyPatch, path: st
             )
             vm.run_dir.mkdir(parents=True)
             vm._persist_record()
+            if path == "sweep":
+                orphan = json.loads(record.read_text())
+                orphan.update(owner_id="dead-owner", owner_pid=99999999, owner_starttime=1)
+                record.write_text(json.dumps(orphan))
             assert record.is_file()
             if path == "close":
                 vm.close()
@@ -2234,6 +2243,56 @@ def test_late_cgroup_drain(root: Path, monkeypatch: pytest.MonkeyPatch, path: st
         assert not cg.exists()
         assert clock.killed_at is not None
         assert clock.now - clock.killed_at == 3.0
+    finally:
+        p.close()
+
+
+@pytest.mark.parametrize("missing_kill", [False, True])
+def test_resident_teardown_retries_only_on_later_sweeps(
+    root: Path, monkeypatch: pytest.MonkeyPatch, missing_kill: bool
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        vm = FirecrackerInteractiveSession(
+            "vm-retry",
+            root / "run",
+            p.firecracker,
+            p.kernel,
+            p.rootfs,
+            1,
+            256,
+            None,
+            jailer=executable(root / "jailer", "#!/bin/sh\nexit 0\n"),
+            parent_cgroup=p.parent_cgroup,
+            cgroup_root=p.cgroup_root,
+        )
+        cg = vm.cgroup_dir
+        assert cg is not None
+        cg.mkdir(parents=True)
+        (cg / "cgroup.events").write_text("populated 1\n")
+        (cg / "cgroup.procs").touch()
+        kill = cg / "cgroup.kill"
+        if not missing_kill:
+            kill.touch()
+        clock = _DrainClock(cg)
+        monkeypatch.setattr(firecracker, "time", clock)
+        reclaim = Mock(wraps=firecracker.reclaim_vm)
+        monkeypatch.setattr(worker_daemon, "reclaim_vm", reclaim)
+        adapter = worker_daemon.ResidentOnlyAdapter()
+        assert not adapter.teardown(vm)
+        reclaim.assert_not_called()
+        elapsed = 0.5 if missing_kill else 60.5
+        assert clock.now == elapsed
+        # A retry must issue the kill even if an earlier write failed.
+        kill.write_text("")
+        assert not adapter.teardown(vm)
+        assert kill.read_text() == "1"
+        assert clock.now == elapsed
+        (cg / "cgroup.events").write_text("populated 0\n")
+        assert not adapter.teardown(vm)  # Ordinary directories still refuse rmdir.
+        _simulate_cgroup_rmdir(cg, monkeypatch)
+        assert adapter.teardown(vm)
+        assert not cg.exists()
     finally:
         p.close()
 
@@ -2316,7 +2375,13 @@ def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
             parent_cgroup=p.parent_cgroup,
             cgroup_root=cg_root,
             on_close=lambda clean: p._release_uid(uid2, clean=clean, cgroup_dir=cg2),
+            record_path=p.records / f"{vm2}.json",
+            owner_id=p.owner_id,
+            namespace_root=p.ramdisk,
         )
+        p.records.mkdir(mode=0o700, exist_ok=True)
+        s2.run_dir.mkdir(parents=True)
+        s2._persist_record()
         clock = _DrainClock(cg2)
         with monkeypatch.context() as mp:
             mp.setattr(firecracker, "time", clock)
@@ -2326,6 +2391,8 @@ def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
         assert kill_calls == []
         assert not s2.teardown_clean
         assert uid2 in p.quarantined_uids
+        assert (p.records / f"{vm2}.json").is_file()
+        assert s2.jail_dir.is_dir()
 
         # Case 3: sweep_orphans on a jailed record with populated descendant never calls os.kill.
         vm3 = "vm-sweeppop1"
@@ -2354,7 +2421,9 @@ def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
             ),
             encoding="utf-8",
         )
-        p.sweep_orphans()
+        with monkeypatch.context() as mp:
+            mp.setattr(firecracker, "time", clock)
+            p.sweep_orphans()
         assert kill_calls == []
         assert 60050 in p.quarantined_uids
     finally:

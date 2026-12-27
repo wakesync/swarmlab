@@ -318,7 +318,7 @@ class WorkerClient:
         return code, stdout
 
     def delete_session(self, session_id: str) -> None:
-        self._request("DELETE", f"/v1/sessions/{session_id}", timeout_s=self._timeout_s + 45)
+        self._request("DELETE", f"/v1/sessions/{session_id}", timeout_s=self._timeout_s + 75)
 
 
 # ---------------------------------------------------------------------------

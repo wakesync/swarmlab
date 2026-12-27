@@ -1740,7 +1740,9 @@ class RemoteWorkerClient:
     def delete_session(self, session_id: str) -> bool:
         with self._lease_lock:
             self._leases.pop(session_id, None)
-        obj = self._request("DELETE", self._session_path(session_id))
+        obj = self._request(
+            "DELETE", self._session_path(session_id), timeout_s=self._timeout_s + 60
+        )
         return obj.get("ok") is True
 
     def verify(

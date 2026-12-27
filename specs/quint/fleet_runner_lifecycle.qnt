@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 24df3e6a3b97fe23a0a7abc50b41385df17703015ceb0e06c0aab30c35fc6466
+// last_checked_digest: bc6dd0abc0ab1bca26202889f192ad5ed94a0600c122487756abbd0b606e297d
 // One accepted episode. A deadline and a second signal share the force edge.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
 // COMMIT makes both visible. A quorum stop record commits with the receipts and is

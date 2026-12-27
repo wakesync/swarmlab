@@ -467,12 +467,14 @@ def _validate_vm_cgroup_path(
     return not (parent.is_symlink() or cgroup_path.is_symlink())
 
 
-def reclaim_vm(cgroup_root: Path, parent_cgroup: str, vm_id: str) -> bool:
+def reclaim_vm(
+    cgroup_root: Path, parent_cgroup: str, vm_id: str, *, timeout: float = _CGROUP_DRAIN_TIMEOUT_S
+) -> bool:
     """Kill whatever is left in a VM's cgroup and remove it. True once nothing remains."""
     cgroup = cgroup_root / parent_cgroup / vm_id
     return (
         _validate_vm_cgroup_path(cgroup, cgroup_root, parent_cgroup, vm_id)
-        and _kill_cgroup(cgroup)
+        and _kill_cgroup(cgroup, timeout=timeout)
         and _remove_empty_cgroup(cgroup)
     )
 
@@ -1449,6 +1451,11 @@ class FirecrackerInteractiveSession:
         self._bridge: _GatewayBridge | None = None
         self._closed = False
         self.teardown_clean = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether the one-shot close has been invoked, even if teardown was unclean."""
+        return self._closed
 
     @property
     def telemetry_target(self) -> tuple[int, int, Path, Path, str, str] | None:
