@@ -26,6 +26,9 @@ Without hostile-cmd, live use requires --allow-non-exportable and cannot export.
 Time to best is elapsed to the last improving verdict, null if no improvement over baseline.
 --report --router-events events.jsonl reconciles a shared router log (run_id from
 X-SwarmLab-Run-Id; router list price and cash are separate from Fleet bookings).
+Report only after the router has finished its open requests. If a backend failed
+and the row of the next, charged try is absent without a trace, the request looks
+unanswered and its charge is missing from the known spend.
 --export DIR also needs --publisher-seed FILE (private hex), --baseline-receipt FILE,
 --code-commit SHA and --hostile-mutant SHA256 (repeat in plan.hostile_mutants order).
 Each SRPS executable lock covers one patch, so multi-patch studies produce sibling
@@ -597,6 +600,8 @@ class RouterRows(dict[str, list[Row]]):
 def router_rows(router: Path, run_ids: set[str]) -> RouterRows:
     """Scan a shared log once; never attribute untagged traffic by time."""
     rows = RouterRows({rid: [] for rid in run_ids})
+    owners: dict[str, object] = {}
+    shared: set[str] = set()
     try:
         with router.open("rb") as stream:
             for line in stream:
@@ -608,19 +613,57 @@ def router_rows(router: Path, run_ids: set[str]) -> RouterRows:
                     rows.unfinished = True
                     break  # unfinished final write to a shared log
                 rid = event.get("run_id")
+                if isinstance(request := event.get("request_id"), str):
+                    owner = owners.setdefault(request, rid)
+                    if owner != rid:
+                        shared.update(r for r in (owner, rid) if isinstance(r, str))
                 if isinstance(rid, str) and rid in rows:
                     rows[rid].append(event)
     except bakeoff.ARTIFACT_ERRORS:
         return RouterRows()
+    for rid in shared:
+        rows.pop(rid, None)  # one request under two runs: neither has a known spend
     return rows
 
 
+def requests(calls: list[Row]) -> tuple[int, int]:
+    """Count client requests, and those among them that can explain a Fleet hold.
+
+    The router writes one row per try, in order, and stops at the first answer.
+    An answered request explains no hold, whatever failed before: spend() counts
+    its lost reply. One that failed on every try explains at most one hold, and
+    only if a failure was ambiguous.
+    """
+    ids: set[str] = set()
+    groups: dict[str | int, list[Row]] = {}
+    for i, event in enumerate(calls):
+        if "id" in event:
+            if str(event["id"]) in ids:
+                raise ValueError("duplicate request")
+            ids.add(str(event["id"]))
+        request = event.get("request_id", i)  # a row without one stands alone
+        if "request_id" in event and (type(request) is not str or not request):
+            raise ValueError("invalid request id")
+        groups.setdefault(request, []).append(event)
+    holds = 0
+    for tries in groups.values():
+        if len(tries) > 1 and any(type(e.get("id")) is not int for e in tries):
+            raise ValueError("tries without an order")
+        answers = [e for e in tries if e["http"] == 200]
+        if answers and not (answers[0] is tries[-1] is max(tries, key=lambda e: e.get("id", 0))):
+            raise ValueError("another try after the answer")
+        holds += not answers and any(e["http"] >= 500 or e["http"] in (408, 499) for e in tries)
+    return len(groups), holds
+
+
 def charges(calls: list[Row], run_id: str) -> Row:
-    """The router settles charges. Non-200 rows do not represent model turns."""
+    """The router settles charges. Non-200 rows do not represent model turns.
+
+    calls and rejected count client requests, not the router's tries: rejected
+    are those without an answer. A failover to the next backend is one call.
+    """
     paid = 0
-    ids: set[tuple[str, str]] = set()
     successes: list[Row] = []
-    ambiguous = False
     for event in calls:
         if (
             event["run_id"] != run_id
@@ -628,12 +671,6 @@ def charges(calls: list[Row], run_id: str) -> Row:
             or event["paid_nusd"] < 0
         ):
             raise ValueError("foreign or unsettled request")
-        for field in ("request_id", "id"):
-            if field in event:
-                key = (field, str(event[field]))
-                if key in ids:
-                    raise ValueError("duplicate request")
-                ids.add(key)
         paid += event["paid_nusd"]
         http = event["http"]
         if http == 200:
@@ -641,16 +678,16 @@ def charges(calls: list[Row], run_id: str) -> Row:
         elif type(http) is int and 400 <= http <= 599:
             if event["paid_nusd"] or event.get("equiv_cost_usd", 0) != 0:
                 raise ValueError("contradictory charge on a rejection")
-            ambiguous |= http >= 500 or http in (408, 499)
         else:
             raise ValueError("invalid response status")
+    count, holds = requests(calls)
     equiv = math.fsum(nonnegative(e["equiv_cost_usd"]) for e in successes)
     return dict(
         equiv_usd=equiv,
         paid_nusd=paid,
-        calls=len(calls),
-        rejected=len(calls) - len(successes),
-        may_hold=ambiguous,
+        calls=count,
+        rejected=count - len(successes),
+        may_hold=holds > 0,
         served_models=sorted({e["served_model"] for e in successes})
         if all(e.get("served_model") for e in successes)
         else None,
@@ -665,6 +702,7 @@ def spend(
     ledger_usage: dict[str, Row] | None = None,
     *,
     free_only: bool = False,
+    unfinished: bool = False,
 ) -> Row | None:
     """Separate router charges from the conservative Fleet reservation book."""
     try:
@@ -712,8 +750,9 @@ def spend(
         # Holds on free routes count even when their dollar amount is zero.
         # Answered turns booked as held already have their own router rows.
         unmatched = count - sum(t.get("cost_source") == "held" for t in turns)
-        ambiguous = sum(e["http"] >= 500 or e["http"] in (408, 499) for e in calls)
-        if not lost <= unmatched <= ambiguous + lost or (held > tolerance and not unmatched):
+        # While the log ends inside a row, a failed request may still get its answer.
+        failed = 0 if unfinished else requests(calls)[1]
+        if not lost <= unmatched <= failed + lost or (held > tolerance and not unmatched):
             return None
         if lost and held <= tolerance and not free_only:
             return None
@@ -808,7 +847,9 @@ def reconcile(job: Job, s: Study, calls: list[Row], unfinished: bool) -> Row | N
     # The lost reply has no recorded turn to identify its requested route.
     # A zero-dollar hold is sufficient only if every possible model is free.
     free_only = all(m.endswith(":free") or m in s.fleet.get("free-model", ()) for m in job.models)
-    return spend(calls, status, turns, job.budget, usage, free_only=free_only)
+    return spend(
+        calls, status, turns, job.budget, usage, free_only=free_only, unfinished=unfinished
+    )
 
 
 def accounting(attempt: Attempt, s: Study, router: RouterRows) -> Row:
