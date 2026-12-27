@@ -35,8 +35,10 @@ from swarmlab.adapters.yukon_commit_golf import (
     COMPARATOR_REV,
     DEFAULT_BAKED_REPO,
     DEFAULT_STAGE_ROOT,
+    GUEST_WRAPPER,
     LANDRUN_REV,
     LEAN_TOOLCHAIN,
+    MIN_LANDLOCK_ABI,
     PACK_DIR,
     PINNED_BASE_SHA,
     PINNED_WRAPPER_SHA256,
@@ -47,9 +49,19 @@ from swarmlab.adapters.yukon_commit_golf import (
 
 REPORT_KIND = "swarmlab.commit_golf_rootfs_readiness.v1"
 GUEST_ELAN_HOME = "/srv/golf/.elan"
-GUEST_WRAPPER = "/srv/swarmlab-verifier/verify_wrapper.py"
 GUEST_INIT = "/sbin/swarm-guest-init"
 GUEST_UID = 1000
+SCRIPTS = Path(__file__).resolve().parent
+# Guest path, source in this checkout, and whether it must be executable.
+RUNTIME_FILES = (
+    (GUEST_INIT, SCRIPTS / "ticket_rootfs/swarm-guest-init", True),
+    (
+        "/usr/local/bin/swarm-vsock-agent",
+        SCRIPTS / "ticket_rootfs/swarm_vsock_agent.py",
+        True,
+    ),
+    ("/etc/swarmlab-guest.env", SCRIPTS / "commit_golf_rootfs/guest.env", False),
+)
 MIN_SYSTEMD = 257
 MIN_PYTHON_MINOR = 12
 MAX_READ_BYTES = 16 * 1024 * 1024
@@ -61,7 +73,7 @@ SETUP_COMMAND = (
     "(ROOTFS_BAKE.md section 2, step 5)."
 )
 NOT_CHECKED = (
-    "Landlock is enabled in the guest kernel with ABI >= 3",
+    f"Landlock is enabled in the guest kernel with ABI >= {MIN_LANDLOCK_ABI}",
     "the systemd user manager runs for the judge user and supports PrivatePIDs",
     "guest RAM is at least 24 GiB",
     "a writable stage volume is mounted with room for the staged .lake copies",
@@ -141,6 +153,7 @@ class Pins:
     landrun_rev: str = LANDRUN_REV
     wrapper_sha256: str = PINNED_WRAPPER_SHA256
     wrapper_uid: int = 0
+    runtime_uid: int = 0
     blobs: dict[str, str] = field(default_factory=lambda: dict(UPSTREAM_BLOBS))
 
 
@@ -732,10 +745,20 @@ def _check_guest(tree: Tree, repo: str, pins: Pins) -> list[Check]:
         system.append(f"/usr/bin/python3 is not Python 3.{MIN_PYTHON_MINOR} or newer")
     elif not tree.is_file("/usr/bin/python3") or tree.executable("/usr/bin/python3") is None:
         system.append("/usr/bin/python3 is empty or not executable")
-    if not tree.is_file(GUEST_INIT):
-        system.append(f"{GUEST_INIT}: missing, so the cluster cannot boot this image")
-    elif tree.executable(GUEST_INIT) is None:
-        system.append(f"{GUEST_INIT}: not executable, so the cluster cannot boot this image")
+
+    runtime: list[str] = []
+    for path, source, needs_exec in RUNTIME_FILES:
+        found, raw = tree.resolve(path), tree.read(path)
+        if found is None or raw is None:
+            runtime.append(f"{path}: missing, so the cluster cannot boot this image")
+        elif raw != source.read_bytes():
+            runtime.append(f"{path}: content differs from scripts/{source.relative_to(SCRIPTS)}")
+        elif found[1].uid != pins.runtime_uid or found[1].mode & 0o022:
+            runtime.append(f"{path}: must be owned by root and writable only by root")
+        elif needs_exec and tree.executable(path) is None:
+            runtime.append(f"{path}: not executable, so the cluster cannot boot this image")
+    if not tree.is_dir("/work"):
+        runtime.append("/work: missing mount point for the work disk")
 
     secrets = [f"{path}: remove" for path in CREDENTIAL_FILES if tree.resolve(path) is not None]
     for path in ("/etc/environment", "/srv/golf/.profile", "/srv/golf/.bashrc"):
@@ -768,9 +791,14 @@ def _check_guest(tree: Tree, repo: str, pins: Pins) -> list[Check]:
         _verdict(
             "guest_system",
             system,
-            f"systemd {version or ''}, Python and the guest init are present",
-            "Bake from Ubuntu 26.04 with systemd >= 257 and Python >= 3.12, and install the "
-            "SwarmLab guest init.",
+            f"systemd {version or ''} and Python are present",
+            "Bake from Ubuntu 26.04 with systemd >= 257 and Python >= 3.12.",
+        ),
+        _verdict(
+            "guest_runtime",
+            runtime,
+            "the guest init, vsock agent and guest environment match this checkout",
+            "Install the files from this checkout (ROOTFS_BAKE.md section 2, step 7).",
         ),
         _verdict(
             "no_credentials",
