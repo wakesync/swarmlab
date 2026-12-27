@@ -288,7 +288,7 @@ def test_ticket_guest_still_runs_the_agent_directly(guest: Callable[..., list[st
     assert not any("systemd" in call or "securityfs" in call for call in calls)
 
 
-# Landlock preflight ----------------------------------------------------------
+# Guest preflight ----------------------------------------------------------
 
 
 def test_probe_measures_this_kernel() -> None:
@@ -302,12 +302,16 @@ def test_probe_measures_this_kernel() -> None:
     assert wd._CommitGolfGuest.model_validate_json(done.stdout).landlock_abi >= -1
 
 
+MANAGER = "/usr/bin/systemd-run --user --wait --pipe -p PrivatePIDs=yes true"
+
+
 def _verify(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: str,
     *,
     stage_mib: int = 32768,
+    observe: Callable[[str, fc.CommandResult], fc.CommandResult] | None = None,
     request: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Send one /v1/verify through the daemon and the vsock channel of the fake VM."""
@@ -322,6 +326,8 @@ def _verify(
         if not cmd.startswith("git init"):
             commands.append(cmd)
         result = real(vm, cmd, *args, **kwargs)
+        if observe and not cmd.startswith("git init"):
+            result = observe(cmd, result)
         is_probe = "landlock_abi" in cmd
         return result.model_copy(update={"stdout": probe}) if is_probe else result
 
@@ -350,7 +356,7 @@ def _verify(
 
 def test_good_guest_is_verified_over_vsock(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reply, commands = _verify(root, monkeypatch, json.dumps(GOOD))
-    assert "landlock_abi" in commands[0] and commands[1:] == ["bash -c judge"]
+    assert "landlock_abi" in commands[0] and commands[1:] == [MANAGER, "bash -c judge"]
     assert reply["runner_receipt"]["stdout"] == "bash -c judge"
 
 
@@ -361,7 +367,7 @@ def test_good_guest_is_verified_over_vsock(root: Path, monkeypatch: pytest.Monke
         (json.dumps({**GOOD, "landlock_abi": 4}), "measured 4"),
         (json.dumps({**GOOD, "landlock_abi": 7}), "measured 7"),
         (json.dumps({**GOOD, "landlock_lsm": False}), "does not list landlock"),
-        ("", "guest probe failed"),
+        ("", "Landlock probe returned invalid output"),
     ],
 )
 def test_unfit_guest_is_refused_before_the_verification(
@@ -378,7 +384,55 @@ def test_unfit_guest_is_refused_before_the_verification(
     with pytest.raises(wd._HTTPError, match=message) as caught:
         _verify(root, monkeypatch, probe)
     assert caught.value.code == 500
+    assert MANAGER not in sent
     assert "bash -c judge" not in sent
+
+
+@pytest.mark.parametrize("failure", [1, 127, 124, "timeout", "lost"])
+@pytest.mark.parametrize("manager", [False, True], ids=["landlock", "manager"])
+def test_probe_failures_are_worker_errors(
+    root: Path, monkeypatch: pytest.MonkeyPatch, manager: bool, failure: int | str
+) -> None:
+    sent: list[str] = []
+
+    def observe(cmd: str, result: fc.CommandResult) -> fc.CommandResult:
+        sent.append(cmd)
+        if (cmd == MANAGER) != manager:
+            return result
+        if failure == "timeout":
+            raise fc.GuestTimeoutError("timeout")
+        if failure == "lost":
+            raise fc.GuestTransportError("lost")
+        stderr = "bus\nfailed\x00\x1b\x7f\u0085" + "x" * 1000
+        return result.model_copy(update={"exit_code": failure, "stderr": stderr})
+
+    with pytest.raises(wd._HTTPError, match=r"^commit\.golf preflight:") as caught:
+        _verify(root, monkeypatch, json.dumps(GOOD), observe=observe)
+    assert caught.value.code == 500
+    assert "landlock_abi" in sent[0]
+    assert sent[1:] == ([MANAGER] if manager else [])
+    message = str(caught.value)
+    assert ("user manager" if manager else "Landlock") in message
+    if manager and isinstance(failure, int):
+        assert str(failure) in message and "bus" in message and "failed" in message
+        assert message.isprintable() and len(message) < 300
+
+
+def test_both_probes_spend_the_request_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    vm = Mock()
+    vm.exec.return_value = Mock(exit_code=0, stdout=json.dumps(GOOD))
+    clock = Mock()
+    monkeypatch.setattr(wd, "time", clock)
+    clock.monotonic.side_effect = [0, 2, 5]
+    assert wd._commit_golf_preflight(vm, 10) == 5
+    assert vm.exec.call_args.kwargs["timeout_s"] == 8
+    clock.monotonic.side_effect = [0, 2, 5]
+    assert wd._commit_golf_preflight(vm, 120) == 115
+    vm.exec.assert_called_with(MANAGER, timeout_s=30)
+    clock.monotonic.side_effect = [0, 2, 10]
+    with pytest.raises(wd._HTTPError) as caught:
+        wd._commit_golf_preflight(vm, 10)
+    assert caught.value.code == 504
 
 
 def test_other_problems_are_not_probed(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -439,7 +493,7 @@ def test_commit_golf_with_a_stage_disk_is_probed_first(
 ) -> None:
     _, commands = _verify(root, monkeypatch, json.dumps(GOOD), request=request_)
     assert "landlock_abi" in commands[0]
-    assert commands[1:] == [f"bash -c {shlex.quote(request_['verify_cmd'])}"]
+    assert commands[1:] == [MANAGER, f"bash -c {shlex.quote(request_['verify_cmd'])}"]
 
 
 def test_only_commit_golf_requests_are_recognized() -> None:

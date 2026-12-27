@@ -45,10 +45,18 @@ REL=$(grep -aoE 'Linux version [0-9][^ ]*' "$KERNEL" | head -n 1 | cut -d' ' -f3
 
 Lean and the caches stay as they are, so no full bake is needed. The original image is not changed.
 
-In Ubuntu kernels vsock is a module, so the image needs the modules of this kernel. `MODULES` is the directory that contains `$REL`. If the host has them, use `MODULES=/lib/modules`. Otherwise unpack the `linux-modules` package into a scratch directory. Never unpack it onto the mounted image: `/lib` is a symlink there.
+In Ubuntu kernels vsock is a module, so the image needs the modules of this kernel. `MODULES` is the directory that contains `$REL`. Start with the host modules:
+
+```bash
+UNPACKED=
+MODULES=/lib/modules
+```
+
+If the host lacks this release, unpack the `linux-modules` package into a scratch directory. Never unpack it onto the mounted image: `/lib` is a symlink there.
 
 ```bash
 MODULES_DEB=/path/to/linux-modules-7.0.0-56-generic.deb
+MODULES=
 UNPACKED=$(mktemp -d)
 dpkg-deb -x "$MODULES_DEB" "$UNPACKED"
 # Packages use one of these two layouts.
@@ -60,7 +68,7 @@ done
 Check the name before the copy. If this fails, the modules belong to another kernel:
 
 ```bash
-ls -d "$MODULES/$REL/kernel/net/vmw_vsock"
+test -n "$MODULES" && ls -d "$MODULES/$REL/kernel/net/vmw_vsock"
 ```
 
 Copy the image and mount the copy. Continue only if the mount worked:
@@ -75,10 +83,92 @@ install -D -o root -g root -m 0755 scripts/ticket_rootfs/swarm-guest-init /mnt/g
 install -D -o root -g root -m 0755 scripts/ticket_rootfs/swarm_vsock_agent.py /mnt/golf/usr/local/bin/swarm-vsock-agent
 install -D -o root -g root -m 0644 scripts/commit_golf_rootfs/guest.env /mnt/golf/etc/swarmlab-guest.env
 install -d -o root -g root -m 0755 /mnt/golf/work
-ls -l /mnt/golf/usr/sbin/modprobe
+chroot /mnt/golf /usr/sbin/modprobe --version
 ```
 
-`modprobe` must exist in the image (package `kmod`). Then add the modules. A package has no `modules.dep`, so `depmod` must create it:
+If `modprobe` is missing, install `kmod` on the mounted **copy** using one of the two methods below. The guest itself never has a network.
+
+**Build host with network (tested on the first image).** The Ubuntu 26.04.1 (`resolute`) image lacked both `kmod` and `libkmod2`. Installing `kmod` with apt pulled in `libkmod2`; both were `34.2-2ubuntu2` in that run, not required versions. `/usr/sbin/modprobe` then linked to `../bin/kmod`.
+
+Use a private mount namespace so even an interrupted build cannot leave new bind mounts on the host. Check that the loop device backs the copy and the bind targets are free. Move the image's resolver file aside, including a dangling symlink, rather than copying through it:
+
+```bash
+unshare --mount --propagation private bash -s -- "$IMAGE" <<'BUILD'
+(
+  set -eu
+  root=/mnt/golf
+  mountpoint -q "$root"
+  device=$(findmnt -n -o SOURCE --mountpoint "$root")
+  losetup -l -j "$1" -n -O NAME | grep -Fx -- "$device"
+  for dir in proc sys dev; do
+    test -d "$root/$dir" && test ! -L "$root/$dir" || exit 1
+    if mountpoint -q "$root/$dir"; then exit 1; fi
+  done
+  resolver=$root/etc/resolv.conf
+  saved=$(mktemp -d "$root/etc/resolver.XXXXXXXX")
+  cleanup() {
+    rc=$?
+    for dir in dev sys proc; do
+      if mountpoint -q "$root/$dir"; then umount "$root/$dir" || rc=1; fi
+    done
+    if [ -e "$saved/original" ] || [ -L "$saved/original" ]; then
+      mv -Tf -- "$saved/original" "$resolver" || rc=1
+    elif [ -f "$saved/absent" ]; then
+      rm -f -- "$resolver" "$saved/absent" || rc=1
+    fi
+    rmdir "$saved" || rc=1
+    exit "$rc"
+  }
+  trap cleanup EXIT
+  if [ -e "$resolver" ] || [ -L "$resolver" ]; then
+    mv -T -- "$resolver" "$saved/original"
+  else
+    touch "$saved/absent"
+  fi
+  cp -L --remove-destination /etc/resolv.conf "$resolver"
+  for dir in proc sys dev; do mount --bind "/$dir" "$root/$dir"; done
+  chroot "$root" /bin/sh -ec '
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends kmod
+    apt-get clean
+  '
+)
+BUILD
+```
+
+Stop on error. Only after the binds are gone and the resolver is restored, clean the package lists and verify the installation:
+
+```bash
+chroot /mnt/golf /bin/sh -ec 'rm -rf /var/lib/apt/lists/*; /usr/sbin/modprobe --version'
+```
+
+**Offline alternative (not tried on the image).** Check the release, architecture and installed packages first:
+
+```bash
+cat /mnt/golf/etc/os-release
+chroot /mnt/golf dpkg --print-architecture
+chroot /mnt/golf dpkg-query -W
+```
+
+On a separate builder, download `libkmod2_*.deb`, `kmod_*.deb` and all other missing dependencies from the signed Ubuntu repositories for that release and architecture, matching the versions installed in the image. Put only those `.deb` files in `DEBS` on the host. The guest never has a network. Do not extract the packages onto the mount. Use the image's `dpkg` so `/var/lib/dpkg/status` records the installation:
+
+```bash
+(
+  set -eu
+  DEBS=/path/to/kmod-bundle
+  bundle=$(mktemp -d /mnt/golf/var/tmp/kmod.XXXXXXXX)
+  trap 'rm -rf -- "$bundle"' EXIT
+  cp "$DEBS"/*.deb "$bundle/"
+  unshare --net chroot /mnt/golf /bin/sh -ec 'dpkg -i "$1"/*.deb' sh "${bundle#/mnt/golf}"
+  chroot /mnt/golf dpkg --audit
+  chroot /mnt/golf /usr/sbin/modprobe --version
+)
+```
+
+Stop on any error or audit output. Before unmounting, check that the temporary bundle and its `.deb` files are gone, even after an interrupted install. No host filesystems need to be bound into the copy.
+
+Then add the modules. A package has no `modules.dep`, so `depmod` must create it:
 
 ```bash
 mkdir -p /mnt/golf/usr/lib/modules
@@ -151,7 +241,7 @@ print("identical:", runs[0]["runner_receipt"]["stdout"] == runs[1]["runner_recei
 PY
 ```
 
-Expected: two lines that start with `0 True`, have the same environment digest, the score `405449900236800.0` and the output digest `c925963bb3`, then `identical: True`. The manual replays took about 1230 seconds each. The first request also copies the image.
+Expected: two lines that start with `0 True`, have the same environment digest, the score `405449900236800.0` and the output digest `c925963bb3`, then `identical: True`. The manual replays took about 1230 seconds each. On an 80 GB image, allow about ten extra minutes on the first request for hashing and copying before the guest boots.
 
 Stop the worker with `kill %1`.
 
@@ -162,6 +252,7 @@ Stop the worker with `kill %1`.
 | `commit.golf needs a worker with --jailed-verify and --stage-mib` | The request reached a worker that was not started as in step 4 |
 | `commit.golf preflight: guest Landlock ABI must be >= 8, measured ...` | Wrong guest kernel |
 | `commit.golf preflight: /sys/kernel/security/lsm ... does not list landlock` | Landlock is not in the kernel's LSM list, or `securityfs` is not mounted |
+| `commit.golf preflight: systemd user manager ...` | The judge user could not run a transient unit with `PrivatePIDs=yes`. A slow probe usually reports `exit code 124` (the guest agent ends it) rather than `timed out` (host limit). Check `user@1000.service`, `XDG_RUNTIME_DIR=/run/user/1000` and systemd >= 257 in the guest |
 | `worker operation failed`, log says `vsock guest unavailable` | The guest did not boot, or it has no vsock module for this kernel. The init writes `no vsock: ...` to the guest console, but the worker discards that console. Check the image with step 3 and the `modprobe --show-depends` command of step 2 |
 | `worker operation failed`, log says `guest kernel is a symlink or differs from the expected SHA-256` | The kernel file was replaced after the start |
 | `insufficient ramdisk space` | `STATE` is too small for the image copy and the stage disk |
