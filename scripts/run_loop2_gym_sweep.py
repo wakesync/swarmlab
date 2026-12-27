@@ -4,6 +4,14 @@
     python3 -B scripts/run_loop2_gym_sweep.py --teacher deepseek-v4.1-flash \\
         --out-dir .runs/loop2 --max-budget-usd 2 --max-episodes 64 --dry-run-plan
 
+Without --pack this sweeps 16 train families. For all 32 Python families, add::
+
+    --pack cpu-perf-regression-v1 --pack oss-ticket-pack-v1 --pack algo-opt-pack-v1
+
+Leave out rust-perf-pack-v1: it is not ready for training data. No guest image has a Rust
+toolchain, the near-duplicate checker cannot read the pack, and the held-out evaluation sets
+have no Rust task.
+
 Each episode is one router call: one user prompt, one answer holding a unified diff. The
 script never runs model-written code and never grades it, so every row says
 ``witness_verified: false``. Only a jailed Witness receipt may change that.
@@ -47,8 +55,10 @@ from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.adapters import algo_opt_pack as algo
 from swarmlab.adapters import cpu_perf_regression as cpu
 from swarmlab.adapters import oss_ticket_pack as oss
+from swarmlab.adapters import rust_perf_pack as rust
 from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_symlinks_in_path
 from swarmlab.harness.live_agent import wire_prompt_token_upper_bound
 from swarmlab.harness.reasoning import parse_message
@@ -121,23 +131,65 @@ def _pinned(path: Path, sha256: object) -> str:
     return data.decode()
 
 
+def _python_task(
+    pack: str, split: Split, root: Path, task: cpu.Task | algo.Task, may: str
+) -> GymTask:
+    if task.split != split or task.never_train is not (split == "held_out"):
+        raise ValueError("split drift")
+    base = _pinned(root / "target.py", task.sha256["target.py"])
+    public = _pinned(root / "test_public.py", task.sha256["test_public.py"])
+    prompt = (
+        f"Optimize `solve` in `target.py` to run at least {task.expected_speedup}x faster.\n"
+        "Keep its signature, exact ordered output and behavior on every edge case. Inputs are "
+        f"immutable. You may import only from {may}.\n\n"
+        f"target.py:\n```python\n{base}```\n\n"
+        f"test_public.py:\n```python\n{public}```\n\n" + _ANSWER_FORMAT.format(name="target.py")
+    )
+    return GymTask(pack, task.task_id, split, "target.py", base, prompt)
+
+
 def _cpu_tasks(pack: str, split: Split) -> list[GymTask]:
+    may = "collections, bisect, heapq, itertools, math, statistics and array"
+    return [
+        _python_task(pack, split, cpu.PACK / task.task_id, task, may)
+        for task in cpu.list_tasks(split)
+    ]
+
+
+def _algo_tasks(pack: str, split: Split) -> list[GymTask]:
+    may = (
+        "collections, bisect, heapq, itertools, math, statistics, array and functools. "
+        "Do not set attributes or use names that start with an underscore"
+    )
+    return [
+        _python_task(pack, split, algo.PACK / task.task_id, task, may)
+        for task in algo.load_tasks(split, allow_held_out=split == "held_out")
+    ]
+
+
+def _rust_tasks(pack: str, split: Split) -> list[GymTask]:
+    # This checks the pinned lock and every file it names.
+    found = rust.list_tasks(split, allow_held_out=split == "held_out")
+    root = ROOT / "problems" / pack
+    hashes = cast(Row, json.loads((root / "lock.json").read_text()))
     tasks: list[GymTask] = []
-    for task in cpu.list_tasks(split):
+    for task in found:
         if task.split != split or task.never_train is not (split == "held_out"):
             raise ValueError("split drift")
-        root = cpu.PACK / task.task_id
-        base = _pinned(root / "target.py", task.sha256["target.py"])
-        public = _pinned(root / "test_public.py", task.sha256["test_public.py"])
+        name = f"{task.task_id}/target.rs"
+        base = _pinned(root / name, hashes[name])
+        # The pack's own instructions ask for a whole file. This sweep asks for a diff, which
+        # witness_verify_pack.py applies.
         prompt = (
-            f"Optimize `solve` in `target.py` to run at least {task.expected_speedup}x faster.\n"
-            "Keep its signature, exact ordered output and behavior on every edge case. Inputs are "
-            "immutable. You may import only from collections, bisect, heapq, itertools, math, "
-            "statistics and array.\n\n"
-            f"target.py:\n```python\n{base}```\n\n"
-            f"test_public.py:\n```python\n{public}```\n\n" + _ANSWER_FORMAT.format(name="target.py")
+            "Optimize `solve` in `target.rs` to run at least 1.15x faster.\n"
+            "Keep its signature and the exact semantics in its leading comment for every input "
+            "slice of length 0 through 65535. It is compiled as optimized, stable Rust 2021 "
+            "without std. Use only core and the preimported Vec and vec!. Write safe ASCII code "
+            "with // comments. Imports, modules, attributes, strings, characters, block "
+            "comments, other macros, FFI, static items, impls and traits are refused.\n\n"
+            f"target.rs:\n```rust\n{base}```\n\n" + _ANSWER_FORMAT.format(name="target.rs")
         )
-        tasks.append(GymTask(pack, task.task_id, split, "target.py", base, prompt))
+        tasks.append(GymTask(pack, task.task_id, split, "target.rs", base, prompt))
     return tasks
 
 
@@ -172,7 +224,12 @@ def _oss_tasks(pack: str, split: Split) -> list[GymTask]:
 PACKS: dict[str, Callable[[str, Split], list[GymTask]]] = {
     "cpu-perf-regression-v1": _cpu_tasks,
     "oss-ticket-pack-v1": _oss_tasks,
+    "algo-opt-pack-v1": _algo_tasks,
+    "rust-perf-pack-v1": _rust_tasks,
 }
+# Sweeps started before the other packs were added resume only with the same tasks. Their
+# held-out tasks are also the eight that gym_eval scores without a bundle.
+DEFAULT_PACKS = ("cpu-perf-regression-v1", "oss-ticket-pack-v1")
 
 
 def load_tasks(
@@ -1260,7 +1317,12 @@ def build_parser() -> argparse.ArgumentParser:
     add = parser.add_argument
     add("--teacher", required=True, help="Exact open-weight checkpoint the router must report")
     add("--route", help="Router model name, oss:<backend>. Default: oss:<teacher>")
-    add("--pack", action="append", choices=sorted(PACKS), help="Repeatable. Default: all packs")
+    add(
+        "--pack",
+        action="append",
+        choices=sorted(PACKS),
+        help=f"Repeatable. Default: {', '.join(DEFAULT_PACKS)}",
+    )
     add("--task", action="append", help="Repeatable train task as pack:task. Default: all tasks")
     add("--out-dir", required=True, type=Path)
     add("--max-budget-usd", required=True, type=_positive_float)
@@ -1304,7 +1366,7 @@ def parse_settings(args: argparse.Namespace) -> Settings:
     return Settings(
         teacher=teacher,
         route=route,
-        packs=tuple(dict.fromkeys(args.pack or PACKS)),
+        packs=tuple(dict.fromkeys(args.pack or DEFAULT_PACKS)),
         samples=args.samples_per_task,
         max_tokens=args.max_tokens,
         temperature=args.temperature,

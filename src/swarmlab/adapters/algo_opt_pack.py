@@ -50,6 +50,13 @@ class Result:
     abba_ns: tuple[tuple[int, ...], ...] = ()
     seeds: tuple[int, ...] = ()
     error: str = ""
+    # True if the result says something about the submission: a completed measurement, a refused
+    # source, or failed tests that the worker reported without an error of its own.
+    conclusive: bool = False
+
+
+class _Refused(ValueError):
+    """The submission itself is unusable."""
 
 
 def parse_task_id(task_id: str) -> str:
@@ -326,9 +333,9 @@ def verify_candidate(
         if type(allow_held_out) is not bool:
             return Result(error="allow_held_out must be bool")
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
-            raise ValueError("empty submission")
+            raise _Refused("empty submission")
         if len(candidate_code_or_patch.encode("utf-8")) > MAX_CANDIDATE_BYTES:
-            raise ValueError("candidate too large")
+            raise _Refused("candidate too large")
         if (
             paired is not True
             or type(reps) is not int
@@ -357,9 +364,13 @@ def verify_candidate(
         root = PACK / task.task_id
         if (task_dir / "test_public.py").read_bytes() != (root / "test_public.py").read_bytes():
             raise ValueError("public drift")
-        source = _source(candidate_code_or_patch, (root / "target.py").read_text(encoding="utf-8"))
+        base = (root / "target.py").read_text(encoding="utf-8")
+        try:
+            source = _source(candidate_code_or_patch, base)
+        except ValueError as exc:
+            raise _Refused("submission") from exc
         if len(source.encode("utf-8")) > MAX_CANDIDATE_BYTES:
-            raise ValueError("candidate too large")
+            raise _Refused("candidate too large")
         leg_timeout_s = min(10.0, max(1.0, float(timeout_s) / 2.0))
         cmd = [
             sys.executable,
@@ -374,7 +385,9 @@ def verify_candidate(
             cmd.extend(["--seeds", ",".join(str(s) for s in validated_seeds)])
         stdout = _run_bench(cmd, source, timeout_s=float(timeout_s))
         raw = json.loads(stdout)
-        if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys():
+        if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys() - {
+            "conclusive"
+        }:
             raise ValueError("schema")
         data = cast(dict[str, Any], raw)
         rows = cast(list[list[int]], data["abba_ns"])
@@ -419,7 +432,11 @@ def verify_candidate(
             raise ValueError("verdict")
         data["abba_ns"] = tuple(tuple(row) for row in rows)
         data["seeds"] = tuple(seeds)
-        return Result(**data)
+        # Failed tests after the hidden ones passed can also mean an invalid baseline timing.
+        failed_tests = not data["hidden_passed"] and not data["error"]
+        return Result(**data, conclusive=data["verdict"] == "pass" or failed_tests)
+    except _Refused:
+        return Result(error="invalid submission or worker failure", conclusive=True)
     except (
         OSError,
         ValueError,

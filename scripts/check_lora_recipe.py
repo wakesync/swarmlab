@@ -3,12 +3,14 @@
 
     python3 -B scripts/run_loop2_gym_sweep.py --teacher <model> --out-dir <new> \\
         --include-held-out --held-out-out-dir <other> --max-budget-usd 1 --max-episodes 1 \\
-        --dry-run-plan > registry.json
+        --pack cpu-perf-regression-v1 --pack oss-ticket-pack-v1 --pack algo-opt-pack-v1 \\
+        --pack rust-perf-pack-v1 --dry-run-plan > registry.json
     python3 -B scripts/check_lora_recipe.py --recipe recipe.json --ablation-dir ablation \\
         --export-dir export --held-out-registry registry.json --out lora_experiment_lock.json
 
 The recipe is compared with the plan that scripts/train_gym_lora.py computes for this
 ablation, and the registry with the pack files in this checkout, which must be trusted. The
+registry must name all four packs, also when the ablation uses fewer. The
 trainer does not read the lock: before launch, compare the fields its --dry-run-plan output
 shares with training_plan. A live run starts training as soon as it has written plan.json.
 See swarmlab.rlvr.lora_recipe_lock for the formats and for what the checks cannot show.

@@ -42,6 +42,10 @@ class Result:
     abba_ns: tuple[tuple[int, ...], ...] = ()
     error: str = ""
     seed: int = CALIBRATION_SEED
+    # True if the result says something about the submission: a completed measurement, a refused
+    # source or a wrong output. A failed compiler or driver run is not, because a full disk
+    # looks the same as a bad program.
+    conclusive: bool = False
 
 
 def _read(path: Path, digest: str | None = None) -> bytes:
@@ -231,6 +235,7 @@ def _score(output: str, reps: int, changed: bool, seed: int = CALIBRATION_SEED) 
             hidden_passed=output == "workload",
             error=output,
             seed=seed,
+            conclusive=True,
         )
     times = tuple(int(x) for x in output.splitlines())
     if len(times) != 4 * reps or min(times) <= 0:
@@ -239,7 +244,7 @@ def _score(output: str, reps: int, changed: bool, seed: int = CALIBRATION_SEED) 
     ratios = sorted((a + d) / (b + c) for a, b, c, d in rows)
     speed = median(ratios)
     improved = changed and reps >= 5 and speed >= 1.15 and ratios[(reps - 1) // 4] > 1.05
-    return Result("pass", True, True, speed, improved, rows, seed=seed)
+    return Result("pass", True, True, speed, improved, rows, seed=seed, conclusive=True)
 
 
 def verify_candidate(
@@ -257,7 +262,11 @@ def verify_candidate(
     try:
         if type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("invalid repetitions")
-        source = _source(candidate_code)
+        try:
+            source = _source(candidate_code)
+        except ValueError:
+            error = "invalid submission or worker failure"
+            return Result(error=error, seed=seed, conclusive=True)
         workspace = _workspace(expected_task_id, allow_held_out=allow_held_out)
         if task_dir.is_symlink() or any(p.is_symlink() for p in task_dir.parents):
             raise ValueError("symlink workspace")
