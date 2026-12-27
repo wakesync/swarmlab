@@ -2,8 +2,9 @@
 
 import argparse
 import fcntl
-import importlib
+import importlib.util
 import json
+import math
 import signal
 import subprocess
 import sys
@@ -39,7 +40,12 @@ from swarmlab.telemetry import TelemetryStore
 from test_two_stage_witness import StubWorker
 from witness_signing import WITNESS_KEY, seal, sign_receipt
 
-a: Any = importlib.import_module("scripts.run_coordination_ablation")
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_coordination_ablation.py"
+spec = importlib.util.spec_from_file_location(SCRIPT.stem, SCRIPT)
+assert spec and spec.loader
+a: Any = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = a
+spec.loader.exec_module(a)
 
 type Row = dict[str, Any]
 ZERO = "0" * 64
@@ -49,6 +55,20 @@ BOARD = "af" * 32
 
 @pytest.fixture
 def study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Row:
+    # Real Git provenance without requiring the developer checkout to be clean.
+    checkout = tmp_path / "checkout"
+    script = checkout / "scripts" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    script.write_bytes(SCRIPT.read_bytes())
+    (checkout / "src").mkdir()
+    (checkout / "src/fixture.py").write_text("x=1\n")
+    for args in (
+        ("init", "-q"),
+        ("add", "src", "scripts"),
+        ("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture"),
+    ):
+        subprocess.run(["git", *args], cwd=checkout, check=True)
+    monkeypatch.setattr(a, "__file__", str(script))
     monkeypatch.setenv("SWARMLAB_BOARD_SEED", BOARD)
     monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "w" * 32)
     path = tmp_path / "problem.json"
@@ -244,7 +264,7 @@ def fleet(
         dict(
             run_id=rid,
             problem_digest=canonical_sha256(p.model_dump(mode="json")),
-            budget=dict(spent_usd=1, cap_usd=80),
+            budget=dict(spent_usd=1, cap_usd=80, held_calls=0),
             episodes_target=1,
             started_at=NOW,
             updated_at="2026-01-01T00:00:05Z",
@@ -362,8 +382,12 @@ def test_offline(
         "--baseline-receipt",
         str(baseline),
         "--code-commit",
-        "b" * 40,
+        report["code"]["commit"],
     ]
+    assert report["code"]["commit"] == a.read(root / "code.json")["commit"]
+    with pytest.raises(SystemExit):
+        a.main([*export[:-1], "b" * 40, *(f"--hostile-mutant={d}" for d in hashes)])
+    assert not dest.exists() and "--code-commit" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         a.main([*export, *(f"--hostile-mutant={d}" for d in reversed(hashes))])
     assert not dest.exists() and "in order" in capsys.readouterr().err
@@ -396,6 +420,7 @@ def test_offline(
         )
         assert json.loads(verified.stdout)["verdict"] == "VALID"
         swarm = a.read(bundle / "publication_manifest.json")["swarm"]
+        assert swarm["code_commit"] == report["code"]["commit"]
         assert Decimal(swarm["spend_usd"]) == 2 and "not cash paid" in swarm["spend_basis"]
         for path in root.glob("*/ledger/receipts/*.json"):
             if not distinct or a.read(path)["patch_sha256"] == bundle.name:
@@ -421,7 +446,9 @@ def test_offline(
 def test_spend(tmp_path: Path) -> None:
     router = tmp_path / "events.jsonl"
     status = dict(
-        run_id="mine", budget=dict(spent_usd=1), summary=dict(cost_usd=1, legs=[dict(spent_usd=1)])
+        run_id="mine",
+        budget=dict(spent_usd=1, held_calls=0),
+        summary=dict(cost_usd=1, legs=[dict(spent_usd=1)]),
     )
     turn = dict(cost_usd=1, prompt_tokens=1, completion_tokens=2)
     row = dict(**turn, http=200, run_id="mine", equiv_cost_usd=1, paid_nusd=4)
@@ -429,7 +456,7 @@ def test_spend(tmp_path: Path) -> None:
         cached = a.spend([dict(row, equiv_cost_usd=price)], status, [turn], 1)
         assert cached and cached["equiv_usd"] == price and cached["held_usd"] == 0
     assert a.spend([row], status, [turn], 0.5) is None
-    held = dict(status, budget=dict(spent_usd=2))
+    held = dict(status, budget=dict(spent_usd=2, held_calls=1))
     assert a.spend([row], held, [turn], 2) is None
     assert a.spend([row, dict(UNAVAILABLE, run_id="mine", paid_nusd=1)], held, [turn], 2) is None
     late = a.spend([row, dict(row, prompt_tokens=7)], held, [turn], 2)
@@ -550,7 +577,7 @@ def test_holds_and_local_rejection() -> None:
         booked = 2 if event["http"] >= 500 else 0
         status = dict(
             run_id=event["run_id"],
-            budget=dict(spent_usd=booked),
+            budget=dict(spent_usd=booked, held_calls=int(booked > 0)),
             summary=dict(cost_usd=0, legs=[dict(spent_usd=0, stop_reason="llm_error")]),
         )
         costs = a.spend([event], status, [], 2)
@@ -579,7 +606,7 @@ def scripted(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[s
     status["episodes_target"] = opts.episodes
     if number == 1:
         summary["stop_reason"] = "cluster budget exhausted"
-        status["budget"]["spent_usd"] = 80
+        status["budget"].update(spent_usd=80, held_calls=1)
         with (root / "router.jsonl").open("a") as out:
             out.write(json.dumps(dict(UNAVAILABLE, run_id=opts.run_id)) + "\n")
     else:
@@ -601,7 +628,7 @@ def test_partial_cli_retry(study: Row, tmp_path: Path) -> None:
 
     def cli(*args: str, code: int = 0) -> subprocess.CompletedProcess[str]:
         # Use the actual script entry point, replacing only the fleet process.
-        start = "import sys,runpy,subprocess; sys.path.insert(0,'tests'); import test_coordination_ablation as t; subprocess.run=t.scripted; runpy.run_path('scripts/run_coordination_ablation.py',run_name='__main__')"
+        start = f"import sys,runpy,subprocess; sys.path.insert(0,'tests'); import test_coordination_ablation as t; subprocess.run=t.scripted; runpy.run_path({a.__file__!r},run_name='__main__')"
         result = subprocess.run(
             [sys.executable, "-B", "-c", start, str(config), "--root", str(root), *args],
             capture_output=True,
@@ -621,6 +648,7 @@ def test_partial_cli_retry(study: Row, tmp_path: Path) -> None:
     partial = json.loads(cli(*report, code=1).stdout)
     assert len(partial["runs"]) == 5 and partial["missing_cells"][0]["run_id"] == failed
     assert partial["failed_attempts"][0]["spend"]["paid_nusd"] == 42
+    assert partial["study_spend"]["attempts"] == 6
     quality = partial["paired"]["PScNMP"]["quality"]
     assert quality["pairs"] == 2 and not quality["exploratory_win"]
     assert quality["note"] == "insufficient blocks for win claim"
@@ -635,6 +663,13 @@ def test_partial_cli_retry(study: Row, tmp_path: Path) -> None:
     assert len(set(launched)) == len(launched) == 7 and launched[-1] == failed + "-r1"
     done = json.loads(cli(*report).stdout)
     assert done["study_spend"]["known_paid_nusd"] == 7 * 42
+    claimed = {p.stem for p in (root / "attempts").glob("*.jsonl")}
+    accounted = [r["run_id"] for r in done["runs"] + done["failed_attempts"]]
+    assert (
+        set(accounted) == claimed
+        and len(accounted) == len(claimed) == done["study_spend"]["attempts"]
+    )
+    assert sum(r["attempts"] for r in done["arm_totals"].values()) == len(claimed)
     costs = done["arm_totals"][order[1]["arm"]]
     assert costs["retries"] == costs["failed_runs"] == 1 and costs["known_paid_nusd"] == 4 * 42
     assert costs["failed_episodes"] == 4
@@ -807,6 +842,18 @@ def test_unsigned_pass_and_terminal_failures(study: Row, tmp_path: Path) -> None
     report, evidence = a.evaluate(s, problem, jobs, design, tmp_path / "router.jsonl")
     assert not evidence and not report["runs"] and len(report["missing_cells"]) == 2
     assert all("unsigned" in r["reason"] for r in report["missing_cells"])
+    assert report["study_spend"]["known_equiv_usd"] == 2
+    assert report["study_spend"]["unknown_attempts"] == 0
+    assert all(item["known_equiv_usd"] == 1 for item in report["arm_totals"].values())
+    assert {item["run_id"] for item in report["failed_attempts"]} == {j.run_id for j in jobs}
+    assert report["study_spend"]["attempts"] == 2
+    changed = jobs[0].directory / "status.json"
+    changed.write_text(json.dumps(dict(a.read(changed), updated_at=NOW)))
+    audited, _ = a.evaluate(s, problem, jobs, design, tmp_path / "router.jsonl")
+    assert audited["study_spend"]["known_equiv_usd"] == 1
+    assert (
+        audited["study_spend"]["unknown_attempts"] == 1 and audited["study_spend"]["attempts"] == 2
+    )
     job = jobs[0]
     status = a.read(job.directory / "status.json")
     status["summary"]["infra_error"] = True
@@ -865,7 +912,7 @@ def test_known_zero_retry_and_timeout_export(study: Row, tmp_path: Path) -> None
                 run_id=opts.run_id,
                 problem_digest=design["problem_digest"],
                 episodes_target=1,
-                budget=dict(cap_usd=80, spent_usd=0),
+                budget=dict(cap_usd=80, spent_usd=0, held_calls=0),
                 summary=dict(episodes_finished=1, errors=1, stop_reason="episodes complete"),
             ),
         )
@@ -875,6 +922,9 @@ def test_known_zero_retry_and_timeout_export(study: Row, tmp_path: Path) -> None
         assert len(a.run(s, jobs, design, root, Decimal(160))) == 2
     partial, _ = a.evaluate(s, problem, jobs, design, log)
     assert [r["spend"]["equiv_usd"] for r in partial["failed_attempts"]] == [0, 0]
+    (jobs[0].directory / "journals").mkdir()
+    assert not a.never_called(jobs[0], s)
+    (jobs[0].directory / "journals").rmdir()
     free = s.model_copy(update={"models": ("m:free",)})
     assert not a.never_called(jobs[1], free)
     status = jobs[1].directory / "status.json"
@@ -882,6 +932,24 @@ def test_known_zero_retry_and_timeout_export(study: Row, tmp_path: Path) -> None
     status.write_text(json.dumps(dict(a.read(status), updated_at=NOW)))
     assert not a.never_called(jobs[1], s)
     status.write_bytes(saved)
+    finish = jobs[1].directory / "finished.json"
+    saved_finish = finish.read_bytes()
+    finish.unlink()
+    assert not a.never_called(jobs[1], s)
+    for reason, booked in (("", 0), ("episodes complete", 1)):
+        invalid = json.loads(saved)
+        invalid["summary"]["stop_reason"] = reason
+        invalid["budget"].update(spent_usd=booked, held_calls=int(booked > 0))
+        status.write_text(json.dumps(invalid))
+        finish.write_text(
+            json.dumps(dict(json.loads(saved_finish), status_digest=canonical_sha256(invalid)))
+        )
+        assert not a.never_called(jobs[1], s)
+    finish.write_bytes(saved_finish)
+    status.write_bytes(saved)
+    log.write_text('{"unfinished":')
+    torn, _ = a.evaluate(s, problem, jobs, design, log)
+    assert torn["study_spend"]["unknown_attempts"] == 2 and torn["router_log_unfinished"]
     log.write_text("corrupt\n")
     assert a.evaluate(s, problem, jobs, design, log)[0]["study_spend"]["unknown_attempts"] == 2
 
@@ -907,7 +975,7 @@ def test_known_zero_retry_and_timeout_export(study: Row, tmp_path: Path) -> None
         root=root,
         publisher_seed=publisher,
         baseline_receipt=baseline,
-        code_commit="b" * 40,
+        code_commit=report["code"]["commit"],
         export=dest,
         hostile_mutant=s.hostile_mutants,
     )
@@ -920,3 +988,266 @@ def test_known_zero_retry_and_timeout_export(study: Row, tmp_path: Path) -> None
         assert (dest / "witness_receipts" / f"{r.receipt_id}.json").exists() == (
             r.verdict == "pass"
         )
+
+
+def test_failed_spend_requires_reconciliation(study: Row, tmp_path: Path) -> None:
+    s = a.Study.model_validate(dict(study, episodes=1, replicates=1))
+    p, jobs, design = a.plan(s, tmp_path)
+
+    def crash(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        fleet(argv)
+        return subprocess.CompletedProcess(argv, 1)
+
+    with patch.object(subprocess, "run", side_effect=crash):
+        assert len(a.run(s, jobs, design, tmp_path, Decimal(160))) == 2
+    log = tmp_path / "router.jsonl"
+    good = log.read_text().splitlines()[1] + "\n"
+    for tail in (json.dumps(dict(REFUSED, run_id=jobs[0].run_id)) + "\n", '{"run_id":'):
+        log.write_text(good + tail)
+        report, _ = a.evaluate(s, p, jobs, design, log)
+        assert report["failed_attempts"][0]["spend"] is None
+        assert (
+            report["study_spend"]["known_equiv_usd"] == 1
+            and report["study_spend"]["unknown_attempts"] == 1
+        )
+        assert report["router_log_unfinished"] == (not tail.endswith("\n"))
+    (jobs[0].directory / "telemetry.sqlite").unlink()
+    log.write_text(good)
+    assert a.evaluate(s, p, jobs, design, log)[0]["study_spend"]["unknown_attempts"] == 1
+    (jobs[1].directory / "finished.json").unlink()
+    interrupted = a.evaluate(s, p, jobs, design, log)[0]["failed_attempts"][1]
+    assert interrupted["spend"] is None and interrupted["router_lower_bound"]["equiv_usd"] == 1
+
+
+def test_source_changes_before_next_claim(study: Row, tmp_path: Path) -> None:
+    s = a.Study.model_validate(dict(study, episodes=1, replicates=1))
+    root = tmp_path / "study"
+    p, jobs, design = a.plan(s, root)
+    changed = Path(a.__file__).parents[1] / "src/added.py"
+
+    def change(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        changed.write_text("y=1\\n")
+        return fleet(argv)
+
+    with patch.object(subprocess, "run", side_effect=change) as launch:
+        with pytest.raises(ValueError, match="source or script changed"):
+            a.run(s, jobs, design, root, Decimal(160))
+        assert launch.call_count == 1 and not jobs[1].manifest.exists()
+    report, _ = a.evaluate(s, p, jobs, design, root / "router.jsonl")
+    assert not report["same_code"] and len(report["runs"]) == 1
+    assert report["code"] == a.read(root / "code.json") and report["code"]["clean"]
+    other = tmp_path / "other"
+    _, jobs, design = a.plan(s, other)
+    with patch.object(subprocess, "run", side_effect=fleet) as launch:
+        with pytest.raises(ValueError, match="clean"):
+            a.run(s, jobs, design, other, Decimal(160))
+        assert not launch.called
+        assert not a.run(s, jobs, design, other, Decimal(160), allow_non_exportable=True)
+    assert not a.read(other / "code.json")["clean"]
+    assert not a.evaluate(s, p, jobs, design, other / "router.jsonl")[0]["srps_exportable"]
+
+
+@pytest.mark.parametrize("direction,sign", [("maximize", 1), ("minimize", -1)])
+def test_between_arm_floor(study: Row, tmp_path: Path, direction: str, sign: int) -> None:
+    s = a.Study.model_validate(dict(study, blocks=8, noise_floor_ratio=0.01))
+    _, jobs, design = a.plan(s, tmp_path)
+    for improvement in (0.001, 0.02, 0.03):
+        rows = [
+            dict(
+                **j.identity,
+                quality=2 + (sign * improvement if j.arm == "PScNMP" else 0),
+                time_to_best_s=None,
+                wall_s=1,
+                spend=dict(equiv_usd=1, paid_nusd=1),
+                **dict.fromkeys(a.COUNTERS, 0),
+            )
+            for j in jobs
+        ]
+        q = a.paired(s, design, rows, direction)["paired"]["PScNMP"]["quality"]
+        assert q["exploratory_win"] == (improvement > 0.02)
+        assert q["noise_floor"] == 0.02 and q["direction_only"]["p_value"] == 1 / 256
+        assert "significant" not in q["direction_only"] and "mean_delta" not in q["test"]
+        assert math.isclose(q["test"]["mean_delta_above_floor"], improvement - 0.02, abs_tol=1e-12)
+
+
+def test_commit_only_change_refuses_resume(study: Row, tmp_path: Path) -> None:
+    s = a.Study.model_validate(dict(study, episodes=1, replicates=1))
+    _, jobs, design = a.plan(s, tmp_path)
+    with patch.object(subprocess, "run", side_effect=fleet):
+        assert not a.run(s, jobs, design, tmp_path, Decimal(160))
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "docs",
+            "--allow-empty",
+        ],
+        cwd=Path(a.__file__).parents[1],
+        check=True,
+    )
+    with pytest.raises(ValueError, match="commit changed"):
+        a.run(s, jobs, design, tmp_path, Decimal(160))
+
+
+@pytest.mark.parametrize(
+    "success,failed,ports,logged,known",
+    [
+        (False, 3, 0, 3, True),  # complete outage
+        (False, 3, 0, 2, False),  # one 503 missing
+        (True, 1, 0, 1, True),  # a single large reservation alongside a completed turn
+        (True, 3, 0, 1, False),  # one row cannot cover three unanswered calls
+        (True, 1, 1, 1, False),  # the finished episode also lost a port call
+    ],
+)
+def test_holds_per_call(
+    study: Row, tmp_path: Path, success: bool, failed: int, ports: int, logged: int, known: bool
+) -> None:
+    s = a.Study.model_validate(dict(study, episodes=failed + int(success)))
+    _, jobs, _ = a.plan(s, tmp_path)
+    job = next(j for j in jobs if j.arm == "PScNMP")
+    d = job.directory
+    d.mkdir()
+    # The count distinguishes one large hold from several smaller holds.
+    held = 0.04 * (failed + ports)
+    legs = [dict(attempt_id=None, spent_usd=0, stop_reason="llm_error") for _ in range(failed)]
+    usage = dict(prompt_tokens=12, completion_tokens=7)
+    calls = [dict(run_id=job.run_id, http=503, paid_nusd=0, id=i) for i in range(logged)]
+    with TelemetryStore(d / "telemetry.sqlite") as db:
+        for i in range(s.episodes):
+            rollout = f"{job.run_id}-1234abcd-{i:06d}"
+            db.append(
+                job.run_id,
+                kind="vm.lifecycle",
+                tick=i,
+                ts_ms=i,
+                payload=dict(rollout_id=rollout, phase="started"),
+            )
+            if i < failed:
+                continue
+            db.append(
+                job.run_id,
+                kind="llm.turn",
+                tick=i,
+                ts_ms=i,
+                payload=dict(rollout_id=rollout, cost_usd=1, **usage),
+            )
+            db.append(
+                job.run_id,
+                kind="tool.exec",
+                tick=i,
+                ts_ms=i,
+                payload=dict(rollout_id=rollout, tool="finish", ok=True),
+            )
+            calls.append(
+                dict(run_id=job.run_id, http=200, paid_nusd=1, equiv_cost_usd=0.75, **usage)
+            )
+            legs.append(dict(attempt_id=None, spent_usd=1, stop_reason="no_patch"))
+    status = dict(
+        run_id=job.run_id,
+        budget=dict(spent_usd=int(success) + held, held_calls=failed + ports),
+        summary=dict(
+            stop_reason="episodes complete",
+            episodes_finished=s.episodes,
+            stale_port_attempted=ports,
+            cost_usd=int(success),
+            legs=legs,
+        ),
+    )
+    a.create(d / "status.json", status)
+    a.create(
+        d / "finished.json",
+        dict(run_id=job.run_id, status_digest=canonical_sha256(status), returncode=0),
+    )
+    cost = a.reconcile(job, s, calls, False)
+    if known:
+        assert cost and math.isclose(cost["held_usd"], held)
+        assert cost["equiv_usd"] == (0.75 if success else 0) and cost["paid_nusd"] == int(success)
+    else:
+        assert cost is None
+
+
+def test_fleet_status_counts_held_calls(study: Row, tmp_path: Path) -> None:
+    _, jobs, _ = a.plan(a.Study.model_validate(study), tmp_path)
+    cfg = config_from_args(build_parser().parse_args(jobs[0].argv[4:]))
+    with patch.object(FleetTask, "preflight"):
+        runner = FleetRunner(cfg)
+    assert cast(Row, runner.status()["budget"])["held_calls"] == 0
+    assert runner.budget.reserve(0.558)
+    runner.budget.hold(0.558)
+    assert cast(Row, runner.status()["budget"])["held_calls"] == 1
+
+
+@pytest.mark.parametrize("other", ["cap", "local429", "lost", "port", "missing", "answered_hold"])
+def test_late_503(study: Row, tmp_path: Path, other: str) -> None:
+    # The eleventh request failed after a long conversation. Its single
+    # reservation exceeds three times the cost of 8192 output tokens.
+    study["fleet"]["price"] = ["m=4,20"]
+    s = a.Study.model_validate(study)
+    _, jobs, _ = a.plan(s, tmp_path)
+    job = next(j for j in jobs if j.arm == "PScNMP")
+    d = job.directory
+    d.mkdir()
+    calls: list[Row] = [dict(UNAVAILABLE, run_id=job.run_id)]
+    with TelemetryStore(d / "telemetry.sqlite") as db:
+        rollout = f"{job.run_id}-1234abcd-000001"
+        for i in range(2):
+            db.append(
+                job.run_id,
+                kind="vm.lifecycle",
+                tick=i,
+                ts_ms=i,
+                payload=dict(rollout_id=f"{job.run_id}-1234abcd-{i:06d}", phase="started"),
+            )
+        for i in range(10):
+            usage = dict(prompt_tokens=5500 + 2000 * i, completion_tokens=300)
+            source = "held" if other == "answered_hold" and i == 0 else "pricing"
+            db.append(
+                job.run_id,
+                kind="llm.turn",
+                tick=2 + i,
+                ts_ms=2 + i,
+                payload=dict(rollout_id=rollout, **usage, cost_usd=0.1, cost_source=source),
+            )
+            calls.append(
+                dict(run_id=job.run_id, http=200, id=i, paid_nusd=0, equiv_cost_usd=0.05, **usage)
+            )
+        if other == "port":
+            db.append(
+                job.run_id,
+                kind="tool.exec",
+                tick=12,
+                ts_ms=12,
+                payload=dict(rollout_id=rollout, tool="finish", ok=True),
+            )
+    lost = other in ("lost", "port")
+    budget: Row = dict(
+        spent_usd=1.558 + 0.4 * lost, held_calls=1 + int(lost or other == "answered_hold")
+    )
+    if other == "missing":
+        del budget["held_calls"]
+    status = dict(
+        run_id=job.run_id,
+        budget=budget,
+        summary=dict(
+            stop_reason="cluster budget exhausted" if other == "cap" else "episodes complete",
+            episodes_finished=2,
+            stale_port_attempted=int(other == "port"),
+            cost_usd=1,
+            legs=[dict(attempt_id=None, spent_usd=n) for n in (0, 1)],
+        ),
+    )
+    a.create(d / "status.json", status)
+    a.create(
+        d / "finished.json",
+        dict(run_id=job.run_id, status_digest=canonical_sha256(status), returncode=0),
+    )
+    cost = a.reconcile(job, s, calls, False)
+    if lost or other == "missing":
+        assert cost is None
+    else:
+        assert cost and math.isclose(cost["held_usd"], 0.558) and cost["equiv_usd"] == 0.5

@@ -8,10 +8,14 @@ One public ProblemSpec per study (a separate root per hill/task). Example JSON:
           "price":["model=2,10"], "hostile-cmd":["<locked mutant command>"],
           "witness-pubkey":["<public key>"]}}
 
-Use a fresh study slug per experiment. Use private paths for the root and config.
+Use a fresh study slug and a separate Git worktree per study. Keep paths private.
+Stop with Ctrl-C so Fleet can drain. Killing the tool leaves an interrupted
+attempt with permanently unknown spend, preventing a win claim or export.
 Fleet values are lists of strings (one per occurrence); secrets stay in the environment.
 --live --total-budget USD starts or resumes; use --retry-failed for fresh attempts.
 Allow the full per-run cap for each prior attempt as well as each new one.
+Live studies pin src and this script at the Git commit in code.json. A dirty
+checkout needs --allow-non-exportable. Use that recorded commit for export.
 Set SWARMLAB_BOARD_SEED and SWARMLAB_WORKER_TOKEN in the environment for live use.
 Without a worker token only argument parsing, not full Fleet config validation, runs.
 Use one root per task. ASR is restricted to planning and offline evaluation.
@@ -396,7 +400,14 @@ def history(original: Job) -> list[Attempt]:
             return prior
 
 
-def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
+def check_pin(pin: Row, current: Row, when: str) -> None:
+    if pin != current:
+        if current.get("commit") and pin.get("commit") != current["commit"]:
+            raise ValueError(f"commit changed {when}")
+        raise ValueError(f"source or script changed {when}")
+
+
+def launch(s: Study, job: Job, design: Row, lock: int, pin: Row) -> Attempt:
     if (
         canonical_sha256(
             ProblemSpec.model_validate_json(s.problem.read_bytes()).model_dump(mode="json")
@@ -404,6 +415,7 @@ def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
         != design["problem_digest"]
     ):
         raise ValueError("problem changed")
+    check_pin(pin, code_digest(), "before launch")
     d = job.directory
     job.manifest.parent.mkdir(exist_ok=True)
     started = datetime.now(UTC).isoformat()
@@ -412,6 +424,7 @@ def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
         dict(
             **job.identity,
             started_at=started,
+            code_sha256=canonical_sha256(pin),
             settings=design["settings"][job.arm],
             argv=list(job.argv),
         ),
@@ -421,6 +434,7 @@ def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([path, os.environ.get("PYTHONPATH", "")]))
     # Fleet inherits the study lock, including when its parent dies unexpectedly.
     digest = None
+    code = None
     # Terminal SIGINT reaches the whole foreground group. Avoid the standard
     # subprocess.run KeyboardInterrupt kill timer while Fleet drains its workers.
     interrupted = False
@@ -436,6 +450,9 @@ def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
         ).returncode
         if code:
             error = f"fleet exited {code}"
+            # Even a failed process can leave final status and billable turns.
+            with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
+                digest = canonical_sha256(read(d / "status.json"))
         else:
             status = read(d / "status.json")
             digest = canonical_sha256(status)
@@ -446,20 +463,50 @@ def launch(s: Study, job: Job, design: Row, lock: int) -> Attempt:
         signal.signal(signal.SIGINT, previous)
     if interrupted or error == "signal 2":
         error = "stopped by hand"
-    create(d / "finished.json", dict(**job.identity, status_digest=digest, failure=error))
+    create(
+        d / "finished.json",
+        dict(**job.identity, status_digest=digest, failure=error, returncode=code),
+    )
     return Attempt(job, started, error)
 
 
 def code_digest() -> Row:
     script = Path(__file__).resolve()
-    source = script.parents[1] / "src"
+    root = script.parents[1]
+    source = root / "src"
     files = {
-        str(p.relative_to(source)): sha256(p.read_bytes()).hexdigest()
+        str(p.relative_to(root)): sha256(p.read_bytes()).hexdigest()
         for p in source.rglob("*")
         if p.is_file() and "__pycache__" not in p.parts
     }
+
+    def git(*args: str) -> bytes | None:
+        try:
+            with subprocess.Popen(
+                ["git", "--no-optional-locks", *args],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as proc:
+                out, _ = proc.communicate()
+                return out if proc.returncode == 0 else None
+        except OSError:
+            return None
+
+    commit = (git("rev-parse", "--verify", "HEAD") or b"").decode().strip()
+    paths = ("src", str(script.relative_to(root)))
+    # Compare the file set as well: git diff alone misses untracked imports.
+    tracked = git("ls-tree", "-rz", "--name-only", commit, "--", *paths) if commit else None
+    clean = (
+        tracked is not None
+        and set(os.fsdecode(tracked).rstrip("\0").split("\0")) == {*files, paths[1]}
+        and git("diff", "--no-ext-diff", "--quiet", commit, "--", *paths) == b""
+    )
     return dict(
-        source_sha256=canonical_sha256(files), script_sha256=sha256(script.read_bytes()).hexdigest()
+        commit=commit or None,
+        clean=clean,
+        source_sha256=canonical_sha256(files),
+        script_sha256=sha256(script.read_bytes()).hexdigest(),
     )
 
 
@@ -495,11 +542,15 @@ def run(
         except BlockingIOError as exc:
             raise ValueError("study or fleet still running") from exc
         code = code_digest()
+        if (root / "plan.json").exists():
+            check_pin(read(root / "code.json"), code, "since the study started")
+        if not code["clean"] and not allow_non_exportable:
+            raise ValueError(
+                "export needs a clean Git checkout of src and the runner; use --allow-non-exportable to opt out"
+            )
         if not (root / "plan.json").exists():
             create(root / "code.json", code)
             create(root / "plan.json", design)
-        if read(root / "code.json") != code:
-            raise ValueError("source or script changed since the study started")
         if read(root / "plan.json") != design:
             raise ValueError("plan changed")
         failures: list[Row] = []
@@ -520,7 +571,7 @@ def run(
         if total < required:
             raise ValueError(f"all attempts and remaining runs require --total-budget {required}")
         for job in pending:
-            result = launch(s, job, design, lock.fileno())
+            result = launch(s, job, design, lock.fileno(), code)
             if result.failure:
                 failures.append(dict(**job.identity, reason=result.failure))
                 if result.failure == "stopped by hand":
@@ -539,9 +590,13 @@ def nonnegative(value: object) -> float:
     return float(value)
 
 
-def router_rows(router: Path, run_ids: set[str]) -> dict[str, list[Row]]:
+class RouterRows(dict[str, list[Row]]):
+    unfinished: bool = False
+
+
+def router_rows(router: Path, run_ids: set[str]) -> RouterRows:
     """Scan a shared log once; never attribute untagged traffic by time."""
-    rows: dict[str, list[Row]] = {rid: [] for rid in run_ids}
+    rows = RouterRows({rid: [] for rid in run_ids})
     try:
         with router.open("rb") as stream:
             for line in stream:
@@ -550,12 +605,13 @@ def router_rows(router: Path, run_ids: set[str]) -> dict[str, list[Row]]:
                 except ValueError:
                     if line.endswith(b"\n"):
                         raise
+                    rows.unfinished = True
                     break  # unfinished final write to a shared log
                 rid = event.get("run_id")
-                if rid in rows:
+                if isinstance(rid, str) and rid in rows:
                     rows[rid].append(event)
     except bakeoff.ARTIFACT_ERRORS:
-        return {}
+        return RouterRows()
     return rows
 
 
@@ -645,6 +701,7 @@ def spend(
         if (
             booked > cap + tolerance
             or held < -tolerance
+            or (held > tolerance and type(status["budget"].get("held_calls")) is not int)
             or max(abs(t - priced) for t in (nonnegative(summary["cost_usd"]), legs)) > tolerance
         ):
             return None
@@ -666,20 +723,100 @@ def tuple_tokens(prompt: int, completion: int) -> tuple[int, int]:
     return prompt, completion
 
 
-def never_called(job: Job, s: Study) -> bool:
-    """Whether a closed failed run provably sent no billable request."""
-    if not (job.directory / "finished.json").exists():
-        return False
-    if not (job.directory / "telemetry.sqlite").exists():
-        return True  # Fleet opens it before its first episode.
+def final_status(job: Job) -> Row:
     status = read(job.directory / "status.json")
-    free = s.fleet.get("free-model") or any(m.endswith(":free") for m in s.models)
-    return (
-        not free  # a free route books zero even for an ambiguous call
-        and read(job.directory / "finished.json")["status_digest"] == canonical_sha256(status)
-        and bool(status["summary"]["stop_reason"])  # final, not a periodic snapshot
-        and status["budget"]["spent_usd"] == 0
-        and not any(e["kind"] == "llm.turn" for e in bakeoff.pool_events(job))
+    record = read(job.directory / "finished.json")
+    if (
+        status["run_id"] != job.run_id
+        or record["run_id"] != job.run_id
+        or record["status_digest"] != canonical_sha256(status)
+        or not status["summary"]["stop_reason"]
+    ):
+        raise ValueError("status changed or not final")
+    return status
+
+
+def never_called(job: Job, s: Study) -> bool:
+    """Positive evidence for zero spend, not simply absence from a router log."""
+    d = job.directory
+    try:
+        record = read(d / "finished.json")
+        if not (d / "telemetry.sqlite").is_file():
+            # Fleet starts the board and telemetry before any episode. A
+            # missing DB beside a status, ledger or journals is not preflight.
+            return (
+                record["run_id"] == job.run_id
+                and type(record.get("returncode")) is int
+                and record["returncode"] != 0
+                and record["status_digest"] is None
+                and all(p.name == "finished.json" for p in d.iterdir())
+            )
+        status = final_status(job)
+        return (
+            not s.fleet.get("free-model")
+            and not any(m.endswith(":free") for m in s.models)
+            and nonnegative(status["budget"]["spent_usd"]) == 0
+            and not any(e["kind"] == "llm.turn" for e in bakeoff.pool_events(job))
+        )
+    except bakeoff.ARTIFACT_ERRORS:
+        return False
+
+
+def reconcile(job: Job, s: Study, calls: list[Row], unfinished: bool) -> Row | None:
+    """Account for a closed attempt independently of its exit or Witness verdict."""
+    if not (job.directory / "telemetry.sqlite").is_file():
+        if not calls and not unfinished and never_called(job, s):
+            return charges([], job.run_id)
+        return None
+    status = final_status(job)
+    turns: list[Row] = []
+    rollouts: dict[str, str] = {}
+    for event in bakeoff.pool_events(job):
+        if event.pop("event_sha256") != canonical_sha256(event) or event["run_id"] != job.run_id:
+            return None
+        data = event["payload"]
+        if event["kind"] == "llm.turn":
+            turns.append(data)
+        elif event["kind"] == "oracle.verdict":
+            rollouts[data["attempt_id"]] = data["rollout_id"]
+    if not turns and not any(e["http"] == 200 for e in calls):
+        if unfinished:
+            return None
+        if never_called(job, s):
+            return charges(calls, job.run_id)
+        # Only a booked hold can explain a zero-turn outage here.
+        if not status["budget"]["spent_usd"]:
+            return None
+    usage: dict[str, Row] = {}
+    with file_view(job.directory / "ledger") as ledger:
+        for path in (ledger / "transcripts").glob("*.json"):
+            transcript = read(path)
+            aid = transcript["attempt_id"]
+            if recorded := transcript["transcript"].get("usage"):
+                usage[aid] = dict(recorded, rollout_id=rollouts[aid])
+    result = spend(calls, status, turns, job.budget, usage)
+    if result and result["held_usd"]:
+        # One row must not explain the holds of several calls: a lost row may be a
+        # charge. An answered turn without usage is a hold with its own row.
+        held = status["budget"]["held_calls"] - sum(t.get("cost_source") == "held" for t in turns)
+        ambiguous = sum(e["http"] >= 500 or e["http"] in (408, 499) for e in calls)
+        if held > ambiguous + result["lost_replies"]:
+            return None
+    return result
+
+
+def accounting(attempt: Attempt, s: Study, router: RouterRows) -> Row:
+    job = attempt.job
+    calls = router.get(job.run_id)
+    measured = lower = None
+    if calls is not None:
+        with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
+            measured = reconcile(job, s, calls, router.unfinished)
+        if measured is None and calls:
+            with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
+                lower = charges([e for e in calls if e.get("paid_nusd") is not None], job.run_id)
+    return dict(
+        **job.identity, started_at=attempt.started, spend=measured, router_lower_bound=lower
     )
 
 
@@ -702,57 +839,48 @@ def evaluate(
     calls = router_rows(router, {a.job.run_id for _, prior in histories for a in prior})
     failures: list[Row] = []
     missing: list[Row] = []
+    code = read(jobs[0].directory.parent / "code.json")
+    pin = canonical_sha256(code)
     for original, prior in histories:
         if not prior:
             missing.append(dict(**original.identity, reason="not started"))
             continue
         for attempt in prior:
             j = attempt.job
-            if attempt.failure:
-                # A crash may leave no closed ledger. Preserve actual tagged
-                # charges even then; never substitute the cap for measured cost.
-                failed_spend = None
-                tagged = calls.get(j.run_id)
-                with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
-                    if tagged or (tagged is not None and never_called(j, s)):
-                        failed_spend = charges(tagged, j.run_id)
-                errors = None
-                with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
-                    status = read(j.directory / "status.json")
-                    if status["run_id"] == j.run_id:
-                        errors = status["summary"].get("errors", 0)
-                failures.append(
-                    dict(
-                        **j.identity,
-                        failed_episodes=errors,
-                        started_at=attempt.started,
-                        reason=attempt.failure,
-                        spend=failed_spend,
+            entry = accounting(attempt, s, calls)
+            reason = attempt.failure
+            if not reason:
+                try:
+                    if read(j.manifest)["code_sha256"] != pin:
+                        raise ValueError("execution source pin changed")
+                    row, evidence = observation(attempt, pack, problem, design, s.pins, seen.copy())
+                except bakeoff.ARTIFACT_ERRORS as exc:
+                    reason = (
+                        str(exc)
+                        if type(exc) in (ValueError, bakeoff.InvalidPool)
+                        else "missing or invalid coordinator evidence"
                     )
-                )
-        last = prior[-1]
-        if last.failure:
-            missing.append(dict(**last.job.identity, reason=last.failure))
-            continue
-        try:
-            row, evidence = observation(
-                last, pack, problem, design, calls.get(last.job.run_id), s.pins, seen.copy()
-            )
-        except bakeoff.ARTIFACT_ERRORS as exc:
-            reason = (
-                str(exc)
-                if type(exc) in (ValueError, bakeoff.InvalidPool)
-                else "missing or invalid coordinator evidence"
-            )
-            missing.append(dict(**last.job.identity, reason=reason))
-            continue
-        rows.append(row)
-        receipts.extend(evidence)
-        seen.update(r.attempt_id for r in evidence)
-        seen.update(r.run_id for r in evidence if r.run_id)
+                else:
+                    rows.append(dict(row, **entry))
+                    receipts.extend(evidence)
+                    seen.update(r.attempt_id for r in evidence)
+                    seen.update(r.run_id for r in evidence if r.run_id)
+                    continue
+            errors = None
+            with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
+                errors = final_status(j)["summary"].get("errors", 0)
+            failures.append(dict(**entry, failed_episodes=errors, reason=reason))
+            if attempt is prior[-1]:
+                missing.append(dict(**j.identity, reason=reason))
     report = paired(s, design, rows, pack.direction, failures)
     report.update(
-        missing_cells=missing, failed_attempts=failures, study_spend=costs([*rows, *failures])
+        missing_cells=missing,
+        failed_attempts=failures,
+        study_spend=costs([*rows, *failures]),
+        router_log_unfinished=calls.unfinished,
+        code=code,
+        same_code=code_digest() == code,
+        srps_exportable=bool(design["srps_exportable"] and code["clean"]),
     )
     return report, receipts
 
@@ -762,14 +890,11 @@ def observation(
     pack: Pack,
     problem: ProblemSpec,
     design: Row,
-    calls: list[Row] | None,
     pins: list[str],
     seen: set[str],
 ) -> tuple[Row, list[VerificationReceipt]]:
     j = attempt.job
-    status = read(j.directory / "status.json")
-    if read(j.directory / "finished.json")["status_digest"] != canonical_sha256(status):
-        raise ValueError("status changed")
+    status = final_status(j)
     error = terminal_error(j, status, design)
     if error:
         raise ValueError(error)
@@ -793,25 +918,15 @@ def observation(
     gains = score["improvements"]
     best = gains[-1]["attempt_id"] if gains else None
     elapsed = None
-    turns: list[Row] = []
     for event in bakeoff.pool_events(j):
         data = event["payload"]
-        if event["kind"] == "llm.turn":
-            turns.append(data)
         if best and event["kind"] == "oracle.verdict" and data["attempt_id"] == best:
             elapsed = event["ts_ms"] / 1000 - start
     if wall < 0 or (best and (elapsed is None or not -0.001 <= elapsed <= wall)):
         raise ValueError("inconsistent coordinator timestamps")
     ids: list[str] = []
     unsigned: list[str] = []
-    ledger_usage: dict[str, Row] = {}
     with file_view(j.directory / "ledger") as ledger:
-        for path in (ledger / "transcripts").glob("*.json"):
-            transcript = read(path)
-            aid = transcript["attempt_id"]
-            usage = transcript["transcript"].get("usage")
-            if usage is not None:
-                ledger_usage[aid] = dict(usage, rollout_id=score["observations"][aid]["rollout_id"])
         for aid, obs in score["observations"].items():
             if aid in seen:
                 raise ValueError("reused attempt")
@@ -842,8 +957,6 @@ def observation(
                 ids.append(rid)
                 receipts.append(r)
     return dict(
-        **j.identity,
-        started_at=attempt.started,
         fleet_started_at=status["started_at"],
         stop_reason=summary["stop_reason"],
         budget_capped=summary["stop_reason"] in CAP_STOPS,
@@ -853,7 +966,6 @@ def observation(
         quality=score["best_metric"],
         time_to_best_s=max(0, elapsed) if elapsed is not None else None,
         wall_s=wall,
-        spend=spend(calls, status, turns, j.budget, ledger_usage),
         receipts=ids,
         unsigned_rejections=unsigned,
         gains=gains,
@@ -864,6 +976,7 @@ def observation(
 def costs(attempts: list[Row]) -> Row:
     measured = [r["spend"] for r in attempts if r["spend"] is not None]
     return dict(
+        attempts=len(attempts),
         known_equiv_usd=math.fsum(r["equiv_usd"] for r in measured),
         known_paid_nusd=sum(r["paid_nusd"] for r in measured),
         unknown_attempts=len(attempts) - len(measured),
@@ -949,14 +1062,31 @@ def paired(
                 if not pairs:
                     continue
                 directed = [d if direction == "maximize" else -d for d in deltas]
-                test = bakeoff.paired_test(directed, alpha=0.05 / (len(s.arms) - 1))
+                alpha = 0.05 / (len(s.arms) - 1)
+                floor = Decimal(str(s.noise_floor_ratio)) * abs(Decimal(str(s.baseline)))
+                # Subtract in decimal metric units: an exact tie at the floor is
+                # not a tiny positive advantage caused by float cancellation.
+                adjusted: list[float] = []
+                for variant, control_row in pairs:
+                    delta = Decimal(str(variant["quality"])) - Decimal(str(control_row["quality"]))
+                    adjusted.append(float((delta if direction == "maximize" else -delta) - floor))
+                test = bakeoff.paired_test(adjusted, alpha=alpha)
+                test["mean_delta_above_floor"] = test.pop("mean_delta")
+                direction_only = bakeoff.paired_test(directed, alpha=alpha)
+                del direction_only["significant"]
                 if len(pairs) < s.blocks or any(not a["spend"] or not b["spend"] for a, b in pairs):
                     test["significant"] = False
                     stats[metric]["incomplete"] = True
                 signs = sign_test([(d > 0) - (d < 0) for d in directed])
                 stats[metric].update(
                     test=test,
-                    sign_counts={k: signs[k] for k in ("wins", "ties", "losses")},
+                    direction_only=dict(
+                        **direction_only,
+                        variant_better=signs["wins"],
+                        control_better=signs["losses"],
+                        ties=signs["ties"],
+                    ),
+                    noise_floor=float(floor),
                     exploratory_win=test["significant"],
                 )
         comparisons[arm] = stats
@@ -993,6 +1123,13 @@ def export(
         raise ValueError(
             "export needs a signed baseline, publisher seed, code commit and hostile mutant digests"
         )
+    recorded = read(args.root / "code.json")
+    if (
+        not recorded["clean"]
+        or recorded != report["code"]
+        or args.code_commit != recorded["commit"]
+    ):
+        raise ValueError("--code-commit must match the recorded clean execution commit")
     if not s.hostile_mutants or args.hostile_mutant != s.hostile_mutants:
         raise ValueError(
             "--hostile-mutant values must match the study hostile-cmd digests in order"
@@ -1113,7 +1250,7 @@ def build_bundles(
                     topic="Coordination ablation",
                     created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     swarm=dict(
-                        code_commit=args.code_commit,
+                        code_commit=report["code"]["commit"],
                         models=[
                             dict(served_model=m, role="builder")
                             for m in sorted(
