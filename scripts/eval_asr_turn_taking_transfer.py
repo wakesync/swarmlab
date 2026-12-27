@@ -73,7 +73,9 @@ class Frontier(Protocol):
     def extend(self, raw: Sequence[object]) -> None: ...
 
 
-parse_keys: Callable[[Sequence[str]], dict[str, str] | tuple[str, ...] | None] = vars(fleet_runner)[
+type WitnessKeys = dict[str, str] | tuple[str, ...]
+
+parse_keys: Callable[[Sequence[str]], WitnessKeys | None] = vars(fleet_runner)[
     "_parse_trusted_witness_pubkeys"
 ]
 new_frontier: Callable[..., Frontier] = vars(live_agent)["_FrontierReplay"]
@@ -120,7 +122,7 @@ def check_out(out: Path, ledger: Path) -> Path:
 
 
 def load_winner(
-    args: argparse.Namespace, problem: ProblemSpec, keys: tuple[str, ...]
+    args: argparse.Namespace, problem: ProblemSpec, keys: WitnessKeys
 ) -> tuple[Attempt, float, list[str]]:
     """The frontier winner, its signed score and the receipts of the batch that promoted it."""
     if not (args.ledger / DB_NAME).is_file():
@@ -156,7 +158,7 @@ def load_winner(
 def replay(
     args: argparse.Namespace,
     problem: ProblemSpec,
-    keys: tuple[str, ...],
+    keys: WitnessKeys,
     source: sqlite3.Connection,
     root: Path,
 ) -> tuple[Attempt, float, list[str]]:
@@ -330,11 +332,10 @@ def names_seen(ledger: Path, tasks: list[pack.Task]) -> tuple[bool | None, dict[
 
 
 def evaluate(args: argparse.Namespace) -> tuple[Path, dict[str, Any], bool]:
-    # Receipts carry no host name, so HOST=64HEX pins the key exactly as in the runner.
-    parsed = parse_keys(args.witness_pubkey)
-    if not parsed:
+    # A matching daemon_id must use its own pin, not another identity's key.
+    keys = parse_keys(args.witness_pubkey)
+    if not keys:
         raise Refused("missing --witness-pubkey")
-    keys = tuple(parsed.values()) if isinstance(parsed, dict) else parsed
     out = check_out(args.out, args.ledger)
     problem, task, seeds = load_problem(args.problem, args.standalone)
     if args.standalone:
@@ -360,7 +361,7 @@ def evaluate(args: argparse.Namespace) -> tuple[Path, dict[str, Any], bool]:
             "min_delta": args.min_delta,
             "noise_floor_ratio": args.noise_floor_ratio,
         },
-        "witness_pubkeys": list(keys),
+        "witness_pubkeys": keys,
         "held_out": None,
     }
     ok = True

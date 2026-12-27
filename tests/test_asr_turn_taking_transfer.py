@@ -534,3 +534,28 @@ def test_transfer_refuses_non_export_root(run: Run, tmp_path: Path) -> None:
     out = tmp_path / "report.json"
     done = run.transfer(out, "--standalone", repo=repo, problem=path, ledger=ledger)
     assert done.returncode == 4 and not out.exists()
+
+
+@pytest.mark.parametrize("binding", ["bare", "matching", "mismatched"])
+def test_witness_identity_binding(run: Run, tmp_path: Path, binding: str) -> None:
+    key = WITNESS_KEY.public_key_hex
+    ids = sorted(
+        {
+            r.daemon_id
+            for r in LedgerStore(run.ledger).list_receipts()
+            if r.signature_hex and r.daemon_id
+        }
+    )
+    assert ids
+    pins = [key] if binding == "bare" else [f"{name}={key}" for name in ids]
+    if binding == "mismatched":
+        pins = [f"{name}={'ab' * 32}" for name in ids] + [f"elsewhere={key}"]
+    out = tmp_path / "report.json"
+    extra = [arg for pin in pins[1:] for arg in ("--witness-pubkey", pin)]
+    done = run.transfer(out, *extra, witness_pubkey=pins[0])
+    if binding == "mismatched":
+        assert done.returncode == 4 and not out.exists()
+    else:
+        assert done.returncode == 0, done.stderr
+        expected = [key] if binding == "bare" else dict.fromkeys(ids, key)
+        assert json.loads(out.read_text())["witness_pubkeys"] == expected

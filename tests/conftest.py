@@ -23,6 +23,8 @@ import pytest
 # simulation or sidecar process startup.
 SLOW_MODULES = frozenset(
     {
+        "test_asr_turn_taking_standalone.py",
+        "test_asr_turn_taking_transfer.py",
         "test_firecracker_cluster.py",
         "test_live_agent_and_rlvr.py",
         "test_live_cluster_integration.py",

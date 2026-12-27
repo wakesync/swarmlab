@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -180,13 +181,16 @@ def _git(repo: Path, *args: str) -> bytes:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
         "GIT_ALLOW_PROTOCOL": "",
     }
     for role in ("AUTHOR", "COMMITTER"):
         env[f"GIT_{role}_NAME"] = "ASR Benchmark"
         env[f"GIT_{role}_EMAIL"] = "benchmark@example.org"
         env[f"GIT_{role}_DATE"] = "2000-01-01T00:00:00Z"
-    done = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, check=False)
+    command = ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", *args]
+    done = subprocess.run(command, cwd=repo, env=env, capture_output=True, check=False)
     if done.returncode:
         raise ValueError(f"git {args[0]} failed for standalone repository")
     return done.stdout
@@ -244,8 +248,35 @@ def _build(repo: Path, contents: dict[str, bytes], *, check_baselines: bool) -> 
     return _git(repo, "rev-parse", "HEAD").decode().strip()
 
 
+def _objects(repo: Path) -> set[bytes]:
+    # Includes unreachable objects and alternates, not just the reachable history.
+    return set(
+        _git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").splitlines()
+    )
+
+
+def _check_worktree(repo: Path, contents: dict[str, bytes]) -> None:
+    # Check disk directly. Neither the index nor Git ignore rules are authoritative.
+    if {p.name for p in repo.iterdir()} != {*contents, ".git"}:
+        raise ValueError("unexpected or missing standalone checkout files")
+    for name, expected in contents.items():
+        path = repo / name
+        st = path.lstat()
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_mode & 0o111
+            or st.st_size != len(expected)
+            or path.read_bytes() != expected
+        ):
+            raise ValueError(f"standalone checkout differs at {name}")
+
+
 def verify_standalone(repo: Path, base_sha: str) -> None:
-    """Require the deterministic root commit, including its agent-visible metadata."""
+    """Require the complete repository and any checkout to match the clean export."""
+    bare = _git(repo, "rev-parse", "--is-bare-repository").strip() == b"true"
+    root = _git(repo, "rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")
+    if Path(os.fsdecode(root.removesuffix(b"\n"))).resolve() != repo.resolve():
+        raise ValueError("standalone path must be the repository root")
     if (
         not re.fullmatch("[0-9a-f]{40}", base_sha)
         or _git(repo, "cat-file", "-t", base_sha) != b"commit\n"
@@ -254,11 +285,23 @@ def verify_standalone(repo: Path, base_sha: str) -> None:
     header = _git(repo, "cat-file", "commit", base_sha).split(b"\n\n", 1)[0]
     if b"\nparent " in header:
         raise ValueError("standalone commit must have no parent")
+    pin = base_sha.encode()
+    if _git(repo, "rev-parse", "--verify", "HEAD").strip() != pin:
+        raise ValueError("standalone HEAD differs from the pin")
+    refs = _git(repo, "for-each-ref", "--format=%(objecttype) %(objectname)").splitlines()
+    if any(ref != b"commit " + pin for ref in refs) or _git(
+        repo, "rev-list", "--all"
+    ).splitlines() != [pin]:
+        raise ValueError("standalone refs or history differ from the pin")
     contents = files()
     with tempfile.TemporaryDirectory() as tmp:
-        expected = _build(Path(tmp) / "expected", contents, check_baselines=False)
-    if base_sha != expected:
-        raise ValueError("standalone SHA does not match this export")
+        clean = Path(tmp) / "expected"
+        if base_sha != _build(clean, contents, check_baselines=False):
+            raise ValueError("standalone SHA does not match this export")
+        if _objects(repo) != _objects(clean):
+            raise ValueError("standalone object set differs from this export")
+    if not bare:
+        _check_worktree(repo, contents)
     # Check the repository actually contains every blob, even in a partial clone.
     entries = _git(repo, "ls-tree", "-z", base_sha).split(b"\0")[:-1]
     if len(entries) != len(contents):

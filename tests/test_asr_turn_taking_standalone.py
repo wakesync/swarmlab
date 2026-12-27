@@ -320,3 +320,88 @@ def test_documented_worker_flags() -> None:
         patch = f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-before\n+after\n"
         assert not inspect_unified_diff(patch, DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS).ok
         assert inspect_unified_diff(patch, allowed, DEFAULT_FROZEN_PATHS).ok == (name in allowed)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "branch",
+        "bare-branch",
+        "annotated-tag",
+        "blob-ref",
+        "dangling",
+        "alternate",
+        "head",
+        "bare-head",
+        "subdirectory",
+        "edited",
+        "extra",
+        "ignored",
+        "missing",
+        "executable",
+        "symlink",
+    ],
+)
+def test_contaminated_repository(repo: Path, tmp_path: Path, case: str) -> None:
+    tree = tmp_path / "checkout"
+    bare = case.startswith("bare-")
+    _git(
+        tmp_path, "clone", "-q", "--no-local", *(["--mirror"] if bare else []), str(repo), str(tree)
+    )
+    sha = _git(tree, "rev-parse", "HEAD").strip()
+    if case.endswith("branch"):
+        child = _git(tree, "commit-tree", f"{sha}^{{tree}}", "-p", sha, "-m", "extra").strip()
+        _git(tree, "update-ref", "refs/heads/extra", child)
+    elif case == "annotated-tag":
+        _git(tree, "tag", "-a", "v1", "-m", "annotation")
+    elif case == "blob-ref":
+        _git(tree, "tag", "file", f"{sha}:target.py")
+    elif case == "dangling":
+        _git(tree, "hash-object", "-w", "--stdin", data=b"extra")
+    elif case == "alternate":
+        other = tmp_path / "other"
+        _git(tmp_path, "init", "-q", "--bare", str(other))
+        _git(other, "hash-object", "-w", "--stdin", data=b"extra")
+        (tree / ".git/objects/info/alternates").write_text(f"{other}/objects\n")
+    elif case.endswith("head"):
+        _git(tree, "symbolic-ref", "HEAD", "refs/heads/missing")
+    elif case == "subdirectory":
+        tree = tree / "nested"
+        tree.mkdir()
+    elif case == "edited":
+        _git(tree, "update-index", "--assume-unchanged", "bench.py")
+        (tree / "bench.py").write_text("changed")
+    elif case in ("extra", "ignored"):
+        if case == "ignored":
+            (tree / ".git/info/exclude").write_text("extra.txt\n")
+        (tree / "extra.txt").touch()
+    elif case == "missing":
+        (tree / "README.md").unlink()
+    elif case == "executable":
+        (tree / "check.py").chmod(0o755)
+    else:
+        target = tree / "target.py"
+        target.unlink()
+        target.symlink_to(repo / "target.py")
+    with pytest.raises(ValueError, match="root" if case == "subdirectory" else None):
+        standalone.verify_standalone(tree, sha)
+
+
+@pytest.mark.parametrize("options", [(), ("--depth=1",), ("--mirror",)])
+def test_clean_clones_read_only(repo: Path, tmp_path: Path, options: tuple[str, ...]) -> None:
+    tree = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", *options, repo.as_uri(), str(tree))
+    sha = _git(tree, "rev-parse", "HEAD").strip()
+    _git(tree, "tag", "v1", sha)
+    _git(tree, "config", "core.fsmonitor", "false")
+
+    def snapshot() -> dict[Path, int]:
+        return {p: p.lstat().st_mtime_ns for p in tree.rglob("*")}
+
+    before = snapshot()
+    tree.chmod(0o555)
+    try:
+        standalone.verify_standalone(tree, sha)
+        assert snapshot() == before
+    finally:
+        tree.chmod(0o755)

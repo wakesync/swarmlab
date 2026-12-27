@@ -84,11 +84,16 @@ Open the held-out tasks only after the runs have ended. The report must not go b
 
 Run from this trusted checkout. Set `REPO` to a **new** directory outside it and `URL` to the separate HTTPS repository the workers will fetch. The agent and Witness need only the export and Python 3.10 or later (standard library). Neither should receive the parent checkout, its history, tests or transfer reports. The generator and scoring rules are still visible: transfer to unused tasks matters and this is not a blind benchmark.
 
+Publish to a **new, empty repository**: clients cannot see unreachable objects left on the server. An ordinary clone does not fetch every ref, so check a fresh mirror clone first. Set `ALL_REFS` and `MIRROR` to separate new directories outside this checkout. Use the ordinary checkout for the negative check and `--gate-mirror`.
+
 ```bash
 TASK=train_joint_turn_policy_0
 BASE=$(uv run python -B scripts/export_asr_turn_taking.py "$REPO") || exit 4
 # Operator: publish only main from this export to an empty repository at URL.
-# Verify the published checkout locally (set MIRROR to its directory).
+git clone --mirror "$URL" "$ALL_REFS" || exit 4
+uv run python -B scripts/export_asr_turn_taking.py "$ALL_REFS" --verify "$BASE" || exit 4
+git clone "$URL" "$MIRROR" || exit 4
+git -C "$MIRROR" checkout --detach "$BASE" || exit 4
 uv run python -B scripts/export_asr_turn_taking.py "$MIRROR" --verify "$BASE" || exit 4
 uv run python -B scripts/make_asr_turn_taking_specs.py --standalone \
   --repo "$MIRROR" --repo-url "$URL" --base-sha "$BASE" --task "$TASK" \
@@ -101,7 +106,7 @@ status=0
 [ "$status" = 1 ] || { echo 'negative check broken: stop'; exit 4; }
 ```
 
-Use a clean mirror at `BASE` for the local check. Expect **1** only after both positive controls pass and all six bad policies fail for the expected reasons. A missing script, a traceback or a bad candidate gives **0**. Never submit `check.py` directly as the hostile command. A local exit code is not a receipt.
+The negative check must leave no files in the clean checkout at `BASE` (`-B` disables bytecode writes). Expect **1** only after both positive controls pass and all six bad policies fail for the expected reasons. A missing script, a traceback or a bad candidate gives **0**. Never submit `check.py` directly as the hostile command. A local exit code is not a receipt.
 
 Configure each worker daemon, including the independent Witness, with these additional flags for the standalone repository:
 

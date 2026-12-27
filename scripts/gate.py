@@ -70,6 +70,9 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_arm_matcher.py": 80.1,
     "tests/test_asr_turn_taking_fleet_pack.py": 62.3,
     "tests/test_asr_turn_taking_pack.py": 37.7,
+    # Local pytest duration sums until hosted timings are available.
+    "tests/test_asr_turn_taking_standalone.py": 82.5,
+    "tests/test_asr_turn_taking_transfer.py": 129.5,
     "tests/test_authz_dns_pep.py": 3.2,
     "tests/test_bakeoff.py": 1.0,
     "tests/test_board.py": 6.7,
