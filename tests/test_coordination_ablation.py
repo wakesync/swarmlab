@@ -602,15 +602,19 @@ UNAVAILABLE: Row = {
 
 def test_holds_and_local_rejection() -> None:
     for event in (REFUSED, UNAVAILABLE, dict(REFUSED, http=429), dict(REFUSED, http=529)):
-        booked = 2 if event["http"] >= 500 else 0
+        booked = 2 if event["http"] in (503, 529) else 0
         status = dict(
             run_id=event["run_id"],
             budget=dict(spent_usd=booked, held_calls=int(booked > 0)),
             summary=dict(cost_usd=0, legs=[dict(spent_usd=0, stop_reason="llm_error")]),
         )
         costs = a.spend([event], status, [], 2)
-        assert costs and costs["equiv_usd"] == costs["paid_nusd"] == 0
-        assert costs["held_usd"] == costs["booked_usd"] == booked
+        if event["http"] == 529:
+            # A pool can hold this, but the same log on another route can mean 429.
+            assert costs is None
+        else:
+            assert costs and costs["equiv_usd"] == costs["paid_nusd"] == 0
+            assert costs["held_usd"] == costs["booked_usd"] == booked
         assert a.spend([event, event], status, [], 2) is None
         assert a.spend([dict(event, paid_nusd=None)], status, [], 2) is None
         assert a.spend([dict(event, run_id="foreign")], status, [], 2) is None
@@ -1645,19 +1649,58 @@ def settle(
     return a.accounting(a.Attempt(job, NOW, None), s, router)["spend"]
 
 
-def tries(request: str, first: int, *codes: int, prompt: int = 10) -> list[Row]:
+def tries(request: str, first: int, *codes: int, prompt: int = 10, tier: bool = True) -> list[Row]:
     """Router rows of one client request, one per backend it tried."""
     answer = dict(
         paid_nusd=7, equiv_cost_usd=0.75, prompt_tokens=prompt, completion_tokens=5, http=200
     )
     return [
         dict(id=first + i, request_id=request)
+        | (dict(routed_target=f"backend-{i}") if tier else {})
         | (answer if code == 200 else dict(http=code, paid_nusd=0))
         for i, code in enumerate(codes)
     ]
 
 
 TORN = '{"id":99,"http":'
+
+
+@pytest.mark.parametrize("tier", [False, True], ids=["direct", "tier"])
+@pytest.mark.parametrize(
+    "codes,direct_hold,tier_hold",
+    [
+        ((429,), 0, 0),
+        ((503,), 1, 1),
+        ((529,), 0, 0),
+        ((429, 429), 0, 0),
+        ((429, 529), 0, 0),
+        ((529, 429), 0, 0),
+        ((529, 529), 0, 0),
+        ((429, 503), 1, 1),
+        ((529, 499), 1, 1),
+        # A direct router would not retry 503. Without tier evidence,
+        # these rows must still be judged by the last status alone.
+        ((503, 429), 0, 1),
+        ((503, 529), 0, 1),
+        ((503, 400), 0, 0),
+        ((503, 408), 1, 1),
+    ],
+)
+def test_failed_route_holds(
+    study: Row, tmp_path: Path, tier: bool, codes: tuple[int, ...], direct_hold: int, tier_hold: int
+) -> None:
+    held = tier_hold if tier else direct_hold
+    rows = [*tries("ok", 1, 200, tier=tier), *tries("failed", 2, *codes, tier=tier)]
+    cost = settle(study, tmp_path / "own", rows, held)
+    assert cost and cost["may_hold"] is bool(held) and cost["held_usd"] == 0.5 * held
+    assert settle(study, tmp_path / "extra", rows, held + 1) is None
+
+
+def test_incomplete_tier_evidence(study: Row, tmp_path: Path) -> None:
+    for i, target in enumerate((None, "", True)):
+        rows = [*tries("ok", 1, 200), *tries("failed", 2, 503, 429)]
+        rows[1]["routed_target"] = target
+        assert settle(study, tmp_path / str(i), rows, 1, free=True) is None
 
 
 @pytest.mark.parametrize("free", [False, True])
@@ -1706,7 +1749,7 @@ def test_router_failover(
     answers = sum(200 in codes for codes in requests)
     assert cost["equiv_usd"] == 0.75 * answers and cost["paid_nusd"] == 7 * answers
     assert cost["held_usd"] == (0 if free else 0.5 * held)
-    assert cost["may_hold"] == any(200 not in c and max(c) >= 500 for c in requests)
+    assert cost["may_hold"] == any(c in ((503, 502), (503, 429)) for c in requests)
 
 
 @pytest.mark.parametrize("route", ["free-model", ":free", "mixed"])
@@ -1747,6 +1790,9 @@ def test_zero_turn_outage(study: Row, tmp_path: Path, route: str) -> None:
     for invalid in (True, -1, 2.0):
         finish(held_calls=invalid)
         assert a.reconcile(job, s, rows, False) is None
+    finish(held_calls=1)
+    direct = [dict(r, run_id=job.run_id) for r in tries("direct", 1, 529, 429, tier=False)]
+    assert a.reconcile(job, s, direct, False) is None
     finish(held_calls=0)
     for http in (401, 429):
         assert a.reconcile(job, s, [dict(r, http=http) for r in rows], False) is None
