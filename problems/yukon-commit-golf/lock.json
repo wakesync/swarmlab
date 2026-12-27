@@ -3,13 +3,13 @@
   "default_track": "commit-golf-64-32-pareto",
   "file_sha256": {
     "README.md": "9f1d7557d418bb71150cc0f807e1eecdfd340234336e5dc99f8a23d9221cd61b",
-    "ROOTFS_BAKE.md": "d9d77e3292baba1374655e2a8e0a6550b977560f155f227c8cf7e24fde15ebc8",
+    "ROOTFS_BAKE.md": "163e0e2b677c348f5d6b263cbfa3d79d503210c38b4ef85b63b6a588baf0d64e",
     "manifest.json": "4901686598c42846b8f9a4b0ae774af9a797684a31a1f14c3c35cd561ceceabb",
     "verify_wrapper.py": "f6149326bd57420f441a2dcd92b8a1ddbaee1b21282d2cc8fd90ba6bbfb701ea"
   },
   "kind": "swarmlab.yukon_commit_golf_lock.v1",
   "lean_toolchain": "leanprover/lean4:v4.35.0",
-  "manifest_sha256": "cb470902e212b0a979ac772aface183d5da1ad822e73b73a79a6109d0b3956c7",
+  "manifest_sha256": "a939787bf63d2aeb301563d34f997edcd0da932c86f91fd1038be47d836ef6f3",
   "pack_id": "yukon-commit-golf",
   "pack_version": 1,
   "pinned_base_sha": "2cd59c35e476e9280d63cc929d7e83a7658b3592",

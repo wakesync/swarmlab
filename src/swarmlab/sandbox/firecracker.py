@@ -80,6 +80,7 @@ MAX_REPLY = 8 << 20
 _SNAPSHOT_FILES = ("vmstate", "mem", "work.ext4")
 _VM_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _CGROUP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SNAPSHOT_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _SNAPSHOT_GEN_RE = re.compile(r"^gen-[0-9a-f]{16}$")
 _RNDADDENTROPY = 0x40085203
@@ -257,6 +258,19 @@ def sha256_trusted_file(path: Path) -> str:
         return digest
     finally:
         os.close(fd)
+
+
+def validate_kernel(path: Path, sha256: str) -> None:
+    """Check an operator's guest kernel: a trusted regular file with the expected digest."""
+    if not _SHA256_RE.fullmatch(sha256):
+        raise ValueError("kernel SHA-256 must be 64 lowercase hex characters")
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("kernel must be an absolute path without '..'")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("kernel must be an existing regular file, not a symlink")
+    actual = sha256_trusted_file(path)
+    if not hmac.compare_digest(actual, sha256):
+        raise ValueError(f"kernel SHA-256 is {actual}, expected {sha256}")
 
 
 def _sha256_file(path: Path) -> str:
@@ -617,6 +631,12 @@ class PinnedArtifactGeneration:
                 os.close(fd)
             if not hmac.compare_digest(actual, expected):
                 raise RuntimeError("execution artifacts changed during run")
+
+
+def _kernel_matches(generation: PinnedArtifactGeneration, path: Path, expected: str | None) -> bool:
+    return expected is None or (
+        not path.is_symlink() and hmac.compare_digest(generation.file_digests["kernel"], expected)
+    )
 
 
 class RestoreMiss(RuntimeError):
@@ -1048,6 +1068,8 @@ class FirecrackerBackend:
     artifact_cache_dir: Path | None = None
     # Guest /work size forwarded as --work-mib only when the installed runner supports it.
     work_mib: int | None = None
+    # Every pinned kernel must have this digest. None accepts whatever kernel_path holds.
+    kernel_sha256: str | None = None
     artifact_cache: ArtifactCache | None = field(default=None, repr=False, compare=False)
     uses_custom_artifact_cache: bool = field(init=False, default=False, repr=False, compare=False)
     # Per-request backend copies only. None means a custom runner supplied no launch signal.
@@ -1104,6 +1126,9 @@ class FirecrackerBackend:
             ("oneshot-artifacts-v2",),
             scope="oneshot",
         )
+        if not _kernel_matches(cached_gen, self.kernel_path, self.kernel_sha256):
+            self.artifact_cache.unpin(cached_gen.digest)
+            raise RuntimeError("guest kernel is a symlink or differs from the expected SHA-256")
         env_digest = hashlib.sha256(
             json.dumps(
                 [ordered_hashes, self._shape_key()],
@@ -2200,6 +2225,7 @@ class FirecrackerSnapshotPool:
         gateway_port: int = 18900,
         max_cached: int = 4,
         *,
+        kernel_sha256: str | None = None,
         jailer_bin: Path | None = JAILER,
         jailer_uid_base: int = DEFAULT_JAILER_UID_BASE,
         jailer_gid_base: int = DEFAULT_JAILER_GID_BASE,
@@ -2221,6 +2247,7 @@ class FirecrackerSnapshotPool:
         self.artifact_cache = ArtifactCache(self.artifacts_dir)
         self.firecracker = firecracker_bin
         self.kernel = kernel_path
+        self.kernel_sha256 = kernel_sha256
         self.rootfs = rootfs_path
         self.gateway_port = gateway_port
         self.max_cached = max_cached
@@ -2586,6 +2613,9 @@ class FirecrackerSnapshotPool:
             scope="vsockd",
             cached_only=cached_only,
         )
+        if not _kernel_matches(gen, self.kernel, self.kernel_sha256):
+            self._unpin_artifacts(gen.digest)
+            raise RuntimeError("guest kernel is a symlink or differs from the expected SHA-256")
         return gen
 
     def _unpin_artifacts(self, digest: str) -> None:

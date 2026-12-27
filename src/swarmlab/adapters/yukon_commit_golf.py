@@ -25,11 +25,13 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal, cast
 
@@ -106,6 +108,8 @@ LANDRUN_REV = "811cfff51ceaf3d9843708aa6d22e9b84ccac8b4"
 DEFAULT_TRACK = "commit-golf-64-32-pareto"
 METRIC_KEY = "score"
 MIN_SECURITY_BITS = 120
+# landrun hangs on ABI 4 (Linux 6.8) and works on ABI 8 (Linux 7.0).
+MIN_LANDLOCK_ABI = 8
 BATCH_SIZE = 128
 LEAF_SIZE_BITS = 2048
 LOG_LENGTH = 24
@@ -117,6 +121,7 @@ MAX_SUBMISSION_BYTES = 32 * 1024 * 1024
 MAX_CLAIM_BYTES = 512
 MAX_SCORE_JSON_BYTES = 64 * 1024
 MAX_LOCK_BYTES = 256 * 1024
+GUEST_WRAPPER = "/srv/swarmlab-verifier/verify_wrapper.py"
 DEFAULT_BAKED_REPO = "/srv/commit-benchmark"
 DEFAULT_STAGE_ROOT = "/srv/commit-benchmark-stage"
 DEFAULT_WRAPPER_TIMEOUT_SECONDS = 14_640
@@ -162,7 +167,7 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
 PINNED_WRAPPER_SHA256 = "f6149326bd57420f441a2dcd92b8a1ddbaee1b21282d2cc8fd90ba6bbfb701ea"
 PINNED_README_SHA256 = "9f1d7557d418bb71150cc0f807e1eecdfd340234336e5dc99f8a23d9221cd61b"
-PINNED_ROOTFS_BAKE_SHA256 = "d9d77e3292baba1374655e2a8e0a6550b977560f155f227c8cf7e24fde15ebc8"
+PINNED_ROOTFS_BAKE_SHA256 = "163e0e2b677c348f5d6b263cbfa3d79d503210c38b4ef85b63b6a588baf0d64e"
 
 COMMON_FROZEN_PATHS: tuple[str, ...] = (
     ".yukon/**",
@@ -586,6 +591,25 @@ def frozen_paths_for_track(track_name: str = DEFAULT_TRACK) -> tuple[str, ...]:
     return (*COMMON_FROZEN_PATHS, *sibling_submissions)
 
 
+def _problem_id(track_name: str) -> str:
+    return PACK_ID if track_name == DEFAULT_TRACK else f"{PACK_ID}-{track_name}"
+
+
+def is_commit_golf_request(problem_id: str | None, verify_cmd: str) -> bool:
+    """Recognize a commit.golf verification by its problem ID or its wrapper call."""
+    if problem_id in {_problem_id(name) for name in COMMIT_GOLF_TRACKS}:
+        return True
+    try:
+        argv = shlex.split(verify_cmd)
+    except ValueError:
+        return False
+    # Other packs install their wrapper at the same path, so the path alone proves nothing.
+    return GUEST_WRAPPER in argv and (
+        DEFAULT_BAKED_REPO in argv
+        or any(a == "--track" and b in COMMIT_GOLF_TRACKS for a, b in pairwise(argv))
+    )
+
+
 def build_yukon_commit_golf_problem(
     track_name: str = DEFAULT_TRACK,
     *,
@@ -605,7 +629,7 @@ def build_yukon_commit_golf_problem(
             "python3",
             "-I",
             "-B",
-            "/srv/swarmlab-verifier/verify_wrapper.py",
+            GUEST_WRAPPER,
             "--repo",
             ".",
             "--baked-repo",
@@ -619,9 +643,8 @@ def build_yukon_commit_golf_problem(
             "--timeout-seconds",
             str(DEFAULT_WRAPPER_TIMEOUT_SECONDS),
         )
-    problem_id = PACK_ID if track.track_name == DEFAULT_TRACK else f"{PACK_ID}-{track.track_name}"
     return ProblemSpec(
-        problem_id=problem_id,
+        problem_id=_problem_id(track.track_name),
         title=f"Yukon commit.golf ({track.track_name})",
         description=(
             "Minimize certified prover cycles times opening-proof bytes for a 120-bit "

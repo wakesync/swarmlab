@@ -565,14 +565,19 @@ def _mock_rootfs(root: Path) -> Any:
     )
     _write(root / "usr/bin/python3.14", ELF, 0o755)
     (root / "usr/bin/python3").symlink_to("python3.14")
-    _write(root / "usr/sbin/swarm-guest-init", "#!/bin/sh\n", 0o755)
+    (root / "usr/sbin").mkdir(parents=True)
     # Absolute link: it must resolve inside the rootfs, not on the host.
     (root / "sbin").symlink_to("/usr/sbin")
+    for guest_path, source, needs_exec in checker.RUNTIME_FILES:
+        real = guest_path.replace("/sbin/", "/usr/sbin/")
+        _write(root / real.lstrip("/"), source.read_bytes(), 0o755 if needs_exec else 0o644)
+    (root / "work").mkdir()
     (root / "srv/commit-benchmark-stage").mkdir()
     _write(root / "srv/swarmlab-verifier/verify_wrapper.py", WRAPPER, 0o555)
     return checker.Pins(
         wrapper_sha256=hashlib.sha256(WRAPPER).hexdigest(),
         wrapper_uid=os.getuid(),
+        runtime_uid=os.getuid(),
         blobs={
             rel: hashlib.sha1(b"blob %d\0" % len(text.encode()) + text.encode()).hexdigest()
             for rel, text in sources.items()
@@ -613,7 +618,10 @@ MATHLIB = f"{REPO}/.lake/packages/mathlib"
         ("etc/passwd", "golf:x:1001:1001::/srv/golf:/bin/bash\n", "judge_user"),
         ("srv/swarmlab-verifier/verify_wrapper.py", None, "locked_wrapper"),
         ("var/lib/dpkg/status", "Package: systemd\nVersion: 255.4\n", "guest_system"),
-        ("usr/sbin/swarm-guest-init", None, "guest_system"),
+        ("usr/sbin/swarm-guest-init", None, "guest_runtime"),
+        ("usr/local/bin/swarm-vsock-agent", None, "guest_runtime"),
+        ("usr/local/bin/swarm-vsock-agent", "#!/bin/sh\n", "guest_runtime"),
+        ("etc/swarmlab-guest.env", "HOME=/root\n", "guest_runtime"),
         ("srv/golf/.netrc", "x", "no_credentials"),
         ("etc/environment", "GH_TOKEN=x\n", "no_credentials"),
     ],
@@ -635,13 +643,20 @@ def test_each_defect_is_named_with_a_fix(
     assert report["remediation"][0].startswith(f"{expected}: ")
 
 
-@pytest.mark.parametrize("path", ["usr/sbin/swarm-guest-init", "usr/bin/python3.14"])
-def test_guest_programs_must_be_executable(path: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("path", "check"),
+    [
+        ("usr/sbin/swarm-guest-init", "guest_runtime"),
+        ("usr/local/bin/swarm-vsock-agent", "guest_runtime"),
+        ("usr/bin/python3.14", "guest_system"),
+    ],
+)
+def test_guest_programs_must_be_executable(path: str, check: str, tmp_path: Path) -> None:
     pins = _mock_rootfs(tmp_path)
     (tmp_path / path).chmod(0o644)
     failed = _failed(checker.build_report(tmp_path, pins=pins))
-    assert list(failed) == ["guest_system"]
-    assert "not executable" in failed["guest_system"]["detail"]
+    assert list(failed) == [check]
+    assert "not executable" in failed[check]["detail"]
 
 
 @pytest.mark.parametrize(

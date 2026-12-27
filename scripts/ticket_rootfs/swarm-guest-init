@@ -42,6 +42,42 @@ if [ -d /work/repo ]; then
 fi
 
 if [[ " $(cat /proc/cmdline) " == *" swarm.mode=vsockd "* ]]; then
+  # The commit.golf judge needs a systemd user manager, so in that image systemd
+  # takes over as PID 1 and runs the same agent as a service.
+  if [ -d /srv/commit-benchmark ]; then
+    if [ -b /dev/vdc ]; then
+      stage=/srv/commit-benchmark-stage
+      if ! { mount -t ext4 -o rw,noatime,nosuid,nodev /dev/vdc "$stage" &&
+             chown 1000:1000 "$stage" && chmod 0700 "$stage"; }; then
+        echo "swarm-guest-init: no stage disk" >/dev/console
+        finish
+      fi
+    fi
+    # The root is read-only, but logind and others keep state here.
+    mount -t tmpfs -o mode=0755,nosuid,nodev,size=16m tmpfs /var/lib/systemd
+    # The judge reads the active LSMs. The worker checks this before it verifies.
+    mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+    # Distribution kernels have the vsock transport as a module. If it is built in, the
+    # driver is already there and a failing modprobe does not matter.
+    vsock=vmw_vsock_virtio_transport
+    if ! error=$(modprobe "$vsock" 2>&1) && [ ! -d "/sys/bus/virtio/drivers/$vsock" ]; then
+      echo "swarm-guest-init: no vsock: $error" >/dev/console
+    fi
+    mkdir -p /run/systemd/system
+    cat >/run/systemd/system/swarm-vsock-agent.service <<'UNIT'
+[Unit]
+Description=SwarmLab guest command server
+Wants=systemd-logind.service user@1000.service
+After=systemd-logind.service user@1000.service
+SuccessAction=reboot-force
+FailureAction=reboot-force
+
+[Service]
+Environment=SWARMLAB_FORMAL_GUEST=1
+ExecStart=/usr/local/bin/swarm-vsock-agent
+UNIT
+    exec /usr/lib/systemd/systemd --system --unit=swarm-vsock-agent.service
+  fi
   swarm-vsock-agent
   finish
 fi

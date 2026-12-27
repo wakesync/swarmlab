@@ -35,6 +35,7 @@ from check_commit_golf_rootfs import CHECK_ERRORS, build_report
 from swarmlab.adapters.yukon_commit_golf import (
     DEFAULT_STAGE_ROOT,
     DEFAULT_TRACK,
+    MIN_LANDLOCK_ABI,
     MIN_SECURITY_BITS,
     PACK_DIR,
     PINNED_BASE_SHA,
@@ -51,6 +52,7 @@ from swarmlab.adapters.yukon_commit_golf import (
 from swarmlab.cluster import fleet_runner, worker_daemon
 from swarmlab.contracts import Attempt, LedgerStore, ProblemSpec, Verdict, VerificationReceipt
 from swarmlab.harness.live_agent import VMShape, is_eligible_receipt
+from swarmlab.sandbox.firecracker import validate_kernel
 
 PLAN_KIND = "swarmlab.commit_golf_run_plan.v1"
 BUNDLE_KIND = "swarmlab.commit_golf_patch_bundle.v1"
@@ -66,6 +68,7 @@ _NUMERIC_HOST_RE = re.compile(r"(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)")
 WITNESS_VCPUS = 2
 WITNESS_MEM_MIB = 24 * 1024
 WORK_MIB = 4096
+STAGE_MIB = 32768
 MAX_POLICY_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 16 * 1024
 SUBMISSION_NOTICE = (
@@ -311,6 +314,40 @@ def _rootfs_info(args: argparse.Namespace) -> tuple[dict[str, object], list[str]
     return {"checked": True, **report}, blockers
 
 
+def _kernel_blockers(args: argparse.Namespace) -> list[str]:
+    if args.kernel is None or args.kernel_sha256 is None:
+        return [
+            "pass --kernel and --kernel-sha256: the default worker kernel 6.1.102 has no "
+            f"Landlock, and commit.golf needs ABI >= {MIN_LANDLOCK_ABI}"
+        ]
+    try:
+        validate_kernel(args.kernel, args.kernel_sha256)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return [f"--kernel: {exc}"]
+    return []
+
+
+def witness_worker_argv(args: argparse.Namespace, problem: ProblemSpec) -> list[str]:
+    """Options for ``python -m swarmlab.cluster.worker_daemon`` on the Witness host."""
+    argv = ["--jailed-verify", "--exclusive-verify", "--stage-mib", str(STAGE_MIB)]
+    argv += ["--max-mem-mib", str(WITNESS_MEM_MIB)]
+    argv += ["--max-timeout-s", str(math.ceil(problem.verifier.timeout_seconds))]
+    for option, value in (
+        ("--rootfs", args.rootfs),
+        ("--kernel", args.kernel),
+        ("--kernel-sha256", args.kernel_sha256),
+    ):
+        if value is not None:
+            argv += [option, str(value)]
+    for option, paths in (
+        ("--patch-path", problem.allowed_paths),
+        ("--frozen-path", problem.frozen_paths),
+    ):
+        for path in paths:
+            argv += [option, path]
+    return argv
+
+
 def build_plan(args: argparse.Namespace) -> dict[str, object]:
     """Validate everything that can be checked offline and list what blocks a launch."""
     for url in cast(list[str], args.worker):
@@ -328,6 +365,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, object]:
     problem = build_problem(track.track_name)
     rootfs, blockers = _rootfs_info(args)
 
+    blockers += _kernel_blockers(args)
     blockers += worker_limit_errors(problem)
     if not args.stage_volume_ready:
         blockers.append(
@@ -363,6 +401,12 @@ def build_plan(args: argparse.Namespace) -> dict[str, object]:
         "verifier_timeout_seconds": problem.verifier.timeout_seconds,
         "rootfs": rootfs,
         "harness_policy": policy,
+        "witness_worker_command": [
+            "python3",
+            "-m",
+            "swarmlab.cluster.worker_daemon",
+            *witness_worker_argv(args, problem),
+        ],
         "fleet_command": [
             "python3",
             "-m",
@@ -560,6 +604,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-budget-usd", type=float, default=5.0)
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
     parser.add_argument("--rootfs", type=Path, help="Guest rootfs image or mounted directory")
+    parser.add_argument("--kernel", type=Path, help="Guest kernel (vmlinux) of the Witness worker")
+    parser.add_argument("--kernel-sha256", help="Required digest of --kernel")
     parser.add_argument("--elan-home", type=Path, help="Only used if --rootfs is a checkout")
     parser.add_argument(
         "--stage-volume-ready",
