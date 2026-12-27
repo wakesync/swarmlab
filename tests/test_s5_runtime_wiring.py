@@ -770,6 +770,45 @@ def test_guest_timeout_loses_the_session(make_rig: MakeRig) -> None:
 # -- failures --------------------------------------------------------------------------
 
 
+def test_stuck_sweeps_leave_io_workers_available(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = make_rig(slots=3, config=replace(CONFIG, io_workers=2))
+    stuck = [rig.create(), rig.create()]
+    healthy = rig.create()
+    rig.ctl.adapter = wd.ResidentOnlyAdapter()
+    drained = threading.Event()
+    sweeping = threading.Event()
+    retries: list[str] = []
+
+    def reclaim(root: Path, parent: str, vm_id: str, *, timeout: float = 60.0) -> bool:
+        if not sweeping.is_set():
+            return False
+        retries.append(vm_id)
+        return drained.wait(timeout)
+
+    monkeypatch.setattr(wd, "reclaim_vm", reclaim)
+    for sid, vm in zip(stuck, rig.vms[:2], strict=True):
+        vm.teardown_clean = False
+        monkeypatch.setattr(vm, "cgroup_dir", tmp_path / vm.vm_id, raising=False)
+        monkeypatch.setattr(vm, "cgroup_root", tmp_path, raising=False)
+        monkeypatch.setattr(vm, "parent_cgroup", "test", raising=False)
+        rig.ctl.delete(sid)
+    assert rig.ctl.state.unsafe_active_debt == 2
+    sweeping.set()
+    rig.clock.now += CONFIG.idle_ttl_ms
+    try:
+        rig.ctl.sweep()  # Two debt retries are queued ahead of the healthy expiry.
+        assert rig.ctl.wait_idle(timeout_s=2)
+        assert sorted(retries) == [vm.vm_id for vm in rig.vms[:2]]
+        assert rig.vms[2].closed and healthy not in rig.daemon.sessions
+        assert rig.ctl.state.unsafe_active_debt == 2
+    finally:
+        drained.set()
+    rig.sweep(1_000)
+    assert rig.ctl.state.unsafe_active_debt == 0
+
+
 def test_capture_failure_before_teardown_resumes_the_original(make_rig: MakeRig) -> None:
     rig = make_rig()
     sid = rig.create()

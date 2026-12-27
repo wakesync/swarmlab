@@ -5,10 +5,15 @@ import fcntl
 import importlib.util
 import json
 import math
+import re
+import shlex
 import signal
 import subprocess
 import sys
 import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import asdict
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +24,7 @@ import pytest
 
 from swarmlab.adapters import asr_standalone, asr_turn_taking_pack
 from swarmlab.adapters.flashprove2 import build_fp2_problem
+from swarmlab.cluster import live_gate
 from swarmlab.cluster.fleet_runner import (
     FleetRunner,
     FleetTask,
@@ -36,11 +42,14 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.contracts.hashing import sha256_text
+from swarmlab.harness import live_agent as live
 from swarmlab.harness.live_agent import RemoteWorkerClient
 from swarmlab.telemetry import TelemetryStore
+from test_fp2_packs import PATHS, real_output_data
+from test_fp2_packs import patch as fp2_patch
 from test_live_agent_and_rlvr import _git
 from test_two_stage_witness import StubWorker
-from witness_signing import WITNESS_KEY, seal, sign_receipt
+from witness_signing import WITNESS_KEY, seal, sign_receipt, sign_reply
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_coordination_ablation.py"
 spec = importlib.util.spec_from_file_location(SCRIPT.stem, SCRIPT)
@@ -1594,3 +1603,287 @@ def test_standalone_without_hostile_needs_opt_out(asr: Row, tmp_path: Path) -> N
         assert not a.run(s, jobs, design, root, Decimal(160), allow_non_exportable=True)
     with pytest.raises(ValueError, match="FP2 Witness screening"):
         a.plan(s.model_copy(update=dict(arms=("PScNM", "PScNMR"))), root)
+
+
+def settle(
+    study: Row, root: Path, rows: list[Row], held: int, *, free: bool = False, tail: str = ""
+) -> Row | None:
+    """Reconcile one recorded turn and the given number of holds with a router log."""
+    if free:
+        study["fleet"]["free-model"] = ["m"]
+    s = a.Study.model_validate(study)
+    job = a.plan(s, root)[1][0]
+    job.directory.mkdir(parents=True)
+    cost = 0 if free else 1
+    with TelemetryStore(job.directory / "telemetry.sqlite") as db:
+        db.append(
+            job.run_id,
+            kind="llm.turn",
+            tick=1,
+            ts_ms=1,
+            payload=dict(rollout_id="r", cost_usd=cost, prompt_tokens=10, completion_tokens=5),
+        )
+    status = dict(
+        run_id=job.run_id,
+        budget=dict(spent_usd=cost + (0 if free else 0.5 * held), held_calls=held),
+        summary=dict(
+            stop_reason="episodes complete",
+            cost_usd=cost,
+            legs=[dict(attempt_id=None, spent_usd=cost)],
+        ),
+    )
+    a.create(job.directory / "status.json", status)
+    a.create(
+        job.directory / "finished.json",
+        dict(run_id=job.run_id, status_digest=canonical_sha256(status)),
+    )
+    log = root / "router.jsonl"
+    log.write_text("".join(json.dumps(dict(run_id=job.run_id) | r) + "\n" for r in rows) + tail)
+    router = a.router_rows(log, {job.run_id})
+    assert router.unfinished == bool(tail)
+    return a.accounting(a.Attempt(job, NOW, None), s, router)["spend"]
+
+
+def tries(request: str, first: int, *codes: int, prompt: int = 10) -> list[Row]:
+    """Router rows of one client request, one per backend it tried."""
+    answer = dict(
+        paid_nusd=7, equiv_cost_usd=0.75, prompt_tokens=prompt, completion_tokens=5, http=200
+    )
+    return [
+        dict(id=first + i, request_id=request)
+        | (answer if code == 200 else dict(http=code, paid_nusd=0))
+        for i, code in enumerate(codes)
+    ]
+
+
+TORN = '{"id":99,"http":'
+
+
+@pytest.mark.parametrize("free", [False, True])
+@pytest.mark.parametrize(
+    "requests,held,tail,expected",
+    [
+        # expected: calls, rejected, lost replies; None is unknown spend
+        ([(429, 200)], 0, "", (1, 0, 0)),
+        ([(502, 200)], 0, "", (1, 0, 0)),
+        ([(503, 200)], 0, "", (1, 0, 0)),
+        ([(503, 429, 200)], 0, "", (1, 0, 0)),
+        ([(503, 200)], 1, "", None),  # another call was lost without a row
+        ([(200,), (503, 200)], 1, "", (2, 0, 1)),  # the answer after a failover was lost
+        ([(200,), (503, 200)], 2, "", None),
+        ([(200,), (503, 502)], 1, "", (2, 1, 0)),
+        ([(200,), (503, 429)], 1, "", (2, 1, 0)),
+        ([(200,), (503, 502)], 2, "", None),
+        ([(200,), (429, 429)], 0, "", (2, 1, 0)),
+        ([(200,), (429, 429)], 1, "", None),
+        # A cut-off row may be the charged answer to the request that looks failed.
+        ([(200,), (503,)], 1, TORN, None),
+        ([(200,), (503, 502)], 1, TORN, None),
+        ([(503, 200)], 0, TORN, (1, 0, 0)),
+        ([(200,), (503, 200)], 1, TORN, (2, 0, 1)),
+    ],
+)
+def test_router_failover(
+    study: Row,
+    tmp_path: Path,
+    free: bool,
+    requests: list[tuple[int, ...]],
+    held: int,
+    tail: str,
+    expected: tuple[int, int, int] | None,
+) -> None:
+    rows = [
+        row
+        for i, codes in enumerate(requests)
+        for row in tries(f"q{i}", 10 * i, *codes, prompt=10 + i)
+    ]
+    cost = settle(study, tmp_path, rows, held, free=free, tail=tail)
+    if expected is None:
+        assert cost is None
+        return
+    assert cost and (cost["calls"], cost["rejected"], cost["lost_replies"]) == expected
+    answers = sum(200 in codes for codes in requests)
+    assert cost["equiv_usd"] == 0.75 * answers and cost["paid_nusd"] == 7 * answers
+    assert cost["held_usd"] == (0 if free else 0.5 * held)
+    assert cost["may_hold"] == any(200 not in c and max(c) >= 500 for c in requests)
+
+
+def test_contradictory_failover(study: Row, tmp_path: Path) -> None:
+    failed, answer = good = tries("q", 1, 503, 200)
+    late = dict(failed, id=3)
+    unpriced = {k: v for k, v in failed.items() if k != "paid_nusd"}
+    unordered = {k: v for k, v in failed.items() if k != "id"}
+    cases = [
+        [failed, dict(answer, id=1)],  # repeated id
+        [*good, *tries("p", 2, 429)],  # repeated id in another request
+        [failed, answer, dict(answer, id=3)],  # two answers
+        [answer, failed],  # after the answer in the file
+        [late, answer],  # after the answer by id
+        [answer, late],
+        [unordered, answer],
+        [dict(answer, request_id=None)],
+        [unpriced, answer],
+        *([dict(failed, paid_nusd=paid), answer] for paid in (None, 0.0, False, "0")),
+        # The same request under another run, or under none.
+        [dict(failed, run_id="other"), answer],
+        [failed, answer, dict(late, run_id="other")],
+        [dict(failed, run_id=None), answer],
+    ]
+    assert settle(study, tmp_path / "good", good, 0)
+    foreign = tries("other", 5, 503, 200)
+    assert settle(study, tmp_path / "foreign", [*good, *(dict(r, run_id="x") for r in foreign)], 0)
+    for i, rows in enumerate(cases):
+        assert settle(study, tmp_path / str(i), rows, 0) is None, rows
+
+
+class SigningWitness(StubWorker):
+    """Signs a faster FP2 time for every patch and rejects the hostile mutants."""
+
+    def verify(
+        self, source: object, base_sha: str | None, patch: str, verify_cmd: str, **kwargs: object
+    ) -> live.RemoteVerifyResult:
+        params = live._VERIFY_CONTEXT.get()
+        assert params
+        hostile = params.hostile_parent_nonce is not None
+        data = real_output_data(FP2_INDEX)
+        times = ("verify_wall_s", "verify_wall_min_s", "verify_wall_max_s")
+        data.update(dict.fromkeys((*times, build_fp2_problem(FP2_INDEX).verifier.metric_key), 1.5))
+        if reps := re.search(r"--reps (\d+)", verify_cmd):
+            data["bench_reps"] = int(reps[1])
+        envelope: Row = dict(
+            node=self.node,
+            daemon_id=self.daemon_id,
+            environment_digest=ZERO,
+            base_sha=base_sha,
+            patch_sha256=sha256_text(patch),
+            verify_cmd_sha256=sha256_text(verify_cmd),
+            security_acceptance=True,
+            mirror_tree_sha256=build_fp2_problem(FP2_INDEX).tags[-1],
+            runner_receipt=dict(
+                run_id=uuid.uuid4().hex,
+                node=self.node,
+                exit_code=int(hostile),
+                stdout="" if hostile else json.dumps(data) + "\n",
+                stderr="",
+                vm_wall_ms=5.0,
+                total_ms=6.0,
+                timed_out=False,
+                network_mode="none",
+                rootfs_read_only=True,
+                guest_uid=1000,
+                network_interfaces=0,
+                firecracker_rc=0,
+            ),
+        )
+        sign_reply(dict(verify_cmd=verify_cmd, **asdict(params)), envelope)
+        return live.parse_verify_envelope(envelope)
+
+
+def test_real_fleet_failover_live_to_export(
+    study: Row, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every request fails over; only workers, mirror and router upstream are scripted."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "t" * 20)
+
+    # Reconstructing the patched sources needs the FP2 mirror.
+    def sources(*args: object, **kwargs: object) -> dict[str, str]:
+        return {}
+
+    def inline(fn: Callable[..., object], *args: object) -> object:
+        return fn(*args)
+
+    monkeypatch.setattr(live_gate, "_patched_index_files", sources)
+    monkeypatch.setattr(live_gate, "bounded", inline)
+    log = tmp_path / "router.jsonl"
+    failures = [(429,), (502,), (503,), (503, 429)]
+    lock = threading.Lock()
+    served: list[str] = []
+
+    class Router(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            first = not any(m["role"] == "assistant" for m in body["messages"])
+            with lock:
+                run, n = self.headers["X-SwarmLab-Run-Id"], len(served)
+                served.append(run)
+                with log.open("a") as out:
+                    for row in tries(f"swr-{n}", 10 * n, *failures[n % 4], 200, prompt=9000 + n):
+                        out.write(json.dumps(dict(row, run_id=run, served_model="m")) + "\n")
+            tool = dict(
+                name="bash" if first else "finish",
+                arguments=json.dumps({"cmd": "true"} if first else {"summary": "done"}),
+            )
+            call = dict(id=f"c{n}", type="function", function=tool)
+            msg = dict(role="assistant", content=None, tool_calls=[call])
+            usage = dict(prompt_tokens=9000 + n, completion_tokens=5, total_tokens=9005 + n)
+            raw = json.dumps(
+                dict(
+                    model="m", choices=[dict(finish_reason="tool_calls", message=msg)], usage=usage
+                )
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    def execute(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cfg = config_from_args(build_parser().parse_args(argv[4:]))
+        diff = fp2_patch(PATHS[FP2_INDEX], "fn faster() {}")
+        base = build_fp2_problem(FP2_INDEX).base_sha
+        clients = {
+            "http://work": StubWorker("work", "d1", base, diff_text=diff),
+            "http://wit": SigningWitness("wit", "d2", base),
+        }
+        pool = NodePool(
+            list(clients),
+            witness_host="wit",
+            client_factory=lambda u: cast(RemoteWorkerClient, clients[u]),
+        )
+        FleetRunner(cfg, pool=pool).run()
+        return subprocess.CompletedProcess(argv, 0)
+
+    config = tmp_path / "study.json"
+    root = tmp_path / "study"
+    cmd = [str(config), "--root", str(root)]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Router) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        study["fleet"].update(
+            {
+                "worker": ["http://work", "http://wit"],
+                "witness-host": ["wit"],
+                "llm-url": [f"http://127.0.0.1:{server.server_port}/v1/chat/completions"],
+            }
+        )
+        a.create(config, dict(study, episodes=2, parallel=2, replicates=1))
+        try:
+            with patch.object(subprocess, "run", side_effect=execute):
+                assert a.main([*cmd, "--live", "--total-budget", "160"]) == 0
+        finally:
+            server.shutdown()
+            worker.join()
+    cmd.extend(["--router-events", str(log)])
+    capsys.readouterr()
+    code = a.main([*cmd, "--report"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0, (report["missing_cells"], report["study_spend"])
+    assert len(report["runs"]) == 2 and len(served) >= 8
+    for row in report["runs"]:
+        cost, count = row["spend"], served.count(row["run_id"])
+        assert (cost["calls"], cost["rejected"], cost["may_hold"]) == (count, 0, False)
+        assert (cost["equiv_usd"], cost["paid_nusd"]) == (0.75 * count, 7 * count)
+    seed = tmp_path / "seed"
+    seed.write_text((b"a" * 32).hex())
+    seed.chmod(0o600)
+    mutants = tuple(shlex.join(("bash", "-c", c)) for c in study["fleet"]["hostile-cmd"])
+    baseline = tmp_path / "base.json"
+    receipt = signed(build_fp2_problem(FP2_INDEX), "base", 2.0, "", mutants)[1]
+    baseline.write_text(receipt.model_dump_json())
+    dest = tmp_path / "bundle"
+    export = ["--export", str(dest), "--publisher-seed", str(seed)]
+    export += ["--baseline-receipt", str(baseline), "--code-commit", report["code"]["commit"]]
+    export += [f"--hostile-mutant={sha256_text(m)}" for m in mutants]
+    assert a.main([*cmd, *export]) == 0
+    swarm = a.read(dest / "publication_manifest.json")["swarm"]
+    assert Decimal(swarm["spend_usd"]) == Decimal("0.75") * len(served)

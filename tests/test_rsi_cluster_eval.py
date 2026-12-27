@@ -15,6 +15,7 @@ import zlib
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -665,3 +666,12 @@ def test_cli_refusals(
         assert message in err and TOKEN not in err and "router-secret" not in err
     with pytest.raises(SystemExit):
         cli.main([*live, *nodes, "--allow-unsandboxed-reason", "x"])
+
+
+def test_delete_session_allows_for_cgroup_drain() -> None:
+    client = WorkerClient("http://127.0.0.1:1", TOKEN)
+    with patch.object(client._opener, "open") as request:
+        request.return_value.__enter__.return_value.read.return_value = b'{"ok":true}'
+        client.delete_session("a" * 32)
+    assert request.call_args.args[0].get_method() == "DELETE"
+    assert request.call_args.kwargs["timeout"] == 90.0

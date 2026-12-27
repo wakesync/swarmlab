@@ -697,11 +697,15 @@ class ResidentOnlyAdapter:
         raise NotImplementedError("no checkpoint adapter configured")
 
     def teardown(self, vm: FirecrackerInteractiveSession) -> bool:
-        vm.close()
+        if not vm.closed:
+            vm.close()
+            return vm.teardown_clean
         if vm.teardown_clean:
             return True
-        # close() runs once. A later sweep must check the cgroup itself.
-        return vm.cgroup_dir is not None and reclaim_vm(vm.cgroup_root, vm.parent_cgroup, vm.vm_id)
+        # Retry the kill, but leave further polling to the next sweep, not an IO worker.
+        return vm.cgroup_dir is not None and reclaim_vm(
+            vm.cgroup_root, vm.parent_cgroup, vm.vm_id, timeout=0.0
+        )
 
 
 @dataclass(frozen=True)
