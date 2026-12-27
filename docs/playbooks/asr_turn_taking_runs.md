@@ -1,0 +1,79 @@
+# Run and evaluate asr-turn-taking-pack-v1
+
+**Pipeline smoke only until the pack is decoupled from the `swarmlab` repo.** Use it for offline and local checks, not for a paid comparison of arms or models: agents with a full `swarmlab` checkout can read the reference policies in `src/`, and those beat every baseline.
+
+Run everything from the repository root after `uv sync`.
+
+## 1. Write the specs
+
+```bash
+BASE=$(git rev-parse HEAD)   # must be fetchable by the workers
+uv run python -B scripts/make_asr_turn_taking_specs.py --base-sha "$BASE" --out-dir .runs/asr/specs
+```
+
+The base commit must contain the same pack files as this checkout, including its README and `lock.json`. This writes one spec per family (`streaming_vad`, `eot_endpointing`, `bargein_backchannel`, `joint_turn_policy`), each for its first train task. Repeat `--task` to choose other train tasks. Each spec opens one target file and freezes the rest of the pack.
+
+Each task has its own `problem_id`, `asr-turn-taking-pack-v1.<task>`, so several families can share a ledger. Use a new ledger when you change the base commit or the replay seeds: a ledger holds one version of each problem.
+
+## 2. Run an arm on local workers
+
+`bench.py` needs `pydantic`, because it imports `swarmlab.adapters` and `swarmlab.contracts.models`. The Firecracker rootfs `flashprove2-rootfs.ext4` does not have it, so a jailed Witness with that image cannot verify this pack today. The local workers must provide a `python3` that can import `pydantic`.
+
+Set the local workers, a local model endpoint (`LLM_URL`, for example a scripted one) and the Witness key, then choose the arm:
+
+```bash
+TASK=train_joint_turn_policy_0
+RUN=asr-joint-s-b1           # new for every run
+SHARED=(--episodes 12 --max-turns 24 --per-run-budget-usd 12.00 --max-budget-usd 80.00
+  --max-tokens 8192 --max-tokens-field auto --tool-mode native --harness-profile v2
+  --noise-floor-pct 1.0 --noise-floor-ratio 0.01 --min-witness-replicates 3
+  --evidence-floor limited --witness-concurrency 1 --vcpus 2 --mem-mib 8192 --work-mib 4096
+  --witness-screen-margin-ratio 0.0 --witness-futility-stop --referee-enabled
+  --referee-min-turns 12 --referee-min-tool-calls 8 --referee-stall-window 6
+  --witness-screen-cmd "python3 -B problems/asr-turn-taking-pack-v1/bench.py --replay-seeds 111 222 --task $TASK")
+
+# Use exactly one of these.
+ARM=(--concurrency 1 --board-scope shared_notes --handoff code+notes --require-note-delivery --scout-episodes 0)  # S
+ARM=(--concurrency 4 --board-scope isolated --handoff code --scout-episodes 0)  # P
+ARM=(--concurrency 4 --board-scope shared_notes --handoff code+notes --require-note-delivery --scout-episodes 2 --niche-archive)  # PScNM
+
+uv run python -m swarmlab.cluster.fleet_runner \
+  --worker "$WORKER_1" --worker "$WORKER_2" \
+  --problem ".runs/asr/specs/asr-turn-taking-pack-v1.$TASK.json" \
+  --ledger ".runs/asr/$RUN/ledger" --status-path ".runs/asr/$RUN/status.json" \
+  --board-db ".runs/asr/$RUN/board.sqlite3" --run-id "$RUN" \
+  --llm-url "$LLM_URL" --model "$MODEL" --free-model "$MODEL" \
+  --witness-pubkey "$WITNESS_PUBKEY" \
+  "${SHARED[@]}" "${ARM[@]}"
+```
+
+`SWARMLAB_WORKER_TOKEN` and the model key (`--api-key-env`, default `OPENROUTER_API_KEY`) come from the environment. `--free-model` counts every call as $0, so never point it at a paid endpoint. Set `SWARMLAB_BOARD_SEED` too if you may need to resume a run. Add `--repo-path` if the workers use a local mirror. `--witness-pubkey` is required for the evaluation below: unsigned receipts are refused.
+
+The screen command has its arguments in another order than the verifier command on purpose: Witness admission would otherwise count both as screens. `--niche-archive` uses the path as its default axis, so with one editable file it holds a single niche and adds no diversity.
+
+Change only `RUN` and `ARM` between arms. Every run needs its own ledger and board database: a shared ledger passes the frontier from one arm to the next. Run one task at a time, because a shared board and `--niche-archive` refuse more than one problem.
+
+## 3. Evaluate the winner
+
+```bash
+uv run python -B scripts/eval_asr_turn_taking_transfer.py \
+  --ledger ".runs/asr/$RUN/ledger" \
+  --problem ".runs/asr/specs/asr-turn-taking-pack-v1.$TASK.json" \
+  --witness-pubkey "$WITNESS_PUBKEY" \
+  --min-witness-replicates 3 --noise-floor-ratio 0.01 \
+  --allow-held-out --out ".runs/asr/$RUN-transfer.json"
+```
+
+`--evidence-floor`, `--min-witness-replicates`, `--min-delta` and `--noise-floor-ratio` decide which patch won, so they must match the run. The values above match `SHARED`. A held-out task counts as improved if the patch passes all gates, the pack calls it improved, and `turn_taking_loss` falls below that task's own baseline by more than `max(min_delta, abs(baseline) * noise_floor_ratio)`, pooled and in every cohort. Without `--allow-held-out` the script only checks the receipts and reproduces the train score.
+
+Open the held-out tasks only after the runs have ended. The report must not go back into prompts, notes or training data. The script only reads the ledger and refuses an output path inside one.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The patch improved every held-out task by that margin (or they were not opened) |
+| 1 | It did not, or a saved transcript names a held-out task (`named_in_run_transcripts`) |
+| 4 | Refused: damaged or missing evidence, signature, problem, base commit, patch, score or output path. No report is written |
+
+`run_files_scanned` counts the saved transcripts and trajectories. If there were none, `named_in_run_transcripts` is `null`: unknown, not clean. The check finds literal task names in these files only.
+
+`public`, `jitter` and `ood` are cohorts inside every task, so the run has already been scored on all three for its train task. The transfer result is the `held_out` section. The pack is public and synthetic (`public_control_synthetic`): this measures transfer to unused tasks and is not a blind evaluation.
