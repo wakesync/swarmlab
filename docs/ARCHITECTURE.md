@@ -83,6 +83,72 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
 - Thin command-line interface exposing `doctor`, `frontier`, `verify`, `replay`, `board`, `export-trajectories`, `import-flashprove`, and `step` (`propose`, `guard`, `witness`, `record` JSON stdio protocol for `.smithers/workflows/research-loop.ts`).
 - `scripts/gate.py`: hashes `src/`, `tests/`, `scripts/`, and root manifests before and after every gate run, refuses unexpected mutations or bytecode in source directories, delegates step caching to `.smithers/gate-runner.ts` (with `--no-smithers` Python fallback), and writes JSON receipts to `.runs/gates/`.
 
+### Ticket jobs
+
+Use `python -B scripts/run_ticket_job.py --dry-run-plan ticket.json` for a read-only plan or
+`--smoke-offline` alone for a loopback exercise with scripted replies. Example research input:
+
+```json
+{"kind":"research","objective":"Describe the page","allowed_urls":["https://example.org/"],
+ "max_fetches":2,"max_budget_usd":1.0,"max_agents":1,
+ "output_mode":"markdown_brief","min_verified_citations":1}
+```
+
+For `scrape`, use `structured_records` and replace `min_verified_citations` with
+`"required_fields":["title"],"min_records":1`. To run either kind, use
+`python -B scripts/run_ticket_job.py --live ticket.json --output NEW_DIR --model MODEL --base-url URL --api-key-env KEY_VAR --price INPUT OUTPUT`.
+Prices are operator-verified USD ceilings per million tokens; use `--free` instead only for a free route.
+Use `--max-tokens` to adjust the response ceiling (default 4096). A named key variable must be set.
+Only send public data to the model. Scout and analyst calls are serial, so `max_agents` above 1 has no
+effect yet. Both share one meter (holds count as spend). Each sees up to 16,000 characters per page.
+`cut_pages` lists truncated views by receipt ID. HTML views decode entities, keep titles, separate cells
+with tabs and blocks with line breaks, and omit markup, comments, scripts, styles, SVG, templates and
+noscript. CSS is not evaluated: text hidden by CSS counts as visible. Preformatted blocks retain their
+spacing. Between digits separated by markup, the view inserts a tab after `del`, `ins`, `s` or `strike`,
+otherwise `^` (a numeric joiner). A space separates adjacent inline elements between word characters;
+like the tab and `^`, this space maps to an empty raw interval. A marker can appear in a record,
+for example `$42^99`. Words styled in parts, such as `<b>CO</b><sub>2</sub>`, appear with a space (`CO 2`).
+A spaced dash in running text is a minus only after `:`, `;`, `,`, `=`, an opening bracket or one of
+`<>|/*`, otherwise a separator, so `Net change - 5.50` supports `5.50`. At the start of the view,
+a line or a table cell it is always a minus, so a plain-text list item `- 3 blue kites` does not
+support `3`. U+2212 is always a minus.
+Other content types are shown as decoded. The signed board carries untrusted summaries.
+Without `allowed_domains` only exact starting URLs are fetched, without redirects. Otherwise list exact
+additional hostnames, including a start host to permit other paths there. No wildcards. Failed requests
+and redirect hops consume the same `max_fetches` (1 to 100). The proxy also limits the whole run to
+50 MB of response bodies. Each normalized URL is fetched at most once. With domains, the scout sees
+up to 200 new in-scope HTML links resolved against the final URL and any `base` address. `links_cut`
+flags a shortened list. The list ends at the first link that would exceed 16,000 characters of addresses
+and labels combined. These are suggestions only: neither link labels nor addresses in that list are evidence.
+Start pages are mandatory. `skipped_links` records the first 100 distinct URL SHA-256 and reason pairs;
+`omitted_skips` counts additional pairs. Local `skipped_links.json` includes the URLs (up to 4,096
+characters each). Invalid replies are kept locally (first 16,000 characters). For keys of at least eight
+characters the runner rejects replies echoing the key, including nested JSON escapes, before storage.
+
+`job.json` contains a runner statement and the canonical SHA-256 of its `receipt`, not a Witness verdict.
+An artifact without a passing `receipt.json` is not a result. Keep the digest separately. Check the receipt
+and ticket digests, `fetch_log.jsonl` against the recorded
+chain head, `blobs/` against their SHA-256 names, and `brief.md` or `records.json` against `artifact_sha256`.
+The corpus reader can check the chain and blobs; study metadata is not inferred. Keep captures private.
+Quote a whole visible row or line, not markup. Add a neighbouring row for short quotes. At least 12
+characters and two `[A-Za-z0-9]+` groups are required, so quotes without Latin letters or digits fail.
+Whitespace runs may differ. The runner maps the match to
+the full decoded page and the oracle checks the raw span. Both artifacts show the page's visible quote,
+receipt ID, zero-based character offsets `[raw_start, raw_end)` and `raw_sha256`. Replay the blob with
+the proxy's content type and 1,048,576 character limit; hash the UTF-8 encoding of that decoded slice.
+Only distinct quotes count, **not claim truth**. Subquotes on the same page do not count again.
+Scraped values must match the page's own visible span, with token boundaries checked against surrounding
+page text. Spaces can vary but cannot cross table cells. Only `text/csv` gets whole-cell matching using
+the first line's delimiter; CSV served as another type may be refused. A match does not prove the values belong together.
+Prefer complete cells or tokens: parts of ranges, ratings, timestamps, grouped numbers, or numbers joined
+to units may be refused. `allow_followup_tickets` permits up to three drafts, never execution.
+
+For WorkTickets, default `code` accepts all kinds; `--type ci` accepts only `new_test` and `test_speed`.
+`--live` can push branches and open PRs. With the normal `swarmlab tickets` environment configured, use
+`python -B scripts/run_ticket_job.py --live work.json --type code --output NEW_DIR --open-pr-files files.json -- --repo REPO --worker-host WORKER --run-only --max-agents 2`.
+Put shared options after `--`, run-specific ones after `--run-only`. The wrapper calls `admit`, then `run`
+on successful admission, and `status`; it reports exit codes and ticket states only.
+
 ## Private round recovery (offline Slice 7A)
 
 The fleet board defaults to `isolated` (best artifact only). `shared_notes` and `shared_artifacts` are opt-in, single-problem experimental ablation arms to measure herding. Each episode allows at most 9 board reads: 1 initial snapshot plus up to 8 `read_board` tool calls. Board authorization or validation failures return a failed tool result so the episode can continue; integrity failures abort the episode and stop the fleet.
