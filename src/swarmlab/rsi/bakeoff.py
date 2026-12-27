@@ -278,7 +278,7 @@ def _lines(path: Path) -> Iterator[Row]:
                 yield json.loads(line)
 
 
-def _events(job: Job) -> Iterator[Row]:
+def pool_events(job: Job) -> Iterator[Row]:
     d = job.directory
     exported = _safe(d / "events.jsonl")
     if exported.exists():
@@ -304,7 +304,7 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
     submitted: set[str] = set()
     turns = seconds = deleted = 0
     warnings: list[str] = []
-    for event in _events(job):
+    for event in pool_events(job):
         if event.pop("event_sha256") != canonical_sha256(event) or event["run_id"] != job.run_id:
             raise InvalidPool("mixed or corrupt telemetry")
         kind = event["kind"]
@@ -351,22 +351,25 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
     ), verdicts
 
 
-def _problem(raw: Row, p: Pack) -> str:
+def _problem(raw: Row, p: Pack, *, fallback: float | None = None) -> str:
     problem = ProblemSpec.model_validate(raw)
     if (
         problem.problem_id != p.name
         or problem.verifier.direction != p.direction
-        or problem.baseline_metric != p.baseline
+        or (problem.baseline_metric if problem.baseline_metric is not None else fallback)
+        != p.baseline
     ):
         raise InvalidPool("pack id, direction or baseline mismatch")
     return canonical_sha256(problem.model_dump(mode="json"))
 
 
-def _frontier(root: Path, p: Pack, digest: str, verdicts: dict[str, Row]) -> Row:
+def _frontier(
+    root: Path, p: Pack, digest: str, verdicts: dict[str, Row], *, fallback: float | None = None
+) -> Row:
     # No submission means fleet may not have created a ledger at all.
     pack_path = _safe(root / "problems" / f"{p.name}.json")
     problem = _json(pack_path) if verdicts or pack_path.exists() else None
-    if problem is not None and _problem(problem, p) != digest:
+    if problem is not None and _problem(problem, p, fallback=fallback) != digest:
         raise InvalidPool("ledger problem mismatch")
     attempts: dict[str, Attempt] = {}
     for path in _safe(root / "attempts").glob("*.json"):
@@ -511,20 +514,39 @@ def _frontier(root: Path, p: Pack, digest: str, verdicts: dict[str, Row]) -> Row
     )
 
 
-def _observe(job: Job, p: Pack, digest: str) -> Row:
+def observe_pool(
+    job: Job,
+    p: Pack,
+    digest: str,
+    *,
+    fallback: float | None = None,
+    allow_episode_errors: bool = False,
+    allow_budget_stop: bool = False,
+) -> Row:
+    """Replay a closed pool. Pass fallback only for explicit --baseline-metric runs."""
     status = _json(job.directory / "status.json")
     summary = status["summary"]
     n = summary["episodes_finished"]
-    if status["run_id"] != job.run_id or not n or n != status["episodes_target"]:
+    capped = (
+        allow_budget_stop
+        and summary.get("stop_reason")
+        in ("cluster budget exhausted", "budget exhausted before first call")
+        and 0 < n < status["episodes_target"]
+    )
+    if status["run_id"] != job.run_id or not n or (n != status["episodes_target"] and not capped):
         raise InvalidPool("wrong run or incomplete pool")
     telemetry, verdicts = _telemetry(job, n)
     ids = [leg["attempt_id"] for leg in summary["legs"] if leg["attempt_id"] is not None]
-    if summary.get("errors") or set(ids) != verdicts.keys() or len(ids) != len(verdicts):
+    if (
+        (summary.get("errors") and not allow_episode_errors)
+        or set(ids) != verdicts.keys()
+        or len(ids) != len(verdicts)
+    ):
         raise InvalidPool("failed episode or mismatched coordinator attempts")
     if summary["submitted"] != len(verdicts):
         raise InvalidPool("missing oracle verdicts")
     with file_view(_safe(job.directory / "ledger")) as ledger:
-        score = _frontier(ledger, p, digest, verdicts)
+        score = _frontier(ledger, p, digest, verdicts, fallback=fallback)
     return dict(
         **score,
         **telemetry,
@@ -547,7 +569,7 @@ def execute(job: Job, p: Pack, digest: str) -> bool:
             code = subprocess.run(job.argv, check=False).returncode
             if code:
                 raise InvalidPool(f"fleet exited {code}")
-            observed = _observe(job, p, digest)
+            observed = observe_pool(job, p, digest)
             result = dict(observation_digest=canonical_sha256(observed))
         except ARTIFACT_ERRORS as exc:
             result = dict(
@@ -569,7 +591,7 @@ def ingest(
         raise InvalidPool("wrong planned pool")
     if "failure" in end:
         raise InvalidPool(f"execution failed: {end['failure']}")
-    score = _observe(job, p, digest)
+    score = observe_pool(job, p, digest)
     if register is not None:
         register(score["observations"])
     if canonical_sha256(score) != end["observation_digest"]:
