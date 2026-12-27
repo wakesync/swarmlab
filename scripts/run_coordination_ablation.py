@@ -18,7 +18,12 @@ Live studies pin src and this script at the Git commit in code.json. A dirty
 checkout needs --allow-non-exportable. Use that recorded commit for export.
 Set SWARMLAB_BOARD_SEED and SWARMLAB_WORKER_TOKEN in the environment for live use.
 Without a worker token only argument parsing, not full Fleet config validation, runs.
-Use one root per task. ASR is restricted to planning and offline evaluation.
+Use one root per task. In-repo ASR is restricted to planning and offline evaluation.
+Standalone ASR can run live: use the unchanged spec from make_asr_turn_taking_specs.py
+--standalone, its printed hostile-cmd, an HTTPS repo_url and exactly one gate-mirror,
+never repo-path. The mirror is verified before the study and before every launch.
+The tool cannot check that repo_url serves what the mirror holds. Verify a fresh
+mirror clone of repo_url yourself (docs/playbooks/asr_turn_taking_runs.md, section 4).
 Before spending, obtain a signed baseline receipt with the same hostile-cmd list.
 Check that each command fails for the intended reason: any nonzero exit, even
 command not found, counts as a rejection. An exit of zero rejects every patch.
@@ -40,6 +45,7 @@ import fcntl
 import json
 import math
 import os
+import posixpath
 import random
 import re
 import shlex
@@ -55,10 +61,13 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, PositiveInt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.adapters import asr_standalone
+from swarmlab.adapters.asr_turn_taking_pack import DEFAULT_REPO_URL
 from swarmlab.cluster import fleet_runner
 from swarmlab.contracts import ProblemSpec, VerificationReceipt, canonical_sha256, ed25519
 from swarmlab.contracts import publication as srps
@@ -137,6 +146,7 @@ SHARED = [
 
 
 ASR = "asr-turn-taking-pack-v1"
+STANDALONE = asr_standalone.PREFIX + "."
 CAP_STOPS = ("cluster budget exhausted", "budget exhausted before first call")
 COUNTERS = (
     "stale_patches_saved",
@@ -190,11 +200,71 @@ class Study(bakeoff.Config):
         return [key.split("=")[-1].strip().lower() for key in self.fleet.get("witness-pubkey", ())]
 
 
+def repo_name(url: str) -> list[str]:
+    """Owner and name on any host, however the path spells them."""
+    path = urlsplit(url).path
+    while (decoded := unquote(path)) != path:
+        path = decoded
+    path = posixpath.normpath(path.replace(":", "/")).casefold()
+    return path.removesuffix(".git").split("/")[-2:]
+
+
+def check_live_url(url: str) -> None:
+    """The worker daemon's allowlist rule, and a spelling Fleet never takes for a path."""
+    parts = urlsplit(url)
+    if (
+        not url.startswith("https://")
+        or not parts.hostname
+        or parts.port == 0
+        or "@" in parts.netloc
+        or not unquote(url).isprintable()
+        or set(url) & set(" ?#\\")
+    ):
+        raise ValueError(
+            "live standalone ASR requires a credential-free HTTPS repo_url without query or fragment"
+        )
+
+
+def check_standalone(s: Study, problem: ProblemSpec, *, live: bool = False) -> None:
+    """Accept only this checkout's own spec, and live use only with its verified mirror."""
+    try:
+        jitter, ood = map(int, problem.verifier.command[-2:])
+        expected = asr_standalone.build_problem(
+            task_id=problem.problem_id.removeprefix(STANDALONE),
+            base_sha=problem.base_sha,
+            repo_url=problem.repo_url,
+            replay_seeds=(jitter, ood),
+        )
+    except ValueError as exc:
+        raise ValueError("not a standalone ASR train problem") from exc
+    if problem != expected:
+        raise ValueError("standalone ASR problem differs from the generated spec")
+    if repo_name(problem.repo_url) == repo_name(DEFAULT_REPO_URL):
+        raise ValueError("standalone ASR needs its own repo_url, not the in-repo default")
+    if s.fleet.get("hostile-cmd", ()) not in ((), (asr_standalone.hostile_command(problem),)):
+        raise ValueError("standalone ASR requires its exact generated hostile-cmd")
+    if s.fleet.get("repo-path"):
+        raise ValueError("standalone ASR refuses repo-path; use one gate-mirror")
+    if not live:
+        return
+    check_live_url(problem.repo_url)
+    mirrors = s.fleet.get("gate-mirror", ())
+    if len(mirrors) != 1:
+        raise ValueError("live standalone ASR requires exactly one gate-mirror")
+    try:
+        asr_standalone.verify_standalone(Path(mirrors[0]), problem.base_sha)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"gate-mirror refused: {exc}") from exc
+
+
 def plan(s: Study, root: Path) -> tuple[ProblemSpec, list[Job], Row]:
     problem = ProblemSpec.model_validate_json(s.problem.read_bytes())
     pid = problem.problem_id
     if not fp2_bound(problem) or problem.baseline_metric not in (None, s.baseline):
         raise ValueError("problem pin or baseline mismatch")
+    standalone = pid.startswith(STANDALONE)
+    if standalone:
+        check_standalone(s, problem)
     options = definitions(s.parallel, s.scouts)
     if len(set(s.arms)) != len(s.arms) or not set(s.arms) <= options.keys():
         raise ValueError("unknown or duplicate arm")
@@ -210,7 +280,9 @@ def plan(s: Study, root: Path) -> tuple[ProblemSpec, list[Job], Row]:
     )
     common = [f"--{name}={value}" for name, values in sorted(s.fleet.items()) for value in values]
     if not profile:
-        screen = shlex.join(problem.verifier.command)
+        command = problem.verifier.command
+        # Fleet tells screens from primary replays by command text, so reorder the arguments.
+        screen = shlex.join((*command[:5], *command[7:], *command[5:7]) if standalone else command)
     common.extend(["--witness-screen-cmd", screen])
     settings = {name: options[name] for name in s.arms}
     for name, a in settings.items():
@@ -218,7 +290,7 @@ def plan(s: Study, root: Path) -> tuple[ProblemSpec, list[Job], Row]:
             not fp2_screen_command_allowed(pid, screen) or not a.handoff.startswith("code")
         ):
             raise ValueError(f"{name} requires certified FP2 Witness screening and code handoff")
-    if not profile and not (
+    if not (profile or standalone) and not (
         pid.startswith(ASR + ".") and len(pid) > len(ASR) + 1 and ASR in problem.tags
     ):
         raise ValueError("unsupported hill")
@@ -407,14 +479,16 @@ def check_pin(pin: Row, current: Row, when: str) -> None:
         raise ValueError(f"source or script changed {when}")
 
 
-def launch(s: Study, job: Job, design: Row, lock: int, pin: Row) -> Attempt:
-    if (
-        canonical_sha256(
-            ProblemSpec.model_validate_json(s.problem.read_bytes()).model_dump(mode="json")
-        )
-        != design["problem_digest"]
-    ):
+def check_problem(s: Study, design: Row) -> None:
+    problem = ProblemSpec.model_validate_json(s.problem.read_bytes())
+    if canonical_sha256(problem.model_dump(mode="json")) != design["problem_digest"]:
         raise ValueError("problem changed")
+    if problem.problem_id.startswith(STANDALONE):
+        check_standalone(s, problem, live=True)
+
+
+def launch(s: Study, job: Job, design: Row, lock: int, pin: Row) -> Attempt:
+    check_problem(s, design)
     check_pin(pin, code_digest(), "before launch")
     d = job.directory
     job.manifest.parent.mkdir(exist_ok=True)
@@ -535,6 +609,8 @@ def run(
         raise ValueError("live execution needs SWARMLAB_WORKER_TOKEN and SWARMLAB_BOARD_SEED")
     if not total.is_finite() or total < s.budget * len(jobs):
         raise ValueError("explicit total budget must cover the whole plan")
+    if design["hill"].startswith(STANDALONE):
+        check_problem(s, design)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / "study.lock").open("a") as lock:
         try:

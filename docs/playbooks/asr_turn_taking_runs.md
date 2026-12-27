@@ -141,4 +141,25 @@ uv run python -B scripts/eval_asr_turn_taking_transfer.py --standalone \
   --noise-floor-ratio 0.01 --allow-held-out --out ".runs/asr/$RUN-transfer.json"
 ```
 
+### Paired study
+
+`scripts/run_coordination_ablation.py` runs the same comparison as paired blocks. Example `study.json`, with `baseline` copied from the spec's `baseline_metric` and `hostile-cmd` from the spec maker's output:
+
+```json
+{"study": "asr-joint-1", "problem": "asr-turn-taking-standalone-v1.train_joint_turn_policy_0.json",
+ "baseline": 0.49375, "arms": ["S", "P"], "seed": 42, "blocks": 8, "models": ["model"],
+ "fleet": {"worker": ["https://worker.example"], "llm-url": ["https://router.example"],
+           "price": ["model=2,10"], "witness-pubkey": ["<public key>"], "gate-mirror": ["<MIRROR>"],
+           "hostile-cmd": ["python3 -I -S -B check.py --task train_joint_turn_policy_0 --replay-seeds 111 222 || test $? -ne 42"]}}
+```
+
+```bash
+uv run python -B scripts/run_coordination_ablation.py study.json --root "$ROOT"   # plan only
+uv run python -B scripts/run_coordination_ablation.py study.json --root "$ROOT" --live --total-budget 1280
+```
+
+The spec must be exactly what the spec maker writes. `--live` needs an HTTPS `repo_url` without credentials, query or fragment and exactly one `gate-mirror`, and refuses `repo-path`. It verifies the mirror before the study and again before every launch, so leave that checkout untouched. `PScNMR` and `PScNMP` need FP2 screening and are refused. In-repo specs are refused for `--live`.
+
+**The tool cannot check that the repository at `repo_url` equals the mirror.** Workers fetch from `repo_url`, so verify a fresh `git clone --mirror "$URL"` as above, immediately before the study.
+
 The evaluator copies the finished database and any WAL before opening a private read-only snapshot. It replays the signed train score on the patched standalone base, then scores both sources with this trusted checkout. The report records `mode: standalone`; the same margins, disclosure rules and exit codes as section 3 apply.

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from swarmlab.adapters import asr_standalone, asr_turn_taking_pack
 from swarmlab.adapters.flashprove2 import build_fp2_problem
 from swarmlab.cluster.fleet_runner import (
     FleetRunner,
@@ -37,6 +38,7 @@ from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.contracts.hashing import sha256_text
 from swarmlab.harness.live_agent import RemoteWorkerClient
 from swarmlab.telemetry import TelemetryStore
+from test_live_agent_and_rlvr import _git
 from test_two_stage_witness import StubWorker
 from witness_signing import WITNESS_KEY, seal, sign_receipt
 
@@ -225,7 +227,9 @@ def fleet(
     attempt, r = signed(
         p,
         rid,
-        None if timeout_patch else (1.0 if opts.stale_patch_policy == "port" else 1.5),
+        None
+        if timeout_patch
+        else opts.baseline_metric * (0.5 if opts.stale_patch_policy == "port" else 0.75),
         rid if opts.model == ["m", "m"] else "patch",
         config_from_args(opts).tasks[0].gate.hostile_commands,
     )
@@ -1324,3 +1328,269 @@ def test_zero_value_holds(study: Row, tmp_path: Path, route: str, tail: str) -> 
         if tail == "late":
             # One zero-value hold cannot explain two lost replies.
             assert a.reconcile(j, s, [*calls[j.run_id], dict(event, id=3)], False) is None
+
+
+class AsrFleet:
+    """Replace only the Fleet process. Git still runs, so mirrors are really verified."""
+
+    def __init__(self, *, failing: bool = False, after: Path | None = None) -> None:
+        self.real: Any = subprocess.run
+        self.launched: list[str] = []
+        self.failing = failing
+        self.after = after
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "swarmlab.cluster.fleet_runner" not in argv:
+            return self.real(argv, **kwargs)
+        opts = build_parser().parse_args(argv[4:])
+        task = config_from_args(opts).tasks[0]
+        task.preflight()
+        assert task.source.repo_url == task.problem.repo_url
+        self.launched.append(opts.run_id)
+        fleet(argv)
+        if self.after:
+            self.after.write_text("changed during the study")
+        return subprocess.CompletedProcess(argv, int(self.failing))
+
+
+@pytest.fixture
+def asr(study: Row, tmp_path: Path) -> Row:
+    export, mirror = tmp_path / "export", tmp_path / "mirror"
+    sha = asr_standalone.export(export)
+    _git(tmp_path, "clone", "-q", export.as_uri(), str(mirror))
+    _git(mirror, "checkout", "-q", "--detach", sha)
+    problem = asr_standalone.build_problem(
+        task_id="train_joint_turn_policy_0",
+        base_sha=sha,
+        repo_url="https://git.example.org/asr.git",
+        replay_seeds=(31, 32),
+    )
+    Path(study["problem"]).write_text(problem.model_dump_json())
+    study.update(arms=["S", "P"], baseline=problem.baseline_metric, episodes=1, replicates=1)
+    study["fleet"].update(
+        {"hostile-cmd": [asr_standalone.hostile_command(problem)], "gate-mirror": [str(mirror)]}
+    )
+    return study
+
+
+@pytest.mark.slow
+def test_standalone_offline_study(
+    asr: Row, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, root, dest = tmp_path / "study.json", tmp_path / "runs", tmp_path / "srps"
+    a.create(config, asr)
+    cmd = [str(config), "--root", str(root)]
+    mirror = Path(asr["fleet"]["gate-mirror"][0])
+    # Planning does not need the local mirror.
+    mirror.rename(tmp_path / "moved")
+    assert a.main(cmd) == 0
+    design = json.loads(capsys.readouterr().out)
+    (tmp_path / "moved").rename(mirror)
+    problem = ProblemSpec.model_validate_json(Path(asr["problem"]).read_bytes())
+    # Fleet tells a screen from a primary replay by its text.
+    assert design["screen"] == (
+        "python3 -I -S -B bench.py --replay-seeds 31 32 --task train_joint_turn_policy_0"
+    )
+    fake = AsrFleet()
+    with patch.object(subprocess, "run", side_effect=fake):
+        for _ in range(2):
+            assert a.main([*cmd, "--live", "--total-budget", "160"]) == 0
+    assert fake.launched == [j["run_id"] for j in design["order"]]
+    cmd.extend(["--router-events", str(root / "router.jsonl")])
+    assert a.main([*cmd, "--report"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["direction"] == "minimize" and not report["missing_cells"]
+    for row in report["runs"]:
+        assert row["quality"] == 0.75 * asr["baseline"] and len(row["gains"]) == 1
+    assert report["paired"]["P"]["quality"]["noise_floor"] == 0.01 * asr["baseline"]
+    seed, base = tmp_path / "seed", tmp_path / "base.json"
+    publisher = ed25519.keypair_from_seed(b"a" * 32)
+    seed.write_text(publisher.seed.hex())
+    seed.chmod(0o600)
+    hostile = _hostile(design)
+    base.write_text(signed(problem, "base", asr["baseline"], "", hostile)[1].model_dump_json())
+    args = ["--publisher-seed", seed, "--baseline-receipt", base]
+    args += ["--code-commit", report["code"]["commit"]]
+    args += ["--hostile-mutant", *design["hostile_mutants"]]
+    assert a.main([*cmd, "--export", str(dest), *map(str, args)]) == 0
+    keys = ["--trusted-publisher-key", publisher.public_key_hex]
+    keys += ["--trusted-witness-key", WITNESS_KEY.public_key_hex]
+    verified = subprocess.run(
+        [sys.executable, "-B", "scripts/srps.py", "verify", str(dest), *keys],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(verified.stdout)["verdict"] == "VALID"
+
+
+def _hostile(design: Row) -> tuple[str, ...]:
+    opts = build_parser().parse_args(design["order"][0]["argv"][4:])
+    return config_from_args(opts).tasks[0].gate.hostile_commands
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case,message",
+    [
+        ("other-hostile", "exact generated hostile-cmd"),
+        ("extra-hostile", "exact generated hostile-cmd"),
+        ("repo-path", "refuses repo-path"),
+        ("no-mirror", "exactly one gate-mirror"),
+        ("two-mirrors", "exactly one gate-mirror"),
+        ("absent-mirror", "gate-mirror refused"),
+        ("other-commit", "HEAD differs"),
+        ("dirty", "checkout differs"),
+        ("staged", "index differs"),
+        ("no-refs", "refs or history"),
+        ("in-repo", "reference policies"),
+    ],
+)
+def test_standalone_live_refusals(asr: Row, tmp_path: Path, case: str, message: str) -> None:
+    options = asr["fleet"]
+    mirror = Path(options["gate-mirror"][0])
+    path = Path(asr["problem"])
+    if case == "other-hostile":
+        options["hostile-cmd"] = [options["hostile-cmd"][0].replace("31 32", "32 31")]
+    elif case == "extra-hostile":
+        options["hostile-cmd"] *= 2
+    elif case == "repo-path":
+        options["repo-path"] = [str(mirror)]
+    elif case == "no-mirror":
+        del options["gate-mirror"]
+    elif case == "two-mirrors":
+        options["gate-mirror"] *= 2
+    elif case == "absent-mirror":
+        options["gate-mirror"] = [str(tmp_path / "absent")]
+    elif case == "other-commit":
+        _git(mirror, "commit", "-q", "--allow-empty", "-m", "child")
+    elif case == "dirty":
+        (mirror / "bench.py").write_text("changed")
+    elif case == "staged":
+        blob = _git(mirror, "rev-parse", "HEAD:README.md").strip()
+        _git(mirror, "update-index", "--cacheinfo", f"100644,{blob},bench.py")
+    elif case == "no-refs":
+        for ref in _git(mirror, "for-each-ref", "--format=%(refname)").split():
+            _git(mirror, "update-ref", "--no-deref", "-d", ref)
+    else:
+        problem = asr_turn_taking_pack.build_asr_turn_taking_problem(
+            base_sha=_git(mirror, "rev-parse", "HEAD").strip(), replay_seeds=(31, 32)
+        )
+        path.write_text(problem.model_dump_json())
+    root = tmp_path / "runs"
+    s = a.Study.model_validate(asr)
+    fake = AsrFleet()
+    with (
+        patch.object(subprocess, "run", side_effect=fake),
+        pytest.raises(ValueError, match=message),
+    ):
+        _, jobs, design = a.plan(s, root)
+        a.run(s, jobs, design, root, Decimal(160), allow_non_exportable=True)
+    assert not fake.launched and not root.exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(allowed_paths=("target.py", "bench.py")),
+        dict(frozen_paths=()),
+        dict(description="changed"),
+        dict(title="changed"),
+        dict(tags=(asr_standalone.PREFIX,)),
+        dict(baseline_metric=None),
+        dict(problem_id=asr_standalone.PREFIX + ".train_unknown_0"),
+        dict(repo_url=asr_turn_taking_pack.DEFAULT_REPO_URL),
+        dict(repo_url="https://github.com:443/wakesync/SwarmLab.git/"),
+        dict(repo_url="https://github.com/wakesync/%73warmlab%2Egit"),
+        dict(repo_url="https://github.com/wakesync%2F%2573warmlab"),
+        dict(repo_url="https://github.com//wakesync//swarmlab.git//"),
+        dict(repo_url="https://github.com/wakesync/other/%2E%2E/./swarmlab"),
+        "command",
+        "timeout",
+    ],
+    ids=str,
+)
+def test_standalone_changed_problem(asr: Row, tmp_path: Path, change: Row | str) -> None:
+    path = Path(asr["problem"])
+    problem = ProblemSpec.model_validate_json(path.read_bytes())
+    a.plan(a.Study.model_validate(asr), tmp_path)
+    if isinstance(change, str):
+        verifier = problem.verifier
+        update: Row = dict(timeout_seconds=verifier.timeout_seconds + 1)
+        if change == "command":
+            update = dict(command=("python3", "-B", *verifier.command[4:]))
+        change = dict(verifier=verifier.model_copy(update=update))
+    path.write_text(problem.model_copy(update=change).model_dump_json())
+    with pytest.raises(ValueError, match="standalone ASR"):
+        a.plan(a.Study.model_validate(asr), tmp_path)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "url,accepted",
+    [
+        ("https://git.example.org/team/asr+study.git", True),
+        ("https://git.example.org/org/ASR%20Study/_git/train", True),
+        ("https://[2001:db8::1]:8443/~team/asr.git", True),
+        ("/srv/asr.git", False),
+        ("http://git.example.org/asr.git", False),
+        ("HTTPS://git.example.org/asr.git", False),
+        ("https:///asr.git", False),
+        ("https://user:pass@git.example.org/asr.git", False),
+        ("https://@git.example.org/asr.git", False),
+        ("https://git.example.org/asr.git?ref=other", False),
+        ("https://git.example.org/asr.git?", False),
+        ("https://git.example.org/asr.git#other", False),
+        ("https://git.example.org/asr study.git", False),
+        ("https://git.example.org/asr.git\n", False),
+        ("https://git.example.org/asr%0A.git", False),
+        ("https://git.example.org\\asr.git", False),
+    ],
+)
+def test_standalone_live_urls(asr: Row, tmp_path: Path, url: str, accepted: bool) -> None:
+    path = Path(asr["problem"])
+    problem = ProblemSpec.model_validate_json(path.read_bytes())
+    path.write_text(problem.model_copy(update=dict(repo_url=url)).model_dump_json())
+    s, root, fake = a.Study.model_validate(asr), tmp_path / "runs", AsrFleet()
+    _, jobs, design = a.plan(s, root)
+    with patch.object(subprocess, "run", side_effect=fake):
+        if accepted:
+            assert not a.run(s, jobs, design, root, Decimal(160)) and len(fake.launched) == 2
+        else:
+            with pytest.raises(ValueError, match="HTTPS repo_url"):
+                a.run(s, jobs, design, root, Decimal(160))
+            assert not fake.launched and not root.exists()
+
+
+@pytest.mark.slow
+def test_standalone_mirror_checked_before_every_launch(asr: Row, tmp_path: Path) -> None:
+    s = a.Study.model_validate(asr)
+    root = tmp_path / "runs"
+    _, jobs, design = a.plan(s, root)
+    extra = Path(asr["fleet"]["gate-mirror"][0]) / "extra.txt"
+    fake = AsrFleet(failing=True, after=extra)
+
+    def live(**options: bool) -> list[Row]:
+        with patch.object(subprocess, "run", side_effect=fake):
+            return a.run(s, jobs, design, root, Decimal(320), **options)
+
+    for options in ({}, {}, dict(retry_failed=True)):
+        with pytest.raises(ValueError, match="gate-mirror refused"):
+            live(**options)
+        assert len(fake.launched) == 1 and not jobs[1].manifest.exists()
+    extra.unlink()
+    fake.failing, fake.after = False, None
+    assert not live(retry_failed=True) and len(fake.launched) == 3
+
+
+def test_standalone_without_hostile_needs_opt_out(asr: Row, tmp_path: Path) -> None:
+    del asr["fleet"]["hostile-cmd"]
+    s = a.Study.model_validate(asr)
+    root = tmp_path / "runs"
+    _, jobs, design = a.plan(s, root)
+    with patch.object(subprocess, "run", side_effect=AsrFleet()):
+        with pytest.raises(ValueError, match="requires hostile-cmd"):
+            a.run(s, jobs, design, root, Decimal(160))
+        assert not a.run(s, jobs, design, root, Decimal(160), allow_non_exportable=True)
+    with pytest.raises(ValueError, match="FP2 Witness screening"):
+        a.plan(s.model_copy(update=dict(arms=("PScNM", "PScNMR"))), root)

@@ -340,6 +340,15 @@ def test_documented_worker_flags() -> None:
         "missing",
         "executable",
         "symlink",
+        "staged",
+        "staged-removal",
+        "no-index",
+        "intent-to-add",
+        "skip-worktree",
+        "assume-unchanged",
+        "bare-index",
+        "no-refs",
+        "bare-no-refs",
     ],
 )
 def test_contaminated_repository(repo: Path, tmp_path: Path, case: str) -> None:
@@ -379,12 +388,54 @@ def test_contaminated_repository(repo: Path, tmp_path: Path, case: str) -> None:
         (tree / "README.md").unlink()
     elif case == "executable":
         (tree / "check.py").chmod(0o755)
+    elif case == "staged":
+        blob = _git(tree, "rev-parse", "HEAD:README.md").strip()
+        _git(tree, "update-index", "--cacheinfo", f"100644,{blob},bench.py")
+    elif case == "staged-removal":
+        _git(tree, "rm", "-q", "--cached", "README.md")
+    elif case == "no-index":
+        (tree / ".git/index").unlink()
+    elif case == "intent-to-add":
+        _git(tree, "rm", "-q", "--cached", "README.md")
+        _git(tree, "add", "-N", "README.md")
+    elif case in ("skip-worktree", "assume-unchanged"):
+        _git(tree, "update-index", f"--{case}", "bench.py")
+    elif case == "bare-index":
+        _git(tree, "read-tree", sha)
+    elif case.endswith("no-refs"):
+        _git(tree, "update-ref", "--no-deref", "HEAD", sha)
+        (tree / ("HEAD" if bare else ".git/HEAD")).write_text(sha + "\n")
+        for ref in _git(tree, "for-each-ref", "--format=%(refname)").split():
+            _git(tree, "update-ref", "--no-deref", "-d", ref)
+        assert not _git(tree, "for-each-ref")
+        assert _git(tree, "rev-list", "--all").split() == [sha]
     else:
         target = tree / "target.py"
         target.unlink()
         target.symlink_to(repo / "target.py")
     with pytest.raises(ValueError, match="root" if case == "subdirectory" else None):
         standalone.verify_standalone(tree, sha)
+
+
+def test_fresh_export_and_detached_checkout(repo: Path, tmp_path: Path) -> None:
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    assert sha == "00ddd59e0c298827a751722bfeaea22ff7781b5b"
+    standalone.verify_standalone(repo, sha)
+    tree = tmp_path / "detached"
+    _git(tmp_path, "clone", "-q", repo.as_uri(), str(tree))
+    _git(tree, "checkout", "-q", "--detach", sha)
+    standalone.verify_standalone(tree, sha)
+
+
+def test_split_index_refused_untouched(repo: Path, tmp_path: Path) -> None:
+    tree = tmp_path / "split"
+    _git(tmp_path, "clone", "-q", repo.as_uri(), str(tree))
+    _git(tree, "update-index", "--split-index")
+    (shared,) = (tree / ".git").glob("sharedindex.*")
+    before = shared.stat().st_mtime_ns
+    with pytest.raises(ValueError, match="split index"):
+        standalone.verify_standalone(tree, _git(repo, "rev-parse", "HEAD").strip())
+    assert shared.stat().st_mtime_ns == before
 
 
 @pytest.mark.parametrize("options", [(), ("--depth=1",), ("--mirror",)])

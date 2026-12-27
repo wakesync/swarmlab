@@ -271,8 +271,24 @@ def _check_worktree(repo: Path, contents: dict[str, bytes]) -> None:
             raise ValueError(f"standalone checkout differs at {name}")
 
 
+def _check_index(repo: Path, base_sha: str, *, bare: bool) -> None:
+    # Any Git command that reads a split index also touches its shared file.
+    git_dir = Path(os.fsdecode(_git(repo, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")))
+    if any(git_dir.glob("sharedindex.*")):
+        raise ValueError("standalone repository has a split index; use a fresh clone")
+    # The H tag also refuses skip-worktree and assume-unchanged entries. Extra
+    # names cover intent-to-add. A bare repository must not carry an index.
+    tree = b"" if bare else _git(repo, "ls-tree", "-z", base_sha)
+    expected = [
+        b"H " + entry.replace(b" blob ", b" ").replace(b"\t", b" 0\t")
+        for entry in tree.split(b"\0")[:-1]
+    ]
+    if _git(repo, "ls-files", "-s", "-v", "-z").split(b"\0")[:-1] != expected:
+        raise ValueError("standalone index differs from the pin")
+
+
 def verify_standalone(repo: Path, base_sha: str) -> None:
-    """Require the complete repository and any checkout to match the clean export."""
+    """Require the complete repository, index and any checkout to match the clean export."""
     bare = _git(repo, "rev-parse", "--is-bare-repository").strip() == b"true"
     root = _git(repo, "rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")
     if Path(os.fsdecode(root.removesuffix(b"\n"))).resolve() != repo.resolve():
@@ -289,9 +305,12 @@ def verify_standalone(repo: Path, base_sha: str) -> None:
     if _git(repo, "rev-parse", "--verify", "HEAD").strip() != pin:
         raise ValueError("standalone HEAD differs from the pin")
     refs = _git(repo, "for-each-ref", "--format=%(objecttype) %(objectname)").splitlines()
-    if any(ref != b"commit " + pin for ref in refs) or _git(
-        repo, "rev-list", "--all"
-    ).splitlines() != [pin]:
+    # rev-list --all also counts a detached HEAD, so require a ref explicitly.
+    if (
+        not refs
+        or any(ref != b"commit " + pin for ref in refs)
+        or _git(repo, "rev-list", "--all").splitlines() != [pin]
+    ):
         raise ValueError("standalone refs or history differ from the pin")
     contents = files()
     with tempfile.TemporaryDirectory() as tmp:
@@ -302,6 +321,7 @@ def verify_standalone(repo: Path, base_sha: str) -> None:
             raise ValueError("standalone object set differs from this export")
     if not bare:
         _check_worktree(repo, contents)
+    _check_index(repo, base_sha, bare=bare)
     # Check the repository actually contains every blob, even in a partial clone.
     entries = _git(repo, "ls-tree", "-z", base_sha).split(b"\0")[:-1]
     if len(entries) != len(contents):
