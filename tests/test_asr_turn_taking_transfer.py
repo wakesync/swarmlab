@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from swarmlab.adapters import asr_standalone
 from swarmlab.adapters import asr_turn_taking_pack as pack
 from swarmlab.cluster.fleet_runner import main as fleet_main
 from swarmlab.contracts import LedgerStore, ProblemSpec, Verdict, compute_attempt_id
@@ -285,17 +286,32 @@ def test_transfer_refuses_a_damaged_ledger(run: Run, tmp_path: Path, case: str) 
     assert not (tmp_path / "report.json").exists()
 
 
-def _signed_ledger(run: Run, root: Path, source: str, metric: float | None = None) -> Path:
+def _signed_ledger(
+    run: Run,
+    root: Path,
+    source: str,
+    metric: float | None = None,
+    *,
+    standalone: ProblemSpec | None = None,
+) -> Path:
     """A ledger whose winner writes ``source``, signed with ``metric`` or its real score."""
     spec = ProblemSpec.model_validate_json(run.spec(FAMILY).read_text())
     store = LedgerStore(run.ledger)
     good = next(r for r in store.list_receipts(spec.problem_id) if r.verdict is Verdict.PASS)
+    if standalone is not None:
+        spec = standalone
     path = spec.allowed_paths[0]
-    old = (run.repo / path).read_text().splitlines(keepends=True)
+    repo = run.repo if standalone is None else Path(spec.repo_url)
+    old = (repo / path).read_text().splitlines(keepends=True)
     new = source.splitlines(keepends=True)
     body = "".join(difflib.unified_diff(old, new, f"a/{path}", f"b/{path}"))
     draft = store.load_attempt(good.attempt_id).model_copy(
-        update={"patch_diff": f"diff --git a/{path} b/{path}\n{body}"}
+        update={
+            "problem_id": spec.problem_id,
+            "base_sha": spec.base_sha,
+            "changed_paths": spec.allowed_paths,
+            "patch_diff": f"diff --git a/{path} b/{path}\n{body}",
+        }
     )
     attempt = draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
     if metric is None:
@@ -307,11 +323,14 @@ def _signed_ledger(run: Run, root: Path, source: str, metric: float | None = Non
     receipt = good.model_copy(
         update={
             "attempt_id": attempt.attempt_id,
+            "problem_id": spec.problem_id,
+            "replayed_from_base_sha": spec.base_sha,
             "metric_value": metric,
             "metrics": {**good.metrics, "turn_taking_loss": metric},
         }
     )
-    signed = sign_receipt(receipt, spec, attempt, hostile=())
+    hostile = () if standalone is None else (asr_standalone.hostile_command(spec),)
+    signed = sign_receipt(receipt, spec, attempt, hostile=hostile)
     record_live_attempt(root, spec, attempt, signed, steps=[], prompt_text="", transcript={})
     return root
 
@@ -404,3 +423,114 @@ def test_transfer_flags_a_run_that_named_a_held_out_task(run: Run, tmp_path: Pat
     held_out = json.loads((tmp_path / "unknown.json").read_text())["held_out"]
     assert held_out["named_in_run_transcripts"] is None
     assert held_out["run_files_scanned"] == {"transcripts": 0, "trajectories": 0}
+
+
+def test_standalone_signed_transfer(run: Run, tmp_path: Path) -> None:
+    repo = tmp_path / "train"
+    sha = asr_standalone.export(repo)
+    specs = tmp_path / "specs"
+    task = f"train_{FAMILY}_0"
+    made = _cli(
+        "make_asr_turn_taking_specs.py",
+        "--standalone",
+        "--repo",
+        repo,
+        "--repo-url",
+        repo,
+        "--out-dir",
+        specs,
+        "--base-sha",
+        sha,
+        "--task",
+        task,
+    )
+    assert made.returncode == 0, made.stderr
+    path = Path(made.stdout.splitlines()[0])
+    spec = ProblemSpec.model_validate_json(path.read_bytes())
+    ledger = _signed_ledger(run, tmp_path / "run", pack.REFERENCES[FAMILY], standalone=spec)
+    before = _digest(ledger)
+    out = tmp_path / "transfer.json"
+    assert run.transfer(out, repo=repo, problem=path, ledger=ledger).returncode == 4
+    done = run.transfer(
+        out,
+        "--standalone",
+        "--allow-held-out",
+        repo=repo,
+        problem=path,
+        ledger=ledger,
+        witness_pubkey=f"worker={WITNESS_KEY.public_key_hex}",
+    )
+    assert done.returncode == 0, done.stderr
+    report = json.loads(out.read_text())
+    assert report["mode"] == "standalone"
+    assert report["train"]["signed_score"] == report["train"]["reproduced_score"]
+    assert report["held_out"]["tasks_improved"] == 3
+    assert _digest(ledger) == before
+
+
+def test_read_only_snapshot_and_wal(run: Run, tmp_path: Path) -> None:
+    ledger = tmp_path / "finished"
+    shutil.copytree(run.ledger, ledger)
+    db = ledger / "ledger.sqlite3"
+    before = _digest(ledger)
+    db.chmod(0o444)
+    ledger.chmod(0o555)
+    try:
+        done = run.transfer(tmp_path / "read.json", ledger=ledger)
+        assert done.returncode == 0, done.stderr
+        assert _digest(ledger) == before
+    finally:
+        ledger.chmod(0o755)
+        db.chmod(0o644)
+    # A committed deletion still in the WAL must not be lost via immutable=1.
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        conn.execute("delete from records where kind='problems'")
+        conn.commit()
+        assert (ledger / "ledger.sqlite3-wal").stat().st_size > 0
+        before = _digest(ledger)
+        done = run.transfer(tmp_path / "wal.json", ledger=ledger)
+        assert done.returncode == 4 and not (tmp_path / "wal.json").exists()
+        assert _digest(ledger) == before
+    finally:
+        conn.close()
+
+
+def test_witness_parser_refusals(run: Run, tmp_path: Path) -> None:
+    key = WITNESS_KEY.public_key_hex
+    for first, second in ((key, f"worker={key}"), (f"worker={key}", f"worker={key}"), (key, "")):
+        done = run.transfer(
+            tmp_path / "report.json", "--witness-pubkey", second, witness_pubkey=first
+        )
+        assert done.returncode == 4 and not (tmp_path / "report.json").exists()
+
+
+def test_transfer_symlink_tmpdir(run: Run, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(link))
+    done = run.transfer(tmp_path / "report.json")
+    assert done.returncode == 0, done.stderr
+
+
+def test_transfer_refuses_non_export_root(run: Run, tmp_path: Path) -> None:
+    # Valid receipts and a runnable verifier are not enough: bind the whole tree.
+    repo = tmp_path / "train"
+    asr_standalone.export(repo)
+    (repo / "README.md").write_text("changed\n")
+    _git(repo, "add", "README.md")
+    changed = _git(repo, "commit-tree", _git(repo, "write-tree").strip(), "-m", "changed").strip()
+    _git(repo, "reset", "--hard", changed)
+    spec = asr_standalone.build_problem(
+        task_id=f"train_{FAMILY}_0",
+        base_sha=changed,
+        repo_url=str(repo),
+        replay_seeds=pack.DEFAULT_REPLAY_SEEDS,
+    )
+    path = tmp_path / "problem.json"
+    path.write_text(spec.model_dump_json())
+    ledger = _signed_ledger(run, tmp_path / "run", pack.REFERENCES[FAMILY], standalone=spec)
+    out = tmp_path / "report.json"
+    done = run.transfer(out, "--standalone", repo=repo, problem=path, ledger=ledger)
+    assert done.returncode == 4 and not out.exists()

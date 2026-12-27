@@ -1,6 +1,6 @@
 """Evaluate the promoted patch of one asr-turn-taking-pack-v1 run on held-out tasks.
 
-Pipeline smoke only until the pack is decoupled from the swarmlab repo: agents
+Default in-repo mode: pipeline smoke only until the pack is decoupled from the swarmlab repo: agents
 with a full checkout can read the reference policies, so a score is no model result.
 
 1. Take the frontier winner from the run's ledger. Its Witness receipts must be signed
@@ -25,23 +25,32 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
+from contextlib import closing
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from swarmlab.adapters import asr_standalone
 from swarmlab.adapters import asr_turn_taking_pack as pack
+from swarmlab.cluster import fleet_runner
 from swarmlab.contracts import Attempt, EvidenceLevel, LedgerStore, ProblemSpec
 from swarmlab.contracts.ledger import LedgerError
 from swarmlab.contracts.ledger_db import DB_NAME
 from swarmlab.contracts.witness_output import observe_verifier_output
-from swarmlab.core.relay import Policy
-from swarmlab.harness.live_agent import guarded_frontier, measured_candidate, sha256_utf8
+from swarmlab.core.relay import Policy, SeedCandidate
+from swarmlab.harness import live_agent
+from swarmlab.harness.live_agent import (
+    measured_candidate,
+    sha256_utf8,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOORS = {level.name.lower(): level for level in EvidenceLevel if level >= EvidenceLevel.LIMITED}
@@ -55,11 +64,29 @@ SCOPE = (
 )
 
 
+# These are internal runner interfaces, not independent implementations. Pin
+# their contracts here so offline replay never invokes the ledger initializer.
+class Frontier(Protocol):
+    seed: SeedCandidate | None
+    batches: list[list[str]]
+
+    def extend(self, raw: Sequence[object]) -> None: ...
+
+
+parse_keys: Callable[[Sequence[str]], dict[str, str] | tuple[str, ...] | None] = vars(fleet_runner)[
+    "_parse_trusted_witness_pubkeys"
+]
+new_frontier: Callable[..., Frontier] = vars(live_agent)["_FrontierReplay"]
+raw_batches: Callable[[sqlite3.Connection, ProblemSpec], Sequence[object]] = vars(live_agent)[
+    "_raw_batches"
+]
+
+
 class Refused(ValueError):
     """The evidence, the inputs or the output path are not acceptable."""
 
 
-def load_problem(path: Path) -> tuple[ProblemSpec, pack.Task, pack.Seeds]:
+def load_problem(path: Path, standalone: bool = False) -> tuple[ProblemSpec, pack.Task, pack.Seeds]:
     """Accept only a spec the pack itself builds, so no field can be loosened."""
     problem = ProblemSpec.model_validate_json(path.read_text(encoding="utf-8"))
     command = problem.verifier.command
@@ -67,7 +94,8 @@ def load_problem(path: Path) -> tuple[ProblemSpec, pack.Task, pack.Seeds]:
         task = pack.load_task(command[command.index("--task") + 1])
         at = command.index("--replay-seeds")
         seeds = (int(command[at + 1]), int(command[at + 2]))
-        expected = pack.build_asr_turn_taking_problem(
+        build = asr_standalone.build_problem if standalone else pack.build_asr_turn_taking_problem
+        expected = build(
             task_id=task.task_id,
             base_sha=problem.base_sha,
             repo_url=problem.repo_url,
@@ -97,18 +125,60 @@ def load_winner(
     """The frontier winner, its signed score and the receipts of the batch that promoted it."""
     if not (args.ledger / DB_NAME).is_file():
         raise Refused(f"--ledger has no {DB_NAME}")
-    store = LedgerStore(args.ledger)
+    # A read-only SQLite connection can still create or change a WAL index. Copy
+    # the finished run first, never attaching SQLite to the original directory.
+    with tempfile.TemporaryDirectory(prefix="asr-ledger-") as tmp:
+        root = Path(tmp).resolve()
+        db = args.ledger / DB_NAME
+        wal = db.with_name(DB_NAME + "-wal")
+        journal = db.with_name(DB_NAME + "-journal")
+
+        def fingerprint() -> list[tuple[int, int, int]]:
+            if journal.exists() or db.is_symlink() or wal.is_symlink():
+                raise Refused("unsafe or unfinished ledger")
+            return [
+                (st.st_ino, st.st_size, st.st_mtime_ns)
+                for p in (db, wal)
+                if p.exists()
+                for st in (p.stat(),)
+            ]
+
+        before = fingerprint()
+        for path in (db, wal):
+            if path.exists():
+                shutil.copyfile(path, root / path.name)
+        if before != fingerprint():
+            raise Refused("ledger changed during snapshot")
+        with closing(sqlite3.connect((root / DB_NAME).as_uri() + "?mode=ro", uri=True)) as source:
+            return replay(args, problem, keys, source, root / "snapshot")
+
+
+def replay(
+    args: argparse.Namespace,
+    problem: ProblemSpec,
+    keys: tuple[str, ...],
+    source: sqlite3.Connection,
+    root: Path,
+) -> tuple[Attempt, float, list[str]]:
+    # LedgerStore expects a rollback journal. Materialize committed pages only.
+    root.mkdir()
+    with closing(sqlite3.connect(root / DB_NAME)) as snapshot:
+        source.backup(snapshot)
+        snapshot.execute("PRAGMA journal_mode=DELETE")
+    store = LedgerStore(root)
     if store.load_problem(problem.problem_id) != problem:
         raise Refused("the ledger was written for a different version of this problem")
     floor = FLOORS[args.evidence_floor]
-    seed, _, batches, _ = guarded_frontier(
-        args.ledger,
+    frontier = new_frontier(
         problem,
         floor,
         Policy(args.min_delta, args.noise_floor_ratio, args.min_witness_replicates),
+        None,
         trusted_witness_pubkeys=keys,
         require_signed=True,
     )
+    frontier.extend(raw_batches(source, problem))
+    seed, batches = frontier.seed, frontier.batches
     if seed is None:
         raise Refused("no promoted patch with valid receipts from the pinned Witness keys")
     attempt = store.load_attempt(seed.attempt_id)
@@ -176,8 +246,8 @@ def reproduce(problem: ProblemSpec, tree: Path) -> float:
 
 def score(tree: Path, task: pack.Task, source: Path, seeds: pack.Seeds) -> dict[str, Any]:
     """Score one source with the pinned commit's own code. Returns floats per cohort."""
-    with tempfile.TemporaryDirectory(dir=tree.parent) as tmp:
-        out = Path(tmp) / "report"
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp).resolve() / "report"
         command = [sys.executable, "-B", "scripts/verify_asr_turn_taking.py"]
         command += ["--task", task.task_id, "--candidate", str(source), "--out-dir", str(out)]
         command += ["--replay-seeds", str(seeds[0]), str(seeds[1])]
@@ -261,16 +331,22 @@ def names_seen(ledger: Path, tasks: list[pack.Task]) -> tuple[bool | None, dict[
 
 def evaluate(args: argparse.Namespace) -> tuple[Path, dict[str, Any], bool]:
     # Receipts carry no host name, so HOST=64HEX pins the key exactly as in the runner.
-    keys = tuple(str(k).rpartition("=")[2].strip().lower() for k in args.witness_pubkey)
-    if not all(re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
-        raise Refused("--witness-pubkey must be 64 hex digits or HOST=64HEX")
+    parsed = parse_keys(args.witness_pubkey)
+    if not parsed:
+        raise Refused("missing --witness-pubkey")
+    keys = tuple(parsed.values()) if isinstance(parsed, dict) else parsed
     out = check_out(args.out, args.ledger)
-    problem, task, seeds = load_problem(args.problem)
+    problem, task, seeds = load_problem(args.problem, args.standalone)
+    if args.standalone:
+        asr_standalone.verify_standalone(args.repo, problem.base_sha)
     attempt, signed, receipts = load_winner(args, problem, keys)
     report: dict[str, Any] = {
         "schema": "swarmlab.asr-turn-taking-transfer.v1",
-        "use": USE,
-        "scope": SCOPE,
+        "mode": "standalone" if args.standalone else "in-repo",
+        "use": "standalone synthetic transfer" if args.standalone else USE,
+        "scope": "Public synthetic generator and scoring code; not a blind evaluation."
+        if args.standalone
+        else SCOPE,
         "problem_id": problem.problem_id,
         "family": task.family,
         "base_sha": problem.base_sha,
@@ -294,10 +370,11 @@ def evaluate(args: argparse.Namespace) -> tuple[Path, dict[str, Any], bool]:
         local = reproduce(problem, tree)
         if local != signed:
             raise Refused(f"train score {local} does not reproduce the signed score {signed}")
+        scoring_tree = ROOT if args.standalone else tree
         report["train"] = {
             "signed_score": signed,
             "reproduced_score": local,
-            **compare(tree, task, target, baseline, seeds),
+            **compare(scoring_tree, task, target, baseline, seeds),
         }
         if args.allow_held_out:
             tasks = [
@@ -305,7 +382,7 @@ def evaluate(args: argparse.Namespace) -> tuple[Path, dict[str, Any], bool]:
                 for t in pack.load_tasks("held_out", allow_held_out=True)
                 if t.family == task.family
             ]
-            rows = [compare(tree, t, target, baseline, seeds) for t in tasks]
+            rows = [compare(scoring_tree, t, target, baseline, seeds) for t in tasks]
             seen, scanned = names_seen(args.ledger, tasks)
             for row in rows:
                 row["improved"] = improves(row, args.min_delta, args.noise_floor_ratio)
@@ -343,6 +420,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted Witness key, 64HEX or HOST=64HEX as in the run (repeatable).",
     )
     parser.add_argument("--out", required=True, type=Path, help="New report file.")
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Replay a train-only export and score transfer with this checkout.",
+    )
     parser.add_argument("--repo", type=Path, default=ROOT, help="Local clone with the base commit.")
     parser.add_argument(
         "--allow-held-out", action="store_true", help="Open the held-out tasks of this family."
@@ -359,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
         with out.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, sort_keys=True, allow_nan=False)
             stream.write("\n")
-    except (LedgerError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (LedgerError, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError) as exc:
         # Only our own messages: a subprocess error would quote a held-out task name.
         reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
         print(f"error: {reason}", file=sys.stderr)

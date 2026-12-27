@@ -1,6 +1,6 @@
 # Run and evaluate asr-turn-taking-pack-v1
 
-**Pipeline smoke only until the pack is decoupled from the `swarmlab` repo.** Use it for offline and local checks, not for a paid comparison of arms or models: agents with a full `swarmlab` checkout can read the reference policies in `src/`, and those beat every baseline.
+**Sections 1 to 3 (in-repo): pipeline smoke only.** For the standalone path use section 4. Use it for offline and local checks, not for a paid comparison of arms or models: agents with a full `swarmlab` checkout can read the reference policies in `src/`, and those beat every baseline.
 
 Run everything from the repository root after `uv sync`.
 
@@ -17,7 +17,9 @@ Each task has its own `problem_id`, `asr-turn-taking-pack-v1.<task>`, so several
 
 ## 2. Run an arm on local workers
 
-`bench.py` needs `pydantic`, because it imports `swarmlab.adapters` and `swarmlab.contracts.models`. The Firecracker rootfs `flashprove2-rootfs.ext4` does not have it, so a jailed Witness with that image cannot verify this pack today. The local workers must provide a `python3` that can import `pydantic`.
+The in-repo `bench.py` needs `pydantic`, because it imports `swarmlab.adapters` and `swarmlab.contracts.models`. The Firecracker rootfs `flashprove2-rootfs.ext4` does not have it, so a jailed Witness with that image cannot verify the in-repo version. The local workers must provide a `python3` that can import `pydantic`.
+
+For in-repo workers pass `--allow-repo-url` for the source URL, `--patch-path` for the spec's full editable path and explicit `--frozen-path` entries for its frozen paths, since the daemon defaults allow only FlashProve paths and freeze `problems/**`.
 
 Set the local workers, a local model endpoint (`LLM_URL`, for example a scripted one) and the Witness key, then choose the arm:
 
@@ -77,3 +79,61 @@ Open the held-out tasks only after the runs have ended. The report must not go b
 `run_files_scanned` counts the saved transcripts and trajectories. If there were none, `named_in_run_transcripts` is `null`: unknown, not clean. The check finds literal task names in these files only.
 
 `public`, `jitter` and `ood` are cohorts inside every task, so the run has already been scored on all three for its train task. The transfer result is the `held_out` section. The pack is public and synthetic (`public_control_synthetic`): this measures transfer to unused tasks and is not a blind evaluation.
+
+## 4. Standalone train repository
+
+Run from this trusted checkout. Set `REPO` to a **new** directory outside it and `URL` to the separate HTTPS repository the workers will fetch. The agent and Witness need only the export and Python 3.10 or later (standard library). Neither should receive the parent checkout, its history, tests or transfer reports. The generator and scoring rules are still visible: transfer to unused tasks matters and this is not a blind benchmark.
+
+```bash
+TASK=train_joint_turn_policy_0
+BASE=$(uv run python -B scripts/export_asr_turn_taking.py "$REPO") || exit 4
+# Operator: publish only main from this export to an empty repository at URL.
+# Verify the published checkout locally (set MIRROR to its directory).
+uv run python -B scripts/export_asr_turn_taking.py "$MIRROR" --verify "$BASE" || exit 4
+uv run python -B scripts/make_asr_turn_taking_specs.py --standalone \
+  --repo "$MIRROR" --repo-url "$URL" --base-sha "$BASE" --task "$TASK" \
+  --out-dir .runs/asr/standalone-specs || exit 4
+SPEC=".runs/asr/standalone-specs/asr-turn-taking-standalone-v1.$TASK.json"
+# Copy the exact --hostile-cmd value printed for this task and seed pair.
+NEGATIVE="python3 -I -S -B check.py --task $TASK --replay-seeds 111 222 || test \$? -ne 42"
+status=0
+(cd "$MIRROR" || exit 0; bash -c "$NEGATIVE") || status=$?
+[ "$status" = 1 ] || { echo 'negative check broken: stop'; exit 4; }
+```
+
+Use a clean mirror at `BASE` for the local check. Expect **1** only after both positive controls pass and all six bad policies fail for the expected reasons. A missing script, a traceback or a bad candidate gives **0**. Never submit `check.py` directly as the hostile command. A local exit code is not a receipt.
+
+Configure each worker daemon, including the independent Witness, with these additional flags for the standalone repository:
+
+```bash
+--allow-repo-url "$URL" \
+  --patch-path target.py \
+  --patch-path target_streaming_vad.py \
+  --patch-path target_eot_endpointing.py \
+  --patch-path target_bargein_backchannel.py
+```
+
+The daemon defaults allow only `verifier/**` and `prover/**`. An empty baseline skips the patch allowlist, so it can pass even when every real submission would get HTTP 400. Keep the default frozen list for this export; the spec further restricts each task to one target.
+
+Before spending, get a signed baseline receipt from the independent jailed Witness. Use the operator's baseline replay with this spec, pin, trusted key and the same `--hostile-cmd` as below (the runner wraps it in `bash -c`). Require a security-accepted signed pass at the spec's `baseline_metric`, matching verifier and base, with the signed hostile failure bound to it. Also require a second signed replay with a harmless **non-empty** patch to the selected target (for example, add parentheses around a comparison). Require the same baseline metric, signed pass and bound hostile failure. Stop if either replay fails or lacks evidence. Keep both receipts outside the experiment ledger.
+
+Use the arm, worker credentials and limits from section 2 unchanged. The final standalone screen overrides the in-repo screen in `SHARED`. Use actual model pricing, never `--free-model` for paid calls. Set `PRICE` to the runner's `MODEL=IN,OUT` ceiling per million tokens. Use a fresh `RUN` and a single task:
+
+```bash
+uv run python -m swarmlab.cluster.fleet_runner \
+  --worker "$WORKER_1" --worker "$WORKER_2" --problem "$SPEC" \
+  --gate-mirror "$MIRROR" --hostile-cmd "$NEGATIVE" \
+  --ledger ".runs/asr/$RUN/ledger" --status-path ".runs/asr/$RUN/status.json" \
+  --board-db ".runs/asr/$RUN/board.sqlite3" --run-id "$RUN" \
+  --llm-url "$LLM_URL" --model "$MODEL" --price "$PRICE" \
+  --witness-pubkey "$WITNESS_PUBKEY" "${SHARED[@]}" "${ARM[@]}" \
+  --witness-screen-cmd "python3 -I -S -B bench.py --replay-seeds 111 222 --task $TASK"
+
+# Only after all runs have finished, from the same trusted checkout:
+uv run python -B scripts/eval_asr_turn_taking_transfer.py --standalone \
+  --repo "$MIRROR" --problem "$SPEC" --ledger ".runs/asr/$RUN/ledger" \
+  --witness-pubkey "$WITNESS_PUBKEY" --min-witness-replicates 3 \
+  --noise-floor-ratio 0.01 --allow-held-out --out ".runs/asr/$RUN-transfer.json"
+```
+
+The evaluator copies the finished database and any WAL before opening a private read-only snapshot. It replays the signed train score on the patched standalone base, then scores both sources with this trusted checkout. The report records `mode: standalone`; the same margins, disclosure rules and exit codes as section 3 apply.

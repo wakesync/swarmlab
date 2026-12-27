@@ -1,6 +1,6 @@
 """Write pinned FleetRunner ProblemSpec files for asr-turn-taking-pack-v1.
 
-Pipeline smoke only until the pack is decoupled from the swarmlab repo:
+Default in-repo mode: pipeline smoke only until the pack is decoupled from the swarmlab repo:
 agents with a full checkout can read the reference policies.
 
 By default one train task per family, including the joint policy. Each file is one
@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from swarmlab.adapters import asr_standalone
 from swarmlab.adapters import asr_turn_taking_pack as pack
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,16 +53,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Train task id (repeatable; default: the first train task of every family).",
     )
     parser.add_argument("--replay-seeds", nargs=2, type=int, default=pack.DEFAULT_REPLAY_SEEDS)
-    parser.add_argument("--repo-url", default=pack.DEFAULT_REPO_URL)
+    parser.add_argument(
+        "--standalone", action="store_true", help="Require the train-only export in --repo."
+    )
+    parser.add_argument("--repo-url")
     parser.add_argument("--repo", type=Path, default=ROOT, help="Local checkout with --base-sha.")
     args = parser.parse_args(argv)
     try:
-        check_base(args.repo, args.base_sha)
+        if args.standalone:
+            if not args.repo_url or args.repo_url == pack.DEFAULT_REPO_URL:
+                raise ValueError("supply the standalone --repo-url")
+            asr_standalone.verify_standalone(args.repo, args.base_sha)
+            build = asr_standalone.build_problem
+        else:
+            check_base(args.repo, args.base_sha)
+            build = pack.build_asr_turn_taking_problem
         specs = [
-            pack.build_asr_turn_taking_problem(
+            build(
                 task_id=task_id,
                 base_sha=args.base_sha,
-                repo_url=args.repo_url,
+                repo_url=pack.DEFAULT_REPO_URL if args.repo_url is None else args.repo_url,
                 replay_seeds=(args.replay_seeds[0], args.replay_seeds[1]),
             )
             for task_id in dict.fromkeys(args.task or [f"train_{f}_0" for f in pack.FAMILIES])
@@ -72,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             text = json.dumps(spec.model_dump(mode="json"), indent=2, sort_keys=True)
             path.write_text(text + "\n", encoding="utf-8")
             print(path)
+            if args.standalone:
+                print(f"{spec.problem_id} --hostile-cmd '{asr_standalone.hostile_command(spec)}'")
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
