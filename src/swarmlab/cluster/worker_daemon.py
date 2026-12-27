@@ -490,19 +490,42 @@ def _commit_golf_preflight(vm: FirecrackerInteractiveSession, timeout_s: int) ->
     A refusal is a worker error, never a verifier FAIL for the candidate.
     """
     start = time.monotonic()
-    result = vm.exec(
-        f"python3 -I -B -c {shlex.quote(_COMMIT_GOLF_PROBE)}", timeout_s=min(timeout_s, 30)
+
+    def remaining() -> int:
+        budget = timeout_s - math.ceil(time.monotonic() - start)
+        if budget < 1:
+            raise _HTTPError(504, "commit.golf preflight: exhausted the timeout budget")
+        return budget
+
+    def probe(name: str, command: str, limit: int) -> CommandResult:
+        prefix = f"commit.golf preflight: {name}"
+        try:
+            result = vm.exec(command, timeout_s=limit)
+        except GuestTimeoutError as exc:
+            raise _HTTPError(500, f"{prefix} probe timed out") from exc
+        except GuestTransportError as exc:
+            raise _HTTPError(500, f"{prefix} probe lost the guest") from exc
+        if result.exit_code != 0:
+            detail = "".join(c if c.isprintable() else " " for c in result.stderr[:200]).strip()
+            message = f"{prefix} probe failed with exit code {result.exit_code}"
+            raise _HTTPError(500, f"{message}: {detail}" if detail else message)
+        return result
+
+    result = probe(
+        "Landlock", f"python3 -I -B -c {shlex.quote(_COMMIT_GOLF_PROBE)}", min(timeout_s, 30)
     )
     try:
         problem = _CommitGolfGuest.model_validate_json(result.stdout).problem()
     except ValidationError:
-        problem = f"the guest probe failed with exit code {result.exit_code}"
+        problem = "Landlock probe returned invalid output"
     if problem is not None:
         raise _HTTPError(500, f"commit.golf preflight: {problem}")
-    remaining = timeout_s - math.ceil(time.monotonic() - start)
-    if remaining < 1:
-        raise _HTTPError(504, "commit.golf preflight exhausted the timeout budget")
-    return remaining
+    probe(
+        "systemd user manager",
+        "/usr/bin/systemd-run --user --wait --pipe -p PrivatePIDs=yes true",
+        min(remaining(), 30),
+    )
+    return remaining()
 
 
 class MirrorError(RuntimeError):
