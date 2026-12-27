@@ -602,15 +602,19 @@ UNAVAILABLE: Row = {
 
 def test_holds_and_local_rejection() -> None:
     for event in (REFUSED, UNAVAILABLE, dict(REFUSED, http=429), dict(REFUSED, http=529)):
-        booked = 2 if event["http"] >= 500 else 0
+        booked = 2 if event["http"] in (503, 529) else 0
         status = dict(
             run_id=event["run_id"],
             budget=dict(spent_usd=booked, held_calls=int(booked > 0)),
             summary=dict(cost_usd=0, legs=[dict(spent_usd=0, stop_reason="llm_error")]),
         )
         costs = a.spend([event], status, [], 2)
-        assert costs and costs["equiv_usd"] == costs["paid_nusd"] == 0
-        assert costs["held_usd"] == costs["booked_usd"] == booked
+        if event["http"] == 529:
+            # A pool can hold this, but the same log on another route can mean 429.
+            assert costs is None
+        else:
+            assert costs and costs["equiv_usd"] == costs["paid_nusd"] == 0
+            assert costs["held_usd"] == costs["booked_usd"] == booked
         assert a.spend([event, event], status, [], 2) is None
         assert a.spend([dict(event, paid_nusd=None)], status, [], 2) is None
         assert a.spend([dict(event, run_id="foreign")], status, [], 2) is None
@@ -1510,6 +1514,7 @@ def test_standalone_live_refusals(asr: Row, tmp_path: Path, case: str, message: 
         dict(problem_id=asr_standalone.PREFIX + ".train_unknown_0"),
         dict(repo_url=asr_turn_taking_pack.DEFAULT_REPO_URL),
         dict(repo_url="https://github.com:443/wakesync/SwarmLab.git/"),
+        dict(repo_url="https://github.com/wakesync/swarmlab/.git"),
         dict(repo_url="https://github.com/wakesync/%73warmlab%2Egit"),
         dict(repo_url="https://github.com/wakesync%2F%2573warmlab"),
         dict(repo_url="https://github.com//wakesync//swarmlab.git//"),
@@ -1644,19 +1649,58 @@ def settle(
     return a.accounting(a.Attempt(job, NOW, None), s, router)["spend"]
 
 
-def tries(request: str, first: int, *codes: int, prompt: int = 10) -> list[Row]:
+def tries(request: str, first: int, *codes: int, prompt: int = 10, tier: bool = True) -> list[Row]:
     """Router rows of one client request, one per backend it tried."""
     answer = dict(
         paid_nusd=7, equiv_cost_usd=0.75, prompt_tokens=prompt, completion_tokens=5, http=200
     )
     return [
         dict(id=first + i, request_id=request)
+        | (dict(routed_target=f"backend-{i}") if tier else {})
         | (answer if code == 200 else dict(http=code, paid_nusd=0))
         for i, code in enumerate(codes)
     ]
 
 
 TORN = '{"id":99,"http":'
+
+
+@pytest.mark.parametrize("tier", [False, True], ids=["direct", "tier"])
+@pytest.mark.parametrize(
+    "codes,direct_hold,tier_hold",
+    [
+        ((429,), 0, 0),
+        ((503,), 1, 1),
+        ((529,), 0, 0),
+        ((429, 429), 0, 0),
+        ((429, 529), 0, 0),
+        ((529, 429), 0, 0),
+        ((529, 529), 0, 0),
+        ((429, 503), 1, 1),
+        ((529, 499), 1, 1),
+        # A direct router would not retry 503. Without tier evidence,
+        # these rows must still be judged by the last status alone.
+        ((503, 429), 0, 1),
+        ((503, 529), 0, 1),
+        ((503, 400), 0, 0),
+        ((503, 408), 1, 1),
+    ],
+)
+def test_failed_route_holds(
+    study: Row, tmp_path: Path, tier: bool, codes: tuple[int, ...], direct_hold: int, tier_hold: int
+) -> None:
+    held = tier_hold if tier else direct_hold
+    rows = [*tries("ok", 1, 200, tier=tier), *tries("failed", 2, *codes, tier=tier)]
+    cost = settle(study, tmp_path / "own", rows, held)
+    assert cost and cost["may_hold"] is bool(held) and cost["held_usd"] == 0.5 * held
+    assert settle(study, tmp_path / "extra", rows, held + 1) is None
+
+
+def test_incomplete_tier_evidence(study: Row, tmp_path: Path) -> None:
+    for i, target in enumerate((None, "", True)):
+        rows = [*tries("ok", 1, 200), *tries("failed", 2, 503, 429)]
+        rows[1]["routed_target"] = target
+        assert settle(study, tmp_path / str(i), rows, 1, free=True) is None
 
 
 @pytest.mark.parametrize("free", [False, True])
@@ -1705,7 +1749,53 @@ def test_router_failover(
     answers = sum(200 in codes for codes in requests)
     assert cost["equiv_usd"] == 0.75 * answers and cost["paid_nusd"] == 7 * answers
     assert cost["held_usd"] == (0 if free else 0.5 * held)
-    assert cost["may_hold"] == any(200 not in c and max(c) >= 500 for c in requests)
+    assert cost["may_hold"] == any(c in ((503, 502), (503, 429)) for c in requests)
+
+
+@pytest.mark.parametrize("route", ["free-model", ":free", "mixed"])
+def test_zero_turn_outage(study: Row, tmp_path: Path, route: str) -> None:
+    if route == "free-model":
+        study["fleet"]["free-model"] = ["m"]
+    else:
+        study["models"] = ["m:free", "m"] if route == "mixed" else ["m:free"]
+    s = a.Study.model_validate(study)
+    job = a.plan(s, tmp_path)[1][0]
+    d = job.directory
+    d.mkdir()
+    with TelemetryStore(d / "telemetry.sqlite"):
+        pass
+
+    def finish(**budget: object) -> None:
+        status = dict(
+            run_id=job.run_id,
+            budget=dict(spent_usd=0, **budget),
+            summary=dict(stop_reason="episodes complete", cost_usd=0, legs=[]),
+        )
+        (d / "status.json").write_text(json.dumps(status))
+        record = dict(run_id=job.run_id, status_digest=canonical_sha256(status))
+        (d / "finished.json").write_text(json.dumps(record))
+        assert not a.never_called(job, s)
+
+    # Concurrent requests may interleave. Only tries of the same request are ordered.
+    rows = [dict(r, run_id=job.run_id) for r in [*tries("a", 2, 503, 503), *tries("b", 1, 503)]]
+    finish(held_calls=2)
+    cost = a.reconcile(job, s, rows, False)
+    assert cost and cost["calls"] == cost["rejected"] == 2
+    assert cost["paid_nusd"] == cost["equiv_usd"] == cost["booked_usd"] == 0
+    assert a.reconcile(job, s, rows[:-1], False) is None
+    assert a.reconcile(job, s, rows, True) is None
+    assert a.reconcile(job, s, [*rows[:-1], dict(rows[-1], paid_nusd=None)], False) is None
+    finish()
+    assert a.reconcile(job, s, rows, False) is None
+    for invalid in (True, -1, 2.0):
+        finish(held_calls=invalid)
+        assert a.reconcile(job, s, rows, False) is None
+    finish(held_calls=1)
+    direct = [dict(r, run_id=job.run_id) for r in tries("direct", 1, 529, 429, tier=False)]
+    assert a.reconcile(job, s, direct, False) is None
+    finish(held_calls=0)
+    for http in (401, 429):
+        assert a.reconcile(job, s, [dict(r, http=http) for r in rows], False) is None
 
 
 def test_contradictory_failover(study: Row, tmp_path: Path) -> None:
@@ -1719,6 +1809,7 @@ def test_contradictory_failover(study: Row, tmp_path: Path) -> None:
         [failed, answer, dict(answer, id=3)],  # two answers
         [answer, failed],  # after the answer in the file
         [late, answer],  # after the answer by id
+        [late, failed, dict(answer, id=4)],  # failures reversed before a final answer
         [answer, late],
         [unordered, answer],
         [dict(answer, request_id=None)],
@@ -1779,8 +1870,13 @@ class SigningWitness(StubWorker):
         return live.parse_verify_envelope(envelope)
 
 
+@pytest.mark.parametrize("retry", [False, True])
 def test_real_fleet_failover_live_to_export(
-    study: Row, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    retry: bool,
+    study: Row,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Every request fails over; only workers, mirror and router upstream are scripted."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "t" * 20)
@@ -1795,6 +1891,10 @@ def test_real_fleet_failover_live_to_export(
     monkeypatch.setattr(live_gate, "_patched_index_files", sources)
     monkeypatch.setattr(live_gate, "bounded", inline)
     log = tmp_path / "router.jsonl"
+    outage = retry
+    if retry:
+        del study["fleet"]["price"]
+        study["fleet"]["free-model"] = ["m"]
     failures = [(429,), (502,), (503,), (503, 429)]
     lock = threading.Lock()
     served: list[str] = []
@@ -1807,8 +1907,14 @@ def test_real_fleet_failover_live_to_export(
                 run, n = self.headers["X-SwarmLab-Run-Id"], len(served)
                 served.append(run)
                 with log.open("a") as out:
-                    for row in tries(f"swr-{n}", 10 * n, *failures[n % 4], 200, prompt=9000 + n):
+                    codes = (503,) if outage else (*failures[n % 4], 200)
+                    for row in tries(f"swr-{n}", 10 * n, *codes, prompt=9000 + n):
+                        if retry:
+                            row["paid_nusd"] = 0
                         out.write(json.dumps(dict(row, run_id=run, served_model="m")) + "\n")
+            if outage:
+                self.send_error(503)
+                return
             tool = dict(
                 name="bash" if first else "finish",
                 arguments=json.dumps({"cmd": "true"} if first else {"summary": "done"}),
@@ -1859,7 +1965,15 @@ def test_real_fleet_failover_live_to_export(
         a.create(config, dict(study, episodes=2, parallel=2, replicates=1))
         try:
             with patch.object(subprocess, "run", side_effect=execute):
-                assert a.main([*cmd, "--live", "--total-budget", "160"]) == 0
+                failed_calls = 0
+                if retry:
+                    assert a.main([*cmd, "--live", "--total-budget", "160"]) == 1
+                    failed_calls = len(served)
+                    assert failed_calls >= 4
+                    outage = False
+                    assert a.main([*cmd, "--live", "--total-budget", "320", "--retry-failed"]) == 0
+                else:
+                    assert a.main([*cmd, "--live", "--total-budget", "160"]) == 0
         finally:
             server.shutdown()
             worker.join()
@@ -1868,11 +1982,17 @@ def test_real_fleet_failover_live_to_export(
     code = a.main([*cmd, "--report"])
     report = json.loads(capsys.readouterr().out)
     assert code == 0, (report["missing_cells"], report["study_spend"])
-    assert len(report["runs"]) == 2 and len(served) >= 8
+    if retry:
+        assert len(report["failed_attempts"]) == 2
+        for row in report["failed_attempts"]:
+            cost = row["spend"]
+            assert cost["rejected"] == cost["calls"] == served.count(row["run_id"]) > 0
+            assert cost["booked_usd"] == cost["equiv_usd"] == cost["paid_nusd"] == 0
+    assert len(report["runs"]) == 2 and len(served) - failed_calls >= 8
     for row in report["runs"]:
         cost, count = row["spend"], served.count(row["run_id"])
         assert (cost["calls"], cost["rejected"], cost["may_hold"]) == (count, 0, False)
-        assert (cost["equiv_usd"], cost["paid_nusd"]) == (0.75 * count, 7 * count)
+        assert (cost["equiv_usd"], cost["paid_nusd"]) == (0.75 * count, 0 if retry else 7 * count)
     seed = tmp_path / "seed"
     seed.write_text((b"a" * 32).hex())
     seed.chmod(0o600)
@@ -1886,4 +2006,4 @@ def test_real_fleet_failover_live_to_export(
     export += [f"--hostile-mutant={sha256_text(m)}" for m in mutants]
     assert a.main([*cmd, *export]) == 0
     swarm = a.read(dest / "publication_manifest.json")["swarm"]
-    assert Decimal(swarm["spend_usd"]) == Decimal("0.75") * len(served)
+    assert Decimal(swarm["spend_usd"]) == Decimal("0.75") * (len(served) - failed_calls)

@@ -31,9 +31,13 @@ Without hostile-cmd, live use requires --allow-non-exportable and cannot export.
 Time to best is elapsed to the last improving verdict, null if no improvement over baseline.
 --report --router-events events.jsonl reconciles a shared router log (run_id from
 X-SwarmLab-Run-Id; router list price and cash are separate from Fleet bookings).
-Report only after the router has finished its open requests. If a backend failed
-and the row of the next, charged try is absent without a trace, the request looks
-unanswered and its charge is missing from the known spend.
+Report only after the router has finished its open requests. Any row absent
+without a trace can make known spend too low. OSS routes or tiers in cooldown
+and tiers without a backend can return an unlogged 503, leaving spend unknown.
+On pool-* targets Fleet can hold a 529, leaving spend unknown by design.
+On balanced tier:frontier* routes a pool slot deadline can turn a logged 503
+into a 429 to the client, so the failure can appear to explain a hold that
+actually belongs to a missing request.
 --export DIR also needs --publisher-seed FILE (private hex), --baseline-receipt FILE,
 --code-commit SHA and --hostile-mutant SHA256 (repeat in plan.hostile_mutants order).
 Each SRPS executable lock covers one patch, so multi-patch studies produce sibling
@@ -61,6 +65,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
@@ -209,7 +214,7 @@ def repo_name(url: str) -> list[str]:
     while (decoded := unquote(path)) != path:
         path = decoded
     path = posixpath.normpath(path.replace(":", "/")).casefold()
-    return path.removesuffix(".git").split("/")[-2:]
+    return path.removesuffix(".git").rstrip("/").split("/")[-2:]
 
 
 def check_live_url(url: str) -> None:
@@ -708,8 +713,10 @@ def requests(calls: list[Row]) -> tuple[int, int]:
     The router writes one row per try, in order, and stops at the first answer.
     An answered request explains no hold, whatever failed before: spend() counts
     its lost reply. One that failed on every try explains at most one hold, and
-    only if a failure was ambiguous.
+    only if the inferred client status is ambiguous.
     """
+    # SQLite rowids start at 1 per router database. A recreated DB or joined
+    # logs can repeat ids across runs; only this run's rows enter its spend.
     ids: set[str] = set()
     groups: dict[str | int, list[Row]] = {}
     for i, event in enumerate(calls):
@@ -722,17 +729,33 @@ def requests(calls: list[Row]) -> tuple[int, int]:
             raise ValueError("invalid request id")
         groups.setdefault(request, []).append(event)
     holds = 0
+    rate_limits = (429, 529)
     for tries in groups.values():
         if len(tries) > 1 and any(type(e.get("id")) is not int for e in tries):
             raise ValueError("tries without an order")
+        if any(a["id"] >= b["id"] for a, b in pairwise(tries)):
+            raise ValueError("out-of-order tries")
         answers = [e for e in tries if e["http"] == 200]
-        if answers and not (answers[0] is tries[-1] is max(tries, key=lambda e: e.get("id", 0))):
+        if answers and answers[0] is not tries[-1]:
             raise ValueError("another try after the answer")
-        holds += not answers and any(e["http"] >= 500 or e["http"] in (408, 499) for e in tries)
+        if answers:
+            continue
+        last = tries[-1]["http"]
+        if last in rate_limits:
+            # Direct routes and some tiers can return 429 for any mix of
+            # 429 and 529. Only a tier with another failure implies a 503.
+            tier = all(isinstance(t := e.get("routed_target"), str) and t for e in tries)
+            holds += tier and any(e["http"] not in rate_limits for e in tries)
+        else:
+            holds += last >= 500 or last in (408, 499)
     return len(groups), holds
 
 
 def charges(calls: list[Row], run_id: str) -> Row:
+    return charges_and_holds(calls, run_id)[0]
+
+
+def charges_and_holds(calls: list[Row], run_id: str) -> tuple[Row, int]:
     """The router settles charges. Non-200 rows do not represent model turns.
 
     calls and rejected count client requests, not the router's tries: rejected
@@ -758,7 +781,7 @@ def charges(calls: list[Row], run_id: str) -> Row:
             raise ValueError("invalid response status")
     count, holds = requests(calls)
     equiv = math.fsum(nonnegative(e["equiv_cost_usd"]) for e in successes)
-    return dict(
+    result = dict(
         equiv_usd=equiv,
         paid_nusd=paid,
         calls=count,
@@ -768,6 +791,7 @@ def charges(calls: list[Row], run_id: str) -> Row:
         if all(e.get("served_model") for e in successes)
         else None,
     )
+    return result, holds
 
 
 def spend(
@@ -787,7 +811,7 @@ def spend(
         count = status["budget"].get("held_calls")
         if type(count) is not int or count < 0:
             return None
-        result = charges(calls, status["run_id"])
+        result, failed = charges_and_holds(calls, status["run_id"])
 
         def usage(row: Row) -> tuple[int, int]:
             return tuple_tokens(row["prompt_tokens"], row["completion_tokens"])
@@ -827,7 +851,8 @@ def spend(
         # Answered turns booked as held already have their own router rows.
         unmatched = count - sum(t.get("cost_source") == "held" for t in turns)
         # While the log ends inside a row, a failed request may still get its answer.
-        failed = 0 if unfinished else requests(calls)[1]
+        if unfinished:
+            failed = 0
         if not lost <= unmatched <= failed + lost or (held > tolerance and not unmatched):
             return None
         if lost and held <= tolerance and not free_only:
@@ -910,8 +935,9 @@ def reconcile(job: Job, s: Study, calls: list[Row], unfinished: bool) -> Row | N
         if never_called(job, s):
             count = status["budget"].get("held_calls")
             return charges(calls, job.run_id) if type(count) is int and count == 0 else None
-        # Only a booked hold can explain a zero-turn outage here.
-        if not status["budget"]["spent_usd"]:
+        # A free hold books zero. A lost reply with its own row also explains
+        # a hold, but here there are no answers, only failed requests.
+        if not status["budget"]["spent_usd"] and not status["budget"].get("held_calls"):
             return None
     usage: dict[str, Row] = {}
     with file_view(job.directory / "ledger") as ledger:
