@@ -16,10 +16,16 @@ Each episode is one router call: one user prompt, one answer holding a unified d
 script never runs model-written code and never grades it, so every row says
 ``witness_verified: false``. Only a jailed Witness receipt may change that.
 
+For training counts, pass ``--student-tokenizer DIR`` with the local student tokenizer
+and chat template (not just tokenizer.json). Counts include the template around the
+stored prompt, reasoning and canonical answer. Start a new directory for old raw counts.
+Pass the same directory and ``config.student_tokenizer_sha256`` from manifest.json to
+training with ``--student-tokenizer`` and ``--student-tokenizer-sha256``.
+
 Output under ``--out-dir``:
 
 - ``corpus/attempts.jsonl``: rows for swarmlab.rlvr.distill
-- ``rejected.jsonl``: answers without a usable diff or reasoning, kept as evidence
+- ``rejected.jsonl``: answers without a usable diff, reasoning or requested count, kept as evidence
 - ``journal.jsonl``: every reserved and settled call and the hash of every stored row, used to
   resume and to enforce the caps
 - ``manifest.json``: run identity and totals
@@ -35,7 +41,6 @@ import difflib
 import fcntl
 import hashlib
 import http.client
-import importlib
 import json
 import math
 import os
@@ -63,6 +68,7 @@ from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_sy
 from swarmlab.harness.live_agent import wire_prompt_token_upper_bound
 from swarmlab.harness.reasoning import parse_message
 from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights
+from swarmlab.rlvr.gym_chat import ChatTemplateError, encode_chat, load_tokenizer
 from swarmlab.rlvr.gym_eval import STUDENT, canonical, digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +79,7 @@ Headers = Sequence[tuple[str, str]]
 # Status, headers, body.
 Reply = tuple[int, Headers, bytes]
 Transport = Callable[[str, dict[str, str], bytes, float], Reply]
-CountTokens = Callable[[str], int]
+CountTokens = Callable[[Row], int]
 
 KIND = "swarmlab.loop2_gym_sweep.v1"
 # Names the prompt and answer format in this file. Change it when either changes.
@@ -428,12 +434,16 @@ def build_row(
     assistant = dict(role="assistant", content=content or "", reasoning_content=reasoning or "")
     row["messages"] = [user, assistant]
     reason: str | None = None
+    diagnose_empty = False
     if finish == "length":
         reason = "answer was cut at max_tokens"
     elif called_tool:
         reason = "unexpected tool call"
     elif not reasoning or reasoning == REDACTED:
         reason = "missing or redacted reasoning"
+        # parse_message normalizes whitespace to missing. Diagnose the template on the
+        # stored empty field, but never admit this row even if the prefix matches.
+        diagnose_empty = task.split == "train" and not reasoning
     else:
         try:
             diff = canonical_diff(content or "", task.filename, task.base)
@@ -447,10 +457,16 @@ def build_row(
             if answer != content:
                 row["raw_answer"] = content
             assistant["content"] = answer
-            if count_tokens is not None:
-                row["token_count"] = sum(
-                    count_tokens(text) for text in (task.prompt, answer, reasoning)
-                )
+    if count_tokens is not None and (reason is None or diagnose_empty):
+        try:
+            count = count_tokens(row)
+            if reason is None:
+                row["token_count"] = count
+        except ChatTemplateError as exc:
+            reason = str(exc)
+        except Exception:
+            # Template engines can raise arbitrary exceptions containing private text.
+            reason = reason or "student chat template failed"
     try:
         canonical(row).encode()
         secret = detect_in_object(row)
@@ -757,9 +773,8 @@ class Settings:
             lanes["held_out"] = load_tasks(self.packs, "held_out", allow_held_out=True)
         return lanes
 
-    def config(self, tasks: list[GymTask]) -> Row:
+    def config(self, tasks: list[GymTask], tokenizer_sha: str | None) -> Row:
         """Everything that must not change on resume. Caps and sample counts may grow."""
-        tokenizer = self.tokenizer.read_bytes() if self.tokenizer else None
         return dict(
             teacher=self.teacher,
             route=self.route,
@@ -769,7 +784,8 @@ class Settings:
             # Stored spend was priced at these rates, so changing them would bend the cap.
             prompt_usd_per_mtok=self.rates.prompt,
             completion_usd_per_mtok=self.rates.completion,
-            student_tokenizer_sha256=hashlib.sha256(tokenizer).hexdigest() if tokenizer else None,
+            student_tokenizer_sha256=tokenizer_sha,
+            **({"token_contract": "gym_chat_v1"} if tokenizer_sha else {}),
             prompts={task.problem_id: digest(task.prompt) for task in tasks},
         )
 
@@ -810,10 +826,12 @@ class Sweep:
         url: str,
         token: str,
         transport: Transport,
-        count_tokens: CountTokens | None = None,
     ) -> None:
         self.settings, self.url, self.token = settings, url, token
-        self.transport, self.count_tokens = transport, count_tokens
+        self.transport = transport
+        self.count_tokens, self.tokenizer_sha = (
+            load_token_counter(settings.tokenizer) if settings.tokenizer else (None, None)
+        )
         self.lock = threading.Condition()
         self.journal = settings.out_dir / "journal.jsonl"
         self.lanes: dict[Split, Lane] = {}
@@ -1081,7 +1099,9 @@ class Sweep:
         with ExitStack() as stack:
             for split, found in tasks.items():
                 root = self.settings.out_dir if split == "train" else self.settings.held_out_dir
-                lane = Lane(cast(Path, root), split, self.settings.config(found))
+                lane = Lane(
+                    cast(Path, root), split, self.settings.config(found, self.tokenizer_sha)
+                )
                 lane.open(stack)
                 self.lanes[split] = lane
             train = self.lanes["train"]
@@ -1158,18 +1178,46 @@ def completions_url(raw: str) -> str:
     return parts._replace(path=path + "/v1/chat/completions").geturl()
 
 
-def load_token_counter(path: Path) -> CountTokens:
-    """Count with the student's tokenizer.json. Chat-template tokens are not included."""
+def load_token_counter(path: Path) -> tuple[CountTokens, str]:
+    tokenizer, sha = load_tokenizer(path)
+    lock = threading.Lock()
+
+    def count(row: Row) -> int:
+        # A fast tokenizer can refuse a call while another thread changes its settings.
+        with lock:
+            return encode_chat(tokenizer, row).token_count
+
+    # A template that fails on every row must not be found out by paying for every row.
+    # Same shape as a stored answer: a fenced multiline diff, with characters templates may alter.
+    diff = (
+        "--- a/target.py\n+++ b/target.py\n@@ -1,3 +1,4 @@\n"
+        ' def ends(i, n, tag):\n-    return i <= n & (tag == "a\\n")\n'
+        '+    return i < n and tag == "a\\n"\n \n'
+        "+    # `x` -> **y**: Vec<u8>, {'k': [1]}, {{}}; " + "long line " * 60 + "\n"
+    )
+    probe = [
+        # Real prompts hold the whole source file, so they need the same characters.
+        dict(
+            role="user", content=f"Fix the bug.\n\n```python\n{diff}```\n\n\n\tCaf\u00e9 \u2264 n."
+        ),
+        dict(
+            role="assistant",
+            content=f"```diff\n{diff}```",
+            reasoning_content='Check "i < n" & the tag.\n\n```text\n    The "\\n" must stay.\n \n```\n'
+            + diff
+            + "\n\n\tCaf\u00e9 \u2264 n \u2014 done.\n\n\nThen stop.",
+        ),
+    ]
     try:
-        library: Any = importlib.import_module("tokenizers")
-    except ImportError:
-        raise ValueError("--student-tokenizer needs the tokenizers package") from None
-    tokenizer = library.Tokenizer.from_file(str(path))
-
-    def count(text: str) -> int:
-        return len(tokenizer.encode(text, add_special_tokens=False).ids)
-
-    return count
+        count(dict(messages=probe))
+    except Exception as exc:
+        cause = str(exc) if isinstance(exc, ChatTemplateError) else type(exc).__name__
+        raise ValueError(
+            f"--student-tokenizer cannot encode a sample row ({cause}): check that "
+            "jinja2 is installed, the template keeps reasoning, and the generation prompt "
+            "does not close the think block"
+        ) from None
+    return count, sha
 
 
 # ---------------------------------------------------------------------------
@@ -1336,7 +1384,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("--concurrency", type=_positive_int, default=4)
     add("--retries", type=int, default=2, help="Extra calls after a transient failure")
     add("--timeout-s", type=_positive_float, default=180.0)
-    add("--student-tokenizer", type=Path, help="Student tokenizer.json, needed for token_count")
+    add(
+        "--student-tokenizer",
+        type=Path,
+        help="Local student tokenizer directory with chat template, needed for token_count",
+    )
     add("--include-held-out", action="store_true", help="Also sweep never_train tasks")
     add("--held-out-out-dir", type=Path, help="Separate directory for held-out rows")
     add("--router-url", help="Router base URL. Required for a live run")
@@ -1397,8 +1449,7 @@ def main(argv: Sequence[str] | None = None, transport: Transport = http_transpor
         token = os.environ.get(TOKEN_ENV, "").strip()
         if not token or not token.isascii() or not token.isprintable():
             raise ValueError(f"a live run needs a valid {TOKEN_ENV}")
-        counter = load_token_counter(settings.tokenizer) if settings.tokenizer else None
-        sweep = Sweep(settings, url, token, transport, count_tokens=counter)
+        sweep = Sweep(settings, url, token, transport)
         report = sweep.run()
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))

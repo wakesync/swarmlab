@@ -4,9 +4,10 @@ Hashes detect changes, not authorship. Receipt IDs are references, not signature
 One base checkpoint (seed 0), three adapters per arm (seeds 1..3).
 
 The training arms may have any number of rows up to ``MAX_ARM_ROWS``, but it must be the same
-in B, C and D, with the same families, and the same number of rows in every family. Token
-totals must be equal. Only the manifest can relax that, with ``token_tolerance``: the largest
-allowed ``(max - min) / max`` over the three arms, where ``training_budget`` is the maximum.
+in B, C and D, with the same families, and the same number of rows in every family. Student
+chat-template token totals must be equal. Only the manifest can relax that, with
+``token_tolerance``: the largest allowed ``(max - min) / max`` over the three arms,
+where ``training_budget`` is the maximum.
 No builder writes that field yet, and the exporter and the eval card still need equal totals.
 
 Two held-out sets are accepted. ``preflight(manifest)`` takes the eight-task, two-pack set,
@@ -71,6 +72,21 @@ def _refuse_train_tasks(tasks: list[str]) -> None:
     # Imported here because heldout_eval_packs imports this module.
     from swarmlab.rlvr import heldout_eval_packs as h
 
+    # Rust is not part of the pinned evaluation bundle. Bind only its split registry;
+    # checking membership needs neither the adapter nor the task sources.
+    rust_pack = "rust-perf-pack-v1"
+    rust_tasks = {t for t in tasks if t.partition(":")[0] == rust_pack}
+    if rust_tasks:
+        manifest = (h.PROBLEMS / rust_pack / "manifest.json").read_bytes()
+        pin = "282c13b3a3d3ae3d29a2e9df3652aeb04e190930b28a73041fb3e14c2bed9fad"
+        if hashlib.sha256(manifest).hexdigest() != pin:
+            raise ValueError("Rust Gym pack manifest drift")
+        if rust_tasks - {
+            f"{rust_pack}:{t['task_id']}"
+            for t in json.loads(manifest)["tasks"]
+            if t["split"] == "held_out" and t["never_train"] is True
+        }:
+            raise ValueError("train or unknown Gym task in a held-out split")
     ours = {t for t in tasks if t.partition(":")[0] in h.PACKS}
     if not ours:
         return
@@ -188,10 +204,12 @@ def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
             raise ValueError(f"{file}: split hash, count or emptiness mismatch")
         if any(d.classify_data_rights(row) != "green" for row in rows):
             raise ValueError("non-GREEN export")
+        if arm in "BCD":
+            for row in rows:
+                if marker := d.training_marker(row):
+                    raise ValueError(f"{marker} row in a training arm")
         arms[arm] = [{**r.get("metadata", {}), **r} for r in rows]
     d.validate_splits(arms["B"] + arms["C"] + arms["D"], arms["repo"], arms["harness"])
-    if any(r.get("never_train", False) is not False for a in "BCD" for r in arms[a]):
-        raise ValueError("never_train row in a training arm")
     teachers: dict[str, set[str]] = {}
     _check_families(arms)
     for a in "BCD":

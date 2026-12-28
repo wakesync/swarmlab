@@ -592,17 +592,20 @@ def pack_corpus() -> dict[str, d.Row]:
 
 @pytest.mark.parametrize("arm", ["sft_train", "openfrontier", "unverified"])
 @pytest.mark.parametrize("nested", [False, True])
-def test_held_out_row_never_enters_a_training_arm(tmp_path: Path, arm: str, nested: bool) -> None:
+@pytest.mark.parametrize(
+    ("field", "value"), [("never_train", True), ("eval_only", 0), ("split", " Held_OUT ")]
+)
+def test_held_out_row_never_enters_a_training_arm(
+    tmp_path: Path, arm: str, nested: bool, field: str, value: object
+) -> None:
     rows = pack_corpus()
-    mark = dict(never_train=True)
+    mark = {field: value}
     rows[arm].update(dict(metadata=mark) if nested else mark)
     events = write_events(tmp_path / "events", list(rows.values()))
     source = write_corpus(tmp_path / "in", attested(rows))
     with pytest.raises(d.AblationInputError) as error:
         d.build_ablation(source, events, tmp_path / "out", "qwen")
-    assert [(p["file"], p["field"]) for p in error.value.problems] == [
-        (f"{arm}.jsonl", "never_train")
-    ]
+    assert [(p["file"], p["field"]) for p in error.value.problems] == [(f"{arm}.jsonl", field)]
     assert not (tmp_path / "out").exists()
 
 

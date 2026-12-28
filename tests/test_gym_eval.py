@@ -872,3 +872,40 @@ def test_cli_help_and_sanitized_errors(manifest: Path, tmp_path: Path) -> None:
             assert "UNTRUSTED" not in output and "\x1b" not in output
             assert "Traceback" not in output and str(tmp_path) not in output
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        dict(eval_only=None),
+        dict(split=" HELD_OUT "),
+        dict(metadata=dict(eval_only=0)),
+        dict(metadata=dict(split="Held_Out")),
+    ],
+)
+def test_training_markers(manifest: Path, fields: g.Row) -> None:
+    with pytest.raises(ValueError, match="training arm"):
+        g.preflight(_edited(manifest, _set("C", **fields)))
+
+
+def test_rust_task_membership() -> None:
+    from swarmlab.adapters import rust_perf_pack as rust
+
+    pack = "rust-perf-pack-v1:"
+    g._refuse_train_tasks(
+        [pack + t.task_id for t in rust.list_tasks("held_out", allow_held_out=True)]
+    )
+    for key in (rust.list_tasks()[0].task_id, "unknown"):
+        with pytest.raises(ValueError, match="train or unknown"):
+            g._refuse_train_tasks([pack + key])
+
+
+def test_rust_manifest_pin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pack = "rust-perf-pack-v1"
+    (tmp_path / pack).mkdir()
+    (tmp_path / pack / "manifest.json").write_text(
+        json.dumps(dict(tasks=[dict(task_id="invented", split="held_out", never_train=True)]))
+    )
+    monkeypatch.setattr(h, "PROBLEMS", tmp_path)
+    with pytest.raises(ValueError, match="manifest drift"):
+        g._refuse_train_tasks([pack + ":invented"])

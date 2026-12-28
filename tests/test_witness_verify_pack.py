@@ -475,3 +475,98 @@ def test_jail_layout_and_receipt(pack: str, module: str) -> None:
     assert receipt.sandbox_kind == "bwrap" and receipt_id_matches_content(receipt)
     # The receipt names the diff in the row, not the file made from it.
     assert receipt.patch_sha256 == sha256_text(change)
+
+
+@pytest.mark.parametrize("index", ["", "index abc1234..def5678 100644\n", "index abc..def\n"])
+def test_git_rust_header(index: str) -> None:
+    header = "diff --git a/target.rs b/target.rs\n"
+    change = rust_diff("dot")
+    full = header + index + change
+    with patch(
+        "subprocess.run", return_value=subprocess.CompletedProcess("guest", 0, "true\n{}\n", "")
+    ) as run:
+        receipt = w.local(f"{RUST}:dot", ATTEMPT, full, None)
+        assert json.loads(run.call_args.kwargs["input"])[1] == target(RUST, "dot", "reference.rs")
+        assert receipt.patch_sha256 == sha256_text(full)
+    for bad in (
+        full.replace("a/target.rs", "a/other.rs", 1),
+        header + "rename from other.rs\n" + change,
+        header + "old mode 100644\nnew mode 100755\n" + change,
+        full + full,
+        full + change,
+    ):
+        assert w.rust_source("dot", bad) == ""
+
+
+@pytest.mark.parametrize("verdict", ["timeout", "error", "rejected_hostile", "rejected_vacuous"])
+def test_remote_verdict(verdict: str) -> None:
+    problem, change = f"{RUST}:dot", rust_diff("dot")
+    with patch(
+        "subprocess.run", return_value=subprocess.CompletedProcess("guest", 0, "false\n{}\n", "")
+    ):
+        draft = w.local(problem, ATTEMPT, change, None).model_copy(
+            update=dict(
+                verdict=w.Verdict(verdict),
+                sandbox_kind=w.SandboxKind.OPENSWARM_FIRECRACKER,
+                security_acceptance=True,
+            )
+        )
+    receipt = draft.model_copy(update=dict(receipt_id=w.compute_receipt_id(draft)))
+    with patch("http.client.HTTPSConnection") as conn:
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = receipt.model_dump_json().encode()
+        url = "https://example.invalid"
+        with pytest.raises(ValueError, match="untrusted"):
+            w.remote(url, problem, ATTEMPT, change + "\n")
+        if verdict in ("timeout", "error"):
+            with pytest.raises(w.NoGrade):
+                w.remote(url, problem, ATTEMPT, change)
+        else:
+            assert w.remote(url, problem, ATTEMPT, change) == receipt
+
+
+@pytest.mark.parametrize("fault", ["space", "exception", "existing", "symlink"])
+def test_atomic_receipts(tmp_path: Path, fault: str) -> None:
+    source, out = tmp_path / "rows", tmp_path / "out"
+    source.write_text(json.dumps(row(f"{RUST}:dot", rust_diff("dot"))) + "\n")
+    if fault == "existing":
+        out.write_text("keep")
+    if fault == "symlink":
+        out.symlink_to(tmp_path / "missing")
+    before = set(tmp_path.iterdir())
+    with (
+        patch.object(sys, "argv", ["x", str(source), "--out", str(out)]),
+        patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess("guest", 0, "true\n{}\n", "")
+        ),
+        patch(
+            "os.fsync",
+            side_effect={"space": OSError(28, "full"), "exception": RuntimeError()}.get(fault),
+        ),
+        pytest.raises(RuntimeError if fault == "exception" else SystemExit),
+    ):
+        w.main()
+    assert set(tmp_path.iterdir()) == before
+    if fault == "existing":
+        assert out.read_text() == "keep"
+    if fault == "symlink":
+        assert out.is_symlink()
+
+
+@pytest.mark.parametrize(("mask", "mode"), [(0o002, 0o664), (0o022, 0o644)])
+def test_receipt_umask(tmp_path: Path, mask: int, mode: int) -> None:
+    source, out = tmp_path / "rows", tmp_path / "out"
+    source.write_text(json.dumps(row(f"{RUST}:dot", rust_diff("dot"))) + "\n")
+    with (
+        patch.object(sys, "argv", ["x", str(source), "--out", str(out)]),
+        patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess("guest", 0, "true\n{}\n", "")
+        ),
+    ):
+        old = os.umask(mask)
+        try:
+            assert w.main() == 0
+        finally:
+            os.umask(old)
+    assert out.stat().st_mode & 0o777 == mode

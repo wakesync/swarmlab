@@ -9,7 +9,7 @@ Think blocks preserve input newlines in addition to the framing newlines.
 Answers without reasoning are emitted alone; a downstream Qwen3 chat template
 may add an empty think block. Check the training template before use.
 Character counts cover emitted content and reasoning, not JSON framing. Input
-student token counts exclude added tags; no tokenizer runs here. The published
+counts cover the student chat template, not a retokenization of this export. The published
 output directory retains the private staging permissions (0700).
 """
 
@@ -276,7 +276,7 @@ def export_gym_sft(
     report: Row = dict(
         reasoning_mode=reasoning_mode,
         base="no training data; no shard",
-        counting="Input token_count excludes added tags. Totals sum all arms across all seeds.",
+        counting="Input chat-template counts, not retokenized. Totals sum all arms across all seeds.",
         arms={k: v for k, (_, v) in arms.items()},
         shards=shards,
     )
