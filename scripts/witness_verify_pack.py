@@ -19,15 +19,18 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
+import re
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.hashing import compute_receipt_id, sha256_text
 from swarmlab.contracts.ledger import receipt_id_matches_content
 from swarmlab.contracts.models import SandboxKind, Verdict, VerificationReceipt
@@ -117,6 +120,10 @@ class NoGrade(Exception):
 def rust_source(task: str, diff: str) -> str:
     """Return the whole patched file, which is what the pack grades. Empty if it cannot apply."""
     base = (ROOT / "problems" / RUST / task / "target.rs").read_text()
+    header = "diff --git a/target.rs b/target.rs\n"
+    if diff.startswith(header):
+        diff = diff.removeprefix(header)
+        diff = re.sub(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: 100644)?\n", "", diff)
     if not diff.startswith("--- a/target.rs\n+++ b/target.rs\n@@ "):
         return ""
     try:
@@ -154,6 +161,8 @@ def remote(url: str, problem: str, attempt: str, diff: str) -> VerificationRecei
         and (r.problem_id, r.attempt_id, r.patch_sha256) == (problem, attempt, sha256_text(diff))
     ):
         raise ValueError("untrusted or mismatched worker receipt")
+    if r.verdict in (Verdict.TIMEOUT, Verdict.ERROR):
+        raise NoGrade(f"worker verdict: {r.verdict}")
     return r
 
 
@@ -294,8 +303,20 @@ def main() -> int:
                 print(line.encode("unicode_escape").decode(), file=sys.stderr)
                 continue
             results.append(receipt.model_dump_json() + "\n")
-        with args.out.open("x") as stream:
-            stream.writelines(results)
+        staging: Path | None = None
+        try:
+            with NamedTemporaryFile(mode="w", dir=args.out.parent, delete=False) as stream:
+                staging = Path(stream.name)
+                stream.writelines(results)
+                stream.flush()
+                os.fsync(stream.fileno())
+            umask = os.umask(0)
+            os.umask(umask)
+            staging.chmod(0o666 & ~umask)
+            atomic_place_new(staging, args.out)
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
     except MissingToolchain:
         parser.error(
             f"{RUST} needs rustc, cc and prlimit in /usr/bin of the sandbox; nothing was graded"

@@ -2,8 +2,8 @@
 
 Input is the row shape ``swarmlab.rlvr.distill.build_ablation`` reads: SFT rows whose
 fields sit at the top level or under ``metadata``, with ``token_count`` measured by the
-student tokenizer. No code in this repository writes ``token_count``, ``problem_family``,
-``repo_id``, ``harness_id`` or ``witness_verified`` yet, so a corpus must gain them first.
+student tokenizer over the full chat template. The Gym sweep can supply this count;
+matching does not retokenize the rows.
 
 Rules:
 

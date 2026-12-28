@@ -27,6 +27,8 @@ What the checks cannot show:
 - The trainer hard-codes its recipe and does not read the lock. Before launch, compare the
   fields that its ``--dry-run-plan`` output shares with ``training_plan``, and its source
   digest. Do not wait for ``plan.json``: a live run writes it and starts training at once.
+- ``trainer_sha256`` covers only ``scripts/train_gym_lora.py``, not the shared encoding
+  code in ``src/swarmlab/rlvr/gym_chat.py``.
 - Token counts are declared in the rows. Only a live run retokenizes them.
 - The checkout is trusted: the trainer, the task packs and the code here come from it.
 - ``base_model_sha256`` must match across arms, but the trainer loads weights by name and

@@ -16,10 +16,14 @@ Each episode is one router call: one user prompt, one answer holding a unified d
 script never runs model-written code and never grades it, so every row says
 ``witness_verified: false``. Only a jailed Witness receipt may change that.
 
+For training counts, pass ``--student-tokenizer DIR`` with the local student tokenizer
+and chat template (not just tokenizer.json). Counts include the template around the
+stored prompt, reasoning and canonical answer. Start a new directory for old raw counts.
+
 Output under ``--out-dir``:
 
 - ``corpus/attempts.jsonl``: rows for swarmlab.rlvr.distill
-- ``rejected.jsonl``: answers without a usable diff or reasoning, kept as evidence
+- ``rejected.jsonl``: answers without a usable diff, reasoning or requested count, kept as evidence
 - ``journal.jsonl``: every reserved and settled call and the hash of every stored row, used to
   resume and to enforce the caps
 - ``manifest.json``: run identity and totals
@@ -63,6 +67,7 @@ from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_sy
 from swarmlab.harness.live_agent import wire_prompt_token_upper_bound
 from swarmlab.harness.reasoning import parse_message
 from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights
+from swarmlab.rlvr.gym_chat import ChatTemplateError, encode_chat
 from swarmlab.rlvr.gym_eval import STUDENT, canonical, digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +78,7 @@ Headers = Sequence[tuple[str, str]]
 # Status, headers, body.
 Reply = tuple[int, Headers, bytes]
 Transport = Callable[[str, dict[str, str], bytes, float], Reply]
-CountTokens = Callable[[str], int]
+CountTokens = Callable[[Row], int]
 
 KIND = "swarmlab.loop2_gym_sweep.v1"
 # Names the prompt and answer format in this file. Change it when either changes.
@@ -428,12 +433,16 @@ def build_row(
     assistant = dict(role="assistant", content=content or "", reasoning_content=reasoning or "")
     row["messages"] = [user, assistant]
     reason: str | None = None
+    diagnose_empty = False
     if finish == "length":
         reason = "answer was cut at max_tokens"
     elif called_tool:
         reason = "unexpected tool call"
     elif not reasoning or reasoning == REDACTED:
         reason = "missing or redacted reasoning"
+        # parse_message normalizes whitespace to missing. Diagnose the template on the
+        # stored empty field, but never admit this row even if the prefix matches.
+        diagnose_empty = task.split == "train" and not reasoning
     else:
         try:
             diff = canonical_diff(content or "", task.filename, task.base)
@@ -447,10 +456,16 @@ def build_row(
             if answer != content:
                 row["raw_answer"] = content
             assistant["content"] = answer
-            if count_tokens is not None:
-                row["token_count"] = sum(
-                    count_tokens(text) for text in (task.prompt, answer, reasoning)
-                )
+    if count_tokens is not None and (reason is None or diagnose_empty):
+        try:
+            count = count_tokens(row)
+            if reason is None:
+                row["token_count"] = count
+        except ChatTemplateError as exc:
+            reason = str(exc)
+        except Exception:
+            # Template engines can raise arbitrary exceptions containing private text.
+            reason = reason or "student chat template failed"
     try:
         canonical(row).encode()
         secret = detect_in_object(row)
@@ -759,7 +774,7 @@ class Settings:
 
     def config(self, tasks: list[GymTask]) -> Row:
         """Everything that must not change on resume. Caps and sample counts may grow."""
-        tokenizer = self.tokenizer.read_bytes() if self.tokenizer else None
+        tokenizer = self.tokenizer
         return dict(
             teacher=self.teacher,
             route=self.route,
@@ -769,7 +784,8 @@ class Settings:
             # Stored spend was priced at these rates, so changing them would bend the cap.
             prompt_usd_per_mtok=self.rates.prompt,
             completion_usd_per_mtok=self.rates.completion,
-            student_tokenizer_sha256=hashlib.sha256(tokenizer).hexdigest() if tokenizer else None,
+            student_tokenizer_sha256=_tokenizer_digest(tokenizer) if tokenizer else None,
+            **({"token_contract": "gym_chat_v1"} if tokenizer else {}),
             prompts={task.problem_id: digest(task.prompt) for task in tasks},
         )
 
@@ -1158,17 +1174,60 @@ def completions_url(raw: str) -> str:
     return parts._replace(path=path + "/v1/chat/completions").geturl()
 
 
+def _tokenizer_digest(path: Path) -> str:
+    """Bind local tokenizer assets and templates, not model weight shards."""
+    files = [
+        *path.iterdir(),
+        *(path / "chat_templates").glob("*.jinja"),
+        *(path / "additional_chat_templates").glob("*.jinja"),
+    ]
+    return digest(
+        canonical(
+            {
+                str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in files
+                if p.suffix in {".json", ".jinja", ".model", ".txt", ".tiktoken"} and p.is_file()
+            }
+        )
+    )
+
+
 def load_token_counter(path: Path) -> CountTokens:
-    """Count with the student's tokenizer.json. Chat-template tokens are not included."""
+    if not path.is_dir():
+        raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
     try:
-        library: Any = importlib.import_module("tokenizers")
+        library = importlib.import_module("transformers")
     except ImportError:
-        raise ValueError("--student-tokenizer needs the tokenizers package") from None
-    tokenizer = library.Tokenizer.from_file(str(path))
+        raise ValueError("--student-tokenizer needs the transformers package") from None
+    try:
+        tokenizer = library.AutoTokenizer.from_pretrained(path, local_files_only=True)
+    except Exception:
+        raise ValueError("--student-tokenizer could not load the local tokenizer") from None
+    template: Any = getattr(tokenizer, "chat_template", None)
+    if not template or (isinstance(template, dict) and not cast(Row, template).get("default")):
+        raise ValueError("--student-tokenizer needs a tokenizer with a chat template")
 
-    def count(text: str) -> int:
-        return len(tokenizer.encode(text, add_special_tokens=False).ids)
+    lock = threading.Lock()
 
+    def count(row: Row) -> int:
+        # A fast tokenizer can refuse a call while another thread changes its settings.
+        with lock:
+            return encode_chat(tokenizer, row).token_count
+
+    # A template that fails on every row must not be found out by paying for every row.
+    probe = [
+        dict(role="user", content="Fix the bug."),
+        dict(role="assistant", content="Done.", reasoning_content="Check the loop bound."),
+    ]
+    try:
+        count(dict(messages=probe))
+    except Exception as exc:
+        cause = str(exc) if isinstance(exc, ChatTemplateError) else type(exc).__name__
+        raise ValueError(
+            f"--student-tokenizer cannot encode a sample row ({cause}): check that "
+            "jinja2 is installed, the template keeps reasoning, and the generation prompt "
+            "does not close the think block"
+        ) from None
     return count
 
 
@@ -1336,7 +1395,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("--concurrency", type=_positive_int, default=4)
     add("--retries", type=int, default=2, help="Extra calls after a transient failure")
     add("--timeout-s", type=_positive_float, default=180.0)
-    add("--student-tokenizer", type=Path, help="Student tokenizer.json, needed for token_count")
+    add(
+        "--student-tokenizer",
+        type=Path,
+        help="Local student tokenizer directory with chat template, needed for token_count",
+    )
     add("--include-held-out", action="store_true", help="Also sweep never_train tasks")
     add("--held-out-out-dir", type=Path, help="Separate directory for held-out rows")
     add("--router-url", help="Router base URL. Required for a live run")

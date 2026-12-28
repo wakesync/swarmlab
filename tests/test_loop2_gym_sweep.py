@@ -28,10 +28,8 @@ URL = "http://127.0.0.1:9"
 Row = dict[str, Any]
 
 
-def _load_script() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "run_loop2_gym_sweep", ROOT / "scripts/run_loop2_gym_sweep.py"
-    )
+def _load_script(name: str = "run_loop2_gym_sweep") -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"scripts/{name}.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -384,12 +382,13 @@ def _build_ablation(tmp_path: Path, arms: dict[str, list[Row]], events: list[Row
 def test_rows_build_an_ablation_once_a_witness_attests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def counter(_path: Path) -> Callable[[str], int]:
-        return lambda _text: 10
+    def counter(_path: Path) -> Callable[[Row], int]:
+        return lambda _row: 30
 
     monkeypatch.setattr(s, "load_token_counter", counter)
-    tokenizer = tmp_path / "tokenizer.json"
-    tokenizer.write_text("{}")
+    tokenizer = tmp_path / "student"
+    tokenizer.mkdir()
+    (tokenizer / "tokenizer.json").write_text("{}")
     arms: dict[str, list[Row]] = {}
     events: list[Row] = []
     for name in ("openfrontier", "unverified", "sft_train"):
@@ -1071,3 +1070,238 @@ def test_resume_refuses_a_request_id_shared_by_both_files(
     (rejected,) = d.read_rows(path)
     _write_rows(path, [{**rejected, "request_id": attempt["request_id"]}])
     assert "share a request ID" in _refused(_args(tmp_path), capsys)
+
+
+class Student:
+    chat_template = "stub"
+
+    def __init__(self, fault: str = "", *, every_row: bool = False) -> None:
+        self.fault = fault
+        self.every_row = every_row
+
+    def apply_chat_template(
+        self,
+        turns: list[Row],
+        *,
+        tokenize: bool,
+        return_dict: bool = False,
+        add_generation_prompt: bool = False,
+    ) -> list[int] | str:
+        assert not return_dict
+        prompt = turns if add_generation_prompt else turns[:-1]
+        assert all(set(m) == {"role", "content"} for m in prompt)
+        text = "".join(f"<{m['role']}>{m['content']}" for m in prompt) + "<assistant>"
+        if not add_generation_prompt:
+            final = turns[-1]
+            assert set(final) == {"role", "content", "reasoning_content"}
+            why = final["reasoning_content"]
+            if self.every_row or why == "plan 1":
+                if self.fault == "error":
+                    raise RuntimeError("private template error")
+                if self.fault == "drop":
+                    why = ""
+                if self.fault == "prefix":
+                    text = "!" + text
+            text += f"<think>{why}</think>{final['content']}<end>"
+        return list(text.encode()) if tokenize else text
+
+
+def _student(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tok: Student) -> Path:
+    path = tmp_path / "student"
+    path.mkdir()
+    (path / "tokenizer.json").write_text("{}")
+    (path / "chat_template.jinja").write_text(tok.chat_template)
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(directory: str | Path, *, local_files_only: bool) -> Student:
+            assert Path(directory) == path and local_files_only is True
+            return tok
+
+    library = ModuleType("transformers")
+    monkeypatch.setattr(library, "AutoTokenizer", AutoTokenizer, raising=False)
+    monkeypatch.setitem(sys.modules, "transformers", library)
+    return path
+
+
+def test_student_template_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tok = Student()
+    path = _student(tmp_path, monkeypatch, tok)
+    out = tmp_path / "out"
+    args = _args(out, "--student-tokenizer", str(path))
+
+    def edit(_n: int, reply: Row, _headers: dict[str, str]) -> None:
+        reply["choices"][0]["message"]["content"] += "\n"
+
+    assert s.main(args, Router(edit)) == 0
+    row = _rows(out)[0]
+    assert row["answer_canonicalized"]
+    trainer = _load_script("train_gym_lora")
+    user, final = row["messages"]
+    raw = len((user["content"] + final["content"] + final["reasoning_content"]).encode())
+    expected = tok.apply_chat_template(row["messages"], tokenize=True, return_dict=False)
+    user["extra"] = final["extra"] = "discard"
+    ids, labels = trainer.encode(tok, row)
+    assert ids == expected
+    assert len(ids) == len(labels) == row["token_count"] > raw
+    assert labels[0] == -100 and labels[-1] == ids[-1]
+    with pytest.raises(
+        ValueError, match=f"token count mismatch: row has {raw}, template gives {len(ids)}$"
+    ):
+        trainer.encode(tok, dict(row, token_count=raw))
+    with pytest.raises(ValueError, match=r"^expected an integer token count$"):
+        trainer.encode(tok, dict(row, token_count="private text"))
+    assert s.main(args, Router()) == 0
+    (path / "chat_template.jinja").write_text("changed")
+    assert "other settings" in _refused(args, capsys)
+    manifest = _manifest(out)
+    manifest["config"].pop("token_contract")
+    manifest["config"]["student_tokenizer_sha256"] = hashlib.sha256(b"{}").hexdigest()
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    assert "other settings" in _refused(args, capsys)
+
+
+@pytest.mark.parametrize("fault", ["drop", "error", "prefix"])
+def test_student_template_rejects_one_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    path = _student(tmp_path, monkeypatch, Student(fault))
+    out = tmp_path / "out"
+    assert s.main(_args(out, "--student-tokenizer", str(path)), Router()) == 0
+    assert len(_rows(out)) == 15
+    (bad,) = d.read_rows(out / "rejected.jsonl")
+    assert bad["token_count"] is None
+    assert (
+        bad["rejection_reason"]
+        == {
+            "prefix": "chat template prefix mismatch",
+            "drop": "chat template dropped reasoning",
+            "error": "student chat template failed",
+        }[fault]
+    )
+    assert "private" not in bad["rejection_reason"]
+
+
+def test_student_template_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tok = Student()
+    tok.chat_template = ""
+    path = _student(tmp_path, monkeypatch, tok)
+    args = _args(tmp_path / "out", "--student-tokenizer")
+    assert "directory" in _refused([*args, str(path / "tokenizer.json")], capsys)
+    assert "chat template" in _refused([*args, str(path)], capsys)
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    assert "transformers" in _refused([*args, str(path)], capsys)
+
+
+@pytest.mark.parametrize("fault", ["drop", "error", "prefix"])
+def test_a_template_that_fails_on_every_row_is_refused_before_a_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str
+) -> None:
+    path = _student(tmp_path, monkeypatch, Student(fault, every_row=True))
+    args = _args(tmp_path / "out", "--student-tokenizer", str(path))
+    error = _refused(args, capsys)
+    cause = {
+        "prefix": "chat template prefix mismatch",
+        "drop": "chat template dropped reasoning",
+        "error": "RuntimeError",
+    }[fault]
+    for hint in (f"sample row ({cause})", "jinja2", "reasoning", "think block"):
+        assert hint in error
+
+
+@pytest.mark.parametrize("asset", ["additional_chat_templates/tool.jinja", "student.tiktoken"])
+def test_tokenizer_asset_digest(tmp_path: Path, asset: str) -> None:
+    file = tmp_path / asset
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("first")
+    before = s._tokenizer_digest(tmp_path)
+    file.write_text("second")
+    assert s._tokenizer_digest(tmp_path) != before
+
+
+def test_template_without_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tok = Student()
+    path = _student(tmp_path, monkeypatch, tok)
+    monkeypatch.setattr(tok, "chat_template", {"tools": "stub"})
+    with pytest.raises(ValueError, match="chat template"):
+        s.load_token_counter(path)
+
+
+def test_no_completion() -> None:
+    class PromptOnly(Student):
+        def apply_chat_template(self, turns: list[Row], **options: Any) -> list[int] | str:
+            return [1, 2, 3] if options["tokenize"] else "prompt"
+
+    messages = [dict(role="user", content="Question"), dict(role="assistant", content="Answer")]
+    with pytest.raises(ValueError, match="chat template adds no completion tokens"):
+        s.encode_chat(PromptOnly(), dict(messages=messages))
+
+
+def test_repeated_reasoning() -> None:
+    messages = [
+        dict(role="user", content="Check plan 1"),
+        dict(role="assistant", content="Done", reasoning_content="plan 1"),
+    ]
+    with pytest.raises(ValueError, match="dropped reasoning"):
+        s.encode_chat(Student("drop"), dict(messages=messages))
+
+
+class QwenMerge(Student):
+    """The prompt ends in one newline, but a pair is a single different token."""
+
+    def apply_chat_template(
+        self,
+        turns: list[Row],
+        *,
+        tokenize: bool,
+        return_dict: bool = False,
+        add_generation_prompt: bool = False,
+    ) -> list[int] | str:
+        assert not return_dict
+        text = turns[0]["content"] + "<assistant><think>\n"
+        if not add_generation_prompt:
+            final = turns[-1]
+            text += final["reasoning_content"].strip() + "\n</think>\n\n" + final["content"]
+        return list(map(ord, text.replace("\n\n", chr(271)))) if tokenize else text
+
+
+EMPTY_PREFIX = "chat template prefix mismatch: the reasoning is empty"
+
+
+@pytest.mark.parametrize("reasoning", ["why", "", None, " \n "])
+def test_qwen_merge_training(reasoning: str | None) -> None:
+    tok = QwenMerge()
+    trainer = _load_script("train_gym_lora")
+    user = dict(role="user", content="q")
+    final = dict(role="assistant", content="a")
+    if reasoning is not None:
+        final["reasoning_content"] = reasoning
+    messages = [user, dict(final, reasoning_content=reasoning or "")]
+    prefix = tok.apply_chat_template([user], tokenize=False, add_generation_prompt=True)
+    full = tok.apply_chat_template(messages, tokenize=False)
+    assert isinstance(prefix, str) and isinstance(full, str) and full.startswith(prefix)
+    ids = tok.apply_chat_template(messages, tokenize=True)
+    row = dict(messages=[user, final], token_count=len(ids))
+    if reasoning and reasoning.strip():
+        assert trainer.encode(tok, row)[0] == ids
+    else:
+        with pytest.raises(ValueError, match=EMPTY_PREFIX):
+            trainer.encode(tok, row)
+
+
+def test_qwen_merge_whitespace_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def edit(n: int, reply: Row, _headers: dict[str, str]) -> None:
+        if n == 1:
+            reply["choices"][0]["message"]["reasoning_content"] = " \n "
+
+    path = _student(tmp_path, monkeypatch, QwenMerge())
+    out = tmp_path / "out"
+    assert s.main(_args(out, "--student-tokenizer", str(path)), Router(edit)) == 0
+    assert len(_rows(out)) == 15
+    (bad,) = d.read_rows(out / "rejected.jsonl")
+    assert bad["token_count"] is None
+    assert bad["rejection_reason"] == EMPTY_PREFIX

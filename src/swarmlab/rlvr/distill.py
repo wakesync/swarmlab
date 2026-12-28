@@ -691,6 +691,17 @@ def _rights_gaps(row: Row) -> list[tuple[str, str]]:
     return gaps
 
 
+def training_marker(row: Row) -> str | None:
+    """Read both locations before flattening so a false flag cannot mask a true one."""
+    for part in (row, _metadata(row)):
+        for key in ("never_train", "eval_only"):
+            if part.get(key, False) is not False:
+                return key
+        if _key(part.get("split")) == "held_out":
+            return "split"
+    return None
+
+
 def _row_gaps(
     row: Row, arm: str | None, index: _EventIndex, claims: Counter[str]
 ) -> list[tuple[str, str]]:
@@ -726,8 +737,8 @@ def _row_gaps(
             gaps.append((key, str(exc)))
     if arm is None:
         return gaps
-    if data.get("never_train", False) is not False:
-        gaps.append(("never_train", "held-out row in a training arm"))
+    if marker := training_marker(row):
+        gaps.append((marker, "held-out row in a training arm"))
     count = data.get("token_count")
     if type(count) is not int or count <= 0:
         gaps.append(("token_count", "missing or not a positive integer"))
@@ -800,7 +811,7 @@ _ARM_FILES = {
 def build_ablation(
     source: Path, events: Path, out: Path, student: str, seed: int = 0, receipts: Path | None = None
 ) -> Row:
-    """Require enriched, pre-matched SFT files with exact student token_count values.
+    """Require enriched, pre-matched SFT files with exact student chat-template token_count values.
 
     ``events`` is the trusted router JSONL. Every row is attested against it again.
     All row problems are reported together in one ``AblationInputError``. See

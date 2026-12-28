@@ -651,9 +651,7 @@ def test_held_out_prompt_in_text_parts_of_the_completion(case: Path, name: str, 
 )
 def test_held_out_markers(case: Path, change: Row) -> None:
     edit_row(case, D, lambda r: r.update(change))
-    # The trainer itself refuses never_train, but reads neither of the other markers.
-    refused = {"ABLATION_REFUSED"} if "never_train" in change else set[str]()
-    assert codes(case) == {"CONTAMINATION_DETECTED"} | refused
+    assert codes(case) == {"CONTAMINATION_DETECTED", "ABLATION_REFUSED"}
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])

@@ -17,6 +17,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.rlvr import gym_eval as g
 from swarmlab.rlvr.distill import read_rows
+from swarmlab.rlvr.gym_chat import encode_chat, turns
 
 EPOCHS = 3
 LORA = dict(
@@ -27,22 +28,6 @@ LORA = dict(
     task_type="CAUSAL_LM",
 )
 LR = 2e-4
-
-
-def turns(row: g.Row) -> tuple[list[g.Row], g.Row]:
-    messages: list[g.Row] = row["messages"]
-    roles = [m["role"] for m in messages]
-    if roles not in (["user", "assistant"], ["system", "user", "assistant"]) or any(
-        not isinstance(m.get("content"), str) or not m["content"].strip() or m.get("tool_calls")
-        for m in messages
-    ):
-        raise ValueError("expected prompt and single final assistant turn")
-    prompt = [dict(role=m["role"], content=m["content"]) for m in messages[:-1]]
-    final = messages[-1]
-    reasoning = final.get("reasoning_content", "")
-    if not isinstance(reasoning, str):
-        raise ValueError("invalid reasoning")
-    return prompt, dict(role="assistant", content=final["content"], reasoning_content=reasoning)
 
 
 def plan(gym: g.Gym, steps: int) -> g.Row:
@@ -76,14 +61,14 @@ def plan(gym: g.Gym, steps: int) -> g.Row:
 
 
 def encode(tok: Any, row: g.Row) -> tuple[list[int], list[int]]:
-    prompt, final = turns(row)
-    prefix: list[int] = tok.apply_chat_template(
-        prompt, add_generation_prompt=True, tokenize=True, return_dict=False
-    )
-    ids: list[int] = tok.apply_chat_template([*prompt, final], tokenize=True, return_dict=False)
-    if ids[: len(prefix)] != prefix or len(ids) <= len(prefix) or len(ids) != row["token_count"]:
-        raise ValueError("chat template prefix or token mismatch")
-    return ids, [-100] * len(prefix) + ids[len(prefix) :]
+    chat = encode_chat(tok, row)
+    if type(row.get("token_count")) is not int:
+        raise ValueError("expected an integer token count")
+    if chat.token_count != row["token_count"]:
+        raise ValueError(
+            f"token count mismatch: row has {row['token_count']}, template gives {chat.token_count}"
+        )
+    return chat.ids, [-100] * chat.prefix_length + chat.ids[chat.prefix_length :]
 
 
 def train(gym: g.Gym, config: g.Row, out: Path) -> None:
