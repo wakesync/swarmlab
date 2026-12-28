@@ -1,6 +1,8 @@
 """Single Linux GPU, local Qwen weights, transformers + PEFT + torch. No provisioning.
 Supply --base-predictions in eval_gym_student format (A only). Dry plans use
 builder student_tokenizer counts; live runs retokenize and refuse any mismatch.
+Live runs require the model's own tokenizer in the local cache. With --student-tokenizer,
+they compare token IDs and labels for every training row. Dry plans cannot compare them.
 Budget caps process wall time at supplied all-in hourly rate, not instance lifetime.
 Steps per run are the rows per arm in the manifest times the epochs.
 Max steps is aggregate across all nine runs; partial experiments are refused.
@@ -8,6 +10,7 @@ Max steps is aggregate across all nine runs; partial experiments are refused.
 
 import argparse
 import math
+import re
 import signal
 import sys
 from importlib import import_module
@@ -15,9 +18,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.rlvr import gym_chat
 from swarmlab.rlvr import gym_eval as g
 from swarmlab.rlvr.distill import read_rows
-from swarmlab.rlvr.gym_chat import encode_chat, turns
 
 EPOCHS = 3
 LORA = dict(
@@ -33,7 +36,7 @@ LR = 2e-4
 def plan(gym: g.Gym, steps: int) -> g.Row:
     for a in "BCD":
         for row in gym.arms[a]:
-            _, final = turns(row)
+            _, final = gym_chat.turns(row)
             if a == "D" and not final["reasoning_content"].strip():
                 raise ValueError("missing D reasoning")
             if row.get("token_count_method", "student_tokenizer") != "student_tokenizer":
@@ -61,7 +64,12 @@ def plan(gym: g.Gym, steps: int) -> g.Row:
 
 
 def encode(tok: Any, row: g.Row) -> tuple[list[int], list[int]]:
-    chat = encode_chat(tok, row)
+    try:
+        chat = gym_chat.encode_chat(tok, row)
+    except ImportError:
+        raise ValueError(
+            "cannot render the chat template: check that jinja2 is installed"
+        ) from None
     if type(row.get("token_count")) is not int:
         raise ValueError("expected an integer token count")
     if chat.token_count != row["token_count"]:
@@ -71,11 +79,12 @@ def encode(tok: Any, row: g.Row) -> tuple[list[int], list[int]]:
     return chat.ids, [-100] * chat.prefix_length + chat.ids[chat.prefix_length :]
 
 
-def train(gym: g.Gym, config: g.Row, out: Path) -> None:
+def train(gym: g.Gym, config: g.Row, out: Path, tok: Any = None) -> None:
     torch = import_module("torch")
     hf = import_module("transformers")
     peft = import_module("peft")
-    tok = hf.AutoTokenizer.from_pretrained(g.STUDENT, local_files_only=True)
+    if tok is None:
+        tok = hf.AutoTokenizer.from_pretrained(g.STUDENT, local_files_only=True)
     data = {a: [encode(tok, r) for r in gym.arms[a]] for a in "BCD"}
     for run in config["runs"]:
         seed = run["seed"]
@@ -108,9 +117,26 @@ def main() -> None:
     p.add_argument("--max-steps", type=int, required=True)
     p.add_argument("--max-budget-usd", type=float, required=True)
     p.add_argument("--usd-per-hour", type=float, required=True)
+    p.add_argument(
+        "--student-tokenizer",
+        type=Path,
+        metavar="DIR",
+        help="Local tokenizer directory. Omitting it loads by model name and does not bind the tokenizer.",
+    )
+    p.add_argument(
+        "--student-tokenizer-sha256",
+        metavar="HEX",
+        help="Require config.student_tokenizer_sha256 from the sweep manifest. Without this pin, the directory digest is recorded but not compared to the sweep.",
+    )
     p.add_argument("--out", type=Path)
     p.add_argument("--dry-run-plan", action="store_true")
     args = p.parse_args()
+    expected = args.student_tokenizer_sha256
+    if expected is not None:
+        if args.student_tokenizer is None:
+            p.error("--student-tokenizer-sha256 requires --student-tokenizer")
+        if not re.fullmatch("[0-9a-f]{64}", expected):
+            p.error("--student-tokenizer-sha256 must be 64 lowercase hex characters")
     try:
         if not all(math.isfinite(x) and x > 0 for x in (args.max_budget_usd, args.usd_per_hour)):
             raise ValueError("invalid budget or rate")
@@ -132,12 +158,26 @@ def main() -> None:
             usd_per_hour=args.usd_per_hour,
             base_sha256=g.digest(g.canonical(rows)),
         )
+        tok = None
+        if args.student_tokenizer is not None:
+            if args.dry_run_plan:
+                sha = gym_chat.tokenizer_digest(args.student_tokenizer, expected)
+            else:
+                tok, sha = gym_chat.load_tokenizer(args.student_tokenizer, expected)
+                # The sweep counted with this directory, so only the model's own tokenizer
+                # can show that the directory belongs to the model being trained.
+                own = import_module("transformers").AutoTokenizer.from_pretrained(
+                    g.STUDENT, local_files_only=True
+                )
+                if any(encode(own, r) != encode(tok, r) for a in "BCD" for r in gym.arms[a]):
+                    raise ValueError("--student-tokenizer encodes rows unlike the student model")
+            config["student_tokenizer_sha256"] = sha
         text = g.canonical(config)
         print(text, flush=True)
         if not args.dry_run_plan:
             args.out.mkdir(parents=True)
             (args.out / "plan.json").write_text(text + "\n")
-            train(gym, config, args.out)
+            train(gym, config, args.out, tok)
     except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
         p.error(str(exc))
 

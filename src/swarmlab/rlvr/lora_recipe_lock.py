@@ -25,10 +25,11 @@ computed, or has a name that says otherwise: ``pack_*`` comes from the task pack
 What the checks cannot show:
 
 - The trainer hard-codes its recipe and does not read the lock. Before launch, compare the
-  fields that its ``--dry-run-plan`` output shares with ``training_plan``, and its source
-  digest. Do not wait for ``plan.json``: a live run writes it and starts training at once.
-- ``trainer_sha256`` covers only ``scripts/train_gym_lora.py``, not the shared encoding
-  code in ``src/swarmlab/rlvr/gym_chat.py``.
+  fields that its ``--dry-run-plan`` output shares with ``training_plan``, and both source
+  digests. Do not wait for ``plan.json``: a live run writes it and starts training at once.
+- ``trainer_sha256`` and ``gym_chat_sha256`` bind the trainer script and shared encoding
+  module, not the tokenizer assets. Pass the sweep directory's tokenizer digest and the
+  local tokenizer directory to the trainer to bind those separately.
 - Token counts are declared in the rows. Only a live run retokenizes them.
 - The checkout is trusted: the trainer, the task packs and the code here come from it.
 - ``base_model_sha256`` must match across arms, but the trainer loads weights by name and
@@ -86,7 +87,7 @@ QUARANTINE = frozenset(
 NOTES = (
     "Only READY_FOR_GPU_GO means that the checks passed. No verdict authorizes spending.",
     "min_count is a lower bound: an unreadable row stops its remaining checks, and a null training_plan or matches_source means that the comparison was not made.",
-    "The trainer does not read this lock or the exported shards. Before launch, compare the fields its --dry-run-plan output shares with training_plan, and its source digest with trainer_sha256. A live run starts training as soon as it has written plan.json.",
+    "The trainer does not read this lock or the exported shards. Before launch, compare the fields its --dry-run-plan output shares with training_plan, and both source digests with trainer_sha256 and gym_chat_sha256. Pin the tokenizer separately with the sweep digest. A live run starts training as soon as it has written plan.json.",
     "Token counts are declared in the rows until the trainer retokenizes them in a live run.",
     "base_model_sha256 is the operator's claim. No weights were hashed.",
     "Prompt digests find exact copies only. Run the near-duplicate checker for edited copies.",
@@ -337,8 +338,9 @@ class RecipeArms(_Strict):
 
 class Recipe(_Strict):
     kind: Literal["swarmlab.loop2_lora_recipe.v1"]
-    # Digest of the scripts/train_gym_lora.py that the operator reviewed.
+    # Digests of the trainer script and shared chat module that the operator reviewed.
     trainer_sha256: Sha256
+    gym_chat_sha256: Sha256
     arms: RecipeArms
 
 
@@ -459,9 +461,10 @@ class Findings:
 
 @dataclass(frozen=True)
 class Trainer:
-    """``plan`` of ``scripts/train_gym_lora.py`` and the digest of that file."""
+    """Trainer plan and digests of the imported script and chat encoding module."""
 
     sha256: str
+    gym_chat_sha256: str
     plan: Callable[[g.Gym, int], Row]
 
 
@@ -798,6 +801,8 @@ def build_lock(
     check_parity(recipe, found)
     if recipe.trainer_sha256 != trainer.sha256:
         found.add("TRAINER_MISMATCH", "trainer_sha256 is not the digest of the trainer")
+    if recipe.gym_chat_sha256 != trainer.gym_chat_sha256:
+        found.add("TRAINER_MISMATCH", "gym_chat_sha256 is not the digest of the chat module")
     if extra := len(registry - trusted.all):
         found.add("REGISTRY_MISMATCH", f"{extra} supplied entries do not match a pack task")
     if missing := len(trusted.all - registry):
@@ -843,6 +848,7 @@ def build_lock(
         ),
         # Of the trainer in this checkout, not the digest that the recipe claims.
         trainer_sha256=trainer.sha256,
+        gym_chat_sha256=trainer.gym_chat_sha256,
         # What the trainer would run, not the recipe. Null when the trainer would refuse the data, so the recipe was not compared with it.
         training_plan=plan,
         required_max_steps=sum(run["steps"] for run in plan["runs"]) if plan else None,

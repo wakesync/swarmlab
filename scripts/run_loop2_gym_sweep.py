@@ -19,6 +19,8 @@ script never runs model-written code and never grades it, so every row says
 For training counts, pass ``--student-tokenizer DIR`` with the local student tokenizer
 and chat template (not just tokenizer.json). Counts include the template around the
 stored prompt, reasoning and canonical answer. Start a new directory for old raw counts.
+Pass the same directory and ``config.student_tokenizer_sha256`` from manifest.json to
+training with ``--student-tokenizer`` and ``--student-tokenizer-sha256``.
 
 Output under ``--out-dir``:
 
@@ -39,7 +41,6 @@ import difflib
 import fcntl
 import hashlib
 import http.client
-import importlib
 import json
 import math
 import os
@@ -67,7 +68,7 @@ from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_sy
 from swarmlab.harness.live_agent import wire_prompt_token_upper_bound
 from swarmlab.harness.reasoning import parse_message
 from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights
-from swarmlab.rlvr.gym_chat import ChatTemplateError, encode_chat
+from swarmlab.rlvr.gym_chat import ChatTemplateError, encode_chat, load_tokenizer
 from swarmlab.rlvr.gym_eval import STUDENT, canonical, digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -772,9 +773,8 @@ class Settings:
             lanes["held_out"] = load_tasks(self.packs, "held_out", allow_held_out=True)
         return lanes
 
-    def config(self, tasks: list[GymTask]) -> Row:
+    def config(self, tasks: list[GymTask], tokenizer_sha: str | None) -> Row:
         """Everything that must not change on resume. Caps and sample counts may grow."""
-        tokenizer = self.tokenizer
         return dict(
             teacher=self.teacher,
             route=self.route,
@@ -784,8 +784,8 @@ class Settings:
             # Stored spend was priced at these rates, so changing them would bend the cap.
             prompt_usd_per_mtok=self.rates.prompt,
             completion_usd_per_mtok=self.rates.completion,
-            student_tokenizer_sha256=_tokenizer_digest(tokenizer) if tokenizer else None,
-            **({"token_contract": "gym_chat_v1"} if tokenizer else {}),
+            student_tokenizer_sha256=tokenizer_sha,
+            **({"token_contract": "gym_chat_v1"} if tokenizer_sha else {}),
             prompts={task.problem_id: digest(task.prompt) for task in tasks},
         )
 
@@ -826,10 +826,12 @@ class Sweep:
         url: str,
         token: str,
         transport: Transport,
-        count_tokens: CountTokens | None = None,
     ) -> None:
         self.settings, self.url, self.token = settings, url, token
-        self.transport, self.count_tokens = transport, count_tokens
+        self.transport = transport
+        self.count_tokens, self.tokenizer_sha = (
+            load_token_counter(settings.tokenizer) if settings.tokenizer else (None, None)
+        )
         self.lock = threading.Condition()
         self.journal = settings.out_dir / "journal.jsonl"
         self.lanes: dict[Split, Lane] = {}
@@ -1097,7 +1099,9 @@ class Sweep:
         with ExitStack() as stack:
             for split, found in tasks.items():
                 root = self.settings.out_dir if split == "train" else self.settings.held_out_dir
-                lane = Lane(cast(Path, root), split, self.settings.config(found))
+                lane = Lane(
+                    cast(Path, root), split, self.settings.config(found, self.tokenizer_sha)
+                )
                 lane.open(stack)
                 self.lanes[split] = lane
             train = self.lanes["train"]
@@ -1174,39 +1178,8 @@ def completions_url(raw: str) -> str:
     return parts._replace(path=path + "/v1/chat/completions").geturl()
 
 
-def _tokenizer_digest(path: Path) -> str:
-    """Bind local tokenizer assets and templates, not model weight shards."""
-    files = [
-        *path.iterdir(),
-        *(path / "chat_templates").glob("*.jinja"),
-        *(path / "additional_chat_templates").glob("*.jinja"),
-    ]
-    return digest(
-        canonical(
-            {
-                str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in files
-                if p.suffix in {".json", ".jinja", ".model", ".txt", ".tiktoken"} and p.is_file()
-            }
-        )
-    )
-
-
-def load_token_counter(path: Path) -> CountTokens:
-    if not path.is_dir():
-        raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
-    try:
-        library = importlib.import_module("transformers")
-    except ImportError:
-        raise ValueError("--student-tokenizer needs the transformers package") from None
-    try:
-        tokenizer = library.AutoTokenizer.from_pretrained(path, local_files_only=True)
-    except Exception:
-        raise ValueError("--student-tokenizer could not load the local tokenizer") from None
-    template: Any = getattr(tokenizer, "chat_template", None)
-    if not template or (isinstance(template, dict) and not cast(Row, template).get("default")):
-        raise ValueError("--student-tokenizer needs a tokenizer with a chat template")
-
+def load_token_counter(path: Path) -> tuple[CountTokens, str]:
+    tokenizer, sha = load_tokenizer(path)
     lock = threading.Lock()
 
     def count(row: Row) -> int:
@@ -1217,7 +1190,12 @@ def load_token_counter(path: Path) -> CountTokens:
     # A template that fails on every row must not be found out by paying for every row.
     probe = [
         dict(role="user", content="Fix the bug."),
-        dict(role="assistant", content="Done.", reasoning_content="Check the loop bound."),
+        # Escaping these characters would corrupt code in the answer or reasoning.
+        dict(
+            role="assistant",
+            content='if i < n && tag == "ok":',
+            reasoning_content='Check "i < n" & the tag.',
+        ),
     ]
     try:
         count(dict(messages=probe))
@@ -1228,7 +1206,7 @@ def load_token_counter(path: Path) -> CountTokens:
             "jinja2 is installed, the template keeps reasoning, and the generation prompt "
             "does not close the think block"
         ) from None
-    return count
+    return count, sha
 
 
 # ---------------------------------------------------------------------------
@@ -1460,8 +1438,7 @@ def main(argv: Sequence[str] | None = None, transport: Transport = http_transpor
         token = os.environ.get(TOKEN_ENV, "").strip()
         if not token or not token.isascii() or not token.isprintable():
             raise ValueError(f"a live run needs a valid {TOKEN_ENV}")
-        counter = load_token_counter(settings.tokenizer) if settings.tokenizer else None
-        sweep = Sweep(settings, url, token, transport, count_tokens=counter)
+        sweep = Sweep(settings, url, token, transport)
         report = sweep.run()
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))

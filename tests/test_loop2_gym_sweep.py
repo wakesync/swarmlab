@@ -11,7 +11,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +21,7 @@ from swarmlab.adapters import cpu_perf_regression as cpu
 from swarmlab.adapters import oss_ticket_pack as oss
 from swarmlab.harness._secret_guard import detect_in_object
 from swarmlab.rlvr import distill as d
+from swarmlab.rlvr import gym_chat
 
 ROOT = Path(__file__).resolve().parents[1]
 TEACHER = "deepseek-v4.1-flash"
@@ -382,8 +383,8 @@ def _build_ablation(tmp_path: Path, arms: dict[str, list[Row]], events: list[Row
 def test_rows_build_an_ablation_once_a_witness_attests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def counter(_path: Path) -> Callable[[Row], int]:
-        return lambda _row: 30
+    def counter(_path: Path) -> tuple[Callable[[Row], int], str]:
+        return (lambda _row: 30), gym_chat.tokenizer_digest(_path)
 
     monkeypatch.setattr(s, "load_token_counter", counter)
     tokenizer = tmp_path / "student"
@@ -1106,7 +1107,9 @@ class Student:
         return list(text.encode()) if tokenize else text
 
 
-def _student(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tok: Student) -> Path:
+def _student(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tok: Student, *, allow_model: bool = False
+) -> Path:
     path = tmp_path / "student"
     path.mkdir()
     (path / "tokenizer.json").write_text("{}")
@@ -1115,7 +1118,8 @@ def _student(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tok: Student) -> P
     class AutoTokenizer:
         @staticmethod
         def from_pretrained(directory: str | Path, *, local_files_only: bool) -> Student:
-            assert Path(directory) == path and local_files_only is True
+            assert local_files_only is True
+            assert Path(directory) == path or (allow_model and directory == s.STUDENT)
             return tok
 
     library = ModuleType("transformers")
@@ -1218,9 +1222,9 @@ def test_tokenizer_asset_digest(tmp_path: Path, asset: str) -> None:
     file = tmp_path / asset
     file.parent.mkdir(exist_ok=True)
     file.write_text("first")
-    before = s._tokenizer_digest(tmp_path)
+    before = gym_chat.tokenizer_digest(tmp_path)
     file.write_text("second")
-    assert s._tokenizer_digest(tmp_path) != before
+    assert gym_chat.tokenizer_digest(tmp_path) != before
 
 
 def test_template_without_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1305,3 +1309,297 @@ def test_qwen_merge_whitespace_reply(tmp_path: Path, monkeypatch: pytest.MonkeyP
     (bad,) = d.read_rows(out / "rejected.jsonl")
     assert bad["token_count"] is None
     assert bad["rejection_reason"] == EMPTY_PREFIX
+
+
+def test_empty_reasoning_is_never_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``Student`` accepts empty reasoning, so only the sweep itself can refuse these rows."""
+
+    def edit(n: int, reply: Row, _headers: dict[str, str]) -> None:
+        if n == 1 or n > 16:
+            reply["choices"][0]["message"]["reasoning_content"] = " \n "
+        if n == 2:
+            reply["choices"][0]["message"]["reasoning_content"] = s.REDACTED
+        if n == 3:
+            reply["choices"][0]["message"].update(reasoning_content="", content="")
+
+    seen: list[Row] = []
+
+    def load(_path: Path) -> tuple[Callable[[Row], int], str]:
+        def count(row: Row) -> int:
+            seen.append(row)
+            return s.encode_chat(Student(), row).token_count
+
+        return count, gym_chat.tokenizer_digest(_path)
+
+    monkeypatch.setattr(s, "load_token_counter", load)
+    path = _student(tmp_path, monkeypatch, Student())
+    out, held = tmp_path / "out", tmp_path / "held"
+    args = _args(out, "--student-tokenizer", str(path), "--concurrency", "1")
+    router = Router(edit)
+    assert s.main([*args, "--include-held-out", "--held-out-out-dir", str(held)], router) == 0
+    bad = d.read_rows(out / "rejected.jsonl")
+    never = d.read_rows(held / "rejected.jsonl")
+    assert (len(_rows(out)), len(bad), len(_rows(held)), len(never)) == (13, 3, 0, 8)
+    assert {row["rejection_reason"] for row in bad + never} == {"missing or redacted reasoning"}
+    assert all(row["token_count"] is None for row in bad + never)
+    # Thirteen good rows and the two empty train replies. Never a redacted or held-out one.
+    assert len(seen) == 15 and all(row["split"] == "train" for row in seen)
+
+
+class DropsAnswer(Student):
+    def apply_chat_template(self, turns: list[Row], **options: Any) -> list[int] | str:
+        if turns[-1]["role"] == "assistant":
+            turns = [*turns[:-1], dict(turns[-1], content="")]
+        return super().apply_chat_template(turns, **options)
+
+
+@pytest.mark.parametrize(("question", "why"), [("q", ""), ("answer", "why"), ("q", "answer")])
+def test_dropped_answer(question: str, why: str) -> None:
+    messages = [
+        dict(role="user", content=question),
+        dict(role="assistant", content="answer", reasoning_content=why),
+    ]
+    with pytest.raises(ValueError, match="chat template dropped answer"):
+        s.encode_chat(DropsAnswer(), dict(messages=messages))
+
+
+def test_dropped_answer_before_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _student(tmp_path, monkeypatch, DropsAnswer())
+    assert "dropped answer" in _refused(
+        _args(tmp_path / "out", "--student-tokenizer", str(path)), capsys
+    )
+
+
+def test_counter_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = threading.Lock()
+
+    class Checked(Student):
+        def apply_chat_template(self, turns: list[Row], **options: Any) -> list[int] | str:
+            assert lock.locked()
+            return super().apply_chat_template(turns, **options)
+
+    path = _student(tmp_path, monkeypatch, Checked())
+    monkeypatch.setattr(s, "threading", SimpleNamespace(Lock=lambda: lock))
+    count, _ = s.load_token_counter(path)
+    assert (
+        count(dict(messages=[dict(role="user", content="q"), dict(role="assistant", content="a")]))
+        > 0
+    )
+    assert not lock.locked()
+
+
+def test_loader_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _student(tmp_path, monkeypatch, Student())
+    # The exact v1 algorithm. A second walk after loading could bind a different tokenizer.
+    sha = s.digest(
+        s.canonical({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in path.iterdir()})
+    )
+    out = tmp_path / "out"
+    args = _args(out, "--student-tokenizer", str(path))
+    assert s.main(args, Router()) == 0
+    assert _manifest(out)["config"]["student_tokenizer_sha256"] == sha
+    original = s.load_token_counter
+
+    def load(directory: Path) -> tuple[Callable[[Row], int], str]:
+        result = original(directory)
+        (path / "chat_template.jinja").write_text("edited after load")
+        return result
+
+    monkeypatch.setattr(s, "load_token_counter", load)
+    again = Router()
+    assert s.main(args, again) == 0 and not again.requests
+
+
+def test_tokenizer_changes_while_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _student(tmp_path, monkeypatch, Student())
+
+    def mutate(directory: Path, *, local_files_only: bool) -> Student:
+        assert local_files_only
+        (directory / "tokenizer.json").write_text("changed")
+        return Student()
+
+    monkeypatch.setattr(sys.modules["transformers"].AutoTokenizer, "from_pretrained", mutate)
+    assert "changed" in _refused(_args(tmp_path / "out", "--student-tokenizer", str(path)), capsys)
+
+
+def test_tokenizer_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from test_gym_eval import MODELS, _build_custom_manifest, export, g, predictions
+
+    tok = Student()
+    path = _student(tmp_path, monkeypatch, tok, allow_model=True)
+    out = tmp_path / "sweep"
+    directory = ["--student-tokenizer", str(path)]
+    assert s.main(_args(out, *directory), Router()) == 0
+    sha = _manifest(out)["config"]["student_tokenizer_sha256"]
+    digest = "--student-tokenizer-sha256"
+    manifest = _build_custom_manifest(tmp_path / "built", MODELS, per_family=1)
+    base = tmp_path / "base"
+    export(base, [r for r in predictions(g.preflight(manifest)) if r["arm"] == "A"])
+    trainer = _load_script("train_gym_lora")
+    dest = tmp_path / "training"
+    argv = [
+        "train_gym_lora.py",
+        "--manifest",
+        str(manifest),
+        "--base-predictions",
+        str(base),
+        "--max-steps",
+        "8640",
+        "--max-budget-usd",
+        "25",
+        "--usd-per-hour",
+        "2",
+        "--out",
+        str(dest),
+    ]
+
+    def noop(*_args: object) -> None:
+        pass
+
+    monkeypatch.setattr(
+        trainer,
+        "signal",
+        SimpleNamespace(SIGALRM=1, SIG_DFL=0, ITIMER_REAL=0, signal=noop, setitimer=noop),
+    )
+    trained: list[Any] = []
+
+    def train(_gym: object, _config: Row, _out: Path, tokenizer: object) -> None:
+        trained.append(tokenizer)
+
+    def encode(tokenizer: object, _row: Row) -> object:
+        return tokenizer
+
+    monkeypatch.setattr(trainer, "train", train)
+    # The counts in this manifest are invented. Equal tokenizers encode alike.
+    monkeypatch.setattr(trainer, "encode", encode)
+    capsys.readouterr()
+
+    def run(*extra: str, error: str = "") -> None:
+        monkeypatch.setattr(sys, "argv", [*argv, *extra])
+        if error:
+            with pytest.raises(SystemExit) as exc:
+                trainer.main()
+            assert exc.value.code == 2 and error in capsys.readouterr().err
+            assert not dest.exists() and not trained
+        else:
+            trainer.main()
+            assert json.loads(capsys.readouterr().out)["student_tokenizer_sha256"] == sha
+
+    with monkeypatch.context() as offline:
+        offline.setitem(sys.modules, "transformers", None)
+        run("--dry-run-plan", *directory, digest, sha)
+        run("--dry-run-plan", *directory)
+        run(digest, sha, error="requires --student-tokenizer")
+        for invalid in ("F" * 64, "a" * 63, "z" * 64):
+            run(*directory, digest, invalid, error="64 lowercase hex")
+        run(*directory, digest, "0" * 64, error="digest mismatch")
+        (path / "chat_template.jinja").write_text("new")
+        run("--dry-run-plan", *directory, digest, sha, error="digest mismatch")
+        (path / "chat_template.jinja").write_text(tok.chat_template)
+    with monkeypatch.context() as loading:
+
+        def mutate(directory: Path, *, local_files_only: bool) -> Student:
+            assert local_files_only
+            (directory / "chat_template.jinja").write_text("new")
+            return tok
+
+        loading.setattr(sys.modules["transformers"].AutoTokenizer, "from_pretrained", mutate)
+        run(*directory, digest, sha, error="changed")
+        (path / "chat_template.jinja").write_text(tok.chat_template)
+    with monkeypatch.context() as foreign:
+
+        def by_name(source: str | Path, *, local_files_only: bool) -> Student:
+            assert local_files_only
+            return Student() if str(source) == s.STUDENT else tok
+
+        foreign.setattr(sys.modules["transformers"].AutoTokenizer, "from_pretrained", by_name)
+        run(*directory, digest, sha, error="unlike the student model")
+    run(*directory, digest, sha)
+    assert trained == [tok]
+    assert json.loads((dest / "plan.json").read_text())["student_tokenizer_sha256"] == sha
+
+
+def test_train_encodes_with_the_given_tokenizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trainer = _load_script("train_gym_lora")
+    for name in ("torch", "peft", "transformers"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    used: list[object] = []
+
+    def encode(tokenizer: object, _row: Row) -> None:
+        used.append(tokenizer)
+
+    monkeypatch.setattr(trainer, "encode", encode)
+    tok = Student()
+    arms: dict[str, list[Row]] = {arm: [{}] for arm in "BCD"}
+    config: Row = {"runs": []}
+    trainer.train(SimpleNamespace(arms=arms), config, tmp_path, tok)
+    assert used == [tok] * 3
+
+
+@pytest.mark.parametrize("field", ["content", "reasoning_content"])
+def test_escaping_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], field: str
+) -> None:
+    from html import escape
+
+    class Escaping(Student):
+        def apply_chat_template(self, turns: list[Row], **options: Any) -> list[int] | str:
+            if turns[-1]["role"] == "assistant":
+                turns = [*turns[:-1], {**turns[-1], field: escape(turns[-1][field])}]
+            return super().apply_chat_template(turns, **options)
+
+    path = _student(tmp_path, monkeypatch, Escaping())
+    args = _args(tmp_path / "out", "--student-tokenizer", str(path))
+    assert "chat template dropped" in _refused(args, capsys)
+
+
+def test_trainer_missing_jinja(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import Mock
+
+    from test_gym_eval import MODELS, _build_custom_manifest, export, g, predictions
+
+    class MissingJinja(Student):
+        def apply_chat_template(self, turns: list[Row], **options: Any) -> list[int] | str:
+            raise ImportError("jinja2 is not installed")
+
+    _student(tmp_path, monkeypatch, MissingJinja(), allow_model=True)
+    trainer = _load_script("train_gym_lora")
+    manifest = _build_custom_manifest(tmp_path / "built", MODELS, per_family=1)
+    base = tmp_path / "base"
+    export(base, [r for r in predictions(g.preflight(manifest)) if r["arm"] == "A"])
+    for name in ("torch", "peft"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setattr(trainer, "signal", Mock())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_gym_lora.py",
+            "--manifest",
+            str(manifest),
+            "--base-predictions",
+            str(base),
+            "--max-steps",
+            "8640",
+            "--max-budget-usd",
+            "25",
+            "--usd-per-hour",
+            "2",
+            "--out",
+            str(tmp_path / "training"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        trainer.main()
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "jinja2" in err and "Traceback" not in err

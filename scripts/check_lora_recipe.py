@@ -8,6 +8,9 @@
     python3 -B scripts/check_lora_recipe.py --recipe recipe.json --ablation-dir ablation \\
         --export-dir export --held-out-registry registry.json --out lora_experiment_lock.json
 
+The recipe needs trainer_sha256 for scripts/train_gym_lora.py and gym_chat_sha256 for
+src/swarmlab/rlvr/gym_chat.py. These bind code, not the tokenizer directory. Pass the
+sweep manifest's config.student_tokenizer_sha256 to the trainer to pin the tokenizer.
 The recipe is compared with the plan that scripts/train_gym_lora.py computes for this
 ablation, and the registry with the pack files in this checkout, which must be trusted. The
 registry must name all four packs, also when the ablation uses fewer. The
@@ -36,7 +39,7 @@ from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-# Importing the trainer loads no GPU library: only its train() does.
+# Importing the trainer loads no GPU library: only a live run does.
 import run_loop2_gym_sweep as sweep
 import train_gym_lora
 from swarmlab.contracts.harness_policy import read_regular_file
@@ -70,12 +73,18 @@ def pack_tasks() -> list[lrl.Task]:
 
 
 def trainer() -> lrl.Trainer:
+    def source_digest(filename: str) -> str:
+        source = read_regular_file(Path(filename).resolve(), max_bytes=MAX_SOURCE_BYTES)
+        return hashlib.sha256(source).hexdigest()
+
     try:
-        path = Path(train_gym_lora.__file__).resolve()
-        source = read_regular_file(path, max_bytes=MAX_SOURCE_BYTES)
+        return lrl.Trainer(
+            sha256=source_digest(train_gym_lora.__file__),
+            gym_chat_sha256=source_digest(train_gym_lora.gym_chat.__file__),
+            plan=train_gym_lora.plan,
+        )
     except (ValueError, OSError):
         raise lrl.Refused("trainer source could not be read") from None
-    return lrl.Trainer(hashlib.sha256(source).hexdigest(), train_gym_lora.plan)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

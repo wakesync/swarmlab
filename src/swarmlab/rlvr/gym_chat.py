@@ -1,8 +1,55 @@
 """Student chat-template contract shared by the Gym sweep and LoRA trainer."""
 
-from typing import Any, NamedTuple
+import hashlib
+import importlib
+from pathlib import Path
+from typing import Any, NamedTuple, cast
+
+from swarmlab.rlvr.gym_eval import canonical, digest
 
 Row = dict[str, Any]
+
+
+def tokenizer_digest(path: Path, expected: str | None = None) -> str:
+    """Bind local tokenizer assets and templates, not model weight shards."""
+    if not path.is_dir():
+        raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
+    files = [
+        *path.iterdir(),
+        *(path / "chat_templates").glob("*.jinja"),
+        *(path / "additional_chat_templates").glob("*.jinja"),
+    ]
+    sha = digest(
+        canonical(
+            {
+                str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in files
+                if p.suffix in {".json", ".jinja", ".model", ".txt", ".tiktoken"} and p.is_file()
+            }
+        )
+    )
+    if expected is not None and sha != expected:
+        raise ValueError("student tokenizer digest mismatch")
+    return sha
+
+
+def load_tokenizer(path: Path, expected: str | None = None) -> tuple[Any, str]:
+    """Check the pin before importing transformers and verify the assets stayed stable."""
+    before = tokenizer_digest(path, expected)
+    try:
+        library = importlib.import_module("transformers")
+    except ImportError:
+        raise ValueError("--student-tokenizer needs the transformers package") from None
+    try:
+        tokenizer = library.AutoTokenizer.from_pretrained(path, local_files_only=True)
+    except Exception:
+        raise ValueError("--student-tokenizer could not load the local tokenizer") from None
+    if tokenizer_digest(path) != before:
+        raise ValueError("student tokenizer changed while loading")
+    template: Any = getattr(tokenizer, "chat_template", None)
+    if not template or (isinstance(template, dict) and not cast(Row, template).get("default")):
+        raise ValueError("--student-tokenizer needs a tokenizer with a chat template")
+    return tokenizer, before
 
 
 def turns(row: Row) -> tuple[list[Row], Row]:
@@ -49,11 +96,12 @@ def encode_chat(tok: Any, row: Row) -> ChatEncoding:
         raise ChatTemplateError(f"chat template prefix mismatch{cause}")
     if len(ids) <= len(prefix):
         raise ChatTemplateError("chat template adds no completion tokens")
-    if reasoning := final["reasoning_content"].strip():
-        rendered: str = tok.apply_chat_template(messages, tokenize=False)
-        # The same text may already occur in the prompt or the canonical answer.
-        without = [*prompt, dict(final, reasoning_content="")]
-        baseline: str = tok.apply_chat_template(without, tokenize=False)
-        if rendered.count(reasoning) <= baseline.count(reasoning):
-            raise ChatTemplateError("chat template dropped reasoning")
+    rendered: str = tok.apply_chat_template(messages, tokenize=False)
+    # Compare against omission: either field can also occur in the prompt or the other field.
+    for key, name in (("reasoning_content", "reasoning"), ("content", "answer")):
+        if text := final[key].strip():
+            without = [*prompt, {**final, key: ""}]
+            baseline: str = tok.apply_chat_template(without, tokenize=False)
+            if rendered.count(text) <= baseline.count(text):
+                raise ChatTemplateError(f"chat template dropped {name}")
     return ChatEncoding(ids, len(prefix))

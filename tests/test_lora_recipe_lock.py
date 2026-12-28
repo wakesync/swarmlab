@@ -141,6 +141,7 @@ def recipe_for(gym: g.Gym) -> Row:
     return dict(
         kind="swarmlab.loop2_lora_recipe.v1",
         trainer_sha256=sha256_text((ROOT / "scripts/train_gym_lora.py").read_text()),
+        gym_chat_sha256=sha256_text((ROOT / "src/swarmlab/rlvr/gym_chat.py").read_text()),
         arms=dict(A_base=base, **{n: json.loads(json.dumps(trained)) for n in names}),
     )
 
@@ -252,6 +253,7 @@ def audit(case: Path, lock: Row) -> None:
             pack_held_out_tasks=held,
         ),
         trainer_sha256=sha256_text((ROOT / "scripts/train_gym_lora.py").read_text()),
+        gym_chat_sha256=sha256_text((ROOT / "src/swarmlab/rlvr/gym_chat.py").read_text()),
         base_model_sha256=models.pop() if len(models) == 1 else None,
         ablation_manifest_file_sha256=sha("ablation/manifest.json"),
         export_manifest_file_sha256=sha("export/export_manifest.json"),
@@ -1346,3 +1348,24 @@ def test_real_command(case: Path) -> None:
     assert run().returncode == 2
     edit_row(case, D, lambda r: r.update(never_train=True))
     assert run(*args(case, "other.json")).returncode == 1
+
+
+def test_gym_chat_digest(case: Path) -> None:
+    edit_json(case / "recipe.json", lambda r: r.update(gym_chat_sha256="e" * 64))
+    assert codes(case) == {"TRAINER_MISMATCH"}
+
+
+def test_missing_gym_chat(case: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    edit_json(case / "recipe.json", lambda r: r.pop("gym_chat_sha256"))
+    assert cli.main(args(case)) == 2
+    assert "gym_chat_sha256" in capsys.readouterr().err
+    assert not (case / "lock.json").exists()
+
+
+def test_digest_of_imported_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.rlvr import gym_chat
+
+    source = tmp_path / "different.py"
+    source.write_text("# different checkout\n")
+    monkeypatch.setattr(gym_chat, "__file__", str(source))
+    assert cli.trainer().gym_chat_sha256 == sha256_text(source.read_text())
