@@ -19,7 +19,13 @@ from typing import cast
 from pydantic import ValidationError
 
 from swarmlab.adapters.osint import egress_proxy as proxy
-from swarmlab.cluster.research_swarm import JobError, run_research_ticket, ticket_policy
+from swarmlab.cluster.research_swarm import (
+    JobError,
+    private_directory,
+    run_research_ticket,
+    ticket_policy,
+    write_private,
+)
 from swarmlab.contracts import ModelInfo, canonical_json, canonical_sha256
 from swarmlab.contracts.research_ticket import ResearchTicket
 from swarmlab.contracts.work_ticket import (
@@ -179,9 +185,9 @@ def _work(
     # The child CLI permits option abbreviations. Never let forwarded flags replace the store.
     if any(o.startswith("--") and "--run-dir".startswith(o.split("=")[0]) for o in options):
         raise JobError("reserved_run_dir")
-    root.mkdir(parents=True, exist_ok=False)
+    private_directory(root, parents=True)
     snapshot = root / "tickets.json"
-    snapshot.write_text('{"tickets":[' + ",".join(ticket_json(t) for t in work) + "]}")
+    write_private(snapshot, '{"tickets":[' + ",".join(ticket_json(t) for t in work) + "]}")
     base = [sys.executable, "-B", "-m", "swarmlab.cli", "tickets"]
     store = ["--run-dir", str(root / "store")]
     admit = [str(snapshot), "--open-pr-files", args.open_pr_files]
@@ -301,7 +307,7 @@ def main(argv: list[str]) -> int:
     envelope = canonical_json(
         {"kind": kind, "receipt": payload, "content_sha256": canonical_sha256(payload)}
     )
-    (args.output / "job.json").write_text(envelope)
+    write_private(args.output / "job.json", envelope)
     print(envelope)
     return code
 

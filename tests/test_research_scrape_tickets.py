@@ -4,10 +4,12 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -196,6 +198,8 @@ class Fake:
                 assert data["pages"][0]["text"] == PAGE
             reply = self.analyze(data["pages"][-1 if self.scenario == "links" else 0]["receipt_id"])
         raw = json.dumps(reply)
+        if self.scenario == "surrogate":
+            raw = "not json \ud800 tail"
         if self.scenario == "fence":
             raw = "```json\n" + raw + "\n```"
         if self.scenario == "prose":
@@ -454,6 +458,22 @@ def test_head_is_pinned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert receipt.head_chain_sha256 != log.head_chain_sha256
 
 
+@pytest.fixture
+def group_umask() -> Generator[None]:
+    old = os.umask(0o002)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+def _assert_private(root: Path) -> None:
+    for path in (root, *root.rglob("*")):
+        if path.name != "board.sqlite":
+            assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600), path
+
+
+@pytest.mark.usefixtures("group_umask")
 def test_work_dispatch_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
 
@@ -513,6 +533,7 @@ def test_work_dispatch_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     envelope = json.loads((output / "job.json").read_bytes())
     assert envelope["receipt"]["states"] == {"T03": "held"}
     assert envelope["content_sha256"] == canonical_sha256(envelope["receipt"])
+    _assert_private(output)
 
 
 SECRET = "synthetic-credential-value"
@@ -1399,6 +1420,24 @@ def _table_row(*cells: str) -> str:
 @pytest.mark.parametrize(
     ("page", "name", "value", "allowed"),
     [
+        (_table_row("Net sales growth", "(5.5", "%)"), "Net sales", "5.5", False),
+        (_table_row("Net sales growth", "(12.4", "%", ")"), "Net sales", "12.4", False),
+        (_table_row("Net loss per kite", "(5.50", "EUR)"), "Net loss", "5.50", False),
+        (_table_row("Net loss per kite", "(1,234", "USD)"), "Net loss", "1,234", False),
+        (_table_row("Net sales growth", "(5.5", "%)"), "Net sales", "(5.5", True),
+        (_table_row("Net sales growth", "5.5", "%"), "Net sales", "5.5", True),
+        (_table_row("Net loss per share", "$", "(5.50", ")"), "Net loss", "5.50", False),
+        (_table_row("Net loss", "$(4,250", ")"), "Net loss", "4,250", False),
+        (_table_row("Net loss", "($5.50", ")"), "Net loss", "$5.50", False),
+        (_table_row("Net loss", "$", "(42", ")"), "Net loss", "42", False),
+        (_table_row("Net change", "-RM&nbsp;5.50"), "Net change", "RM 5.50", False),
+        (_table_row("Net change", "-Rp&nbsp;42.000"), "Net change", "Rp 42.000", False),
+        (_table_row("Net change", "(Ksh&nbsp;5.50)"), "Net change", "Ksh 5.50", False),
+        ("<p>Blue kite (SKU 12345) in stock</p>", "Blue kite", "SKU 12345", True),
+        ("<p>Blue kite (ABC123) in stock</p>", "Blue kite", "ABC123", True),
+        ("<p>Leeds plant (ISO 9001) since May</p>", "Leeds plant", "ISO 9001", True),
+        ("<p>Kite fair (28.12.2026) in Leeds</p>", "Kite fair", "28.12.2026", True),
+        ("<p>Kite tool (3.12.4) released</p>", "Kite tool", "3.12.4", True),
         (_table_row("Net change (EUR)", "- 5.50"), "Net change", "5.50", False),
         (_table_row("Net change (EUR)", "&minus; 5.50"), "Net change", "5.50", False),
         (_table_row("Kite sales", "12%", "- 5%"), "Kite sales", "5%", False),
@@ -1491,3 +1530,309 @@ def test_minus_after_punctuation(punctuation: str) -> None:
 def test_space_between_elements(left: str, right: str) -> None:
     page = f"<span>{left}</span><span>{right}</span>"
     assert _view(page, "text/html").text == f"{left} {right}"
+
+
+@pytest.mark.usefixtures("group_umask")
+@pytest.mark.parametrize("scrape", [False, True])
+def test_private_job(tmp_path: Path, scrape: bool) -> None:
+    fake = Fake(tmp_path / "new-parent")
+    fake.links = ["/relative"]
+    receipt = fake.run(ticket(scrape))
+    assert receipt.passed and receipt.skipped_links
+    assert build_corpus_manifest(fake.root, receipt.head_chain_sha256)["findings"] == [
+        "missing_metadata"
+    ]
+    _assert_private(fake.root.parent)
+
+
+@pytest.mark.usefixtures("group_umask")
+def test_invalid_surrogate(tmp_path: Path) -> None:
+    fake = Fake(tmp_path, "surrogate")
+    result = fake.run(ticket())
+    assert result.error == "JSONDecodeError"
+    assert (fake.root / "invalid_reply.txt").read_text() == r"not json \ud800 tail"
+    _assert_private(fake.root)
+
+
+@pytest.mark.parametrize(
+    ("amount", "rejected"),
+    [
+        ("-US$5.50", ("US$5.50", "$5.50", "5.50")),
+        ("\u2212US$5.50", ("US$5.50", "5.50")),
+        ("-€ 5,50", ("€ 5,50", "5,50")),
+        ("-R$\u00a05,50", ("R$ 5,50", "5,50")),
+        ("-$ 42.00", ("$ 42.00", "42.00")),
+        ("-EUR 5.50", ("EUR 5.50", "5.50")),
+        ("-Rs. 5.50", ("Rs. 5.50", "5.50")),
+        ("- US$5.50", ("US$5.50", "5.50")),
+        ("- EUR 5.50", ("EUR 5.50", "5.50")),
+        ("-$5.50", ("$5.50", "5.50")),
+        ("($5.50)", ("$5.50", "5.50")),
+        ("(5.50)", ("5.50",)),
+        ("(1,234)", ("1,234",)),
+        ("(EUR 5.50)", ("EUR 5.50", "5.50")),
+        ("(€ 5,50)", ("€ 5,50", "5,50")),
+        ("$(5.50)", ("5.50",)),
+        ("$(42)", ("42",)),
+        ("$- 42.00", ("42.00",)),
+        ("(1 234)", ("1 234",)),
+        ("($1\u202f234.50)", ("$1 234.50", "1 234.50")),
+        ("(1\u00a0234,50 EUR)", ("1 234,50", "1 234,50 EUR")),
+        ("1'234", ("1'", "'234")),
+        ("1\u2019234", ("1\u2019", "\u2019234")),
+        ("(5.50 EUR)", ("5.50",)),
+        ("( 5.50 )", ("5.50",)),
+        ("12.50", (".50", "12.", "50", "12")),
+        ("-.50", (".50", "50")),
+        ("$-.50", (".50",)),
+        ("$42.50", ("$42.", "42.", ".50")),
+        ("12,50", (",50", "12,")),
+        ("1,234", ("1,", ",234")),
+        ("10:30", (":30", "10:")),
+        ("1/2", ("/2", "1/")),
+        ("-$.50", (".50", "$.50")),
+    ],
+)
+def test_money_fragments(amount: str, rejected: tuple[str, ...]) -> None:
+    page = "Net change\t" + amount
+    for value in rejected:
+        assert not supports(page, 0, len(page), value), value
+
+
+@pytest.mark.parametrize(
+    ("page", "value"),
+    [
+        ("Net change\t" + v, v)
+        for v in (
+            "-US$5.50",
+            "-€ 5,50",
+            "-EUR 5.50",
+            "-Rs. 5.50",
+            "($5.50)",
+            "(5.50)",
+            "US$5.50",
+            "EUR 5.50",
+            ".50",
+            "$.50",
+            "5.50",
+            "1,234",
+            "10:30",
+        )
+    ]
+    + [
+        ("Net change\tEUR 5.50", "5.50"),
+        ("Net change\t€ 5,50", "5,50"),
+        ("Blue kites (42) items", "42"),
+        ("Rating of kites 4.5 (120)", "120"),
+        ("Blue kite costs $42.", "$42"),
+        ("Blue kites, 42, in stock", "42"),
+        ("Red kite - US$41.50", "US$41.50"),
+        ("Red kite - EUR 41.50", "EUR 41.50"),
+        ("Red kite (large) $41.50", "$41.50"),
+        ("Red kite (was $41.50, now less)", "$41.50"),
+        ("Red kite (from 41.50 EUR)", "41.50"),
+        ("Change (42%) today", "42"),
+        ("Change (42%) today", "42%"),
+    ],
+)
+def test_money_whole(page: str, value: str) -> None:
+    assert supports(page, 0, len(page), value)
+
+
+@pytest.mark.parametrize(
+    "currency", ["$", "฿", "£", "€", "₹", "¥", "US$", "R$\u00a0", "CHF ", "kr "]
+)
+def test_money_grid(currency: str) -> None:
+    for layout in (
+        _table_row("Net change", "{}"),
+        _table_row("{}", "Net change"),
+        "<div>Net change</div><div>{}</div>",
+        "<p>Net change: {} today</p>",
+    ):
+        for number in ("42", "5.50", "5,50", "1,234", ".50"):
+            full = currency + number
+            for sign in ("", "-", "- ", "\u2212 ", "\u2013 ", "("):
+                shown = sign + full + (")" if sign == "(" else "")
+                view = _view(layout.format(shown), "text/html")
+                ((a, b),) = view.locate(view.text.strip())
+                assert supports(view.text, a, b, shown), view.text
+                if sign:
+                    assert not supports(view.text, a, b, full), view.text
+                    assert not supports(view.text, a, b, number), view.text
+
+
+def test_joint_quotes(tmp_path: Path) -> None:
+    class Multi(Fake):
+        def analyze(self, receipt_id: str) -> dict[str, object]:
+            return {
+                "records": [
+                    {
+                        "fields": {"blue": "42", "red": "12"},
+                        "citations": [
+                            {"receipt_id": receipt_id, "quote": q}
+                            for q in (QUOTE, "Red kites cost 12 dollars.")
+                        ],
+                    }
+                ]
+            }
+
+    result = Multi(tmp_path).run(ticket(True, required_fields=("blue", "red")))
+    assert result.passed and result.quote_attested == 2
+
+
+@pytest.mark.parametrize(
+    ("count", "width", "missing", "expected"),
+    [
+        (6, 4, 1, "unsupported_value"),
+        (8, 4, 1, "unsupported_value"),
+        (9, 4, 1, "unsupported_value"),
+        (6, 4, 0, "unsupported_value"),
+        (8, 4, 0, "unsupported_value"),
+        (10, 2, 0, "unsupported_value"),
+        (10, 1, 0, None),
+        (3, 5, 0, None),
+        (10, 0, 0, "too_many_combinations"),
+    ],
+)
+def test_quote_search(
+    tmp_path: Path, count: int, width: int, missing: int, expected: str | None
+) -> None:
+    from swarmlab.cluster import research_swarm as rs
+
+    job = rs._Job(ticket(), tmp_path, Fake(tmp_path), None)
+    values = [f"v{i}" for i in range(20 if not width else 3 if count == 3 else count * width)]
+    quotes = tuple(rs._Quote(receipt_id="r", quote=f"quote {i}") for i in range(count))
+    span = rs._Span(
+        receipt_id="r", quote="example text", raw_start=0, raw_end=12, raw_sha256="0" * 64
+    )
+    options = [
+        {frozenset([values[(i * width + k) % (len(values) - missing)]]): span for k in range(width)}
+        if width
+        else {frozenset(pair): span for pair in combinations(values, 2)}
+        for i in range(count)
+    ]
+    oracle = rs.EvidenceGraphOracle(run_id=job.log.run_id, receipt_log=job.log)
+    with patch.object(job, "alternatives", side_effect=options):
+        if expected:
+            with pytest.raises(rs.JobError, match=expected):
+                job.attest(oracle, "claim", quotes, frozenset(values))
+            assert job.citation == "QUOTE_ATTESTED_ONLY" and job.schema == "failed"
+        else:
+            assert len(job.attest(oracle, "claim", quotes, frozenset(values))) == count
+
+
+def test_money_near_cut() -> None:
+    # The closing parenthesis after the prompt cut still determines the sign.
+    visible = "(5.50"
+    view = _view(" " * (16000 - len(visible)) + visible + "   EUR)", "text/plain")
+    assert not supports(view.text, 15995, 16000, "5.50")
+
+
+@pytest.mark.parametrize(
+    "currency", ["RM ", "Rp ", "Ksh ", "Fr. ", "CDN$", "S/ ", "EUR ", "XCG ", "$"]
+)
+def test_local_amounts(currency: str) -> None:
+    for number in ("5.50", "42.000", "1 234,50", "12,34,567.00"):
+        amount = currency + number
+        positive = "Net gain per kite\t" + amount
+        assert supports(positive, 0, len(positive), amount)
+        for layout in (
+            "-{c}{n}",
+            "- {c}{n}",
+            "({c}{n})",
+            "({c}{n}\t)",
+            "({c}{n}\n)",
+            "{c}\t({n}\t)",
+            "{c}({n}\t)",
+            "({n} {c})",
+        ):
+            shown = layout.format(c=currency, n=number)
+            page = "Net loss per kite\t" + shown
+            for value in (number, amount):
+                if value in shown:
+                    assert not supports(page, 0, len(page), value), (page, value)
+
+
+def test_bracket_contents() -> None:
+    for value in (
+        "SKU 12345",
+        "ABC123",
+        "ISO 9001",
+        "28.12.2026",
+        "3.12.4",
+        "RFC 4941",
+        "USB 3",
+        "2026",
+        "12:30",
+        "2026-12-28",
+        "v1.2",
+        "v1.2.3",
+        "10/12",
+        "Fig. 3",
+        "page 42",
+        "A4",
+        "H2O",
+        "EN 71",
+        "DIN 476",
+        "5 kg",
+        "3 m",
+        "42 reviews",
+        "4.5 stars",
+        "1,234 reviews",
+        "PMID 12345678",
+        "192.168.0.1",
+        "ISBN 9780306406157",
+        "+44 20 7946 0958",
+        "Q4 2026",
+        "ALL 42",
+        "TOP 10",
+        "M8",
+        "42",
+        "42%",
+        "from 41.50 EUR",
+    ):
+        page = f"Blue kite item ({value}) in Leeds"
+        assert supports(page, 0, len(page), value), value
+    for page in ("mini-USB 3", "mini-CAD 3"):
+        assert supports(page, 0, len(page), "3")
+    assert not supports("(42 EUR)", 0, 8, "42")
+
+
+def test_parent_creation_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster.research_swarm import private_directory
+
+    parent = tmp_path / "new"
+    leaf = parent / "job"
+    exists = Path.exists
+
+    def raced(path: Path) -> bool:
+        if path == parent and not exists(path):
+            private_directory(parent)
+            return False
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", raced)
+    private_directory(leaf, parents=True)
+    _assert_private(parent)
+    with pytest.raises(FileExistsError):
+        private_directory(leaf, parents=True)
+
+
+def test_private_file_refuses_symlink(tmp_path: Path) -> None:
+    from swarmlab.cluster.research_swarm import write_private
+
+    original = tmp_path / "original"
+    original.write_text("not a job file")
+    link = tmp_path / "job.json"
+    link.symlink_to(original)
+    with pytest.raises(OSError):
+        write_private(link, "replacement")
+    assert original.read_text() == "not a job file"
+
+
+@pytest.mark.parametrize("before_unit", ["", " ", "\t", "\n"])
+@pytest.mark.parametrize("before_close", ["", " ", "\t", "\n"])
+def test_split_accounting_unit(before_unit: str, before_close: str) -> None:
+    for number, unit in (("5.5", "%"), ("1,234", "USD"), ("5.50", "€"), ("42", "RM")):
+        page = f"Net sales growth\t({number}{before_unit}{unit}{before_close})"
+        assert not supports(page, 0, len(page), number), page

@@ -4,12 +4,14 @@ import csv
 import hashlib
 import html
 import json
+import os
 import re
+import sys
 import unicodedata
 import uuid
 from array import array
 from collections.abc import Generator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
@@ -40,6 +42,7 @@ from swarmlab.harness.live_agent import BudgetExceededError, BudgetMeter, ChatCl
 
 _LIMIT = 16_000
 _PAGE_BYTES = 1_048_576
+_RIGHT_CONTEXT = 16
 
 
 class ResearchChat(ChatClient, Protocol):
@@ -163,28 +166,83 @@ def supports(page: str, start: int, end: int, value: str, is_csv: bool = False) 
     )
 
 
+_SIGN, _GROUP = r"[-+\u2010-\u2015\u2212]", r"[ \u00a0\u2009\u202f]"
+# Every Unicode currency symbol (category Sc).
+_SYMBOL = f"[{''.join(c for c in map(chr, range(sys.maxunicode + 1)) if unicodedata.category(c) == 'Sc')}]"
+# ISO 4217 codes in use. Any three capitals would also match SKU, ISO or USB. TOP and ALL are words.
+_CODES = (
+    "AED AFN AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD "
+    "CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP "
+    "GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD "
+    "KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN "
+    "NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP "
+    "SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV "
+    "WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG"
+)
+_LETTERS = rf"{'|'.join(_CODES.split())}|[A-Z]{{0,3}}{_SYMBOL}|R|RM|Rp|S/\.?|KSh|Ksh|Fr\.?|[Kk]r\.?|Rs\.?|K\u010d|z\u0142"
+_CURRENCY = rf"(?:(?<![^\W\d_])(?:{_LETTERS})|{_SYMBOL})"
+
+
+def _negative(before: str, after: str) -> bool:
+    """Does a sign or an accounting bracket in before belong to the number that starts after?"""
+    currency = re.search(rf"{_CURRENCY}{_GROUP}*\Z", before)
+    prefix = before[: currency.start()] if currency else before
+    direct = re.search(rf"{_SIGN}\Z", prefix)
+    # A hyphen inside a word (mini-USB 3) is not the sign of a currency code.
+    if direct and not (currency and currency[0][0].isalpha() and re.search(r"\w.\Z", prefix)):
+        return True
+    if re.search(
+        rf"(?:\A|[(\[{{:;,=<>|/*]{_GROUP}*|[\t\n]{_GROUP}*|{_SYMBOL}){_SIGN}{_GROUP}+\Z"
+        rf"|\u2212{_GROUP}+\Z",  # U+2212 is never a separator.
+        prefix,
+    ):
+        return True
+    # One amount, not a date or a version. The closing bracket may stand in the next cell.
+    closed = re.match(
+        rf"((?:\d{{1,3}}(?:(?:[.,'\u2019]|{_GROUP})\d{{2,3}})*(?:[.,'\u2019]|{_GROUP})\d{{3}}|\d+)?"
+        rf"(?:[.,]\d+)?)\s*(%|{_CURRENCY})?\s*\)",
+        after,
+    )
+    return bool(
+        closed
+        and re.search(rf"\({_GROUP}*\Z", prefix)
+        and (
+            currency
+            or closed[2] not in (None, "%")
+            or not closed[1].isdigit()
+            or re.search(rf"{_SYMBOL}(?:{_GROUP}|\t)*\({_GROUP}*\Z", prefix)
+        )
+    )
+
+
 def whole(page: str, start: int, end: int) -> bool:
     """Does page[start:end] begin and end at token edges, judged with the text around it?"""
-    sign, group = r"[-+\u2010-\u2015\u2212]", r"[ \u00a0\u2009\u202f]"
-    value, left, right = page[start:end], page[max(0, start - 64) : start], page[end : end + 5]
-    number = value[1:] if unicodedata.category(value[0]) == "Sc" else value
+    value, left, right = (
+        page[start:end],
+        page[max(0, start - 64) : start],
+        page[end : end + _RIGHT_CONTEXT],
+    )
     if re.match(r"\w", value) and re.search(r"\w\Z|\w[-.^\u2011\u2212'\u2019@+]\Z", left):
         return False
     if re.search(r"\w\Z", value) and re.match(r"\w|[-.^\u2011\u2212'\u2019@+]\w", right):
         return False
-    if re.match(rf"{sign}\W?\d", value) and re.search(r"\w\Z|\d[%.$\u20ac\u00a3]\Z", left):
+    if re.match(rf"{_SIGN}\W?\d", value) and re.search(r"\w\Z|\d[%.$\u20ac\u00a3]\Z", left):
         return False
-    prefix = left[:-1] if left and unicodedata.category(left[-1]) == "Sc" else left
-    if number[:1].isdigit() and (
-        re.search(rf"{sign}\Z", prefix)
-        or re.search(rf"(?:\A|[(\[{{:;,=<>|/*]{group}*|[\t\n]{group}*){sign}{group}+\Z", prefix)
-        # U+2212 is never a separator.
-        or re.search(rf"\u2212{group}+\Z", prefix)
+    # Punctuation at an edge must not cut a number in two.
+    if re.match(r"[.,:/'\u2019]\d", value) and re.search(rf"(?:\d|{_SIGN}|{_SYMBOL})\Z", left):
+        return False
+    if re.search(r"\d[.,:/'\u2019]\Z", value) and re.match(r"\d", right):
+        return False
+    currency = re.match(rf"{_CURRENCY}{_GROUP}*(?=\.?\d)", value)
+    cut = currency.end() if currency else 0
+    number = value[cut:]
+    if re.match(r"\.?\d", number) and (
+        _negative(left + value[:cut], number + right)
         or re.search(r"\.\Z|\d[,:/]\Z", left)
-        or (re.match(r"\d{3}(?!\d)", number) and re.search(rf"\d{group}\Z", left))
+        or (re.match(r"\d{3}(?!\d)", number) and re.search(rf"\d{_GROUP}\Z", left))
     ):
         return False
-    return not (value[-1].isdigit() and re.match(rf"[,:/]\d|{group}\d{{3}}(?!\d)", right))
+    return not (value[-1].isdigit() and re.match(rf"[,:/]\d|{_GROUP}\d{{3}}(?!\d)", right))
 
 
 class _View(NamedTuple):
@@ -255,7 +313,7 @@ class _HTMLView(HTMLParser):
 
     def put(self, char: str, start: int, end: int) -> None:
         # Keep enough context past the cut for the right edge of a value.
-        if len(self.chars) >= _LIMIT + 5:
+        if len(self.chars) >= _LIMIT + _RIGHT_CONTEXT:
             return
         if self.split and char.isdigit() and self.chars and self.chars[-1].isdigit():
             self.chars.append(self.split)
@@ -340,11 +398,11 @@ class _HTMLView(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         self.label(data)
-        if self.hidden is None and len(self.chars) < _LIMIT + 5:
+        if self.hidden is None and len(self.chars) < _LIMIT + _RIGHT_CONTEXT:
             pos = self.index()
             for i, char in enumerate(data):
                 self.put(char, pos + i, pos + i + 1)
-                if len(self.chars) >= _LIMIT + 5:
+                if len(self.chars) >= _LIMIT + _RIGHT_CONTEXT:
                     break
 
     def handle_entityref(self, name: str) -> None:
@@ -363,7 +421,7 @@ class _HTMLView(HTMLParser):
 
 def _view(text: str, content_type: str) -> _View:
     if content_type.partition(";")[0].lower().strip() not in ("text/html", "application/xhtml+xml"):
-        return _View(text[: _LIMIT + 5], range(len(text)), range(1, len(text) + 1))
+        return _View(text[: _LIMIT + _RIGHT_CONTEXT], range(len(text)), range(1, len(text) + 1))
     drop = {"script", "style", "svg", "template", "noscript"}
     while True:
         view = _HTMLView(text, drop)
@@ -417,6 +475,24 @@ def _echoed(raw: str, key: str) -> bool:
             return False
         raw = decoded
     return True
+
+
+def write_private(path: Path, data: str | bytes, *, append: bool = False) -> None:
+    """Write an owner-only file whatever the umask is."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+    with os.fdopen(os.open(path, flags, 0o600), "ab" if append else "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(data.encode() if isinstance(data, str) else data)
+
+
+def private_directory(path: Path, *, parents: bool = False) -> None:
+    # Path.mkdir(parents=True) applies mode only to the leaf directory.
+    if parents and not path.parent.exists():
+        # Another job may create the same parent first.
+        with suppress(FileExistsError):
+            private_directory(path.parent, parents=True)
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
 
 
 class _JobLog(proxy.ProxyReceiptLog):
@@ -529,7 +605,10 @@ class _Job:
         except (ValueError, RecursionError) as exc:
             if isinstance(exc, JobError) and str(exc) == "credential_echo":
                 raise
-            (self.root / "invalid_reply.txt").write_text(answer.content[:16000], encoding="utf-8")
+            write_private(
+                self.root / "invalid_reply.txt",
+                answer.content[:16000].encode(errors="backslashreplace"),
+            )
             raise
 
     def skip(self, url: str, reason: str) -> None:
@@ -563,9 +642,8 @@ class _Job:
             visited.add(url)
             self.fetched.add(url)
             page = client.fetch(url, agent_id="scout")
-            with self.log_path.open("a", encoding="utf-8") as stream:
-                stream.write(page.receipt.model_dump_json() + "\n")
-            (self.blobs / page.receipt.body_sha256).write_bytes(page.body)
+            write_private(self.log_path, page.receipt.model_dump_json() + "\n", append=True)
+            write_private(self.blobs / page.receipt.body_sha256, page.body)
             status = page.receipt.status_code
             if 200 <= status < 300:
                 return page
@@ -736,18 +814,31 @@ class _Job:
     ) -> tuple[_Span, ...]:
         # Pick one occurrence per citation. Never combine two different occurrences
         # of a single submitted quote to manufacture support for a row.
-        paths: dict[frozenset[str], tuple[_Span, ...]] = {frozenset(): ()}
+        choices: list[dict[frozenset[str], _Span]] = []
         seen: set[tuple[str, str]] = set()
         for q in quotes:
             key = (q.receipt_id, " ".join(q.quote.split()))
             if key in seen:
                 continue
             seen.add(key)
-            options = self.alternatives(oracle, statement, q, values)
+            choices.append(self.alternatives(oracle, statement, q, values))
+        # What the remaining quotes can still add. Drop paths that can no longer succeed.
+        reachable = [frozenset[str]()]
+        for options in reversed(choices):
+            reachable.append(reachable[-1].union(*options))
+        paths: dict[frozenset[str], tuple[_Span, ...]] = {frozenset(): ()}
+        for options, later in zip(choices, reversed(reachable[:-1]), strict=True):
             extended: dict[frozenset[str], tuple[_Span, ...]] = {}
             for previous, path in paths.items():
                 for supported, option in options.items():
-                    extended.setdefault(previous | supported, (*path, option))
+                    covered = previous | supported
+                    if covered | later == values:
+                        extended.setdefault(covered, (*path, option))
+                        if len(extended) > 4096:
+                            # Every quote was attested; only the search for a full record stopped.
+                            self.citation = "QUOTE_ATTESTED_ONLY"
+                            self.schema = "failed"
+                            raise JobError("too_many_combinations")
             paths = extended
         if values not in paths:
             self.citation = "QUOTE_ATTESTED_ONLY"
@@ -832,7 +923,7 @@ class _Job:
             if self.ticket.kind == "research"
             else self.ask("analyst", _Table, data)
         )
-        (self.root / "analysis.json").write_text(canonical_json(analysis))
+        write_private(self.root / "analysis.json", canonical_json(analysis))
         for draft in analysis.draft_followups:
             if (
                 not self.ticket.allow_followup_tickets
@@ -858,7 +949,7 @@ class _Job:
                 or min(pricing.prompt_usd_per_mtok, pricing.completion_usd_per_mtok) <= 0
             ):
                 raise JobError("unpriced_model")
-        self.blobs.mkdir()
+        private_directory(self.blobs)
         config = FleetBoardConfig(
             self.root / "board.sqlite", generate_keypair(), board_scope="shared", read_limit=100
         )
@@ -875,7 +966,7 @@ class _Job:
             with _episode(board, "analyst") as analyst:
                 name, artifact = self.analyze(board, analyst)
         raw = artifact.encode()
-        (self.root / name).write_bytes(raw)
+        write_private(self.root / name, raw)
         return hashlib.sha256(raw).hexdigest()
 
 
@@ -889,8 +980,8 @@ def run_research_ticket(
     transport: proxy.EgressTransport | None = None,
 ) -> ResearchReceipt:
     """Run in a fresh directory. Serial calls respect every valid max_agents cap."""
-    output.mkdir(parents=True, exist_ok=False)
-    (output / "ticket.json").write_text(canonical_json(ticket))
+    private_directory(output, parents=True)
+    write_private(output / "ticket.json", canonical_json(ticket))
     job = _Job(ticket, output, chat, refuse_key)
     digest = error = None
     try:
@@ -904,8 +995,9 @@ def run_research_ticket(
     except Exception as exc:
         error = type(exc).__name__
     if job.skipped:
-        (output / "skipped_links.json").write_text(
-            canonical_json([{**key.model_dump(), "url": url} for key, url in job.skipped.items()])
+        write_private(
+            output / "skipped_links.json",
+            canonical_json([{**key.model_dump(), "url": url} for key, url in job.skipped.items()]),
         )
     receipt = ResearchReceipt(
         kind=ticket.kind,
@@ -926,5 +1018,5 @@ def run_research_ticket(
         cut_pages=tuple(job.cut),
         draft_followups=job.drafts if error is None else (),
     )
-    (output / "receipt.json").write_text(canonical_json(receipt))
+    write_private(output / "receipt.json", canonical_json(receipt))
     return receipt

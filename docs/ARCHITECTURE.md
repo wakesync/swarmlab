@@ -108,10 +108,11 @@ spacing. Between digits separated by markup, the view inserts a tab after `del`,
 otherwise `^` (a numeric joiner). A space separates adjacent inline elements between word characters;
 like the tab and `^`, this space maps to an empty raw interval. A marker can appear in a record,
 for example `$42^99`. Words styled in parts, such as `<b>CO</b><sub>2</sub>`, appear with a space (`CO 2`).
-A spaced dash in running text is a minus only after `:`, `;`, `,`, `=`, an opening bracket or one of
-`<>|/*`, otherwise a separator, so `Net change - 5.50` supports `5.50`. At the start of the view,
-a line or a table cell it is always a minus, so a plain-text list item `- 3 blue kites` does not
-support `3`. U+2212 is always a minus.
+A spaced dash in running text is a minus only after `:`, `;`, `,`, `=`, an opening bracket, a currency
+symbol or one of `<>|/*`, otherwise a separator, so `Net change - 5.50` supports `5.50`. A dash at the start of the
+view, a line or a table cell, and U+2212 in running text, normally count as a minus. A plain-text
+list item `- 3 blue kites` does not support `3`. Leading spaces before a dash at the very start of
+a plain-text page or a gap of 64 or more spaces after it can cause the sign to be missed.
 Other content types are shown as decoded. The signed board carries untrusted summaries.
 Without `allowed_domains` only exact starting URLs are fetched, without redirects. Otherwise list exact
 additional hostnames, including a start host to permit other paths there. No wildcards. Failed requests
@@ -129,7 +130,9 @@ characters the runner rejects replies echoing the key, including nested JSON esc
 An artifact without a passing `receipt.json` is not a result. Keep the digest separately. Check the receipt
 and ticket digests, `fetch_log.jsonl` against the recorded
 chain head, `blobs/` against their SHA-256 names, and `brief.md` or `records.json` against `artifact_sha256`.
-The corpus reader can check the chain and blobs; study metadata is not inferred. Keep captures private.
+The corpus reader can check the chain and blobs; study metadata is not inferred. The runner creates
+owner-only directories (`0700`) and files (`0600`). The board's SQLite files and, for `code` and `ci`,
+the child CLI's files in `store/` rely on the private job directory. Keep captures private.
 Quote a whole visible row or line, not markup. Add a neighbouring row for short quotes. At least 12
 characters and two `[A-Za-z0-9]+` groups are required, so quotes without Latin letters or digits fail.
 Whitespace runs may differ. The runner maps the match to
@@ -138,8 +141,19 @@ receipt ID, zero-based character offsets `[raw_start, raw_end)` and `raw_sha256`
 the proxy's content type and 1,048,576 character limit; hash the UTF-8 encoding of that decoded slice.
 Only distinct quotes count, **not claim truth**. Subquotes on the same page do not count again.
 Scraped values must match the page's own visible span, with token boundaries checked against surrounding
-page text. Spaces can vary but cannot cross table cells. Only `text/csv` gets whole-cell matching using
-the first line's delimiter; CSV served as another type may be refused. A match does not prove the values belong together.
+page text. The runner recognizes signs before a list of uppercase ISO 4217 codes (excluding `ALL` and
+`TOP`), Unicode currency symbols and up to three capitals before a symbol (`CDN$`). The local forms
+are `R`, `RM`, `Rp`, `S/`, `KSh`, `Ksh`, `Fr.`, `kr`, `Rs`, `Kč` and `zł` (`Kr` also works, and
+`S/`, `Fr`, `kr`, `Kr` and `Rs` accept an optional period). Other local forms are not recognized.
+When a label in another element directly precedes a sign and a currency code or `US$`, the runner
+can read the sign as a hyphen and miss the loss, as in `Net change-EUR 5.50`.
+A parenthesized amount with a currency, decimal or grouping mark counts as negative even if the unit
+(`%` or currency) and closing parenthesis are in the next cell or line. Copy `($41.50)` from
+`Red kite ($41.50)`, not `$41.50`. A code outside
+the parentheses is different: `EUR (42)`, `(42)` and `(42%)` still support `42`.
+Spaces can vary but cannot cross table cells.
+Only `text/csv` gets whole-cell matching using the first line's delimiter; CSV served as another type
+may be refused. A match does not prove the values belong together.
 Prefer complete cells or tokens: parts of ranges, ratings, timestamps, grouped numbers, or numbers joined
 to units may be refused. `allow_followup_tickets` permits up to three drafts, never execution.
 
