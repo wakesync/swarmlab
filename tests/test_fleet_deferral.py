@@ -40,6 +40,7 @@ from swarmlab.cluster.gateway_lease import (
     GatewaySlotPool,
     openai_gateway_client_factory,
 )
+from swarmlab.cluster.witness_admission import WitnessAdmissionGate
 from swarmlab.contracts import EvidenceLevel, ModelInfo, ProblemSpec
 from swarmlab.harness.live_agent import (
     ChatClient,
@@ -1920,21 +1921,76 @@ def test_lost_gateway_lease_does_not_leave_the_other_slot_busy(tmp_path: Path, f
     check_released(runner)
 
 
+def file_permit_waits(gate: Path) -> bool:
+    return any(gate.glob("*/wait-*"))
+
+
+def fail_with_the_file_permit(runner: FleetRunner, gate: Path) -> None:
+    """The first verify fails with the only permit in its hands, once the other slot waits."""
+    client = runner.pool.nodes[1].client
+    inject(client, "verify", "before", ready=lambda: file_permit_waits(gate))
+
+
+def check_file_permit_free(runner: FleetRunner, gate: Path) -> None:
+    """No ticket and no held slot. A cancelled wire call may still be on its way out."""
+    host, admission = runner.pool.witness_host, WitnessAdmissionGate(gate, limit=1)
+    assert host is not None and admission.host_dir(host).is_dir()
+    wait_until(lambda: not file_permit_waits(gate))
+    with admission.acquire(host, group="after", timeout_s=WAIT_S) as permit:
+        assert permit.slot == 0
+
+
 @pytest.mark.slow
 def test_control_failed_verify_frees_the_file_permit_for_the_other_slot(
     async_runner: FleetRunner, tmp_path: Path
 ) -> None:
+    """The failure starts the drain, and the other slot needs time for a whole replay.
+
+    So the drain must not end first. ``run_unaided`` still bounds a permit that is never freed.
+    """
     gate = tmp_path / "admission"
-    runner = two_slots(async_runner, witness_admission_dir=gate, witness_admission_limit=1)
-
-    def other_waits() -> bool:
-        return any(gate.glob("*/wait-*"))
-
-    inject(runner.pool.nodes[1].client, "verify", "before", ready=other_waits)
+    runner = two_slots(
+        async_runner,
+        witness_admission_dir=gate,
+        witness_admission_limit=1,
+        witness_drain_s=3600.0,
+    )
+    fail_with_the_file_permit(runner, gate)
     with pytest.raises(CancelledError):
         run_unaided(runner)
     assert runner.summary.passed == 1 and runner.summary.episodes_finished == 2
-    assert not other_waits()
+    assert not file_permit_waits(gate)
+    check_file_permit_free(runner, gate)
+    check_settled(runner)
+
+
+@pytest.mark.slow
+def test_control_expired_drain_cancels_the_slot_that_wants_the_file_permit(
+    async_runner: FleetRunner, tmp_path: Path
+) -> None:
+    """The other side: its replay cannot end before the drain, whichever step it has reached."""
+    gate = tmp_path / "admission"
+    runner = two_slots(
+        async_runner,
+        witness_admission_dir=gate,
+        witness_admission_limit=1,
+        witness_drain_s=0.001,
+    )
+    client = runner.pool.nodes[1].client
+    verify = client.verify
+
+    def verify_after_the_drain(*args: Any, **kwargs: Any) -> Any:
+        assert runner._cancel_replay.wait(WAIT_S)
+        return verify(*args, **kwargs)
+
+    client.verify = verify_after_the_drain
+    fail_with_the_file_permit(runner, gate)
+    with pytest.raises(CancelledError):
+        run_unaided(runner)
+    assert runner._cancel_replay.is_set()
+    assert runner.summary.passed == 0 and runner.summary.episodes_finished == 2
+    assert runner.summary.verdicts["worker_error"] == 1
+    check_file_permit_free(runner, gate)
     check_settled(runner)
 
 
