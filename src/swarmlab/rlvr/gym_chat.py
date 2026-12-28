@@ -11,7 +11,12 @@ Row = dict[str, Any]
 
 
 def tokenizer_digest(path: Path, expected: str | None = None) -> str:
-    """Bind local tokenizer assets and templates, not model weight shards."""
+    """Bind names and bytes of top-level .json, .jinja, .model, .txt and .tiktoken files,
+    plus *.jinja directly under chat_templates/ and additional_chat_templates/.
+
+    Python files in the directory are neither hashed nor run. Tokenizers requiring
+    remote code are not supported. Model weight shards are not covered.
+    """
     if not path.is_dir():
         raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
     files = [
@@ -41,7 +46,9 @@ def load_tokenizer(path: Path, expected: str | None = None) -> tuple[Any, str]:
     except ImportError:
         raise ValueError("--student-tokenizer needs the transformers package") from None
     try:
-        tokenizer = library.AutoTokenizer.from_pretrained(path, local_files_only=True)
+        tokenizer = library.AutoTokenizer.from_pretrained(
+            path, local_files_only=True, trust_remote_code=False
+        )
     except Exception:
         raise ValueError("--student-tokenizer could not load the local tokenizer") from None
     if tokenizer_digest(path) != before:
@@ -52,6 +59,14 @@ def load_tokenizer(path: Path, expected: str | None = None) -> tuple[Any, str]:
     return tokenizer, before
 
 
+class ChatError(ValueError):
+    """A diagnostic from our input or template checks, safe to show to the operator."""
+
+
+class ChatTemplateError(ChatError):
+    """The template output breaks the contract. The message never holds row text."""
+
+
 def turns(row: Row) -> tuple[list[Row], Row]:
     messages: list[Row] = row["messages"]
     roles = [m["role"] for m in messages]
@@ -59,17 +74,13 @@ def turns(row: Row) -> tuple[list[Row], Row]:
         not isinstance(m.get("content"), str) or not m["content"].strip() or m.get("tool_calls")
         for m in messages
     ):
-        raise ValueError("expected prompt and single final assistant turn")
+        raise ChatError("expected prompt and single final assistant turn")
     prompt = [dict(role=m["role"], content=m["content"]) for m in messages[:-1]]
     final = messages[-1]
     reasoning = final.get("reasoning_content", "")
     if not isinstance(reasoning, str):
-        raise ValueError("invalid reasoning")
+        raise ChatError("invalid reasoning")
     return prompt, dict(role="assistant", content=final["content"], reasoning_content=reasoning)
-
-
-class ChatTemplateError(ValueError):
-    """The template output breaks the contract. The message never holds row text."""
 
 
 class ChatEncoding(NamedTuple):
@@ -97,6 +108,13 @@ def encode_chat(tok: Any, row: Row) -> ChatEncoding:
     if len(ids) <= len(prefix):
         raise ChatTemplateError("chat template adds no completion tokens")
     rendered: str = tok.apply_chat_template(messages, tokenize=False)
+    # Check the prompt itself, not just the full chat: the reply may quote the question.
+    question: str = tok.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True)
+    for turn in prompt:
+        text = turn["content"].strip()
+        if text not in question or text not in rendered:
+            raise ChatTemplateError("chat template dropped prompt")
+        question = question.partition(text)[2]
     # Compare against omission: either field can also occur in the prompt or the other field.
     for key, name in (("reasoning_content", "reasoning"), ("content", "answer")):
         if text := final[key].strip():

@@ -1188,13 +1188,24 @@ def load_token_counter(path: Path) -> tuple[CountTokens, str]:
             return encode_chat(tokenizer, row).token_count
 
     # A template that fails on every row must not be found out by paying for every row.
+    # Same shape as a stored answer: a fenced multiline diff, with characters templates may alter.
+    diff = (
+        "--- a/target.py\n+++ b/target.py\n@@ -1,3 +1,4 @@\n"
+        ' def ends(i, n, tag):\n-    return i <= n & (tag == "a\\n")\n'
+        '+    return i < n and tag == "a\\n"\n \n'
+        "+    # `x` -> **y**: Vec<u8>, {'k': [1]}, {{}}; " + "long line " * 60 + "\n"
+    )
     probe = [
-        dict(role="user", content="Fix the bug."),
-        # Escaping these characters would corrupt code in the answer or reasoning.
+        # Real prompts hold the whole source file, so they need the same characters.
+        dict(
+            role="user", content=f"Fix the bug.\n\n```python\n{diff}```\n\n\n\tCaf\u00e9 \u2264 n."
+        ),
         dict(
             role="assistant",
-            content='if i < n && tag == "ok":',
-            reasoning_content='Check "i < n" & the tag.',
+            content=f"```diff\n{diff}```",
+            reasoning_content='Check "i < n" & the tag.\n\n```text\n    The "\\n" must stay.\n \n```\n'
+            + diff
+            + "\n\n\tCaf\u00e9 \u2264 n \u2014 done.\n\n\nThen stop.",
         ),
     ]
     try:

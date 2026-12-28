@@ -31,6 +31,7 @@ LORA = dict(
     task_type="CAUSAL_LM",
 )
 LR = 2e-4
+TrainingData = dict[str, list[tuple[list[int], list[int]]]]
 
 
 def plan(gym: g.Gym, steps: int) -> g.Row:
@@ -66,10 +67,12 @@ def plan(gym: g.Gym, steps: int) -> g.Row:
 def encode(tok: Any, row: g.Row) -> tuple[list[int], list[int]]:
     try:
         chat = gym_chat.encode_chat(tok, row)
+    except gym_chat.ChatError:
+        raise
     except ImportError:
-        raise ValueError(
-            "cannot render the chat template: check that jinja2 is installed"
-        ) from None
+        raise ValueError("chat template package missing or too old (usually jinja2)") from None
+    except Exception as exc:
+        raise ValueError(f"cannot render chat template ({type(exc).__name__})") from None
     if type(row.get("token_count")) is not int:
         raise ValueError("expected an integer token count")
     if chat.token_count != row["token_count"]:
@@ -79,13 +82,37 @@ def encode(tok: Any, row: g.Row) -> tuple[list[int], list[int]]:
     return chat.ids, [-100] * chat.prefix_length + chat.ids[chat.prefix_length :]
 
 
-def train(gym: g.Gym, config: g.Row, out: Path, tok: Any = None) -> None:
+def _training_data(gym: g.Gym, given: Any = None) -> TrainingData:
+    try:
+        own = import_module("transformers").AutoTokenizer.from_pretrained(
+            g.STUDENT, local_files_only=True, trust_remote_code=False
+        )
+    except ImportError:
+        raise ValueError("student model's own tokenizer: package missing or too old") from None
+
+    def checked(tok: Any, row: g.Row, source: str) -> tuple[list[int], list[int]]:
+        try:
+            return encode(tok, row)
+        except ValueError as exc:
+            raise ValueError(f"{source}: {exc}") from None
+
+    data: TrainingData = {a: [] for a in "BCD"}
+    for arm in data:
+        for row in gym.arms[arm]:
+            candidate = checked(given, row, "given directory") if given is not None else None
+            expected = checked(own, row, "student model's own tokenizer")
+            if candidate is not None and candidate != expected:
+                raise ValueError("--student-tokenizer encodes rows unlike the student model")
+            data[arm].append(candidate if candidate is not None else expected)
+    return data
+
+
+def train(gym: g.Gym, config: g.Row, out: Path, data: TrainingData | None = None) -> None:
     torch = import_module("torch")
     hf = import_module("transformers")
     peft = import_module("peft")
-    if tok is None:
-        tok = hf.AutoTokenizer.from_pretrained(g.STUDENT, local_files_only=True)
-    data = {a: [encode(tok, r) for r in gym.arms[a]] for a in "BCD"}
+    if data is None:
+        data = _training_data(gym)
     for run in config["runs"]:
         seed = run["seed"]
         arm = run["arm"]
@@ -158,26 +185,20 @@ def main() -> None:
             usd_per_hour=args.usd_per_hour,
             base_sha256=g.digest(g.canonical(rows)),
         )
-        tok = None
+        data = None
         if args.student_tokenizer is not None:
             if args.dry_run_plan:
                 sha = gym_chat.tokenizer_digest(args.student_tokenizer, expected)
             else:
                 tok, sha = gym_chat.load_tokenizer(args.student_tokenizer, expected)
-                # The sweep counted with this directory, so only the model's own tokenizer
-                # can show that the directory belongs to the model being trained.
-                own = import_module("transformers").AutoTokenizer.from_pretrained(
-                    g.STUDENT, local_files_only=True
-                )
-                if any(encode(own, r) != encode(tok, r) for a in "BCD" for r in gym.arms[a]):
-                    raise ValueError("--student-tokenizer encodes rows unlike the student model")
+                data = _training_data(gym, tok)
             config["student_tokenizer_sha256"] = sha
         text = g.canonical(config)
         print(text, flush=True)
         if not args.dry_run_plan:
             args.out.mkdir(parents=True)
             (args.out / "plan.json").write_text(text + "\n")
-            train(gym, config, args.out, tok)
+            train(gym, config, args.out, data)
     except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
         p.error(str(exc))
 
