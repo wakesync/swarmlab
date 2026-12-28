@@ -233,12 +233,14 @@ def whole(page: str, start: int, end: int) -> bool:
         return False
     if re.search(r"\d[.,:/'\u2019]\Z", value) and re.match(r"\d", right):
         return False
-    currency = re.match(rf"{_CURRENCY}{_GROUP}*(?=\.?\d)", value)
+    currency = re.match(rf"{_CURRENCY}{_GROUP}*(?=[.,]?\d)", value)
     cut = currency.end() if currency else 0
     number = value[cut:]
-    if re.match(r"\.?\d", number) and (
+    if re.match(r"[.,]?\d", number) and (
         _negative(left + value[:cut], number + right)
         or re.search(r"\.\Z|\d[,:/]\Z", left)
+        # A decimal comma without a leading zero (,50). In foo,50 or USD,50 it separates.
+        or re.search(rf"(?:\A|\s|{_SYMBOL}|(?:[(\[{{]|{_SIGN})(?:{_GROUP}*{_CURRENCY})?),\Z", left)
         or (re.match(r"\d{3}(?!\d)", number) and re.search(rf"\d{_GROUP}\Z", left))
     ):
         return False

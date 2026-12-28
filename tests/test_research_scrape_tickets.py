@@ -1560,6 +1560,9 @@ def test_invalid_surrogate(tmp_path: Path) -> None:
         ("-US$5.50", ("US$5.50", "$5.50", "5.50")),
         ("\u2212US$5.50", ("US$5.50", "5.50")),
         ("-€ 5,50", ("€ 5,50", "5,50")),
+        ("-€ ,50", ("€ ,50", ",50", "50")),
+        ("(,50)", (",50", "50")),
+        ("-,50", (",50", "50")),
         ("-R$\u00a05,50", ("R$ 5,50", "5,50")),
         ("-$ 42.00", ("$ 42.00", "42.00")),
         ("-EUR 5.50", ("EUR 5.50", "5.50")),
@@ -1836,3 +1839,56 @@ def test_split_accounting_unit(before_unit: str, before_close: str) -> None:
     for number, unit in (("5.5", "%"), ("1,234", "USD"), ("5.50", "€"), ("42", "RM")):
         page = f"Net sales growth\t({number}{before_unit}{unit}{before_close})"
         assert not supports(page, 0, len(page), number), page
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "{}",
+        "Net change\t{}\tnext",
+        "Net change\n{}\n",
+        "Net change: {} today",
+        "Net change was {} today",
+    ],
+)
+@pytest.mark.parametrize("currency", ["", "$", "€ ", "US$", "EUR", "CHF ", "R$\u00a0", "Rs. "])
+def test_leading_decimal_comma(context: str, currency: str) -> None:
+    for sign in ("", "-", "- ", "\u2212 ", "\u2013", "(", "( "):
+        outcomes: list[tuple[bool, ...]] = []
+        for mark in ",.":
+            fraction = mark + "50"
+            amount = currency + fraction
+            shown = sign + amount + (")" if sign.startswith("(") else "")
+            page = context.format(shown)
+            assert supports(page, 0, len(page), shown), page
+            outcomes.append(
+                tuple(supports(page, 0, len(page), value) for value in (amount, fraction, "50"))
+            )
+        # A bare code followed by a comma can instead be two list entries (USD,50).
+        if not sign and currency == "EUR":
+            assert outcomes[0][-1]
+        else:
+            assert outcomes[0] == outcomes[1], (context, currency, sign)
+            assert not outcomes[0][-1]
+
+
+@pytest.mark.parametrize(
+    "page", ["1, 50", "foo,50", "foo,50,bar", "foo, 50", "USD,50", "a,,50,b", '"foo",50']
+)
+def test_list_separator(page: str) -> None:
+    assert supports(page, 0, len(page), "50")
+
+
+@pytest.mark.parametrize("opening", ["(", "[", "{"])
+def test_comma_after_opening_bracket(opening: str) -> None:
+    assert not supports(opening + ",50", 0, 4, "50")
+
+
+@pytest.mark.parametrize("mime", ["text/csv", "text/plain"])
+def test_leading_empty_csv_cell(tmp_path: Path, mime: str) -> None:
+    fake = Fake(tmp_path)
+    fake.page = fake.quote = "name,price\n,50"
+    fake.value = "50"
+    fake.content_type = mime
+    result = fake.run(ticket(True))
+    assert result.error == (None if mime == "text/csv" else "unsupported_value")

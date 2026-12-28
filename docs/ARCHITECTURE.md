@@ -151,7 +151,10 @@ A parenthesized amount with a currency, decimal or grouping mark counts as negat
 (`%` or currency) and closing parenthesis are in the next cell or line. Copy `($41.50)` from
 `Red kite ($41.50)`, not `$41.50`. A code outside
 the parentheses is different: `EUR (42)`, `(42)` and `(42%)` still support `42`.
-Spaces can vary but cannot cross table cells.
+Spaces can vary but cannot cross table cells. A leading comma before digits is decimal at the start
+of the view, after whitespace, an opening bracket, a sign or a currency symbol, or after a signed or
+bracketed currency code; elsewhere it separates, so a row starting with `,50` needs `text/csv` to
+support `50` after the empty cell.
 Only `text/csv` gets whole-cell matching using the first line's delimiter; CSV served as another type
 may be refused. A match does not prove the values belong together.
 Prefer complete cells or tokens: parts of ranges, ratings, timestamps, grouped numbers, or numbers joined
