@@ -550,6 +550,31 @@ def test_fail_closed_on_forged_or_missing_attestation(
     assert receipt.evidence_level == EvidenceLevel.UNTESTED, label
 
 
+@pytest.mark.parametrize("name", ["kernel_path", "rootfs_path"])
+def test_image_that_changes_while_hashed_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
+    runner = _build_attested_executor(tmp_path, execute_real_command=False)
+    image = runner.config.kernel_path if name == "kernel_path" else runner.config.rootfs_path
+    real = openswarm._sha256_file_uncached
+
+    def changed(path: Path) -> str:
+        if path == image:
+            raise RuntimeError("file changed while it was read")
+        return real(path)
+
+    monkeypatch.setattr(openswarm, "_sha256_file_uncached", changed)
+    openswarm.clear_image_digest_cache()
+    req = ExecutionRequest(tmp_path, ("true",), 5, {})
+    out = runner(render_openswarm_spec(req, runner.config), req)
+    assert out.security_acceptance is False
+    assert out.sandbox_kind == SandboxKind.LOCAL_PROCESS
+    assert f"configured {name}: file changed" in (out.allow_unsandboxed_reason or "")
+    with pytest.raises(RuntimeError, match="attestation rejected"):
+        OpenSwarmBackend(jailed_runner=runner).run(req)
+
+
 def test_network_disabled_false_request_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import selectors
 import signal
 import socket
@@ -29,7 +30,7 @@ import pytest
 from swarmlab.cluster import worker_daemon
 from swarmlab.cluster.gateway_cli import load_gateway
 from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon
-from swarmlab.sandbox import firecracker
+from swarmlab.sandbox import firecracker, openswarm
 from swarmlab.sandbox.firecracker import (
     FirecrackerBackend,
     FirecrackerInteractiveSession,
@@ -4117,3 +4118,645 @@ def test_commit_golf_stage_drive(
         vm.cgroup_dir = None
         vm.close()
         assert not disk.exists()
+
+
+KIB, MIB = 1 << 10, 1 << 20
+
+
+def sparse_image(path: Path, size: int, *extents: tuple[int, bytes]) -> bytes:
+    """Write only the extents, leave holes elsewhere, and return the plain content."""
+    plain = bytearray(size)
+    with path.open("wb") as image:
+        for offset, data in extents:
+            image.seek(offset)
+            image.write(data)
+            plain[offset : offset + len(data)] = data
+        image.truncate(size)
+    path.chmod(0o644)
+    # An old mtime, so that a later write shows even within one tick of the file clock.
+    os.utime(path, (1, 1))
+    assert len(plain) == size
+    return bytes(plain)
+
+
+def allocated(path: Path) -> int:
+    return path.stat().st_blocks * 512
+
+
+def require_holes(root: Path, *, preallocated: bool = False) -> None:
+    """Skip where holes are not stored, or not reported as holes."""
+    probe = root / "hole-probe"
+    sparse_image(probe, 4 * MIB)
+    if not preallocated and allocated(probe) >= 4 * MIB:
+        pytest.skip("the test file system does not store holes, st_blocks says nothing")
+    with probe.open("r+b") as image:
+        if preallocated:
+            os.posix_fallocate(image.fileno(), 0, 4 * MIB)
+        try:
+            os.lseek(image.fileno(), 0, os.SEEK_DATA)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                return
+    pytest.skip("the test file system reports holes or preallocated space as data")
+
+
+def hash_image(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return firecracker._hash_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def copy_image(src: Path, dst: Path, mode: int = 0o444) -> str:
+    fd = os.open(src, os.O_RDONLY)
+    try:
+        return firecracker._copy_fd_and_hash(fd, dst, mode=mode)
+    finally:
+        os.close(fd)
+
+
+def copy_beside(path: Path) -> str:
+    return copy_image(path, path.with_name("copy"))
+
+
+ENTRY_POINTS = pytest.mark.parametrize(
+    "use", [firecracker._sha256_file, openswarm._sha256_file_uncached, copy_beside]
+)
+
+
+def assert_same_image(src: Path, dst: Path, plain: bytes) -> None:
+    expected = hashlib.sha256(plain).hexdigest()
+    assert hash_image(src) == expected
+    assert openswarm._sha256_file_uncached(src) == expected
+    assert copy_image(src, dst) == expected
+    assert dst.stat().st_size == len(plain)
+    assert dst.read_bytes() == plain
+
+
+DATA = b"\x5a" * (64 * KIB)
+SPARSE_LAYOUTS: dict[str, tuple[int, tuple[tuple[int, bytes], ...]]] = {
+    "leading": (3 * MIB, ((3 * MIB - len(DATA), DATA),)),
+    "middle": (3 * MIB, ((0, DATA), (3 * MIB - len(DATA), DATA))),
+    "trailing": (3 * MIB + 5, ((0, DATA),)),
+    "one-hole": (3 * MIB + 5, ()),
+    "many-small": (3 * MIB, tuple((i * 128 * KIB, b"x" * (4 * KIB)) for i in range(24))),
+}
+
+
+@pytest.mark.parametrize("layout", SPARSE_LAYOUTS)
+def test_sparse_image_stays_sparse_with_same_bytes(root: Path, layout: str) -> None:
+    require_holes(root)
+    size, extents = SPARSE_LAYOUTS[layout]
+    src, dst = root / "src", root / "dst"
+    plain = sparse_image(src, size, *extents)
+    assert_same_image(src, dst, plain)
+    assert allocated(dst) <= allocated(src) + 32 * KIB
+
+
+def test_dense_zeros_become_a_hole(root: Path) -> None:
+    require_holes(root)
+    src, dst = root / "src", root / "dst"
+    plain = sparse_image(src, 2 * MIB + 7, (0, DATA + bytes(2 * MIB - len(DATA)) + b"thetail"))
+    assert_same_image(src, dst, plain)
+    assert allocated(dst) <= 160 * KIB
+
+
+@pytest.mark.parametrize(
+    "size", [0, 1, *(n + d for n in (64 * KIB, MIB, 2 * MIB) for d in (-1, 0, 1))]
+)
+def test_image_sizes_around_the_chunk_sizes(root: Path, size: int) -> None:
+    pattern = bytes(range(1, 252))
+    dense = (pattern * (size // len(pattern) + 1))[:size]
+    assert_same_image(root / "a", root / "b", sparse_image(root / "a", size, (0, dense)))
+    assert_same_image(root / "c", root / "d", sparse_image(root / "c", size))
+
+
+def test_random_extent_layouts_match_plain_sha256(root: Path) -> None:
+    rng = random.Random(20261228)
+    for case in range(40):
+        size = rng.randrange(1, 3 * MIB)
+        extents: list[tuple[int, bytes]] = []
+        for _ in range(rng.randrange(6)):
+            offset = rng.randrange(size)
+            length = min(size - offset, rng.choice([1, 4 * KIB, 70_000, 200_000]))
+            extents.append((offset, bytes(length) if rng.random() < 0.3 else rng.randbytes(length)))
+        src, dst = root / f"src-{case}", root / f"dst-{case}"
+        assert_same_image(src, dst, sparse_image(src, size, *extents))
+        src.unlink()
+        dst.unlink()
+
+
+class ExtentMap:
+    """Report fixed data extents, whatever the test file system does, and record all reads."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *extents: tuple[int, int]) -> None:
+        self.extents = extents
+        self.fault: tuple[int, int, int] | None = None
+        self.calls = {os.SEEK_DATA: 0, os.SEEK_HOLE: 0}
+        self.injected = 0
+        self.reads: list[tuple[int, int]] = []
+        self.lseek, self.pread = os.lseek, os.pread
+        monkeypatch.setattr(os, "lseek", self.seek)
+        monkeypatch.setattr(os, "pread", self.read)
+
+    def seek(self, fd: int, offset: int, whence: int) -> int:
+        if whence not in self.calls:
+            return self.lseek(fd, offset, whence)
+        self.calls[whence] += 1
+        if self.fault is not None:
+            where, after, code = self.fault
+            if whence == where and self.calls[whence] > after:
+                self.injected += 1
+                raise OSError(code, os.strerror(code))
+        for start, end in self.extents:
+            if offset < end:
+                if whence == os.SEEK_DATA:
+                    return max(start, offset)
+                return end if offset >= start else offset
+        if whence == os.SEEK_DATA:
+            raise OSError(errno.ENXIO, os.strerror(errno.ENXIO))
+        return offset
+
+    def read(self, fd: int, length: int, offset: int) -> bytes:
+        data = self.pread(fd, length, offset)
+        if data:
+            self.reads.append((offset, offset + len(data)))
+        return data
+
+    def ranges(self) -> list[tuple[int, int]]:
+        """Return the ranges read, with adjacent ones joined."""
+        joined: list[tuple[int, int]] = []
+        for start, end in self.reads:
+            if joined and joined[-1][1] == start:
+                start = joined.pop()[0]
+            joined.append((start, end))
+        return joined
+
+
+TWO_EXTENTS = ((0, len(DATA)), (2 * MIB, 2 * MIB + len(DATA)))
+# Every lookup of a file with two extents: the start, both holes, and the check after each.
+FAULTS = pytest.mark.parametrize(
+    ("whence", "after"),
+    [*((os.SEEK_DATA, n) for n in range(6)), (os.SEEK_HOLE, 0), (os.SEEK_HOLE, 1)],
+)
+
+
+@ENTRY_POINTS
+def test_holes_are_not_read(
+    root: Path, monkeypatch: pytest.MonkeyPatch, use: Callable[[Path], str]
+) -> None:
+    src = root / "src"
+    plain = sparse_image(src, 3 * MIB, (0, DATA), (2 * MIB, DATA))
+    extents = ExtentMap(monkeypatch, *TWO_EXTENTS)
+    assert use(src) == hashlib.sha256(plain).hexdigest()
+    assert extents.ranges() == list(TWO_EXTENTS)
+
+
+@ENTRY_POINTS
+@pytest.mark.parametrize("length", [4 * KIB, 4 * len(DATA)], ids=["short", "several-chunks"])
+def test_zeros_that_appear_in_a_hole_are_read_alone(
+    root: Path, monkeypatch: pytest.MonkeyPatch, length: int, use: Callable[[Path], str]
+) -> None:
+    """Cached zero pages can turn up as data once the hole was used. The rest stays a hole."""
+    late = (MIB, MIB + length)
+
+    class LateExtent(ExtentMap):
+        def seek(self, fd: int, offset: int, whence: int) -> int:
+            try:
+                return super().seek(fd, offset, whence)
+            finally:
+                if whence == os.SEEK_DATA:
+                    self.extents = (late,)
+
+    src = root / "src"
+    plain = sparse_image(src, 3 * MIB)
+    extents = LateExtent(monkeypatch)
+    assert use(src) == hashlib.sha256(plain).hexdigest()
+    assert extents.ranges() == [late]
+    # One lookup for the extent, not one for each of its chunks.
+    assert extents.calls[os.SEEK_HOLE] == 1
+
+
+@ENTRY_POINTS
+@pytest.mark.parametrize("layout", SPARSE_LAYOUTS)
+def test_file_system_that_reports_only_data(
+    root: Path, monkeypatch: pytest.MonkeyPatch, layout: str, use: Callable[[Path], str]
+) -> None:
+    size, extents = SPARSE_LAYOUTS[layout]
+    src = root / "src"
+    plain = sparse_image(src, size, *extents)
+    reported = ExtentMap(monkeypatch, (0, size))
+    assert use(src) == hashlib.sha256(plain).hexdigest()
+    assert reported.ranges() == [(0, size)]
+    if use is copy_beside:
+        assert (root / "copy").read_bytes() == plain
+
+
+@ENTRY_POINTS
+@FAULTS
+@pytest.mark.parametrize("code", sorted({errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP}))
+def test_unsupported_lookup_is_replaced_by_reading(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    whence: int,
+    after: int,
+    use: Callable[[Path], str],
+) -> None:
+    src = root / "src"
+    plain = sparse_image(src, 3 * MIB, (0, DATA), (2 * MIB, DATA))
+    extents = ExtentMap(monkeypatch, *TWO_EXTENTS)
+    extents.fault = (whence, after, code)
+    assert use(src) == hashlib.sha256(plain).hexdigest()
+    assert extents.injected
+    if use is copy_beside:
+        assert (root / "copy").read_bytes() == plain
+
+
+@ENTRY_POINTS
+@FAULTS
+def test_other_lookup_errors_are_raised(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    whence: int,
+    after: int,
+    use: Callable[[Path], str],
+) -> None:
+    src = root / "src"
+    sparse_image(src, 3 * MIB, (0, DATA), (2 * MIB, DATA))
+    # ENXIO means "no more data" only for SEEK_DATA.
+    for code in (errno.EIO, errno.ENXIO) if whence == os.SEEK_HOLE else (errno.EIO,):
+        with monkeypatch.context() as patch:
+            extents = ExtentMap(patch, *TWO_EXTENTS)
+            extents.fault = (whence, after, code)
+            with pytest.raises(OSError) as caught:
+                use(src)
+        assert caught.value.errno == code
+        assert extents.injected == 1
+    assert not (root / "copy").exists()
+
+
+@ENTRY_POINTS
+def test_file_that_reports_size_zero_is_read(root: Path, use: Callable[[Path], str]) -> None:
+    source = Path("/proc/version")
+    assert source.stat().st_size == 0
+    if use is copy_beside:
+        assert copy_image(source, root / "copy") == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert (root / "copy").read_bytes() == source.read_bytes()
+    else:
+        assert use(source) == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def test_unchanged_hole_is_looked_up_once(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    require_holes(root)
+    src = root / "src"
+    plain = sparse_image(src, 8 * MIB, (0, DATA), (8 * MIB - len(DATA), DATA))
+    real, lookups = os.lseek, 0
+
+    def lseek(fd: int, offset: int, whence: int) -> int:
+        nonlocal lookups
+        lookups += 1
+        return real(fd, offset, whence)
+
+    monkeypatch.setattr(os, "lseek", lseek)
+    assert hash_image(src) == hashlib.sha256(plain).hexdigest()
+    # Both ends of two data extents, one hole and its check. Never one lookup per chunk:
+    # over preallocated space each one is a scan.
+    assert lookups <= 6
+
+
+def test_short_writes_are_completed_or_refused(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src, dst = root / "src", root / "dst"
+    plain = sparse_image(src, MIB, (8 * KIB, bytes(range(256)) * 300), (MIB - 3, b"end"))
+    real, limit = os.write, 1000
+
+    def write(fd: int, data: memoryview) -> int:
+        return real(fd, data[:limit]) if limit else 0
+
+    monkeypatch.setattr(os, "write", write)
+    assert copy_image(src, dst) == hashlib.sha256(plain).hexdigest()
+    assert dst.read_bytes() == plain
+    dst.unlink()
+    limit = 0
+    with pytest.raises(OSError, match="short write"):
+        copy_image(src, dst)
+    assert not dst.exists()
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_close_error_leaves_no_copy(
+    root: Path, monkeypatch: pytest.MonkeyPatch, full: bool
+) -> None:
+    src, dst = root / "src", root / "dst"
+    sparse_image(src, MIB, (0, DATA))
+    real, closed = os.close, list[int]()
+
+    def close(fd: int) -> None:
+        real(fd)
+        closed.append(fd)
+        raise OSError(errno.ENOSPC, "close failed")
+
+    def write(fd: int, data: memoryview) -> int:
+        raise OSError(errno.ENOSPC, "write failed")
+
+    with src.open("rb") as source, monkeypatch.context() as patch:
+        patch.setattr(os, "close", close)
+        if full:
+            patch.setattr(os, "write", write)
+        with pytest.raises(OSError, match="close failed"):
+            firecracker._copy_fd_and_hash(source.fileno(), dst, mode=0o444)
+    assert len(closed) == 1
+    assert not dst.exists()
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_copy_never_replaces_or_follows_the_destination(root: Path, link: bool) -> None:
+    src, dst, victim = root / "src", root / "dst", root / "victim"
+    sparse_image(src, MIB)
+    victim.write_bytes(b"keep")
+    if link:
+        dst.symlink_to(victim)
+    else:
+        dst.write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        copy_image(src, dst)
+    assert dst.is_symlink() == link
+    assert dst.read_bytes() == victim.read_bytes() == b"keep"
+
+
+def fill_hole(path: Path) -> None:
+    with path.open("r+b") as image:
+        image.seek(2 * MIB)
+        image.write(b"late")
+
+
+def grow(path: Path) -> None:
+    with path.open("ab") as image:
+        image.write(b"late")
+
+
+def shrink(path: Path) -> None:
+    os.truncate(path, 3 * MIB)
+
+
+def change_inside_hole(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    change: Callable[[Path], None],
+    *,
+    hide_mtime: bool = True,
+) -> None:
+    """Change the file once, when the reader is inside the hole after ``DATA``."""
+    real, pending, hashed = hashlib.sha256, [change], 0
+
+    class Hasher:
+        def __init__(self, data: bytes = b"") -> None:
+            self.inner = real(data)
+
+        def update(self, data: bytes) -> None:
+            nonlocal hashed
+            self.inner.update(data)
+            hashed += len(data)
+            if pending and hashed > len(DATA):
+                before = path.stat()
+                pending.pop()(path)
+                if hide_mtime:
+                    # Callers without an identity check must not depend on the mtime.
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        def hexdigest(self) -> str:
+            return self.inner.hexdigest()
+
+    monkeypatch.setattr(hashlib, "sha256", Hasher)
+
+
+Extents = tuple[tuple[int, bytes], ...]
+CHANGES = pytest.mark.parametrize("change", [fill_hole, grow, shrink])
+# The hole that changes is the end of the file, or has data behind it.
+TAILS = pytest.mark.parametrize("tail", [(), ((4 * MIB - len(DATA), DATA),)], ids=["end", "middle"])
+
+
+@TAILS
+@CHANGES
+def test_change_while_hashing_is_never_accepted(
+    root: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None], tail: Extents
+) -> None:
+    image = root / "image"
+    plain = sparse_image(image, 4 * MIB, (0, DATA), *tail)
+    with monkeypatch.context() as patch:
+        change_inside_hole(patch, image, change, hide_mtime=False)
+        with pytest.raises(RuntimeError, match="changed"):
+            firecracker._file_digest(image)
+
+    # These callers have no identity check: either the digest covers the change, or none is given.
+    for hash_file in (firecracker._sha256_file, openswarm._sha256_file_uncached):
+        sparse_image(image, 4 * MIB, (0, DATA), *tail)
+        with monkeypatch.context() as patch:
+            change_inside_hole(patch, image, change)
+            try:
+                digest = hash_file(image)
+            except RuntimeError:
+                continue
+        assert digest == hashlib.sha256(image.read_bytes()).hexdigest()
+        assert digest != hashlib.sha256(plain).hexdigest()
+
+    sparse_image(image, 4 * MIB, (0, DATA), *tail)
+    cache = firecracker.ArtifactCache(root / "artifacts")
+    try:
+        generation, _ = cache.pin((("rootfs", image, False, "rootfs"),), ("t",), scope="s")
+        generation.verify_intact()
+        pinned = generation.files["rootfs"]
+        pinned.chmod(0o644)
+        with monkeypatch.context() as patch:
+            change_inside_hole(patch, pinned, change)
+            with pytest.raises(RuntimeError, match="changed"):
+                generation.verify_intact()
+    finally:
+        cache.close()
+
+
+@TAILS
+@CHANGES
+def test_change_while_copying_leaves_no_generation(
+    root: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None], tail: Extents
+) -> None:
+    image = root / "image"
+    sparse_image(image, 4 * MIB, (0, DATA), *tail)
+    cache = firecracker.ArtifactCache(root / "artifacts")
+    real = firecracker._copy_fd_and_hash
+
+    def copy(src_fd: int, dst: Path, *, mode: int) -> str:
+        with monkeypatch.context() as patch:
+            change_inside_hole(patch, image, change)
+            return real(src_fd, dst, mode=mode)
+
+    monkeypatch.setattr(firecracker, "_copy_fd_and_hash", copy)
+    try:
+        with pytest.raises(RuntimeError, match="changed"):
+            cache.pin((("rootfs", image, False, "rootfs"),), ("t",), scope="s")
+    finally:
+        cache.close()
+    assert not list((root / "artifacts").iterdir())
+
+
+def write_late(path: Path) -> None:
+    with path.open("r+b") as image:
+        image.seek(3 * MIB)
+        image.write(b"late")
+
+
+def staging_session(root: Path, image: Path) -> FirecrackerInteractiveSession:
+    tool = executable(root / "tool", "#!/bin/sh\n")
+    return FirecrackerInteractiveSession(
+        "vm-sparse", root / "run", tool, image, image, 1, 512, None, launcher=fake_launcher
+    )
+
+
+def cross_device(*args: object, **kwargs: object) -> None:
+    raise OSError(errno.EXDEV, "cross-device link")
+
+
+LATE_CALLERS = ["hash", "openswarm", "memo", "copy", "verify_intact", "stage_readonly"]
+
+
+@pytest.mark.parametrize("preallocated", [False, True], ids=["hole", "preallocated"])
+@pytest.mark.parametrize("caller", LATE_CALLERS)
+def test_late_data_is_refused_when_stat_does_not_change(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caller: str, preallocated: bool
+) -> None:
+    """A write within one tick of the file clock into allocated blocks changes no stat field."""
+    require_holes(root, preallocated=preallocated)
+    image = root / "image"
+    before = hashlib.sha256(sparse_image(image, 4 * MIB, (0, DATA))).hexdigest()
+    if preallocated:
+        with image.open("r+b") as handle:
+            os.posix_fallocate(handle.fileno(), 0, 4 * MIB)
+        os.utime(image, (1, 1))
+    vm = staging_session(root, image)
+    generation = firecracker.PinnedArtifactGeneration(
+        root, {"rootfs": image}, {"rootfs": before}, frozenset(), "x"
+    )
+    callers: dict[str, Callable[[], object]] = {
+        "hash": lambda: firecracker._sha256_file(image),
+        "openswarm": lambda: openswarm._sha256_file_uncached(image),
+        "memo": lambda: openswarm._sha256_file(image),
+        "copy": lambda: copy_beside(image),
+        "verify_intact": generation.verify_intact,
+        "stage_readonly": lambda: vm.stage_readonly(image, "rootfs.ext4"),
+    }
+    monkeypatch.setattr(os, "link", cross_device)
+    openswarm.clear_image_digest_cache()
+    real, first = os.fstat, dict[int, os.stat_result]()
+
+    def fstat(fd: int) -> os.stat_result:
+        info = real(fd)
+        return first.setdefault(info.st_ino, info)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fstat)
+        change_inside_hole(patch, image, write_late)
+        with pytest.raises(RuntimeError, match="changed while it was read"):
+            callers[caller]()
+    with image.open("rb") as handle:
+        assert handle.seek(3 * MIB) and handle.read(4) == b"late"
+    assert not (root / "copy").exists()
+    assert not list(vm.run_dir.iterdir())
+    # The memo has the same key as before, and must not have kept the old digest.
+    after = hashlib.sha256(image.read_bytes()).hexdigest()
+    assert openswarm._sha256_file(image) == after != before
+    openswarm.clear_image_digest_cache()
+
+
+def test_failed_replace_leaves_no_readonly_copy(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = root / "image"
+    sparse_image(image, MIB, (0, DATA))
+    vm = staging_session(root, image)
+
+    def replace(src: Path, dst: Path) -> None:
+        assert src.exists()
+        raise OSError(errno.ENOSPC, "replace failed")
+
+    monkeypatch.setattr(os, "link", cross_device)
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="replace failed"):
+        vm.stage_readonly(image, "rootfs.ext4")
+    assert not list(vm.run_dir.iterdir())
+
+
+def test_snapshot_that_changes_while_hashed_is_dropped(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        p.create().close()
+        key = p.cached()[0]
+
+        def changed(path: Path) -> str:
+            raise RuntimeError("file changed while it was read")
+
+        monkeypatch.setattr(p.artifact_cache.verified, "digest", changed)
+        vm = p.create()
+        try:
+            assert not vm.restored_from_snapshot
+        finally:
+            vm.close()
+        assert p.current_snapshot_dir(key) is None
+    finally:
+        p.close()
+
+
+def test_wrong_copy_digest_leaves_no_generation(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = root / "image"
+    sparse_image(image, MIB, (0, DATA))
+    cache = firecracker.ArtifactCache(root / "artifacts")
+    real = firecracker._copy_fd_and_hash
+
+    def copy(src_fd: int, dst: Path, *, mode: int) -> str:
+        real(src_fd, dst, mode=mode)
+        return "0" * 64
+
+    monkeypatch.setattr(firecracker, "_copy_fd_and_hash", copy)
+    try:
+        with pytest.raises(RuntimeError, match="changed during pinning"):
+            cache.pin((("rootfs", image, False, "rootfs"),), ("t",), scope="s")
+    finally:
+        cache.close()
+    assert not list((root / "artifacts").iterdir())
+
+
+def test_every_staging_caller_keeps_modes_and_holes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_holes(root)
+    image = root / "image"
+    plain = sparse_image(image, 4 * MIB, (0, DATA), (2 * MIB, DATA))
+    vm = staging_session(root, image)
+    digest = hashlib.sha256(plain).hexdigest()
+    cache = firecracker.ArtifactCache(root / "artifacts")
+    try:
+        specs = (("tool", root / "tool", True, "tool"), ("rootfs", image, False, "rootfs"))
+        generation, hashes = cache.pin(specs, ("t",), scope="s")
+    finally:
+        cache.close()
+    assert hashes[1] == digest
+    monkeypatch.setattr(os, "link", cross_device)
+    work, work_digest = vm.stage_work_disk_private(image)
+    assert work_digest == digest
+    staged = {
+        generation.files["rootfs"]: 0o444,
+        vm.stage_readonly(image, "rootfs.ext4"): 0o444,
+        work: 0o600,
+    }
+    for path, mode in staged.items():
+        assert path.read_bytes() == plain
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+        assert allocated(path) <= 256 * KIB
+    assert stat.S_IMODE(generation.files["tool"].stat().st_mode) == 0o500
+    # A guest can still fill the holes. Admission has to count that growth.
+    assert vm.handoff_work_disk(work) == vm.run_dir / "work.ext4"
+    assert vm.work_disk_allocated_mib() == 0

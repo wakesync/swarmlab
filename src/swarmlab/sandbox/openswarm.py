@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -12,12 +13,13 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -50,13 +52,86 @@ def _digest_cache_key(path: Path) -> _DigestCacheKey:
     return (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+# One reusable buffer stands in for every hole. It is also the largest chunk.
+ZERO_CHUNK = bytes(65536)
+_SEEK_UNSUPPORTED = frozenset({errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP})
+
+
+def _next_data(fd: int, offset: int, end: int) -> int:
+    """Return where data starts at or after ``offset``, at most ``end``."""
+    try:
+        return min(os.lseek(fd, offset, os.SEEK_DATA), end)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return end
+        if exc.errno in _SEEK_UNSUPPORTED:
+            # Unknown, so it has to be read.
+            return offset
+        raise
+
+
+def _data_end(fd: int, offset: int) -> int:
+    try:
+        end = os.lseek(fd, offset, os.SEEK_HOLE)
+    except OSError as exc:
+        if exc.errno in _SEEK_UNSUPPORTED:
+            return sys.maxsize
+        raise
+    # A plain read is right for a hole too, and always makes progress.
+    return end if end > offset else offset + len(ZERO_CHUNK)
+
+
+def _check_hole(fd: int, start: int, end: int) -> None:
+    """Refuse a range that was used as zeros if it holds anything else by now.
+
+    Timestamps and block counts cannot show this: a write into preallocated space within one
+    clock tick changes neither. Cached zero pages may be reported as data, so compare bytes.
+    """
+    while (start := _next_data(fd, start, end)) < end:
+        limit = min(_data_end(fd, start), end)
+        while start < limit:
+            chunk = os.pread(fd, min(len(ZERO_CHUNK), limit - start), start)
+            if not chunk or not ZERO_CHUNK.startswith(chunk):
+                raise RuntimeError("file changed while it was read")
+            start += len(chunk)
+    if os.fstat(fd).st_size < end:
+        raise RuntimeError("file changed while it was read")
+
+
+def read_sparse(fd: int) -> Iterator[bytes]:
+    """Yield the whole content of a regular file without reading its holes.
+
+    Each hole is checked after its zeros were used. Data written ahead of the reader is
+    therefore never missed: it is read, or ``RuntimeError`` is raised.
+    """
+    offset = data_end = 0
+    while True:
+        if offset >= data_end:
+            size = os.fstat(fd).st_size
+            if offset >= size:
+                # Only a read tells the end: the file may have grown, and procfs reports size 0.
+                data_end = sys.maxsize
+            elif (hole_end := _next_data(fd, offset, size)) > offset:
+                start = offset
+                while offset < hole_end:
+                    chunk = ZERO_CHUNK[: hole_end - offset]
+                    offset += len(chunk)
+                    yield chunk
+                _check_hole(fd, start, hole_end)
+                continue
+            else:
+                data_end = _data_end(fd, offset)
+        chunk = os.pread(fd, min(len(ZERO_CHUNK), data_end - offset), offset)
+        if not chunk:
+            return
+        offset += len(chunk)
+        yield chunk
+
+
 def _sha256_file_uncached(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
+        for chunk in read_sparse(handle.fileno()):
             hasher.update(chunk)
     return hasher.hexdigest()
 
@@ -377,7 +452,10 @@ def verify_microvm_attestation(
             if expected_kernel is None:
                 return False, "configured kernel_path is missing or unreadable"
         else:
-            file_kernel_sha = _sha256_file(config.kernel_path)
+            try:
+                file_kernel_sha = _sha256_file(config.kernel_path)
+            except RuntimeError as exc:
+                return False, f"configured kernel_path: {exc}"
             if expected_kernel is not None and not hmac.compare_digest(
                 file_kernel_sha, expected_kernel
             ):
@@ -397,7 +475,10 @@ def verify_microvm_attestation(
             if expected_rootfs is None:
                 return False, "configured rootfs_path is missing or unreadable"
         else:
-            file_rootfs_sha = _sha256_file(config.rootfs_path)
+            try:
+                file_rootfs_sha = _sha256_file(config.rootfs_path)
+            except RuntimeError as exc:
+                return False, f"configured rootfs_path: {exc}"
             if expected_rootfs is not None and not hmac.compare_digest(
                 file_rootfs_sha, expected_rootfs
             ):
