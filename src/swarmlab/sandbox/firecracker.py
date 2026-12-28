@@ -35,7 +35,7 @@ from typing import Literal, Self, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.contracts.models import HostTelemetry, SandboxKind
-from swarmlab.sandbox.openswarm import HOST_PATH, scrub_credentials
+from swarmlab.sandbox.openswarm import HOST_PATH, ZERO_CHUNK, read_sparse, scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.storage_hygiene import ScratchRule, SweepReport, sweep_stale_artifacts
 from swarmlab.sandbox.thin_storage import DmThinPool
@@ -193,41 +193,41 @@ def _copy_regular_file(src: str, dst: str) -> None:
 
 
 def _hash_fd(fd: int) -> str:
-    os.lseek(fd, 0, os.SEEK_SET)
     hasher = hashlib.sha256()
-    while True:
-        chunk = os.read(fd, _COPY_CHUNK_BYTES)
-        if not chunk:
-            break
+    for chunk in read_sparse(fd):
         hasher.update(chunk)
     return hasher.hexdigest()
 
 
 def _copy_fd_and_hash(src_fd: int, dst: Path, *, mode: int) -> str:
-    os.lseek(src_fd, 0, os.SEEK_SET)
+    """Copy to a new file and hash every byte. Holes and chunks of zeros become holes."""
     dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    hasher = hashlib.sha256()
     try:
-        while True:
-            chunk = os.read(src_fd, _COPY_CHUNK_BYTES)
-            if not chunk:
-                break
-            hasher.update(chunk)
-            view = memoryview(chunk)
-            written = 0
-            while written < len(view):
-                n = os.write(dst_fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write staging artifact")
-                written += n
-        os.fchmod(dst_fd, mode)
+        try:
+            hasher = hashlib.sha256()
+            total_size = 0
+            for chunk in read_sparse(src_fd):
+                hasher.update(chunk)
+                total_size += len(chunk)
+                if ZERO_CHUNK.startswith(chunk):
+                    os.lseek(dst_fd, total_size, os.SEEK_SET)
+                    continue
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = os.write(dst_fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write staging artifact")
+                    written += n
+            os.ftruncate(dst_fd, total_size)
+            os.fchmod(dst_fd, mode)
+        finally:
+            os.close(dst_fd)
+        return hasher.hexdigest()
     except BaseException:
-        os.close(dst_fd)
         with contextlib.suppress(OSError):
             dst.unlink()
         raise
-    os.close(dst_fd)
-    return hasher.hexdigest()
 
 
 def _file_digest(path: Path, *, executable: bool = False) -> str:
@@ -1633,7 +1633,12 @@ class FirecrackerInteractiveSession:
                     raise RestoreMiss("readonly copy requires full admission") from exc
                 tmp = self.run_dir / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
                 _copy_fd_and_hash(fd, tmp, mode=0o444)
-                os.replace(tmp, dst)
+                try:
+                    os.replace(tmp, dst)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
+                    raise
         finally:
             os.close(fd)
         return dst
@@ -2848,7 +2853,7 @@ class FirecrackerSnapshotPool:
                     return False
                 try:
                     actual = self.artifact_cache.verified.digest(target)
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     return False
             if not hmac.compare_digest(actual, expected):
                 return False
