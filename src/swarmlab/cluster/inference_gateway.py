@@ -1009,7 +1009,12 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
 
 
 class InferenceGatewayServer:
-    """Host-side HTTP inference proxy mapping secret per-slot tokens to real upstream auth."""
+    """Host-side HTTP inference proxy mapping secret per-slot tokens to real upstream auth.
+
+    Set ``max_connections`` above the peak number of simultaneous clients. Health
+    checks count, and idle connections hold a slot. Excess connections are closed
+    before dispatch, which clients can interpret as an ambiguous loss.
+    """
 
     def __init__(
         self,

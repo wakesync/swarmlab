@@ -15,8 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from swarmlab.cluster.config import InferenceGatewayConfig
-from swarmlab.cluster.inference_gateway import InferenceGatewayServer
-from swarmlab.cluster.turn_router import Reply, RoutingError, TurnRouter
+from swarmlab.cluster.gateway_lease import GatewaySlotPool
+from swarmlab.cluster.inference_gateway import InferenceGatewayServer, _GatewayThreadingHTTPServer
+from swarmlab.cluster.turn_router import Lease, Reply, RoutingError, TurnRouter
 
 KEY = "a" * 64
 OK = b'{"choices":[{"message":{"role":"assistant","content":"42"},"finish_reason":"stop"}],"usage":{"total_tokens":8}}'
@@ -257,12 +258,28 @@ def test_slot_byte_and_pending_limits_are_isolated(monkeypatch: pytest.MonkeyPat
         assert hit == ok
 
 
-@pytest.mark.parametrize("change", ["reset", "all", "bind", "unbind", "rotate"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "reset",
+        "all",
+        "bind",
+        "unbind",
+        "rotate",
+        "twice",
+        "handoff",
+        "restore",
+        "same_run",
+        "same_token",
+    ],
+)
 def test_fence_before_reservation(change: str, monkeypatch: pytest.MonkeyPatch) -> None:
     b = Backend()
     entered, resume = threading.Event(), threading.Event()
     with b.serve() as url, gateway(url) as g, ThreadPoolExecutor(1) as pool:
-        g.bind_slot_run("one", "old")
+        old = GatewaySlotPool(g, run_id="old", slot_prefix="")
+        new = GatewaySlotPool(g, run_id="new", slot_prefix="")
+        lease = old.acquire("one", "first")
         allowed = g.is_path_allowed
 
         def pause(path: str) -> bool:
@@ -281,15 +298,99 @@ def test_fence_before_reservation(change: str, monkeypatch: pytest.MonkeyPatch) 
             g.bind_slot_run("one", "new")
         elif change == "unbind":
             g.unbind_slot_run("one")
+        elif change == "twice":
+            g.reset_slot_budget("one")
+            g.reset_slot_budget("one")
+        elif change == "handoff":
+            assert old.release(lease)
+            lease = new.acquire("one", "second")
+        elif change == "same_run":
+            g.bind_slot_run("one", "old")
+        elif change == "same_token":
+            g.issue_slot_token("one", token=lease.token)
         else:
             g.issue_slot_token("one")
+            if change == "restore":
+                g.issue_slot_token("one", token=lease.token)
         resume.set()
-        assert pending.result()[0] == (401 if change == "rotate" else 409)
-        assert not b.calls and not g._slots and not g.router._slots
+        status, body = pending.result()
+        if change in ("same_run", "same_token"):
+            assert (status, body) == (200, OK)
+            assert b.calls == 1 and b.runs == ["old"]
+        else:
+            if change in ("rotate", "restore"):
+                assert status == 401
+            else:
+                assert status == 409 and json.loads(body) == {"error": "stale_slot_attempt"}
+            assert not b.calls and not g._slots and not g.router._slots
+        if change == "handoff":
+            assert request(g) == (200, OK)
+            assert b.runs == ["new"]
+            assert new.release(lease)
+        else:
+            assert old.release(lease)
         g.reset_slot_budget("one")
         g.bind_slot_run("one", "fresh")
         assert request(g) == (200, OK)
         assert b.calls == 1
+
+
+def test_preemption_after_reservation_before_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    b = Backend()
+    with b.serve() as url, gateway(url) as g:
+        check = g.router.check_lease
+
+        def preempt(lease: Lease) -> None:
+            assert g._slots["one"].tokens_reserved > 0
+            g.mark_preempting(lease.name)
+            check(lease)
+
+        monkeypatch.setattr(g.router, "check_lease", preempt)
+        body = b'{"messages":[]}'
+        assert request(g, body=body)[0] == 503
+        state = g._slots["one"]
+        assert not b.calls
+        assert (state.tokens_used, state.tokens_reserved) == ((len(body) + 3) // 4, 0)
+
+
+def test_explicit_cap_at_budget_edge() -> None:
+    b = Backend()
+    with b.serve() as url, gateway(url) as g:
+        body = b'{"max_tokens":7}'
+        g.config = g.config.model_copy(update={"default_token_budget": (len(body) + 3) // 4 + 7})
+        assert request(g, body=b'{"max_tokens":8}')[0] == 429
+        assert not b.calls
+        assert request(g, body=body) == (200, OK)
+        assert b.calls == 1
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_permit_release_on_base_exception(worker: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Run the listener and captured worker synchronously so SystemExit propagates to the test.
+    g = gateway("http://127.0.0.1")
+    with _GatewayThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler, g) as httpd:
+        threads: list[threading.Thread] = []
+
+        def start(thread: threading.Thread) -> None:
+            if not worker:
+                raise SystemExit
+            threads.append(thread)
+
+        def abort(_conn: object, _address: object) -> None:
+            raise SystemExit
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+        monkeypatch.setattr(httpd, "finish_request", abort)
+        with socket.create_connection(("127.0.0.1", httpd.server_port), timeout=2):
+            if worker:
+                httpd._accept_one()
+                assert httpd._handlers == 1
+                with pytest.raises(SystemExit):
+                    threads[0].run()
+            else:
+                with pytest.raises(SystemExit):
+                    httpd._accept_one()
+            assert httpd._handlers == 0
 
 
 def test_running_gateway_limit_stop_and_late_settlement() -> None:
@@ -301,6 +402,8 @@ def test_running_gateway_limit_stop_and_late_settlement() -> None:
         )
         with pytest.raises(ValueError):
             InferenceGatewayServer(config, upstream_api_key="synthetic", max_connections=0)
+        with pytest.raises(ValueError):
+            InferenceGatewayServer(config, upstream_api_key="synthetic", max_connections=True)
         with InferenceGatewayServer(config, upstream_api_key="synthetic", max_connections=1) as g:
             flight = pool.submit(request, g)
             assert b.started.wait(3)

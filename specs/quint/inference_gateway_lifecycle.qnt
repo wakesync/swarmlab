@@ -1,10 +1,12 @@
 // covered_files: src/swarmlab/core/inference_gateway.py, src/swarmlab/cluster/inference_gateway.py, src/swarmlab/cluster/turn_router.py
-// last_checked_digest: f291669e9856be3441815f3e93c22ff4497fb3d213dab1b8d17b809fd6cc3fe0
+// last_checked_digest: 87ecf68295e01d227afd9238855b59dccf45ad7839c338342f9d985863460b18
 // Schedule slices, not a product of all possible histories. One handler plus a
 // second connection/claim/reservation. Budget 3, prompt 1, explicit cap 1.
 // Retry uses the same uncapped request (default reserve 2 clipped to remaining).
 // Listener limit 1; other slices start with a granted permit and allow a rival.
 // A rival's admission and dispatch are contracted; its settlement is separate.
+// At most one revision change per schedule. Runtime tests, not this model,
+// check that revisions do not repeat across resets, handoffs and token rotation.
 // Host reset retires the ledger, not the pending claim or the backend lease.
 module inference_gateway_lifecycle {
   type Server = { lane:str, phase:str, active:int, stopped:bool, revision:str,
