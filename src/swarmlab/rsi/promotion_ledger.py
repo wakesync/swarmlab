@@ -76,6 +76,10 @@ from pathlib import Path
 from typing import Final, cast
 
 from swarmlab.contracts.hashing import canonical_json_bytes
+from swarmlab.core.srps_harness_rsi import (
+    validate_ledger_entry_transition,
+    validate_trusted_head_prefix,
+)
 
 __all__ = [
     "MAX_ENTRIES",
@@ -410,12 +414,10 @@ class _Chain:
             raise _Break(Reason.WRONG_LEDGER)
         if entry.loop is not self.loop:
             raise _Break(Reason.WRONG_LOOP)
-        if entry.sequence != len(self.entries) + 1:
-            raise _Break(Reason.SEQUENCE)
-        if entry.parent_digest != self.tip:
-            raise _Break(Reason.PARENT)
         self._check_rules(entry)
 
+        if not self.entries and entry.previous_artifact_sha256 is not None:
+            self._artifacts.add(entry.previous_artifact_sha256)
         self.entries.append(entry)
         self.tip = entry.entry_digest
         self._artifact_by_entry[entry.entry_digest] = entry.artifact_sha256
@@ -424,26 +426,35 @@ class _Chain:
         self._decisions.add(entry.decision_sha256)
 
     def _check_rules(self, entry: LedgerEntry) -> None:
-        artifact, previous = entry.artifact_sha256, entry.previous_artifact_sha256
-        if self.entries:
-            if previous != self.entries[-1].artifact_sha256:
-                raise _Break(Reason.PREVIOUS_ARTIFACT)
-        elif previous is not None:
-            self._artifacts.add(previous)
-
-        if entry.kind is EntryKind.ROLLBACK:
-            target = self._artifact_by_entry.get(entry.returns_to or "")
-            if target != artifact or artifact == previous:
-                raise _Break(Reason.ROLLBACK_TARGET)
-        elif entry.returns_to is not None:
-            raise _Break(Reason.ROLLBACK_TARGET)
-        elif artifact in self._artifacts:
-            raise _Break(Reason.ARTIFACT_REUSED)
-
-        if self._artifact_by_receipt.get(entry.holdout_receipt_sha256, artifact) != artifact:
-            raise _Break(Reason.RECEIPT_REPLAYED)
-        if entry.decision_sha256 in self._decisions:
-            raise _Break(Reason.DECISION_REPLAYED)
+        reason_map = {
+            "rights": Reason.RIGHTS,
+            "sequence": Reason.SEQUENCE,
+            "parent": Reason.PARENT,
+            "previous_artifact": Reason.PREVIOUS_ARTIFACT,
+            "rollback_target": Reason.ROLLBACK_TARGET,
+            "artifact_reused": Reason.ARTIFACT_REUSED,
+            "receipt_replayed": Reason.RECEIPT_REPLAYED,
+            "decision_replayed": Reason.DECISION_REPLAYED,
+        }
+        failure = validate_ledger_entry_transition(
+            sequence=entry.sequence,
+            expected_sequence=len(self.entries) + 1,
+            parent_digest=entry.parent_digest,
+            expected_parent=self.tip,
+            rights_lane=entry.rights_lane,
+            green_lane=_GREEN,
+            kind=entry.kind.value,
+            artifact_sha256=entry.artifact_sha256,
+            previous_artifact_sha256=entry.previous_artifact_sha256,
+            current_artifact=self.entries[-1].artifact_sha256 if self.entries else None,
+            returns_to=entry.returns_to,
+            artifact_by_entry=self._artifact_by_entry,
+            seen_artifacts=self._artifacts,
+            receipt_artifact=self._artifact_by_receipt.get(entry.holdout_receipt_sha256),
+            decision_seen=entry.decision_sha256 in self._decisions,
+        )
+        if failure is not None:
+            raise _Break(reason_map[failure])
 
     def load(self, data: bytes, trusted_head: LedgerHead | None) -> None:
         """Accept a whole file, then hold it to the trusted head if there is one."""
@@ -461,9 +472,20 @@ class _Chain:
             raise LedgerDamaged(Reason.TORN, len(lines) + 1)
         if trusted_head is None:
             return
-        if len(self.entries) < trusted_head.count:
+        digest_at = (
+            self.entries[trusted_head.count - 1].entry_digest
+            if len(self.entries) >= trusted_head.count
+            else None
+        )
+        prefix_err = validate_trusted_head_prefix(
+            entry_count=len(self.entries),
+            trusted_count=trusted_head.count,
+            digest_at_trusted=digest_at,
+            trusted_digest=trusted_head.digest,
+        )
+        if prefix_err == "shorter":
             raise LedgerDamaged(Reason.SHORTER, len(self.entries) + 1)
-        if self.entries[trusted_head.count - 1].entry_digest != trusted_head.digest:
+        if prefix_err == "diverges":
             raise LedgerDamaged(Reason.DIVERGES, trusted_head.count)
 
 

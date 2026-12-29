@@ -22,11 +22,12 @@ from typing import cast
 # on any listed edge the code does not use, so a new edge is a deliberate,
 # reviewed widening and a removed one must tighten the table.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
-    # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
+    # Layer 0: models, hashing, ledger, frontier math. Core depends on nothing internal;
+    # contracts may delegate pure decisions to core.
     "core": frozenset(),
-    "contracts": frozenset(),
-    # Telemetry is a domain-agnostic firehose over contracts only.
-    "telemetry": frozenset({"swarmlab.contracts"}),
+    "contracts": frozenset({"swarmlab.core"}),
+    # Telemetry is a domain-agnostic firehose over contracts and pure core decisions.
+    "telemetry": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     # Layer 1: sandbox and harness use contracts and deterministic core.
     # The live agent talks to workers over HTTP and never imports the sandbox.
     "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),

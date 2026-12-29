@@ -557,7 +557,11 @@ class DmThinPool:
         try:
             if i in self.nodes:
                 node = Path(self.nodes[i])
-                if os.path.lexists(node):
+                try:
+                    os.lstat(node)
+                except FileNotFoundError:
+                    pass  # Any other error keeps the mapping for a later sweep.
+                else:
                     entry = node.lstat()
                     if not stat.S_ISBLK(entry.st_mode) or entry.st_rdev != self.verify_mapper(
                         i, Path("/dev/mapper") / self.name(i)
