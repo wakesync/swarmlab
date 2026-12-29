@@ -101,8 +101,9 @@ def expected(v: View) -> Iterator[View]:
                 ("unbound", ("active", name, True)),
             ):
                 after = replace(v.disk(v.cursor, left, event), cursor=v.cursor + 1)
-                bound = ("staged", v.cursor) if event == "snapshot" else ("staging", 0)
-                after = after.guest(n, (*bound, vmm, policy, drive), event)
+                failed: Guest = ("staging", 0, vmm, policy, drive)
+                staged: Guest = ("staged", v.cursor, vmm, policy, drive)
+                after = after.guest(n, staged if event == "snapshot" else failed, event)
                 if event == "unbound":
                     after = replace(after, pending=v.pending | {v.cursor})
                 yield after
