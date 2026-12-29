@@ -43,11 +43,17 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from statistics import median
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from swarmlab.contracts.hashing import canonical_json, canonical_sha256, sha256_text
+from swarmlab.core.srps_harness_rsi import (
+    LineageProjection,
+    apply_earlier_regression,
+    classify_rollback_look,
+    select_verified_baseline,
+)
 
 type Loop = Literal["loop1_policy", "loop2_checkpoint"]
 _PLACEHOLDERS = frozenset(("0" * 64, sha256_text("")))
@@ -247,52 +253,27 @@ class _Refusal(Exception):
 
 
 def _reference(plan: Plan) -> Window:
-    seen: dict[str, str] = {}
-    excluded: set[str] = set()
-    artifacts: set[str] = set()
-    prior: Entry | None = None
-    for number, e in enumerate(plan.lineage, 1):
-        if e.sequence != number or e.entry_digest in seen or e.entry_digest == e.parent_digest:
-            raise _Refusal("Invalid lineage order or repeated entry.")
-        if prior and (
-            e.parent_digest != prior.entry_digest
-            or e.previous_artifact_sha256 != prior.artifact_sha256
-            or e.loop != prior.loop
-        ):
-            raise _Refusal("Broken lineage link or loop mismatch.")
-        if not prior and e.previous_artifact_sha256:
-            artifacts.add(e.previous_artifact_sha256)
-        if e.kind == "rollback":
-            if (
-                not prior
-                or seen.get(e.returns_to or "") != e.artifact_sha256
-                or prior.artifact_sha256 == e.artifact_sha256
-            ):
-                raise _Refusal("Invalid rollback target.")
-            target = next(
-                i for i, item in enumerate(plan.lineage) if item.entry_digest == e.returns_to
-            )
-            excluded.update(
-                item.artifact_sha256
-                for item in plan.lineage[target + 1 : number - 1]
-                if item.artifact_sha256 != e.artifact_sha256
-            )
-        elif e.returns_to is not None or e.artifact_sha256 in artifacts:
-            raise _Refusal("Invalid promotion or artifact reuse.")
-        if e.quarantined:
-            excluded.add(e.artifact_sha256)
-        artifacts.add(e.artifact_sha256)
-        seen[e.entry_digest] = e.artifact_sha256
-        prior = e
-    if not prior or prior.accepted is not None or prior.artifact_sha256 in excluded:
-        raise _Refusal("Missing or ineligible active artifact. Request manual review.")
-    excluded.add(prior.artifact_sha256)
-    for e in reversed(plan.lineage[:-1]):
-        if e.accepted and e.artifact_sha256 not in excluded:
-            return e.accepted
-    raise _Refusal(
-        "No eligible known-good artifact. Freeze promotion and collect a verified baseline for manual review."
+    projections = tuple(
+        LineageProjection(
+            loop=e.loop,
+            sequence=e.sequence,
+            entry_digest=e.entry_digest,
+            parent_digest=e.parent_digest,
+            artifact_sha256=e.artifact_sha256,
+            previous_artifact_sha256=e.previous_artifact_sha256,
+            kind=e.kind,
+            returns_to=e.returns_to,
+            quarantined=e.quarantined,
+            has_accepted=e.accepted is not None,
+        )
+        for e in plan.lineage
     )
+    baseline_idx, _, refusal = select_verified_baseline(projections)
+    if refusal is not None or baseline_idx is None:
+        raise _Refusal(refusal or "Invalid lineage.")
+    baseline = plan.lineage[baseline_idx].accepted
+    assert baseline is not None
+    return baseline
 
 
 def _validate_windows(data: Evidence, baseline: Window) -> None:
@@ -452,11 +433,16 @@ def evaluate(
         if r.look is not None and any(s.significant and s.practical for s in r.signals)
     )
     if earlier:
-        latest = latest.model_copy(update={"causes": ("earlier_regression", *latest.causes)})
-        if latest.verdict != "ROLLBACK":
+        merged_verdict, merged_causes = apply_earlier_regression(
+            verdict=latest.verdict,
+            causes=latest.causes,
+            has_earlier_regression=True,
+        )
+        latest = latest.model_copy(update={"causes": cast(tuple[WarningCode, ...], merged_causes)})
+        if merged_verdict != "ROLLBACK":
             latest = latest.model_copy(
                 update={
-                    "verdict": "WARN",
+                    "verdict": cast(Verdict, merged_verdict),
                     "code": "earlier_regression",
                     "reason": _WARNING_TEXT["earlier_regression"],
                 }
@@ -485,33 +471,25 @@ def _assess(plan: Plan, baseline: Window, current: Window) -> Result:
     worst_pass = worst_timeout = False
     if any(c.infrastructure_errors for c in counts):
         worst_pass, worst_timeout = _worst_case(baseline, current, plan, alpha)
-    causes: list[WarningCode] = []
-    if any(c.infrastructure_errors / c.attempts >= plan.infra_rate for c in counts):
-        causes.append("infra_high")
-    if plan.design_effect is None:
-        causes.append("dependence_unknown")
-    if 0.5**voting > alpha:
-        causes.append("sample_too_small")
     confirmed = [s.significant and s.practical for s in signals]
-    rollback = not causes and any(confirmed)
-    if causes and any(confirmed):
-        causes.insert(0, "regression_unconfirmed")
-    if (worst_pass and not confirmed[0]) or (worst_timeout and not confirmed[1]):
-        causes.append("infra_could_conceal")
-    if any(s.significant and not s.practical for s in signals):
-        causes.append("significant_not_practical")
-    if any(s.practical and not s.significant for s in signals):
-        causes.append("practical_not_significant")
-    verdict: Verdict
-    if rollback:
-        verdict, reason = (
-            "ROLLBACK",
-            "Significant and practically important regression. Review restoration of last good artifact.",
-        )
-    elif causes:
-        verdict, reason = "WARN", _WARNING_TEXT[causes[0]]
+    raw_verdict, raw_causes = classify_rollback_look(
+        infra_high=any(c.infrastructure_errors / c.attempts >= plan.infra_rate for c in counts),
+        dependence_unknown=plan.design_effect is None,
+        sample_too_small=0.5**voting > alpha,
+        confirmed_signals=confirmed,
+        worst_case_conceal=(worst_pass and not confirmed[0])
+        or (worst_timeout and not confirmed[1]),
+        significant_not_practical=any(s.significant and not s.practical for s in signals),
+        practical_not_significant=any(s.practical and not s.significant for s in signals),
+    )
+    verdict = cast(Verdict, raw_verdict)
+    causes = cast(tuple[WarningCode, ...], raw_causes)
+    if verdict == "ROLLBACK":
+        reason = "Significant and practically important regression. Review restoration of last good artifact."
+    elif verdict == "WARN":
+        reason = _WARNING_TEXT[causes[0]]
     else:
-        verdict, reason = "HOLD", "No regression criterion met at this look."
+        reason = "No regression criterion met at this look."
     return Result(
         verdict=verdict,
         reason=reason,
@@ -521,7 +499,7 @@ def _assess(plan: Plan, baseline: Window, current: Window) -> Result:
         last_good_sha256=baseline.artifact_sha256,
         look=current.number,
         code=causes[0] if verdict == "WARN" else None,
-        causes=tuple(causes),
+        causes=causes,
         worst_case_pass_alarm=worst_pass,
         worst_case_timeout_alarm=worst_timeout,
         max_looks=plan.max_looks,

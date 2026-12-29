@@ -30,6 +30,7 @@ RECOVERY = "durable_recovery"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 FIXED = {
     "task_ownership": (
@@ -425,6 +426,40 @@ FIXED = {
             "failedAuditRefused",
         ),
     ),
+    SRPS_RSI: (
+        (
+            "inv_ticket_mode_valid",
+            "inv_failed_research_no_publish",
+            "inv_publisher_witness_disjoint",
+            "inv_publication_recomputation_bound",
+            "inv_heldout_unleaked",
+            "inv_claims_supported",
+            "inv_incomplete_never_valid",
+            "inv_proposer_blinded",
+            "inv_promotion_fail_closed",
+            "inv_ledger_monotonic_chain",
+            "inv_rollback_target_verified",
+            "inv_rollback_guard_anchored",
+            "inv_earlier_regression_sticky",
+            "inv_retired_artifacts_excluded",
+        ),
+        (
+            "pubVerifiedValid",
+            "pubEmpiricalIncomplete",
+            "pubKeyOverlapRefused",
+            "pubRecompRefused",
+            "pubHeldoutLeakRefused",
+            "pubClaimRefused",
+            "proposerBlindedRefusal",
+            "promotionRefused",
+            "promotionSucceeded",
+            "baselineAccepted",
+            "rollbackExecuted",
+            "stickyEarlierWarn",
+            "guardRefusedUnanchored",
+            "retiredArtifactPreserved",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
@@ -607,6 +642,21 @@ CONTROLS = (
     (GROUNDING, "buggyReceiptStep", 35, "inv_receipt_bound"),
     (GROUNDING, "buggyAuditStep", 35, "inv_training_authorized"),
     (GROUNDING, "buggySignalStep", 35, "inv_training_has_signal"),
+    (SRPS_RSI, "buggyTicketModeStep", 35, "inv_ticket_mode_valid"),
+    (SRPS_RSI, "buggyFailedPublishStep", 35, "inv_failed_research_no_publish"),
+    (SRPS_RSI, "buggyKeyOverlapStep", 35, "inv_publisher_witness_disjoint"),
+    (SRPS_RSI, "buggyRecompStep", 35, "inv_publication_recomputation_bound"),
+    (SRPS_RSI, "buggyHeldoutLeakStep", 35, "inv_heldout_unleaked"),
+    (SRPS_RSI, "buggyBadClaimStep", 35, "inv_claims_supported"),
+    (SRPS_RSI, "buggyIncompleteValidStep", 35, "inv_incomplete_never_valid"),
+    (SRPS_RSI, "buggyUnblindProposerStep", 35, "inv_proposer_blinded"),
+    (SRPS_RSI, "buggyGateBypassStep", 35, "inv_promotion_fail_closed"),
+    (SRPS_RSI, "buggyLedgerReuseStep", 35, "inv_ledger_monotonic_chain"),
+    (SRPS_RSI, "buggyLedgerTruncateStep", 35, "inv_ledger_monotonic_chain"),
+    (SRPS_RSI, "buggyUnverifiedRollbackStep", 35, "inv_rollback_target_verified"),
+    (SRPS_RSI, "buggyUnanchoredRollbackStep", 35, "inv_rollback_guard_anchored"),
+    (SRPS_RSI, "buggyStickyHoldStep", 35, "inv_earlier_regression_sticky"),
+    (SRPS_RSI, "buggyRetiredBaselineStep", 35, "inv_retired_artifacts_excluded"),
 )
 
 
