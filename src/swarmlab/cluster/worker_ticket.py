@@ -27,6 +27,7 @@ from swarmlab.contracts.ticket import (
     signed_bytes,
     ticket_id,
 )
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from . import ed25519
 from .evidence_outbox import MAX_BATCH, Outbox
@@ -57,7 +58,7 @@ class Journal(Store):
         with super().tx(guard, event):
             # Under BEGIN IMMEDIATE, never stack cleanup on an unacknowledged commit.
             assert isinstance(self.supervisor, SupervisorClient)
-            if self.head() != self.supervisor.cp:
+            if not protocol.may_append(self.head(), self.supervisor.cp):
                 raise OSError("journal checkpoint pending")
             yield
 
@@ -188,21 +189,22 @@ class TicketEnforcer:
                 "SELECT tx_digest,event FROM journal_chain JOIN transitions USING(lsn) WHERE lsn=?",
                 (n,),
             ).fetchone() or (None, None)
-            if not isinstance(tx, str) or len(tx) != 64:
+            if not isinstance(event, str) or not isinstance(tx, str) or len(tx) != 64:
                 raise ValueError("invalid pending transaction digest")
             # Verify chain order, not row images: the local writer owns tx_digest.
             expected = sha(
                 DOMAIN + bytes.fromhex(sup.cp[1]) + n.to_bytes(8, "big") + bytes.fromhex(tx)
             )
-            if chain != expected:
+            resume = protocol.resume(head, sup.cp, chain == expected, event, s.epoch, sup.floor)
+            if resume == "retire":
                 self.retire()
-            if event == "takeover":
-                require(s.epoch == sup.floor + 1 and s.epoch < MAX)
+            if resume == "fence":
+                require(s.epoch < MAX)
                 require(s.sql("SELECT fence_acked FROM writer").fetchone()[0] == 0)
                 require(sup.fence(s.epoch, head) == (s.epoch, sup.boot))
                 sup.floor = s.epoch
             else:
-                require(s.epoch == sup.floor and sup.checkpoint(s.epoch, head))
+                require(resume == "checkpoint" and sup.checkpoint(s.epoch, head))
             require(sup.cp == head)
         if not sup.floor == s.epoch < MAX:
             self.retire()
@@ -252,8 +254,11 @@ class TicketEnforcer:
                     dispatched = s.sql(
                         "SELECT 1 FROM transitions WHERE event=?", ("dispatch:" + row["attempt"],)
                     ).fetchone()
-                    zero = boots and row["state"] == "committed" and not dispatched
-                    item = {"fate": "never_started" if zero else "ambiguous_maybe_ran"}
+                    item = {
+                        "fate": protocol.missing_child_fate(
+                            bool(boots) and row["state"] != "running", bool(dispatched)
+                        )
+                    }
                 self.finish(p, start, item, boots != [self.boot_id])
         for row in s.sql(
             "SELECT ticket_id FROM tombstones WHERE sign_state='pending_sign'"
@@ -376,8 +381,8 @@ class TicketEnforcer:
             sql = "UPDATE admissions SET state='closing' WHERE ticket_id=? AND owner_epoch=? AND state IN ('committed','running','closing')"
             cas(s.sql(sql, (tid, s.epoch)))
         end = item.get("stopped_bt_ms") or bt()
-        elapsed = 0 if reboot else max(0, end - start)
-        run = 0 if reboot else max(0, end - (item.get("started_bt_ms") or end))
+        elapsed = 0 if zero or reboot else max(0, end - start)
+        run = 0 if zero or reboot else max(0, end - (item.get("started_bt_ms") or end))
         used = dict(
             vcpus=0 if zero else r["vcpus"],
             mem_mib=0 if zero else r["mem_mib"],
@@ -403,7 +408,7 @@ class TicketEnforcer:
             profile=r["profile"],
             used=used,
             exit="operator_failure" if unknown else "launch_failed" if zero else fate,
-            measure="unknown" if unknown or reboot else "complete",
+            measure="unknown" if unknown or (reboot and not zero) else "complete",
         )
         if fate == "ok":
             u["result"] = sha(packed({"code": item["code"]}))
@@ -469,14 +474,18 @@ class TicketEnforcer:
         oid = s.sql("SELECT id FROM commit_evidence WHERE ticket_id=?", (tid,)).fetchone()[0]
         try:
             for _ in range(8):
-                if oid in self.flush():
+                authorized = oid in self.flush()
+                if protocol.may_dispatch(
+                    s.sql("SELECT state FROM admissions WHERE ticket_id=?", (tid,)).fetchone()[0],
+                    authorized,
+                ):
                     break
             else:
                 raise ValueError("commit not acknowledged")
         except Exception:
             # No CREATE has been dispatched. A lost E response is retried by
             # the outbox, never interpreted as authority to launch later.
-            if not self.out.retired and s.head() == self.sup.cp:
+            if not self.out.retired and protocol.may_append(s.head(), self.sup.cp):
                 self.finish(p, start, {"fate": "never_started"})
             raise
         permit = s.sql(

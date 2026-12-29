@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from runpy import run_path
 from typing import Any, Literal, cast
 from unittest.mock import Mock, patch
 
@@ -75,6 +76,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
 )
 from swarmlab.harness.live_agent import (
+    _GUEST_TRUNCATION_MARKER,
     AgentLimits,
     BudgetExceededError,
     BudgetMeter,
@@ -104,6 +106,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.rlvr import RLVREnvClient, RLVREnvError, RLVREnvServer, verifiers_rollout_adapter
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
+from swarmlab.sandbox.protocol import TRUNCATION_MARKER
 from witness_signing import WITNESS_KEY, sign_reply
 
 
@@ -2039,6 +2042,112 @@ def test_hostile_replay_envelope_is_checked_too(
     assert outcome.receipt is not None and outcome.receipt.verdict is Verdict.ERROR
     assert "hostile mutant #0" in (outcome.receipt.failure_reason or "")
     assert outcome.receipt.security_acceptance is False
+
+
+GUEST_AGENT = run_path(
+    str(Path(__file__).resolve().parents[1] / "scripts/ticket_rootfs/swarm_vsock_agent.py")
+)
+# More than the 640 KiB the guest agent keeps of each stream.
+FLOOD = "head -c 700000 /dev/zero | tr '\\0' x"
+CUT = "anti-vacuity: hostile mutant #{} output was cut (failing closed)"
+
+
+def _guest_bash(cwd: Path, cmd: str, timeout: int) -> tuple[int, str, str, bool]:
+    """Run one verify command through the real guest agent instead of a plain shell."""
+    run = cast(Callable[..., dict[str, Any]], GUEST_AGENT["run_command"])
+    reply = run(cmd, str(cwd), timeout, {"PATH": "/usr/bin:/bin"}, ())
+    return reply["exit_code"], reply["stdout"], reply["stderr"], False
+
+
+def test_guest_truncation_marker_has_one_text() -> None:
+    assert _GUEST_TRUNCATION_MARKER == TRUNCATION_MARKER == GUEST_AGENT["TRUNCATION_MARKER"]
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        pytest.param(FLOOD, CUT.format(0), id="accepted-cut-stdout"),
+        pytest.param(f"({FLOOD}) >&2", CUT.format(0), id="accepted-cut-stderr"),
+        pytest.param(f"{FLOOD}; ({FLOOD}) >&2", CUT.format(0), id="accepted-cut-both"),
+        pytest.param(f"{FLOOD}; exit 3", CUT.format(0), id="rejected-cut-stdout"),
+        pytest.param(f"({FLOOD}) >&2; exit 3", CUT.format(0), id="rejected-cut-stderr"),
+        pytest.param(
+            "true", "anti-vacuity: hostile mutant #0 was accepted (exit 0)", id="accepted-short"
+        ),
+        pytest.param("exit 3", None, id="rejected-short"),
+    ],
+)
+def test_hostile_replay_with_cut_output_fails_closed(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    reason: str | None,
+) -> None:
+    monkeypatch.setattr(workers[1], "_bash", _guest_bash)
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("bash", "-c", command),)))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and receipt.failure_reason == reason
+    if reason is None:
+        assert receipt.verdict is Verdict.PASS
+        assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+    else:
+        assert receipt.verdict is Verdict.REJECTED_VACUOUS
+        assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
+        assert receipt.metric_value is None and receipt.metrics == {}
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_signed_second_hostile_replay_with_cut_output_is_not_attested(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    cut: bool,
+) -> None:
+    monkeypatch.setattr(workers[1], "_bash", _guest_bash)
+    workers[1].signed = True
+    second = ("bash", "-c", FLOOD) if cut else ("bash", "-c", "exit 3")
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",), second)))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and len(workers[1].verifies) == 3
+    if cut:
+        assert receipt.verdict is Verdict.REJECTED_VACUOUS
+        assert receipt.failure_reason == CUT.format(1)
+        assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
+        assert receipt.metric_value is None and receipt.metrics == {}
+        assert receipt.hostile_attestations is None and receipt.signature_hex is None
+    else:
+        assert receipt.verdict is Verdict.PASS
+        assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+        assert receipt.signature_hex is not None
+        assert receipt.hostile_attestations is not None and len(receipt.hostile_attestations) == 2
+
+
+@pytest.mark.parametrize(
+    ("code", "timed_out", "reason"),
+    [(124, True, "timed out (failing closed)"), (0, False, "was accepted (exit 0)")],
+)
+def test_cut_output_keeps_the_older_hostile_reasons(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    code: int,
+    timed_out: bool,
+    reason: str,
+) -> None:
+    def cut(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        if body["verify_cmd"] == "false":
+            envelope["runner_receipt"].update(
+                exit_code=code, timed_out=timed_out, stderr=f"\n{TRUNCATION_MARKER}\n"
+            )
+
+    workers[1].on_verify = cut
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.failure_reason == f"anti-vacuity: hostile mutant #0 {reason}"
 
 
 @pytest.mark.parametrize("value", [None, 1, "true", False])
