@@ -937,6 +937,10 @@ def test_hostile_record_truth_table() -> None:
         ACCEPT_LINE,
         "",
         REJECT_LINE.rstrip(),
+        REJECT_LINE.lower(),
+        REJECT_LINE.replace("\n", "\r\n"),
+        ACCEPT_LINE.lower(),
+        ACCEPT_LINE.replace("\n", "\r\n"),
         "x" + REJECT_LINE,
         REJECT_LINE * 2,
         REJECT_LINE + " ",
@@ -944,7 +948,7 @@ def test_hostile_record_truth_table() -> None:
     for code, text, err, timeout, cut, clean in product(
         (0, 1, 42, 124, 126, 127, 137, 139, -9),
         records,
-        ("", "warning", None),
+        ("", "warning", " \t\n", None),
         (True, False),
         (True, False),
         (True, False),
@@ -1012,6 +1016,16 @@ def test_signed_hostile_history_needs_positive_proof() -> None:
     attempt = _attempt(problem)
     good = _receipt(problem, attempt, hostile=(REJECT_CMD,))
     assert receipt_evidence_supported(good)
+    fields = ("signature_hex", "signer_pubkey_hex", "hostile_set_sha256", "hostile_attestations")
+    limited = _seal(
+        good.model_copy(update={**dict.fromkeys(fields), "evidence_level": EvidenceLevel.LIMITED})
+    )
+    assert receipt_evidence_supported(limited)
+    assert not receipt_evidence_supported(limited, trusted_pubkeys=(KEY.public_key_hex,))
+    assert not receipt_evidence_supported(limited, require_signed=True)
+    for field in fields:
+        partial = _seal(limited.model_copy(update={field: getattr(good, field)}))
+        assert not receipt_evidence_supported(partial), field
     for level in (EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE):
         unsigned = _seal(
             good.model_copy(
@@ -1041,3 +1055,95 @@ def test_signed_hostile_history_needs_positive_proof() -> None:
             _seal(old.model_copy(update={"evidence_level": EvidenceLevel.LIMITED}))
         )
         assert live.measured_candidate(problem, attempt, [good, old], EvidenceLevel.LIMITED) is None
+
+
+def test_hostile_proof_checks_every_committed_command_in_order() -> None:
+    from witness_signing import REJECT_CMD
+
+    problem = _problem()
+    attempt = _attempt(problem)
+    commands = (REJECT_CMD, "check-other --swarmlab-hostile-v1")
+    good = _receipt(problem, attempt, hostile=commands)
+    donor = _receipt(problem, attempt, hostile=commands, nonce="1" * 32, run_id="run-2")
+    assert verify_receipt_signature(good) and verify_receipt_signature(donor)
+    assert good.hostile_attestations and donor.hostile_attestations
+    first, second = good.hostile_attestations
+    for proofs in (
+        (second, first),
+        (first,),
+        (first, first),
+        (first, donor.hostile_attestations[1]),
+    ):
+        forged = _seal(good.model_copy(update={"hostile_attestations": proofs}))
+        assert not verify_receipt_signature(forged)
+
+    # Re-sign the second proof so only the cross-run uniqueness check can reject it.
+    assert good.daemon_id and good.patch_sha256 and good.request_nonce and good.run_id
+    for nonce, run in (
+        (first.request_nonce, second.run_id),
+        (second.request_nonce, first.run_id),
+        (good.request_nonce, second.run_id),
+        (second.request_nonce, good.run_id),
+    ):
+        payload = witness_receipt_signing_payload(
+            daemon_id=good.daemon_id,
+            run_id=run,
+            request_nonce=nonce,
+            base_sha=good.replayed_from_base_sha,
+            patch_sha256=good.patch_sha256,
+            command_sha256=second.command_sha256,
+            environment_digest=good.environment_digest,
+            stdout_sha256=second.stdout_sha256,
+            stderr_sha256=second.stderr_sha256,
+            security_acceptance=good.security_acceptance,
+            witness_outcome="hostile_rejected_v1",
+            problem_id=good.problem_id,
+            hostile_set_sha256=good.hostile_set_sha256,
+            hostile_parent_nonce=good.request_nonce,
+        )
+        collision = second.model_copy(
+            update=dict(request_nonce=nonce, run_id=run, signature_hex=KEY.sign(payload).hex())
+        )
+        forged = _seal(good.model_copy(update={"hostile_attestations": (first, collision)}))
+        assert not verify_receipt_signature(forged)
+
+
+def test_daemon_never_signs_rejection_with_stderr(jailed_env: Any) -> None:
+    from witness_signing import REJECT_CMD
+
+    daemon, _, bare, sha = jailed_env(
+        verify_reply=CommandResult(
+            exit_code=42, stdout=REJECT_LINE, stderr="warning", elapsed_ms=1.0, guest_uid=1000
+        )
+    )
+    code, body = _verify(
+        daemon,
+        bare,
+        sha,
+        request_nonce=NONCE,
+        verify_cmd=REJECT_CMD,
+        hostile_set_sha256="a" * 64,
+        hostile_parent_nonce="1" * 32,
+    )
+    assert code == 200
+    result = live.parse_verify_envelope(body)
+    assert result.signature_hex and result.signer_pubkey_hex
+    assert result.exit_code == 42 and result.stdout == REJECT_LINE and result.stderr == "warning"
+    payload = witness_receipt_signing_payload(
+        daemon_id=result.daemon_id,
+        run_id=result.run_id,
+        request_nonce=NONCE,
+        base_sha=sha,
+        patch_sha256=result.patch_sha256,
+        command_sha256=result.verify_cmd_sha256,
+        environment_digest=result.environment_digest,
+        stdout_sha256=live.sha256_utf8(REJECT_LINE),
+        stderr_sha256=live.sha256_utf8("warning"),
+        security_acceptance=result.security_acceptance,
+        witness_outcome="fail",
+        hostile_set_sha256="a" * 64,
+        hostile_parent_nonce="1" * 32,
+    )
+    assert verify_ed25519_signature(
+        bytes.fromhex(result.signer_pubkey_hex), payload, bytes.fromhex(result.signature_hex)
+    )

@@ -281,6 +281,29 @@ def test_real_hostile_commands(tmp_path: Path) -> None:
         frozen.replace("policy = screen(source)", "policy = screen(BASELINES[task.family])")
     )
     assert _result(repo, argv) == (0, b"SWARMLAB-HOSTILE-V1 ACCEPT\n", b"")
+    # Keep the successful negative verdict but falsely attribute it to the control.
+    passing = bench.read_text()
+    bench.write_text(
+        passing.replace(
+            '"candidate_sha256": digest,',
+            '"candidate_sha256": hashlib.sha256(BASELINES[task.family].encode()).hexdigest(),',
+        )
+    )
+    assert _result(repo, argv)[:2] == (1, b"")
+    # A quality failure must actually exceed the bound, not just name the gate.
+    bench.write_text(
+        frozen.replace(
+            '"missed_turn_rate": str(row.missed_turn_rate)', '"missed_turn_rate": "1/20"'
+        )
+    )
+    assert _result(repo, argv)[:2] == (2, b"")
+    bench.write_text(
+        frozen.replace(
+            "payload = format_fleet_stdout(task, source, result)",
+            'sys.stderr.write("unexpected")\n    payload = format_fleet_stdout(task, source, result)',
+        )
+    )
+    assert _result(repo, argv)[:2] == (1, b"")
     # A failed positive control is not a mutant admission.
     bench.write_text(
         frozen.replace('"turn_taking_loss": float(m.turn_taking_loss)', '"turn_taking_loss": -1.0')
