@@ -770,7 +770,10 @@ def test_last_episode_overrun(
         return original(starting=starting, **kwargs)
 
     monkeypatch.setattr(meter, "stop_reason", check)
+    fallback = Mock(wraps=runner._end_reason)
+    monkeypatch.setattr(runner, "_end_reason", fallback)
     summary = runner.run()
+    fallback.assert_not_called()
     assert skipped and summary.stop_reason == "cluster budget overrun"
     assert summary.episodes_finished == 1 and meter.overrun_usd == 0.8
 
@@ -843,3 +846,271 @@ def test_exhausted_does_not_serialize_writers(
         finally:
             release.set()
         assert not check.result(timeout=2)
+
+
+# Independent end-of-run oracle. A worker failure propagates after cleanup;
+# it is not a returned CLI code. Jail failures use the CLI's stderr-only path.
+_COMPLETE = "episodes complete"
+_EMPTY = "cluster budget exhausted"
+_REFUSED = "budget exhausted before first call"
+_OPERATOR = "signal 15"
+_JAIL = fleet_runner._JAIL_ERROR
+_SLOT = "worker slot-00: RuntimeError"
+_OVERRUN = "cluster budget overrun"
+_TIMEOUT = "final budget snapshot unavailable"
+_INVALID = "invalid final budget record"
+_INITIAL = {
+    "none": "",
+    "exhausted": _EMPTY,
+    "refused": _REFUSED,
+    "operator": _OPERATOR,
+    "jail": _JAIL,
+    "slot": _SLOT,
+}
+# Columns: fine, exhausted, overrun, timeout, damaged.
+_ENDINGS = {
+    "none": (_COMPLETE, _EMPTY, _OVERRUN, _TIMEOUT, _INVALID),
+    "exhausted": (_EMPTY, _EMPTY, _OVERRUN, _TIMEOUT, _INVALID),
+    "refused": (_REFUSED, _REFUSED, _OVERRUN, _TIMEOUT, _INVALID),
+    "operator": (_OPERATOR, _OPERATOR, _OVERRUN, _TIMEOUT, _INVALID),
+    "jail": (_JAIL, _JAIL, _JAIL, _JAIL, _JAIL),
+    "slot": (_SLOT, _SLOT, _OVERRUN, _TIMEOUT, _INVALID),
+}
+_STATES = ("fine", "exhausted", "overrun", "timeout", "damaged")
+
+
+@pytest.mark.parametrize("prior", list(_ENDINGS))
+@pytest.mark.parametrize("state", _STATES)
+@pytest.mark.parametrize("publication", ["ok", "ledger", "shared"])
+def test_endings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    prior: str,
+    state: str,
+    publication: str,
+) -> None:
+    from swarmlab.telemetry.store import TelemetryStore
+
+    path = tmp_path / "status.json"
+    events = tmp_path / "events.db"
+    config = fleet_config(tmp_path, None, status_path=path, telemetry_db=events)
+    runner = FleetRunner(config, pool=fake_pool())
+    meter = runner.budget
+    record = _record(config.ledger_root)
+    own = tmp_path / "status.json.runs" / f"{runner.generation}.json"
+    expected = _ENDINGS[prior][_STATES.index(state)]
+    code = 2 if expected == _JAIL else int(expected in (_TIMEOUT, _INVALID, _OVERRUN))
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
+    original = runner._replace_status
+
+    def publish(target: Path, body: dict[str, object]) -> None:
+        if target == path and publication == "shared" and runner._phase == "stopped":
+            raise BlockingIOError("shared file locked")
+        original(target, body)
+
+    monkeypatch.setattr(runner, "_replace_status", publish)
+
+    def drain(_: int) -> None:
+        # Leave the call open across stop(), then bill it in the drain. The
+        # runner still owns the executor, stop logic, telemetry and publication.
+        assert runner._claim_episode("slot-00") == 0
+        ceiling = 0.6 if state == "overrun" else 1.0
+        assert meter.reserve(ceiling)
+        if prior == "refused":
+            assert not meter.reserve(0.6)
+        if prior not in ("none", "slot"):
+            runner.stop(_INITIAL[prior])
+        meter.settle(ceiling, {"overrun": 0.9, "exhausted": 1.0}.get(state, 0.1))
+        if state == "timeout":
+            locked_budget.execute("BEGIN EXCLUSIVE")
+        elif state == "damaged":
+            locked_budget.execute("DELETE FROM budget")
+            locked_budget.commit()
+        if publication == "ledger":
+            locked_ledger.execute("BEGIN IMMEDIATE")
+        if prior == "slot":
+            raise RuntimeError("dead slot")
+
+    monkeypatch.setattr(runner, "_worker_loop", drain)
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(fleet_runner, "STARTUP_LOCK_TIMEOUT_S", 0.03)
+    with (
+        closing(sqlite3.connect(record, check_same_thread=False)) as locked_budget,
+        closing(
+            sqlite3.connect(config.ledger_root / "ledger.sqlite3", check_same_thread=False)
+        ) as locked_ledger,
+    ):
+        if prior == "slot":
+            with pytest.raises(RuntimeError, match="dead slot"):
+                fleet_runner.main(_fleet_args(tmp_path))
+        else:
+            assert fleet_runner.main(_fleet_args(tmp_path)) == code
+    assert runner.summary.stop_reason == expected
+    assert runner._phase == "stopped"
+    if expected == _OVERRUN and _INITIAL[prior]:
+        assert f"Final overrun replaces stop reason: {_INITIAL[prior]}" in caplog.text
+    out, err = capsys.readouterr()
+    with TelemetryStore(events) as store:
+        terminal = [
+            e.payload
+            for e in store.iter_events(config.run_id)
+            if e.payload.get("phase") == "finished"
+        ]
+    assert len(terminal) == 1
+    summary = runner.summary.to_dict()
+    assert terminal[0]["summary"] == summary
+    if prior == "slot" or code == 2:
+        assert not out
+        if code == 2:
+            assert _JAIL in err
+    else:
+        assert json.loads(out) == summary
+    # With no readable balance a terminal write is impossible; both paths
+    # retain the initial nonterminal snapshot, independent of mirror faults.
+    readable = state not in ("timeout", "damaged")
+    assert json.loads(own.read_bytes())["summary"]["stop_reason"] == (expected if readable else "")
+    assert json.loads(path.read_bytes())["summary"]["stop_reason"] == (
+        expected if readable and publication == "ok" else ""
+    )
+    if readable:
+        assert json.loads(own.read_bytes())["summary"] == summary
+        if publication == "ok":
+            assert json.loads(path.read_bytes())["summary"] == summary
+            assert runner.summary.infrastructure_error is None
+        else:
+            assert runner.summary.infrastructure_error == "shared_status_unavailable"
+            assert "Shared status update failed" in caplog.text
+    else:
+        assert runner.summary.infrastructure_error == (
+            "invalid_budget_record" if state == "damaged" else "snapshot_lock_timeout"
+        )
+
+
+def test_damage_only_on_terminal_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from swarmlab.telemetry.store import TelemetryStore
+
+    events = tmp_path / "events.db"
+    config = fleet_config(tmp_path, None, status_path=tmp_path / "status.json", telemetry_db=events)
+    runner = FleetRunner(config, pool=fake_pool())
+    status = runner._budget.status
+
+    def fail(*, required: bool) -> dict[str, float | int]:
+        if required:
+            raise FleetBudgetError("damaged record")
+        return status(required=required)
+
+    monkeypatch.setattr(runner._budget, "status", fail)
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
+    assert fleet_runner.main(_fleet_args(tmp_path)) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["stop_reason"] == _INVALID
+    with TelemetryStore(events) as store:
+        terminal = list(store.iter_events(config.run_id))[-1].payload
+    assert terminal["phase"] == "finished" and terminal["summary"] == summary
+
+
+@pytest.mark.parametrize(
+    "stop", [_OPERATOR, _JAIL, _REFUSED], ids=["operator", "jail", "second-slot"]
+)
+def test_overrun_after_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stop: str
+) -> None:
+    # The other slot's real episode meter refuses its first reservation.
+    # The provider replies only after that refusal or an explicit stop.
+    calls: list[object] = []
+
+    def send(request: object) -> Any:
+        calls.append(request)
+        if stop != _REFUSED:
+            runner.stop(stop)
+        assert runner._stop.wait(5)
+        assert runner.summary.stop_reason == stop
+        return _body(
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "done",
+                        "type": "function",
+                        "function": {"name": "finish", "arguments": '{"summary":"done"}'},
+                    }
+                ],
+            },
+            0.9,
+        )
+
+    client = _client("stub", send)
+    monkeypatch.setattr(client, "_reservation", Mock(return_value=0.6))
+    n = 2 if stop == _REFUSED else 1
+    config = fleet_config(
+        tmp_path, None, episodes=n, concurrency=n, llm_factory=Mock(return_value=client)
+    )
+    runner = FleetRunner(config, pool=fake_pool())
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
+    assert fleet_runner.main(_fleet_args(tmp_path)) == (2 if stop == _JAIL else 1)
+    assert len(calls) == 1 and runner.budget.overrun_usd == 0.3
+    assert runner.summary.stop_reason == (_JAIL if stop == _JAIL else _OVERRUN)
+    if stop != _JAIL:
+        assert json.loads(capsys.readouterr().out)["stop_reason"] == _OVERRUN
+
+
+def test_one_serialized_read_after_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meter = FleetRunner(fleet_config(tmp_path, None))._budget
+    assert meter.reserve(0.5) and meter.reserve(0.4)
+    first, second = threading.Event(), threading.Event()
+    resume, finish = threading.Event(), threading.Event()
+    reads: list[bool] = []
+
+    def pause(when: str, sql: str) -> None:
+        if when == "before" and sql == "BEGIN":
+            reads.append(meter._mutex.locked())
+            if len(reads) == 1:
+                first.set()
+                assert resume.wait(5)
+            else:
+                second.set()
+                assert finish.wait(5)
+
+    _hook(monkeypatch, pause)
+    with ThreadPoolExecutor(2) as pool:
+        check = pool.submit(meter.status, required=True)
+        try:
+            assert first.wait(2)
+            pool.submit(meter.settle, 0.5, 0.25).result(timeout=2)
+            resume.set()
+            assert second.wait(2)
+            waiting = pool.submit(meter.settle, 0.4, 0.2)
+            assert reads == [False, True] and not waiting.done()
+        finally:
+            resume.set()
+            finish.set()
+        assert check.result(timeout=2)["spent_usd"] == 0.25
+        waiting.result(timeout=2)
+    assert len(reads) == 2
+    assert meter.spent_usd == 0.45
+
+
+def test_peer_overrun_during_final_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = fleet_config(tmp_path, None, status_path=tmp_path / "status.json")
+    runner = FleetRunner(config, pool=fake_pool())
+    peer = FleetRunner(config).budget
+    assert peer.reserve(0.1)
+    status = runner._budget.status
+
+    def finish(*, required: bool) -> dict[str, float | int]:
+        if required:
+            peer.settle(0.1, 0.9)
+        return status(required=required)
+
+    monkeypatch.setattr(runner._budget, "status", finish)
+    assert runner.run().stop_reason == _OVERRUN
+    assert json.loads((tmp_path / "status.json").read_bytes())["summary"]["stop_reason"] == _OVERRUN

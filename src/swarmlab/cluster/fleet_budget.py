@@ -250,30 +250,39 @@ class FleetBudget(BudgetMeter):
             raise self._invalid("lost or unreadable budget record") from exc
 
     def _snapshot(self, *, required: bool) -> _Balance:
-        # Never wait for the database under the mutex: a refinement read
-        # must not block settlement or periodic status. Only combine a read
-        # with local reservations from the same revision. Close the SQLite
-        # transaction before re-taking the mutex (writers take the mutex first).
+        # Optimistic first read: never hold up a settlement for an ordinary
+        # observation. Close SQLite before reacquiring the mutex (writers take
+        # the mutex first). If local accounting moved, serialize exactly one
+        # fresh read so continuous writers cannot starve the observer.
         deadline = time.monotonic() + (STARTUP_LOCK_TIMEOUT_S if required else _READ_TIMEOUT_S)
-        while True:
+
+        def remaining() -> float:
             left = deadline - time.monotonic()
-            if left <= 0 or not self._mutex.acquire(timeout=left):
+            if left <= 0:
                 raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
-            try:
-                if self._unconfirmed:
-                    return self._project(self._last)
-                revision = self._revision
-            finally:
-                self._mutex.release()
-            with self._balance(timeout=max(0.0, deadline - time.monotonic())) as state:
-                pass
-            if not self._mutex.acquire(timeout=max(0.0, deadline - time.monotonic())):
-                raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
-            try:
-                if revision == self._revision:
-                    return self._project(state)
-            finally:
-                self._mutex.release()
+            return left
+
+        if not self._mutex.acquire(timeout=remaining()):
+            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+        try:
+            if self._unconfirmed:
+                return self._project(self._last)
+            revision = self._revision
+        finally:
+            self._mutex.release()
+        with self._balance(timeout=remaining()) as state:
+            pass
+        if not self._mutex.acquire(timeout=remaining()):
+            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+        try:
+            if revision == self._revision:
+                return self._project(state)
+            if self._unconfirmed:
+                return self._project(self._last)
+            with self._balance(timeout=remaining()) as fresh:
+                return self._project(fresh)
+        finally:
+            self._mutex.release()
 
     def _project(self, state: _Balance) -> _Balance:
         return replace(
