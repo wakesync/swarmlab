@@ -38,6 +38,8 @@ from witness_signing import WITNESS_KEY, seal, sign_receipt
 
 NOW = datetime(2026, 1, 5, 12, tzinfo=UTC)
 HOUR = timedelta(hours=1)
+TOO_EARLY = "0001-01-01T00:00:00+01:00"  # Before the year 1 in UTC.
+HIDDEN = ["a\x00b", "a\nb", "a\u202eb", "a\u200bb", "a\u2028b", "a\u2014b"]
 METRIC = {
     "name": "Validation loss",
     "unit": "nats",
@@ -120,14 +122,16 @@ def receipt(name: str = "a", **changes: Any) -> VerificationReceipt:
     return seal(VerificationReceipt(**{**fields, **changes}))
 
 
+ACCEPTED: dict[str, Any] = {
+    "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+    "security_acceptance": True,
+    "allow_unsandboxed_reason": None,
+}
+
+
 def oracle(name: str = "a", **changes: Any) -> VerificationReceipt:
     """A signed E4 pass from an accepted jail."""
-    fields: dict[str, Any] = {
-        "evidence_level": EvidenceLevel.VERIFIED_ORACLE,
-        "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
-        "security_acceptance": True,
-        "allow_unsandboxed_reason": None,
-    }
+    fields: dict[str, Any] = {**ACCEPTED, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
     return sign_receipt(receipt(name, **{**fields, **changes}), problem(), attempt(name))
 
 
@@ -280,6 +284,18 @@ def test_inconsistent_claims_are_refused(changes: dict[str, Any], reason: str) -
         build(row("a", 5.0, **changes))
 
 
+def test_self_reported_rows_cannot_share_a_receipt() -> None:
+    first = row("a", 5.0, receipt_id="shared")
+    for second in (
+        row("b", 4.0, receipt_id="shared"),
+        row("b", receipt_id="shared"),
+        row("b", 4.0, receipt_id="shared", arm_id="other", run_kind="transfer"),
+    ):
+        with pytest.raises(m.IngestError, match="episode 2: its receipt is already used"):
+            build(first, second)
+    assert build(row("a"), row("b"))  # Rows without a receipt do not clash.
+
+
 # Witness receipts ----------------------------------------------------------
 
 
@@ -345,12 +361,7 @@ def test_signatures_are_checked() -> None:
     assert build(named(good), receipts=(good,), **trusted)[0].best_verified_oracle() == 3.0
     # An edited score is refused even after the id is computed again.
     edited = seal(good.model_copy(update={"metric_value": 0.5}))
-    unsigned = receipt(
-        evidence_level=4,
-        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
-        security_acceptance=True,
-        allow_unsandboxed_reason=None,
-    )
+    unsigned = receipt(**ACCEPTED, evidence_level=4)
     for bad in (edited, unsigned):
         with pytest.raises(m.IngestError, match="no valid Witness signature"):
             build(named(bad), receipts=(bad,))
@@ -360,6 +371,61 @@ def test_signatures_are_checked() -> None:
     assert build(named(weak), receipts=(weak,))
     with pytest.raises(m.IngestError, match="no valid Witness signature"):
         build(named(weak), receipts=(weak,), **trusted)
+
+
+SIGNED_FAILURES = (Verdict.FAIL, Verdict.TIMEOUT, Verdict.REJECTED_VACUOUS)
+
+
+def signed_failure(verdict: Verdict) -> VerificationReceipt:
+    return oracle(verdict=verdict, metric_value=None, evidence_level=EvidenceLevel.UNTESTED)
+
+
+@pytest.mark.parametrize("verdict", SIGNED_FAILURES)
+def test_signatures_of_failures_are_checked(verdict: Verdict) -> None:
+    good = signed_failure(verdict)
+    trusted = (WITNESS_KEY.public_key_hex,)
+    for keys in ((), trusted):
+        (series,) = build(named(good), receipts=(good,), witness_pubkeys=keys)
+        assert series.points[0].verdict is verdict
+    forged = seal(good.model_copy(update={"signature_hex": "0" * 128}))
+    for proof, keys in ((forged, ()), (forged, trusted), (good, ("ab" * 32,))):
+        with pytest.raises(m.IngestError, match="no valid Witness signature"):
+            build(named(proof), receipts=(proof,), witness_pubkeys=keys)
+
+
+def test_a_signature_cannot_be_moved_to_an_error() -> None:
+    # The Witness signs no outcome for an error, so no signature can be valid there.
+    moved = seal(signed_failure(Verdict.FAIL).model_copy(update={"verdict": Verdict.ERROR}))
+    with pytest.raises(m.IngestError, match="no valid Witness signature"):
+        build(named(moved), receipts=(moved,))
+
+
+@pytest.mark.parametrize("verdict", [Verdict.PASS, *SIGNED_FAILURES, Verdict.ERROR])
+def test_an_accepted_sandbox_needs_a_signature(verdict: Verdict) -> None:
+    level = 2 if verdict is Verdict.PASS else 0
+    proof = receipt(**ACCEPTED, verdict=verdict, evidence_level=level)
+    with pytest.raises(m.IngestError, match="no valid Witness signature"):
+        build(named(proof), receipts=(proof,))
+
+
+def test_unsigned_failures_are_allowed_with_pinned_keys() -> None:
+    proof = receipt(verdict=Verdict.FAIL, evidence_level=0)
+    assert build(named(proof), receipts=(proof,), witness_pubkeys=(WITNESS_KEY.public_key_hex,))
+
+
+@pytest.mark.parametrize("bad", ["", "hunter2", "AB" * 32, "ab" * 31, "ab" * 32 + "\n"])
+def test_malformed_witness_keys_are_refused(bad: str) -> None:
+    failed, good = receipt(verdict=Verdict.FAIL, evidence_level=0), oracle()
+    trusted = WITNESS_KEY.public_key_hex
+    for keys in ((bad,), (trusted, bad), (bad, trusted)):
+        for line, proofs in (
+            (row("a"), ()),
+            (named(failed), (failed,)),
+            (named(good), (good,)),
+        ):
+            with pytest.raises(m.IngestError) as caught:
+                build(line, receipts=proofs, witness_pubkeys=keys)
+            assert str(caught.value) == "witness-pubkey: expected 64 lowercase hex characters"
 
 
 def test_one_signed_replay_cannot_back_two_attempts() -> None:
@@ -380,6 +446,8 @@ def test_damaged_receipts_are_refused() -> None:
         ({"surprise": 1}, "Extra inputs"),
         ({"metric_value": 10**400}, "not finite"),
         ({"duration_seconds": 10**400}, "not finite"),
+        ({"timing_samples_s": [10**400]}, "out of range"),
+        ({"verified_at": TOO_EARLY}, "verified_at is out of range"),
         ({"security_acceptance": True}, "openswarm_firecracker"),
     ):
         with pytest.raises(m.IngestError, match=reason):
@@ -393,7 +461,7 @@ def test_damaged_receipts_are_refused() -> None:
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999", "true", '"1"', "-1e99"])
 def test_bad_numbers_are_refused(name: str, value: str) -> None:
     text = json.dumps(row("a", 5.0) | {name: "@"}).replace('"@"', value)
-    with pytest.raises(ValueError, match="episodes line 1"):
+    with pytest.raises(m.IngestError, match="episodes line 1"):
         m.parse_episodes(text.encode())
 
 
@@ -401,6 +469,42 @@ def test_bad_numbers_are_refused(name: str, value: str) -> None:
 def test_negative_costs_are_refused(name: str) -> None:
     with pytest.raises(m.IngestError, match=name):
         m.parse_episodes(jsonl(row("a", **{name: -1})))
+
+
+@pytest.mark.parametrize("name", ["usd", "wall_s", "tokens"])
+@pytest.mark.parametrize("value", ["-1e-500", "-0.0", "-0e0", "-1e-9"])
+def test_negative_costs_that_round_to_zero_are_refused(name: str, value: str) -> None:
+    text = json.dumps(row("a") | {name: "@"}).replace('"@"', value)
+    with pytest.raises(m.IngestError, match=f"episodes line 1: {name}: "):
+        m.parse_episodes(text.encode())
+
+
+def test_a_negative_zero_score_is_stored_as_zero() -> None:
+    proof = receipt(metric_value=-0.0)
+    for series in (build(row("a", -0.0)), build(named(proof), receipts=(proof,))):
+        score = series[0].points[0].score
+        assert score == 0.0 and math.copysign(1.0, score) == 1.0
+
+
+@pytest.mark.parametrize(("name", "limit"), [("usd", 1e15), ("wall_s", 1e15), ("tokens", 10**15)])
+def test_cumulative_costs_are_bounded(name: str, limit: float) -> None:
+    assert build(row("a", **{name: limit}), row("b", **{name: 0}))
+    with pytest.raises(m.IngestError, match=f"episode 2: {name}: "):
+        build(row("a", **{name: limit}), row("b", **{name: 1}))
+
+
+def test_times_outside_the_utc_range_are_refused() -> None:
+    with pytest.raises(m.IngestError, match=r"episodes line 1: .*out of range"):
+        m.parse_episodes(jsonl(row("a", recorded_at=TOO_EARLY)))
+    with pytest.raises(m.IngestError, match=r"apply-receipts line 1: .*out of range"):
+        m.parse_receipt_log(jsonl({"at": TOO_EARLY, "receipt": {}}))
+
+
+@pytest.mark.parametrize("name", ["note", "model_version"])
+@pytest.mark.parametrize("text", HIDDEN)
+def test_hidden_characters_in_rows_are_refused(name: str, text: str) -> None:
+    with pytest.raises(m.IngestError, match=f"episodes line 1: {name}: "):
+        m.parse_episodes(jsonl(row("a", **{name: text})))
 
 
 @pytest.mark.parametrize(
@@ -417,7 +521,7 @@ def test_negative_costs_are_refused(name: str) -> None:
 )
 def test_malformed_lines_are_refused_with_their_position(line: bytes) -> None:
     good = jsonl(row("a"))
-    with pytest.raises(ValueError, match="episodes line 2"):
+    with pytest.raises(m.IngestError, match="episodes line 2"):
         m.parse_episodes(good + line + b"\n" + jsonl(row("c")))
 
 
@@ -467,8 +571,15 @@ def test_point_and_series_limits() -> None:
         m.build_series(rows)
     with pytest.raises(m.IngestError, match="attempts"):
         m.build_series(rows * 5)
-    with pytest.raises(m.IngestError, match="series"):
-        build(*(row(f"p{i}", arm_id=f"a{i}") for i in range(m.MAX_SERIES + 1)))
+
+
+def test_arm_limit_counts_pairs_of_arm_and_model() -> None:
+    names = [f"a{i}" for i in range(m.MAX_ARMS)]
+    full = [row(f"{n}-{k}", arm_id=n, run_kind=k) for n in names for k in ("repeat", "transfer")]
+    assert len(build(*full)) == 2 * m.MAX_ARMS
+    for extra in ({"arm_id": "new"}, {"arm_id": "a0", "model_version": "new"}):
+        with pytest.raises(m.IngestError, match="pairs of arm and model version"):
+            build(*full, row("x", **extra))
 
 
 # Decisions -----------------------------------------------------------------
@@ -509,10 +620,18 @@ def test_unusable_decision_receipts_are_refused() -> None:
     for changes in cases:
         with pytest.raises(m.IngestError, match="decision receipt 1"):
             m.apply_receipt_log(start, m.parse_receipt_log(jsonl(good | changes)))
+    for name, value in (("item_sha256", "x"), ("decision", "maybe"), ("schema_id", "other/v1")):
+        bad = good | {"receipt": good["receipt"] | {name: value}}
+        with pytest.raises(m.IngestError, match=f"decision receipt 1: {name}: "):
+            m.apply_receipt_log(start, m.parse_receipt_log(jsonl(bad)))
+    unknown = good | {"receipt": good["receipt"] | {"hunter2": 1}}
+    with pytest.raises(m.IngestError, match="Extra inputs") as caught:
+        m.apply_receipt_log(start, m.parse_receipt_log(jsonl(unknown)))
+    assert "hunter2" not in str(caught.value)
     with pytest.raises(m.IngestError, match="at: "):
         m.parse_receipt_log(jsonl(good | {"at": "2026-01-05T12:00:00"}))
     doubled = jsonl(good).replace(b'"item_id"', b'"item_id": "x", "item_id"')
-    with pytest.raises(ValueError, match="invalid JSON"):
+    with pytest.raises(m.IngestError, match="invalid JSON"):
         m.parse_receipt_log(doubled)
 
 
@@ -591,6 +710,40 @@ def test_page_date(files: Files, capsys: pytest.CaptureFixture[str]) -> None:
     assert "earlier" in capsys.readouterr().err
     assert not files.out.exists()
     assert files.run("--episodes", undated, "--as-of", NOW.isoformat()) == 0
+
+
+def test_out_of_range_times_have_no_traceback(
+    files: Files, capsys: pytest.CaptureFixture[str]
+) -> None:
+    undated = files.write("e.jsonl", jsonl(row("a")))
+    early = files.write("early.jsonl", jsonl(row("a", recorded_at=TOO_EARLY)))
+    assert files.run("--episodes", early) == 1
+    assert "out of range" in capsys.readouterr().err
+    assert files.run("--episodes", undated, "--as-of", TOO_EARLY) == 1
+    assert capsys.readouterr().err == "error: as-of: out of range\n"
+    assert not files.out.exists()
+
+
+@pytest.mark.parametrize("name", ["title", "source"])
+@pytest.mark.parametrize("text", HIDDEN)
+def test_hidden_characters_in_the_heading_are_refused(files: Files, name: str, text: str) -> None:
+    path = Path(files.write("e.jsonl", jsonl(row("a"))))
+    heading = {"title": "Nightly", "source": "run 7"} | {name: text}
+    with pytest.raises(m.IngestError, match=f"dashboard: {name}: "):
+        m.ingest([path], title=heading["title"], source=heading["source"], as_of=NOW)
+
+
+def test_malformed_witness_key_stops_the_command(
+    files: Files, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = files.write("e.jsonl", jsonl(row("a", recorded_at=NOW.isoformat())))
+    empty = files.write("r.jsonl", b"")
+    for keys in (["hunter2"], [WITNESS_KEY.public_key_hex, "hunter2"]):
+        options = [part for key in keys for part in ("--witness-pubkey", key)]
+        assert files.run("--episodes", rows, "--receipts", empty, *options) == 1
+        shown = capsys.readouterr().err
+        assert "witness-pubkey: expected" in shown and "hunter2" not in shown
+    assert not files.out.exists()
 
 
 def test_unsafe_files_are_refused(files: Files, monkeypatch: pytest.MonkeyPatch) -> None:

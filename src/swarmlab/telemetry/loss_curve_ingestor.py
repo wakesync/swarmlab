@@ -17,13 +17,17 @@ Evidence:
   be named by one row, so a receipt cannot be left out unnoticed.
 - Without a receipt in hand, a pass is self-reported. It can be at most E2 LIMITED and cannot
   claim an accepted sandbox. Rows above that are refused, not lowered.
-- Receipt ids must match their content. A pass that is signed, or is above E2, needs a valid
-  signature. Without ``--witness-pubkey`` that shows the receipt is intact, not who signed it.
+- Without ``--receipts``, two rows still cannot name the same receipt.
+- Receipt ids must match their content. Every signature present must be valid, whatever the
+  verdict. Evidence above E2 and an accepted sandbox need one. Without ``--witness-pubkey`` that
+  shows the receipt is intact, not who signed it. With it, every pass must be signed, and every
+  signature must come from a trusted key. Unsigned failures are allowed: they claim no score.
 - The signature covers the patch digest, not the attempt id. Attempts are not an input here, so
   the link between the two is not checked.
 
 A cost that is absent or null was not metered. It is never read as zero, and must then be absent
-from the whole series. Any problem refuses the whole input: nothing is skipped or repaired.
+from the whole series. A negative cost is refused even where it rounds to zero.
+Any problem refuses the whole input: nothing is skipped or repaired.
 Errors name the input, the line and a fixed reason, and never repeat file content.
 
 Decision receipts are unsigned. Whoever writes the ``--apply-receipts`` file decides, so it needs
@@ -38,15 +42,16 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from swarmlab.contracts import (
     EvidenceLevel,
@@ -63,6 +68,8 @@ from swarmlab.telemetry.loss_curve_inbox import (
     Cost,
     DashboardError,
     DecisionInbox,
+    DecisionItem,
+    DecisionReceipt,
     Evidence,
     FrontierPoint,
     FrontierSeries,
@@ -87,7 +94,8 @@ MAX_RECEIPT_LINE_BYTES = 256 * 1024
 MAX_LOG_FILE_BYTES = 4 * 1024 * 1024
 MAX_LOG_LINE_BYTES = 8 * 1024
 MAX_LOG_LINES = 2048
-MAX_SERIES = MAX_ARMS * len(RunKind)
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class IngestError(DashboardError):
@@ -114,6 +122,16 @@ _RUN_KIND = {
 }
 
 
+def _not_negative(value: object) -> object:
+    # -1e-500 is read as -0.0, which is not below zero. Only the sign still shows what it was.
+    if isinstance(value, float) and math.copysign(1.0, value) < 0:
+        raise ValueError("a cost cannot be negative")
+    return value
+
+
+AttemptCost = Annotated[Cost, BeforeValidator(_not_negative)]
+
+
 class Episode(_Row):
     """One attempt. Costs are for this attempt alone, not cumulative."""
 
@@ -128,8 +146,8 @@ class Episode(_Row):
     evidence_level: Evidence | None = None
     security_acceptance: bool | None = None
     receipt_id: Id | None = None
-    usd: Cost | None = None
-    wall_s: Cost | None = None
+    usd: AttemptCost | None = None
+    wall_s: AttemptCost | None = None
     tokens: Annotated[int, Field(ge=0, le=10**15)] | None = None
     recorded_at: Time | None = None
     note: Note = ""
@@ -146,23 +164,35 @@ class AppliedReceipt(_Row):
 # Reading -------------------------------------------------------------------
 
 
-def _reason(model: type[BaseModel], error: ValidationError) -> str:
-    """Known field names and fixed messages. An unknown key is input, so it is not repeated."""
+def _reason(error: ValidationError, *models: type[BaseModel]) -> str:
+    """Field names of ``models`` and fixed messages. An unknown key is input, so not repeated."""
+    known = {name for model in models for name in model.model_fields}
     details = error.errors(include_url=False, include_input=False, include_context=False)
     reasons = set[str]()
     for detail in details:
         name = detail["loc"][0] if detail["loc"] else None
-        where = f"{name}: " if name in model.model_fields else ""
+        where = f"{name}: " if name in known else ""
         reasons.add(where + detail["msg"].removeprefix("Value error, "))
     return "; ".join(sorted(reasons)[:4])
 
 
-def _parse[M: BaseModel](model: type[M], data: bytes, where: str) -> M:
-    strict_object(data, where)  # Refuses duplicate keys and infinities, which pydantic accepts.
+def _decode[M: BaseModel](model: type[M], data: bytes, where: str) -> tuple[M, dict[str, object]]:
+    """The validated record, and the plain object it came from."""
     try:
-        return model.model_validate_json(data, strict=True)
+        # Refuses duplicate keys and infinities, which pydantic accepts.
+        raw = strict_object(data, where)
+    except ValueError as error:
+        raise IngestError(str(error)) from None
+    try:
+        return model.model_validate_json(data, strict=True), raw
     except ValidationError as error:
-        raise IngestError(f"{where}: {_reason(model, error)}") from None
+        raise IngestError(f"{where}: {_reason(error, model)}") from None
+    except OverflowError:  # Pydantic lets this one out of a validator.
+        raise IngestError(f"{where}: a time or number is out of range") from None
+
+
+def _parse[M: BaseModel](model: type[M], data: bytes, where: str) -> M:
+    return _decode(model, data, where)[0]
 
 
 def _read(path: Path, limit: int, role: str) -> bytes:
@@ -203,12 +233,16 @@ def parse_receipts(data: bytes, role: str = "receipts") -> tuple[VerificationRec
     receipts = list[VerificationReceipt]()
     lines = _lines(data, role, max_lines=MAX_POINTS, max_bytes=MAX_RECEIPT_LINE_BYTES)
     for where, line in lines:
-        receipt = _parse(VerificationReceipt, line, where)
+        receipt, raw = _decode(VerificationReceipt, line, where)
         # Pydantic reads a JSON boolean as an evidence level, even in strict mode.
-        if isinstance(strict_object(line, where).get("evidence_level"), bool):
+        if isinstance(raw.get("evidence_level"), bool):
             raise IngestError(f"{where}: evidence_level is a boolean")
         if receipt.verified_at.utcoffset() is None:
             raise IngestError(f"{where}: verified_at has no timezone")
+        try:
+            receipt.verified_at.astimezone(UTC)
+        except OverflowError:
+            raise IngestError(f"{where}: verified_at is out of range") from None
         # A huge JSON integer becomes infinity here. The id covers every number but the duration.
         if not math.isfinite(receipt.duration_seconds):
             raise IngestError(f"{where}: duration_seconds is not finite")
@@ -233,6 +267,8 @@ def parse_receipt_log(data: bytes, role: str = "apply-receipts") -> tuple[Applie
 def _index_receipts(
     receipts: Iterable[VerificationReceipt], pubkeys: Sequence[str]
 ) -> dict[str, VerificationReceipt]:
+    if not all(_HEX64.fullmatch(key) for key in pubkeys):
+        raise IngestError("witness-pubkey: expected 64 lowercase hex characters")
     index, nonces = dict[str, VerificationReceipt](), set[str]()
     for number, receipt in enumerate(receipts, 1):
         where = f"receipt {number}"
@@ -243,13 +279,15 @@ def _index_receipts(
             if receipt.request_nonce in nonces:
                 raise IngestError(f"{where}: reuses the Witness replay of another receipt")
             nonces.add(receipt.request_nonce)
-        if receipt.verdict is Verdict.PASS:
-            signed = receipt.signature_hex is not None
-            needed = bool(pubkeys) or receipt.evidence_level > EvidenceLevel.LIMITED
-            if (signed or needed) and not verify_receipt_signature(
-                receipt, trusted_pubkeys=tuple(pubkeys) or None
-            ):
-                raise IngestError(f"{where}: no valid Witness signature for this pass")
+        needed = (
+            receipt.security_acceptance
+            or receipt.evidence_level > EvidenceLevel.LIMITED
+            or (bool(pubkeys) and receipt.verdict is Verdict.PASS)
+        )
+        if (needed or receipt.signature_hex is not None) and not verify_receipt_signature(
+            receipt, trusted_pubkeys=tuple(pubkeys) or None
+        ):
+            raise IngestError(f"{where}: no valid Witness signature")
         index[receipt.receipt_id] = receipt
     return index
 
@@ -315,7 +353,7 @@ class _Series:
                     note=row.note,
                 )
         except ValidationError as error:
-            raise IngestError(f"{where}: {_reason(FrontierPoint, error)}") from None
+            raise IngestError(f"{where}: {_reason(error, FrontierPoint)}") from None
         except DashboardError as error:
             raise IngestError(f"{where}: {error}") from None
         self.points.append(point)
@@ -334,7 +372,7 @@ class _Series:
                 points=tuple(self.points),
             )
         except ValidationError as error:
-            raise IngestError(f"a series: {_reason(FrontierSeries, error)}") from None
+            raise IngestError(f"a series: {_reason(error, FrontierSeries)}") from None
 
 
 def build_series(
@@ -356,7 +394,7 @@ def build_series(
     groups = dict[tuple[EpisodeKind, str, str], _Series]()
     metrics = dict[EpisodeKind, MetricSpec]()
     problem_kinds = dict[str, EpisodeKind]()
-    points, used = set[str](), set[str]()
+    points, used, arms = set[str](), set[str](), set[tuple[str, str]]()
     for number, row in enumerate(episodes, 1):
         where = f"episode {number}"
         if row.point_id in points:
@@ -370,13 +408,13 @@ def build_series(
             raise IngestError(f"{where}: {row.run_kind.value} rows mix metrics")
 
         receipt = None
-        if receipts is not None and row.receipt_id is not None:
-            receipt = index.get(row.receipt_id)
-            if receipt is None:
-                raise IngestError(f"{where}: its receipt is not in the receipts")
-            if receipt.receipt_id in used:
+        if row.receipt_id is not None:
+            if row.receipt_id in used:
                 raise IngestError(f"{where}: its receipt is already used")
-            used.add(receipt.receipt_id)
+            used.add(row.receipt_id)
+            receipt = index.get(row.receipt_id)
+            if receipts is not None and receipt is None:
+                raise IngestError(f"{where}: its receipt is not in the receipts")
         if row.verdict is not Verdict.PASS and row.score is not None:
             raise IngestError(f"{where}: only a pass has a verified score")
         if receipt is not None:
@@ -384,9 +422,10 @@ def build_series(
         elif row.security_acceptance or (row.evidence_level or 0) > EvidenceLevel.LIMITED:
             raise IngestError(f"{where}: evidence above E2 LIMITED needs its Witness receipt")
 
+        arms.add((row.arm_id, row.model_version))
+        if len(arms) > MAX_ARMS:
+            raise IngestError(f"{where}: more than {MAX_ARMS} pairs of arm and model version")
         key = (row.run_kind, row.arm_id, row.model_version)
-        if key not in groups and len(groups) >= MAX_SERIES:
-            raise IngestError(f"{where}: more than {MAX_SERIES} series")
         group = groups.setdefault(key, _Series(row))
         problem = receipt.problem_id if receipt is not None else row.problem_id
         if problem is not None:
@@ -397,7 +436,7 @@ def build_series(
                     raise IngestError(f"{where}: a repeat series holds more than one problem")
                 group.problem_id = problem
         group.add(row, receipt, where)
-    if len(used) != len(index):
+    if receipts is not None and len(used) != len(index):
         raise IngestError(f"receipts: {len(index) - len(used)} not named by any episode")
     return tuple(group.build() for group in groups.values())
 
@@ -416,7 +455,8 @@ def apply_receipt_log(inbox: DecisionInbox, log: Sequence[AppliedReceipt]) -> De
         try:
             inbox = apply_receipt(inbox, json.dumps(entry.receipt), at=entry.at, note=entry.note)
         except ValidationError as error:
-            raise IngestError(f"{where}: {_reason(DecisionInbox, error)}") from None
+            reason = _reason(error, DecisionReceipt, DecisionItem, DecisionInbox)
+            raise IngestError(f"{where}: {reason}") from None
         except ValueError as error:
             raise IngestError(f"{where}: {error}") from None
     return inbox
@@ -490,7 +530,9 @@ def ingest(
             title=title, source=source, as_of=as_of, series=series, inbox=decisions
         )
     except ValidationError as error:
-        raise IngestError(f"dashboard: {_reason(LossCurveDashboard, error)}") from None
+        raise IngestError(f"dashboard: {_reason(error, LossCurveDashboard)}") from None
+    except OverflowError:
+        raise IngestError("as-of: out of range") from None
 
 
 # Command line --------------------------------------------------------------
@@ -527,7 +569,7 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="HEX",
-        help="trusted Witness key; every pass must then be signed by one of them",
+        help="trusted Witness key, 64 lowercase hex; passes must then be signed by one of them",
     )
     parser.add_argument("--title", required=True)
     parser.add_argument("--source", required=True, help="where the numbers come from")
