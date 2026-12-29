@@ -1570,6 +1570,8 @@ def test_check_merge_train_rejects_info_attributes_whitespace_and_quote_bypasses
         ("line_sep_u2028", "*.txt foo=bar\u2028 merge=union\n".encode()),
         ("invalid_c_quote_middle", b'"\\q* merge=union foo=x"\n'),
         ("invalid_c_quote_end", b'"\\q* foo=x merge=union"\n'),
+        ("adjacent_quoted_merge", b'"*.txt"merge=union\n'),
+        ("adjacent_octal_quoted_merge", b'"\\052.txt"merge=union\n'),
         ("custom_macro_without_merge", b"[attr]custom text\n"),
         ("nul_byte", b"*.txt\x00text\n"),
         ("invalid_utf8", b"\xff*.txt text\n"),

@@ -1795,7 +1795,7 @@ def _check_info_attributes(
         stripped = line.lstrip(" \t")
         if not stripped or stripped.startswith("#"):
             continue
-        for token in stripped.split():
+        for token in stripped.replace('"', " ").split():
             if _is_unsafe_gitattributes_token(token):
                 raise MergeTrainError(
                     "unsafe_git_attributes",
