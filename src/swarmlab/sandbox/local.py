@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -165,8 +166,9 @@ def execute(
             case "reap":
                 return "reaped", exit_class(leader.reap(), docker=run.docker)
             case _:
-                gone = remove is not None and remove()
-                return "removed" if gone else "kept", ""
+                removed = remove is not None and remove()
+                gone = gone or removed  # a later attempt cannot take a confirmation back
+                return "removed" if removed else "kept", ""
 
     try:
         while True:
@@ -177,16 +179,20 @@ def execute(
             except BaseException as exc:  # also between two steps
                 if run.todo in ("return", "raise"):
                     raise
-                failure = failure or exc
+                if failure is None:
+                    failure = exc
                 if run.todo == "spawn" and leader.proc is not None:
                     run = execution_step(run, "spawned")
                 run = execution_step(run, "raised")
     finally:
         leader.close()
     if failure is not None and leader.proc is not None and not gone:
-        failure.add_note("container removal not confirmed")
+        with contextlib.suppress(Exception):  # the note must not replace the exception
+            failure.add_note("container removal not confirmed")
     if run.todo == "raise" or leader.proc is None:
-        raise failure or RuntimeError("the end of the docker run is not confirmed")
+        if failure is None:
+            raise RuntimeError("the end of the docker run is not confirmed")
+        raise failure
     return ExecutionOutput(
         0 if run.outcome == "zero" else leader.proc.returncode or 1,
         leader.out.decode(errors="replace"),

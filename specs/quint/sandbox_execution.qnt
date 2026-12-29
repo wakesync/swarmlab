@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/sandbox_witness.py, src/swarmlab/sandbox/local.py, src/swarmlab/sandbox/docker.py, src/swarmlab/sandbox/protocol.py
-// last_checked_digest: ea07f4b028a6ae09e08667cd77c4e80ccf84dd5a9b24da11d0367696cdabc41a
+// last_checked_digest: 7871225030ba76afae8dfa9096214291b906bdcea5a34bd91de32b5a77b7b9e5
 // One local or docker run. host is what the host knows, world is what is really there; the
 // host learns of the world only through events. A group signal reaches a child in the group
 // and never an escaped one.

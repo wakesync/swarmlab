@@ -3,6 +3,7 @@ import hashlib
 import operator
 import os
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -315,48 +316,64 @@ def test_missing_metric_drops_the_others(pinned: tuple[Path, ProblemSpec, Attemp
 # test_platform_without_waitid covers what holds there.
 needs_waitid = pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs os.waitid")
 
-# The leader and a child share the write end of a FIFO, so end of file proves both are gone.
-SPAWN = """import os, subprocess, sys, time
-fd = os.open({fifo!r}, os.O_WRONLY)
-child = subprocess.Popen(["sleep", "60"], pass_fds=[fd], stdin=-3, stdout={out}, stderr=-3)
-os.write(fd, b"%d %d\\n" % (os.getpid(), child.pid))
+# The leader and a child share the write end of one FIFO, so end of file proves both are gone.
+# Both wait on a second FIFO and end when the test closes it. No test signals a PID: the
+# leader may be reaped already, and its number may belong to someone else.
+SPAWN = """import os, select, subprocess, sys
+alive = os.open({alive!r}, os.O_WRONLY)
+release = os.open({release!r}, os.O_RDONLY | os.O_NONBLOCK)
+def wait():
+    select.select([release], [], [], 60)
+child = subprocess.Popen(
+    [sys.executable, "-c", "import select; select.select([%d], [], [], 60)" % release],
+    pass_fds=[alive, release], stdin=-3, stdout={out}, stderr=-3,
+)
+os.write(alive, b"up")
 """
 
 
 class Family:
     def __init__(self, root: Path) -> None:
-        self.fifo = root / "alive"
-        os.mkfifo(self.fifo)
-        self.fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
-        self.pids: list[int] = []
+        self.paths = root / "alive", root / "release"
+        for path in self.paths:
+            os.mkfifo(path)
+        self.alive = os.open(self.paths[0], os.O_RDONLY | os.O_NONBLOCK)
+        self.held = [os.open(self.paths[1], os.O_RDWR)]
+        self.up = False
 
     def script(self, tail: str = "", *, hold: bool = False) -> tuple[str, ...]:
-        body = SPAWN.format(fifo=str(self.fifo), out="None" if hold else "-3")
+        alive, release = map(str, self.paths)
+        body = SPAWN.format(alive=alive, release=release, out="None" if hold else "-3")
         return (sys.executable, "-c", body + tail)
 
     def started(self, seconds: float = 20) -> bool:
-        """Wait until the PIDs were written."""
-        if not self.pids and select.select([self.fd], [], [], seconds)[0]:
-            self.pids = [int(pid) for pid in os.read(self.fd, 64).split()]
-        return bool(self.pids)
+        if not self.up and select.select([self.alive], [], [], seconds)[0]:
+            self.up = os.read(self.alive, 2) == b"up"
+        return self.up
 
     def gone(self, seconds: float = 5) -> bool:
         assert self.started()
-        return bool(select.select([self.fd], [], [], seconds)[0]) and not os.read(self.fd, 1)
+        return bool(select.select([self.alive], [], [], seconds)[0]) and not os.read(self.alive, 1)
+
+    def release(self) -> None:
+        while self.held:
+            os.close(self.held.pop())
 
     def close(self) -> None:
-        if self.started(0) and not self.gone(0):
-            for pid in self.pids:  # still ours: the FIFO shows that one of them lives
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-        os.close(self.fd)
+        self.release()
+        try:
+            assert not self.started(0) or self.gone(20)
+        finally:
+            os.close(self.alive)
 
 
 @pytest.fixture
 def family(tmp_path: Path) -> Iterator[Family]:
     made = Family(tmp_path)
-    yield made
-    made.close()
+    try:
+        yield made
+    finally:
+        made.close()
 
 
 class Stop(Exception):
@@ -405,7 +422,7 @@ def test_survivor_of_a_normal_exit_is_killed(tmp_path: Path, family: Family, cod
 
 @pytest.mark.slow
 def test_timeout_kills_the_group(tmp_path: Path, family: Family) -> None:
-    out = local(tmp_path, family.script("time.sleep(60)"), 2)
+    out = local(tmp_path, family.script("wait()"), 2)
     assert (out.returncode, out.timed_out) == (-signal.SIGKILL, True)
     assert family.gone()
 
@@ -423,7 +440,7 @@ def test_interrupt_kills_the_group(
     tmp_path: Path, family: Family, error: type[BaseException]
 ) -> None:
     with interrupted(family, error):
-        local(tmp_path, family.script("time.sleep(60)"))
+        local(tmp_path, family.script("wait()"))
     assert family.gone()
 
 
@@ -460,9 +477,13 @@ def test_platform_without_waitid(
 
     monkeypatch.setattr(os, "killpg", record)
     monkeypatch.delattr(os, "waitid", raising=False)
-    assert local(tmp_path, family.script()).returncode == 0
-    assert signalled == []  # the leader was reaped, so its group ID is off limits
-    assert not family.gone(0)  # the documented limit; the fixture kills the survivor
+    try:
+        assert local(tmp_path, family.script()).returncode == 0
+        assert signalled == []  # the leader was reaped, so its group ID is off limits
+        assert not family.gone(0)  # the documented limit
+    finally:
+        family.release()
+    assert family.gone()  # the survivor ended by itself
     assert local(tmp_path, ("sleep", "60"), 1).timed_out
     assert len(signalled) == 1
 
@@ -473,7 +494,7 @@ def test_interrupt_without_waitid_kills_the_group(
 ) -> None:
     monkeypatch.delattr(os, "waitid", raising=False)
     with interrupted(family, KeyboardInterrupt):
-        local(tmp_path, family.script("time.sleep(60)"))
+        local(tmp_path, family.script("wait()"))
     assert family.gone()
 
 
@@ -573,7 +594,7 @@ def test_docker_timeout_needs_a_confirmed_removal(
 def test_docker_interrupt_removes_the_container_once(
     tmp_path: Path, docker: FakeDocker, family: Family, rm: str
 ) -> None:
-    run = f"echo $$ $$ > {family.fifo}; exec sleep 60 3> {family.fifo}"
+    run = "exec " + shlex.join(family.script("wait()"))
     backend = docker.answer(run, rm, "exit 1")
     notes = ["container removal not confirmed"] if rm == "exit 1" else []
     with interrupted(family, KeyboardInterrupt, notes):
@@ -701,26 +722,30 @@ def test_interrupt_during_cleanup_still_stops_the_group(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("waitid", [True, False])
 def test_leader_that_cannot_be_reaped_gives_no_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waitid: bool
 ) -> None:
     started: list[subprocess.Popen[bytes]] = []
     real = subprocess.Popen[bytes].wait
-    tries: list[int] = []
+    waits: list[float | None] = []
 
     def stuck(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
         started.append(self)
-        tries.append(1)
+        waits.append(timeout)
         raise subprocess.TimeoutExpired("stuck", timeout or 0)
 
     monkeypatch.setattr(subprocess.Popen, "wait", stuck)
+    if not waitid:
+        monkeypatch.delattr(os, "waitid", raising=False)
     try:
         with pytest.raises(subprocess.TimeoutExpired):
             local(tmp_path, ("true",))
     finally:
         monkeypatch.undo()
         real(started[0], timeout=20)
-    assert len(tries) == 2  # bounded
+    # Two attempts to reap. Without waitid the wait for the exit comes on top.
+    assert waits.count(local_module._REAP_SECONDS) == 2
 
 
 def test_docker_interrupt_during_removal_is_bounded(
@@ -761,7 +786,7 @@ def test_interrupt_between_two_steps_still_stops_the_group(
 
     monkeypatch.setattr(local_module, "execution_step", step)
     with pytest.raises(KeyboardInterrupt):
-        local(tmp_path, family.script("time.sleep(60)"))
+        local(tmp_path, family.script("wait()"))
     assert family.gone()
 
 
@@ -775,18 +800,10 @@ def test_interrupt_after_each_step_cleans_up_and_comes_out(
     monkeypatch: pytest.MonkeyPatch,
     lost: str,
 ) -> None:
-    real = local_module.execution_step
     original = KeyboardInterrupt(lost)
-
-    def step(run: Run, event: str, value: str = "") -> Run:
-        if event == lost:
-            monkeypatch.setattr(local_module, "execution_step", real)
-            raise original  # the step was done, but its state was not stored
-        return real(run, event, value)
-
-    monkeypatch.setattr(local_module, "execution_step", step)
+    lose(monkeypatch, lost, original)
     # The client leaves a child in its group and reports that the outcome is unknown.
-    client = f"exec 3> {family.fifo}; sleep 60 > /dev/null 2>&1 & echo $$ $! >&3; exit 125"
+    client = "exec " + shlex.join(family.script("sys.exit(125)"))
     with pytest.raises(KeyboardInterrupt) as caught:
         docker.answer(client).run(ExecutionRequest(tmp_path, ("true",), 30, {}))
     assert caught.value is original
@@ -924,3 +941,60 @@ def test_wrong_identity_is_refused_before_a_work_tree_exists(
     assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: ValueError")
     assert created == [] and backend.commands == []
     assert receipt.environment_digest == hashlib.sha256(b"not executed").hexdigest()
+
+
+def lose(monkeypatch: pytest.MonkeyPatch, event: str, error: BaseException) -> None:
+    """Raise ``error`` instead of storing the first ``event`` of a run."""
+    real = local_module.execution_step
+
+    def step(run: Run, seen: str, value: str = "") -> Run:
+        if seen == event:
+            monkeypatch.setattr(local_module, "execution_step", real)
+            raise error
+        return real(run, seen, value)
+
+    monkeypatch.setattr(local_module, "execution_step", step)
+
+
+def test_confirmed_removal_stays_confirmed(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = [True, False]
+
+    def remove(_name: str, _env: dict[str, str]) -> bool:
+        return results.pop(0)
+
+    original = KeyboardInterrupt()
+    monkeypatch.setattr(docker_module, "_remove", remove)
+    lose(monkeypatch, "removed", original)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        docker.answer("exit 125").run(ExecutionRequest(tmp_path, ("true",), 30, {}))
+    assert caught.value is original and results == []
+    assert not hasattr(original, "__notes__")
+
+
+class Unnotable(Exception):
+    def add_note(self, note: str, /) -> None:
+        raise RuntimeError("no notes: " + note)
+
+
+class Falsy(Exception):
+    def __bool__(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize("original", [Unnotable(), Falsy()])
+def test_original_exception_is_never_replaced(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, original: Exception
+) -> None:
+    calls: list[str] = []
+
+    def broken(name: str, _env: dict[str, str]) -> bool:
+        calls.append(name)
+        raise OSError("a later failure")
+
+    monkeypatch.setattr(docker_module, "_remove", broken)
+    lose(monkeypatch, "reaped", original)
+    with pytest.raises(type(original)) as caught:
+        docker.answer("exit 125").run(ExecutionRequest(tmp_path, ("true",), 30, {}))
+    assert caught.value is original and len(calls) == 1
