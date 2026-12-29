@@ -72,6 +72,7 @@ class History:
     late: bool = False
     forgot: bool = False
     early: bool = False
+    reaped: bool = False
     left: bool = False
 
 
@@ -87,8 +88,8 @@ def observe(h: History, before: Env, op: str, after: Env) -> History:
     if op in ("close", "stop"):
         return replace(h, shut=True, stopped=h.stopped or op == "stop")
     if op in ("drain", "reap"):
-        early = h.early or (op == "reap" and not h.idle)
-        return replace(h, calls=calls, shut=True, early=early, deletes=min(2, h.deletes + 1))
+        h = replace(h, calls=calls, shut=True, deletes=min(2, h.deletes + 1))
+        return replace(h, reaped=True, early=h.early or not h.idle) if op == "reap" else h
     h = replace(h, calls=calls, idle=False)
     if op == "step":
         ran = started == "guest"
@@ -141,7 +142,7 @@ WITNESSES: dict[str, Callable[[Env, History], bool]] = {
     "ledgerRetry": lambda s, h: s.evidence == "pending" and not s.call and s.registered,
     "closeWaits": lambda s, h: s.closing and s.call in ("diff", "verify", "publish"),
     "stopDuringStep": lambda s, h: h.stopped and s.call == "guest",
-    "reaped": lambda s, h: h.deletes == 1 and h.idle,
+    "reaped": lambda s, h: h.reaped,
     "remoteLeft": lambda s, h: h.left,
 }
 FAULTS = {
@@ -217,8 +218,8 @@ def test_parity(tmp_path: Path) -> None:
         assert all(checks.values()), (state, checks)
     for name, seen in WITNESSES.items():
         assert any(seen(*state) for state in table), name
-    assert len(table) == 542
-    assert sum(accepted for row in table.values() for accepted, _ in row.values()) == 1329
+    assert len(table) == 635
+    assert sum(accepted for row in table.values() for accepted, _ in row.values()) == 1391
 
     states = list(table)
     for start in range(0, len(states), 100):
@@ -313,7 +314,10 @@ def make_server(root: Path, problem: ProblemSpec, workers: list[live.FakeWorker]
 
 
 def reset(server: RLVREnvServer) -> str:
-    return cast(str, server.reset("toy")["env_id"])
+    eid = cast(str, server.reset("toy")["env_id"])
+    # The field default is the real clock, bound at import. Start on the test's clock.
+    server._envs[eid].touched = env_server.time.monotonic()
+    return eid
 
 
 def during(monkeypatch: pytest.MonkeyPatch, name: str, effect: Callable[[], object]) -> None:
@@ -328,6 +332,14 @@ def during(monkeypatch: pytest.MonkeyPatch, name: str, effect: Callable[[], obje
 
 
 # -- the idle clock starts at the end of an operation ----------------------------
+
+
+def expires_after_ttl(server: RLVREnvServer, eid: str, clock: Clock) -> None:
+    assert server.reap_stale() == []
+    clock.now += 900
+    assert server.reap_stale() == []
+    clock.now += 1
+    assert server.reap_stale() == [eid]
 
 
 def test_long_step_is_not_idle(
@@ -345,11 +357,7 @@ def test_long_step_is_not_idle(
         with monkeypatch.context() as patch:
             during(patch, "exec", longer_than_ttl)
             assert server.step(eid, NOOP)["done"] is False
-        assert server.reap_stale() == []
-        clock.now += 900
-        assert server.reap_stale() == []
-        clock.now += 1
-        assert server.reap_stale() == [eid]
+        expires_after_ttl(server, eid, clock)
 
 
 def test_long_failed_step_is_not_idle(
@@ -394,6 +402,193 @@ def test_long_score_can_be_fetched_again(
         clock.now += 800  # The repeated score restarted the idle time.
         assert server.reap_stale() == []
         assert sum(len(w.verifies) for w in workers) == 1
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_slow_end_of_a_step_is_not_idle(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    fails: bool,
+) -> None:
+    """Recording the step is still part of it, also when recording raises."""
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        env = server._envs[eid]
+        scrub = env_server._scrub
+
+        def slow(*args: Any) -> str:
+            assert env.lock.locked() and env.turns == 1
+            clock.now += 901
+            if fails:
+                raise RuntimeError("bug")
+            return scrub(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(env_server, "_scrub", slow)
+            if fails:
+                with pytest.raises(RuntimeError):
+                    server.step(eid, NOOP)
+            else:
+                assert server.step(eid, NOOP)["info"] == {
+                    "tool": "bash",
+                    "ok": True,
+                    "exit_code": 0,
+                    "turn": 1,
+                }
+        expires_after_ttl(server, eid, clock)
+
+
+def test_slow_end_of_a_score_is_not_idle(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+) -> None:
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        server.step(eid, FIVE)
+        env = server._envs[eid]
+        advance = env.reservation.advance
+
+        def slow(op: str) -> None:
+            if op == "finish":
+                assert env.protocol.evidence == "scored"  # The last call has already ended.
+                clock.now += 901
+            advance(op)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(env.reservation, "advance", slow)
+            assert server.score(eid)["verdict"] == "pass"
+        expires_after_ttl(server, eid, clock)
+
+
+@pytest.mark.parametrize("case", ["empty", "diff", "ledger"])
+def test_long_score_without_a_receipt_is_not_idle(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    case: str,
+) -> None:
+    """An empty diff, a diff that fails with 502 and a ledger that fails with 503."""
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        clock.now += 901
+        if case == "diff":
+            raise WorkerError("offline", status=502)
+        raise LedgerUnavailableError("ledger_unavailable")
+
+    def longer_than_ttl() -> None:
+        clock.now += 901
+
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        env = server._envs[eid]
+        first: dict[str, object] | None = None
+        if case != "empty":
+            server.step(eid, FIVE)
+        with monkeypatch.context() as patch:
+            if case == "empty":
+                during(patch, "diff", longer_than_ttl)
+                first = server.score(eid)
+                assert first["status"] == "no_patch" and first["reward"] == 0.0
+            else:
+                target = RemoteWorkerClient if case == "diff" else env_server
+                patch.setattr(
+                    target, "diff" if case == "diff" else "record_live_attempt", unavailable
+                )
+                with pytest.raises(RLVREnvError) as caught:
+                    server.score(eid)
+                assert caught.value.status == (502 if case == "diff" else 503)
+        assert server.reap_stale() == []
+        clock.now += 900
+        assert server.reap_stale() == []
+        pending = env.pending
+        assert (pending is not None) == (case == "ledger")
+        scored = server.score(eid)
+        if case == "empty":
+            assert scored == first
+        else:
+            assert scored["verdict"] == "pass"
+            assert sum(len(w.verifies) for w in workers) == 1
+        if pending is not None:
+            assert scored["receipt_id"] == pending.receipt.receipt_id
+        expires_after_ttl(server, eid, clock)
+
+
+class ReleaseProbe:
+    """env.lock that notes the state other threads see from the moment it is free."""
+
+    def __init__(self, env: env_server.EnvSession) -> None:
+        self._env = env
+        self._inner = env.lock
+        self.seen: list[tuple[str, float]] = []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._inner.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self.seen.append((self._env.protocol.call, self._env.touched))
+        self._inner.release()
+
+
+@pytest.mark.parametrize("name", ["exec", "diff"])
+def test_failed_call_is_settled_before_the_lock_is_free(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    name: str,
+) -> None:
+    """Otherwise the next operation starts first and loses its call to this cleanup."""
+
+    def refused(*args: object, **kwargs: object) -> None:
+        clock.now += 901
+        raise WorkerError("not started", status=429)
+
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        env = server._envs[eid]
+        probe = ReleaseProbe(env)
+        cast(Any, env).lock = probe
+        monkeypatch.setattr(RemoteWorkerClient, name, refused)
+        with pytest.raises(RLVREnvError) as caught:
+            server.step(eid, NOOP) if name == "exec" else server.score(eid)
+        assert caught.value.status == 502
+        assert probe.seen == [("", clock.now)]
+
+
+def test_reaper_checks_again_after_it_got_the_lock(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+) -> None:
+    """A step between the reaper's selection and its lock keeps the environment."""
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        clock.now += 901
+        close = server._close
+        used: list[str] = []
+
+        def used_meanwhile(env_id: str, *, only_if_stale: bool) -> bool:
+            server.step(env_id, NOOP)
+            used.append(env_id)
+            return close(env_id, only_if_stale=only_if_stale)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "_close", used_meanwhile)
+            assert server.reap_stale() == []
+        assert used == [eid]  # It was selected as stale.
+        assert eid in server._envs and sum(len(w.sessions) for w in workers) == 1
+        expires_after_ttl(server, eid, clock)
 
 
 def test_closing_environment_is_reaped_at_once(
@@ -635,19 +830,48 @@ def test_shutdown_waits_for_the_running_call(
             server.stop()
 
 
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("name", ["step", "score"])
 def test_operation_that_got_the_lock_after_close_is_refused(
-    tmp_path: Path, problem: ProblemSpec, workers: list[live.FakeWorker]
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[live.FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    name: str,
+    released: bool,
 ) -> None:
-    """The check under the registry lock counts, not the earlier lookup."""
-    for name in ("step", "score"):
-        with make_server(tmp_path / name, problem, workers) as server:
-            eid = reset(server)
-            env = server._envs[eid]
-            server.close(eid)
-            server._get = Mock(return_value=env)
+    """The check under the registry lock counts, not the earlier lookup.
+
+    The close either finished or gave up on a busy environment that is still registered.
+    """
+    with make_server(tmp_path, problem, workers) as server:
+        eid = reset(server)
+        env = server._envs[eid]
+        calls = watch(server, eid, monkeypatch)
+        lookup = server._get
+
+        def closed_meanwhile(env_id: object) -> env_server.EnvSession:
+            found = lookup(env_id)
+            if released:
+                server.close(eid)
+            else:
+                assert env.lock.acquire(timeout=5)
+                with pytest.raises(RLVREnvError, match="retry close"):
+                    server.close(eid)
+                env.lock.release()
+            clock.now += 5
+            return found
+
+        before = env.touched
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "_get", closed_meanwhile)
             with pytest.raises(RLVREnvError, match="environment closed") as gone:
                 server.step(eid, NOOP) if name == "step" else server.score(eid)
-            assert gone.value.status == 410 and not env.lock.locked()
+        assert gone.value.status == 410 and not env.lock.locked()
+        assert env.touched == before  # A refused operation is no use of the environment.
+        assert calls.names() == (["delete"] if released else [])
+        assert server.reap_stale() == ([] if released else [eid])
 
 
 def test_failed_delete_is_not_repeated(

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/rlvr_env.py, src/swarmlab/rlvr/env_server.py
-// last_checked_digest: bee533fa677dbd43e7a5bad10a6e6f519595372e1807fe985463d40e4f2681dd
+// last_checked_digest: aee43f56265fab5cc994055934d7f9b965b78e393fde74485d7c5006529c69be
 // One registered environment, two turns. The registry lock serializes events; remote calls
 // run outside it. Capacity, reset and server shutdown are in rlvr_session_lifecycle.
 module rlvr_env_protocol {
@@ -8,7 +8,7 @@ module rlvr_env_protocol {
   // What really happened, recorded from events and never read by a decision.
   type History = { calls: Set[str], ran: int, ended: bool, shut: bool, stopped: bool,
     idle: bool, verified: int, commits: int, deletes: int, confirmed: bool, lost: str,
-    repeated: bool, late: bool, forgot: bool, early: bool, left: bool }
+    repeated: bool, late: bool, forgot: bool, early: bool, reaped: bool, left: bool }
   var s: Env
   var h: History
 
@@ -16,7 +16,8 @@ module rlvr_env_protocol {
     registered: true, quiet: false }
   pure val history0 = { calls: Set(), ran: 0, ended: false, shut: false, stopped: false,
     idle: false, verified: 0, commits: 0, deletes: 0, confirmed: false, lost: "",
-    repeated: false, late: false, forgot: false, early: false, left: false }
+    repeated: false, late: false, forgot: false, early: false, reaped: false,
+    left: false }
   action init = all { s' = env0, h' = history0 }
 
   // step_lost and commit_lost: the work is done, its HTTP reply never arrives.
@@ -92,6 +93,7 @@ module rlvr_env_protocol {
       late: y.late or (asks and starts and (y.shut or (op == "step" and y.ended))),
       forgot: y.forgot or (op == "score" and starts and y.confirmed),
       early: y.early or (op == "reap" and not(y.idle)),
+      reaped: y.reaped or op == "reap",
       left: y.left or (op == "fail" and x.call == "delete")
     }
   }
@@ -129,7 +131,7 @@ module rlvr_env_protocol {
   val ledgerRetry = s.evidence == "pending" and s.call == "" and s.registered
   val closeWaits = s.closing and Set("diff", "verify", "publish").contains(s.call)
   val stopDuringStep = h.stopped and s.call == "guest"
-  val reaped = h.deletes == 1 and h.idle
+  val reaped = h.reaped
   val remoteLeft = h.left
 
   action clock = protocol("clock")

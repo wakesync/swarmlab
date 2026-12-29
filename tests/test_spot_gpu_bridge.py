@@ -290,18 +290,51 @@ def test_any_change_of_the_prefix_is_refused(shape: Shape, data: st.DataObject) 
         align_multiturn_tokens(turns)
 
 
-@settings(max_examples=200, deadline=None)
-@given(rewards=st.lists(st.none() | st.integers(-50, 50), min_size=1, max_size=8))
-def test_failed_samples_never_move_a_reward(rewards: list[int | None]) -> None:
-    rows = [
-        TokenizedTrajectory(
-            "x", (1,), (1, 10 + i), (0, -1), (0, 1), reward, trainable=reward is not None
-        )
-        if reward is not None or i % 2
-        else TokenizedTrajectory("x", (), (), (), ())  # Failed before the first turn.
-        for i, reward in enumerate(rewards)
-    ]
+def _group_row(index: int, mask: Sequence[bool], reward: int | None) -> TokenizedTrajectory:
+    """A row with its own IDs after the common prompt. Without tokens it failed at once."""
+    if not mask:
+        return TokenizedTrajectory("x", (), (), (), ())
+    ids = tuple(100 * (index + 1) + j for j in range(len(mask)))
+    probs = tuple(_logprob_of(i) if bit else 0.0 for i, bit in zip(ids, mask, strict=True))
+    bits = (0, *map(int, mask))
+    trainable = reward is not None
+    return TokenizedTrajectory("x", (1,), (1, *ids), (0.0, *probs), bits, reward, trainable)
+
+
+def _check_group(rows: Sequence[TokenizedTrajectory], masks: Sequence[Sequence[bool]]) -> None:
+    """Expected values come from the index and the mask, not from the rows."""
+    for i, (row, mask) in enumerate(zip(rows, masks, strict=True)):
+        ids = [100 * (i + 1) + j for j in range(len(mask))]
+        assert list(row.token_ids) == ([1, *ids] if mask else [])
+        sampled = {token for token, bit in zip(ids, mask, strict=True) if bit}
+        _check_pairing(row.token_ids, row.sampling_logprobs, row.loss_mask, sampled)
+
+
+def test_failed_neighbor_does_not_swap_samples() -> None:
+    masks = ([False, True, True], [True, True, False], [True, False, True])
+    rows = [_group_row(i, masks[i], reward) for i, reward in enumerate((1, None, -1))]
     batch = build_grpo_group(rows)
+    _check_group(batch.trajectories, masks)
+    assert batch.advantages == (1, None, -1)
+
+
+# Two lengths only, so that most groups have rows of equal length with different masks.
+MASKS = st.sampled_from([2, 4]).flatmap(
+    lambda n: st.lists(st.booleans(), min_size=n, max_size=n).filter(any)
+)
+SAMPLES = st.tuples(MASKS, st.integers(-50, 50)) | st.tuples(MASKS | st.just([]), st.none())
+
+
+@settings(max_examples=200, deadline=None)
+@given(samples=st.lists(SAMPLES, min_size=1, max_size=8))
+def test_failed_samples_never_move_a_reward(
+    samples: list[tuple[list[bool], int | None]],
+) -> None:
+    masks = [mask for mask, _ in samples]
+    rewards = [reward for _, reward in samples]
+    rows = [_group_row(i, mask, reward) for i, (mask, reward) in enumerate(samples)]
+    batch = build_grpo_group(rows)
+    _check_group(batch.trajectories, masks)
     assert batch.trajectories == tuple(rows)
     assert [a is None for a in batch.advantages] == [r is None for r in rewards]
     alone = build_grpo_group([row for row in rows if row.trainable]).advantages

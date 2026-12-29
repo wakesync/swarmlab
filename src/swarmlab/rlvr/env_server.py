@@ -68,7 +68,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -281,8 +281,6 @@ class EnvSession:
         """Put one event to the reducer. Every caller holds the registry lock."""
         outcome = transition(self.protocol, op, limit=self.max_turns)
         self.reservation.protocol = outcome.post
-        if outcome.touch:
-            self.touched = time.monotonic()
         return outcome.accepted
 
     def advance(self, op: str) -> None:
@@ -646,30 +644,40 @@ class RLVREnvServer:
         with self._lock:
             env.advance(op)
 
-    def _begin(self, env: EnvSession, op: str) -> str:
-        """Start a step or score. Returns the first remote call, or "" if none is needed."""
-        with self._lock:
-            if not env.apply(op):
-                raise RLVREnvError("environment closed", 410)
-            if op == "score" and env.protocol.call and env.reservation.state.phase != "scoring":
-                env.reservation.advance("score")
-            return env.protocol.call
+    @contextlib.contextmanager
+    def _operation(self, env: EnvSession, op: str) -> Generator[str]:
+        """Run a step or score. The caller has taken env.lock, this releases it.
 
-    def _finish_operation(self, env: EnvSession) -> None:
-        with self._lock:
-            env.apply("fail")  # Refused if the operation has already ended with a result.
-        env.lock.release()
-        # If shutdown timed out on this operation, finish its cleanup now.
-        if self._stop.is_set():
-            with contextlib.suppress(RLVREnvError):
-                self.close(env.env_id)
+        Yields the first remote call, or "" if none is needed. The idle time starts at the
+        very end, also after an exception. A refused operation does not restart it.
+        """
+        begun = False
+        try:
+            with self._lock:
+                if not env.apply(op):
+                    raise RLVREnvError("environment closed", 410)
+                begun = True
+                if op == "score" and env.protocol.call and env.reservation.state.phase != "scoring":
+                    env.reservation.advance("score")
+                call = env.protocol.call
+            yield call
+        finally:
+            with self._lock:
+                env.apply("fail")  # Refused if the call has already ended with a result.
+                if begun:
+                    env.touched = time.monotonic()
+            env.lock.release()
+            # If shutdown timed out on this operation, finish its cleanup now.
+            if self._stop.is_set():
+                with contextlib.suppress(RLVREnvError):
+                    self.close(env.env_id)
 
     def step(self, env_id: str, action: object) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=1.0):
             raise RLVREnvError("environment busy", 409)
-        try:
-            if not self._begin(env, "step"):
+        with self._operation(env, "step") as call:
+            if not call:
                 return {
                     "observation": "episode is done; call /env/score",
                     "reward": 0.0,
@@ -715,15 +723,12 @@ class RLVREnvServer:
             if done and not finished:
                 info["truncated"] = True
             return {"observation": observation, "reward": 0.0, "done": done, "info": info}
-        finally:
-            self._finish_operation(env)
 
     def score(self, env_id: str) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=5.0):
             raise RLVREnvError("environment busy", 409)
-        try:
-            call = self._begin(env, "score")
+        with self._operation(env, "score") as call:
             if not call:
                 return cast(dict[str, object], env.scored)
             if call == "publish":
@@ -741,8 +746,6 @@ class RLVREnvServer:
                 env.scored = scored
                 env.pending = None
             return scored
-        finally:
-            self._finish_operation(env)
 
     def _verify_score(self, env: EnvSession) -> dict[str, object]:
         try:
