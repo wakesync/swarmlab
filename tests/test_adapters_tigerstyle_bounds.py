@@ -6,6 +6,8 @@ import io
 import json
 import math
 import os
+import selectors
+import signal
 import subprocess
 import sys
 import threading
@@ -531,9 +533,13 @@ def test_git_task_numbers_and_git_output_are_bounded(
         {"baseline_metric": math.nan},
         {"baseline_metric": math.inf},
         {"baseline_metric": True},
+        {"baseline_metric": "1.0"},
+        {"baseline_metric": [1.0]},
+        {"baseline_metric": 1j},
+        {"baseline_metric": 10**400},
         {"timeout_seconds": True},
     ):
-        with pytest.raises(corpora.RealCorpusError):
+        with pytest.raises(corpora.RealCorpusError, match=next(iter(changes))):
             corpora.load_git_repo_task(**fields, **changes)
     missing: dict[str, Any] = {**fields, "base_sha": "missing"}
     with pytest.raises(corpora.RealCorpusError, match="git rev-parse failed"):
@@ -617,6 +623,152 @@ def test_child_descendants_do_not_survive(pack: Any) -> None:
             break
         assert time.monotonic() < deadline, "the descendant is still running"
         time.sleep(0.05)
+
+
+def _record_children(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[Any]]:
+    children: list[subprocess.Popen[Any]] = []
+    spawn = subprocess.Popen
+
+    def recording(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        children.append(spawn(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", recording)
+    return children
+
+
+@PACKS
+def test_selector_failure_leaves_no_child(pack: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    class BrokenRegister(selectors.DefaultSelector):
+        def register(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("cannot register")
+
+    def no_selector() -> None:
+        raise OSError("no selector left")
+
+    children = _record_children(monkeypatch)
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    before = _open_fds()
+    start = time.monotonic()
+    monkeypatch.setattr(selectors, "DefaultSelector", no_selector)
+    with pytest.raises(OSError, match="no selector left"):
+        pack._run_bounded(command, b"", 30, 100)
+    assert not children
+    # A failure right after the spawn kills and reaps the child at once.
+    monkeypatch.setattr(selectors, "DefaultSelector", BrokenRegister)
+    with pytest.raises(OSError, match="cannot register"):
+        pack._run_bounded(command, b"", 30, 100)
+    assert [child.returncode for child in children] == [-signal.SIGKILL]
+    assert time.monotonic() - start < 10
+    assert _open_fds() == before
+
+
+def _record_unreaped_kills(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Fail with ChildProcessError if a group is signalled after its leader was reaped."""
+    killed: list[int] = []
+    kill = os.killpg
+
+    def checked(pgid: int, sig: int) -> None:
+        os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        killed.append(pgid)
+        kill(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", checked)
+    return killed
+
+
+@PACKS
+def test_group_is_killed_before_its_leader_is_reaped(
+    pack: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killed = _record_unreaped_kills(monkeypatch)
+    assert pack._run_bounded([sys.executable, "-c", "print(1)"], b"", 10, 100) == b"1\n"
+    with pytest.raises(subprocess.TimeoutExpired):
+        pack._run_bounded([sys.executable, "-c", "import time; time.sleep(60)"], b"", 0.5, 100)
+    assert len(killed) == 2
+
+
+def test_ticket_case_kills_the_group_before_reaping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killed = _record_unreaped_kills(monkeypatch)
+    base = (oss.PACK / "query/query.py.txt").read_text()
+    case = json.loads((oss.PACK / "query/cases.json").read_text())["public"][0]
+    # Printed output is discarded without a cap, and never decides the result.
+    noisy = base + "\nprint('x' * 3_000_000)\n"
+    for source, accepted in ((base, True), (noisy, True), ("def group(", False)):
+        (tmp_path / "query.py").write_text(source)
+        assert oss._matches(tmp_path, "query", case) is accepted
+    assert len(killed) == 3
+
+
+@PACKS
+def test_spurious_readiness_is_retried(pack: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    refused: list[str] = []
+    real = {"read": os.read, "write": os.write}
+
+    def flaky(name: str) -> Any:
+        def call(fd: int, arg: Any) -> Any:
+            # Only the parent's pipe ends are non-blocking. Popen's own error pipe is not.
+            if refused.count(name) < 2 and not os.get_blocking(fd):
+                refused.append(name)
+                raise BlockingIOError
+            return real[name](fd, arg)
+
+        return call
+
+    for name in real:
+        monkeypatch.setattr(os, name, flaky(name))
+    code = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+    data = b"x" * 200_000
+    assert pack._run_bounded([sys.executable, "-c", code], data, 10, len(data)) == data
+    assert sorted(refused) == ["read", "read", "write", "write"]
+
+
+def _at_byte_limit(char: str) -> str:
+    count, rest = divmod(1024 * 1024, len(char.encode()))
+    text = char * count + "x" * rest
+    assert len(text) < len(text.encode()) == 1024 * 1024
+    return text
+
+
+MULTIBYTE = pytest.mark.parametrize("char", ["é", "漢", "😀"], ids=["2", "3", "4"])
+
+
+@MULTIBYTE
+def test_ticket_submission_limit_counts_utf8_bytes(
+    monkeypatch: pytest.MonkeyPatch, char: str
+) -> None:
+    def reached(_ticket: str) -> None:
+        raise OSError("reached the pack")
+
+    monkeypatch.setattr(oss, "_load", reached)
+    text = _at_byte_limit(char)
+    for verify in (oss.verify_ticket_patch, oss.verify_visible_cases):
+        assert "reached the pack" in (verify("query", text).infra_error or "")
+        for bad in (text + "x", char * (1024 * 1024), "\ud800"):
+            result = verify("query", bad)
+            assert not result and result.infra_error is None
+
+
+@MULTIBYTE
+def test_cpu_submission_limit_counts_utf8_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, char: str
+) -> None:
+    root = cpu.materialize_task("rolling", tmp_path)
+    dispatched: list[str] = []
+
+    def bench(_root: Path, source: str, _reps: int) -> cpu.Result:
+        dispatched.append(source)
+        return cpu.Result(verdict="pass")
+
+    monkeypatch.setattr(cpu, "_bench", bench)
+    text = _at_byte_limit(char)
+    assert cpu.verify_candidate(root, text).verdict == "pass"
+    for bad in (text + "x", char * (1024 * 1024), "\ud800"):
+        result = cpu.verify_candidate(root, bad)
+        assert result.verdict == "fail" and result.error and result.infra_error is None
+    assert dispatched == [text]
 
 
 def _query_patch(new: str) -> str:

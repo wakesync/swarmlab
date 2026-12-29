@@ -66,36 +66,42 @@ def _run_bounded(
     command: list[str],
     data: bytes,
     timeout_s: float,
-    limit: int,
+    limit: int | None,
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> bytes:
     """Run a child in its own process group and return at most ``limit`` bytes of stdout.
 
-    The group is killed before its leader is reaped, so no process outlives the call and
-    the group id cannot have been reused.
+    With ``limit=None`` stdout is discarded. The group is killed before its leader is
+    reaped, so no process outlives the call and the group id cannot have been reused. The
+    selector exists before the child does, so its failure cannot leave a child outside the
+    deadline and the cleanup.
     """
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
     with (
+        selectors.DefaultSelector() as selector,
         subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL if limit is None else subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=cwd,
             env=env,
+            pass_fds=pass_fds,
             start_new_session=True,
         ) as proc,
-        selectors.DefaultSelector() as selector,
     ):
         try:
-            assert proc.stdin and proc.stdout
+            assert proc.stdin
             os.set_blocking(proc.stdin.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
-            selector.register(proc.stdout, selectors.EVENT_READ)
+            if proc.stdout:
+                os.set_blocking(proc.stdout.fileno(), False)
+                selector.register(proc.stdout, selectors.EVENT_READ)
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -104,13 +110,19 @@ def _run_bounded(
                     if key.fileobj is proc.stdin:
                         try:
                             pending = pending[os.write(key.fd, pending[:65536]) :]
+                        except BlockingIOError:
+                            continue
                         except BrokenPipeError:
                             pending = pending[:0]
                         if not pending:
                             selector.unregister(proc.stdin)
                             proc.stdin.close()
                         continue
-                    chunk = os.read(key.fd, min(65536, limit + 1 - len(out)))
+                    assert proc.stdout and limit is not None
+                    try:
+                        chunk = os.read(key.fd, min(65536, limit + 1 - len(out)))
+                    except BlockingIOError:
+                        continue
                     if not chunk:
                         selector.unregister(proc.stdout)
                     out += chunk
@@ -268,26 +280,13 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         fd = writer.fileno()
         nonce = secrets.token_hex(16)
         # Keep stdin a pipe. A file would let the candidate rewind to the nonce.
-        with subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", _CHILD, ticket, str(fd)],
-            cwd=empty,
-            env={},
-            pass_fds=(fd,),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        ) as proc:
-            try:
-                proc.communicate(json.dumps([source, case["inputs"], nonce]).encode(), timeout=5)
-            except subprocess.TimeoutExpired:
-                return False
-            finally:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-        writer.close()
-        if proc.returncode != 0:
+        command = [sys.executable, "-I", "-S", "-B", "-c", _CHILD, ticket, str(fd)]
+        message = json.dumps([source, case["inputs"], nonce]).encode()
+        try:
+            _run_bounded(command, message, 5, None, cwd=Path(empty), env={}, pass_fds=(fd,))
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
             return False
+        writer.close()
         reader.settimeout(1)
         with reader.makefile("rb") as stream:
             payload = stream.read(4097)
@@ -344,6 +343,21 @@ def _unchanged(path: Path, data: bytes) -> bool:
         return False
 
 
+def _encode_submission(text: str) -> bytes | None:
+    """Return the UTF-8 encoding, or None if it is impossible or over the byte limit.
+
+    A character takes one to four bytes, so the cheap character count only avoids encoding
+    a text that is certainly too large.
+    """
+    if len(text) > _MAX_SUBMISSION_BYTES:
+        return None
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return data if len(data) <= _MAX_SUBMISSION_BYTES else None
+
+
 def verify_visible_cases(
     ticket_id: str, source: str, *, allow_held_out: bool = False
 ) -> TicketResult:
@@ -353,11 +367,8 @@ def verify_visible_cases(
     executes code, not a sandbox.
     """
     _check_ticket(ticket_id, allow_held_out)
-    try:
-        data = source.encode("utf-8")
-    except UnicodeEncodeError:
-        return TicketResult(False)
-    if len(data) > _MAX_SUBMISSION_BYTES:
+    data = _encode_submission(source)
+    if data is None:
         return TicketResult(False)
     try:
         files = _load(ticket_id)
@@ -384,8 +395,8 @@ def verify_ticket_patch(
     """Grade a unified diff in a fresh repo. This executes code, not a sandbox."""
     _check_ticket(ticket_id, allow_held_out)
     rejected = TicketResult(False)
-    # Every character is at least one byte, so this bounds the encoding as well.
-    if len(patch_diff) > _MAX_SUBMISSION_BYTES:
+    patch = _encode_submission(patch_diff)
+    if patch is None:
         return rejected
     try:
         files = _load(ticket_id)
@@ -399,8 +410,8 @@ def verify_ticket_patch(
             # Apply only to the index. Export just the allowed regular blob, never
             # candidate paths, links, test files or mode changes.
             try:
-                _git(repo, "apply", "--cached", "-", patch=patch_diff.encode())
-            except (UnicodeEncodeError, subprocess.CalledProcessError):
+                _git(repo, "apply", "--cached", "-", patch=patch)
+            except subprocess.CalledProcessError:
                 # Raises when git cannot write at all. Otherwise the patch is at fault.
                 _git(repo, "hash-object", "-w", "--stdin", patch=b"probe")
                 return rejected

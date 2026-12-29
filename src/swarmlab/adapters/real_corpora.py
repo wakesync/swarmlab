@@ -125,6 +125,15 @@ def _check_positive_int(value: object, what: str) -> None:
         raise RealCorpusError(f"{what} must be an integer >= 1")
 
 
+def _check_finite_number(value: object, what: str) -> None:
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return
+    except OverflowError:  # an integer beyond the float range
+        pass
+    raise RealCorpusError(f"{what} must be a finite number")
+
+
 # ---------------------------------------------------------------------------
 # Generic git repo tasks
 # ---------------------------------------------------------------------------
@@ -160,10 +169,8 @@ def load_git_repo_task(
     0 means metric ``1.0``.
     """
     _check_positive_int(timeout_seconds, "timeout_seconds")
-    if baseline_metric is not None and (
-        isinstance(baseline_metric, bool) or not math.isfinite(baseline_metric)
-    ):
-        raise RealCorpusError("baseline_metric must be a finite number")
+    if baseline_metric is not None:
+        _check_finite_number(baseline_metric, "baseline_metric")
     repo_text = str(repo).strip()
     if not repo_text:
         raise RealCorpusError("repo must be non-empty")

@@ -215,12 +215,14 @@ def _run_bounded(
     """Run a child in its own process group and return at most ``limit`` bytes of stdout.
 
     The group is killed before its leader is reaped, so no process outlives the call and
-    the group id cannot have been reused.
+    the group id cannot have been reused. The selector exists before the child does, so its
+    failure cannot leave a child outside the deadline and the cleanup.
     """
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
     with (
+        selectors.DefaultSelector() as selector,
         subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -230,11 +232,11 @@ def _run_bounded(
             env=env,
             start_new_session=True,
         ) as proc,
-        selectors.DefaultSelector() as selector,
     ):
         try:
             assert proc.stdin and proc.stdout
             os.set_blocking(proc.stdin.fileno(), False)
+            os.set_blocking(proc.stdout.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
             selector.register(proc.stdout, selectors.EVENT_READ)
             while selector.get_map():
@@ -245,13 +247,18 @@ def _run_bounded(
                     if key.fileobj is proc.stdin:
                         try:
                             pending = pending[os.write(key.fd, pending[:65536]) :]
+                        except BlockingIOError:
+                            continue
                         except BrokenPipeError:
                             pending = pending[:0]
                         if not pending:
                             selector.unregister(proc.stdin)
                             proc.stdin.close()
                         continue
-                    chunk = os.read(key.fd, min(65536, limit + 1 - len(out)))
+                    try:
+                        chunk = os.read(key.fd, min(65536, limit + 1 - len(out)))
+                    except BlockingIOError:
+                        continue
                     if not chunk:
                         selector.unregister(proc.stdout)
                     out += chunk
@@ -346,8 +353,15 @@ def verify_candidate(
     try:
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
             raise _Rejected("empty submission")
-        # Every character is at least one byte, so this bounds the encoding as well.
+        # The limit counts UTF-8 bytes. A character takes one to four of them, so the cheap
+        # character count only avoids encoding a text that is certainly too large.
         if len(candidate_code_or_patch) > _MAX_SUBMISSION_BYTES:
+            raise _Rejected("oversize submission")
+        try:
+            encoded = candidate_code_or_patch.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _Rejected("submission is not valid Unicode") from exc
+        if len(encoded) > _MAX_SUBMISSION_BYTES:
             raise _Rejected("oversize submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
@@ -367,7 +381,6 @@ def verify_candidate(
         base = _read_regular(root / "target.py").decode()
         try:
             source = _source(candidate_code_or_patch, base)
-            source.encode()
         except (ValueError, IndexError, OverflowError) as exc:
             raise _Rejected("submission") from exc
         try:
