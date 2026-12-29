@@ -6,6 +6,8 @@ Inputs:
   ``host_id``, ``rootfs_sha256`` and ``active``. Nothing in this repo writes it yet. A daemon
   takes a new ``daemon_id`` at every start, so an entry covers one process. A restarted Witness
   that keeps its key needs its entry replaced, because one key may appear only once.
+  If operator_id is supplied it must cover every host consistently. Without it the registry
+  owner asserts independent operation of each distinct host.
 - Bundle: a directory of ``*.json`` receipts, as ``LedgerStore.save_receipt`` writes them, or a
   JSONL file with one receipt per line, which nothing in this repo writes yet. The SQLite ledger
   is not read. Any other directory entry is an error, because it could be a rejection.
@@ -22,7 +24,7 @@ vote and never compared with other receipts. Every other receipt belongs to the 
    no quorum of its own. ``attempt_id`` is not signed, so an edit could have moved a rejection or
    a contradicting receipt there. So an incomplete attempt also refuses a complete one, even if
    both are honest. Two attempts that each reach a quorum do not affect each other.
-3. ``QUORUM_INCOMPLETE`` if fewer than ``min_quorum`` distinct hosts accepted.
+3. ``QUORUM_INCOMPLETE`` if fewer than ``min_quorum`` independently operated hosts accepted.
 4. ``QUORUM_VERIFIED`` otherwise.
 
 A receipt that cannot be authenticated may be an altered rejection of any attempt, so it refuses
@@ -72,6 +74,7 @@ from swarmlab.contracts.models import (
     normalize_host_name,
     verify_receipt_signature,
 )
+from swarmlab.core import multi_host_witness_quorum as policy
 from swarmlab.telemetry.limits import bounded, directory_fd
 
 REPORT_SCHEMA = "swarmlab.witness-quorum-audit/v1"
@@ -91,7 +94,8 @@ VERIFIED_CAVEATS = (
     "detected.",
     "attempt_id and evidence_level are not signed. The signatures cover the problem, base, patch "
     "and command, so the link to this attempt and the VERIFIED_ORACLE label rest on the bundle.",
-    "Hosts, rootfs digests and active flags come only from the registry. No receipt proves them.",
+    "Hosts, operators, rootfs digests and active flags come only from the registry. "
+    "Independent operation per host is assumed if operator IDs are absent.",
 )
 
 # The receipt fields that the rules read. Every other signed field only has to match the
@@ -112,10 +116,10 @@ SIGNED_FIELDS_USED = (
 SIGNED_AS_OUTCOME_ONLY = ("verdict",)
 SIGNED_FIELDS_REPORTED_ONLY = ("metric_value", "timing_samples_s")
 UNSIGNED_FIELDS_USED = ("attempt_id", "evidence_level", "receipt_id")
-REGISTRY_ONLY_FACTS = ("active", "host_id", "pubkey_hex", "rootfs_sha256")
+REGISTRY_ONLY_FACTS = ("active", "host_id", "operator_id", "pubkey_hex", "rootfs_sha256")
 
 NOTES = (
-    "Votes are distinct registry hosts, each with its own key. Receipts and daemons are not votes.",
+    "Votes count distinct operators, using host IDs if the registry omits operator IDs.",
     "Votes count per attempt_id and are never pooled.",
     "Excluded receipts form no group. An attempt with only such receipts gets no verdict here.",
     "The signature covers the outcome pass, fail or timeout, not the exact verdict label. fail and "
@@ -151,7 +155,7 @@ EXPLANATIONS = {
     "UNAUTHENTICATED_RECEIPT_IN_BUNDLE": "The bundle has a receipt that cannot be authenticated. "
     "It could be an altered rejection of this attempt.",
     # Missing evidence
-    "NOT_ENOUGH_HOSTS": "Fewer distinct hosts accepted than the quorum needs.",
+    "NOT_ENOUGH_HOSTS": "Fewer independently operated hosts accepted than the quorum needs.",
     # Remarks, which never change the verdict
     "SAME_PATCH_IN_OTHER_ATTEMPT": "Another attempt has the same problem and patch. Its votes are "
     "not counted here, and its receipts are not compared with these.",
@@ -159,6 +163,7 @@ EXPLANATIONS = {
     "every restart, so the receipt can come from an earlier process.",
     "WITNESS_INACTIVE": "Not a vote: the registry marks this Witness as inactive.",
     "HOST_COUNTED_ONCE": "Several accepting receipts come from one host and count as one vote.",
+    "OPERATOR_COUNTED_ONCE": "Several accepting hosts share an operator and count as one vote.",
     "SCORES_DIFFER": "Accepting Witnesses signed different scores.",
     "TIMING_SPREAD_EXCEEDED": "Median times differ between hosts by more than the limit.",
     "TIMING_INCOMPLETE": "Not every accepting host signed timing samples, or only one host did.",
@@ -185,6 +190,7 @@ class Witness(BaseModel):
     host_id: str = Field(pattern=r"^[a-z0-9:][a-z0-9:._-]{0,127}$")
     rootfs_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     active: bool
+    operator_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 _REGISTRY = TypeAdapter(
@@ -545,7 +551,10 @@ def _audit_group(
         refusals.add("ROOTFS_MISMATCH")
     if not all_authentic:
         refusals.add("UNAUTHENTICATED_RECEIPT_IN_BUNDLE")
-    missing = [] if len(hosts) >= min_quorum else ["NOT_ENOUGH_HOSTS"]
+    result = policy.tally(
+        (w.operator_id or w.host_id for w, _ in votes), min_quorum, bool(refusals)
+    )
+    missing = [] if result.enough else ["NOT_ENOUGH_HOSTS"]
 
     # Adding 0.0 turns -0.0 into 0.0. Copies that differ only in this sign have one digest.
     scores = [r.metric_value + 0.0 for _, r in votes if r.metric_value is not None]
@@ -553,15 +562,21 @@ def _audit_group(
     remarks = set(timing.remarks)
     if len(votes) > len(hosts):
         remarks.add("HOST_COUNTED_ONCE")
+    if result.count < len(hosts):
+        remarks.add("OPERATOR_COUNTED_ONCE")
     if len(set(scores)) > 1:
         remarks.add("SCORES_DIFFER")
     verdict: QuorumVerdict = (
-        "QUORUM_REFUSED" if refusals else "QUORUM_INCOMPLETE" if missing else "QUORUM_VERIFIED"
+        "QUORUM_VERIFIED"
+        if result.approved
+        else "QUORUM_REFUSED"
+        if refusals
+        else "QUORUM_INCOMPLETE"
     )
     return Group(
         verdict=verdict,
         caveats=_caveats(verdict),
-        votes=len(hosts),
+        votes=result.count,
         refusals=sorted(refusals),
         missing=missing,
         remarks=sorted(remarks),
@@ -628,6 +643,12 @@ def audit(
         raise AuditInputError("min_quorum must be at least 2")
     if not math.isfinite(wall_ratio) or wall_ratio < 1:
         raise AuditInputError("wall_ratio must be a finite number of at least 1")
+    owners: dict[str, str | None] = {}
+    for entry in registry.witnesses.values():
+        if owners.setdefault(entry.host_id, entry.operator_id) != entry.operator_id:
+            raise AuditInputError("conflicting operators for one host")
+    if None in owners.values() and any(owners.values()):
+        raise AuditInputError("partial operator registry")
     unique = {canonical_sha256(r): r for r in receipts}
     reused = _reused(unique)
     rows = [
@@ -709,7 +730,7 @@ def render_markdown(report: Report) -> str:
         f"Verdict: **{report.verdict}**",
         *(f"- {caveat}" for caveat in report.caveats),
         "",
-        f"- Quorum: {report.min_quorum} distinct hosts",
+        f"- Quorum: {report.min_quorum} independently operated hosts",
         f"- Receipts read: {report.receipts_read}, copies ignored: {report.copies_ignored}, "
         f"excluded: {len(report.excluded)}",
         f"- Receipt set SHA-256: `{report.receipt_set_sha256}`",
