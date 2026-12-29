@@ -246,6 +246,7 @@ class HostileGate(PatchGuardGate):
         "verify-timeout",
         "signal",
         "restart",
+        "bad-result",
         "probe",
         "late",
         "bad-dir",
@@ -295,6 +296,20 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
             FleetRunner(cfg, pool=pool)
         return
     runner = FleetRunner(cfg, pool=pool)
+    if mode == "bad-result":
+
+        def bad_result(cmd: str, _: str):
+            witness.daemon_id = "replacement"
+            return 0, '{"score":0.5}', False, True
+
+        witness.verify_handler = bad_result
+        start = time.monotonic()
+        runner.run()
+        target = next(n for n in pool.nodes if n.url == "verify")
+        assert start + 30 <= target.witness_retry_at <= time.monotonic() + 30
+        assert target.inflight == 0 and len(witness.verify_cmds) == 1
+        assert not LedgerStore(cfg.ledger_root).list_receipts()
+        return
     probes: list[bool] = []
     if mode in ("signal", "restart", "probe", "late"):
         original = witness.health

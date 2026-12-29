@@ -50,6 +50,7 @@ import math
 import os
 import re
 import stat
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -350,7 +351,7 @@ def _check_hosts(hosts: set[str]) -> None:
     ``harness.host_identity`` is not used: it also treats the name of the machine that runs the
     audit as special and may ask a resolver, so the result would depend on where it runs.
     """
-    for host in hosts:
+    for host in sorted(hosts):
         if normalize_host_name(host) != host:
             raise AuditInputError("registry refused: a host_id is not in canonical form")
         if _is_ambiguous(host):
@@ -639,9 +640,9 @@ def audit(
     wall_ratio: float = 2.0,
 ) -> Report:
     """Audit a loaded bundle. The order of the receipts does not matter."""
-    if min_quorum < 2:
+    if type(min_quorum) is not int or min_quorum < 2:
         raise AuditInputError("min_quorum must be at least 2")
-    if not math.isfinite(wall_ratio) or wall_ratio < 1:
+    if type(wall_ratio) not in (int, float) or not 1 <= wall_ratio <= sys.float_info.max:
         raise AuditInputError("wall_ratio must be a finite number of at least 1")
     owners: dict[str, str | None] = {}
     for entry in registry.witnesses.values():
