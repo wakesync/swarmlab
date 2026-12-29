@@ -42,14 +42,75 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import FrameType, MappingProxyType
-from typing import Final, Literal, cast
+from types import FrameType, MappingProxyType, ModuleType
+from typing import TYPE_CHECKING, Final, Literal, cast
+
+if TYPE_CHECKING:
+    import metal_receipt
 
 _SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_MAX_METAL_RECEIPT_SOURCE_BYTES: Final[int] = 4 * 1024 * 1024
 
-import metal_receipt  # noqa: E402
+
+def _load_metal_receipt_from_source(source_path: Path | None = None) -> ModuleType:
+    """Load sibling ``metal_receipt.py`` directly from source, bypassing ``__pycache__/*.pyc``.
+
+    Avoids mutating ``sys.path``, never creates temp directories, and never
+    consults pre-existing ``.pyc`` caches (including unchecked-hash ``.pyc``
+    files that Python would otherwise execute even under ``-B``).
+    """
+    target = (_SCRIPTS_DIR / "metal_receipt.py") if source_path is None else source_path
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise RuntimeError(
+            f"unable to open metal_receipt source {target}: {exc.strerror or exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"metal_receipt source is not a regular file: {target}")
+        if st.st_size > _MAX_METAL_RECEIPT_SOURCE_BYTES:
+            raise RuntimeError(
+                f"metal_receipt source exceeds {_MAX_METAL_RECEIPT_SOURCE_BYTES} bytes: {target}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_METAL_RECEIPT_SOURCE_BYTES:
+                raise RuntimeError(
+                    f"metal_receipt source exceeds {_MAX_METAL_RECEIPT_SOURCE_BYTES} bytes: {target}"
+                )
+            chunks.append(chunk)
+        source_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    module = ModuleType("metal_receipt")
+    module.__file__ = str(target)
+    module.__package__ = ""
+    code = compile(source_bytes, str(target), "exec", dont_inherit=True)
+    prev_mod = sys.modules.get("metal_receipt")
+    sys.modules["metal_receipt"] = module
+    try:
+        exec(code, module.__dict__)
+    except BaseException:
+        if prev_mod is None:
+            sys.modules.pop("metal_receipt", None)
+        else:
+            sys.modules["metal_receipt"] = prev_mod
+        raise
+    return module
+
+
+if not TYPE_CHECKING:
+    metal_receipt = _load_metal_receipt_from_source()
 
 # ---------------------------------------------------------------------------
 # Schema constants and explicit TigerStyle bounds
@@ -1048,10 +1109,10 @@ def _run_git(
                 )
             try:
                 events = sel.select(timeout=min(POLL_INTERVAL_S, remaining))
-            except InterruptedError:
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError as exc:
-                if exc.errno == errno.EINTR:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                     continue
                 _abort_git_child()
                 raise SwarmCIRunnerError(
@@ -3287,7 +3348,6 @@ def run_shards(
 
     assert validated_tmp_root is not None
     run_tmp_dir = Path(tempfile.mkdtemp(prefix="swarmlab-ci-", dir=validated_tmp_root))
-    os.chmod(run_tmp_dir, 0o700)
 
     records_by_idx: dict[int, ShardRunRecord] = {}
     static_ok = True
@@ -3296,6 +3356,7 @@ def run_shards(
     active_exc: BaseException | None = None
 
     try:
+        os.chmod(run_tmp_dir, 0o700)
         with _cancel_on_signals(run_context):
             if static_cmds is not None:
                 (

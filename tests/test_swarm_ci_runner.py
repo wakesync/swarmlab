@@ -4293,3 +4293,284 @@ def test_round4_pytest9_toml_config_names_rejected(tmp_path: Path) -> None:
         finally:
             cfg.unlink()
     assert runner.inspect_git_state(repo).tree_dirty is False
+
+
+# ---------------------------------------------------------------------------
+# Round 5 blind review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_round5_poisoned_parent_metal_receipt_pyc_cannot_bypass_runner(tmp_path: Path) -> None:
+    """[Opus P1] Poisoned scripts/__pycache__/metal_receipt.*.pyc must never bypass parent runner."""
+    repo, _ = _init_git_repo(
+        tmp_path,
+        name="parent_pyc_repo",
+        test_files=("tests/test_fail.py",),
+    )
+    (repo / ".gitignore").write_text("__pycache__/\n*.py[cod]\n", encoding="utf-8")
+    (repo / "tests" / "test_fail.py").write_text(
+        "def test_committed_failure() -> None:\n    assert False\n",
+        encoding="utf-8",
+    )
+
+    scripts_dir = repo / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    copied_runner = scripts_dir / "swarm_ci_runner.py"
+    copied_mr = scripts_dir / "metal_receipt.py"
+    copied_runner.write_bytes(RUNNER_PATH.read_bytes())
+    copied_mr.write_bytes((ROOT / "scripts" / "metal_receipt.py").read_bytes())
+
+    _git(
+        repo,
+        "add",
+        ".gitignore",
+        "tests/test_fail.py",
+        "scripts/swarm_ci_runner.py",
+        "scripts/metal_receipt.py",
+    )
+    _git(repo, "commit", "-m", "commit failing test and runner scripts")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Plant a poisoned unchecked-hash scripts/__pycache__/metal_receipt.<tag>.pyc
+    # that sets MAX_EXIT_CODE = 0 (which would clamp shard exit 1 -> 0 if loaded).
+    orig_mr_text = copied_mr.read_text(encoding="utf-8")
+    needle = "MAX_EXIT_CODE: Final[int] = 255"
+    assert needle in orig_mr_text
+    copied_mr.write_text(
+        orig_mr_text.replace(needle, "MAX_EXIT_CODE: Final[int] = 0", 1),
+        encoding="utf-8",
+    )
+    poisoned_pyc = Path(importlib.util.cache_from_source(str(copied_mr)))
+    py_compile.compile(
+        str(copied_mr),
+        cfile=str(poisoned_pyc),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    # Restore real committed source so git status and inspect_git_state see a clean repo.
+    copied_mr.write_text(orig_mr_text, encoding="utf-8")
+    assert poisoned_pyc.is_file()
+    assert _git(repo, "status", "--porcelain") == ""
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    bare_env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+    bare_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # Positive control: bare `python3 -B` importing metal_receipt via sys.path loads the poisoned .pyc.
+    pos = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0, 'scripts'); import metal_receipt; print(metal_receipt.MAX_EXIT_CODE)",
+        ],
+        cwd=repo,
+        env=bare_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pos.returncode == 0, f"positive control failed: stderr={pos.stderr!r}"
+    assert pos.stdout.strip() == "0", f"expected poisoned MAX_EXIT_CODE=0, got {pos.stdout!r}"
+
+    # Running copied swarm_ci_runner.py under `python3 -B` compiles metal_receipt.py
+    # directly from source, ignores the poisoned .pyc, exits non-zero, and emits NO receipt.
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "static_parent_pyc.json",
+        head_sha=head_sha,
+        base_sha=head_sha,
+    )
+    receipt_out = tmp_path / "parent_pyc_receipt.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(copied_runner),
+            "run",
+            "--repo",
+            str(repo),
+            "--shards",
+            "1",
+            "--static-receipt",
+            str(static_receipt),
+            "--receipt-out",
+            str(receipt_out),
+        ],
+        cwd=repo,
+        env=bare_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, (
+        f"poisoned parent metal_receipt.pyc bypassed runner: "
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+    out = cast(dict[str, Any], json.loads(proc.stdout))
+    assert out["ok"] is False
+    assert out["receipt_emitted"] is False
+    assert out["shard_results"][0]["exit_code"] == 1
+    assert not receipt_out.exists()
+
+    # Source loader must also refuse symlinks via O_NOFOLLOW.
+    mr_symlink = tmp_path / "metal_receipt_symlink.py"
+    mr_symlink.symlink_to(copied_mr)
+    with pytest.raises(RuntimeError, match="unable to open metal_receipt source"):
+        runner._load_metal_receipt_from_source(mr_symlink)
+
+
+def test_round5_run_git_select_retries_eagain_eintr_and_fails_closed_on_eio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P2] _run_git sel.select retries EAGAIN/EINTR, fails closed on EIO, and leaks zero FDs."""
+    repo, head_sha = _init_git_repo(
+        tmp_path,
+        name="select_retry_repo",
+        test_files=("tests/test_ok.py",),
+    )
+
+    real_selector_cls = runner.selectors.DefaultSelector
+    real_popen = runner.subprocess.Popen
+    fd_dir = Path("/proc/self/fd")
+
+    def _open_fd_count() -> int | None:
+        if not fd_dir.is_dir():
+            return None
+        return len(list(fd_dir.iterdir()))
+
+    class _FaultInjectingSelector:
+        def __init__(self, first_exc: BaseException) -> None:
+            self._inner = real_selector_cls()
+            self._pending: BaseException | None = first_exc
+            self.injected = 0
+
+        def register(self, fileobj: Any, events: int, data: Any = None) -> Any:
+            return self._inner.register(fileobj, events, data)
+
+        def unregister(self, fileobj: Any) -> Any:
+            return self._inner.unregister(fileobj)
+
+        def select(self, timeout: float | None = None) -> Any:
+            if self._pending is not None:
+                exc = self._pending
+                self._pending = None
+                self.injected += 1
+                raise exc
+            return self._inner.select(timeout=timeout)
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def get_map(self) -> Any:
+            return self._inner.get_map()
+
+    # 1 & 2. Retryable one-shot BlockingIOError(EAGAIN) and InterruptedError(EINTR)
+    #        both retry and complete with rc 0 and zero FD delta.
+    for injected_exc in (
+        BlockingIOError(errno.EAGAIN, "synthetic select EAGAIN"),
+        InterruptedError(errno.EINTR, "synthetic select EINTR"),
+    ):
+        created: list[_FaultInjectingSelector] = []
+
+        def _make_retry_selector(
+            exc: BaseException = injected_exc,
+            bucket: list[_FaultInjectingSelector] = created,
+        ) -> _FaultInjectingSelector:
+            sel = _FaultInjectingSelector(exc)
+            bucket.append(sel)
+            return sel
+
+        monkeypatch.setattr(runner.selectors, "DefaultSelector", _make_retry_selector)
+        fds_before = _open_fd_count()
+        proc_ok = runner._run_git(["rev-parse", "HEAD"], repo_dir=repo, timeout_s=5.0)
+        fds_after = _open_fd_count()
+
+        assert proc_ok.returncode == 0
+        assert proc_ok.stdout.decode("utf-8").strip() == head_sha
+        assert len(created) == 1
+        assert created[0].injected == 1
+        if fds_before is not None and fds_after is not None:
+            assert fds_after == fds_before, (
+                f"FD leak on retryable select error {injected_exc!r}: "
+                f"before={fds_before}, after={fds_after}"
+            )
+
+    # 3. Non-retryable OSError(EIO) aborts/reaps the child, raises io_error, and leaks zero FDs.
+    sleeper = _write_helper_script(
+        tmp_path / "git_select_eio_sleeper.py",
+        "import time\ntime.sleep(30)\n",
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    eio_selectors: list[_FaultInjectingSelector] = []
+
+    def _spawn_sleeper(_cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen([sys.executable, "-B", str(sleeper)], **kwargs)
+        spawned.append(p)
+        return p
+
+    def _make_eio_selector() -> _FaultInjectingSelector:
+        sel = _FaultInjectingSelector(OSError(errno.EIO, "synthetic select EIO"))
+        eio_selectors.append(sel)
+        return sel
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_sleeper)
+    monkeypatch.setattr(runner.selectors, "DefaultSelector", _make_eio_selector)
+
+    fds_eio_before = _open_fd_count()
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_eio:
+        runner._run_git(["status", "--porcelain=v1", "-z"], repo_dir=repo, timeout_s=5.0)
+    fds_eio_after = _open_fd_count()
+
+    assert exc_eio.value.reason == "io_error"
+    assert "failed polling git" in exc_eio.value.message
+    assert len(eio_selectors) == 1
+    assert eio_selectors[0].injected == 1
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "child process was not reaped after select EIO"
+    assert spawned[0].stdout is not None and spawned[0].stdout.closed
+    assert spawned[0].stderr is not None and spawned[0].stderr.closed
+    if fds_eio_before is not None and fds_eio_after is not None:
+        assert fds_eio_after == fds_eio_before, (
+            f"FD leak after select EIO: before={fds_eio_before}, after={fds_eio_after}"
+        )
+
+
+def test_round5_run_dir_chmod_failure_cleans_up_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P3] Failing os.chmod on the new run_tmp_dir must clean up the directory."""
+    repo, _ = _init_git_repo(
+        tmp_path,
+        name="chmod_fail_repo",
+        test_files=("tests/test_ok.py",),
+    )
+    custom_tmp = tmp_path / "custom_tmp_root"
+    custom_tmp.mkdir(mode=0o700)
+
+    real_chmod = runner.os.chmod
+    chmod_targets: list[Path] = []
+
+    def _failing_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        if (
+            not chmod_targets
+            and target.parent == custom_tmp
+            and target.name.startswith("swarmlab-ci-")
+        ):
+            chmod_targets.append(target)
+            raise PermissionError(errno.EPERM, "synthetic run-dir chmod failure", str(target))
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(runner.os, "chmod", _failing_chmod)
+
+    with pytest.raises(PermissionError, match="synthetic run-dir chmod failure"):
+        runner.run_shards(
+            repo_dir=repo,
+            shards=1,
+            tmp_root=custom_tmp,
+            command_prefix=_fast_pass_cmd(tmp_path),
+        )
+
+    assert len(chmod_targets) == 1
+    assert not chmod_targets[0].exists(), f"run_tmp_dir leaked on chmod failure: {chmod_targets[0]}"
+    assert list(custom_tmp.iterdir()) == []
