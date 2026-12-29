@@ -36,6 +36,15 @@ Security and quality invariants:
 - All text fields (``patch_diff``, ``tool_trace``, ``model_id``,
   ``witness_meta``) pass through deterministic, idempotent secret redaction. A
   credential, or a credential tag left by ``scrub_text``, blanks its whole field.
+- A stored evidence level is only a claim. Above ``LIMITED`` it needs a valid Witness
+  signature with current hostile proof, for this patch and verifier command. An
+  unsigned higher level counts as ``LIMITED``. A broken signature, or one that names
+  another patch, command or an already counted run, refuses the attempt. Each trace
+  carries its receipts in ``witness_receipts``, so that a later stage can check them.
+  A patch or receipt changed by redaction cannot be checked: the trace then carries no
+  receipts and has at most ``LIMITED``.
+- ``witness_key_check`` says whether the signers were pinned. Without
+  ``--witness-pubkey`` a signature shows that a receipt is intact, not who signed it.
 - Output files refuse symlinks and write atomically via temp file + fsync +
   ``os.replace`` with cross-run incremental deduplication keyed on
   ``(attempt_id, receipt_id)``.
@@ -61,6 +70,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import sys
@@ -71,8 +81,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.contracts import (
+    EvidenceLevel,
+    MetricDirection,
+    Verdict,
+    VerificationReceipt,
+    receipt_id_matches_content,
+    sha256_text,
+)
 from swarmlab.contracts.ledger_import import file_view
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.core.relay import witnessed_median
 from swarmlab.harness.reasoning import safe_reasoning
@@ -204,6 +222,7 @@ _NEGATIVE_REWARDS: Final[dict[str, float]] = {
 _RECORD_ID_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _MAX_READ_FILE_BYTES: Final[int] = 64 * 1024 * 1024
 _PATCH_REDACT_MARGIN_BYTES: Final[int] = 4096
+_MAX_RECORD_BYTES: Final[int] = 2 * 1024 * 1024
 
 
 def _redact_obj(
@@ -276,6 +295,130 @@ def compute_record_id(attempt_id: str, receipt_id: str | None) -> str:
         ensure_ascii=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+KeyCheck = Literal["unsigned", "unpinned", "pinned"]
+# Weakest first. A summary shows the weakest value among its positive records.
+KEY_CHECKS: Final[tuple[KeyCheck, ...]] = ("unsigned", "unpinned", "pinned")
+KEY_CHECK_NOTES: Final[dict[KeyCheck, str]] = {
+    "unsigned": "Some positive records carry no Witness signature that a reader can check. "
+    "Their evidence is at most LIMITED. This is not trusted oracle proof.",
+    "unpinned": "Signatures were checked without pinned Witness keys. They show that a receipt "
+    "is intact, not who signed it. This is not trusted oracle proof.",
+    "pinned": "Every positive record is signed by a pinned Witness key.",
+}
+_WITNESS_KEY_RE = re.compile(r"[0-9a-f]{64}")
+_PROOF_FIELDS = (
+    "patch_sha256",
+    "command_sha256",
+    "run_id",
+    "request_nonce",
+    "signature_hex",
+    "signer_pubkey_hex",
+    "hostile_set_sha256",
+    "hostile_attestations",
+)
+
+
+def require_witness_keys(keys: object) -> None:
+    if not isinstance(keys, tuple) or not all(
+        isinstance(key, str) and _WITNESS_KEY_RE.fullmatch(key)
+        for key in cast(tuple[object, ...], keys)
+    ):
+        raise ValueError("a Witness public key must be 64 lowercase hex characters")
+
+
+def weakest_key_check(checks: Iterable[KeyCheck]) -> KeyCheck:
+    present = set(checks)
+    return next((check for check in KEY_CHECKS if check in present), "unsigned")
+
+
+def _support(
+    receipt: VerificationReceipt, trusted_keys: tuple[str, ...]
+) -> tuple[int, KeyCheck] | None:
+    """The level that ``receipt`` proves and how its signer was checked. None if broken."""
+    signed = receipt.signature_hex is not None
+    level = receipt.evidence_level
+    # The level itself is not signed. Without proof for it, the rest can still be intact.
+    for candidate in dict.fromkeys((level, min(level, EvidenceLevel.LIMITED))):
+        claim = receipt.model_copy(update={"evidence_level": candidate})
+        if (
+            signed
+            and trusted_keys
+            and receipt_evidence_supported(claim, trusted_pubkeys=trusted_keys)
+        ):
+            return int(candidate), "pinned"
+        if receipt_evidence_supported(claim):
+            return int(candidate), "unpinned" if signed else "unsigned"
+    return None
+
+
+def trace_evidence(
+    row: Mapping[str, object], trusted_keys: tuple[str, ...] = ()
+) -> tuple[int, KeyCheck]:
+    """Check the receipts in a harvested row. Return its proven level and the key check.
+
+    The row is not signed, so its own ``evidence_level`` is only an upper limit and its
+    ``witness_key_check`` is ignored. Without receipts, or if they are for another patch
+    text, the level is at most ``LIMITED``. Receipts that contradict the row or carry a
+    broken signature raise ``ValueError``. The verifier command is not in the row, so it
+    is checked only during the harvest.
+    """
+    label = _as_int(row.get("evidence_level"))
+    if label is None or not 0 <= label <= 4:
+        raise ValueError("invalid evidence_level")
+    capped: tuple[int, KeyCheck] = min(label, int(EvidenceLevel.LIMITED)), "unsigned"
+    raw = row.get("witness_receipts")
+    if raw is None or raw == []:
+        return capped
+    items = _as_list(raw)
+    if items is None or len(items) > MAX_CONFIG_REPLICATES:
+        raise ValueError("invalid witness_receipts")
+    try:
+        receipts = [VerificationReceipt.model_validate_json(json.dumps(item)) for item in items]
+        intact = all(receipt_id_matches_content(r) for r in receipts)
+    except (ValueError, OverflowError):
+        raise ValueError("invalid witness_receipts") from None
+    accepted = (_as_dict(row.get("witness_meta")) or {}).get("security_acceptance")
+    named = [r for r in receipts if r.run_id is not None]
+    if (
+        not intact
+        or row.get("receipt_id") not in {r.receipt_id for r in receipts}
+        or any(
+            (r.problem_id, r.attempt_id, r.verdict.value, r.replayed_from_base_sha)
+            != tuple(row.get(key) for key in ("problem_id", "attempt_id", "verdict", "base_sha"))
+            for r in receipts
+        )
+        or (accepted is True and not all(r.security_acceptance for r in receipts))
+        # Receipts that name their run are separate replays. Older ones can stand for several.
+        or (named and row.get("replicates") != len(receipts))
+        or _repeats(r.receipt_id for r in receipts)
+        or _repeats(r.run_id for r in receipts)
+        or _repeats(r.request_nonce for r in receipts)
+    ):
+        raise ValueError("witness_receipts contradict the record")
+    values = [r.metric_value for r in receipts]
+    finite = sorted(value for value in values if value is not None)
+    if named and finite and row.get("verdict") == Verdict.PASS.value:
+        # The worse middle replicate. The row does not always say which direction is worse.
+        values = [finite[(len(finite) - 1) // 2], finite[len(finite) // 2]]
+    if row.get("metric") not in values:
+        raise ValueError("witness_receipts contradict the metric")
+    found = [_support(r, trusted_keys) for r in receipts]
+    proofs = [proof for proof in found if proof is not None]
+    if len(proofs) != len(found):
+        raise ValueError("witness_receipts have no valid Witness signature")
+    patch = row.get("patch_diff")
+    digest = sha256_text(patch) if isinstance(patch, str) else None
+    if any(r.patch_sha256 not in (None, digest) for r in receipts):
+        return capped
+    level = min(label, *(level for level, _ in proofs))
+    return level, weakest_key_check(check for _, check in proofs)
+
+
+def _repeats(values: Iterable[str | None]) -> bool:
+    known = [value for value in values if value is not None]
+    return len(set(known)) != len(known)
 
 
 def _is_finite_float(value: object) -> bool:
@@ -991,8 +1134,11 @@ class HarvestConfig:
     max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES
     max_trace_events: int = DEFAULT_MAX_TRACE_EVENTS
     max_trace_field_chars: int = DEFAULT_MAX_TRACE_FIELD_CHARS
+    # With keys, every positive record must be signed by one of them.
+    trusted_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        require_witness_keys(self.trusted_keys)
         if self.baseline_metric is not None and not _is_finite_float(self.baseline_metric):
             raise ValueError(f"baseline_metric must be finite, got {self.baseline_metric!r}")
         if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
@@ -1070,8 +1216,13 @@ class HarvestedTrace:
     trajectory_steps_dropped: bool = False
     provenance_incomplete: bool = False
     ancestor_evidence_incomplete: bool = False
+    # The counted receipts, unchanged except for host telemetry, which no ID or signature covers.
+    witness_receipts: tuple[dict[str, object], ...] = ()
+    witness_key_check: KeyCheck = "unsigned"
 
     def __post_init__(self) -> None:
+        if self.witness_key_check not in KEY_CHECKS:
+            raise ValueError("invalid witness_key_check")
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported schema_version: {self.schema_version!r}")
         if not self.record_id or not self.run_id or not self.problem_id or not self.attempt_id:
@@ -1145,10 +1296,22 @@ class HarvestedTrace:
             "provenance_incomplete": self.provenance_incomplete,
             "ancestor_evidence_incomplete": self.ancestor_evidence_incomplete,
             "witness_meta": dict(self.witness_meta),
+            "witness_receipts": [dict(receipt) for receipt in self.witness_receipts],
+            "witness_key_check": self.witness_key_check,
         }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False)
+
+
+def key_check_summary(counts: Mapping[KeyCheck, int]) -> dict[str, object]:
+    """The weakest key check among positive records, what it means, and the counts."""
+    weakest = next((check for check in KEY_CHECKS if counts.get(check)), None)
+    return {
+        "witness_key_check": weakest,
+        "witness_key_check_note": KEY_CHECK_NOTES[weakest] if weakest else "No positive records.",
+        "witness_key_checks": {check: counts.get(check, 0) for check in KEY_CHECKS},
+    }
 
 
 @dataclass(frozen=True)
@@ -1161,6 +1324,8 @@ class HarvestReport:
     or prior row among these inputs. It is not an exclusion count. Use this
     figure to check ledger coverage: a failed parent may be known here yet
     absent from the bridge because the parent was not exported.
+    ``witness_key_checks`` counts the positive records of the output, including
+    those kept from an earlier harvest, by how their signers were checked now.
     """
 
     runs_scanned: int = 0
@@ -1178,9 +1343,11 @@ class HarvestReport:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
+    witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
 
     def to_dict(self) -> dict[str, object]:
         return {
+            **key_check_summary(self.witness_key_checks),
             "schema_version": self.schema_version,
             "runs_scanned": self.runs_scanned,
             "quarantined": self.quarantined,
@@ -1217,6 +1384,7 @@ class _MutableCounters:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
+    key_checks: Counter[KeyCheck] = field(default_factory=Counter[KeyCheck])
 
     def freeze(self) -> HarvestReport:
         # A restriction discovered in a later run supersedes earlier gate
@@ -1243,6 +1411,7 @@ class _MutableCounters:
             rejected_unverified=remaining(self.rejected_unverified),
             skipped_corrupt=self.skipped_corrupt,
             unverified_transcripts=self.unverified_transcripts,
+            witness_key_checks=dict(self.key_checks),
         )
 
 
@@ -1261,9 +1430,22 @@ class _ParsedReceipt:
     environment_digest: str | None
 
     provenance: dict[str, set[str]]
+    # The stored proof fields as they are, and the whole record if it is intact.
+    proof: dict[str, object]
+    receipt: VerificationReceipt | None
+
+    def support(self, trusted_keys: tuple[str, ...]) -> tuple[int, KeyCheck] | None:
+        """What this record proves, or None if it carries proof that does not hold."""
+        if self.receipt is not None:
+            return _support(self.receipt, trusted_keys)
+        malformed = any(not isinstance(self.proof[key], str | None) for key in _PROOF_FIELDS[:4])
+        if malformed or any(self.proof[key] is not None for key in _PROOF_FIELDS[4:]):
+            return None
+        return min(self.evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
 
     def evidence_signature(self) -> tuple[object, ...]:
         return (
+            json.dumps(self.proof, sort_keys=True),
             self.attempt_id,
             self.problem_id,
             self.verdict,
@@ -1300,6 +1482,7 @@ class _ProblemMeta:
     direction: DirectionKind
     baseline_metric: float | None
     base_sha: str | None
+    command_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -1464,11 +1647,16 @@ def _load_problems(
                 continue
 
         base_sha = _as_nonempty_str(obj.get("base_sha"))
+        words = _as_list(verifier.get("command")) if verifier is not None else None
+        command = [word for word in words or () if isinstance(word, str)]
         meta = _ProblemMeta(
             problem_id=problem_id,
             direction=direction,
             baseline_metric=baseline,
             base_sha=base_sha,
+            command_sha256=sha256_text(shlex.join(command))
+            if words and len(command) == len(words)
+            else None,
         )
         if problem_id in corrupt_problems:
             continue
@@ -1579,6 +1767,15 @@ def _resolve_attempt_lineage(
     return direct_parent, root, tuple(ancestors)
 
 
+def _intact_receipt(obj: Mapping[str, object]) -> VerificationReceipt | None:
+    """The complete record, if its content matches its ID. Older ledgers hold partial ones."""
+    try:
+        receipt = VerificationReceipt.model_validate_json(json.dumps(obj))
+        return receipt if receipt_id_matches_content(receipt) else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
     index = _ReceiptIndex()
     receipts_dir = ledger_dir / "receipts"
@@ -1664,6 +1861,8 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             replayed_from_base_sha=replayed_from_base_sha,
             environment_digest=environment_digest,
             provenance=_provenance(obj),
+            proof={key: obj.get(key) for key in _PROOF_FIELDS},
+            receipt=_intact_receipt(obj),
         )
 
         existing = index.by_id.get(receipt_id)
@@ -3383,6 +3582,40 @@ def _check_batch_provenance_consistency(
     return len(env_digests) <= 1
 
 
+def _receipts_fit(
+    samples: Sequence[_ParsedReceipt], attempt: _ParsedAttempt, problem: _ProblemMeta | None
+) -> bool:
+    """Whether the receipts name this patch and command, and each replay only once.
+
+    ``attempt_id`` is not signed, so a valid proof could be moved to another attempt.
+    """
+    patch = sha256_text(attempt.patch_diff)
+    command = problem.command_sha256 if problem is not None else None
+    return (
+        all(r.proof["patch_sha256"] in (None, patch) for r in samples)
+        and (command is None or all(r.proof["command_sha256"] in (None, command) for r in samples))
+        and not any(
+            _repeats(cast(str | None, r.proof[key]) for r in samples)
+            for key in ("run_id", "request_nonce")
+        )
+    )
+
+
+def _portable_receipts(
+    samples: Sequence[_ParsedReceipt], extra_secrets: Sequence[str]
+) -> tuple[dict[str, object], ...]:
+    """The distinct receipts as JSON, or none if one is incomplete or holds a secret."""
+    out: dict[str, dict[str, object]] = {}
+    for sample in samples:
+        if sample.receipt is None:
+            return ()
+        data = sample.receipt.model_copy(update={"host_telemetry": None}).model_dump(mode="json")
+        if _redact_obj(data, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != data:
+            return ()
+        out[sample.receipt_id] = data
+    return tuple(out.values())
+
+
 def _oracle_matches_receipt(
     oracle_payload: Mapping[str, object],
     receipt: _ParsedReceipt,
@@ -3639,7 +3872,7 @@ def _harvest_single_run(
                 telemetry_replicates > 1
                 and sole.verdict == Verdict.PASS.value
                 and sole.security_acceptance
-                and sole.evidence_level >= config.min_evidence_level
+                and (sole.support(config.trusted_keys) or (0,))[0] >= config.min_evidence_level
                 and sole.metric_value is not None
                 and not is_ambiguous_attempt
             ):
@@ -3722,6 +3955,8 @@ def _harvest_single_run(
         final_delta_pct: float | None = None
         final_reward: float
         final_security_acceptance: bool
+        receipts_out: tuple[dict[str, object], ...] = ()
+        key_check: KeyCheck = "unsigned"
 
         if is_screen_rejected:
             if not config.include_negatives:
@@ -3768,6 +4003,25 @@ def _harvest_single_run(
                 counters.rejected_unverified[attempt_id] += 1
                 continue
 
+            supports = [r.support(config.trusted_keys) for r in samples]
+            proofs = [proof for proof in supports if proof is not None]
+            if len(proofs) != len(samples) or not _receipts_fit(samples, attempt, problem_meta):
+                counters.rejected_unverified[attempt_id] += 1
+                continue
+            # Later stages can check a proof only for the exact patch, base and command.
+            if (
+                redacted_patch == raw_patch
+                and problem_meta is not None
+                and problem_meta.command_sha256 is not None
+                and all(r.replayed_from_base_sha == base_sha for r in samples)
+            ):
+                receipts_out = _portable_receipts(samples, effective_extras)
+            proven_level = min(level for level, _ in proofs)
+            if receipts_out:
+                key_check = weakest_key_check(check for _, check in proofs)
+            else:
+                proven_level = min(proven_level, int(EvidenceLevel.LIMITED))
+
             sole_verdict = next(iter(distinct_verdicts))
 
             # Cross-check oracle telemetry against resolved ledger samples when present.
@@ -3804,7 +4058,7 @@ def _harvest_single_run(
                 split = "rlvr_negative"
                 final_verdict = Verdict.REJECTED_HOSTILE.value
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
@@ -3824,7 +4078,7 @@ def _harvest_single_run(
                 split = "rlvr_negative"
                 final_verdict = sole_verdict
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
@@ -3844,10 +4098,12 @@ def _harvest_single_run(
                 # Every replicate in the set must qualify; never drop bad replicates to pass quorum.
                 all_qualify = all(
                     r.security_acceptance
-                    and r.evidence_level >= config.min_evidence_level
+                    and proven_level >= config.min_evidence_level
                     and r.metric_value is not None
                     for r in samples
                 )
+                if config.trusted_keys and key_check != "pinned":
+                    all_qualify = False
                 if not all_qualify or len(samples) < config.min_replicates:
                     counters.rejected_unverified[attempt_id] += 1
                     continue
@@ -3857,7 +4113,7 @@ def _harvest_single_run(
                 )
                 final_verdict = Verdict.PASS.value
                 final_receipt_id = canonical.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_metric = median_metric
                 final_security_acceptance = True
@@ -4022,7 +4278,22 @@ def _harvest_single_run(
             parent_attempt_id=safe_parent_id,
             root_attempt_id=safe_root_id,
             lineage_attempt_ids=safe_lineage_ids,
+            witness_receipts=receipts_out,
+            witness_key_check=key_check,
         )
+        if (
+            receipts_out
+            and not config.trusted_keys
+            and config.min_evidence_level <= EvidenceLevel.LIMITED
+            and len(trace.to_json().encode()) > _MAX_RECORD_BYTES
+        ):
+            # Receipts must not push a record over the line limit that it met without them.
+            trace = replace(
+                trace,
+                witness_receipts=(),
+                witness_key_check="unsigned",
+                evidence_level=min(final_evidence_level, int(EvidenceLevel.LIMITED)),
+            )
 
         seen_record_ids.add(record_id)
         counters.quarantine.traced_ids.add(record_id)
@@ -4100,6 +4371,8 @@ def _finish_harvest(
             )
         )
         counters.records_written += 1
+        if trace.split != "rlvr_negative":
+            counters.key_checks[trace.witness_key_check] += 1
         if trace.split == "sft_positive":
             counters.sft_positive += 1
         elif trace.split == "rlvr_positive":
@@ -4320,7 +4593,8 @@ def harvest_to_jsonl(
         )
         seen_ids.update(out_ids)
 
-    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen_ids, counters)
+    cfg = config or HarvestConfig()
+    traces = _collect_runs(run_dirs, cfg, seen_ids, counters)
     retained: list[str] = []
     for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True):
         if ("record", rid) in quarantine.blocked:
@@ -4328,6 +4602,12 @@ def harvest_to_jsonl(
         # Record known losses even on legacy rows, but never backfill false.
         prior = cast(dict[str, object], loads_strict_json(line, object_pairs_hook=_unique_fields))
         aid = (_as_str(prior.get("attempt_id")) or "").strip()
+        if prior.get("split") in ("sft_positive", "rlvr_positive"):
+            # Never repeat what the row says about itself. Rows from before have no receipts.
+            try:
+                counters.key_checks[trace_evidence(prior, cfg.trusted_keys)[1]] += 1
+            except ValueError:
+                counters.key_checks["unsigned"] += 1
         evidence = quarantine.evidence[("record", rid)]
         updates = {
             key: True
@@ -4356,7 +4636,7 @@ def harvest_to_jsonl(
     report = counters.freeze()
 
     output_lines = [*retained, *(trace.to_json() for trace in traces)]
-    if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):
+    if any(len(line.encode()) > _MAX_RECORD_BYTES for line in output_lines):
         raise ValueError("harvest record exceeds line limit")
     serialized = ("\n".join(output_lines) + "\n") if output_lines else ""
     _atomic_write_text(target, serialized)
@@ -4471,6 +4751,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum character length for individual string fields inside tool_trace entries.",
     )
     parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        metavar="HEX",
+        help="Trusted Witness key, 64 lowercase hex (repeatable). Positive records must then be "
+        "signed by one of them. Without it: " + KEY_CHECK_NOTES["unpinned"],
+    )
+    parser.add_argument(
         "--report-json",
         default=None,
         help="Optional path to write the structured HarvestReport JSON.",
@@ -4496,6 +4784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_patch_bytes=cast(int, args.max_patch_bytes),
             max_trace_events=cast(int, args.max_trace_events),
             max_trace_field_chars=cast(int, args.max_trace_field_chars),
+            trusted_keys=tuple(cast(list[str], args.witness_pubkey)),
         )
         report = harvest_to_jsonl(
             run_dirs=cast(list[str], args.run_dirs),

@@ -50,6 +50,12 @@ Security and quality invariants:
 - Positive traces require canonical ``witness_meta["security_acceptance"] is True``,
   a finite measured ``metric``, ``replicates >= min_replicates``,
   ``evidence_level >= min_evidence_level``, and ``verdict == "pass"``.
+- A trace is not signed, so its ``evidence_level`` is only an upper limit. Above
+  ``LIMITED`` it counts only if the trace carries valid ``witness_receipts`` for its exact
+  patch. Traces from before that field count as at most ``LIMITED``.
+- ``witness_key_check`` in the rows, manifest and report is computed here, never copied
+  from a trace. Without ``--witness-pubkey`` a signature shows that a receipt is intact,
+  not who signed it. The verifier command is not in a trace and is checked at harvest only.
 - Authoritative optimization direction is resolved strictly from gate-eligible
   records (and optional ``BridgeConfig.direction`` / ``--direction``); conflicting
   directions or ambiguous zero-baseline records without authoritative direction
@@ -81,13 +87,14 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, cast
 
-from swarmlab.contracts import MetricDirection, Verdict
+from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
 from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.harness.live_agent import openai_tool_schemas
 from swarmlab.harness.reasoning import request_messages, safe_reasoning
@@ -116,13 +123,20 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_MIN_EVIDENCE_LEVEL,
     DEFAULT_MIN_REPLICATES,
     DEFAULT_NOISE_FLOOR_RATIO,
+    KEY_CHECK_NOTES,
+    KEY_CHECKS,
     SCHEMA_VERSION,
     DirectionKind,
+    KeyCheck,
     QuarantineLimitError,
     QuarantineLineage,
     SplitKind,
     compute_record_id,
     is_gym_quarantined,
+    key_check_summary,
+    require_witness_keys,
+    trace_evidence,
+    weakest_key_check,
 )
 
 __all__ = [
@@ -323,8 +337,11 @@ class BridgeConfig:
     include_dpo: bool = False
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
+    # With keys, every positive record must be signed by one of them.
+    trusted_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        require_witness_keys(self.trusted_keys)
         if not _is_finite_number(self.val_ratio) or not (0.0 <= self.val_ratio <= 0.5):
             raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {self.val_ratio!r}")
         if type(self.min_replicates) is not int or not (
@@ -373,6 +390,9 @@ class BridgeConfig:
             "extra_secrets_files_count": len(self.extra_secrets_files),
             "max_file_bytes": self.max_file_bytes,
             "max_line_bytes": self.max_line_bytes,
+            "trusted_witness_keys_sha256": sorted(
+                hashlib.sha256(bytes.fromhex(key)).hexdigest() for key in self.trusted_keys
+            ),
         }
 
 
@@ -418,9 +438,11 @@ class BridgeReport:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=_empty_reason_counts)
+    witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
 
     def to_dict(self) -> dict[str, object]:
         return {
+            **key_check_summary(self.witness_key_checks),
             "schema_version": self.schema_version,
             "records_read": self.records_read,
             "records_valid": self.records_valid,
@@ -489,6 +511,7 @@ class _ParsedTrace:
     root_attempt_id: str | None = None
     lineage_attempt_ids: tuple[str, ...] = ()
     has_lineage: bool = False
+    key_check: KeyCheck = "unsigned"
 
 
 def assign_dataset_split(
@@ -671,6 +694,7 @@ def _parse_and_validate_record(
     *,
     extra_secrets: Sequence[str],
     strict: bool = False,
+    trusted_keys: tuple[str, ...] = (),
 ) -> _ParsedTrace:
     obj = _as_dict(raw_obj)
     if obj is None:
@@ -890,6 +914,10 @@ def _parse_and_validate_record(
     )
     if not consistent:
         raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
+    # Check the raw row: redaction may have changed the copies above.
+    evidence_level, key_check = trace_evidence(obj, trusted_keys)
+    if patch_diff != raw_patch:  # The proof is for text that this corpus does not hold.
+        evidence_level, key_check = min(evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
 
     return _ParsedTrace(
         record_id=record_id,
@@ -918,6 +946,7 @@ def _parse_and_validate_record(
         root_attempt_id=root_attempt_id,
         lineage_attempt_ids=lineage_attempt_ids,
         has_lineage=has_lineage,
+        key_check=key_check,
     )
 
 
@@ -936,6 +965,8 @@ def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) ->
     if trace.evidence_level < config.min_evidence_level:
         return False, "gate"
     if trace.verdict != Verdict.PASS.value:
+        return False, "gate"
+    if config.trusted_keys and trace.key_check != "pinned":
         return False, "gate"
     return True, "ok"
 
@@ -1575,7 +1606,12 @@ def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _Pa
     """Return ``kept`` carrying the lineage of both copies, independent of input order."""
     merged = kept.witness_meta.copy()
     _merge_metadata(merged, duplicate.witness_meta, _PROVENANCE_KEYS)
-    kept = replace(kept, witness_meta=merged)
+    kept = replace(
+        kept,
+        witness_meta=merged,
+        evidence_level=min(kept.evidence_level, duplicate.evidence_level),
+        key_check=weakest_key_check((kept.key_check, duplicate.key_check)),
+    )
     if not duplicate.has_lineage:
         return kept
     parents = {p for p in (kept.parent_attempt_id, duplicate.parent_attempt_id) if p is not None}
@@ -1948,7 +1984,10 @@ def build_corpus(
                         skipped_invalid += 1
                         continue
                     trace = _parse_and_validate_record(
-                        parsed_json, extra_secrets=effective_extras, strict=cfg.strict
+                        parsed_json,
+                        extra_secrets=effective_extras,
+                        strict=cfg.strict,
+                        trusted_keys=cfg.trusted_keys,
                     )
                 except QuarantineLimitError:
                     raise
@@ -2181,6 +2220,7 @@ def build_corpus(
                 "improvement_ratio": trace.improvement_ratio,
                 "delta_pct": trace.delta_pct,
                 "evidence_level": trace.evidence_level,
+                "witness_key_check": trace.key_check,
                 "replicates": trace.replicates,
                 "model_id": trace.model_id,
                 **{
@@ -2302,6 +2342,8 @@ def build_corpus(
                 "problem_id": problem_id,
                 "chosen_record_id": chosen.record_id,
                 "rejected_record_id": rejected.record_id,
+                "chosen_witness_key_check": chosen.key_check,
+                "rejected_witness_key_check": rejected.key_check,
                 "margin": margin,
             }
             dpo_artifact = "dpo_val.jsonl" if split_name == "val" else "dpo_train.jsonl"
@@ -2389,6 +2431,7 @@ def build_corpus(
             "best_metric": best_trace.metric,
             "best_improvement_ratio": best_trace.improvement_ratio,
             "best_record_id": best_trace.record_id,
+            "best_witness_key_check": best_trace.key_check,
             "best_split_key": best_split_key,
             "verified_positive_count": len(positives),
         }
@@ -2398,6 +2441,10 @@ def build_corpus(
             continue
         rlvr_task_rows.append(rlvr_row)
         _bump_problem(problem_id, "rlvr_tasks")
+
+    key_checks = Counter[KeyCheck](
+        trace.key_check for traces in verified_positives_by_problem.values() for trace in traces
+    )
 
     validation_split_status: Literal["ok", "no_validation_split"]
     validation_split_reason: str | None
@@ -2447,6 +2494,7 @@ def build_corpus(
     }
 
     manifest_payload: dict[str, object] = {
+        **key_check_summary(key_checks),
         "schema_version": BRIDGE_SCHEMA_VERSION,
         "inputs": input_provenance,
         "outputs": output_provenance,
@@ -2551,6 +2599,7 @@ def build_corpus(
         split_families_train=len(exported_train_families),
         split_families_val=len(exported_val_families),
         records_without_lineage=records_without_lineage,
+        witness_key_checks={check: key_checks[check] for check in KEY_CHECKS},
     )
 
 
@@ -2635,6 +2684,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail closed on any malformed or schema-invalid input line instead of skipping.",
     )
+    parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        metavar="HEX",
+        help="Trusted Witness key, 64 lowercase hex (repeatable). Positive records must then be "
+        "signed by one of them. Without it: " + KEY_CHECK_NOTES["unpinned"],
+    )
     return parser
 
 
@@ -2654,6 +2711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             strict=bool(args.strict),
             extra_secrets=tuple(cast(list[str], args.extra_secrets)),
             extra_secrets_files=tuple(cast(list[str], args.extra_secrets_files)),
+            trusted_keys=tuple(cast(list[str], args.witness_pubkey)),
         )
         report = build_corpus(
             inputs=cast(list[str], args.inputs),

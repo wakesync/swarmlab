@@ -137,7 +137,7 @@ Docker is hardened but shares the host kernel. SwarmLab never presents a Docker 
 | `3` | `replicated` | Independently replicated. |
 | `4` | `verified_oracle` | Verified against the problem's frozen oracle. |
 
-A high `evidence_level` does not upgrade the sandbox tier, and an `openswarm_firecracker` receipt does not imply a high `evidence_level`. Layer 0 validates only that the value is one of these five integers.
+A high `evidence_level` does not upgrade the sandbox tier, and an `openswarm_firecracker` receipt does not imply a high `evidence_level`. Layer 0 validates only that the value is one of these five integers. A stored level above `limited` is a claim until a reader has checked its Witness signature and signed hostile rejections (`receipt_evidence_supported`). Readers count an unproven one as `limited` or refuse it. Without pinned keys such a check shows that the receipt is intact, not who signed it.
 
 ## Layer 4: Anti-Sybil Marginal Credit
 

@@ -2884,11 +2884,13 @@ def test_harvest_quarantine_clean_bytes(tmp_path: Path) -> None:
     cfg = HarvestConfig(min_replicates=1)
     harvest_to_jsonl([run], out, cfg)
     # Pin the new bytes and the original v1 bytes after removing only the flags.
+    row = json.loads(out.read_text())
+    # This partial receipt cannot be checked later, so it does not travel with the row.
+    assert row.pop("witness_receipts") == [] and row.pop("witness_key_check") == "unsigned"
     assert (
-        _sha256(out.read_text())
+        _sha256(json.dumps(row, sort_keys=True) + "\n")
         == "928a8d24797a04fd36cb27d25980c0bcdec6564a23f052ec3443684af98c2c3a"
     )
-    row = json.loads(out.read_text())
     assert row.pop("trajectory_steps_dropped") is False
     assert row.pop("provenance_incomplete") is False
     assert row.pop("ancestor_evidence_incomplete") is False
