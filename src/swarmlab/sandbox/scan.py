@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, cast
 # Keep application imports out of the supervisor.
 if TYPE_CHECKING or __name__ != "__main__":
     from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
+    from swarmlab.sandbox import _bounded as bounds
 
 
 class ScanRejection(Exception):
@@ -42,31 +43,21 @@ def bounded[T, **P](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         if len(payload) > MAX_SCAN_BYTES:
             raise ScanError(SCAN_FAILED)
         deadline = time.monotonic() + seconds
-        with subprocess.Popen(
+        child = bounds.run(
             [sys.executable, "-B", "-P", __file__, str(os.getpid()), str(deadline)],
             env=dict(os.environ, PYTHONPATH=str(Path(__file__).parents[2])),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        ) as child:
-            try:
-                data, _ = child.communicate(payload, timeout=seconds)
-            finally:
-                if child.returncode is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
-            if child.returncode == 124:
-                raise ScanError(SCAN_TIMEOUT)
-            if child.returncode:
-                raise ScanError(SCAN_FAILED)
-            success, result = pickle.loads(data)
-            if type(success) is not bool:
-                raise ValueError
+            input=payload,
+            timeout=seconds,
+            max_pipe_bytes=MAX_SCAN_BYTES,
+            graceful_stop=True,
+        )
+        if child.returncode == 124:
+            raise ScanError(SCAN_TIMEOUT)
+        if child.returncode:
+            raise ScanError(SCAN_FAILED)
+        success, result = pickle.loads(child.stdout)
+        if type(success) is not bool:
+            raise ValueError
     except subprocess.TimeoutExpired as exc:
         raise ScanError(SCAN_TIMEOUT) from exc
     except ScanError:

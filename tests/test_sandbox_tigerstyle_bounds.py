@@ -80,15 +80,14 @@ def test_json() -> None:
             b.loads(data)
 
 
-def test_process(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_process() -> None:
     assert b.run(["true"], input=b"x" * 100000).returncode == 0
     with pytest.raises(subprocess.TimeoutExpired):
         b.run(["sleep", "2"], timeout=0.02)
-    monkeypatch.setattr(b, "MAX_PIPE_BYTES", 2)
-    assert b.run(["printf", "ok"]).stdout == b"ok"
+    assert b.run(["printf", "ok"], max_pipe_bytes=2).stdout == b"ok"
     for cmd in ("printf abc", "printf abc >&2"):
         with pytest.raises(ValueError):
-            b.run(["sh", "-c", cmd])
+            b.run(["sh", "-c", cmd], max_pipe_bytes=2)
 
 
 def test_policy_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,6 +128,10 @@ def test_store(tmp_path: Path) -> None:
         verify_volatile=lambda _: True,
         initialize=True,
     )
+    orphan = tmp_path / ".pending-stale"
+    orphan.touch()
+    with store.transaction():
+        assert not orphan.exists()
     engine = checkpoint.LocalCheckpointEngine(store)
     with pytest.raises(tiers.IntegrityError):
         engine._shape(checkpoint.Image(b"a", b"b", b"c", True, 1, "layout"))
@@ -136,3 +139,111 @@ def test_store(tmp_path: Path) -> None:
     assert tiers.read(tmp_path / "snapshot", 3) == b"abc"
     with pytest.raises(tiers.IntegrityError):
         tiers.read(tmp_path / "snapshot", 2)
+
+
+def test_publish_and_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(os, "fsync", calls.append)
+    link = tmp_path / "tmpdir"
+    link.symlink_to(tmp_path)
+    monkeypatch.setenv("TMPDIR", str(link))
+    root = link / "workspace"
+    parent = root / "search" / "dest"
+    parent.mkdir(parents=True)
+    parent.parent.chmod(0o311)
+    try:
+        b.publish(parent / "file", b"ok", root=root)
+        assert not calls and b.read(parent / "file", root=root) == b"ok"
+        b.publish(parent / "ledger", b"ok", durable=True, root=root)
+        assert len(calls) == 2
+        (root / "redirect").symlink_to(parent)
+        with pytest.raises(OSError):
+            b.read(root / "redirect" / "file", root=root)
+    finally:
+        parent.parent.chmod(0o700)
+    for path in (Path("."), Path("..")):
+        with pytest.raises(ValueError, match="unsafe path"):
+            b.open_file(path)
+        with pytest.raises(ValueError, match="unsafe path"):
+            b.publish(path, b"")
+    with pytest.raises(ValueError, match="capture_output"):
+        b.run(["true"], capture_output=False)
+
+
+def test_cleanup_reusable(tmp_path: Path) -> None:
+    base = tmp_path / "reps"
+    with rep.isolated_rep_env(base) as workspace:
+        fd = b.directory(workspace.tmp_dir)
+        try:
+            for _ in range(4097):
+                os.mkdir("d", dir_fd=fd)
+                child = os.open("d", b.DIR, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        finally:
+            os.close(fd)
+    with rep.isolated_rep_env(base) as fresh:
+        assert fresh.tmp_dir.is_dir()
+
+
+def test_batch_framing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    (tmp_path / "payload").write_bytes(bytes(256))
+    git("add", "payload")
+    git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture")
+    sha = git("rev-parse", "HEAD")
+    monkeypatch.setattr(checker, "MAX_TREE_BYTES", 256)
+    monkeypatch.setattr(b, "MAX_PIPE_BYTES", 256)
+    native = b.run
+
+    def limited(args: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        limit = kwargs.get("max_pipe_bytes", 256)
+        assert isinstance(limit, int)
+        if "cat-file" in args:
+            assert 256 < limit <= 256 + b.MAX_ENTRIES * 128
+        data = kwargs.get("input")
+        assert data is None or isinstance(data, bytes)
+        return native(args, cwd=tmp_path, input=data, max_pipe_bytes=limit)
+
+    monkeypatch.setattr(b, "run", limited)
+    assert checker._load_base(tmp_path, sha)[0].data == bytes(256)
+    monkeypatch.setattr(checker, "MAX_TREE_BYTES", 255)
+    with pytest.raises(ValueError, match="tree too large"):
+        checker._load_base(tmp_path, sha)
+
+
+def test_public_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise ValueError("limit")
+
+    with pytest.raises(gpu.GpuDiscoveryError):
+        gpu.discover_nvidia_gpus(fail)
+    monkeypatch.setattr(b, "run", fail)
+    sha = "a" * 40
+    with pytest.raises(mirror.FlashProveMirrorError):
+        mirror.build_narrow_mirror(tmp_path, tmp_path / "out", base_sha=sha)
+    tmp_path.chmod(0o755)
+    monkeypatch.setattr(b, "entries", fail)
+    manifest = mirror.MirrorManifest(sha, 1, 1, "", 0, (), ())
+    with pytest.raises(mirror.FlashProveMirrorError, match="read failed"):
+        mirror.verify_narrow_mirror(tmp_path, manifest, base_sha=sha)
+
+
+def test_gpu_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert gpu.parse_gpu_device_specs.__doc__
+    monkeypatch.setattr(gpu, "MAX_GPU_ENTRIES", 2)
+    with pytest.raises(ValueError, match="too many GPUs"):
+        gpu.parse_gpu_device_specs(["0,1,2"])
+    monkeypatch.setattr(gpu, "MAX_GPU_BYTES", 2)
+    with pytest.raises(ValueError, match="oversized"):
+        gpu.parse_gpu_device_specs(["0", "11"])
+
+
+def test_parent_scan_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "MAX_SCAN_BYTES", 256)
+    with pytest.raises(scan.ScanError) as error:
+        scan.bounded(bytes, 512)
+    assert str(error.value.__cause__) == "command output exceeds limit"

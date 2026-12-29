@@ -138,7 +138,7 @@ def read(path: Path, limit: int = bounds.MAX_FILE_BYTES) -> bytes:
 
 def write(path: Path, data: bytes) -> None:
     secure_dir(path.parent)
-    bounds.publish(path, data, 0o600)
+    bounds.publish(path, data, 0o600, durable=True)
 
 
 def sync(path: Path) -> None:
@@ -231,6 +231,9 @@ class SnapshotStore:
                     else:
                         raise IntegrityError("invalid snapshot ancestry")
                 self.tmp.unlink(missing_ok=True)
+                for orphan in bounds.entries(self.root):
+                    if orphan.name.startswith(".pending-") and orphan.is_file():
+                        orphan.unlink()
                 yield
             finally:
                 os.close(fd)

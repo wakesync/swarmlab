@@ -404,6 +404,9 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
         ("git", *args),
         cwd=cwd,
         input=data,
+        max_pipe_bytes=MAX_TREE_BYTES + bounds.MAX_ENTRIES * 128
+        if args[:2] == ("cat-file", "--batch")
+        else bounds.MAX_PIPE_BYTES,
         capture_output=True,
         check=True,
         timeout=60,
@@ -482,7 +485,7 @@ def _materialize(root: Path, files: tuple[_BaseFile, ...], patch: str | None) ->
     for file in files:
         dest = root / file.path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        bounds.publish(dest, file.data, file.mode)
+        bounds.publish(dest, file.data, file.mode, root=root)
     if patch is not None:
         _git(root, "apply", "--whitespace=nowarn", "-", data=patch.encode())
 

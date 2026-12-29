@@ -60,7 +60,6 @@ ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = (
 )
 DEFAULT_MAX_SIDECAR_BYTES: Final[int] = 64 * 1024 * 1024
 MAX_CLEANUP_ENTRIES = 1000000
-MAX_CLEANUP_DEPTH = 4096
 MAX_SIDECAR_ENTRIES = 256
 MAX_SIDECAR_BYTES = 256 << 20
 _MAX_CLEANUP_OPEN_FDS: Final[int] = 64
@@ -547,15 +546,12 @@ def _remove_tree_nofollow(
         return reopened_target
 
     try:
-        remaining = MAX_CLEANUP_ENTRIES
         while stack:
-            if len(stack) > MAX_CLEANUP_DEPTH:
-                raise RepIsolationError("cleanup depth exceeded")
             idx = len(stack) - 1
             frame = stack[idx]
             cur_fd = _ensure_frame_fd(idx)
 
-            if not frame.scanned:
+            if not frame.scanned and not frame.pending_subdirs:
                 try:
                     st = os.fstat(cur_fd)
                     if (st.st_mode & 0o700) != 0o700:
@@ -563,9 +559,8 @@ def _remove_tree_nofollow(
                     with os.scandir(cur_fd) as it:
                         entries: list[os.DirEntry[str]] = []
                         for item in it:
-                            remaining -= 1
-                            if remaining < 0:
-                                raise RepIsolationError("cleanup entry limit exceeded")
+                            if len(entries) >= MAX_CLEANUP_ENTRIES:
+                                break
                             entries.append(item)
                 except OSError as exc:
                     raise RepIsolationError(f"cleanup scan failed inside {root}: {exc}") from exc
@@ -588,7 +583,9 @@ def _remove_tree_nofollow(
                                 f"cleanup unlink failed for {entry.name!r} inside {root}: {exc}"
                             ) from exc
                 frame.pending_subdirs = subdirs
-                frame.scanned = True
+                frame.scanned = len(entries) < MAX_CLEANUP_ENTRIES
+                if not frame.scanned and not subdirs:
+                    continue
 
             if frame.pending_subdirs:
                 child_name = frame.pending_subdirs.pop()

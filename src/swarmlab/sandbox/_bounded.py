@@ -37,7 +37,8 @@ MAX_PIPE_BYTES = 256 << 20
 MAX_TIMEOUT_S = 3600
 MAX_FILE_BYTES = 16 << 30
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+SAFE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+READ = os.O_RDONLY | SAFE_FLAGS
 
 
 def loads(text: str | bytes) -> Any:
@@ -63,23 +64,29 @@ def loads(text: str | bytes) -> Any:
     return json.loads(text, parse_float=_number, parse_constant=_number, object_pairs_hook=_unique)
 
 
-def directory(path: Path) -> int:
+def directory(path: Path, *, root: Path | None = None, search_only: bool = False) -> int:
     if len(path.parts) > MAX_DEPTH or ".." in path.parts:
         raise ValueError("unsafe directory")
-    fd = os.open(path.anchor or ".", DIR)
+    base = root if root is not None else Path(path.anchor or ".")
+    parts = path.relative_to(base).parts
+    # Resolve trusted ancestors only. Even the base leaf must not be a link.
+    anchor = Path(os.path.realpath(base.parent)) / base.name
+    search = DIR | getattr(os, "O_PATH", os.O_RDONLY)
+    leaf = search if search_only else DIR
+    fd = os.open(anchor, search if parts else leaf)
     try:
-        for part in path.parts[int(path.is_absolute()) :]:
-            child = os.open(part, DIR, dir_fd=fd)
-            os.close(fd)
-            fd = child
+        for i, part in enumerate(parts):
+            child = os.open(part, leaf if i + 1 == len(parts) else search, dir_fd=fd)
+            prev, fd = fd, child
+            os.close(prev)
         return fd
     except BaseException:
         os.close(fd)
         raise
 
 
-def entries(path: Path) -> list[Path]:
-    fd = directory(path)
+def entries(path: Path, *, root: Path | None = None) -> list[Path]:
+    fd = directory(path, root=root)
     try:
         result: list[Path] = []
         with os.scandir(fd) as scan:
@@ -92,10 +99,12 @@ def entries(path: Path) -> list[Path]:
         os.close(fd)
 
 
-def open_file(path: Path, flags: int = READ) -> int:
-    parent = directory(path.parent)
+def open_file(path: Path, flags: int = os.O_RDONLY, *, root: Path | None = None) -> int:
+    if not path.name or path.name in (".", ".."):
+        raise ValueError("unsafe path")
+    parent = directory(path.parent, root=root, search_only=True)
     try:
-        return os.open(path.name, flags | READ, 0o600, dir_fd=parent)
+        return os.open(path.name, flags | SAFE_FLAGS, 0o600, dir_fd=parent)
     finally:
         os.close(parent)
 
@@ -111,19 +120,23 @@ def read_fd(fd: int, limit: int) -> bytes:
     return data
 
 
-def read(path: Path, limit: int = MAX_JSON_BYTES) -> bytes:
-    fd = open_file(path)
+def read(path: Path, limit: int = MAX_JSON_BYTES, *, root: Path | None = None) -> bytes:
+    fd = open_file(path, root=root)
     try:
         return read_fd(fd, limit)
     finally:
         os.close(fd)
 
 
-def publish(path: Path, data: bytes, mode: int = 0o644) -> None:
+def publish(
+    path: Path, data: bytes, mode: int = 0o644, *, durable: bool = False, root: Path | None = None
+) -> None:
+    if not path.name or path.name in (".", ".."):
+        raise ValueError("unsafe path")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("oversized file")
     tmp = ".pending-" + secrets.token_hex(16)
-    parent = directory(path.parent)
+    parent = directory(path.parent, root=root, search_only=not durable)
     try:
         fd = os.open(
             tmp,
@@ -137,15 +150,17 @@ def publish(path: Path, data: bytes, mode: int = 0o644) -> None:
                     stream.write(data)
                     stream.flush()
                     os.fchmod(fd, mode)
-                    os.fsync(fd)
+                    if durable:
+                        os.fsync(fd)
             finally:
                 os.close(fd)
             # Preserve exclusive creation, including against racing symlinks.
             os.link(tmp, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
         finally:
             os.unlink(tmp, dir_fd=parent)
-        with suppress(OSError):
-            os.fsync(parent)
+        if durable:
+            with suppress(OSError):
+                os.fsync(parent)
     finally:
         os.close(parent)
 
@@ -160,9 +175,15 @@ def run(
     timeout: float = 60,
     capture_output: bool = True,
     text: bool = False,
+    max_pipe_bytes: int = MAX_PIPE_BYTES,
+    graceful_stop: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
+    if not capture_output:
+        raise ValueError("capture_output must be True")
     if (
-        type(timeout) not in (float, int)
+        type(max_pipe_bytes) is not int
+        or max_pipe_bytes < 0
+        or type(timeout) not in (float, int)
         or not 0 < timeout <= MAX_TIMEOUT_S
         or (input and len(input) > MAX_PIPE_BYTES)
     ):
@@ -207,8 +228,8 @@ def run(
                         chunk = os.read(key.fd, 65536)
                         if not chunk:
                             sel.unregister(key.fd)
-                        elif len(key.data) + len(chunk) > MAX_PIPE_BYTES:
-                            raise ValueError("git output exceeds limit")
+                        elif len(key.data) + len(chunk) > max_pipe_bytes:
+                            raise ValueError("command output exceeds limit")
                         else:
                             key.data.extend(chunk)
             # EOF need not mean exit. WNOWAIT keeps the PID reserved for killpg.
@@ -216,6 +237,17 @@ def run(
                 if time.monotonic() >= end:
                     raise subprocess.TimeoutExpired(args, timeout)
                 time.sleep(0.005)
+        except BaseException:
+            if graceful_stop:
+                # The scan supervisor owns a separate worker group. Let it reap first.
+                with suppress(ProcessLookupError):
+                    os.kill(p.pid, signal.SIGTERM)
+                grace = time.monotonic() + 1
+                while time.monotonic() < grace:
+                    if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        break
+                    time.sleep(0.005)
+            raise
         finally:
             try:
                 with contextlib.suppress(ProcessLookupError):

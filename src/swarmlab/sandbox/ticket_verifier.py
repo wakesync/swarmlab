@@ -171,7 +171,7 @@ def resolve_binary(name: str, search_path: str = HOST_PATH) -> Path:
 
 
 def _load_env(path: Path) -> dict[str, str]:
-    parsed: object = bounds.loads(bounds.read(path).decode())
+    parsed: object = bounds.loads(bounds.read(path, root=path.parent).decode())
     if not isinstance(parsed, dict):
         raise VerifierError("the environment file must hold a JSON object")
     env: dict[str, str] = {}
@@ -184,7 +184,9 @@ def _load_env(path: Path) -> dict[str, str]:
 
 def _check_spec(path: Path, cpus: int, memory_mib: int) -> None:
     try:
-        spec: dict[str, object] = tomllib.loads(bounds.read(path, MAX_SPEC_BYTES).decode())
+        spec: dict[str, object] = tomllib.loads(
+            bounds.read(path, MAX_SPEC_BYTES, root=path.parent).decode()
+        )
     except RecursionError as exc:
         raise VerifierError("spec too deep") from exc
     expected = {"kind": "firecracker", "cpus": cpus, "memory_mib": memory_mib}
@@ -314,7 +316,7 @@ def jail_slot(slot_dir: Path, cgroup_root: Path) -> Generator[JailSlot]:
     if not stat.S_ISDIR(info.st_mode) or not _trusted(info):
         raise VerifierError(f"{slot_dir}: not a trusted directory")
     for index in range(MAX_SLOTS):
-        fd = bounds.open_file(slot_dir / str(index), os.O_RDWR | os.O_CREAT)
+        fd = bounds.open_file(slot_dir / str(index), os.O_RDWR | os.O_CREAT, root=slot_dir)
         try:
             try:
                 opened = os.fstat(fd)

@@ -122,19 +122,29 @@ def discover_nvidia_gpus(
         )
         result.check_returncode()
         return parse_nvidia_smi_csv(result.stdout)
-    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+    except GpuDiscoveryError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise GpuDiscoveryError("nvidia-smi discovery failed") from exc
 
 
 def parse_gpu_device_specs(raw_specs: Sequence[str]) -> tuple[GpuDeviceSpec, ...]:
-    if len(raw_specs) > MAX_GPU_ENTRIES or any(len(s) > MAX_GPU_BYTES for s in raw_specs):
-        raise ValueError("oversized inventory")
     """Bare indices use a conservative 1 MiB placeholder, not an inferred capacity."""
+    if len(raw_specs) > MAX_GPU_ENTRIES:
+        raise ValueError("oversized inventory")
+    total = 0
     devices: list[GpuDeviceSpec] = []
     for raw in raw_specs:
+        if len(raw) > MAX_GPU_BYTES:
+            raise ValueError("oversized inventory")
+        total += len(raw.encode())
+        if total > MAX_GPU_BYTES:
+            raise ValueError("oversized inventory")
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
             raise ValueError("control character in GPU specification")
         for spec in raw.split(","):
+            if len(devices) >= MAX_GPU_ENTRIES:
+                raise ValueError("too many GPUs")
             parts = spec.strip(" ").split(":", 5)
             index = _number(parts[0])
             if len(parts) == 1:
