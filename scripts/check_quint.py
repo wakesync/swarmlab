@@ -18,6 +18,7 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
+QUORUM = "multi_host_witness_quorum"
 POOL = "worker_witness_pool"
 THIN = "dm_thin_storage"
 NET = "v2_network_grants"
@@ -176,6 +177,10 @@ FIXED = {
             "infraReported",
             "endedUnpublished",
         ),
+    ),
+    QUORUM: (
+        ("inv_capacity", "inv_binding", "inv_independence", "inv_threshold", "inv_retry"),
+        ("converged", "sharedOwner", "driftFenced", "deferred", "retried", "refused"),
     ),
     POOL: (
         (
@@ -389,6 +394,11 @@ CONTROLS = (
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
+    (QUORUM, "buggyCapacityStep", 35, "inv_capacity"),
+    (QUORUM, "buggyBindingStep", 35, "inv_binding"),
+    (QUORUM, "buggyIndependenceStep", 35, "inv_independence"),
+    (QUORUM, "buggyThresholdStep", 35, "inv_threshold"),
+    (QUORUM, "buggyRetryStep", 35, "inv_retry"),
     (POOL, "buggyOverlapStep", 35, "inv_disjoint_pins"),
     (POOL, "buggyDirtyStep", 35, "inv_quarantined_never_allocated"),
     (POOL, "buggyLostStep", 35, "inv_pin_conservation"),
