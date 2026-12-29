@@ -18,6 +18,7 @@ from typing import BinaryIO, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from swarmlab.mcp._mcp_bounded import MAX_BYTES, validate_tree
 from swarmlab.mcp.models import (
     ClaimLeaseArgs,
     CommitPatchArgs,
@@ -141,23 +142,32 @@ class McpSession:
 
     def handle(self, raw: bytes, *, identity: str | None = None) -> Reply | None:
         """Handle one message. Returns None when no reply is due."""
+        if len(raw) > MAX_MESSAGE_BYTES:
+            return _error(None, INVALID_REQUEST, "message too large")
         try:
             message: object = json.loads(
                 raw.decode("utf-8"),
                 object_pairs_hook=no_duplicates,
                 parse_constant=_no_constants,
             )
+            validate_tree(message)
         except (ValueError, RecursionError):
             return _error(None, PARSE_ERROR, "invalid JSON")
         if not isinstance(message, dict):
             return _error(None, INVALID_REQUEST, "expected one JSON-RPC object")
         request = cast(dict[str, object], message)
         request_id = request.get("id")
-        id_ok = isinstance(request_id, (str, int)) and not isinstance(request_id, bool)
+        id_ok = (
+            isinstance(request_id, (str, int))
+            and not isinstance(request_id, bool)
+            and len(str(request_id)) <= 1024
+        )
         method = request.get("method")
         if (
             request.get("jsonrpc") != "2.0"
             or not isinstance(method, str)
+            or len(method) > 256
+            or len(request) > 128
             or ("id" in request and not id_ok)
         ):
             return _error(request_id if id_ok else None, INVALID_REQUEST, "invalid request")
@@ -165,7 +175,7 @@ class McpSession:
             return None
         params = request.get("params", {})
         try:
-            if not isinstance(params, dict):
+            if not isinstance(params, dict) or len(cast(dict[str, object], params)) > 128:
                 raise RpcError(INVALID_PARAMS, "params must be an object")
             effective = self._identity if identity is None else identity
             result = self._dispatch(method, cast(dict[str, object], params), effective)
@@ -216,7 +226,10 @@ class McpSession:
         if tool is None:
             raise RpcError(INVALID_PARAMS, "unknown tool")
         try:
-            args = tool.args.model_validate(params.get("arguments", {}))
+            arguments = params.get("arguments", {})
+            if not isinstance(arguments, dict) or len(cast(dict[str, object], arguments)) > 128:
+                raise RpcError(INVALID_PARAMS, "invalid tool arguments")
+            args = tool.args.model_validate(arguments)
         except ValidationError as exc:
             raise RpcError(INVALID_PARAMS, _describe(exc)) from exc
         failed = False
@@ -234,6 +247,7 @@ class McpSession:
         except McpError as exc:
             failed = True
             payload = {"error": {"code": exc.code, "message": exc.message}}
+        validate_tree(payload)
         return {
             "content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}],
             "structuredContent": payload,
@@ -242,7 +256,14 @@ class McpSession:
 
 
 def encode(reply: Reply) -> bytes:
-    return json.dumps(reply, separators=(",", ":"), allow_nan=False).encode("ascii")
+    try:
+        validate_tree(reply)
+        data = json.dumps(reply, separators=(",", ":"), allow_nan=False).encode("ascii")
+        if len(data) <= MAX_BYTES:
+            return data
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return json.dumps(_error(None, INTERNAL_ERROR, "invalid or oversized response")).encode()
 
 
 def serve_stdio(service: BountyService, reader: BinaryIO, writer: BinaryIO) -> None:
@@ -250,8 +271,16 @@ def serve_stdio(service: BountyService, reader: BinaryIO, writer: BinaryIO) -> N
     session = McpSession(service)
     while line := reader.readline(MAX_MESSAGE_BYTES + 1):
         if len(line) > MAX_MESSAGE_BYTES:
-            while line and not line.endswith(b"\n"):
-                line = reader.readline(MAX_MESSAGE_BYTES)
+            if not line.endswith(b"\n"):
+                writer.write(encode(_error(None, INVALID_REQUEST, "message too large")) + b"\n")
+                writer.flush()
+                for _ in range(4):
+                    line = reader.readline(MAX_MESSAGE_BYTES)
+                    if not line or line.endswith(b"\n"):
+                        break
+                else:
+                    return
+                continue
             reply: Reply | None = _error(None, INVALID_REQUEST, "message too large")
         elif not line.strip():
             continue
@@ -287,20 +316,22 @@ class McpHttpServer(ThreadingHTTPServer):
         token_contributors: Mapping[str, str] | None = None,
         request_timeout_s: float = 15.0,
     ) -> None:
+        if isinstance(request_timeout_s, bool) or not 0 < request_timeout_s <= 300:
+            raise ValueError("invalid timeout")
         self.request_timeout_s = request_timeout_s
         if token is not None and token_contributors is not None:
             raise ValueError("pass either token or token_contributors, not both")
         contributor_adapter: TypeAdapter[str] = TypeAdapter(ContributorId)
         token_map: dict[bytes, str] = {}
         if token is not None:
-            if len(token) < 16:
+            if not 16 <= len(token) <= 4096:
                 raise ValueError("the HTTP token must have at least 16 characters")
             token_map[f"Bearer {token}".encode()] = contributor_id
         elif token_contributors is not None:
-            if not token_contributors:
+            if not 1 <= len(token_contributors) <= 1024:
                 raise ValueError("token_contributors must not be empty")
             for tok, cid in token_contributors.items():
-                if len(tok) < 16:
+                if not 16 <= len(tok) <= 4096:
                     raise ValueError("the HTTP token must have at least 16 characters")
                 contributor_adapter.validate_python(cid)
                 token_map[f"Bearer {tok}".encode()] = cid
@@ -348,6 +379,10 @@ class McpHttpServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+class _HeadersTooLarge(Exception):
+    pass
+
+
 class _ReadDeadline(Exception):
     pass
 
@@ -357,6 +392,7 @@ class _RequestReader(io.RawIOBase):
 
     def __init__(self, sock: socket.socket, timeout: float) -> None:
         self.sock = sock
+        self.header: bytearray | None = bytearray()
         self.deadline = time.monotonic() + timeout
 
     def readable(self) -> bool:
@@ -373,6 +409,13 @@ class _RequestReader(io.RawIOBase):
             raise _ReadDeadline from exc
         if time.monotonic() >= self.deadline:
             raise _ReadDeadline
+        if self.header is not None:
+            self.header.extend(memoryview(b)[:size])
+            end = self.header.find(b"\r\n\r\n", max(0, len(self.header) - size - 3))
+            if (end + 4 if end >= 0 else len(self.header)) > 65536:
+                raise _HeadersTooLarge
+            if end >= 0:
+                self.header = None
         return size
 
 
@@ -385,17 +428,30 @@ class _HttpHandler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(_RequestReader(self.connection, timeout))
         try:
             super().handle()
-        except _ReadDeadline:
+        except (_HeadersTooLarge, _ReadDeadline) as exc:
             self.close_connection = True
             self.connection.settimeout(1.0)
+            status = (
+                b"431 Request Header Fields Too Large"
+                if isinstance(exc, _HeadersTooLarge)
+                else b"408 Request Timeout"
+            )
+            body = encode(_error(None, INVALID_REQUEST, "HTTP request rejected"))
             self.wfile.write(
-                b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                b"HTTP/1.1 "
+                + status
+                + b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body
             )
 
     def log_message(self, format: str, *args: object) -> None:
         return
 
     def _send(self, status: int, body: bytes = b"") -> None:
+        if status >= 400 and not body:
+            body = encode(_error(None, INVALID_REQUEST, "HTTP request rejected"))
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -429,7 +485,18 @@ class _HttpHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             refusal, identity = self._authenticate()
-            length = int(self.headers.get("Content-Length", ""))
+            raw_length = self.headers.get("Content-Length", "")
+            if (
+                "Transfer-Encoding" in self.headers
+                or not raw_length.isascii()
+                or not raw_length.isdecimal()
+                or any(
+                    len(self.headers.get_all(key, [])) > 1
+                    for key in ("Content-Length", "Host", "Authorization", "Origin", "Content-Type")
+                )
+            ):
+                raise ValueError("ambiguous headers")
+            length = int(raw_length)
         except ValueError:
             self._send(400)
             return
