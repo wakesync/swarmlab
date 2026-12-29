@@ -283,15 +283,25 @@ class _UpstreamResponse(HTTPResponse):
         self.fp = io.BufferedReader(self.reader)
 
 
+def _connect_time_left(deadline: float | None) -> float | None:
+    """Return the seconds until ``deadline``. Raise if it has passed."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("upstream connect timed out")
+    return remaining
+
+
 def _finish_connect(sock: socket.socket, wakeup: socket.socket, deadline: float | None) -> None:
     """Wait until a started connect succeeds. Raise if it fails, times out or is interrupted."""
     with selectors.DefaultSelector() as selector:
         selector.register(sock, selectors.EVENT_WRITE)
         selector.register(wakeup, selectors.EVENT_READ)
-        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        ready = {key.fileobj for key, _ in selector.select(remaining)}
+        ready = {key.fileobj for key, _ in selector.select(_connect_time_left(deadline))}
     if wakeup in ready:
         raise OSError(errno.ECANCELED, "the server is stopping")
+    _connect_time_left(deadline)  # A socket that became ready too late is refused.
     if not ready:
         raise TimeoutError("upstream connect timed out")
     if code := sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
@@ -299,12 +309,16 @@ def _finish_connect(sock: socket.socket, wakeup: socket.socket, deadline: float 
 
 
 def _dial(host: str, port: int, timeout: float | None, lease: UpstreamLease) -> socket.socket:
-    """Connect to the first address that answers. All addresses share one ``timeout``."""
+    """Connect to the first address that answers. All addresses share one ``timeout``.
+
+    A timeout or an interrupt ends the whole call, so later addresses are not tried.
+    """
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     deadline = None if timeout is None else time.monotonic() + timeout
     failure = OSError("host has no address")
     with lease.upstreams.wakeup() as wakeup:
         for family, kind, proto, _, address in addresses:
+            _connect_time_left(deadline)
             sock = socket.socket(family, kind, proto)
             try:
                 sock.setblocking(False)
@@ -313,6 +327,8 @@ def _dial(host: str, port: int, timeout: float | None, lease: UpstreamLease) -> 
                     _finish_connect(sock, wakeup, deadline)
                 elif code:
                     raise OSError(code, os.strerror(code))
+                else:
+                    _connect_time_left(deadline)
                 sock.settimeout(timeout)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 # Last, so a failed address leaves nothing behind. Refuses after an interrupt.
@@ -320,6 +336,8 @@ def _dial(host: str, port: int, timeout: float | None, lease: UpstreamLease) -> 
                 return sock
             except OSError as exc:
                 sock.close()
+                if isinstance(exc, TimeoutError) or exc.errno == errno.ECANCELED:
+                    raise
                 failure = exc
             except BaseException:
                 sock.close()

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import gc
 import hashlib
 import http.client
 import json
 import os
 import re
+import select
+import selectors
 import shutil
 import socket
 import sys
@@ -1021,6 +1024,130 @@ def test_a_failed_address_is_released_before_the_next_one(monkeypatch: pytest.Mo
                 assert _descriptors() == before + 2
         assert not upstreams._sockets
         assert _descriptors() == before
+
+
+class _Dialed(server_mod.UpstreamSockets):
+    """Records the address of every connect that :func:`_dial` starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.addresses: list[Any] = []
+
+    def start_connect(self, sock: socket.socket, address: Any) -> int:
+        self.addresses.append(address)
+        return super().start_connect(sock, address)
+
+
+def _assert_dial_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    upstreams: _Dialed,
+    first: socket.socket,
+    *,
+    timeout: float,
+    code: int | None,
+    dialed: int = 1,
+) -> None:
+    """Dial ``first`` and then a reachable listener, which must never be tried.
+
+    ``code`` is the expected ``errno``, or ``None`` for a :class:`TimeoutError`.
+    """
+    opened: list[socket.socket] = []
+
+    class Recorded(socket.socket):
+        def __init__(self, *args: Any, **options: Any) -> None:
+            super().__init__(*args, **options)
+            if self.family == socket.AF_INET:  # Not the wakeup pair.
+                opened.append(self)
+
+    with _listener(full=False) as (second, _):
+        found = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", sock.getsockname())
+            for sock in (first, second)
+        ]
+
+        def resolve(*args: object, **options: object) -> list[Any]:
+            return found
+
+        before = _descriptors()
+        with monkeypatch.context() as patch, upstreams.lease() as lease:
+            patch.setattr(socket, "getaddrinfo", resolve)
+            patch.setattr(socket, "socket", Recorded)
+            with pytest.raises(TimeoutError if code is None else OSError) as caught:
+                server_mod._dial("coordinator", 1, timeout, lease)
+        if code is not None:
+            assert caught.value.errno == code
+        assert upstreams.addresses == [first.getsockname()][:dialed]
+        assert len(opened) == dialed
+        assert all(sock.fileno() == -1 for sock in opened)
+        assert not upstreams._sockets
+        assert _descriptors() == before
+        second.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            second.accept()
+
+
+@needs_linux_queue
+def test_an_address_that_uses_up_the_timeout_is_the_last_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _listener(full=True) as (first, _):
+        began = time.monotonic()
+        _assert_dial_stops(monkeypatch, _Dialed(), first, timeout=0.2, code=None)
+        assert 0.15 < time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("full", [False, pytest.param(True, marks=needs_linux_queue)])
+@pytest.mark.parametrize("started", [False, True], ids=["before-connect", "after-connect"])
+def test_an_interrupt_leaves_later_addresses_alone(
+    monkeypatch: pytest.MonkeyPatch, full: bool, started: bool
+) -> None:
+    class Interrupted(_Dialed):
+        def start_connect(self, sock: socket.socket, address: Any) -> int:
+            if not started:
+                self.interrupt()
+            code = super().start_connect(sock, address)
+            self.interrupt()
+            return code
+
+    with _listener(full=full) as (first, _):
+        _assert_dial_stops(monkeypatch, Interrupted(), first, timeout=30, code=errno.ECANCELED)
+
+
+def test_an_expired_deadline_starts_no_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _listener(full=False) as (first, _):
+        _assert_dial_stops(monkeypatch, _Dialed(), first, timeout=0, code=None, dialed=0)
+
+
+@pytest.mark.parametrize("late", ["immediate-success", "before-wait", "during-wait"])
+def test_a_ready_socket_is_refused_after_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, late: str
+) -> None:
+    now = 100.0
+
+    def expire() -> None:
+        nonlocal now
+        now = 200.0
+
+    class Ready(_Dialed):
+        def start_connect(self, sock: socket.socket, address: Any) -> int:
+            assert super().start_connect(sock, address) in (0, errno.EINPROGRESS)
+            assert select.select([], [sock], [], 5)[1] == [sock]
+            if late != "during-wait":
+                expire()
+            return 0 if late == "immediate-success" else errno.EINPROGRESS
+
+    class Selector(selectors.DefaultSelector):
+        def select(self, timeout: float | None = None) -> list[Any]:
+            assert late == "during-wait"  # An expired deadline is not waited for.
+            ready = super().select(timeout)
+            assert ready
+            expire()
+            return ready
+
+    monkeypatch.setattr(server_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+    with _listener(full=False) as (first, _):
+        _assert_dial_stops(monkeypatch, Ready(), first, timeout=5, code=None)
 
 
 @pytest.mark.parametrize("failure", [BrokenPipeError, ConnectionResetError])
