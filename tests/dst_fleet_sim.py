@@ -15,7 +15,8 @@ the open requests. It never asks the meter. Budget is checked for each process o
 because a restarted run begins at zero again. ``ONE_BUDGET_PER_RUN`` turns on the check over
 all processes of a run; set it when P2-BUG-01 is merged.
 
-Known and not judged here: a replaced runner that is still alive may lease free slots again.
+Known gap, P2-BUG-03: a replaced runner that is still alive leases free slots again, which can
+stop its successor. ``ONE_RUNNER_PER_RUN`` in ``dst_board_sim`` turns on the check here as well.
 
     python -B tests/dst_fleet_sim.py fleet|crash|meter FIRST_SEED [LAST_SEED]
 """
@@ -27,6 +28,7 @@ import io
 import json
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -42,6 +44,7 @@ from typing import Any
 from dst_board_sim import (
     FORK,
     KEY,
+    ONE_RUNNER_PER_RUN,
     WAIT_S,
     Campaign,
     Hooks,
@@ -50,11 +53,11 @@ from dst_board_sim import (
     Violation,
     audit_chains,
     hook_connections,
-    kill_children,
     main,
     one_live_owner,
     query,
     require,
+    stop,
 )
 from swarmlab.cluster.config import InferenceGatewayConfig
 from swarmlab.cluster.fleet_board import FleetBoardConfig
@@ -76,7 +79,7 @@ from swarmlab.harness.live_agent import (
 
 ONE_BUDGET_PER_RUN = False
 RUN_ID = "dst-run"
-PRICE = ModelPricing(1.0, 5.0)
+PRICE = ModelPricing(1.0, 5.0)  # For the client only. The oracle uses ``price``.
 MAX_TOKENS = 64
 BASE_SHA = "a" * 40
 BASELINE = 1.0
@@ -93,6 +96,11 @@ PROBLEM = ProblemSpec(
     ),
     baseline_metric=BASELINE,
 )
+
+
+def price(prompt: int, completion: int) -> float:
+    """What the endpoint charges, in USD, computed without production code."""
+    return (prompt + 5 * completion) / 1_000_000
 
 
 class InProcessGate(PatchGuardGate):
@@ -184,7 +192,7 @@ class Books:
         # A lost reply is charged at its ceiling: the worst case plus a small framing margin.
         least = self.billed - self.lost_billed + self.lost_worst
         unclear = sum(self.open.values())  # Of another process. One that was killed never ends.
-        most = least + unclear + (self.lost + len(self.open)) * PRICE.cost(256 + 16 * 40, 0)
+        most = least + unclear + (self.lost + len(self.open)) * price(256 + 16 * 40, 0)
         if final or not self.overrun:
             # A reply that is still on its way is covered by its reservation.
             covered = spent + reserved
@@ -341,7 +349,7 @@ class Models:
         body = json.loads(data)
         # No tokenizer makes more than one token out of one byte.
         most, ceiling = len(data), body["max_tokens"]
-        call = fleet.start_call(PRICE.cost(most, ceiling))
+        call = fleet.start_call(price(most, ceiling))
         fleet.handover()
         kind = rng.choices(("ok", "refused", "lost", "garbage"), (80, 6, 10, 4))[0]
         if fleet.overrun_at == call:
@@ -351,9 +359,9 @@ class Models:
             "prompt_tokens": rng.randint(most // 4, most),
             "completion_tokens": rng.randint(1, ceiling),
         }
-        bill = 0.0 if kind == "refused" else PRICE.cost(*usage.values())
+        bill = 0.0 if kind == "refused" else price(*usage.values())
         if kind == "overrun":
-            bill = 10 * PRICE.cost(most, ceiling)
+            bill = 10 * price(most, ceiling)
         priced = rng.randrange(4)
         if priced == 0 and kind == "ok":
             usage = {}  # The reply is fine, but nobody says what it cost.
@@ -416,7 +424,9 @@ class Fleet:
         self.finished: list[Finished] = []
         self.inside: dict[str, int] = {}
         self.fenced: set[int] = set()
+        self.replaced = False
         self.on_call: Callable[[int], None] = lambda _call: None
+        self.on_episode: Callable[[], None] = lambda: None
         self.overrun_at = rng.randint(1, 6) if rng.random() < 0.15 else 0
         self.local = threading.local()
         self.scripts = [self._script() for _ in range(episodes)]
@@ -516,7 +526,9 @@ class Fleet:
 
     def episode(self, index: int, slot: str) -> Any:
         mine = self.local.slot
+        replaced = self.replaced
         held: GatewaySlotLease | None = None
+        self.on_episode()
         if self.rng.random() < 0.2:
             held = self.peer.acquire(slot, "peer-episode")
             self.deferrals += 1
@@ -530,6 +542,8 @@ class Fleet:
         if outcome is None:
             self.trace("deferred" if held else "not started", index)
             return None
+        if ONE_RUNNER_PER_RUN:
+            require(not replaced, "lease", f"a replaced runner started episode {index}")
         done = Finished(
             index,
             outcome.status,
@@ -565,6 +579,9 @@ class Fleet:
         if summary.stop_reason == "episodes complete":
             require(sorted(indexes) == list(range(len(self.scripts))), "crash", "episode missing")
             require(summary.deferred == self.deferrals, "crash", "wrong number of deferrals")
+        if ONE_RUNNER_PER_RUN and not self.replaced:
+            reason = summary.stop_reason
+            require(not reason.startswith("board unavailable"), "lease", f"locked out: {reason}")
         self.counts["deferred"] += self.deferrals
         self.counts[f"stop: {summary.stop_reason}"] += 1
         self.trace("stopped", summary.stop_reason)
@@ -593,7 +610,7 @@ def best_metric(root: Path) -> float:
     return max([BASELINE, *(r["metric_value"] for r in receipts if r["verdict"] == "pass")])
 
 
-def check_evidence(root: Path, finished: list[Finished], generations: int) -> list[list[Any]]:
+def check_evidence(root: Path, finished: list[Finished], kills: int) -> list[list[Any]]:
     """Every reported result is stored once, with exactly the board posts that belong to it."""
     attempts, receipts = _records(root, "attempts"), _records(root, "receipts")
     batches = query(root / "ledger" / "ledger.sqlite3", "SELECT * FROM batches ORDER BY seq")
@@ -631,7 +648,7 @@ def check_evidence(root: Path, finished: list[Finished], generations: int) -> li
     known = {done.attempt for done in finished}
     extra = len(set(attempts) - known)
     # A killed process may have published the episode that it could not report any more.
-    require(extra < generations, "crash", f"{extra} attempts nobody reported")
+    require(extra <= kills, "crash", f"{extra} attempts nobody reported")
     return [[attempts[b["attempt_id"]]["patch_diff"], json.loads(b["decision"])] for b in batches]
 
 
@@ -671,6 +688,7 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         if call == moment:
             # Every slot of the first runner that is inside an episode loses its lease now.
             first.fenced = set(first.inside.values())
+            first.replaced = True
             baton.expect(f"b-{i}" for i in range(slots))
             threads.append(threading.Thread(target=second, daemon=True))
             threads[0].start()
@@ -684,33 +702,49 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
             thread.join(WAIT_S)
     if errors:
         raise errors[0]
+    assert not any(thread.is_alive() for thread in threads), "the second runner never ended"
     for fleet in fleets:
         fleet.settle()
     counts = sum((f.counts for f in fleets), Counter[str]())
     counts["takeover"] += len(fleets) - 1
     counts["fenced"] += len(first.fenced)
     finished = [f for fleet in fleets for f in fleet.finished]
-    decisions = check_evidence(root, finished, 1)
+    decisions = check_evidence(root, finished, 0)
     counts["published"] += len(decisions)
     return [f.events for f in fleets] + [decisions], counts
 
 
-def _doomed(pipe: Any, seed: int, name: str, root: Path, size: Row, kill: Plan) -> None:
+def _doomed(
+    pipe: Any, seed: int, name: str, root: Path, size: Row, episode: int, kill: Plan
+) -> None:
+    """Die at a statement counted from the start of an episode, or of the process if 0."""
     hook_connections()
     Hooks.pipe = pipe
-    Hooks.plan = kill
+    Hooks.plan = kill if episode == 0 else Plan()
+    begun = 0
+
+    def on_episode() -> None:
+        nonlocal begun
+        begun += 1
+        if begun == episode:
+            Hooks.plan = kill
+
     try:
         fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=pipe.send, **size)
+        fleet.on_episode = on_episode
         fleet.run()
         fleet.settle()
     except Violation as exc:
         pipe.send(("violation", (exc.prop, exc.detail)))
     else:
-        pipe.send(("survived", kill.statements))
+        pipe.send(("survived", None))
 
 
 def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
-    """One or two processes die at a SQL statement of any database. The last one ends normally."""
+    """One or two processes die at a SQL statement of any database. The last one ends normally.
+
+    A process that ends before its statement comes is counted as ``survived``, never as a crash.
+    """
     rng = random.Random(f"crash:{seed}")
     counts: Counter[str] = Counter()
     events: list[Any] = []
@@ -718,11 +752,14 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     size: Row = {"slots": 1, "episodes": rng.randint(2, 4), "cap": _cap(rng)}
     books = Books()
     deaths = rng.randint(1, 2)
+    recovered = 0  # Results reported by a process that was then killed.
     for number in range(deaths):
-        kill = Plan(rng.randint(1, 420), rng.choice(("before", "after")))
+        episode = rng.randint(0, size["episodes"])
+        kill = Plan(rng.randint(1, 45), rng.choice(("before", "after")))
+        reported = len(finished)
         books = books if ONE_BUDGET_PER_RUN else Books()
         pipe, child = FORK.Pipe()
-        args = (child, seed, f"g{number}", root, size | {"books": books}, kill)
+        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill)
         process = FORK.Process(target=_doomed, args=args, daemon=True)
         process.start()
         child.close()
@@ -743,30 +780,37 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
                     case "violation":
                         raise Violation(*message[1])
                     case other:
-                        counts[other] += 1
+                        counts["survived"] += other == "survived"
                         events.append([number, other])
         except EOFError:
-            process.join(WAIT_S)
-        killed = events[-1:] == [[number, "killed"]]
-        assert process.exitcode == (-9 if killed else 0), (process.exitcode, events[-3:])
-        check_evidence_if_any(root, finished, number + 2)
+            process.join(WAIT_S)  # It closed the pipe, so it is about to end by itself.
+        finally:
+            stop(process)
+            pipe.close()
+        announced = events[-1:] == [[number, "killed"]]
+        want = -signal.SIGKILL if announced else 0
+        assert process.exitcode == want, (process.exitcode, events[-3:])
+        counts["killed"] += announced
+        check_evidence_if_any(root, finished, counts["killed"])
+        if announced:
+            recovered += sum(f.attempt is not None for f in finished[reported:])
     books = books if ONE_BUDGET_PER_RUN else Books()
     last = Fleet("last", root, random.Random(f"last:{seed}"), books=books, **size)
     last.run()
     last.settle()
     states = query(root / "board.sqlite3", "SELECT * FROM slot_leases WHERE state = 'active'")
     require(not states, "lease", f"{len(states)} leases survived their process")
-    decisions = check_evidence(root, finished + last.finished, deaths + 1)
+    decisions = check_evidence(root, finished + last.finished, counts["killed"])
     counts += last.counts
-    counts["recovered_results"] += sum(f.attempt is not None for f in finished)
+    counts["recovered_results"] += recovered
     return [events, last.events, decisions], counts
 
 
-def check_evidence_if_any(root: Path, finished: list[Finished], generations: int) -> None:
+def check_evidence_if_any(root: Path, finished: list[Finished], kills: int) -> None:
     """Right after a death, before a successor can repair or hide anything."""
     ledger = root / "ledger" / "ledger.sqlite3"
     if ledger.exists() and query(ledger, "SELECT 1 FROM sqlite_master WHERE name = 'batches'"):
-        check_evidence(root, finished, generations)
+        check_evidence(root, finished, kills)
     else:
         require(not finished, "crash", "the ledger is gone")
 
@@ -788,7 +832,6 @@ class BatonLock:
 
 def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     """Threads share the runner's budget and are switched between any two lines of the meter."""
-    rng = random.Random(f"meter:{seed}")
     baton = Baton(random.Random(f"baton:{seed}"))
     names = [f"m-{i}" for i in range(3)]
     cap = 1.0
@@ -864,26 +907,17 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         thread.join(WAIT_S)
     if errors:
         raise errors[0]
+    assert not any(thread.is_alive() for thread in threads), "a thread never ended"
     spent, reserved = meter.spent_usd, meter.reserved_usd
     require(spent == books.billed and reserved == 0, "budget", f"{spent} is not {books.billed}")
-    trace.append([rng.random(), spent])
+    trace.append(["spent", spent])
     return trace, counts
 
 
-def _reaped(campaign: Campaign) -> Campaign:
-    def run(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
-        try:
-            return campaign(seed, root)
-        finally:
-            kill_children()
-
-    return run
-
-
 CAMPAIGNS: dict[str, Campaign] = {
-    "fleet": _reaped(fleet_campaign),
-    "crash": _reaped(crash_campaign),
-    "meter": _reaped(meter_campaign),
+    "fleet": fleet_campaign,
+    "crash": crash_campaign,
+    "meter": meter_campaign,
 }
 
 if __name__ == "__main__":

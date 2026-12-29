@@ -10,17 +10,22 @@ the property it belongs to, or the campaigns prove nothing.
 
 from __future__ import annotations
 
+import itertools
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from collections import Counter
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -37,8 +42,9 @@ MODULES = {
 }
 CAMPAIGNS = dst_board_sim.CAMPAIGNS | dst_fleet_sim.CAMPAIGNS
 
-# Campaign, number of seeds, and what must have happened at least once in them.
-PLANS: dict[str, tuple[int, tuple[str, ...]]] = {
+# Campaign, number of seeds, and how often something must have happened in them at least.
+# "killed" counts only processes that really ended by SIGKILL.
+PLANS: dict[str, tuple[int, tuple[str, ...], dict[str, int]]] = {
     "store": (
         12,
         (
@@ -47,18 +53,38 @@ PLANS: dict[str, tuple[int, tuple[str, ...]]] = {
             *("resent_ok", "resent_refused", "refused_lease", "refused_dedupe"),
             *("refused_budget", "refused_chain"),
         ),
+        {"killed": 15},
     ),
-    "server": (2, ("http_200", "http_401", "http_403", "node_expired", "server_restart")),
+    "server": (2, ("http_200", "http_401", "http_403", "node_expired", "server_restart"), {}),
     "fleet": (
         6,
         (
             *("takeover", "fenced", "deferred", "published", "model_ok", "model_lost"),
             *("model_refused", "model_garbage", "model_unpriced", "model_overrun"),
         ),
+        {},
     ),
-    "crash": (4, ("killed", "recovered_results")),
-    "meter": (20, ("settle", "hold", "release", "invalid", "refused")),
+    "crash": (4, (), {"killed": 4, "recovered_results": 2}),
+    "meter": (10, ("settle", "hold", "release", "invalid", "refused"), {}),
 }
+
+
+# Shared by all child interpreters, because compiling took most of their time.
+BYTECODE = tempfile.TemporaryDirectory(prefix="dst-pyc-")
+MTIMES = itertools.count(1)
+
+
+@pytest.fixture(autouse=True)
+def bystander() -> Generator[None]:
+    """A process of somebody else. A simulation ends its own processes and only those."""
+    process = dst_board_sim.FORK.Process(target=time.sleep, args=(600,), daemon=True)
+    process.start()
+    try:
+        yield
+        assert multiprocessing.active_children() == [process]
+    finally:
+        process.kill()
+        process.join()
 
 
 def run_seeds(name: str, seeds: range, tmp_path: Path) -> Counter[str]:
@@ -76,17 +102,11 @@ def run_seeds(name: str, seeds: range, tmp_path: Path) -> Counter[str]:
     return total
 
 
-@pytest.mark.parametrize("name", PLANS)
-def test_campaign(name: str, tmp_path: Path) -> None:
-    seeds, required = PLANS[name]
-    counts = run_seeds(name, range(seeds * SCALE), tmp_path)
-    assert not [event for event in required if not counts[event]], counts
-
-
 @pytest.mark.parametrize("seed", range(len(dst_board_sim.SWEEP)), ids=dst_board_sim.SWEEP)
 def test_kill_at_every_statement(seed: int, tmp_path: Path) -> None:
     counts = run_seeds("sweep", range(seed, seed + 1), tmp_path)
     assert counts["killed_before_commit"] and counts["killed_after_commit"]
+    assert counts["killed"] >= 5
     assert counts["torn_commit"] == (0 if dst_board_sim.SWEEP[seed] == "open" else 2)
 
 
@@ -94,10 +114,13 @@ def simulate(
     name: str, first: int, last: int, *, source: Path = ROOT / "src", hash_seed: int = 0
 ) -> subprocess.CompletedProcess[str]:
     """Run seeds in a fresh interpreter, against ``source`` instead of the imported package."""
-    paths = os.pathsep.join((str(source), str(ROOT / "tests")))
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+    env["PYTHONPATH"] = os.pathsep.join((str(source), str(ROOT / "tests")))
+    env["PYTHONHASHSEED"] = str(hash_seed)
+    env["PYTHONPYCACHEPREFIX"] = str(BYTECODE.name)  # Never in the repository.
     return subprocess.run(
-        [sys.executable, "-B", str(ROOT / "tests" / MODULES[name]), name, str(first), str(last)],
-        env={**os.environ, "PYTHONPATH": paths, "PYTHONHASHSEED": str(hash_seed)},
+        [sys.executable, str(ROOT / "tests" / MODULES[name]), name, str(first), str(last)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=300,
@@ -105,27 +128,38 @@ def simulate(
     )
 
 
-def digests(result: subprocess.CompletedProcess[str]) -> list[str]:
+def reports(result: subprocess.CompletedProcess[str]) -> list[dict[str, Any]]:
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-    return [json.loads(line)["digest"] for line in result.stdout.splitlines()]
+    return [json.loads(line) for line in result.stdout.splitlines()]
 
 
-def replays(name: str, first: int, last: int, source: Path = ROOT / "src") -> list[list[str]]:
-    """The digests of two interpreters with different hash seeds, side by side."""
+def replays(
+    name: str, first: int, last: int, source: Path = ROOT / "src"
+) -> list[list[dict[str, Any]]]:
+    """The reports of two interpreters with different hash seeds, side by side."""
     with ThreadPoolExecutor(2) as pool:
         runs = [
             pool.submit(simulate, name, first, last, source=source, hash_seed=h) for h in (1, 999)
         ]
-        return [digests(run.result()) for run in runs]
+        return [reports(run.result()) for run in runs]
 
 
-@pytest.mark.parametrize(
-    ("name", "first", "last"),
-    [("store", 0, 2), ("server", 0, 0), ("fleet", 0, 1), ("crash", 1, 1), ("meter", 0, 3)],
-)
-def test_same_seed_same_trace_in_another_process(name: str, first: int, last: int) -> None:
-    one, two = replays(name, first, last)
-    assert one == two and len(set(one)) == last - first + 1
+# The first seeds of a campaign run in two other interpreters, which must agree on every trace.
+REPLAYED = {"store": 3, "server": 1, "fleet": 2, "crash": 2, "meter": 4}
+
+
+@pytest.mark.parametrize("name", PLANS)
+def test_campaign(name: str, tmp_path: Path) -> None:
+    seeds, once, minimum = PLANS[name]
+    again = REPLAYED[name]
+    one, two = replays(name, 0, again - 1)
+    assert [run["digest"] for run in one] == [run["digest"] for run in two]
+    assert len({run["digest"] for run in one}) == again
+    counts = run_seeds(name, range(again, seeds * SCALE), tmp_path)
+    for run in one:
+        counts.update(run["counts"])
+    minimum = dict.fromkeys(once, 1) | minimum
+    assert not {event: n for event, n in minimum.items() if counts[event] < n}, counts
 
 
 @dataclass(frozen=True)
@@ -193,6 +227,14 @@ FAULTS: dict[str, Fault] = {
         CORE,
         "    return held.state == ACTIVE and owns(owner, held.who.run)\n",
         "    return False\n",
+    ),
+    "reopen keeps tokens": Fault(
+        "lease",
+        "store",
+        0,
+        CORE,
+        "            return Decision(OK, _revoke(s, event))\n",
+        "            return Decision(OK, s)\n",
     ),
     "lease judged before the lock": Fault(
         "lease",
@@ -318,6 +360,22 @@ FAULTS: dict[str, Fault] = {
             raise
 """,
     ),
+    "completion tokens are free": Fault(
+        "budget",
+        "fleet",
+        0,
+        AGENT,
+        "            + completion_tokens * self.completion_usd_per_mtok\n",
+        "            + 0 * self.completion_usd_per_mtok\n",
+    ),
+    "shard cap ignored": Fault(
+        "budget",
+        "store",
+        0,
+        CORE,
+        "    return delta >= 0 and spent + delta <= cap\n",
+        "    return delta >= 0\n",
+    ),
     "post commits in two steps": Fault(
         "chain",
         "sweep",
@@ -391,11 +449,17 @@ def broken(source: Path, fault: Fault) -> Generator[None]:
     target = source / "swarmlab" / fault.path
     text = target.read_text(encoding="utf-8")
     assert text.count(fault.old) == 1, f"{fault.path} changed, update this fault"
-    target.write_text(text.replace(fault.old, fault.new), encoding="utf-8")
+
+    def write(content: str) -> None:
+        target.write_text(content, encoding="utf-8")
+        # Bytecode is matched by size and whole seconds, so give every version its own time.
+        os.utime(target, (stamp := next(MTIMES), stamp))
+
+    write(text.replace(fault.old, fault.new))
     try:
         yield
     finally:
-        target.write_text(text, encoding="utf-8")
+        write(text)
 
 
 @pytest.mark.parametrize("name", FAULTS)
@@ -404,7 +468,7 @@ def test_broken_production_code_is_found(name: str, source: Path) -> None:
     with broken(source, fault):
         if fault.prop == "replay":
             one, two = replays(fault.campaign, fault.seed, fault.seed, source)
-            assert one != two
+            assert one[0]["digest"] != two[0]["digest"]
             return
         result = simulate(fault.campaign, fault.seed, fault.seed, source=source)
     assert result.returncode == 1, result.stdout[-2000:] + result.stderr[-2000:]

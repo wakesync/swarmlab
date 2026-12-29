@@ -11,9 +11,11 @@ reads the rows with plain SQL, and the hash chain and the Ed25519 signatures are
 Not covered: power loss (the stores use WAL with ``synchronous=NORMAL``), a clock that runs
 backwards, and the unscoped coordinator store.
 
-Known gap, never sent here: production does not fence a replaced owner as such, only its old
-leases and tokens. While it lives it can still lease a free slot, place or charge a shard and
-write a milestone. The late owner here only reuses old tokens or loses a race for a slot.
+Known gap, P2-BUG-03: only one live runner per run ID is allowed, so a replaced owner must be
+refused on every new lease and every board write. Production fences only its old leases and
+tokens. Until that is fixed, the late owner here never asks for a free slot or a milestone, and
+its writes with a token of the current owner count as good. ``ONE_RUNNER_PER_RUN`` turns on the
+decided rule in both simulations.
 
     python -B tests/dst_board_sim.py store|sweep|server FIRST_SEED [LAST_SEED]
 """
@@ -64,6 +66,9 @@ RUNS = ("run-a", "run-b")
 NODE, COHORT, SLOTS = "n", "c", 3
 GENESIS = "0" * 64
 SPECTATOR = "spectator-token"
+ONE_RUNNER_PER_RUN = False
+# What a replaced owner may not do. Placing and charging a shard were not decided.
+OWNER_ONLY = ("acquire", "finding", "note", "milestone")
 
 type Op = dict[str, Any]
 type Row = dict[str, Any]
@@ -275,6 +280,7 @@ class Model:
         self.tokens: dict[str, Token] = {}
         self.posts: list[Post] = []
         self.shards: dict[str, Shard] = {}
+        self.current: dict[str, str] = {}
 
     def live(self, run: str) -> list[Lease]:
         return [x for x in self.leases.values() if x.run == run and x.live(self.now)]
@@ -290,12 +296,15 @@ class Model:
             for p in self.posts
         )
 
-    def judge(self, run: str, op: Op) -> Verdict:
+    def judge(self, run: str, op: Op, owner: str) -> Verdict:
         shard = self.shards.get(run)
+        if ONE_RUNNER_PER_RUN and op["do"] in OWNER_ONLY and self.current[run] != owner:
+            return Verdict("lease")
         match op["do"]:
             case "open":
 
                 def fence() -> None:
+                    self.current[run] = owner
                     for lease in self.live(run):
                         lease.over = True
 
@@ -327,8 +336,14 @@ class Model:
                 bound = any(t.lease.agent == op["agent"] for t in self.valid(run))
                 if lease is None or not lease.live(self.now) or bound:
                     return Verdict("lease")
-                token = Token(op["token"], lease)
-                return Verdict(effects=[lambda: self.tokens.update({token.raw: token})])
+
+                def bind() -> None:
+                    # The dead tokens of this agent are cleared away.
+                    for old in self.tokens.values():
+                        old.over |= (old.lease.run, old.lease.agent) == (run, lease.agent)
+                    self.tokens[op["token"]] = Token(op["token"], lease)
+
+                return Verdict(effects=[bind])
             case "release":
                 lease = self.leases[op["lease"]]
                 return Verdict(effects=[lambda: setattr(lease, "over", True)])
@@ -533,6 +548,9 @@ def _owner_main(pipe: Any, path: Path, run: str, interval: int, window: int) -> 
                 result = stores.perform(op)
         except (ValueError, KeyError) as exc:
             pipe.send(("refused", Hooks.plan.commits, type(exc).__name__))
+        except sqlite3.IntegrityError as exc:
+            # A constraint had to stop what the code should have refused.
+            pipe.send(("constraint", Hooks.plan.commits, str(exc)))
         else:
             pipe.send(("ok", Hooks.plan.commits, result))
 
@@ -563,7 +581,16 @@ class Owner:
         if self.process.is_alive():
             self.pipe.send(({"do": "exit"}, 0.0, Plan()))
             self.process.join(WAIT_S)
+        assert self.process.exitcode in (0, -signal.SIGKILL), self.process.exitcode
         self.pipe.close()
+
+
+def stop(process: Any) -> None:
+    """End one process that a simulation started, and no other."""
+    if process.is_alive():
+        process.kill()
+    process.join(WAIT_S)
+    assert process.exitcode is not None, "a process cannot be stopped"
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +624,7 @@ class StoreSim:
         self.model = Model(self.interval, self.window)
         self.owner: dict[str, Owner | None] = dict.fromkeys(RUNS)
         self.late: dict[str, Owner | None] = dict.fromkeys(RUNS)
+        self.started: list[Owner] = []
         self.names = 0
         self.trace: list[Any] = []
         self.counts: Counter[str] = Counter()
@@ -629,7 +657,7 @@ class StoreSim:
             owner.pipe.send(float(self.model.now))
             reply = owner.reply()
             self.counts["paused"] += 1
-        verdict = self.model.judge(run, op)
+        verdict = self.model.judge(run, op, owner.name)
         status, commits, value = reply
         effects = verdict.effects
         if status == "killed":
@@ -637,6 +665,7 @@ class StoreSim:
             if commits and len(verdict.effects) == 1 and self._tear(size, tear):
                 effects = []
                 status = "torn"
+            self.counts["killed"] += 1  # Owner.reply has checked the exit signal.
             self.counts[f"killed_{'after' if commits else 'before'}_commit"] += 1
             for owners in (self.owner, self.late):
                 owners[run] = None if owners[run] is owner else owners[run]
@@ -703,17 +732,16 @@ class StoreSim:
         }
         expected = {x.name for x in self.model.leases.values() if x.live(now)}
         require(live == expected, blame or "lease", f"live {live ^ expected} differ")
-        valid = {
-            r["token_sha256"]
-            for r in query(self.path, "SELECT * FROM slots WHERE revoked = 0")
-            if r["lease_id"] in live
+        # Also those whose lease is over: revoking them is a fence of its own.
+        kept = {
+            r["token_sha256"] for r in query(self.path, "SELECT * FROM slots WHERE revoked = 0")
         }
         tokens = {
             hashlib.sha256(t.raw.encode()).hexdigest()
             for t in self.model.tokens.values()
-            if t.valid(now)
+            if not t.over
         }
-        require(valid == tokens, blame or "lease", "valid slot tokens differ")
+        require(kept == tokens, blame or "lease", "unrevoked slot tokens differ")
         spent = {
             r["run_id"]: (r["spent_micros"], r["budget_cap_micros"])
             for r in query(self.path, "SELECT * FROM shards")
@@ -735,6 +763,7 @@ class StoreSim:
             self.counts["takeover"] += 1
         fresh = Owner(self.path, run, self.name(run), self.interval, self.window)
         self.owner[run] = fresh
+        self.started.append(fresh)
         return self.deliver(run, fresh, {"do": "open"}, plan)
 
     def seat(self, run: str, agent: str, slot: int, ttl: int = 20) -> str:
@@ -795,7 +824,8 @@ class StoreSim:
         op = self.request(run, kind)
         if op is None:
             return
-        misrouted = late is not None and kind in ("finding", "note", "read") and rng.random() < 0.4
+        shared = ("read", *OWNER_ONLY) if ONE_RUNNER_PER_RUN else ("finding", "note", "read")
+        misrouted = late is not None and kind in shared and rng.random() < 0.4
         target = late if misrouted and late is not None else owner
         self.counts["late_owner"] += misrouted
         plan = Plan()
@@ -889,6 +919,10 @@ class StoreSim:
         for owner in self._owners():
             if owner is not None:
                 owner.close()
+
+    def stop(self) -> None:
+        for owner in self.started:
+            stop(owner.process)
 
     def run(self, steps: int) -> None:
         for _ in range(steps):
@@ -984,14 +1018,8 @@ def store_campaign(seed: int, root: Path, steps: int = 70) -> tuple[list[Any], C
         exc.add_note(f"step={len(sim.trace)} trace_digest={trace_digest(sim.trace)}")
         raise
     finally:
-        kill_children()
+        sim.stop()
     return sim.trace, sim.counts
-
-
-def kill_children() -> None:
-    for child in mp.active_children():
-        child.kill()
-        child.join(WAIT_S)
 
 
 # ---------------------------------------------------------------------------
@@ -1059,7 +1087,7 @@ def sweep_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
             exc.add_note(f"request={kind} statement={at} edge={edge} cut={cut}")
             raise
         finally:
-            kill_children()
+            sim.stop()
         if edge == "after":
             assert status == ("killed" if cut is None else "torn"), status
             cuts.pop(0)
