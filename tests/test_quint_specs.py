@@ -17,6 +17,7 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+SRPS_RSI = "srps_harness_rsi_lifecycle"
 LIFECYCLES = (
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -28,6 +29,7 @@ LIFECYCLES = (
     "worker_witness_pool",
     HIBERNATION,
     GROUNDING,
+    SRPS_RSI,
 )
 
 
@@ -143,6 +145,21 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {GROUNDING} inv_receipt_bound step=buggyReceiptStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_training_authorized step=buggyAuditStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_training_has_signal step=buggySignalStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ticket_mode_valid step=buggyTicketModeStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_failed_research_no_publish step=buggyFailedPublishStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_publisher_witness_disjoint step=buggyKeyOverlapStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_publication_recomputation_bound step=buggyRecompStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_heldout_unleaked step=buggyHeldoutLeakStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_claims_supported step=buggyBadClaimStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_incomplete_never_valid step=buggyIncompleteValidStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_proposer_blinded step=buggyUnblindProposerStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_promotion_fail_closed step=buggyGateBypassStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ledger_monotonic_chain step=buggyLedgerReuseStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ledger_monotonic_chain step=buggyLedgerTruncateStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_rollback_target_verified step=buggyUnverifiedRollbackStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_rollback_guard_anchored step=buggyUnanchoredRollbackStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_earlier_regression_sticky step=buggyStickyHoldStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_retired_artifacts_excluded step=buggyRetiredBaselineStep seed=35 exit=1",
     }
 
 

@@ -68,6 +68,11 @@ from statistics import fmean
 from typing import Final, Literal, cast
 from urllib.parse import urlparse
 
+from swarmlab.core.srps_harness_rsi import (
+    check_recomputed_summary,
+    decide_promotion_gate,
+    validate_router_promotion_admission,
+)
 from swarmlab.rsi.bakeoff import paired_test
 
 __all__ = [
@@ -207,7 +212,7 @@ def load_strict_json_file(
     obj = _as_dict(parsed)
     if obj is None:
         raise ValueError(f"expected JSON object at root of {file_path}")
-    return obj, digest, raw_bytes
+    return _FileReport(obj, raw_bytes), digest, raw_bytes
 
 
 def _atomic_write_bytes(
@@ -266,6 +271,26 @@ def _atomic_write_bytes(
     finally:
         os.close(dir_fd)
     return hashlib.sha256(data).hexdigest()
+
+
+class _FileReport(dict[str, object]):
+    """Retain the original serialization for checking a file SHA after parsing."""
+
+    def __init__(self, obj: dict[str, object], raw: bytes) -> None:
+        super().__init__(obj)
+        self.raw = raw
+
+
+def _matches_pin(report: Mapping[str, object], pin: str) -> bool:
+    content = _report_digest(report)
+    if not isinstance(report, _FileReport):
+        return pin == content
+    original = _as_dict(_loads_strict_json(report.raw.decode()))
+    return (
+        original is not None
+        and content == _report_digest(original)
+        and pin == hashlib.sha256(report.raw).hexdigest()
+    )
 
 
 def _report_digest(report: Mapping[str, object]) -> str:
@@ -552,27 +577,32 @@ def _verify_comparison_matches_recomputed(
     by_pack_deltas: Mapping[str, Sequence[float]],
     mean_delta: float,
     nonzero_pairs: int,
+    p_value: float,
     source: ReportSource,
     report_index: int,
 ) -> str | None:
     """Verify embedded summary fields in ``comparisons[candidate_arm]`` match recomputed values."""
+    reported_mean: float | None = None
     if "mean_delta" in comparison:
         raw_m = comparison["mean_delta"]
         if not _is_finite_number(raw_m):
             return f"{source}[{report_index}]: comparison summary has non-finite mean_delta"
-        rep_m = float(cast(int | float, raw_m))
-        if abs(rep_m - mean_delta) > 1e-6 * max(1.0, abs(mean_delta)):
-            return (
-                f"{source}[{report_index}]: comparison mean_delta ({rep_m}) "
-                f"inconsistent with recomputed mean_delta ({mean_delta})"
-            )
+        reported_mean = float(cast(int | float, raw_m))
+    reported_nonzero: int | None = None
     if "nonzero" in comparison:
         raw_nz = comparison["nonzero"]
-        if type(raw_nz) is not int or raw_nz != nonzero_pairs:
+        if type(raw_nz) is not int:
             return (
                 f"{source}[{report_index}]: comparison nonzero ({raw_nz!r}) "
                 f"inconsistent with recomputed nonzero ({nonzero_pairs})"
             )
+        reported_nonzero = raw_nz
+    reported_p: float | None = None
+    if "p_value" in comparison:
+        raw_p = comparison["p_value"]
+        if not _is_finite_number(raw_p):
+            return f"{source}[{report_index}]: comparison summary has non-finite p_value"
+        reported_p = float(cast(int | float, raw_p))
     if "pack_deltas" in comparison:
         raw_pd = _as_dict(comparison["pack_deltas"])
         if raw_pd is None:
@@ -590,8 +620,18 @@ def _verify_comparison_matches_recomputed(
                     return (
                         f"{source}[{report_index}]: non-finite comparison pack_deltas on {pack!r}"
                     )
-                if abs(float(cast(int | float, got)) - exp) > 1e-6 * max(1.0, abs(exp)):
+                if got != exp:
                     return f"{source}[{report_index}]: comparison pack_deltas mismatch on {pack!r}"
+    summary_err = check_recomputed_summary(
+        reported_mean_delta=reported_mean,
+        recomputed_mean_delta=mean_delta,
+        reported_nonzero=reported_nonzero,
+        recomputed_nonzero=nonzero_pairs,
+        reported_p_value=reported_p,
+        recomputed_p_value=p_value,
+    )
+    if summary_err is not None:
+        return f"{source}[{report_index}]: {summary_err}"
     return None
 
 
@@ -898,6 +938,7 @@ def _analyze_report_from_pools(
             by_pack_deltas=by_pack_deltas,
             mean_delta=mean_delta,
             nonzero_pairs=nonzero_pairs,
+            p_value=p_value,
             source=source,
             report_index=report_index,
         )
@@ -1156,7 +1197,7 @@ def _analyze_report_from_comparison(
         for pd_val, expected_val in zip(
             pair_deltas_by_pack[pack], by_pack_deltas[pack], strict=True
         ):
-            if abs(pd_val - expected_val) > 1e-6 * max(1.0, abs(expected_val)):
+            if pd_val != expected_val:
                 return _ReportAnalysis(
                     f"{source}[{report_index}]: comparison pair delta inconsistent with pack_deltas on {pack!r}",
                     None,
@@ -1264,36 +1305,17 @@ def _analyze_report_from_comparison(
     p_value = float(cast(float, overall["p_value"]))
     significant = bool(overall["significant"])
 
-    if abs(reported_mean_delta - mean_delta) > 1e-6 * max(1.0, abs(mean_delta)):
+    summary_err = check_recomputed_summary(
+        reported_mean_delta=reported_mean_delta,
+        recomputed_mean_delta=mean_delta,
+        reported_nonzero=raw_nonzero,
+        recomputed_nonzero=nonzero_pairs,
+        reported_p_value=reported_p_value,
+        recomputed_p_value=p_value,
+    )
+    if summary_err is not None:
         return _ReportAnalysis(
-            f"{source}[{report_index}]: comparison mean_delta ({reported_mean_delta}) "
-            f"inconsistent with recomputed mean_delta ({mean_delta})",
-            None,
-            mean_delta,
-            p_value,
-            nonzero_pairs,
-            len(overall_deltas),
-            False,
-            candidate_error_rate,
-            tuple(pack_summaries),
-        )
-    if raw_nonzero != nonzero_pairs:
-        return _ReportAnalysis(
-            f"{source}[{report_index}]: comparison nonzero ({raw_nonzero}) "
-            f"inconsistent with recomputed nonzero ({nonzero_pairs})",
-            None,
-            mean_delta,
-            p_value,
-            nonzero_pairs,
-            len(overall_deltas),
-            False,
-            candidate_error_rate,
-            tuple(pack_summaries),
-        )
-    if abs(reported_p_value - p_value) > 1e-6:
-        return _ReportAnalysis(
-            f"{source}[{report_index}]: comparison p_value ({reported_p_value}) "
-            f"inconsistent with recomputed p_value ({p_value})",
+            f"{source}[{report_index}]: {summary_err}",
             None,
             mean_delta,
             p_value,
@@ -1509,6 +1531,12 @@ def evaluate_promotion(
     )
 
     reject_reasons: list[str] = []
+    if primary_digest is not None and not _matches_pin(primary_report, primary_digest):
+        reject_reasons.append("primary report digest mismatch")
+    if holdout_digests is not None:
+        for i, (held, pin) in enumerate(zip(holdout_reports, resolved_holdout_shas, strict=True)):
+            if not _matches_pin(held, pin):
+                reject_reasons.append(f"holdout[{i}] report digest mismatch")
     insufficient_reasons: list[str] = []
     all_summaries: list[PackSummary] = list(primary.pack_summaries)
 
@@ -1589,14 +1617,18 @@ def evaluate_promotion(
                     f"(mean_delta={ps.mean_delta!r} < -{policy.max_holdout_regression_ratio:.6f})"
                 )
 
-    if reject_reasons:
-        verdict: PromotionVerdict = "REJECT"
+    verdict = cast(
+        PromotionVerdict,
+        decide_promotion_gate(
+            reject_count=len(reject_reasons),
+            insufficient_count=len(insufficient_reasons),
+        ),
+    )
+    if verdict == "REJECT":
         reasons = tuple(reject_reasons + insufficient_reasons)
-    elif insufficient_reasons:
-        verdict = "INSUFFICIENT_DATA"
+    elif verdict == "INSUFFICIENT_DATA":
         reasons = tuple(insufficient_reasons)
     else:
-        verdict = "PROMOTE"
         reasons = (
             f"candidate {policy.candidate_arm!r} beat {policy.baseline_arm!r} "
             f"(mean_delta={primary.mean_delta:.6f}, p_value={primary.p_value:.6f}, "
@@ -1622,6 +1654,7 @@ def evaluate_promotion(
 
 def _validate_arm_backend_binding(
     *,
+    verdict: str,
     candidate_arm: str,
     candidate_backend_id: str,
     arm_to_backend: Mapping[str, str] | None,
@@ -1637,30 +1670,14 @@ def _validate_arm_backend_binding(
                 raise ValueError("arm_to_backend keys must be non-empty strings")
             if not isinstance(backend_val, str) or not backend_val.strip():
                 raise ValueError("arm_to_backend values must be non-empty strings")
-        if candidate_arm not in arm_to_backend:
-            raise ValueError(
-                f"evaluated candidate arm {candidate_arm!r} is not bound in arm_to_backend"
-            )
-        bound = arm_to_backend[candidate_arm]
-        bound_canonical = bound if bound.startswith("oss:") else f"oss:{bound}"
-        cand_canonical = (
-            candidate_backend_id
-            if candidate_backend_id.startswith("oss:")
-            else f"oss:{candidate_backend_id}"
-        )
-        if bound_canonical != cand_canonical:
-            raise ValueError(
-                f"arm-to-backend mismatch: arm {candidate_arm!r} is bound to {bound!r}, "
-                f"not {candidate_backend_id!r}"
-            )
-        return
-
-    direct_matches = {candidate_arm, f"oss:{candidate_arm}"}
-    if candidate_backend_id not in direct_matches:
-        raise ValueError(
-            f"candidate_backend_id {candidate_backend_id!r} is not bound to evaluated "
-            f"candidate arm {candidate_arm!r}; supply arm_to_backend mapping or match arm name"
-        )
+    err = validate_router_promotion_admission(
+        verdict=verdict,
+        candidate_arm=candidate_arm,
+        candidate_backend_id=candidate_backend_id,
+        arm_to_backend=arm_to_backend,
+    )
+    if err is not None:
+        raise ValueError(err)
 
 
 def _resolve_and_validate_backend(
@@ -1816,6 +1833,7 @@ def apply_router_promotion(
         raise ValueError("candidate_backend_id must be a non-empty string")
 
     _validate_arm_backend_binding(
+        verdict=decision.verdict,
         candidate_arm=decision.candidate_arm,
         candidate_backend_id=candidate_backend_id,
         arm_to_backend=arm_to_backend,

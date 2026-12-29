@@ -41,6 +41,15 @@ from swarmlab.contracts.harness_policy import (
     snapshot_files,
     write_file_atomic,
 )
+from swarmlab.core.srps_harness_rsi import (
+    admit_harness_promotion,
+    admit_proposer_splits,
+    decide_holdout_gate,
+    decide_train_gate,
+    merge_rights_classes,
+    validate_distinct_policies,
+    visible_result,
+)
 
 __all__ = [
     "CPU_PACK",
@@ -171,10 +180,7 @@ class HoldoutGateResult(_Strict):
 
 def merge_rights(sources: Iterable[RightsClass]) -> RightsClass:
     """The most restrictive class. No source at all counts as unverified."""
-    found = set(sources)
-    if "closed_frontier_quarantined" in found:
-        return "closed_frontier_quarantined"
-    return "open_weight_oss" if found == {"open_weight_oss"} else "unverified_quarantined"
+    return cast(RightsClass, merge_rights_classes(sources))
 
 
 class RSIGenerationRecord(_Strict):
@@ -204,6 +210,8 @@ class RSIGenerationRecord(_Strict):
     def _bound(self) -> Self:
         if self.candidate_policy.policy_id != self.candidate_policy_id:
             raise ValueError("candidate_policy does not match candidate_policy_id")
+        if not validate_distinct_policies(self.incumbent_policy_id, self.candidate_policy_id):
+            raise ValueError("candidate_policy_id must differ from incumbent_policy_id")
         rights = self.policy_rights_class
         if merge_rights([rights, self.proposer_rights_class]) != rights:
             raise ValueError("policy rights must not be wider than the proposer's rights")
@@ -373,6 +381,10 @@ def evaluate_train_gate(
 ) -> PairedGateResult:
     """Paired train comparison. Malformed or unmatched evidence raises ``ValueError``."""
     tasks = _task_means(_pairs(incumbent_obs, candidate_obs, "train"))
+    incumbent_policy_id = incumbent_obs[0].policy_id if incumbent_obs else ""
+    candidate_policy_id = candidate_obs[0].policy_id if candidate_obs else ""
+    if incumbent_obs and not validate_distinct_policies(incumbent_policy_id, candidate_policy_id):
+        raise ValueError("incumbent and candidate must use distinct policy_id")
     deltas = [task.delta for task in tasks]
     mean_delta = fmean(deltas) if deltas else 0.0
     nonzero = sum(d != 0.0 for d in deltas)
@@ -382,35 +394,28 @@ def evaluate_train_gate(
     packs = _pack_summaries(tasks)
     incumbent_errors, candidate_errors = _error_rate(incumbent_obs), _error_rate(candidate_obs)
 
-    reasons: list[str] = []
-    verdict: TrainVerdict
-    if len(tasks) < config.min_pairs:
-        reasons.append(f"{len(tasks)} pairs < {config.min_pairs}")
-    if nonzero < config.min_nonzero_pairs:
-        reasons.append(f"{nonzero} nonzero pairs < {config.min_nonzero_pairs}")
-    if reasons:
-        verdict = "INSUFFICIENT_DATA"
-    else:
-        if candidate_errors > config.max_candidate_error_rate:
-            reasons.append(f"candidate error rate {candidate_errors:.3f}")
-        if mean_delta < config.min_mean_delta:
-            reasons.append(f"mean delta {mean_delta:.4f} < {config.min_mean_delta}")
-        if p_value > config.alpha:
-            reasons.append(f"p-value {p_value:.4f} > {config.alpha:.4f}")
-        reasons.extend(
-            f"pack {p.pack} regressed by {-p.mean_delta:.4f}"
-            for p in packs
-            if p.mean_delta < -config.max_pack_regression - _EPS
-        )
-        verdict = "REJECT" if reasons else "PROMOTE"
-        if verdict == "PROMOTE" and incumbent_errors > config.max_candidate_error_rate:
-            verdict = "INSUFFICIENT_DATA"
-            reasons.append(f"incumbent error rate {incumbent_errors:.3f}")
+    raw_verdict, reasons = decide_train_gate(
+        n_pairs=len(tasks),
+        nonzero_pairs=nonzero,
+        min_pairs=config.min_pairs,
+        min_nonzero_pairs=config.min_nonzero_pairs,
+        mean_delta=mean_delta,
+        min_mean_delta=config.min_mean_delta,
+        p_value=p_value,
+        alpha=config.alpha,
+        candidate_error_rate=candidate_errors,
+        incumbent_error_rate=incumbent_errors,
+        max_error_rate=config.max_candidate_error_rate,
+        pack_deltas=[(p.pack, p.mean_delta) for p in packs],
+        max_pack_regression=config.max_pack_regression,
+        eps=_EPS,
+    )
+    verdict = cast(TrainVerdict, raw_verdict)
     return PairedGateResult(
         verdict=verdict,
-        reasons=tuple(reasons),
-        incumbent_policy_id=incumbent_obs[0].policy_id if incumbent_obs else "",
-        candidate_policy_id=candidate_obs[0].policy_id if candidate_obs else "",
+        reasons=reasons,
+        incumbent_policy_id=incumbent_policy_id,
+        candidate_policy_id=candidate_policy_id,
         n_pairs=len(tasks),
         nonzero_pairs=nonzero,
         mean_delta=mean_delta,
@@ -435,17 +440,27 @@ def evaluate_holdout_gate(
     if not incumbent_obs or not candidate_obs:
         raise ValueError("holdout observations must be non-empty")
     tasks = _task_means(_pairs(incumbent_obs, candidate_obs, "held_out"))
+    incumbent_policy_id = incumbent_obs[0].policy_id
+    candidate_policy_id = candidate_obs[0].policy_id
+    if not validate_distinct_policies(incumbent_policy_id, candidate_policy_id):
+        raise ValueError("incumbent and candidate must use distinct policy_id")
     packs = _pack_summaries(tasks)
     incumbent_errors, candidate_errors = _error_rate(incumbent_obs), _error_rate(candidate_obs)
-    failed = (
-        incumbent_errors > 0.0
-        or candidate_errors > config.max_candidate_error_rate
-        or any(p.mean_delta < -config.max_holdout_regression - _EPS for p in packs)
+    verdict = cast(
+        HoldoutVerdict,
+        decide_holdout_gate(
+            incumbent_error_rate=incumbent_errors,
+            candidate_error_rate=candidate_errors,
+            max_candidate_error_rate=config.max_candidate_error_rate,
+            pack_deltas=[p.mean_delta for p in packs],
+            max_holdout_regression=config.max_holdout_regression,
+            eps=_EPS,
+        ),
     )
     return HoldoutGateResult(
-        verdict="FAIL" if failed else "PASS",
-        incumbent_policy_id=incumbent_obs[0].policy_id,
-        candidate_policy_id=candidate_obs[0].policy_id,
+        verdict=verdict,
+        incumbent_policy_id=incumbent_policy_id,
+        candidate_policy_id=candidate_policy_id,
         n_pairs=len(tasks),
         incumbent_error_rate=incumbent_errors,
         candidate_error_rate=candidate_errors,
@@ -527,7 +542,7 @@ def _archive_row(record: RSIGenerationRecord, incumbent: HarnessPolicy) -> dict[
         "train_mean_delta": round(gate.mean_delta, 4),
         "train_p_value": round(gate.p_value, 4),
         "train_pack_deltas": {p.pack: round(p.mean_delta, 4) for p in gate.packs},
-        "holdout_verdict": record.holdout_verdict,
+        "holdout_verdict": visible_result(record.holdout_gate is not None, record.holdout_verdict),
         "promoted": record.promoted,
     }
 
@@ -543,7 +558,7 @@ def build_proposer_messages(
     Raises ``ValueError`` on any observation outside the train split. Held-out
     evidence appears only as each archive record's PASS, FAIL or NOT_RUN.
     """
-    if any(obs.split != "train" for obs in train_observations):
+    if not admit_proposer_splits(obs.split for obs in train_observations):
         raise ValueError("proposer may only see train observations")
     if num_candidates < 1:
         raise ValueError("num_candidates must be positive")
@@ -782,13 +797,17 @@ class RSIArchive:
         return None if self.live_policy_out is None else str(self.live_policy_out)
 
     def _require_passing_gates(self, record: RSIGenerationRecord) -> None:
-        if record.train_gate.verdict != "PROMOTE":
-            raise ValueError(f"promotion refused: train gate is {record.train_gate.verdict}")
-        if record.holdout_gate is None:
-            if self.config.require_holdout:
-                raise ValueError("promotion refused: holdout gate is required")
-        elif record.holdout_gate.verdict != "PASS":
-            raise ValueError("promotion refused: holdout gate failed")
+        err = admit_harness_promotion(
+            train_verdict=record.train_gate.verdict,
+            holdout_verdict=None if record.holdout_gate is None else record.holdout_gate.verdict,
+            require_holdout=self.config.require_holdout,
+            record_incumbent_id=record.incumbent_policy_id,
+            current_incumbent_id=record.incumbent_policy_id,
+            candidate_policy_id=record.candidate_policy_id,
+            has_pending=False,
+        )
+        if err is not None:
+            raise ValueError(err)
 
     def promote_incumbent(self, record: RSIGenerationRecord) -> RSIGenerationRecord:
         """Archive ``record`` as promoted, then replace the incumbent and the live policy.
@@ -798,12 +817,19 @@ class RSIArchive:
         the archive go back to their previous bytes. If that also fails, or the
         process dies, the pending file stays and the next start finishes the promotion.
         """
-        self._require_passing_gates(record)
-        if record.incumbent_policy_id != self.load_incumbent().policy_id:
-            raise ValueError("promotion refused: gate evidence belongs to other policies")
+        record = RSIGenerationRecord.model_validate(record.model_dump(), strict=True)
         refuse_symlinks(self.pending_path)
-        if self.pending_path.exists():
-            raise ValueError("promotion refused: an earlier promotion is unfinished")
+        err = admit_harness_promotion(
+            train_verdict=record.train_gate.verdict,
+            holdout_verdict=None if record.holdout_gate is None else record.holdout_gate.verdict,
+            require_holdout=self.config.require_holdout,
+            record_incumbent_id=record.incumbent_policy_id,
+            current_incumbent_id=self.load_incumbent().policy_id,
+            candidate_policy_id=record.candidate_policy_id,
+            has_pending=self.pending_path.exists(),
+        )
+        if err is not None:
+            raise ValueError(err)
         record = record.model_copy(update={"promoted": True})
         policies = snapshot_files(
             path for policy in self._policy_paths() for path in (policy, _backup(policy))
