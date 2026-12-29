@@ -15,8 +15,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
+from swarmlab.cluster._ticket_bounded import require_bounded_str, require_int
 from swarmlab.cluster.ticket_agent import safe_scrub
 from swarmlab.cluster.ticket_git import (
     commit_patches,
@@ -30,6 +31,10 @@ from swarmlab.cluster.ticket_store import Entry, State, TicketStore, overlap
 from swarmlab.contracts.work_ticket import WorkTicket
 
 __all__ = [
+    "MAX_BATCH_PATCH_BYTES",
+    "MAX_BATCH_SIZE",
+    "MAX_FEEDBACK_CHARS",
+    "MAX_ISOLATE_VERIFICATIONS",
     "Batch",
     "BatchBuilder",
     "BatchResult",
@@ -43,7 +48,11 @@ __all__ = [
     "settle_batch",
 ]
 
-_MAX_FEEDBACK = 4000
+MAX_BATCH_SIZE = 32
+MAX_BATCH_PATCH_BYTES = 16 * 1024 * 1024
+MAX_FEEDBACK_CHARS = 4000
+MAX_ISOLATE_VERIFICATIONS = 2 * MAX_BATCH_SIZE + 4
+_MAX_FEEDBACK = MAX_FEEDBACK_CHARS
 
 
 @dataclass(frozen=True)
@@ -110,9 +119,16 @@ class _UnverifiedError(Exception):
 
 def batch_commits(store: TicketStore, entries: Sequence[Entry]) -> list[tuple[str, str]]:
     """One ``(message, patch)`` per ticket. Raises ``ApprovalError`` if any is unapproved."""
+    if len(entries) > MAX_BATCH_SIZE:
+        raise ValueError(f"batch exceeds {MAX_BATCH_SIZE} tickets")
     commits: list[tuple[str, str]] = []
+    total_patch_bytes = 0
     for entry in entries:
         candidate, approvals = approved_candidate(store, entry)
+        patch_bytes = len(candidate.patch.encode("utf-8"))
+        total_patch_bytes += patch_bytes
+        if total_patch_bytes > MAX_BATCH_PATCH_BYTES:
+            raise ValueError(f"batch patch payload exceeds {MAX_BATCH_PATCH_BYTES} bytes")
         lines = [
             f"{entry.ticket.id}: {' '.join(entry.ticket.goal.split())}",
             "",
@@ -125,18 +141,39 @@ def batch_commits(store: TicketStore, entries: Sequence[Entry]) -> list[tuple[st
     return commits
 
 
+def _parse_batch_record(body: dict[str, object]) -> Batch:
+    batch_id = require_bounded_str(body.get("id"), "batch.id", max_bytes=64, allow_newlines=False)
+    base_sha = body.get("base_sha")
+    head_sha = body.get("head_sha")
+    if not (
+        isinstance(base_sha, str)
+        and is_commit_sha(base_sha)
+        and isinstance(head_sha, str)
+        and is_commit_sha(head_sha)
+    ):
+        raise ValueError("corrupted batch journal record: invalid commit SHA")
+    raw_tickets = body.get("tickets")
+    if not isinstance(raw_tickets, list):
+        raise ValueError("corrupted batch journal record: invalid tickets")
+    ticket_items = cast(list[object], raw_tickets)
+    if not 1 <= len(ticket_items) <= MAX_BATCH_SIZE:
+        raise ValueError("corrupted batch journal record: invalid tickets")
+    tickets: list[str] = []
+    for item in ticket_items:
+        if not isinstance(item, str) or not item or "\x00" in item:
+            raise ValueError("corrupted batch journal record: invalid tickets")
+        tickets.append(item)
+    verified = body.get("verified")
+    if type(verified) is not bool:
+        raise ValueError("corrupted batch journal record: invalid verified flag")
+    return Batch(batch_id, base_sha, head_sha, tuple(tickets), verified)
+
+
 def _latest_batches(store: TicketStore, state: State = State.BATCHED) -> dict[str, Batch]:
     """The newest batch of every ticket that is in ``state`` now."""
     latest: dict[str, Batch] = {}
     for record in store.records("batch"):
-        body = record.body
-        latest[record.ticket_id] = Batch(
-            body["id"],
-            body["base_sha"],
-            body["head_sha"],
-            tuple(body["tickets"]),
-            body["verified"],
-        )
+        latest[record.ticket_id] = _parse_batch_record(record.body)
     current = {e.ticket.id for e in store.entries() if e.state is state}
     return {ticket: batch for ticket, batch in latest.items() if ticket in current}
 
@@ -164,7 +201,13 @@ def settle_batch(store: TicketStore, repo: Path, batch: Batch, main_sha: str) ->
 
     Its tickets all become merged, or all go back for a new check and review.
     """
+    if not (
+        is_commit_sha(main_sha) and is_commit_sha(batch.base_sha) and is_commit_sha(batch.head_sha)
+    ):
+        raise ValueError("settle_batch requires full commit SHAs")
     entries = batch_entries(store, batch)
+    if not entries:
+        return False
     paths = sorted({path for e in entries for path in e.ticket.owned_files})
     landed = landed_in(repo, batch.base_sha, batch.head_sha, main_sha, paths)
     if landed:
@@ -185,13 +228,13 @@ class BatchBuilder:
         max_batch_size: int = 4,
     ) -> None:
         """``main_head`` returns current main. Its commit must exist in ``repo``."""
-        if max_batch_size < 1:
-            raise ValueError("max_batch_size must be positive")
+        self._max = require_int(
+            max_batch_size, "max_batch_size", min_value=1, max_value=MAX_BATCH_SIZE
+        )
         self._store = store
         self._repo = repo
         self._verifier = verifier
         self._main_head = main_head
-        self._max = max_batch_size
 
     def build(self) -> BatchResult:
         """Build and verify one batch from the merge-ready tickets."""
@@ -351,12 +394,16 @@ class BatchBuilder:
         head = commit_patches(self._repo, main, batch_commits(self._store, entries))
         if head in verdicts:
             return verdicts[head]
+        if len(verdicts) >= MAX_ISOLATE_VERIFICATIONS:
+            raise _UnverifiedError("batch verification budget exceeded")
         if self._store.is_stopped():
             raise _UnverifiedError("run stopped")
         if self._main() != main:
             raise _MainMovedError
         with fresh_checkout(self._repo, head) as checkout:
             verdict = self._verifier.verify(checkout, head, [e.ticket for e in entries])
+        if type(verdict.ok) is not bool or type(verdict.infrastructure) is not bool:
+            raise _UnverifiedError("verifier returned malformed verdict")
         if not verdict.ok and verdict.infrastructure:
             raise _UnverifiedError(safe_scrub(verdict.detail, limit=_MAX_FEEDBACK))
         verdicts[head] = verdict

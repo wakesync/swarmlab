@@ -7,7 +7,6 @@ matter of credentials: protect main and give this process a token that cannot by
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -17,6 +16,15 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, cast
 
+from swarmlab.cluster._ticket_bounded import (
+    MAX_SUBPROCESS_TIMEOUT_S,
+    SubprocessOutputLimitError,
+    is_str,
+    require_bounded_str,
+    require_finite_float,
+    run_bounded,
+    strict_json_loads,
+)
 from swarmlab.cluster.ticket_agent import check_patch_secrets, safe_scrub
 from swarmlab.cluster.ticket_batch import (
     Batch,
@@ -26,6 +34,8 @@ from swarmlab.cluster.ticket_batch import (
     settle_batch,
 )
 from swarmlab.cluster.ticket_git import (
+    MAX_COMMIT_MESSAGE_BYTES,
+    MAX_PATCH_BYTES,
     GitError,
     commit_patches,
     is_commit_sha,
@@ -37,6 +47,17 @@ from swarmlab.cluster.ticket_store import Entry, State, TicketStore
 from swarmlab.harness.scrub import ScrubError, scrub_text
 
 __all__ = [
+    "MAX_BRANCH_REVISIONS",
+    "MAX_GH_PR_ROWS",
+    "MAX_GH_STDERR_BYTES",
+    "MAX_GH_STDOUT_BYTES",
+    "MAX_GH_TIMEOUT_S",
+    "MAX_PR_BODY_BYTES",
+    "MAX_PR_TITLE_BYTES",
+    "MAX_PR_URL_LEN",
+    "MAX_PUBLISH_COMMITS",
+    "MAX_RECONCILE_PUSHES",
+    "MAX_REPOSITORY_LEN",
     "GhPullRequests",
     "PublishError",
     "PublishResult",
@@ -46,11 +67,26 @@ __all__ = [
     "validate_branch",
 ]
 
+MAX_GH_TIMEOUT_S = MAX_SUBPROCESS_TIMEOUT_S
+MAX_GH_STDOUT_BYTES = 1 * 1024 * 1024
+MAX_GH_STDERR_BYTES = 256 * 1024
+MAX_GH_PR_ROWS = 100
+MAX_GH_JSON_DEPTH = 16
+MAX_PR_TITLE_BYTES = 4096
+MAX_PR_BODY_BYTES = 256 * 1024
+MAX_PR_URL_LEN = 2048
+MAX_REPOSITORY_LEN = 200
+MAX_BRANCH_REVISIONS = 10_000
+MAX_RECONCILE_PUSHES = 10_000
+MAX_PUBLISH_COMMITS = 64
+
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
 _BRANCH = re.compile(
     r"ticket/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[1-9][0-9]{0,8}(?:-r[1-9][0-9]{0,8})?"
     r"|batch/[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 )
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9._-]*")
+_REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 class PublishError(RuntimeError):
@@ -69,8 +105,8 @@ class _MainMovedError(Exception):
 
 def validate_branch(branch: str) -> str:
     """Return ``branch`` if this process may push it, otherwise raise."""
-    if not _BRANCH.fullmatch(branch):
-        raise PublishError(f"refused branch name {safe_scrub(branch)[:100]!r}")
+    if not is_str(branch) or not _BRANCH.fullmatch(branch):
+        raise PublishError(f"refused branch name {safe_scrub(str(branch))[:100]!r}")
     return branch
 
 
@@ -87,41 +123,115 @@ class PullRequests(Protocol):
 class GhPullRequests:
     """``gh`` wrapper limited to listing and creating pull requests."""
 
-    def __init__(self, repository: str) -> None:
-        if not _REPOSITORY.fullmatch(repository):
+    def __init__(self, repository: str, *, timeout: float = 120.0) -> None:
+        if (
+            not is_str(repository)
+            or len(repository) > MAX_REPOSITORY_LEN
+            or not _REPOSITORY.fullmatch(repository)
+        ):
             raise ValueError("repository must be owner/name")
+        self._timeout = require_finite_float(
+            timeout, "timeout", min_value=0.0, max_value=MAX_GH_TIMEOUT_S, strict_min=True
+        )
         self._repository = repository
 
     def find(self, branch: str) -> str | None:
         head = validate_branch(branch)
         output = self._gh("list", "--head", head, "--state", "open", "--json", "url")
         try:
-            rows = cast(list[dict[str, str]], json.loads(output))
-            return rows[0]["url"] if rows else None
+            parsed = strict_json_loads(
+                output, max_bytes=MAX_GH_STDOUT_BYTES, max_depth=MAX_GH_JSON_DEPTH
+            )
+            if not isinstance(parsed, list):
+                raise PublishError("unexpected gh output")
+            rows = cast(list[object], parsed)
+            if len(rows) > MAX_GH_PR_ROWS:
+                raise PublishError("unexpected gh output")
+            if not rows:
+                return None
+            first = rows[0]
+            if not isinstance(first, dict):
+                raise PublishError("unexpected gh output")
+            url = cast(dict[str, object], first)["url"]
+            return require_bounded_str(
+                url, "pull request url", max_bytes=MAX_PR_URL_LEN, allow_newlines=False
+            )
         except (ValueError, KeyError, TypeError) as exc:
             raise PublishError("unexpected gh output") from exc
 
     def create(self, branch: str, title: str, body: str) -> str:
         head = validate_branch(branch)
-        return self._gh(
-            "create", "--head", head, f"--title={title}", "--body-file", "-", data=body
+        try:
+            checked_title = require_bounded_str(
+                title, "pull request title", max_bytes=MAX_PR_TITLE_BYTES, allow_newlines=False
+            )
+            checked_body = require_bounded_str(
+                body, "pull request body", max_bytes=MAX_PR_BODY_BYTES, allow_empty=True
+            )
+        except ValueError as exc:
+            raise PublishError(str(exc)) from exc
+        url = self._gh(
+            "create",
+            "--head",
+            head,
+            f"--title={checked_title}",
+            "--body-file",
+            "-",
+            data=checked_body,
         ).strip()
+        try:
+            return require_bounded_str(
+                url, "pull request url", max_bytes=MAX_PR_URL_LEN, allow_newlines=False
+            )
+        except ValueError as exc:
+            raise PublishError("unexpected gh output") from exc
 
     def _gh(self, action: str, *args: str, data: str = "") -> str:
-        argv = ("gh", "pr", action, "--repo", self._repository, "--base", "main", *args)
         try:
-            return subprocess.run(
+            checked_data = require_bounded_str(
+                data, "gh stdin", max_bytes=MAX_PR_BODY_BYTES, allow_empty=True
+            )
+        except ValueError as exc:
+            raise PublishError(str(exc)) from exc
+        argv = ("gh", "pr", action, "--repo", self._repository, "--base", "main", *args)
+        env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
+        try:
+            if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+                completed = subprocess.run(
+                    argv,
+                    input=checked_data,
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                    timeout=self._timeout,
+                    env=env,
+                )
+                stdout_text = completed.stdout
+                if len(stdout_text.encode("utf-8")) > MAX_GH_STDOUT_BYTES:
+                    raise PublishError(f"gh pr {action} output exceeded limit")
+                return stdout_text
+            result = run_bounded(
                 argv,
-                input=data,
-                capture_output=True,
+                data=checked_data.encode("utf-8"),
+                env=env,
+                timeout=self._timeout,
                 check=True,
-                text=True,
-                timeout=120,
-                env={**os.environ, "GH_PROMPT_DISABLED": "1"},
-            ).stdout
+                max_stdout_bytes=MAX_GH_STDOUT_BYTES,
+                max_stderr_bytes=MAX_GH_STDERR_BYTES,
+                max_stdin_bytes=MAX_PR_BODY_BYTES,
+            )
+            return result.stdout.decode("utf-8")
         except subprocess.CalledProcessError as exc:
-            detail = safe_scrub(str(exc.stderr), limit=2000).strip()
+            raw_err = exc.stderr
+            err_text = (
+                raw_err.decode("utf-8", "replace")
+                if isinstance(raw_err, (bytes, bytearray))
+                else str(raw_err)
+            )
+            detail = safe_scrub(err_text, limit=2000).strip()
             raise PublishError(f"gh pr {action} failed: {detail}") from exc
+        except (SubprocessOutputLimitError, UnicodeDecodeError) as exc:
+            raise PublishError(f"gh pr {action} failed: output limit or encoding") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise PublishError(f"gh pr {action} failed: {type(exc).__name__}") from exc
 
@@ -153,7 +263,14 @@ def _require_clean(label: str, text: str) -> None:
 
 
 def _require_clean_commits(commits: Sequence[tuple[str, str]]) -> None:
+    if len(commits) > MAX_PUBLISH_COMMITS:
+        raise PublishError(f"publish batch exceeds {MAX_PUBLISH_COMMITS} commits")
     for message, patch in commits:
+        try:
+            require_bounded_str(message, "commit message", max_bytes=MAX_COMMIT_MESSAGE_BYTES)
+            require_bounded_str(patch, "patch", max_bytes=MAX_PATCH_BYTES)
+        except ValueError as exc:
+            raise PublishError(str(exc)) from exc
         _require_clean("commit message", message)
         ok, categories = check_patch_secrets(patch)
         if not ok:
@@ -172,6 +289,8 @@ class TicketPublisher:
         *,
         remote: str = "origin",
     ) -> None:
+        if not is_str(remote) or not _REMOTE.fullmatch(remote):
+            raise ValueError("invalid git remote name")
         self._store = store
         self._repo = repo
         self._pull_requests = pull_requests
@@ -183,6 +302,8 @@ class TicketPublisher:
         settled: list[str] = []
         for push in self._store.pushes():
             if push.status == "open":
+                if len(settled) >= MAX_RECONCILE_PUSHES:
+                    raise PublishError(f"open pushes exceed {MAX_RECONCILE_PUSHES}")
                 self._store.reconcile(push.key, self._remote_sha(push.branch))
                 settled.append(push.key)
         return tuple(settled)
@@ -227,11 +348,14 @@ class TicketPublisher:
             for push in self._store.pushes()
             if push.ticket_id == entry.ticket.id and push.sha != sha
         }
-        branch, revision = entry.branch, 0
-        while branch in used:
-            revision += 1
+        branch = entry.branch
+        for revision in range(1, MAX_BRANCH_REVISIONS + 1):
+            if branch not in used:
+                return validate_branch(branch)
             branch = f"{entry.branch}-r{revision}"
-        return validate_branch(branch)
+        if branch not in used:
+            return validate_branch(branch)
+        raise PublishError(f"branch revisions exceeded {MAX_BRANCH_REVISIONS}")
 
     def publish_batch(self, batch: Batch) -> PublishResult:
         """Push a verified batch and open its pull request. Safe to repeat."""
@@ -300,7 +424,16 @@ class TicketPublisher:
                 f"- Written by {candidate.writer_model}, approved by {reviewers}",
                 f"- Patch SHA-256: `{candidate.patch_sha256}`",
             ]
-        return f"Ticket batch: {', '.join(batch.tickets)}", "\n".join(lines) + "\n"
+        title = f"Ticket batch: {', '.join(batch.tickets)}"
+        body = "\n".join(lines) + "\n"
+        try:
+            require_bounded_str(
+                title, "pull request title", max_bytes=MAX_PR_TITLE_BYTES, allow_newlines=False
+            )
+            require_bounded_str(body, "pull request body", max_bytes=MAX_PR_BODY_BYTES)
+        except ValueError as exc:
+            raise PublishError(str(exc)) from exc
+        return title, body
 
     def _main(self) -> str:
         sha = self._main_head()
@@ -351,6 +484,7 @@ class TicketPublisher:
                 "--porcelain",
                 "--no-follow-tags",
                 "--recurse-submodules=no",
+                "--",
                 self._remote,
                 f"{sha}:{ref}",
                 network=True,

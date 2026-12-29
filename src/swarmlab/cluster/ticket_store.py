@@ -7,18 +7,30 @@ an ambiguous call. Fence old workers before reporting an absent remote ref.
 STOP is sticky for the run once observed. PR 4 enforces budget.tokens.
 """
 
-import json
 import math
+import os
 import re
 import sqlite3
+import stat
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from swarmlab.cluster._ticket_bounded import (
+    MAX_JSON_DEPTH,
+    MAX_SQLITE_DB_BYTES,
+    MAX_SQLITE_LENGTH,
+    MAX_SQLITE_WAL_BYTES,
+    is_str,
+    require_bounded_str,
+    require_finite_float,
+    require_int,
+    strict_json_loads,
+)
 from swarmlab.contracts.hashing import canonical_json
 from swarmlab.contracts.work_ticket import (
     TicketLintError,
@@ -27,6 +39,24 @@ from swarmlab.contracts.work_ticket import (
     lint_tickets,
     ticket_json,
 )
+
+MAX_DB_BYTES = MAX_SQLITE_DB_BYTES
+MAX_WAL_BYTES = MAX_SQLITE_WAL_BYTES
+MAX_CAP_VALUE = 1_000_000_000
+MAX_TICKETS_PER_RUN = 10_000
+MAX_JOURNAL_ROWS = 200_000
+MAX_INTENT_ROWS = 200_000
+MAX_FEEDBACK_BYTES = 64 * 1024
+MAX_KEY_LEN = 512
+MAX_OWNER_LEN = 256
+MAX_BRANCH_LEN = 256
+MAX_KIND_LEN = 128
+MAX_LEASE_SECONDS = 7 * 24 * 3600.0
+MAX_OPEN_PR_FILES = 10_000
+MAX_FROZEN_PATHS = 4096
+SQLITE_BUSY_TIMEOUT_MS = 30_000
+MAX_INIT_LOCK_RETRIES = 10
+MAX_SPEND_USD = 1_000_000_000.0
 
 
 class State(StrEnum):
@@ -99,6 +129,9 @@ class Entry:
 
 
 def candidates(entries: Sequence[Entry], cap: int) -> list[Entry]:
+    require_int(cap, "cap", min_value=0, max_value=MAX_CAP_VALUE)
+    if len(entries) > MAX_TICKETS_PER_RUN:
+        raise ValueError(f"ticket count exceeds {MAX_TICKETS_PER_RUN}")
     if sum(e.state in QUEUE for e in entries) >= cap:
         return []
     merged = {e.ticket.id for e in entries if e.state == State.MERGED}
@@ -213,7 +246,27 @@ CREATE TABLE IF NOT EXISTS review_owners(id TEXT PRIMARY KEY, owner TEXT);
 
 def model_cents(usd: float) -> int:
     """Round confirmed nonnegative spend up, including sub-cent calls."""
-    return 0 if usd == 0 else max(1, math.ceil(usd * 100 - 1e-12))
+    amount = require_finite_float(usd, "usd", min_value=0.0, max_value=MAX_SPEND_USD)
+    return 0 if amount == 0 else max(1, math.ceil(amount * 100 - 1e-12))
+
+
+def _check_db_files(path: Path) -> None:
+    raw = os.fspath(path)
+    if "\x00" in raw:
+        raise ValueError("database path must not contain NUL bytes")
+    checks = (
+        (path, MAX_DB_BYTES, "database"),
+        (Path(f"{raw}-wal"), MAX_WAL_BYTES, "WAL"),
+        (Path(f"{raw}-journal"), MAX_WAL_BYTES, "journal"),
+        (Path(f"{raw}-shm"), MAX_WAL_BYTES, "shm"),
+    )
+    for target, limit, label in checks:
+        with suppress(FileNotFoundError):
+            info = os.lstat(os.fspath(target))
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"refusing non-regular {label} file or symlink")
+            if info.st_size > limit:
+                raise ValueError(f"{label} file exceeds {limit} bytes")
 
 
 class TicketStore:
@@ -230,15 +283,17 @@ class TicketStore:
         review_calls: int = 10,
     ) -> None:
         caps = (backlog, strong_calls, run_cents, run_calls, review_calls)
-        if any(type(v) is not int or v < 0 for v in caps):
-            raise ValueError("caps must be nonnegative integers")
+        if any(type(v) is not int or not 0 <= v <= MAX_CAP_VALUE for v in caps):
+            raise ValueError("caps must be nonnegative integers within bounds")
         self.path = path
         self.clock = clock
         self.stop_file = stop_file or path.with_name("STOP")
-        for attempt in range(10):
+        if "\x00" in os.fspath(self.stop_file):
+            raise ValueError("stop file path must not contain NUL bytes")
+        _check_db_files(self.path)
+        for attempt in range(MAX_INIT_LOCK_RETRIES):
             try:
-                with closing(sqlite3.connect(path, timeout=30)) as db:
-                    db.execute("PRAGMA busy_timeout=30000")
+                with closing(self._connect()) as db:
                     db.execute("PRAGMA journal_mode=WAL")
                     db.executescript(_SCHEMA)
                 with self._transaction() as db:
@@ -264,23 +319,56 @@ class TicketStore:
                     )
                 break
             except sqlite3.OperationalError as exc:
-                if attempt == 9 or "database is locked" not in str(exc):
+                if attempt == MAX_INIT_LOCK_RETRIES - 1 or "database is locked" not in str(exc):
                     raise
                 time.sleep(0.01 * (attempt + 1))
 
+    def _now(self) -> float:
+        return require_finite_float(self.clock(), "clock")
+
+    def _stop_file_present(self) -> bool:
+        try:
+            os.lstat(os.fspath(self.stop_file))
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
+    def _connect(self) -> sqlite3.Connection:
+        _check_db_files(self.path)
+        db = sqlite3.connect(self.path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        try:
+            if hasattr(sqlite3, "SQLITE_LIMIT_LENGTH") and hasattr(db, "setlimit"):
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQLITE_LENGTH)
+            db.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+        with closing(self._connect()) as db, db:
             db.row_factory = sqlite3.Row
-            db.create_function("run_now", 0, self.clock)
+            db.create_function("run_now", 0, self._now)
             db.execute("BEGIN IMMEDIATE")
             yield db
 
     @staticmethod
     def _entries(db: sqlite3.Connection) -> list[Entry]:
+        rows = db.execute(
+            "SELECT * FROM tickets ORDER BY admitted,id LIMIT ?", (MAX_TICKETS_PER_RUN + 1,)
+        ).fetchall()
+        if len(rows) > MAX_TICKETS_PER_RUN:
+            raise ValueError(f"ticket store exceeds {MAX_TICKETS_PER_RUN} tickets")
         return [
             Entry(
-                decode_ticket(json.loads(r["body"])),
+                decode_ticket(
+                    strict_json_loads(
+                        r["body"], max_bytes=MAX_SQLITE_LENGTH, max_depth=MAX_JSON_DEPTH
+                    )
+                ),
                 State(r["state"]),
                 r["generation"],
                 r["failures"],
@@ -290,7 +378,7 @@ class TicketStore:
                 bool(r["locked"]),
                 r["patch"],
             )
-            for r in db.execute("SELECT * FROM tickets ORDER BY admitted,id")
+            for r in rows
         ]
 
     def entries(self) -> list[Entry]:
@@ -317,6 +405,8 @@ class TicketStore:
 
         Takes over identical drafts left by an interrupted ``seed``.
         """
+        for refusal in refusals.values():
+            require_bounded_str(refusal, "refusal", max_bytes=MAX_FEEDBACK_BYTES, allow_empty=True)
         ids = {t.id for t in tickets}
         with self._changing() as db:
             entries = self._entries(db)
@@ -339,26 +429,35 @@ class TicketStore:
         open_pr_files: Sequence[str],
         frozen: Sequence[str],
     ) -> None:
+        if len(entries) + len(tickets) > MAX_TICKETS_PER_RUN:
+            raise ValueError(f"ticket store exceeds {MAX_TICKETS_PER_RUN} tickets")
+        if len(open_pr_files) > MAX_OPEN_PR_FILES:
+            raise ValueError(f"open_pr_files exceeds {MAX_OPEN_PR_FILES} entries")
+        if len(frozen) > MAX_FROZEN_PATHS:
+            raise ValueError(f"frozen paths exceeds {MAX_FROZEN_PATHS} entries")
         errors = lint_admission(entries, tickets, open_pr_files, frozen)
         if errors:
             raise ValueError(errors)
-        now = self.clock()
+        now = self._now()
         db.executemany(
             "INSERT INTO tickets(id,body,admitted) VALUES(?,?,?)",
             [(t.id, ticket_json(t), now) for t in tickets],
         )
 
     def _current(self, db: sqlite3.Connection, e: Entry) -> None:
-        if e not in self._entries(db) or (e.state == State.LEASED and e.expires <= self.clock()):
+        if e not in self._entries(db) or (e.state == State.LEASED and e.expires <= self._now()):
             raise ValueError("stale entry")
 
     @staticmethod
     def _log(
         db: sqlite3.Connection, ticket: str, generation: int, kind: str, body: Mapping[str, object]
     ) -> None:
+        payload = canonical_json(dict(body))
+        if len(payload.encode("utf-8")) > MAX_SQLITE_LENGTH:
+            raise ValueError(f"journal payload exceeds {MAX_SQLITE_LENGTH} bytes")
         db.execute(
             "INSERT INTO journal(at,kind,id,generation,body) VALUES(run_now(),?,?,?,?)",
-            (kind, ticket, generation, canonical_json(dict(body))),
+            (kind, ticket, generation, payload),
         )
 
     @staticmethod
@@ -462,9 +561,8 @@ class TicketStore:
 
     def hold(self, e: Entry, feedback: str) -> None:
         """Stop automatic work and record why, so the planner can split or requeue."""
+        require_bounded_str(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
         with self._changing(e) as db:
-            if not feedback:
-                raise ValueError("feedback required")
             if self._pending(db, e):
                 raise ValueError("reconcile push first")
             self._move(db, e, State.HELD)
@@ -510,8 +608,7 @@ class TicketStore:
         out, because a slow reviewer may still return a rejection. After a crash,
         ``recover(restart=True)`` clears it.
         """
-        if not owner:
-            raise ValueError("review owner required")
+        require_bounded_str(owner, "owner", max_bytes=MAX_OWNER_LEN, allow_newlines=False)
         with self._transaction() as db:
             if self._sweep(db):
                 return False
@@ -537,7 +634,8 @@ class TicketStore:
 
         ``owner`` makes the write conditional on still owning the ticket's review.
         """
-        if not kind or kind in ("state", "batch"):
+        require_bounded_str(kind, "kind", max_bytes=MAX_KIND_LEN, allow_newlines=False)
+        if kind in ("state", "batch"):
             raise ValueError("invalid record kind")
         with self._transaction() as db:
             self._current(db, e)
@@ -549,9 +647,11 @@ class TicketStore:
         """Journal rows in commit order, optionally limited to some kinds or one ticket."""
         with self._transaction() as db:
             rows = db.execute(
-                "SELECT * FROM journal WHERE ? IS NULL OR id=? ORDER BY seq",
-                (ticket_id, ticket_id),
+                "SELECT * FROM journal WHERE ? IS NULL OR id=? ORDER BY seq LIMIT ?",
+                (ticket_id, ticket_id, MAX_JOURNAL_ROWS + 1),
             ).fetchall()
+        if len(rows) > MAX_JOURNAL_ROWS:
+            raise ValueError(f"journal exceeds {MAX_JOURNAL_ROWS} rows")
         return tuple(
             Record(
                 r["seq"],
@@ -559,7 +659,12 @@ class TicketStore:
                 r["kind"],
                 r["id"],
                 r["generation"],
-                cast(dict[str, Any], json.loads(r["body"])),
+                cast(
+                    dict[str, Any],
+                    strict_json_loads(
+                        r["body"], max_bytes=MAX_SQLITE_LENGTH, max_depth=MAX_JSON_DEPTH
+                    ),
+                ),
             )
             for r in rows
             if not kinds or r["kind"] in kinds
@@ -567,7 +672,12 @@ class TicketStore:
 
     def charges(self) -> tuple[Charge, ...]:
         with self._transaction() as db:
-            rows = db.execute("SELECT * FROM intents WHERE kind='model' ORDER BY rowid").fetchall()
+            rows = db.execute(
+                "SELECT * FROM intents WHERE kind='model' ORDER BY rowid LIMIT ?",
+                (MAX_INTENT_ROWS + 1,),
+            ).fetchall()
+        if len(rows) > MAX_INTENT_ROWS:
+            raise ValueError(f"model intents exceed {MAX_INTENT_ROWS} rows")
         return tuple(
             Charge(r["key"], r["id"], r["generation"], r["status"], r["cents"], bool(r["strong"]))
             for r in rows
@@ -575,7 +685,12 @@ class TicketStore:
 
     def pushes(self) -> tuple[Push, ...]:
         with self._transaction() as db:
-            rows = db.execute("SELECT * FROM intents WHERE kind='push' ORDER BY rowid").fetchall()
+            rows = db.execute(
+                "SELECT * FROM intents WHERE kind='push' ORDER BY rowid LIMIT ?",
+                (MAX_INTENT_ROWS + 1,),
+            ).fetchall()
+        if len(rows) > MAX_INTENT_ROWS:
+            raise ValueError(f"push intents exceed {MAX_INTENT_ROWS} rows")
         return tuple(Push(r["key"], r["id"], r["branch"], r["sha"], r["status"]) for r in rows)
 
     def push_intents(self, entries: Sequence[Entry], branch: str, sha: str) -> tuple[str, ...]:
@@ -583,8 +698,9 @@ class TicketStore:
 
         Only a non-empty result authorizes the push. An empty one means the run is stopped.
         """
-        if not entries or not branch or not _SHA.fullmatch(sha):
+        if not entries or not is_str(sha) or not _SHA.fullmatch(sha):
             raise ValueError("invalid push intent")
+        require_bounded_str(branch, "branch", max_bytes=MAX_BRANCH_LEN, allow_newlines=False)
         with self._transaction() as db:
             if self._sweep(db):
                 return ()
@@ -606,14 +722,13 @@ class TicketStore:
 
     def limit_run(self, cents: int) -> None:
         """A restart may lower but never replenish the run allowance."""
-        if cents <= 0:
-            raise ValueError("positive cap required")
+        require_int(cents, "cents", min_value=1, max_value=MAX_CAP_VALUE)
         with self._transaction() as db:
             db.execute("UPDATE run SET cents=min(cents,?)", (cents,))
 
     def is_stopped(self) -> bool:
         """Read-only STOP check without sweeping active leases."""
-        if self.stop_file.exists():
+        if self._stop_file_present():
             return True
         with self._transaction() as db:
             return bool(db.execute("SELECT stopped FROM run").fetchone()[0])
@@ -626,11 +741,13 @@ class TicketStore:
         infrastructure: bool = False,
         record: tuple[str, Mapping[str, object]] | None = None,
     ) -> None:
-        if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED):
+        require_bounded_str(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
+        if e.state not in (*ACTIVE[:3], State.BATCHED):
             raise ValueError("not retryable")
         if record is not None:
             kind, _ = record
-            if not kind or kind in ("state", "batch"):
+            require_bounded_str(kind, "kind", max_bytes=MAX_KIND_LEN, allow_newlines=False)
+            if kind in ("state", "batch"):
                 raise ValueError("invalid record kind")
         with self._changing(e) as db:
             if self._pending(db, e):
@@ -641,13 +758,12 @@ class TicketStore:
 
     def extend_lease(self, e: Entry, min_expires: float) -> Entry:
         """Extend an active LEASED entry's lease expiry under strict fencing."""
-        if type(min_expires) not in (int, float) or not math.isfinite(min_expires):
-            raise ValueError("invalid lease expiry")
+        target_expires = require_finite_float(min_expires, "min_expires")
         with self._changing(e) as db:
             if e.state != State.LEASED:
                 raise ValueError("only leased entries can extend lease")
-            new_expires = max(e.expires, float(min_expires))
-            if new_expires <= self.clock():
+            new_expires = max(e.expires, target_expires)
+            if new_expires <= self._now():
                 raise ValueError("lease expiry must be in the future")
             db.execute("UPDATE tickets SET expires=? WHERE id=?", (new_expires, e.ticket.id))
             return next(x for x in self._entries(db) if x.ticket.id == e.ticket.id)
@@ -668,7 +784,7 @@ class TicketStore:
         Even equal settlement seals the reservation against a later refund.
         Enforces strict generation, state, and lease fencing via ``_current``.
         """
-        if type(actual_cents) is not int or actual_cents < 0:
+        if type(actual_cents) is not int or not 0 <= actual_cents <= MAX_CAP_VALUE:
             raise ValueError("invalid actual cents")
         with self._transaction() as db:
             self._current(db, e)
@@ -702,9 +818,9 @@ class TicketStore:
         stays completely intact. Never lowers an existing charge or inserts new rows.
         Returns True when both run-level and ticket-level cent caps still hold.
         """
-        if type(actual_cents) is not int or actual_cents < 0:
+        if type(actual_cents) is not int or not 0 <= actual_cents <= MAX_CAP_VALUE:
             raise ValueError("invalid actual cents")
-        if not key:
+        if not is_str(key) or not key or len(key) > MAX_KEY_LEN or "\x00" in key:
             raise ValueError("unknown model intent")
         with self._transaction() as db:
             row = db.execute(
@@ -786,14 +902,16 @@ class TicketStore:
 
         ``base_sha`` limits the claim to tickets already on that base.
         """
-        if type(first_call_cents) is not int or first_call_cents <= 0:
+        if type(first_call_cents) is not int or not 1 <= first_call_cents <= MAX_CAP_VALUE:
             raise ValueError("invalid reservation")
         if lease_seconds is not None and (
             type(lease_seconds) not in (int, float)
             or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0
+            or not 0 < lease_seconds <= MAX_LEASE_SECONDS
         ):
             raise ValueError("invalid lease_seconds")
+        if base_sha is not None and (not is_str(base_sha) or not _SHA.fullmatch(base_sha)):
+            raise ValueError("invalid base SHA")
         with self._transaction() as db:
             if self._sweep(db):
                 return None
@@ -817,7 +935,7 @@ class TicketStore:
                     "UPDATE tickets SET generation=generation+1,expires=?,patch='',"
                     "reserve=?,premium=? WHERE id=?",
                     (
-                        self.clock() + ttl,
+                        self._now() + ttl,
                         first_call_cents,
                         e.strong,
                         e.ticket.id,
@@ -836,13 +954,18 @@ class TicketStore:
         strong: bool = False,
     ) -> bool:
         """Only True authorizes execution. Charge worst-case integer cents permanently."""
-        if type(cents) is not int or cents < 0 or (kind != "model" and (cents or strong)):
+        if (
+            type(cents) is not int
+            or not 0 <= cents <= MAX_CAP_VALUE
+            or (kind != "model" and (cents or strong))
+        ):
             raise ValueError("invalid intent charge")
+        require_bounded_str(key, "key", max_bytes=MAX_KEY_LEN, allow_newlines=False)
         with self._transaction() as db:
             if self._sweep(db):
                 return False
             self._current(db, e)
-            if not key or e.state not in ACTIVE[:3] or self._pending(db, e):
+            if e.state not in ACTIVE[:3] or self._pending(db, e):
                 raise ValueError("invalid intent")
             if kind == "model":
                 strong = bool(strong) or e.strong or e.state == State.REVIEW
@@ -879,6 +1002,7 @@ class TicketStore:
 
         Absence permits retry. Any other remote SHA holds the ticket for inspection.
         """
+        require_bounded_str(key, "key", max_bytes=MAX_KEY_LEN, allow_newlines=False)
         with self._transaction() as db:
             row = db.execute(
                 "SELECT * FROM intents WHERE key=? AND kind='push' AND status='open'", (key,)
@@ -897,7 +1021,16 @@ class TicketStore:
 
     def bind_remote_session(self, e: Entry, key: str, remote_id: str) -> None:
         """Durably bind a remote VM session ID to an existing VM intent."""
-        if not key or not remote_id or "\x00" in key or "\x00" in remote_id:
+        if (
+            not is_str(key)
+            or not is_str(remote_id)
+            or not key
+            or not remote_id
+            or len(key) > MAX_KEY_LEN
+            or len(remote_id) > MAX_KEY_LEN
+            or "\x00" in key
+            or "\x00" in remote_id
+        ):
             raise ValueError("invalid remote session binding")
         with self._transaction() as db:
             row = db.execute(
@@ -913,7 +1046,7 @@ class TicketStore:
 
     def remote_session_id(self, key: str) -> str | None:
         """Return the durably bound remote VM session ID for ``key``, if any."""
-        if not key:
+        if not is_str(key) or not key or len(key) > MAX_KEY_LEN or "\x00" in key:
             return None
         with self._transaction() as db:
             row = db.execute(
@@ -930,12 +1063,16 @@ class TicketStore:
         with self._transaction() as db:
             rows = db.execute(
                 "SELECT key, remote_id FROM intents "
-                "WHERE kind='vm' AND status='cleanup' ORDER BY key"
+                "WHERE kind='vm' AND status='cleanup' ORDER BY key LIMIT ?",
+                (MAX_INTENT_ROWS + 1,),
             ).fetchall()
-            return tuple((str(r["key"]), str(r["remote_id"] or "")) for r in rows)
+        if len(rows) > MAX_INTENT_ROWS:
+            raise ValueError(f"pending remote sessions exceed {MAX_INTENT_ROWS} rows")
+        return tuple((str(r["key"]), str(r["remote_id"] or "")) for r in rows)
 
     def cleaned(self, key: str) -> None:
         """Acknowledge a VM that is already deleted, whether or not cleanup was requested."""
+        require_bounded_str(key, "key", max_bytes=MAX_KEY_LEN, allow_newlines=False)
         with self._transaction() as db:
             db.execute(
                 "UPDATE intents SET status='done' "
@@ -944,15 +1081,16 @@ class TicketStore:
             )
 
     def _sweep(self, db: sqlite3.Connection, stop: bool = False) -> bool:
-        if stop or self.stop_file.exists():
+        if stop or self._stop_file_present():
             db.execute("UPDATE run SET stopped=1")
         stopped = bool(db.execute("SELECT stopped FROM run").fetchone()[0])
+        now = self._now()
         for e in self._entries(db):
             if e.state != State.LEASED:
                 continue
             if stopped:
                 self._move(db, e, State.READY)
-            elif e.expires <= self.clock():
+            elif e.expires <= now:
                 self._retry(db, e, "lease expired", True)
         if stopped:
             db.execute("UPDATE tickets SET locked=0 WHERE state='ready'")
@@ -972,10 +1110,19 @@ class TicketStore:
                     "UPDATE intents SET status='cleanup' WHERE kind='vm' AND status='open' "
                     "AND id NOT IN (SELECT id FROM tickets WHERE state='leased')"
                 )
-            sessions = db.execute("SELECT key FROM intents WHERE status='cleanup' ORDER BY key")
+            sessions = db.execute(
+                "SELECT key FROM intents WHERE status='cleanup' ORDER BY key LIMIT ?",
+                (MAX_INTENT_ROWS + 1,),
+            ).fetchall()
+            if len(sessions) > MAX_INTENT_ROWS:
+                raise ValueError(f"cleanup sessions exceed {MAX_INTENT_ROWS} rows")
             pushes = db.execute(
-                "SELECT key,branch,sha FROM intents WHERE kind='push' AND status='open' ORDER BY key"
-            )
+                "SELECT key,branch,sha FROM intents WHERE kind='push' AND status='open' "
+                "ORDER BY key LIMIT ?",
+                (MAX_INTENT_ROWS + 1,),
+            ).fetchall()
+            if len(pushes) > MAX_INTENT_ROWS:
+                raise ValueError(f"open pushes exceed {MAX_INTENT_ROWS} rows")
             return Recovery(
                 tuple(r[0] for r in sessions),
                 tuple((r[0], r[1], r[2]) for r in pushes),

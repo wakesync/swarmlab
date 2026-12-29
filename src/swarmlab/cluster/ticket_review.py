@@ -16,12 +16,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ValidationError
 
+from swarmlab.cluster._ticket_bounded import (
+    is_str,
+    require_bounded_str,
+    require_finite_float,
+    require_int,
+    strict_json_dumps,
+    strict_json_loads,
+)
 from swarmlab.cluster.ticket_agent import safe_scrub, validate_candidate_patch
-from swarmlab.cluster.ticket_git import GitError, run_git
+from swarmlab.cluster.ticket_git import MAX_PATCH_BYTES, GitError, is_commit_sha, run_git
 from swarmlab.cluster.ticket_store import Entry, State, TicketStore, model_cents
 from swarmlab.contracts.hashing import canonical_json
 from swarmlab.contracts.work_ticket import TicketRisk, WorkTicket, is_repository_path
@@ -41,7 +49,16 @@ from swarmlab.harness.live_agent import (
 from swarmlab.sandbox.ticket_checker import TicketCheckResult, TicketCheckStatus
 
 __all__ = [
+    "MAX_COMPLETION_TOKENS",
+    "MAX_FEEDBACK_CHARS",
+    "MAX_FINDINGS",
+    "MAX_MODEL_NAME_LEN",
+    "MAX_PROMPT_BYTES",
+    "MAX_REVIEWERS",
+    "MAX_REVIEW_JSON_DEPTH",
+    "MAX_REVIEW_REPLY_BYTES",
     "MAX_REVIEW_ROUNDS",
+    "MAX_TEXT_CHARS",
     "ApprovalError",
     "Candidate",
     "Family",
@@ -66,9 +83,18 @@ __all__ = [
 ]
 
 MAX_REVIEW_ROUNDS = 2
-_MAX_FINDINGS = 20
-_MAX_TEXT = 2000
-_MAX_FEEDBACK = 4000
+MAX_FINDINGS = 20
+MAX_TEXT_CHARS = 2000
+MAX_FEEDBACK_CHARS = 4000
+MAX_REVIEW_REPLY_BYTES = 256 * 1024
+MAX_REVIEW_JSON_DEPTH = 16
+MAX_REVIEWERS = 32
+MAX_COMPLETION_TOKENS = 65_536
+MAX_MODEL_NAME_LEN = 256
+MAX_PROMPT_BYTES = 8 * 1024 * 1024
+_MAX_FINDINGS = MAX_FINDINGS
+_MAX_TEXT = MAX_TEXT_CHARS
+_MAX_FEEDBACK = MAX_FEEDBACK_CHARS
 
 
 class ApprovalError(ValueError):
@@ -104,6 +130,8 @@ _STRONG = frozenset({Family.OPUS, Family.ASTRA, Family.NEON})
 
 def _words(model: str) -> frozenset[str]:
     """Words of the model itself. A provider or proxy prefix says nothing about it."""
+    if not is_str(model) or "\x00" in model or len(model) > MAX_MODEL_NAME_LEN:
+        raise ValueError("invalid model name")
     return frozenset(re.findall(r"[a-z]+|[0-9]+", model.rsplit("/", 1)[-1].lower()))
 
 
@@ -117,6 +145,8 @@ def model_family(model: str) -> Family:
 
 
 def is_strong(model: str) -> bool:
+    if not is_str(model) or "\x00" in model or len(model) > MAX_MODEL_NAME_LEN:
+        return False
     words = _words(model)
     return bool(words & _STRONG_WORDS) and not words & _WEAK_WORDS
 
@@ -172,6 +202,7 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or not 0 <= value <= 10**12
+                or not math.isfinite(value)
                 or (token and not isinstance(value, int))
             ):
                 malformed = True
@@ -360,7 +391,21 @@ def _load_candidate(store: TicketStore, entry: Entry) -> tuple[Candidate, int] |
     records = store.records("candidate", ticket_id=entry.ticket.id)
     if not records or records[-1].generation != entry.generation:
         return None
-    return Candidate(**records[-1].body), records[-1].seq
+    body = records[-1].body
+    try:
+        candidate = Candidate(**body)
+    except TypeError as exc:
+        raise ApprovalError("corrupted candidate journal record") from exc
+    if (
+        not is_str(candidate.ticket_id)
+        or not is_str(candidate.base_sha)
+        or not is_str(candidate.patch)
+        or not is_str(candidate.verdict_digest)
+        or not is_str(candidate.writer_model)
+        or type(candidate.generation) is not int
+    ):
+        raise ApprovalError("corrupted candidate journal record")
+    return candidate, records[-1].seq
 
 
 def current_candidate(store: TicketStore, entry: Entry) -> Candidate | None:
@@ -400,13 +445,34 @@ def _reviews(store: TicketStore, entry: Entry) -> tuple[list[ReviewApproval], li
             continue
         if record.generation != entry.generation:
             raise ApprovalError("review record is from another attempt")
-        if record.body["verdict"] == "approve":
-            approval = ReviewApproval(**record.body["approval"])
-            if record.body["digest"] != approval.digest:
+        verdict = record.body.get("verdict")
+        if verdict == "approve":
+            raw_approval = record.body.get("approval")
+            if not isinstance(raw_approval, dict):
+                raise ApprovalError("corrupted approval journal record")
+            try:
+                approval = ReviewApproval(**cast(dict[str, Any], raw_approval))
+            except TypeError as exc:
+                raise ApprovalError("corrupted approval journal record") from exc
+            if record.body.get("digest") != approval.digest:
                 raise ApprovalError("approval record does not match its digest")
             approvals.append(approval)
+        elif verdict == "request_changes":
+            raw_findings = record.body.get("findings")
+            if not isinstance(raw_findings, list):
+                raise ApprovalError("corrupted review findings journal record")
+            finding_items = cast(list[object], raw_findings)
+            if len(finding_items) > MAX_FINDINGS:
+                raise ApprovalError("corrupted review findings journal record")
+            for item in finding_items:
+                if not isinstance(item, dict):
+                    raise ApprovalError("corrupted review findings journal record")
+                try:
+                    findings.append(Finding(**cast(dict[str, Any], item)))
+                except TypeError as exc:
+                    raise ApprovalError("corrupted review findings journal record") from exc
         else:
-            findings += [Finding(**item) for item in record.body["findings"]]
+            raise ApprovalError("corrupted review journal verdict")
     return approvals, findings
 
 
@@ -446,6 +512,7 @@ def submit_candidate(
     model_family(writer_model)
     if entry.state not in (State.CHECKING, State.REVIEW):
         raise ValueError("only a checked ticket can be submitted for review")
+    require_bounded_str(patch, "patch", max_bytes=MAX_PATCH_BYTES)
     digest = sha256_utf8(patch)
     if digest != entry.patch:
         raise ValueError("patch differs from the staged patch")
@@ -572,6 +639,12 @@ class Reviewer:
         if not is_strong(self.model):
             raise ValueError("reviewers must be strong models")
         model_family(self.model)
+        require_int(
+            self.max_completion_tokens,
+            "max_completion_tokens",
+            min_value=1,
+            max_value=MAX_COMPLETION_TOKENS,
+        )
         if self.pricing is None and not isinstance(self.client, OpenAICompatibleLLMClient):
             raise ValueError("reviewer pricing is required")
 
@@ -586,10 +659,14 @@ class Reviewer:
     def max_cost_usd(self, messages: Sequence[Mapping[str, object]]) -> float:
         if self.pricing is None:
             assert isinstance(self.client, OpenAICompatibleLLMClient)
-            return self.client.estimate_max_cost(messages)
-        body = json.dumps({"messages": [dict(m) for m in messages]}).encode()
-        prompt = wire_prompt_token_upper_bound(body, len(messages))
-        return self.pricing.cost(prompt, self.max_completion_tokens)
+            cost = self.client.estimate_max_cost(messages)
+        else:
+            body = strict_json_dumps(
+                {"messages": [dict(m) for m in messages]}, max_bytes=MAX_PROMPT_BYTES
+            ).encode("utf-8")
+            prompt = wire_prompt_token_upper_bound(body, len(messages))
+            cost = self.pricing.cost(prompt, self.max_completion_tokens)
+        return require_finite_float(cost, "max_cost_usd", min_value=0.0)
 
 
 class ReviewStatus(StrEnum):
@@ -663,6 +740,8 @@ def _messages(ticket: WorkTicket, candidate: Candidate) -> list[dict[str, object
 
 
 def _file_exists(repo: Path, sha: str, path: str) -> bool:
+    if not is_commit_sha(sha) or not is_repository_path(path):
+        return False
     try:
         return run_git(repo, "cat-file", "-t", f"{sha}:{path}").strip() == b"blob"
     except GitError:
@@ -677,12 +756,19 @@ def _parse_review(
     Findings that name neither a real file nor a command are dropped. A rejection left
     with none is unusable, and so is an approval that lists problems.
     """
+    if text is not None and len(text.encode("utf-8")) > MAX_REVIEW_REPLY_BYTES:
+        return None
     raw = (text or "").strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL):
         raw = fenced[1]
     try:
-        reply = _WireReview.model_validate_json(raw)
-    except ValidationError:
+        parsed = strict_json_loads(
+            raw, max_bytes=MAX_REVIEW_REPLY_BYTES, max_depth=MAX_REVIEW_JSON_DEPTH
+        )
+        if not isinstance(parsed, dict):
+            return None
+        reply = _WireReview.model_validate(parsed)
+    except (ValueError, ValidationError):
         return None
     if reply.verdict == "approve":
         return None if reply.findings else (True, ())
@@ -710,6 +796,8 @@ class TicketReviewer:
     """Takes one ticket from ``REVIEW`` to ``MERGE_READY``, or back to its writer."""
 
     def __init__(self, store: TicketStore, repo: Path, reviewers: Sequence[Reviewer]) -> None:
+        if len(reviewers) > MAX_REVIEWERS:
+            raise ValueError(f"reviewer count exceeds {MAX_REVIEWERS}")
         self._store = store
         self._repo = repo
         self._reviewers = tuple(reviewers)
@@ -872,6 +960,9 @@ class TicketReviewer:
     @staticmethod
     def _cents(completion: ChatCompletion, reserved: int) -> int:
         usd = completion.usage.cost_usd
-        if completion.usage.cost_source == "held" or not math.isfinite(usd) or usd < 0:
+        if completion.usage.cost_source == "held":
             return reserved
-        return model_cents(usd)
+        try:
+            return model_cents(usd)
+        except ValueError:
+            return reserved
