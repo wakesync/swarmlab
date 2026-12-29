@@ -18,14 +18,45 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
+QUORUM = "multi_host_witness_quorum"
 POOL = "worker_witness_pool"
 THIN = "dm_thin_storage"
 NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
+COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 FIXED = {
+    COORD: (
+        (
+            "inv_unique_live_lease_per_slot",
+            "inv_stale_write_rejected",
+            "inv_no_duplicate_finding_in_window",
+            "inv_chain_and_budget_monotone",
+            "inv_restart_fences_prior_generation",
+        ),
+        (
+            "leaseAcquired",
+            "expiredReclaimed",
+            "peersShareSlot",
+            "exclusiveConflict",
+            "placementDisplaced",
+            "expiredWriteRejected",
+            "retiredWriteRejected",
+            "revokedWriteRejected",
+            "mismatchSkipped",
+            "burstLimited",
+            "duplicateSuppressed",
+            "repeatedAfterWindow",
+            "restartKeptPeer",
+            "restartRetiredAll",
+            "reopenRevoked",
+            "budgetRefused",
+            "capRefused",
+        ),
+    ),
     "relay_lineage": (
         (
             "inv_seed_trusted_promoted",
@@ -107,6 +138,10 @@ FIXED = {
             "endedUnpublished",
         ),
     ),
+    QUORUM: (
+        ("inv_capacity", "inv_binding", "inv_independence", "inv_threshold", "inv_retry"),
+        ("converged", "sharedOwner", "driftFenced", "deferred", "retried", "refused"),
+    ),
     POOL: (
         (
             "inv_disjoint_pins",
@@ -183,6 +218,33 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    ADAPTER_SUBREAPER: (
+        (
+            "inv_no_double_close",
+            "inv_pipes_closed_on_settle",
+            "inv_exit_status_preserved",
+            "inv_drained_requires_empty_tree",
+            "inv_no_stale_pgid_signal",
+            "inv_cleanup_timeout_fails_closed",
+            "inv_subreaper_gates_spawn",
+            "inv_boot_cancel_prevents_spawn",
+        ),
+        (
+            "normalOk",
+            "spawnFailedClean",
+            "autoReapedNonzero",
+            "autoReapedSignaled",
+            "autoReapedCrash",
+            "competingSignalDrained",
+            "twoDescendantsCompeting",
+            "cleanupTimedOut",
+            "subreaperDenied",
+            "timeoutStopped",
+            "cancelStopped",
+            "timeoutDuringNormalDrain",
+            "bootCancelled",
+        ),
+    ),
     GROUNDING: (
         (
             "inv_ref_identity",
@@ -225,6 +287,21 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    *(
+        (COORD, f"{fault}Step", 35, inv)
+        for inv, faults in zip(
+            FIXED[COORD][0],
+            (
+                ("steal", "peer", "displace"),
+                ("revoked", "retired", "expired", "receipt"),
+                ("duplicate", "burst"),
+                ("overspend", "cap", "forget", "fork", "leak"),
+                ("survive", "wide", "keepTokens"),
+            ),
+            strict=True,
+        )
+        for fault in faults
+    ),
     ("relay_lineage", "buggySeedStep", 35, "inv_seed_trusted_promoted"),
     ("relay_lineage", "buggyDigestStep", 35, "inv_seed_digest_matches"),
     ("relay_lineage", "buggyProseStep", 35, "inv_handoff_no_prose"),
@@ -259,6 +336,11 @@ CONTROLS = (
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
+    (QUORUM, "buggyCapacityStep", 35, "inv_capacity"),
+    (QUORUM, "buggyBindingStep", 35, "inv_binding"),
+    (QUORUM, "buggyIndependenceStep", 35, "inv_independence"),
+    (QUORUM, "buggyThresholdStep", 35, "inv_threshold"),
+    (QUORUM, "buggyRetryStep", 35, "inv_retry"),
     (POOL, "buggyOverlapStep", 35, "inv_disjoint_pins"),
     (POOL, "buggyDirtyStep", 35, "inv_quarantined_never_allocated"),
     (POOL, "buggyLostStep", 35, "inv_pin_conservation"),
@@ -281,6 +363,16 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (ADAPTER_SUBREAPER, "buggyDoubleCloseStep", 35, "inv_no_double_close"),
+    (ADAPTER_SUBREAPER, "buggyPipeLeakStep", 35, "inv_pipes_closed_on_settle"),
+    (ADAPTER_SUBREAPER, "buggyMaskExitStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyStopMaskStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyLateStopRecordStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyEarlyDrainStep", 35, "inv_drained_requires_empty_tree"),
+    (ADAPTER_SUBREAPER, "buggyStalePgidStep", 35, "inv_no_stale_pgid_signal"),
+    (ADAPTER_SUBREAPER, "buggyCleanupIgnoreStep", 35, "inv_cleanup_timeout_fails_closed"),
+    (ADAPTER_SUBREAPER, "buggySubreaperSpawnStep", 35, "inv_subreaper_gates_spawn"),
+    (ADAPTER_SUBREAPER, "buggyBootCancelSpawnStep", 35, "inv_boot_cancel_prevents_spawn"),
     (GROUNDING, "buggyRecycleStep", 35, "inv_ref_identity"),
     (GROUNDING, "buggyStaleRefStep", 35, "inv_action_hits_grounded_element"),
     (GROUNDING, "buggyPixelStep", 35, "inv_pixels_only_without_match"),
