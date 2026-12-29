@@ -577,6 +577,24 @@ def test_self_reported_pass_cannot_name_a_used_receipt(tmp_path: Path) -> None:
     refused("name the same receipt", proven, told, goals={EpisodeKind.REPEAT: goal})
 
 
+def test_self_reported_pass_cannot_name_an_unselected_replicate(tmp_path: Path) -> None:
+    proven, told = Run(tmp_path), Run(tmp_path, "told", ledger="none", arm="other")
+    seen = list[str]()
+
+    def note(proof: VerificationReceipt) -> VerificationReceipt:
+        seen.append(proof.receipt_id)
+        return proof
+
+    proven.episode(3.0, others=(5.0,), edit=note)
+    unselected, selected = seen
+    assert collect(proven).series[0].points[0].receipt_id == selected
+    told.episode(6.0, signed=False, level=2, told={"receipt_id": unselected})
+    goal = m.Goal(0.0, 10.0, "loss", MetricDirection.MINIMIZE)
+    for order in ((proven, told), (told, proven)):
+        with pytest.raises(m.BridgeError, match="name the same receipt"):
+            collect(*order, goals={EpisodeKind.REPEAT: goal})
+
+
 def test_telemetry_must_agree_with_receipts(tmp_path: Path) -> None:
     for number, (told, reason) in enumerate(
         (

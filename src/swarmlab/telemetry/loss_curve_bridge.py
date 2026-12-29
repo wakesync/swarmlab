@@ -516,6 +516,8 @@ class _Proofs:
 
     pubkeys: tuple[str, ...]
     named: list[VerificationReceipt] = field(default_factory=list[VerificationReceipt])
+    # Ids of every receipt in any run, also of replicates that no row names.
+    observed: set[str] = field(default_factory=set[str])
     nonces: set[str] = field(default_factory=set[str])
     unsigned_failures: int = 0
 
@@ -673,6 +675,8 @@ class _Rows:
         """Add every attempt of the run and return when it began and ended."""
         before = len(self.rows)
         self.bare += run.bare
+        if run.ledger is not None:
+            self.proofs.observed.update(run.ledger.receipts)
         if run.trace is None:
             self._from_ledger(run)
             times = [row.recorded_at for row in self.rows[before:] if row.recorded_at]
@@ -829,7 +833,8 @@ class _Rows:
         """
         proofs = self.proofs.named
         ids = [*self.claimed.values(), *(receipt.receipt_id for receipt in proofs)]
-        if len(set(ids)) != len(ids):
+        unseen = self.proofs.observed.isdisjoint(self.claimed.values())
+        if len(set(ids)) != len(ids) or not unseen:
             raise BridgeError("receipts: two attempts name the same receipt")
         blank = {"verdict": Verdict.ERROR, "score": None, "evidence_level": None}
         rows = [r.model_copy(update=blank) if r.point_id in self.claimed else r for r in self.rows]
