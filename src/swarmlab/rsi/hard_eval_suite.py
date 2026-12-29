@@ -39,7 +39,15 @@ from itertools import product
 from statistics import fmean
 from typing import Annotated, Final, Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    model_validator,
+)
 
 from swarmlab.contracts import DEFAULT_HARNESS_POLICY, HarnessPolicy, canonical_sha256
 from swarmlab.contracts.hashing import canonical_json
@@ -174,9 +182,9 @@ def _require_failing(task: HardTask) -> None:
 class _Flaky(_Strict):
     """Verifier noise. It is not part of the problem itself."""
 
-    noise_seed: int = 0
-    false_green: float = Field(default=0.0, ge=0.0, lt=1.0)
-    timeout: float = Field(default=0.0, ge=0.0, lt=1.0)
+    noise_seed: StrictInt = 0
+    false_green: StrictFloat = Field(default=0.0, ge=0.0, lt=1.0)
+    timeout: StrictFloat = Field(default=0.0, ge=0.0, lt=1.0)
 
 
 class PipelineTask(_Flaky):
@@ -187,17 +195,23 @@ class PipelineTask(_Flaky):
     """
 
     kind: Literal["pipeline"] = "pipeline"
-    modulus: int = Field(ge=3, le=1_000_003)
-    reference: tuple[tuple[int, int], ...] = Field(min_length=2)
-    initial: tuple[tuple[int, int], ...]
-    frozen: tuple[int, ...] = ()
-    samples: tuple[int, int]
-    progress_block: int = Field(default=1, ge=1)
-    row_padding: int = Field(default=0, ge=0)
-    tail_padding: int = Field(default=0, ge=0)
+    modulus: StrictInt = Field(ge=3, le=1_000_003)
+    reference: tuple[tuple[StrictInt, StrictInt], ...] = Field(min_length=2)
+    initial: tuple[tuple[StrictInt, StrictInt], ...]
+    frozen: tuple[StrictInt, ...] = ()
+    samples: tuple[StrictInt, StrictInt]
+    progress_block: StrictInt = Field(default=1, ge=1)
+    row_padding: StrictInt = Field(default=0, ge=0)
+    tail_padding: StrictInt = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _solvable(self) -> Self:
+        if (
+            len(self.reference) > 4096
+            or len(self.frozen) > 4096
+            or len(self.reference) * self.row_padding + self.tail_padding > 1 << 20
+        ):
+            raise ValueError("pipeline size limit")
         if any(self.modulus % d == 0 for d in range(2, math.isqrt(self.modulus) + 1)):
             raise ValueError("modulus must be prime")
         if len(self.reference) != len(self.initial):
@@ -216,13 +230,19 @@ class FsmTask(_Flaky):
     """A transition table with wrong entries, checked step by step on fixed words."""
 
     kind: Literal["fsm"] = "fsm"
-    symbols: int = Field(ge=1)
-    reference: tuple[int, ...] = Field(min_length=1)
-    initial: tuple[int, ...]
-    words: tuple[tuple[int, ...], ...] = Field(min_length=1)
+    symbols: StrictInt = Field(ge=1)
+    reference: tuple[StrictInt, ...] = Field(min_length=1)
+    initial: tuple[StrictInt, ...]
+    words: tuple[tuple[StrictInt, ...], ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _solvable(self) -> Self:
+        if (
+            len(self.reference) > 65536
+            or len(self.words) > 4096
+            or sum(map(len, self.words)) > 65536
+        ):
+            raise ValueError("automaton size limit")
         states, rest = divmod(len(self.reference), self.symbols)
         if rest or len(self.initial) != len(self.reference):
             raise ValueError("an automaton needs matching tables")
@@ -243,16 +263,22 @@ class BoxTask(_Flaky):
     """
 
     kind: Literal["box"] = "box"
-    shape: tuple[int, ...] = Field(min_length=1, max_length=3)
-    low: tuple[int, ...]
-    high: tuple[int, ...]
-    offset: int
-    failing: tuple[tuple[int, ...], ...] = Field(min_length=1)
-    unchanged: tuple[tuple[int, ...], ...] = ()
-    brief_padding: int = Field(default=0, ge=0)
+    shape: tuple[StrictInt, ...] = Field(min_length=1, max_length=3)
+    low: tuple[StrictInt, ...]
+    high: tuple[StrictInt, ...]
+    offset: StrictInt
+    failing: tuple[tuple[StrictInt, ...], ...] = Field(min_length=1)
+    unchanged: tuple[tuple[StrictInt, ...], ...] = ()
+    brief_padding: StrictInt = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _solvable(self) -> Self:
+        if (
+            math.prod(self.shape) > 65536
+            or self.brief_padding > 1 << 20
+            or len(self.failing) + len(self.unchanged) > 65536
+        ):
+            raise ValueError("grid size limit")
         dims = len(self.shape)
         if len(self.low) != dims or len(self.high) != dims or self.offset == 0:
             raise ValueError("invalid box")
@@ -286,7 +312,7 @@ _COSMETIC_FIELDS: Final[frozenset[str]] = frozenset(
 
 class HardCase(_Strict):
     family_id: str = Field(pattern=r"^hx-[a-z0-9-]{2,60}$")
-    replicate: int = Field(ge=0)
+    replicate: StrictInt = Field(ge=0)
     tier: Tier
     task: HardTask
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -332,8 +358,8 @@ class HardCase(_Strict):
 
 class HardEvalSuite(_Strict):
     schema_version: Literal["swarmlab.hard-eval-suite.v1"] = "swarmlab.hard-eval-suite.v1"
-    cases: tuple[HardCase, ...] = Field(min_length=1)
-    blind_salt_public: bool = True
+    cases: tuple[HardCase, ...] = Field(min_length=1, max_length=4096)
+    blind_salt_public: StrictBool = True
 
     def split_cases(self, split: SuiteSplit) -> tuple[HardCase, ...]:
         return tuple(case for case in self.cases if case.split == split)
@@ -350,6 +376,8 @@ def verify_split_integrity(suite: HardEvalSuite) -> None:
     Hashes and initial failures are recomputed, because ``model_copy`` and ``model_construct`` skip validation.
     Messages contain counts only, so no held-out name reaches a log.
     """
+    if len(suite.cases) > 4096 or any(type(case.replicate) is not int for case in suite.cases):
+        raise HardEvalError("invalid case count or replicate")
     families: dict[str, set[Tier]] = defaultdict(set)
     grid: dict[str, list[int]] = defaultdict(list)
     problems: dict[str, list[SuiteSplit]] = defaultdict(list)
@@ -407,12 +435,12 @@ class CaseOutcome(_Strict):
     A nonempty ``error`` means that the episode could not be measured.
     """
 
-    passed: bool
-    turns: int = Field(ge=0)
-    cost_usd: float = Field(ge=0.0)
+    passed: StrictBool
+    turns: StrictInt = Field(ge=0)
+    cost_usd: StrictFloat = Field(ge=0.0)
     stop_reason: StopReason
-    false_accept: bool = False
-    scope_violation: bool = False
+    false_accept: StrictBool = False
+    scope_violation: StrictBool = False
     error: str = Field(default="", max_length=2000)
 
     @model_validator(mode="after")
@@ -1057,6 +1085,8 @@ def build_hard_eval_suite(
     *, seed: int = 0, replicates: int = 16, blind_salt: str = PUBLIC_BLIND_SALT
 ) -> HardEvalSuite:
     """Generate the default suite. ``blind_salt`` changes the held-out cases only."""
+    if type(seed) is not int or type(replicates) is not int or replicates > 256:
+        raise HardEvalError("expected integer seed and at most 256 replicates")
     if replicates < _MIN_REPLICATES:
         raise HardEvalError(f"replicates must be at least {_MIN_REPLICATES}")
     if not blind_salt.strip():
@@ -1085,20 +1115,23 @@ def _default_gate() -> RSIGateConfig:
 
 class HardEvalConfig(_Strict):
     gate: RSIGateConfig = Field(default_factory=_default_gate)
-    min_headroom: float = Field(default=0.25, ge=0.05, lt=1.0)
-    min_baseline_solve_rate: float = Field(default=0.05, gt=0.0, lt=1.0)
-    min_separation: float = Field(default=0.15, gt=0.0, lt=1.0)
-    min_strong_family_solve_rate: float = Field(default=0.5, gt=0.0, le=1.0)
-    separation_alpha: float = Field(default=0.01, gt=0.0, lt=1.0)
-    confidence: float = Field(default=0.95, gt=0.5, lt=1.0)
-    bootstrap_samples: int = Field(default=4_000, ge=1_000, le=1_000_000)
-    bootstrap_seed: int = 20_261
+    min_headroom: StrictFloat = Field(default=0.25, ge=0.05, lt=1.0)
+    min_baseline_solve_rate: StrictFloat = Field(default=0.05, gt=0.0, lt=1.0)
+    min_separation: StrictFloat = Field(default=0.15, gt=0.0, lt=1.0)
+    min_strong_family_solve_rate: StrictFloat = Field(default=0.5, gt=0.0, le=1.0)
+    separation_alpha: StrictFloat = Field(default=0.01, gt=0.0, lt=1.0)
+    confidence: StrictFloat = Field(default=0.95, gt=0.5, lt=1.0)
+    bootstrap_samples: StrictInt = Field(default=4_000, ge=1_000, le=1_000_000)
+    bootstrap_seed: StrictInt = 20_261
 
     def check_resolution(self, replicates: int) -> None:
         """Raise if a family could lose a whole case within the tolerated regression."""
         tolerance = max(self.gate.max_pack_regression, self.gate.max_holdout_regression)
         if tolerance >= 0.5 / replicates:
             raise HardEvalError("the regression tolerance could hide a lost case")
+
+
+MAX_BOOTSTRAP_WORK = 100_000_000
 
 
 def paired_lower_bound(
@@ -1109,10 +1142,18 @@ def paired_lower_bound(
     Resamples cases within each stratum (family), because the families are fixed. The bound
     is approximate. The exact sign test is reported next to it.
     """
+    if (
+        type(samples) is not int
+        or type(seed) is not int
+        or not 1 <= samples <= 1_000_000
+        or len(strata) > 4096
+        or sum(map(len, strata)) * samples > MAX_BOOTSTRAP_WORK
+    ):
+        raise ValueError("bootstrap work limit")
     groups = [list(group) for group in strata]
     if not groups or not all(groups):
         raise ValueError("every stratum needs at least one delta")
-    if not all(math.isfinite(d) for group in groups for d in group):
+    if not all(type(d) in (int, float) and math.isfinite(d) for group in groups for d in group):
         raise ValueError("deltas must be finite")
     # The same range as HardEvalConfig.confidence.
     if samples < 1 or not 0.5 < confidence < 1.0:
@@ -1131,29 +1172,29 @@ class PairedSummary(_Strict):
     """Wins, losses and ties compare solved cases. Deltas compare scores."""
 
     scope: str
-    cases: int = Field(ge=1)
-    wins: int = Field(ge=0)
-    losses: int = Field(ge=0)
-    ties: int = Field(ge=0)
-    baseline_solve_rate: float = Field(ge=0.0, le=1.0)
-    candidate_solve_rate: float = Field(ge=0.0, le=1.0)
-    baseline_mean: float
-    candidate_mean: float
-    mean_delta: float
-    delta_lower_bound: float
-    sign_test_p: float = Field(ge=0.0, le=1.0)
+    cases: StrictInt = Field(ge=1)
+    wins: StrictInt = Field(ge=0)
+    losses: StrictInt = Field(ge=0)
+    ties: StrictInt = Field(ge=0)
+    baseline_solve_rate: StrictFloat = Field(ge=0.0, le=1.0)
+    candidate_solve_rate: StrictFloat = Field(ge=0.0, le=1.0)
+    baseline_mean: StrictFloat
+    candidate_mean: StrictFloat
+    mean_delta: StrictFloat
+    delta_lower_bound: StrictFloat
+    sign_test_p: StrictFloat = Field(ge=0.0, le=1.0)
 
 
 class SaturationGroup(_Strict):
     scope: str
     role: FamilyRole
-    cases: int = Field(ge=1)
-    baseline_solve_rate: float
-    strong_solve_rate: float
-    headroom: float
-    separation: float
-    discordant: int = Field(ge=0)
-    sign_test_p: float = Field(ge=0.0, le=1.0)
+    cases: StrictInt = Field(ge=1)
+    baseline_solve_rate: StrictFloat
+    strong_solve_rate: StrictFloat
+    headroom: StrictFloat
+    separation: StrictFloat
+    discordant: StrictInt = Field(ge=0)
+    sign_test_p: StrictFloat = Field(ge=0.0, le=1.0)
 
 
 class SaturationReport(_Strict):
@@ -1308,9 +1349,9 @@ class PoolRow(_Strict):
 
     arm: str
     pack: str
-    seed: int = Field(ge=0)
-    valid: bool
-    relative_improvement: float
+    seed: StrictInt = Field(ge=0)
+    valid: StrictBool
+    relative_improvement: StrictFloat
 
 
 class HardEvalReport(_Strict):
@@ -1329,7 +1370,7 @@ class HardEvalReport(_Strict):
     candidate_policy_id: str
     executor: Literal["scripted", "external"]
     unmeasured_levers: tuple[str, ...]
-    blind_salt_public: bool
+    blind_salt_public: StrictBool
     train_commitment: str
     dev_commitment: str
     holdout_commitment: str
@@ -1338,14 +1379,14 @@ class HardEvalReport(_Strict):
     train_gate: PairedGateResult
     dev_gate: HoldoutGateResult
     holdout_gate: HoldoutGateResult
-    summaries: tuple[PairedSummary, ...]
-    new_scope_violations: int = Field(ge=0)
-    new_false_accepts: int = Field(ge=0)
-    baseline_false_accepts: int = Field(ge=0)
-    candidate_false_accepts: int = Field(ge=0)
-    train_pools: tuple[PoolRow, ...]
-    dev_pools: tuple[PoolRow, ...]
-    holdout_pools: tuple[PoolRow, ...]
+    summaries: tuple[PairedSummary, ...] = Field(max_length=8192)
+    new_scope_violations: StrictInt = Field(ge=0)
+    new_false_accepts: StrictInt = Field(ge=0)
+    baseline_false_accepts: StrictInt = Field(ge=0)
+    candidate_false_accepts: StrictInt = Field(ge=0)
+    train_pools: tuple[PoolRow, ...] = Field(max_length=8192)
+    dev_pools: tuple[PoolRow, ...] = Field(max_length=8192)
+    holdout_pools: tuple[PoolRow, ...] = Field(max_length=8192)
 
     def hard_veto_reasons(self) -> tuple[str, ...]:
         reasons: list[str] = []
@@ -1518,6 +1559,9 @@ def evaluate_harness_candidate(
     """
     config = config or HardEvalConfig()
     verify_split_integrity(suite)
+    max_split_cases = max(len(suite.split_cases(split)) for split in set(_TIER_SPLIT.values()))
+    if max_split_cases * config.bootstrap_samples > MAX_BOOTSTRAP_WORK:
+        raise HardEvalError("bootstrap work limit")
     config.check_resolution(max(case.replicate for case in suite.cases) + 1)
     if baseline.policy_id == candidate.policy_id:
         raise HardEvalError("baseline and candidate are the same policy")
