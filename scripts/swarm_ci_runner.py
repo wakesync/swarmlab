@@ -6,6 +6,10 @@ SwarmLab Phase 2 CI tooling (P2-CI-02). Pure Python stdlib plus
 temp directories, hard process-group timeouts, bounded output capture, and
 self-verified SHA receipts.
 
+CI invocation:
+  Prefer ``python3 -P -B scripts/swarm_ci_runner.py`` in CI so Python never
+  adds ``scripts/`` to ``sys.path[0]`` and never writes ``.pyc`` bytecode.
+
 Subcommands:
   run         Plan and execute deterministic test shards with isolated TMPDIR,
               re-verify clean HEAD after completion, and emit self-verified
@@ -50,6 +54,7 @@ if TYPE_CHECKING:
 
 _SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
 _MAX_METAL_RECEIPT_SOURCE_BYTES: Final[int] = 4 * 1024 * 1024
+_MISSING: Final[object] = object()
 
 
 def _load_metal_receipt_from_source(source_path: Path | None = None) -> ModuleType:
@@ -60,7 +65,7 @@ def _load_metal_receipt_from_source(source_path: Path | None = None) -> ModuleTy
     files that Python would otherwise execute even under ``-B``).
     """
     target = (_SCRIPTS_DIR / "metal_receipt.py") if source_path is None else source_path
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(target, flags)
     except OSError as exc:
@@ -96,15 +101,15 @@ def _load_metal_receipt_from_source(source_path: Path | None = None) -> ModuleTy
     module.__file__ = str(target)
     module.__package__ = ""
     code = compile(source_bytes, str(target), "exec", dont_inherit=True)
-    prev_mod = sys.modules.get("metal_receipt")
+    prev: object = sys.modules.get("metal_receipt", _MISSING)
     sys.modules["metal_receipt"] = module
     try:
         exec(code, module.__dict__)
     except BaseException:
-        if prev_mod is None:
+        if prev is _MISSING:
             sys.modules.pop("metal_receipt", None)
         else:
-            sys.modules["metal_receipt"] = prev_mod
+            sys.modules["metal_receipt"] = cast(ModuleType, prev)
         raise
     return module
 

@@ -4574,3 +4574,60 @@ def test_round5_run_dir_chmod_failure_cleans_up_temp_dir(
     assert len(chmod_targets) == 1
     assert not chmod_targets[0].exists(), f"run_tmp_dir leaked on chmod failure: {chmod_targets[0]}"
     assert list(custom_tmp.iterdir()) == []
+
+
+def test_round6_load_metal_receipt_rejects_fifo_nonblocking_with_zero_fd_leak(
+    tmp_path: Path,
+) -> None:
+    """[Astra P2 + Opus P3-1] FIFO at metal_receipt.py fails closed promptly with zero FD delta."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo not available on this platform")
+
+    fifo_path = tmp_path / "metal_receipt.py"
+    os.mkfifo(fifo_path)
+
+    fd_dir = Path("/proc/self/fd")
+
+    def _open_fd_count() -> int | None:
+        if not fd_dir.is_dir():
+            return None
+        return len(list(fd_dir.iterdir()))
+
+    fds_before = _open_fd_count()
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="not a regular file"):
+        runner._load_metal_receipt_from_source(fifo_path)
+    elapsed = time.monotonic() - start
+    fds_after = _open_fd_count()
+
+    assert elapsed < 1.0, f"FIFO refusal blocked too long: {elapsed:.3f}s"
+    if fds_before is not None and fds_after is not None:
+        assert fds_after == fds_before, (
+            f"FD leak on FIFO refusal: before={fds_before}, after={fds_after}"
+        )
+
+
+def test_round6_load_metal_receipt_restores_missing_vs_none_sys_modules_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P3] Exec errors pop absent sys.modules['metal_receipt'] and restore explicit None."""
+    bad_source = tmp_path / "metal_receipt.py"
+    bad_source.write_text(
+        "raise ValueError('synthetic metal_receipt exec boom')\n", encoding="utf-8"
+    )
+
+    # Case 1: absent entry is popped on exec failure.
+    monkeypatch.delitem(sys.modules, "metal_receipt", raising=False)
+    assert "metal_receipt" not in sys.modules
+    with pytest.raises(ValueError, match="synthetic metal_receipt exec boom"):
+        runner._load_metal_receipt_from_source(bad_source)
+    assert "metal_receipt" not in sys.modules
+
+    # Case 2: explicit None sentinel entry is preserved as None on exec failure.
+    monkeypatch.setitem(sys.modules, "metal_receipt", cast(Any, None))
+    assert "metal_receipt" in sys.modules
+    assert sys.modules["metal_receipt"] is None
+    with pytest.raises(ValueError, match="synthetic metal_receipt exec boom"):
+        runner._load_metal_receipt_from_source(bad_source)
+    assert "metal_receipt" in sys.modules
+    assert sys.modules["metal_receipt"] is None
