@@ -6143,3 +6143,55 @@ def test_inconclusive_checker_stops_fleet(
     assert summary.errors == 1 and summary.passed == summary.rejected == 0
     assert summary.stop_reason == "too many consecutive errors"
     assert len(workers[1].verifies) == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("mixed", "inconsistent signing"),
+        ("timeout", "timed out"),
+        ("weak-accept", "without the primary run's security acceptance"),
+        ("bad-capped", "invalid signed hostile proof"),
+        ("stronger", "differ in security acceptance"),
+    ],
+)
+def test_hostile_proof_preconditions(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], case: str, reason: str
+) -> None:
+    capped = case == "bad-capped"
+    worker = workers[0] if capped else workers[1]
+    worker.signed = case in ("stronger", "bad-capped")
+    primary_runs: list[str] = []
+
+    def alter(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        run = envelope["runner_receipt"]
+        if not body.get("hostile_parent_nonce"):
+            primary_runs.append(run["run_id"])
+            if case == "stronger":
+                envelope["security_acceptance"] = False
+                sign_reply(body, envelope)
+            return
+        if case == "mixed":
+            # Unsigned primary followed by a valid signed mutant.
+            sign_reply(body, envelope)
+        elif case == "timeout":
+            run["timed_out"] = True
+        elif case == "weak-accept":
+            envelope["security_acceptance"] = False
+        elif capped:
+            run["run_id"] = primary_runs[0]
+            sign_reply(body, envelope)
+
+    worker.on_verify = alter
+    gate = PatchGuardGate(
+        AntiVacuityConfig(hostile_commands=(ACCEPT if case == "weak-accept" else REJECT,))
+    )
+    result = _live(
+        problem, tmp_path, workers[0], worker, gate=gate, allow_same_node_witness=capped
+    ).run()
+    receipt = result.receipt
+    assert receipt and receipt.verdict is Verdict.ERROR
+    assert reason in (receipt.failure_reason or "")
+    assert receipt.evidence_level is EvidenceLevel.UNTESTED and not result.promoted
+    assert receipt.signature_hex is None and receipt.hostile_attestations is None
+    assert not receipt.metrics and receipt.metric_value is None

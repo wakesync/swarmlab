@@ -4227,6 +4227,7 @@ def verify_with_remote_witness(
     setup_rejected = False
     hostile_set = hostile_set_digest([sha256_utf8(c) for c in hostile]) if hostile else None
     attestations: list[HostileAttestation] = []
+    acceptance_mismatch = False
     local_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
 
     def attest(
@@ -4454,6 +4455,9 @@ def verify_with_remote_witness(
                     if primary.security_acceptance and not mutant.security_acceptance:
                         detail = "ran without the primary run's security acceptance"
                     elif observation == "proven":
+                        acceptance_mismatch |= (
+                            primary.security_acceptance != mutant.security_acceptance
+                        )
                         detail = None
                     elif observation == "accepted":
                         vacuous = f"hostile mutant #{index} was accepted (exit 0)"
@@ -4605,7 +4609,11 @@ def verify_with_remote_witness(
                         "metrics": {},
                         "timing_samples_s": None,
                         "warmup_samples_s": None,
-                        "failure_reason": "invalid signed hostile proof",
+                        "failure_reason": (
+                            "signed primary and hostile replay differ in security acceptance"
+                            if acceptance_mismatch
+                            else "invalid signed hostile proof"
+                        ),
                     }
                 )
         # The coordinator reached a different conclusion than the Witness signed, for
