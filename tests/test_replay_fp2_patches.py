@@ -1,5 +1,6 @@
 """Replay verdicts with a fake bench in a synthetic repo. No Rust, network or real patch."""
 
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
@@ -36,8 +37,22 @@ sys.exit(code)
 """
 VACUOUS = "REJECTED_VACUOUS: candidate "
 ACCEPTS = VACUOUS + "accepted or failed to refuse short (oracle rc=1, candidate rc=0)"
-MISSES_WORK = VACUOUS + "missed the proof of work in pow-only fails: 'NO: line 9 (check, ): no'"
+INDEX_WORK = "NO: line 9 (bitend, ): the proof of work fails"
+INDEX_OTHER = "NO: line 12 (check, sums/a b): the check fails at entry 0 on card 1"
+FAST_WORK = "NO: a proof of work fails (src/steps.rs:60:5)"
+FAST_OTHER = "NO: a path doesn't lead to its root (src/tree_paths.rs:80:9)"
 SECRET = "_".join(("ghp", "a" * 36))
+
+
+def misses_work(line: str) -> str:
+    return VACUOUS + f"missed the proof of work in pow-only fails: {line!r}"
+
+
+def refuses(oracle: str, line: str) -> str:
+    return VACUOUS + f"refusal diverged on short (oracle={oracle!r}, candidate={line!r})"
+
+
+MISSES_WORK = misses_work(INDEX_OTHER)
 
 
 @pytest.fixture
@@ -53,13 +68,16 @@ def plan(lab: Path, **steps: list[tuple[int, str]]) -> None:
 
 
 def run(lab: Path, capsys: pytest.CaptureFixture[str], *diffs: str) -> tuple[int, list[str]]:
-    paths = [lab / f"{i}.diff" for i in range(len(diffs))]
-    for path, diff in zip(paths, diffs, strict=True):
-        path.write_text(diff)
-    code = replay.main([str(lab / "repo"), *map(str, paths)])
+    names = [f"{i}.diff" for i in range(len(diffs))]
+    for name, diff in zip(names, diffs, strict=True):
+        (lab / name).write_text(diff)
+    # Relative names, because the temp root may lie under a home directory, which is redacted.
+    with contextlib.chdir(lab):
+        code = replay.main([str(lab / "repo"), *names])
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == len(diffs)
-    return code, [line.removeprefix(f"{path}: ") for line, path in zip(lines, paths, strict=True)]
+    assert all(x.startswith(f"{name}: ") for x, name in zip(lines, names, strict=True)), lines
+    return code, [x.split(": ", 1)[1] for x in lines]
 
 
 def edit(word: str, old: str = "old") -> str:
@@ -100,10 +118,6 @@ def test_all_four_verdicts(lab: Path, capsys: pytest.CaptureFixture[str]) -> Non
         ("different output", VACUOUS + "output diverged from base oracle on tick_c1"),
         ("different output", VACUOUS + "fv diverged on fv_check_held"),
         ("different output", VACUOUS + "fv hold diverged from base oracle"),
-        (
-            "different refusal",
-            VACUOUS + "refusal diverged on short (oracle='NO: a (x.rs:1)', candidate='NO: b')",
-        ),
     ],
 )
 def test_wrong_answers_are_evidence(
@@ -145,11 +159,8 @@ def test_wrong_answers_are_evidence(
         (4, VACUOUS + "diverged on short (oracle rc=-9, candidate rc=1)"),
         (4, "REJECTED_VACUOUS: fresh proof oracle mismatch on tick_c1"),
         (4, MISSES_WORK.replace("NO: line", "NO VERDICT: line")),
-        (
-            4,
-            VACUOUS + "refusal diverged on short (oracle='NO: a', candidate='NO: called "
-            "`Result::unwrap()` on an `Err` value: Os { code: 11 }')",
-        ),
+        (4, misses_work(INDEX_WORK[:-3])),
+        (4, misses_work("NO: ")),
         (4, ACCEPTS + "\ncleanup error: [Errno 28] No space left on device"),
         (4, "honest proof failed (3): " + ACCEPTS),
         (0, "{}"),
@@ -189,6 +200,45 @@ def test_accept_codes_belong_to_the_pack() -> None:
             assert kind == ("false accept" if rc in (4, 5) else ""), (text, rc)
 
 
+@pytest.mark.parametrize(
+    ("pid", "work"), [(FP2_INDEX, INDEX_WORK), (FP2_FAST, FAST_WORK)], ids=["index", "fast"]
+)
+def test_a_cut_proof_of_work_refusal_is_no_evidence(pid: str, work: str) -> None:
+    for end in range(len("NO:"), len(work)):
+        assert not replay._wrong_answer(pid, 4, misses_work(work[:end])), work[:end]
+
+
+def test_another_reason_than_the_proof_of_work_is_evidence() -> None:
+    kind = "missed proof of work"
+    assert replay._wrong_answer(FP2_INDEX, 4, misses_work(INDEX_OTHER)) == kind
+    assert replay._wrong_answer(FP2_FAST, 4, misses_work(FAST_OTHER)) == kind
+    # Only the indexer can exit with 1 after a cut line. What is left must show another reason.
+    start = INDEX_OTHER.index("the check")
+    for end in range(len("NO:"), len(INDEX_OTHER)):
+        differs = end > start + len("the ")
+        found = replay._wrong_answer(FP2_INDEX, 4, misses_work(INDEX_OTHER[:end]))
+        assert found == (kind if differs else ""), INDEX_OTHER[:end]
+    # A cut line of fv may hide that the system failed.
+    for end in range(len("NO:"), len(FAST_OTHER)):
+        assert not replay._wrong_answer(FP2_FAST, 4, misses_work(FAST_OTHER[:end]))
+    # Each verifier's own form is needed.
+    assert not replay._wrong_answer(FP2_INDEX, 4, misses_work(FAST_OTHER))
+    assert not replay._wrong_answer(FP2_FAST, 4, misses_work(INDEX_OTHER))
+
+
+def test_different_refusal_needs_two_whole_reasons() -> None:
+    whole = refuses(FAST_WORK, FAST_OTHER)
+    assert replay._wrong_answer(FP2_FAST, 4, whole) == "different refusal"
+    system = "NO: called `Result::unwrap()` on an `Err` value: Os { code: 11 } (src/par.rs:9:5)"
+    assert not replay._wrong_answer(FP2_FAST, 4, refuses(FAST_WORK, system))
+    for end in range(len("NO:"), len(FAST_WORK)):
+        for texts in ((FAST_WORK, FAST_WORK[:end]), (FAST_WORK[:end], FAST_WORK)):
+            assert not replay._wrong_answer(FP2_FAST, 4, refuses(*texts)), texts
+    for text in (FAST_OTHER, system):
+        for end in range(len("NO:"), len(text)):
+            assert not replay._wrong_answer(FP2_FAST, 4, refuses(FAST_WORK, text[:end]))
+
+
 def test_failing_base_is_never_a_rejection(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
     plan(lab, bad=[(4, ACCEPTS)], old=[(1, "[Errno 28] No space left on device")])
     code, (line,) = run(lab, capsys, edit("bad"))
@@ -218,6 +268,12 @@ def test_credentials_are_redacted_in_every_shown_text(
     monkeypatch.setattr(replay, "_stage", Mock(side_effect=OSError(f"no {SECRET}")))
     assert ": could not run ([REDACTED])" in shown(edit("fine"))
     monkeypatch.undo()
+
+
+def test_home_directory_in_a_path_is_masked(capsys: pytest.CaptureFixture[str]) -> None:
+    assert replay.main(["repo", "/".join(("", "home", "someone", "none.diff"))]) == 2
+    out = capsys.readouterr().out
+    assert out == "[REDACTED]/none.diff: could not run (unreadable patch: FileNotFoundError)\n"
 
 
 def test_gate_reasons_are_redacted(
@@ -269,3 +325,5 @@ def test_help_states_the_limits(capsys: pytest.CaptureFixture[str]) -> None:
     assert "one sampled pass, not proof: the bench draws random probes" in text
     assert "Repeat the replay several times before relying on it" in text
     assert "redacted on a best effort basis" in text
+    assert "that this script recognizes as proof of a wrong answer" in text
+    assert "This neither clears the patch nor proves it bad" in text

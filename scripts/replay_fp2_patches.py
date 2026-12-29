@@ -12,14 +12,16 @@ Verdicts:
   survives        one run of the pack's verifier command exited 0 with valid output. That is one
                   sampled pass, not proof: the bench draws random probes, so a bad patch can pass
                   once. Repeat the replay several times before relying on it.
-  rejected        the gate refused the patch, without running it. Or the bench reported a wrong
-                  answer by the candidate itself (a false accept, a missed proof of work, a
-                  different output or a different refusal) in two patched runs, of the same kind
-                  both times, while the unpatched base passed in between.
-  does not apply  `git apply` refuses the patch on the pinned base
+  rejected        the gate refused the patch, without running it. Or two patched runs, with a
+                  passing run of the unpatched base in between, both ended with a message of the
+                  driver that this script recognizes as proof of a wrong answer, of the same kind:
+                  a false accept, a missed proof of work, a different output or a different
+                  refusal. A refusal line that may have been cut short is not proof.
+  does not apply  `git apply --check` refuses the patch on the pinned base (exit code 1)
   could not run   everything else, even if it repeats: missing tools, compile errors, timeouts,
                   full disks, killed processes, refused valid proofs, invalid output, a failing
-                  base. The patch may still be at fault, so read the reason.
+                  base, messages that are not recognized. This neither clears the patch nor
+                  proves it bad, so read the reason.
 
 Shown text is redacted on a best effort basis, so check it before sharing. A suspected credential
 blanks the whole reason or path.
@@ -30,6 +32,7 @@ Exit code: 0 if all survive, 1 if any is rejected or does not apply, 2 if any co
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess
@@ -56,6 +59,7 @@ NOT_RUN = "could not run"
 # uses that code and some of these words for killed processes and broken scratch files too, so a
 # candidate's return code, where shown, must be one that accepts a toy proof.
 ACCEPT_CODES = {fp2.FP2_INDEX: ("0",), fp2.FP2_FAST: ("4", "5")}
+QUOTED = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""  # as repr() prints a string
 EVIDENCE = (
     ("false accept", r"accepted .+"),
     (
@@ -64,15 +68,21 @@ EVIDENCE = (
     ),
     ("false accept", r"candidate accepted fresh invalid proof \S+ \(rc=(?P<rc>-?\d+)\)"),
     ("false accept", r"candidate fv failed/diverged on invalid proof \S+ \(rc=(?P<rc>-?\d+)\)"),
-    ("missed proof of work", r"candidate missed the proof of work in .+: ['\"]NO: .+"),
+    ("missed proof of work", rf"candidate missed the proof of work in .+: (?P<said>{QUOTED})"),
     ("different output", r"candidate (verifier output|fv hold) diverged from base oracle"),
     ("different output", r"candidate output diverged from base oracle on \S+"),
     ("different output", r"candidate fv diverged on \S+"),
     (
         "different refusal",
-        r"candidate refusal diverged on .+ \(oracle=['\"]NO: .+, candidate=['\"]NO: .+\)",
+        rf"candidate refusal diverged on .+ \(oracle=(?P<oracle>{QUOTED}), candidate=(?P<said>{QUOTED})\)",
     ),
 )
+# How each verifier refuses, and its reason for a bad proof of work. The indexer exits with 1 even
+# if its line was cut short by a full disk. fv names the place last, so its line shows its end.
+REFUSALS = {
+    fp2.FP2_INDEX: (r"NO: line \d+ \(\w+, [^()]*\): (?P<why>.+)", "the proof of work fails"),
+    fp2.FP2_FAST: (r"NO: (?P<why>.+) \(\S+\.rs:\d+:\d+\)", "a proof of work fails"),
+}
 # fv reports every panic as a refusal, also one that a failed system call caused.
 SYSTEM_ERROR = re.compile(r"`Err` value|\bOs \{|os error")
 
@@ -84,6 +94,22 @@ class Result(NamedTuple):
     kind: str = ""
 
 
+def _refuses_otherwise(problem_id: str, said: str, oracle: str | None) -> bool:
+    """Whether a refusal differs from the right one, and is not just a piece of it.
+
+    A line that was cut short is a prefix of the whole line.
+    """
+    form, work = REFUSALS[problem_id]
+    line = ast.literal_eval(said)
+    match = re.fullmatch(form, line)
+    if match is None:
+        return False
+    if oracle is None:
+        return not work.startswith(match["why"])
+    # The oracle's line may be the one that was cut. The candidate's has its end.
+    return not line.startswith(ast.literal_eval(oracle))
+
+
 def _wrong_answer(problem_id: str, returncode: int, stderr: str) -> str:
     """The kind of wrong answer that the driver's only line of output proves, or ``""``."""
     text = stderr.strip()
@@ -91,8 +117,14 @@ def _wrong_answer(problem_id: str, returncode: int, stderr: str) -> str:
         return ""
     for kind, pattern in EVIDENCE:
         if match := re.fullmatch("REJECTED_VACUOUS: " + pattern, text):
-            code = match.groupdict().get("rc")
-            return kind if code is None or code in ACCEPT_CODES[problem_id] else ""
+            found = match.groupdict()
+            if "rc" in found and found["rc"] not in ACCEPT_CODES[problem_id]:
+                return ""
+            if "said" in found and not _refuses_otherwise(
+                problem_id, found["said"], found.get("oracle")
+            ):
+                return ""
+            return kind
     return ""
 
 
