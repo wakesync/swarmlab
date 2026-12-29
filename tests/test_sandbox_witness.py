@@ -590,6 +590,27 @@ def test_docker_timeout_needs_a_confirmed_removal(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("code", [0, 3])
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_docker_timeout_removes_the_container_even_if_the_client_exited(
+    tmp_path: Path, docker: FakeDocker, family: Family, code: int, confirmed: bool
+) -> None:
+    # The client reports a known code, but its child holds the pipes until the deadline.
+    client = "exec " + shlex.join(family.script(f"sys.exit({code})", hold=True))
+    backend = docker.answer(client, "exit 0" if confirmed else "exit 1", "exit 1")
+    request = ExecutionRequest(tmp_path, ("true",), 3, {})
+    if confirmed:
+        out = backend.run(request)
+        assert (out.returncode, out.timed_out) == (code, True)
+        assert docker.calls() == ["run", "rm"]
+    else:
+        with pytest.raises(RuntimeError, match="not confirmed"):
+            backend.run(request)
+        assert docker.calls() == ["run", "rm", "container"]
+    assert family.gone()
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize("rm", ["exit 0", "exit 1"])
 def test_docker_interrupt_removes_the_container_once(
     tmp_path: Path, docker: FakeDocker, family: Family, rm: str
@@ -673,6 +694,23 @@ def test_every_mutant_must_be_rejected_for_oracle_evidence(
     assert challenge(pinned, LocalProcessBackend("fixture"), FAILS).evidence_level is (
         EvidenceLevel.LIMITED
     )
+
+
+@pytest.mark.parametrize("ceiling", [EvidenceLevel.VERIFIED_ORACLE, EvidenceLevel.LIMITED])
+def test_evidence_needs_both_the_reducer_and_the_ceiling(
+    pinned: tuple[Path, ProblemSpec, Attempt],
+    monkeypatch: pytest.MonkeyPatch,
+    ceiling: EvidenceLevel,
+) -> None:
+    def fixed(*_args: object) -> EvidenceLevel:
+        return ceiling
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.max_evidence_level", fixed)
+    weak = challenge(pinned, LocalProcessBackend("fixture"), FAILS)
+    strong = challenge(pinned, Jailed(), FAILS)
+    assert weak.verdict is Verdict.PASS and strong.verdict is Verdict.PASS
+    assert weak.evidence_level is EvidenceLevel.LIMITED  # even if the ceiling allows more
+    assert strong.evidence_level is ceiling
 
 
 def test_primary_output_is_judged_before_a_refused_mutant(
@@ -791,7 +829,14 @@ def test_interrupt_between_two_steps_still_stops_the_group(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("lost", ["exit", "signalled", "reaped", "removed"])
+@pytest.mark.parametrize(
+    ("lost", "code"),
+    [
+        *((lost, 125) for lost in ("exit", "signalled", "reaped", "removed")),
+        # With a known code the interrupt is the only reason to remove the container.
+        *((lost, code) for lost in ("exit", "signalled", "reaped") for code in (0, 3)),
+    ],
+)
 @needs_waitid
 def test_interrupt_after_each_step_cleans_up_and_comes_out(
     tmp_path: Path,
@@ -799,11 +844,12 @@ def test_interrupt_after_each_step_cleans_up_and_comes_out(
     family: Family,
     monkeypatch: pytest.MonkeyPatch,
     lost: str,
+    code: int,
 ) -> None:
     original = KeyboardInterrupt(lost)
     lose(monkeypatch, lost, original)
-    # The client leaves a child in its group and reports that the outcome is unknown.
-    client = "exec " + shlex.join(family.script("sys.exit(125)"))
+    # The client leaves a child in its group. Code 125 says that the outcome is unknown.
+    client = "exec " + shlex.join(family.script(f"sys.exit({code})"))
     with pytest.raises(KeyboardInterrupt) as caught:
         docker.answer(client).run(ExecutionRequest(tmp_path, ("true",), 30, {}))
     assert caught.value is original
@@ -898,6 +944,8 @@ def test_local_backend_runs_every_mutant(pinned: tuple[Path, ProblemSpec, Attemp
     receipt = challenge(pinned, LocalProcessBackend("fixture"), FAILS, SCORE)
     assert receipt.verdict is Verdict.REJECTED_VACUOUS
     assert receipt.failure_reason == "anti-vacuity: hostile mutant #1 was accepted (exit 0)"
+    # The primary did report a score, but only a pass may carry it.
+    assert receipt.metric_value is None and receipt.metrics == {}
 
 
 def test_exit_code_failure_scores_zero(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
