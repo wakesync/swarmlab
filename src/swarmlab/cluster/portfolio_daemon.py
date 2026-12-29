@@ -1,23 +1,32 @@
 """Tick-driven portfolio supervision. Dispatchers enqueue work and return promptly."""
 
-import errno
 import json
 import logging
 import math
-import os
-import stat
-import tempfile
+import os as os  # Re-exported: callers patch file primitives through this module.
+import re
+import socket
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from pathlib import Path
 from threading import BoundedSemaphore, Event, Lock, Thread
 from typing import Any, cast
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
+from swarmlab.cluster._ops_bounded import check_target, loads_json, read_file, write_file
 from swarmlab.cluster.host_pressure import parse_host_pressure
 from swarmlab.cluster.registry import (
     WorkerRecord,
@@ -29,6 +38,21 @@ from swarmlab.cluster.registry import (
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
+MAX_WIRE_SLOTS = 1 << 20
+MAX_WIRE_INT = (1 << 53) - 1
+MAX_ROUTER_POOLS = 1024
+MAX_HILLS = 4096
+# Each reservation is a row in the state file, which has its own size limit.
+MAX_TRACKED_SLOTS = 16_384
+MAX_TIMEOUT_S = 86400.0
+MAX_POLL_WORKERS = 1024
+MAX_TOKEN_CHARS = 4096
+MAX_URL_CHARS = 4096
+MAX_NAME_CHARS = 1024
+MAX_ERROR_CHARS = 1024
+MAX_STDERR_TAIL_CHARS = 4096
+_CUT_RETRY_S = 0.05
+_DISPATCH_ID_RE = re.compile(r"d-([0-9]{1,18})-([0-9]{1,18})")
 _READ_CHUNK_BYTES = 16384
 _NO_ROOM = PoolHeadroom(0, 0)
 type Payload = Mapping[str, object]
@@ -46,11 +70,13 @@ def _mapping(value: object) -> Payload:
 def _count(value: object) -> int:
     if type(value) is not int or value < 0:
         raise ValueError("expected nonnegative slot count")
+    if value > MAX_WIRE_SLOTS:
+        raise ValueError(f"slot count must be <= {MAX_WIRE_SLOTS}")
     return value
 
 
 def _positive_int(value: object) -> int:
-    if type(value) is not int or value < 1:
+    if type(value) is not int or not 1 <= value <= MAX_WIRE_INT:
         raise ValueError("expected positive integer")
     return value
 
@@ -65,8 +91,9 @@ def _seconds(value: object) -> float:
     if (
         not isinstance(value, (float, int))
         or isinstance(value, bool)
+        # Before isfinite, which overflows on a huge int.
+        or not 0 <= value <= MAX_WIRE_INT
         or not math.isfinite(value)
-        or value < 0
     ):
         raise ValueError("invalid duration")
     return float(value)
@@ -76,6 +103,8 @@ def _positive_seconds(value: object) -> float:
     sec = _seconds(value)
     if sec <= 0:
         raise ValueError("duration must be > 0")
+    if sec > MAX_TIMEOUT_S:
+        raise ValueError(f"duration must be <= {MAX_TIMEOUT_S}")
     return sec
 
 
@@ -84,12 +113,16 @@ def _token(value: object) -> str | None:
         return None
     if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ValueError("invalid auth token")
+    if len(value) > MAX_TOKEN_CHARS:
+        raise ValueError("auth token is too long")
     return value
 
 
 def _nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"expected non-empty {name}")
+    if len(value) > MAX_NAME_CHARS:
+        raise ValueError(f"{name} must be at most {MAX_NAME_CHARS} characters")
     return value
 
 
@@ -149,6 +182,8 @@ def parse_router_snapshot(payload: Payload, *, safety_margin: int = 0) -> Router
     backends = _mapping(data.get("oss_backends", {}))
     caps = _mapping(data.get("oss_limits", {}))
     used = _mapping(data.get("oss_inflight", {}))
+    if max(len(limits), len(backends), len(caps)) > MAX_ROUTER_POOLS:
+        raise ValueError(f"router status must have at most {MAX_ROUTER_POOLS} pools")
     oss_limit = 0
     oss_free = 0
     for name in backends.keys() | caps.keys():
@@ -225,6 +260,8 @@ def adjust_headroom_for_active_rollouts(
 
 
 def _url(url: str) -> str:
+    if len(url) > MAX_URL_CHARS:
+        raise ValueError("URL is too long")
     parts = urlsplit(url)
     if (
         parts.scheme not in ("http", "https")
@@ -243,6 +280,57 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class _Connections(HTTPHandler, HTTPSHandler):
+    """Keeps the current connection, so that a watchdog can cut it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.current: HTTPConnection | None = None
+        # The connection gives its socket up once the response headers are in.
+        self.body: socket.socket | None = None
+
+    def _track(self, kind: type[HTTPConnection]) -> Callable[..., HTTPConnection]:
+        def connect(host: str, **kwargs: Any) -> HTTPConnection:
+            self.current = kind(host, **kwargs)
+            return self.current
+
+        return connect
+
+    def http_open(self, req: Request) -> HTTPResponse:
+        return self.do_open(self._track(HTTPConnection), req)
+
+    def https_open(self, req: Request) -> HTTPResponse:
+        return self.do_open(self._track(HTTPSConnection), req)
+
+    @contextmanager
+    def cut_after(self, seconds: float) -> Generator[None]:
+        """The socket timeout restarts on every byte, so a slow trickle needs its own limit."""
+        finished, expired = Event(), Event()
+
+        def watch() -> None:
+            if finished.wait(seconds):
+                return
+            expired.set()
+            # Repeat: at the deadline the connection may not have a socket yet.
+            while True:
+                sock = self.body or (None if self.current is None else self.current.sock)
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                if finished.wait(_CUT_RETRY_S):
+                    return
+
+        Thread(target=watch, name="swarmlab-fetch-deadline", daemon=True).start()
+        try:
+            yield
+        except Exception as exc:
+            if expired.is_set():
+                raise TimeoutError("response deadline exceeded") from exc
+            raise
+        finally:
+            finished.set()
+
+
 def _fetch(
     url: str,
     timeout: float,
@@ -256,8 +344,9 @@ def _fetch(
     total = 0
     # ProxyHandler({}) disables ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars
     # so local/private-mesh probes cannot be intercepted or leak auth tokens.
-    opener = build_opener(ProxyHandler({}), _NoRedirect())
-    with opener.open(request, timeout=timeout) as response:
+    connections = _Connections()
+    opener = build_opener(ProxyHandler({}), _NoRedirect(), connections)
+    with connections.cut_after(timeout), opener.open(request, timeout=timeout) as response:
         read_chunk: Callable[[int], bytes] = getattr(response, "read1", response.read)
         while True:
             remaining = deadline - time.monotonic()
@@ -267,7 +356,8 @@ def _fetch(
             if fp is not None:
                 raw_stream = getattr(fp, "raw", None)
                 raw_sock = getattr(raw_stream, "_sock", None)
-                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                if isinstance(raw_sock, socket.socket):
+                    connections.body = raw_sock
                     raw_sock.settimeout(remaining)
             to_read = min(_READ_CHUNK_BYTES, MAX_STATE_BYTES + 1 - total)
             chunk = read_chunk(to_read)
@@ -277,7 +367,10 @@ def _fetch(
             if total > MAX_STATE_BYTES:
                 raise ValueError("response too large")
             chunks.append(chunk)
-    return _mapping(json.loads(b"".join(chunks)))
+        # A cut connection reads like a normal end of body.
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"read deadline exceeded for {url}")
+    return _mapping(loads_json(b"".join(chunks)))
 
 
 class RouterHeadroomProbe:
@@ -310,7 +403,7 @@ class RouterHeadroomProbe:
                 self.fetcher(self.url, self.timeout), safety_margin=self.margin
             )
         except Exception as exc:
-            self.last_error = repr(exc)
+            self.last_error = repr(exc)[:MAX_ERROR_CHARS]
             return None
         self.last_error = None
         return snapshot
@@ -355,6 +448,8 @@ class WorkerHealthPoller:
         self.registry = registry
         self.timeout = _positive_seconds(timeout_s)
         self.max_workers = _positive_int(max_workers)
+        if self.max_workers > MAX_POLL_WORKERS:
+            raise ValueError(f"max_workers must be <= {MAX_POLL_WORKERS}")
         token = _token(worker_token)
         headers = {"X-Swarmlab-Worker-Token": token} if token else None
         self.probe: Callable[[WorkerRecord], Payload] = probe or (
@@ -593,6 +688,8 @@ class PortfolioSupervisor:
         with self._lock:
             if hill.hill_id in self._hills or hill.active_slots:
                 raise ValueError("expected new idle hill")
+            if len(self._hills) >= MAX_HILLS:
+                raise ValueError(f"at most {MAX_HILLS} hills")
             self._hills[hill.hill_id] = hill
 
     def remove_hill(self, hill_id: str) -> bool:
@@ -654,6 +751,8 @@ class PortfolioSupervisor:
         and stderr history) is carried over
         for hills still present; hills absent from ``desired_hills`` are dropped.
         """
+        if len(desired_hills) > MAX_HILLS:
+            raise ValueError(f"at most {MAX_HILLS} hills")
         with self._lock:
             if self._slots or self._reservations:
                 raise ValueError("cannot reconcile hills while reservations are active")
@@ -862,7 +961,8 @@ class PortfolioSupervisor:
         _flag(backpressure)
         if not isinstance(stderr_tail, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("stderr_tail must be a str")
-        stderr_tail = stderr_tail.strip()
+        # Kept in the state file, where a long one could block every later save.
+        stderr_tail = stderr_tail.strip()[-MAX_STDERR_TAIL_CHARS:]
         _flag(release_slot)
         if worker_id is not None:
             _nonempty_str(worker_id, "worker_id")
@@ -998,6 +1098,13 @@ class PortfolioSupervisor:
                     assert raw_headroom is not None
                     effective_headroom = raw_headroom
 
+                room = max(0, MAX_TRACKED_SLOTS - sum(self._slots.values()))
+                if effective_headroom.frontier_slots + effective_headroom.oss_slots > room:
+                    frontier_room = min(room, effective_headroom.frontier_slots)
+                    effective_headroom = PoolHeadroom(
+                        frontier_room, min(room - frontier_room, effective_headroom.oss_slots)
+                    )
+
                 tracked: Counter[str] = Counter()
                 for (_, worker, _), count in self._slots.items():
                     tracked[worker] += count
@@ -1060,12 +1167,12 @@ class PortfolioSupervisor:
                     try:
                         self.dispatcher(item.hill_id, item.worker_id, item.url)
                     except Exception as exc:
-                        tail = repr(exc)
+                        tail = repr(exc)[:MAX_ERROR_CHARS]
                         with self._lock:
                             if item.dispatch_id in self._reservations:
                                 self._consume_reservation_locked(item.dispatch_id)
                             self._record_infra_error_locked(item.hill_id, tail)
-                        errors.append(f"{item.hill_id}/{item.worker_id}: {exc!r}")
+                        errors.append(f"{item.hill_id}/{item.worker_id}: {tail}")
                         processed += 1
                     else:
                         sent.append((item.hill_id, item.worker_id, item.url))
@@ -1099,10 +1206,7 @@ class PortfolioSupervisor:
         extra: Mapping[str, object] | None = None,
     ) -> Path:
         target = Path(path)
-        if target.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink state path: {target}")
-        if target.exists() and target.is_dir():
-            raise ValueError(f"state path is a directory: {target}")
+        check_target(target, "state")
         reserved_keys = frozenset(
             {
                 "version",
@@ -1151,64 +1255,17 @@ class PortfolioSupervisor:
             }
             if extra_map is not None:
                 state.update(extra_map)
-        raw = json.dumps(state).encode("utf-8")
-        if len(raw) > MAX_STATE_BYTES:
-            raise ValueError("state too large")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp = Path(handle.name)
-            try:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-        try:
-            if target.is_symlink():
-                raise ValueError(f"refusing to overwrite symlink state path: {target}")
-            if target.exists() and target.is_dir():
-                raise ValueError(f"state path is a directory: {target}")
-            os.replace(tmp, target)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        return target
+        raw = json.dumps(state, allow_nan=False).encode("utf-8")
+        if len(raw) <= MAX_STATE_BYTES:
+            # ``extra`` is free-form. Never replace a good file with one that load would refuse.
+            loads_json(raw)
+        return write_file(target, raw, max_bytes=MAX_STATE_BYTES, what="state")
 
     def load_state(self, path: Path | str, *, replace: bool = False) -> int:
         _flag(replace)
         source = Path(path)
         with self._ticks:
-            if source.is_symlink():
-                raise ValueError(f"refusing symlink state path: {source}")
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            try:
-                fd = os.open(source, flags)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValueError(f"refusing symlink state path: {source}") from exc
-                raise
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f"state path must be a regular file: {source}")
-                if st.st_size > MAX_STATE_BYTES:
-                    raise ValueError(f"state file exceeds maximum size ({MAX_STATE_BYTES} bytes)")
-                handle = os.fdopen(fd, "rb")
-                fd = -1
-                with handle:
-                    raw = handle.read(MAX_STATE_BYTES + 1)
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-            if len(raw) > MAX_STATE_BYTES:
-                raise ValueError(f"state file exceeds maximum size ({MAX_STATE_BYTES} bytes)")
+            raw = read_file(source, max_bytes=MAX_STATE_BYTES, what="state")
 
             hills: dict[str, HillSpec] = {}
             slots: Counter[tuple[str, str, int | None]] = Counter()
@@ -1216,10 +1273,13 @@ class PortfolioSupervisor:
             totals: Counter[str] = Counter()
             identities: dict[str, tuple[int | None, str]] = {}
             try:
-                state = _mapping(json.loads(raw.decode("utf-8")))
+                state = _mapping(loads_json(raw))
                 if _count(state["version"]) != 1:
                     raise ValueError("state version")
-                for entry in _array(state["hills"]):
+                hill_rows = _array(state["hills"])
+                if len(hill_rows) > MAX_HILLS:
+                    raise ValueError(f"at most {MAX_HILLS} hills")
+                for entry in hill_rows:
                     fields: dict[str, Any] = dict(_mapping(entry))
                     fields["required_tags"] = frozenset(_array(fields["required_tags"]))
                     tails = _array(fields.get("recent_stderr_tails", []))
@@ -1253,6 +1313,9 @@ class PortfolioSupervisor:
                     totals[h] += _count(n)
                 if any(totals[k] != v.active_slots for k, v in hills.items()):
                     raise ValueError("slot mismatch")
+                # Before the loop below makes one reservation per counted slot.
+                if sum(totals.values()) > MAX_TRACKED_SLOTS:
+                    raise ValueError(f"at most {MAX_TRACKED_SLOTS} reserved slots")
                 if "reservations" in state:
                     res_counts: Counter[tuple[str, str, int | None]] = Counter()
                     for row in _array(state["reservations"]):
@@ -1315,15 +1378,10 @@ class PortfolioSupervisor:
                 self._worker_identities = identities
                 # Advance monotonic counters past any restored d-<tick>-<seq> ids.
                 for did_str in reservations:
-                    parts_id = did_str.split("-")
-                    if (
-                        len(parts_id) == 3
-                        and parts_id[0] == "d"
-                        and parts_id[1].isdigit()
-                        and parts_id[2].isdigit()
-                    ):
-                        self._tick_seq = max(self._tick_seq, int(parts_id[1]))
-                        self._dispatch_seq = max(self._dispatch_seq, int(parts_id[2]))
+                    match = _DISPATCH_ID_RE.fullmatch(did_str)
+                    if match is not None:
+                        self._tick_seq = max(self._tick_seq, int(match[1]))
+                        self._dispatch_seq = max(self._dispatch_seq, int(match[2]))
             return len(hills)
 
 

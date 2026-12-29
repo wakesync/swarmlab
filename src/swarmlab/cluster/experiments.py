@@ -25,6 +25,7 @@ from swarmlab.adapters.osint.egress_proxy import ProxyReceiptLog
 from swarmlab.adapters.osint.viewport import project_public_id
 from swarmlab.contracts import CohortRunPlan, CohortSpec, canonical_json, sha256_text
 
+from ._ops_bounded import write_file
 from .board import BoardPost, verify_chain
 from .ed25519 import generate_keypair
 from .fleet_board import FleetBoard, FleetBoardConfig
@@ -32,6 +33,10 @@ from .fleet_board import FleetBoard, FleetBoardConfig
 _ARMS = ("solo", "whisper_board", "fork_and_compound")
 type Direction = Literal["maximize", "minimize"]
 _MAX_ROUND_GAIN = 1 + 2 + 4  # 1 + seed % 3 + 4 * hint
+MAX_ROUNDS = 100
+MAX_ID_CHARS = 256
+MAX_WIRE_INT = (1 << 63) - 1
+MAX_REPORT_BYTES = 256 << 20
 
 
 class _Record(BaseModel):
@@ -48,7 +53,7 @@ class _Record(BaseModel):
 
 
 class _Config(_Record):
-    shared_seed: int = Field(default=42, ge=0, le=2**63 - 1)
+    shared_seed: int = Field(default=42, ge=0, le=MAX_WIRE_INT)
     model_id: str = "scripted"
     provider: str = "offline"
     max_budget_usd: float = Field(default=1.0, gt=0)
@@ -79,7 +84,7 @@ class _Config(_Record):
 
 class CollaborativeLiftConfig(_Config):
     agents_per_cohort: int = Field(default=3, ge=1, le=666)
-    rounds: int = Field(default=4, ge=1, le=100)
+    rounds: int = Field(default=4, ge=1, le=MAX_ROUNDS)
     direction: Direction = "maximize"
     baseline_metric: float = 0.0
 
@@ -121,16 +126,17 @@ def make_collaborative_lift_plan(
 
 
 class EpisodeOutcome(_Record):
-    episode_id: str = Field(pattern=r"^\S+$")
-    cohort_id: str
-    seed: int = Field(ge=0)
-    round_index: int = Field(ge=0)
+    episode_id: str = Field(pattern=r"^\S+$", max_length=MAX_ID_CHARS)
+    cohort_id: str = Field(max_length=MAX_ID_CHARS)
+    # The last seed is shared_seed + agent_count - 1, which may pass 2**63.
+    seed: int = Field(ge=0, le=2 * MAX_WIRE_INT)
+    round_index: int = Field(ge=0, lt=MAX_ROUNDS)
     passed: bool
     verified: bool
     metric: float | None = None
-    board_reads: int = Field(default=0, ge=0)
-    parent_episode_id: str | None = None
-    dead_end: str | None = Field(default=None, pattern=r"^\S+$")
+    board_reads: int = Field(default=0, ge=0, le=MAX_WIRE_INT)
+    parent_episode_id: str | None = Field(default=None, max_length=MAX_ID_CHARS)
+    dead_end: str | None = Field(default=None, pattern=r"^\S+$", max_length=MAX_ID_CHARS)
 
 
 class CohortLiftMetrics(_Record):
@@ -638,9 +644,11 @@ def run_evidence_relay_offline(config: EvidenceRelayConfig, tmp_dir: Path) -> Ev
         expected_shards=config.shard_count,
     )
     report = EvidenceRelayReport(config=config, plan=plan, export=export, verdict=verdict)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=tmp_dir) as stage:
-        path = Path(stage) / "evidence-relay.json"
-        path.write_text(report.to_canonical_json(), encoding="utf-8")
-        path.replace(tmp_dir / path.name)
+    write_file(
+        tmp_dir / "evidence-relay.json",
+        report.to_canonical_json().encode("utf-8"),
+        max_bytes=MAX_REPORT_BYTES,
+        what="report",
+        mode=0o644,
+    )
     return report

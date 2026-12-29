@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -28,6 +29,9 @@ __all__ = [
 
 MAX_PRESSURE_BPS = 10000
 MAX_PROC_READ_BYTES = 4096
+MAX_VCPUS = 65536
+MAX_WIRE_KEYS = 64
+_DECIMAL_RE = re.compile(r"[0-9]{1,20}(?:\.[0-9]{1,20})?")
 
 _PSI_PERCENT_KEYS: tuple[str, ...] = (
     "cpu_some_avg10",
@@ -110,7 +114,7 @@ class HostPressureSnapshot:
         _require_finite_nonneg_float(self.io_some_avg10, "io_some_avg10", maximum=100.0)
         _require_finite_nonneg_float(self.io_full_avg10, "io_full_avg10", maximum=100.0)
         _require_finite_nonneg_float(self.load1, "load1")
-        _require_int(self.vcpus, "vcpus", minimum=1)
+        _require_int(self.vcpus, "vcpus", minimum=1, maximum=MAX_VCPUS)
         _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=MAX_PRESSURE_BPS)
         _require_bool(self.saturated, "saturated")
         if not self.available:
@@ -150,7 +154,7 @@ def compute_host_pressure(
 ) -> HostPressureSnapshot:
     """Compute exact integer ``pressure_bps`` (0..10000) and ``saturated`` flag."""
     avail = _require_bool(available, "available")
-    vcpus_clean = _require_int(vcpus, "vcpus", minimum=1)
+    vcpus_clean = _require_int(vcpus, "vcpus", minimum=1, maximum=MAX_VCPUS)
     load1_clean = _require_finite_nonneg_float(load1, "load1")
 
     if not avail:
@@ -216,18 +220,22 @@ def compute_host_pressure(
 
 
 def _read_bounded_text(path: Path) -> str | None:
-    """Non-blocking, symlink-safe, strictly bounded read of a procfs or cgroup file."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    """Non-blocking, symlink-safe, strictly bounded read of a procfs or cgroup file.
+
+    These files report ``st_size == 0``, so only the bytes read can show an oversized one.
+    That is refused: a cut line could still parse as a smaller number.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
         chunks: list[bytes] = []
-        remaining = MAX_PROC_READ_BYTES
+        remaining = MAX_PROC_READ_BYTES + 1
         while remaining > 0:
             chunk = os.read(fd, remaining)
             if not chunk:
@@ -238,27 +246,29 @@ def _read_bounded_text(path: Path) -> str | None:
         return None
     finally:
         os.close(fd)
+    if remaining <= 0:
+        return None
     try:
         return b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError:
         return None
 
 
+def _parse_decimal(raw: str) -> float | None:
+    """The kernel prints plain decimals. ``float`` alone would also take ``1_0`` or ``nan``."""
+    return float(raw) if _DECIMAL_RE.fullmatch(raw) else None
+
+
 def _parse_psi_float(raw: str) -> float | None:
-    try:
-        val = float(raw)
-    except (ValueError, OverflowError):
-        return None
-    if not math.isfinite(val) or val < 0.0:
-        return None
-    return min(100.0, val)
+    val = _parse_decimal(raw)
+    return None if val is None else min(100.0, val)
 
 
 def _parse_psi_text(text: str) -> tuple[float, float, float] | None:
     """Parse Linux PSI file into ``(some_avg10, some_avg60, full_avg10)``.
 
-    Returns ``None`` if the file is malformed or lacks a valid ``some avg10``
-    entry. Missing ``full`` lines (normal for ``/proc/pressure/cpu`` on older
+    Returns ``None`` if the file is malformed, repeats a line or key, or lacks a
+    valid ``some avg10`` entry. Missing ``full`` lines (normal for ``/proc/pressure/cpu`` on older
     kernels) default ``full_avg10`` to ``0.0``.
     """
     some_avg10: float | None = None
@@ -274,11 +284,15 @@ def _parse_psi_text(text: str) -> tuple[float, float, float] | None:
         kind = parts[0]
         if kind not in {"some", "full"}:
             return None
+        if saw_full if kind == "full" else some_avg10 is not None:
+            return None
         kv: dict[str, str] = {}
         for token in parts[1:]:
             if "=" not in token:
                 return None
             key, val = token.split("=", 1)
+            if key in kv:
+                return None
             kv[key] = val
         if kind == "some":
             if "avg10" not in kv:
@@ -322,13 +336,8 @@ def _read_load1(path: Path) -> float:
     tokens = text.split()
     if not tokens:
         return 0.0
-    try:
-        val = float(tokens[0])
-    except (ValueError, OverflowError):
-        return 0.0
-    if not math.isfinite(val) or val < 0.0:
-        return 0.0
-    return val
+    val = _parse_decimal(tokens[0])
+    return 0.0 if val is None else val
 
 
 def _merge_psi(
@@ -354,10 +363,16 @@ def sample_host_pressure(
     when ``/proc/pressure/*`` (and optional ``cgroup_dir``) are missing,
     unreadable, or encounter an unexpected sampling or parsing error.
     """
-    explicit_vcpus = None if vcpus is None else _require_int(vcpus, "vcpus", minimum=1)
+    explicit_vcpus = (
+        None if vcpus is None else _require_int(vcpus, "vcpus", minimum=1, maximum=MAX_VCPUS)
+    )
     try:
         proc_path = Path(proc_root)
-        vcpu_count = max(1, os.cpu_count() or 1) if explicit_vcpus is None else explicit_vcpus
+        vcpu_count = (
+            min(MAX_VCPUS, max(1, os.cpu_count() or 1))
+            if explicit_vcpus is None
+            else explicit_vcpus
+        )
 
         pressure_dir = proc_path / "pressure"
         cpu_psi = _read_psi_file(pressure_dir / "cpu")
@@ -427,6 +442,8 @@ def parse_host_pressure(raw: object) -> tuple[int, bool]:
     if not isinstance(raw, Mapping):
         raise ValueError("host_pressure must be a JSON object")
     raw_map = cast(Mapping[object, object], raw)
+    if len(raw_map) > MAX_WIRE_KEYS:
+        raise ValueError(f"host_pressure must have at most {MAX_WIRE_KEYS} keys")
     if not all(isinstance(k, str) for k in raw_map):
         raise ValueError("host_pressure keys must be strings")
     obj = cast(Mapping[str, object], raw_map)
@@ -441,7 +458,7 @@ def parse_host_pressure(raw: object) -> tuple[int, bool]:
     if "load1" in obj:
         _require_finite_nonneg_float(obj["load1"], "host_pressure.load1")
     if "vcpus" in obj:
-        _require_int(obj["vcpus"], "host_pressure.vcpus", minimum=1)
+        _require_int(obj["vcpus"], "host_pressure.vcpus", minimum=1, maximum=MAX_VCPUS)
 
     if not available:
         if "pressure_bps" in obj:

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import math
-import os
+import os as os  # Re-exported: callers patch file primitives through this module.
 import re
-import stat
-import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -20,11 +17,24 @@ from urllib.parse import urlsplit
 
 from swarmlab.core.portfolio import HibernationCapacity, WorkerCapability
 
+from ._ops_bounded import check_target, loads_json, read_file, write_file
+
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_SCHEMA_VERSION = 1
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_FUTURE_SKEW_S = 5.0
+MAX_WORKERS = 16_384
+MAX_AFFINITIES = 65_536
+MAX_WORKER_SLOTS = 1 << 20
+MAX_NAME_CHARS = 1024
+MAX_URL_CHARS = 4096
+MAX_REASON_CHARS = 4096
+MAX_TAGS = 256
+MAX_METADATA_ENTRIES = 256
+MAX_STORAGE_TIERS = 64
+# The registry adds these itself. A full record must still accept a heartbeat or a drain.
+_OWN_METADATA_KEYS = frozenset({"daemon_id", "drain_reason"})
 _BUILD_SHA_MAX_LEN = 128
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$", re.ASCII)
 
@@ -51,6 +61,8 @@ def _require_str(value: object, name: str) -> str:
 def _require_nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
+    if len(value) > MAX_NAME_CHARS:
+        raise ValueError(f"{name} must be at most {MAX_NAME_CHARS} characters")
     return value
 
 
@@ -79,7 +91,10 @@ def _require_bool(value: object, name: str) -> bool:
 def _require_nonneg_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number (not bool)")
-    as_float = float(value)
+    try:
+        as_float = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite") from exc
     if not math.isfinite(as_float) or as_float < 0.0:
         raise ValueError(f"{name} must be finite and >= 0.0, got {value!r}")
     return as_float
@@ -88,20 +103,18 @@ def _require_nonneg_float(value: object, name: str) -> float:
 def _require_tags(value: object, name: str) -> frozenset[str]:
     if not isinstance(value, frozenset):
         raise ValueError(f"{name} must be a frozenset[str]")
-    tags: set[str] = set()
-    for entry in cast(frozenset[object], value):
-        if not isinstance(entry, str) or not entry or entry != entry.strip():
-            raise ValueError(
-                f"{name} entries must be non-empty strings without surrounding whitespace"
-            )
-        tags.add(entry)
-    return frozenset(tags)
+    entries = cast(frozenset[object], value)
+    if len(entries) > MAX_TAGS:
+        raise ValueError(f"{name} must have at most {MAX_TAGS} entries")
+    return frozenset(_require_nonempty_str(entry, f"{name} entries") for entry in entries)
 
 
 def _require_metadata(value: object, name: str) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a dict[str, str]")
     raw_dict = cast(dict[object, object], value)
+    if len(raw_dict.keys() - _OWN_METADATA_KEYS) > MAX_METADATA_ENTRIES:
+        raise ValueError(f"{name} must have at most {MAX_METADATA_ENTRIES} entries")
     clean: dict[str, str] = {}
     for key, val in raw_dict.items():
         if not isinstance(key, str) or not isinstance(val, str):
@@ -176,6 +189,8 @@ def parse_hibernation_v1(health_payload: object) -> HibernationCapacity | None:
     tiers = obj.get("tier_free_bytes")
     if not isinstance(tiers, Mapping):
         raise ValueError("hibernation_v1.tier_free_bytes must be a JSON object")
+    if len(cast(Mapping[object, object], tiers)) > MAX_STORAGE_TIERS:
+        raise ValueError("hibernation_v1.tier_free_bytes has too many tiers")
     for tier, free in cast(Mapping[object, object], tiers).items():
         _require_nonempty_str(tier, "hibernation_v1.tier_free_bytes key")
         _require_int(free, "hibernation_v1.tier_free_bytes", maximum=(1 << 53) - 1)
@@ -223,7 +238,9 @@ def is_build_sha_mismatch(
 def _validate_worker_url(url: object) -> str:
     if not isinstance(url, str) or not url:
         raise ValueError("url must be a non-empty http or https URL")
-    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+    if len(url) > MAX_URL_CHARS:
+        raise ValueError(f"url must be at most {MAX_URL_CHARS} characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
         raise ValueError("url must not contain whitespace or control characters")
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"}:
@@ -279,7 +296,7 @@ class WorkerRecord:
         _validate_worker_url(self.url)
         _require_nonempty_str(self.hardware, "hardware")
         _require_tags(self.tags, "tags")
-        max_slots = _require_int(self.max_slots, "max_slots", minimum=0)
+        max_slots = _require_int(self.max_slots, "max_slots", minimum=0, maximum=MAX_WORKER_SLOTS)
         active_slots = _require_int(self.active_slots, "active_slots", minimum=0)
         if active_slots > max_slots:
             raise ValueError(f"active_slots ({active_slots}) must be <= max_slots ({max_slots})")
@@ -378,13 +395,11 @@ def _deserialize_record(payload: object) -> WorkerRecord:
     raw_tags = obj["tags"]
     if not isinstance(raw_tags, list):
         raise ValueError("snapshot worker tags must be a list of strings")
-    tags: set[str] = set()
-    for item in cast(list[object], raw_tags):
-        if not isinstance(item, str) or not item or item != item.strip():
-            raise ValueError(
-                "snapshot worker tags entries must be non-empty strings without surrounding whitespace"
-            )
-        tags.add(item)
+    # WorkerRecord bounds the count. Convert here only what is hashable.
+    tags = frozenset(
+        _require_nonempty_str(item, "snapshot worker tags entries")
+        for item in cast(list[object], raw_tags)
+    )
 
     raw_meta = _require_metadata(obj["metadata"], "metadata")
     pressure_bps = (
@@ -405,7 +420,7 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         worker_id=_require_nonempty_str(obj["worker_id"], "worker_id"),
         url=_validate_worker_url(obj["url"]),
         hardware=_require_nonempty_str(obj["hardware"], "hardware"),
-        tags=frozenset(tags),
+        tags=tags,
         max_slots=_require_int(obj["max_slots"], "max_slots", minimum=0),
         active_slots=_require_int(obj["active_slots"], "active_slots", minimum=0),
         witness_only=_require_bool(obj["witness_only"], "witness_only"),
@@ -419,80 +434,17 @@ def _deserialize_record(payload: object) -> WorkerRecord:
     )
 
 
-def _check_state_target(target: Path) -> None:
-    if target.is_symlink():
-        raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
-    if target.exists() and target.is_dir():
-        raise ValueError(f"snapshot path is a directory: {target}")
-
-
 def _write_state_file(target: Path, data: bytes) -> Path:
     """Atomically replace ``target`` via a fsynced temp file, refusing symlinks."""
-    _check_state_target(target)
-    if len(data) > MAX_SNAPSHOT_BYTES:
-        raise ValueError(
-            f"snapshot payload exceeds maximum size ({len(data)} > {MAX_SNAPSHOT_BYTES} bytes)"
-        )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        tmp_path = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-    try:
-        if target.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    return write_file(target, data, max_bytes=MAX_SNAPSHOT_BYTES, what="snapshot")
 
 
 def _read_state_file(source: Path) -> dict[object, object]:
     """Read one bounded JSON object, refusing symlinks and non-regular files."""
-    if source.is_symlink():
-        raise ValueError(f"refusing symlink snapshot path: {source}")
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    raw_bytes = read_file(source, max_bytes=MAX_SNAPSHOT_BYTES, what="snapshot")
     try:
-        fd = os.open(source, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"refusing symlink snapshot path: {source}") from exc
-        raise
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"snapshot path must be a regular file: {source}")
-        if st.st_size > MAX_SNAPSHOT_BYTES:
-            raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
-        handle = os.fdopen(fd, "rb")
-        fd = -1
-        with handle:
-            raw_bytes = handle.read(MAX_SNAPSHOT_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    if len(raw_bytes) > MAX_SNAPSHOT_BYTES:
-        raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
-
-    try:
-        parsed: object = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = loads_json(raw_bytes)
+    except ValueError as exc:
         raise ValueError(f"corrupt snapshot JSON: {exc}") from exc
 
     if not isinstance(parsed, dict):
@@ -546,6 +498,8 @@ class WorkerRegistry:
         with self._lock:
             ts = time.time() if explicit_ts is None else explicit_ts
             existing = self._workers.get(record.worker_id)
+            if existing is None and len(self._workers) >= MAX_WORKERS:
+                raise ValueError(f"registry is full ({MAX_WORKERS} workers)")
             stored = replace(record, last_heartbeat_s=ts, metadata=dict(record.metadata))
             self._workers[stored.worker_id] = stored
             if (
@@ -702,7 +656,8 @@ class WorkerRegistry:
     def mark_draining(self, worker_id: str, reason: str = "") -> bool:
         """Mark a worker draining to stop new assignments while preserving active slots."""
         _require_nonempty_str(worker_id, "worker_id")
-        _require_str(reason, "reason")
+        if len(_require_str(reason, "reason")) > MAX_REASON_CHARS:
+            raise ValueError(f"reason must be at most {MAX_REASON_CHARS} characters")
 
         with self._lock:
             existing = self._workers.get(worker_id)
@@ -901,7 +856,7 @@ class WorkerRegistry:
         raises ``ValueError`` before touching or replacing the target file.
         """
         target = Path(path)
-        _check_state_target(target)
+        check_target(target, "snapshot")
 
         with self._lock:
             snapshot_records = [_clone_record(self._workers[wid]) for wid in sorted(self._workers)]
@@ -910,7 +865,8 @@ class WorkerRegistry:
             "schema_version": SNAPSHOT_SCHEMA_VERSION,
             "workers": [_serialize_record(rec) for rec in snapshot_records],
         }
-        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+        data = (text + "\n").encode("utf-8")
         return _write_state_file(target, data)
 
     def load_snapshot(self, path: Path | str) -> int:
@@ -925,15 +881,18 @@ class WorkerRegistry:
         root = _read_state_file(Path(path))
 
         version = root.get("schema_version")
-        if isinstance(version, bool) or version != SNAPSHOT_SCHEMA_VERSION:
+        if type(version) is not int or version != SNAPSHOT_SCHEMA_VERSION:
             raise ValueError(f"unsupported snapshot schema_version: {version!r}")
 
         raw_workers = root.get("workers")
         if not isinstance(raw_workers, list):
             raise ValueError("snapshot workers field must be a list")
+        entries = cast(list[object], raw_workers)
+        if len(entries) > MAX_WORKERS:
+            raise ValueError(f"snapshot must have at most {MAX_WORKERS} workers")
 
         loaded: dict[str, WorkerRecord] = {}
-        for entry in cast(list[object], raw_workers):
+        for entry in entries:
             record = _deserialize_record(entry)
             if record.worker_id in loaded:
                 raise ValueError(f"duplicate worker_id in snapshot: {record.worker_id}")
@@ -1028,7 +987,10 @@ class SessionAffinityStore:
         rows = root.get("affinities")
         if not isinstance(rows, list):
             raise ValueError("affinities must be a list")
-        for row in cast(list[object], rows):
+        entries = cast(list[object], rows)
+        if len(entries) > MAX_AFFINITIES:
+            raise ValueError(f"at most {MAX_AFFINITIES} affinities")
+        for row in entries:
             if not isinstance(row, dict):
                 raise ValueError("affinity entry must be a JSON object")
             try:
@@ -1045,7 +1007,8 @@ class SessionAffinityStore:
             "schema_version": 1,
             "affinities": [asdict(records[key]) for key in sorted(records)],
         }
-        _write_state_file(self._path, json.dumps(payload, sort_keys=True).encode("utf-8"))
+        data = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        _write_state_file(self._path, data)
         self._records = records
 
     def bind(self, record: SessionAffinity, *, now: float | None = None) -> None:
@@ -1080,7 +1043,13 @@ class SessionAffinityStore:
                     and record.last_committed_op != current.last_committed_op
                 ):
                     raise ValueError("update would roll back last_committed_op")
-            self._commit_locked({**self._records, key: record})
+            records = {**self._records, key: record}
+            if len(records) > MAX_AFFINITIES:
+                # Expired sessions already resolve as lost, so only they may be dropped.
+                records = {k: r for k, r in records.items() if ts < r.expires_at_s}
+                if len(records) > MAX_AFFINITIES:
+                    raise ValueError(f"at most {MAX_AFFINITIES} live affinities")
+            self._commit_locked(records)
 
     def resolve(
         self, attempt_id: str, session_id: str, *, now: float | None = None
