@@ -88,7 +88,10 @@ def move_aside(path, folder):
     # Moving a directory to a new parent needs write permission on it. A symlink
     # is renamed itself, its target is never touched.
     if os.path.lexists(path):
-        make_writable(path)
+        try:
+            make_writable(path)
+        except (OSError, ValueError):
+            pass
         path.rename(folder / path.name)
 
 # One bench at a time: runs share the checkout, source path, caches and CPU, and

@@ -12,6 +12,7 @@ import pytest
 from swarmlab.harness import reasoning, referee_adapter, reference_bench, stale_patch, turn0_brief
 from swarmlab.harness._bounded import GUEST_IO, loads
 from swarmlab.harness.freehand import ProgressNotebook
+from swarmlab.harness.live_agent import OpenAICompatibleLLMClient
 
 
 @pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", "1e999", '{"a":0,"a":1}'])
@@ -172,3 +173,40 @@ sweep_abandoned()
     )
     subprocess.run([sys.executable, "-IB", "-c", script, tmp_path], check=True, timeout=10)
     assert deep.exists() and denied.exists() and not stale.exists()
+
+
+def test_completion_keeps_answer_after_excess_thinking() -> None:
+    client = OpenAICompatibleLLMClient.local_gateway("test")
+    blocks = [{"type": "thinking", "thinking": "x"}] * 8193
+    blocks.append({"type": "text", "text": "answer"})
+    result = client._parse_completion({"choices": [{"message": {"content": blocks}}]}, 0)
+    assert result.content == "answer"
+    assert result.reasoning_content is None
+
+
+def test_completion_accepts_large_visible_answer() -> None:
+    client = OpenAICompatibleLLMClient.local_gateway("test")
+    answer = "x" * (5 * 1024 * 1024)
+    result = client._parse_completion({"choices": [{"message": {"content": answer}}]}, 0)
+    assert result.content == answer
+
+
+def test_move_aside_oversized_checkout(tmp_path: Path) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (tmp_path / "stale").mkdir()
+    for i in range(16385):
+        (checkout / str(i)).touch()
+    functions = "\n".join(
+        ast.unparse(node)
+        for node in ast.parse(reference_bench._GUEST).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"entries", "make_writable", "move_aside"}
+    )
+    script = (
+        functions
+        + "\nimport os, pathlib\nmove_aside(pathlib.Path('checkout'), pathlib.Path('stale'))"
+    )
+    subprocess.run([sys.executable, "-IB", "-c", script], cwd=tmp_path, check=True, timeout=10)
+    assert not checkout.exists()
+    assert (tmp_path / "stale" / "checkout" / "16384").exists()

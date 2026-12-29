@@ -77,11 +77,10 @@ def _parts(value: object, depth: int = 0) -> list[str]:
     return []
 
 
-def _check_parts(values: Sequence[object]) -> None:
+def _check_parts(values: Sequence[object], chars: int = 4194304) -> None:
     # Count repeated references too, including shared subtrees.
     pending = [(value, 0) for value in values]
     nodes = 8192
-    chars = 4194304
     while pending:
         item, depth = pending.pop()
         nodes -= 1
@@ -103,27 +102,47 @@ def _check_parts(values: Sequence[object]) -> None:
 def parse_message(
     message: Mapping[str, object], secrets: Sequence[str]
 ) -> tuple[str | None, str | None]:
+    response_limit = 8 * 1024 * 1024  # live_agent HTTP response cap
     raw = message.get("content")
     content = raw if isinstance(raw, str) else None
     thoughts: list[object] = []
     if isinstance(raw, list):
-        if len(cast(list[object], raw)) > 8192:
+        # Each JSON element costs at least one byte plus a separator.
+        if len(cast(list[object], raw)) > response_limit // 2:
             raise ValueError("too many message parts")
+        ordinary = 0
         visible: list[str] = []
         for item in cast(list[object], raw):
-            if not isinstance(item, dict):
-                continue
-            block = cast(dict[str, object], item)
-            text = block.get("text")
-            if block.get("type") == "thinking":
-                thoughts.append(block)
-            elif block.get("thought") is True and isinstance(text, str):
-                thoughts.append(text)
-            elif block.get("type") in ("text", "output_text", None) and isinstance(text, str):
-                visible.append(text)
-        _check_parts(visible)
+            if isinstance(item, dict):
+                block = cast(dict[str, object], item)
+                text = block.get("text")
+                kind = block.get("type")
+                if (
+                    kind
+                    in (
+                        "thinking",
+                        "reasoning",
+                        "reasoning_text",
+                        "reasoning.text",
+                        "reasoning.summary",
+                        "summary_text",
+                    )
+                    or block.get("thought") is True
+                ):
+                    # Keep one overflow sentinel so validation omits all clipped metadata.
+                    if len(thoughts) <= 8192:
+                        thoughts.append(
+                            text if block.get("thought") is True and kind != "thinking" else block
+                        )
+                    continue
+                if kind in ("text", "output_text", None) and isinstance(text, str):
+                    visible.append(text)
+            ordinary += 1
+            if ordinary > 8192:
+                raise ValueError("too many message parts")
+        _check_parts(visible, response_limit)
         content = "".join(visible) if visible else None
-    _check_parts([content])
+    _check_parts([content], response_limit)
     try:
         _check_parts(
             [
