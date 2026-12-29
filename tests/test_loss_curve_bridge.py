@@ -1,6 +1,7 @@
 """Loss-curve bridge, on real telemetry stores, real ledgers and really signed receipts."""
 
 import json
+import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -32,6 +33,7 @@ from swarmlab.sandbox.witness import AntiVacuityConfig
 from swarmlab.telemetry import loss_curve_bridge as m
 from swarmlab.telemetry import phase1_packager
 from swarmlab.telemetry.loss_curve_inbox import (
+    MAX_POINTS_PER_SERIES,
     CostAxis,
     DecisionCategory,
     DecisionInbox,
@@ -321,6 +323,19 @@ def test_running_store_is_read_without_a_trace(run: Run) -> None:
     assert points[-1].usd == 1.25 and points[-1].note == "Abandoned without a result"
 
 
+def test_too_many_attempts_are_refused_while_runs_are_added(tmp_path: Path) -> None:
+    first, second = Run(tmp_path, ledger="none"), Run(tmp_path, "run-2", ledger="none", at=9000)
+    for run, count in ((first, MAX_POINTS_PER_SERIES), (second, 1)):
+        for _ in range(count):
+            run.episode(turns=False)
+    goal = m.Goal(0.0, 10.0, "loss", MetricDirection.MINIMIZE)
+    options: dict[str, Any] = {"goals": {EpisodeKind.REPEAT: goal}}
+    assert len(collect(first, **options).series[0].points) == MAX_POINTS_PER_SERIES
+    # The third run does not exist, so the refusal comes before all runs are read.
+    missing = m.RunInput(tmp_path / "missing")
+    refused("run 2: more than 512 attempts", first, second, missing, **options)
+
+
 # Cost ----------------------------------------------------------------------
 
 
@@ -418,6 +433,150 @@ def test_one_replay_cannot_back_two_attempts(run: Run) -> None:
     refused("share one Witness replay", run)
 
 
+@pytest.mark.parametrize("pubkeys", [(), (KEY,)])
+@pytest.mark.parametrize("levels", [(2, 4), (4, 2)])
+def test_replicates_of_mixed_evidence_are_refused(
+    run: Run, levels: tuple[int, int], pubkeys: tuple[str, ...]
+) -> None:
+    left = iter(levels)
+
+    def lower(proof: VerificationReceipt) -> VerificationReceipt:
+        return seal(proof.model_copy(update={"evidence_level": EvidenceLevel(next(left))}))
+
+    run.episode(5.0, others=(5.0,), edit=lower)
+    refused("replicates differ in evidence_level", run, witness_pubkeys=pubkeys)
+
+
+def test_replicates_of_mixed_acceptance_are_refused(run: Run) -> None:
+    left = iter((True, False))
+
+    def drop(proof: VerificationReceipt) -> VerificationReceipt:
+        assert run.book is not None
+        changes = {"evidence_level": EvidenceLevel.LIMITED, "security_acceptance": next(left)}
+        attempt = run.book.load_attempt(proof.attempt_id)
+        return sign_receipt(proof.model_copy(update=changes), run.problem, attempt)
+
+    run.episode(5.0, others=(5.0,), edit=drop)
+    refused("replicates differ in security_acceptance", run)
+
+
+@pytest.mark.parametrize("ledger_only", [False, True])
+def test_replicates_must_be_separate_replays_of_one_environment(
+    tmp_path: Path, ledger_only: bool
+) -> None:
+    for name, reason in (("environment", "differ in environment_digest"), ("run", "one run_id")):
+        run = Run(tmp_path, name)
+        digests = iter("ef")
+
+        def resign(
+            proof: VerificationReceipt,
+            run: Run = run,
+            name: str = name,
+            digests: Iterator[str] = digests,
+        ) -> VerificationReceipt:
+            assert run.book is not None
+            attempt = run.book.load_attempt(proof.attempt_id)
+            if name == "run":
+                return sign_receipt(proof, run.problem, attempt, run_id="same-run")
+            moved = proof.model_copy(update={"environment_digest": next(digests) * 64})
+            return sign_receipt(moved, run.problem, attempt)
+
+        run.episode(5.0, others=(4.0,), edit=resign)
+        if ledger_only:
+            run.db.unlink()
+        refused(reason, run, ledger_only=ledger_only)
+
+
+def _second_fails(run: Run, verdict: Verdict) -> Edit:
+    """The second replicate did not even start, so it has no evidence or environment."""
+    seen = list[str]()
+
+    def edit(proof: VerificationReceipt) -> VerificationReceipt:
+        seen.append(proof.receipt_id)
+        if len(seen) == 1:
+            return proof
+        assert run.book is not None
+        failed = run.receipt(run.book.load_attempt(proof.attempt_id), None, verdict, signed=False)
+        return seal(failed.model_copy(update={"environment_digest": "0" * 64}))
+
+    return edit
+
+
+def test_a_failed_replicate_decides(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    run.episode(5.0, others=(4.0,), edit=_second_fails(run, Verdict.ERROR))
+    refused("a replicate failed but the attempt was passed", run)
+    run.db.unlink()
+    (point,) = collect(run, ledger_only=True).series[0].points
+    assert (point.verdict, point.score) == (Verdict.ERROR, None)
+
+
+def test_replicates_that_fail_differently_are_named_as_such(tmp_path: Path) -> None:
+    reasons = set[str]()
+    # Receipts are sorted by id, so some of these runs see the other verdict first.
+    for number in range(12):
+        run = Run(tmp_path, f"run-{number}")
+        edit = _second_fails(run, Verdict.TIMEOUT)
+        run.episode(None, Verdict.FAIL, others=(0.0,), edit=edit)
+        try:
+            collect(run)
+        except IngestError as error:
+            reasons.add(str(error))
+    assert reasons == {"run 1: replicates failed with different verdicts"}
+
+
+@pytest.mark.parametrize("ledger_only", [False, True])
+def test_receipt_time_beyond_utc_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], ledger_only: bool
+) -> None:
+    run = Run(tmp_path, ledger="files")
+    # An overruled failure is not named by its row, so the ingestor never sees this receipt.
+    unsigned = {"signature_hex": None, "signer_pubkey_hex": None}
+    run.episode(None, VACUOUS, edit=lambda p: seal(p.model_copy(update=unsigned)))
+    # The ledger refuses to write such a time, but the receipt id does not cover it.
+    (path,) = (run.path / "ledger" / "receipts").iterdir()
+    record = json.loads(path.read_text()) | {"verified_at": "9999-12-31T23:59:59-05:00"}
+    path.write_text(json.dumps(record))
+    if ledger_only:
+        run.db.unlink()
+    refused("verified_at is out of range", run, ledger_only=ledger_only)
+    args = ["--repeat", str(run.path), "--target", "0", *["--ledger-only"] * ledger_only]
+    assert command(tmp_path / "out", *args) == 1
+    shown = capsys.readouterr().err
+    assert shown.startswith("error: ") and "Traceback" not in shown
+
+
+def test_self_reported_run_joins_a_run_with_receipts(tmp_path: Path) -> None:
+    proven = Run(tmp_path)
+    proven.episode(5.0)
+    told = Run(tmp_path, "told", ledger="none", arm="other")
+    told.episode(6.0, signed=False, level=2)
+    told.episode()
+    goal = m.Goal(0.0, 10.0, "loss", MetricDirection.MINIMIZE)
+    options: dict[str, Any] = {"goals": {EpisodeKind.REPEAT: goal}}
+    (alone,) = collect(told, **options).series
+    assert [p.score for p in alone.points] == [6.0, None]
+    assert alone.points[0].evidence_level is EvidenceLevel.LIMITED
+    for order in ((proven, told), (told, proven)):
+        series = {s.ablation_group: s for s in collect(*order, **options).series}
+        assert series["other"] == alone
+        assert series["swarm"].best_verified_oracle() == 5.0
+    refused("no receipt to check", proven, told, witness_pubkeys=(KEY,), **options)
+    strong = Run(tmp_path, "strong", ledger="none", arm="strong")
+    strong.episode(1.0)
+    refused("above E2 LIMITED needs its receipt", strong, **options)
+    refused("above E2 LIMITED needs its receipt", proven, strong, **options)
+
+
+def test_self_reported_pass_cannot_name_a_used_receipt(tmp_path: Path) -> None:
+    proven, told = Run(tmp_path), Run(tmp_path, "told", ledger="none", arm="other")
+    proven.episode(5.0)
+    used = collect(proven).series[0].points[0].receipt_id
+    told.episode(6.0, signed=False, level=2, told={"receipt_id": used})
+    goal = m.Goal(0.0, 10.0, "loss", MetricDirection.MINIMIZE)
+    refused("name the same receipt", proven, told, goals={EpisodeKind.REPEAT: goal})
+
+
 def test_telemetry_must_agree_with_receipts(tmp_path: Path) -> None:
     for number, (told, reason) in enumerate(
         (
@@ -487,6 +646,49 @@ def test_ledger_without_telemetry_is_opt_in(run: Run) -> None:
     board = collect(run, ledger_only=True)
     assert board.series[0].total_cost(USD) == 1.0
     assert "Runs without telemetry: 1." in board.source
+
+
+def test_ledger_only_run_cannot_share_a_curve(tmp_path: Path) -> None:
+    first, second = Run(tmp_path), Run(tmp_path, "run-2", at=1000)
+    traced, other = Run(tmp_path, "run-3", at=2000), Run(tmp_path, "run-4", arm="other")
+    for run in (first, second, traced, other):
+        run.episode(6.0)
+    for run in (first, second, other):
+        run.db.unlink()
+    # The receipts are far apart in time, but that does not show when the runs were going.
+    for pair in ((first, second), (first, traced), (traced, first)):
+        refused("cannot join another run of the same arm", *pair, ledger_only=True)
+    board = collect(first, other, ledger_only=True)
+    assert {s.ablation_group for s in board.series} == {"swarm", "other"}
+    moved = Run(tmp_path, "run-5", problem=spec("task-b"))
+    moved.episode(4.0)
+    moved.db.unlink()
+    transfer = m.RunInput(moved.path, EpisodeKind.TRANSFER)
+    assert len(collect(first, transfer, ledger_only=True).series) == 2
+
+
+def test_ledger_jsonl(tmp_path: Path) -> None:
+    run = Run(tmp_path, ledger="files")
+    run.episode(6.0)
+    run.episode(None, Verdict.FAIL)
+    run.episode(3.0)
+    expected = collect(run, witness_pubkeys=(KEY,))
+    lines = [
+        json.dumps({"kind": kind, "record": json.loads(file.read_text())})
+        for kind in ("problems", "attempts", "receipts")
+        for file in sorted((run.path / "ledger" / kind).glob("*.json"))
+    ]
+    (run.path / "ledger.jsonl").write_text("\n".join(lines) + "\n")
+    refused("two ledgers", run)
+    shutil.rmtree(run.path / "ledger")
+    assert collect(run, witness_pubkeys=(KEY,)) == expected
+    (run.path / "ledger" / "transcripts").mkdir(parents=True)  # Holds no records.
+    assert collect(run, witness_pubkeys=(KEY,)) == expected
+    (run.path / "ledger" / "receipts").mkdir()
+    refused("two ledgers", run)
+    shutil.rmtree(run.path / "ledger")
+    (run.path / "ledger.jsonl").write_text("\n".join([*lines, lines[-1]]) + "\n")
+    refused("duplicate ledger record", run)
 
 
 # Damaged and hostile input -------------------------------------------------
@@ -632,15 +834,31 @@ def test_no_plateau_once_the_target_is_reached(run: Run) -> None:
     assert not items(collect(run), "plateau")
 
 
-def test_unverified_pass_streak(run: Run) -> None:
-    for score in (6.0, 5.0):
-        run.episode(score, signed=False, level=2)
-    run.episode()  # A failure neither extends nor ends the streak.
+def test_unverified_pass_streak(tmp_path: Path) -> None:
+    def weak(run: Run, *scores: float) -> None:
+        for score in scores:
+            run.episode(score, signed=False, level=2)
+
+    run, broken = Run(tmp_path), Run(tmp_path, "broken")
+    weak(run, 6.0, 5.0)
     assert not items(collect(run), "unverified")
-    run.episode(4.0, signed=False, level=2)
-    assert len(items(collect(run), "unverified")) == 1
+    weak(run, 4.0)
+    (item,) = items(collect(run), "unverified")
+    run.episode()  # The three passes are still not verified, so the question stays.
+    weak(run, 3.5)
+    assert items(collect(run), "unverified") == [item]
     run.episode(3.0)
     assert not items(collect(run), "unverified")
+
+    weak(broken, 6.0, 5.0)
+    broken.episode()  # A failure in between ends the streak.
+    weak(broken, 4.0)
+    assert not items(collect(broken), "unverified")
+    broken.episode(None, Verdict.FAIL)
+    weak(broken, 3.0, 2.0)
+    assert not items(collect(broken), "unverified")
+    weak(broken, 1.0)
+    assert len(items(collect(broken), "unverified")) == 1
 
 
 def _stored(path: Path, inbox: DecisionInbox) -> Path:
@@ -720,6 +938,18 @@ def test_command_fails_closed(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         assert shown.startswith("error: ") and str(tmp_path) not in shown
     assert not (tmp_path / "out").exists() and not list(taken.iterdir())
     assert not (run.path / "out").exists()
+
+
+@pytest.mark.parametrize("option", ["--repeat", "--transfer"])
+@pytest.mark.parametrize("value", ["swarm=", ""])
+def test_command_refuses_an_empty_run_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str, value: str
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        command(tmp_path / "out", option, value, "--target", "0")
+    assert caught.value.code == 2
+    assert "the run directory is empty" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
 
 
 # The real runner -----------------------------------------------------------

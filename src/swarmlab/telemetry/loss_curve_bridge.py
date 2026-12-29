@@ -20,12 +20,16 @@ Attempts:
   model calls and was then abandoned. Episodes still in flight are counted in the page's source line.
 - A receipt decides the score. It must agree with the recorded verdict, and its signature is also
   checked against the attempt's patch and the problem's verifier command, for every replicate. Bare
-  receipts allow no such check. With several replicates the worse middle score counts.
+  receipts allow no such check. With several replicates the worse middle score counts. They must
+  come from separate replays, and passes must share environment, evidence level and acceptance.
+- Without any ledger or receipts, a pass is self-reported and can be at most E2 LIMITED.
 - The coordinator removes a signature when it overrules the Witness, for example for a vacuous
   oracle. Such a failure is shown without naming its receipt. An unsigned pass from an accepted
   sandbox is refused.
 - No artifact says whether a run repeats a task or transfers to a new one, or what the target is.
   The caller must say both.
+- Runs of one arm and kind join into one curve, so they must not overlap in time. A run without
+  telemetry does not say when it began or ended, so it cannot share a curve with another run.
 
 Costs belong to one attempt each:
 
@@ -50,7 +54,7 @@ import re
 import shlex
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -71,11 +75,14 @@ from swarmlab.contracts import (
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.models import verify_receipt_signature
 from swarmlab.telemetry.loss_curve_inbox import (
+    MAX_POINTS,
+    MAX_POINTS_PER_SERIES,
     DashboardError,
     DecisionCategory,
     DecisionInbox,
     DecisionItem,
     DecisionStatus,
+    FrontierPoint,
     FrontierSeries,
     LossCurveDashboard,
     MetricSpec,
@@ -139,6 +146,7 @@ _NO_VERDICT = {
     "witness_unavailable": Verdict.ERROR,
     "sensitive_patch": Verdict.ERROR,
 }
+_LEDGER_KINDS = ("problems", "attempts", "receipts")
 _RACES = ("changed while being read", "unfinished transaction")
 
 type Payload = Mapping[str, object]
@@ -213,6 +221,15 @@ def _time(ts_ms: int, role: str) -> datetime:
         return datetime.fromtimestamp(ts_ms / 1000, UTC)
     except (OverflowError, ValueError, OSError):
         raise BridgeError(f"{role}: event time is out of range") from None
+
+
+def _utc(value: datetime, role: str) -> datetime:
+    if value.utcoffset() is None:
+        raise BridgeError(f"{role}: verified_at has no timezone")
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:
+        raise BridgeError(f"{role}: verified_at is out of range") from None
 
 
 # Episodes ------------------------------------------------------------------
@@ -402,7 +419,7 @@ def _file_ledger(source: _Source) -> Ledger | None:
     ledger, records, size = Ledger(), 0, 0
     with _subdirectory(source.fd, "ledger", f"{source.role} ledger") as root:
         present = _entries(root, f"{source.role} ledger")
-        for kind in ("problems", "attempts", "receipts"):
+        for kind in _LEDGER_KINDS:
             if kind not in present:
                 continue
             role = f"{source.role} ledger {kind}"
@@ -421,8 +438,13 @@ def _file_ledger(source: _Source) -> Ledger | None:
 
 def _read_records(source: _Source, names: set[str]) -> tuple[Ledger | None, bool]:
     ledger = _read_ledger(source, names)
-    if ledger is None and "ledger" in names:
-        ledger = _file_ledger(source)
+    if "ledger" in names:
+        if ledger is None:
+            ledger = _file_ledger(source)
+        elif "ledger.jsonl" in names:
+            with _subdirectory(source.fd, "ledger", f"{source.role} ledger") as folder:
+                if not _entries(folder, f"{source.role} ledger").isdisjoint(_LEDGER_KINDS):
+                    raise BridgeError(f"{source.role}: two ledgers")
     bare = source.read("receipts.jsonl", MAX_RECEIPT_FILE_BYTES)
     if bare is None:
         return ledger, False
@@ -545,6 +567,14 @@ class _Proofs:
         """The receipt that decides: any failure, or else the worse middle score."""
         for sample in samples:
             self.check(run, sample)
+        replays = [s.run_id for s in samples if s.run_id is not None]
+        if len(set(replays)) != len(replays):
+            raise BridgeError(f"{run.role} receipts: two replicates share one run_id")
+        # A failure is always E0 and may have no environment, so only passes can be compared.
+        passed = [s for s in samples if s.verdict is Verdict.PASS]
+        for name in ("environment_digest", "evidence_level", "security_acceptance"):
+            if len({getattr(s, name) for s in passed}) > 1:
+                raise BridgeError(f"{run.role} receipts: replicates differ in {name}")
         failed = [s for s in samples if s.verdict is not Verdict.PASS]
         if failed:
             return failed[0]
@@ -578,6 +608,9 @@ class _Rows:
     goals: Mapping[EpisodeKind, Goal]
     proofs: _Proofs
     rows: list[Episode] = field(default_factory=list[Episode])
+    # Receipt ids that only telemetry names, by attempt. Nobody has seen those receipts.
+    claimed: dict[str, str] = field(default_factory=dict[str, str])
+    sizes: dict[tuple[object, ...], int] = field(default_factory=dict[tuple[object, ...], int])
     flying: int = 0
     flying_usd: float = 0.0
     ledger_only: int = 0
@@ -613,6 +646,12 @@ class _Rows:
         return given if recorded is None else recorded
 
     def add(self, run: _Run, problem_id: str, fields: Mapping[str, object]) -> None:
+        curve = run.kind, run.arm, fields["model_version"]
+        self.sizes[curve] = self.sizes.get(curve, 0) + 1
+        if self.sizes[curve] > MAX_POINTS_PER_SERIES:
+            raise BridgeError(f"{run.role}: more than {MAX_POINTS_PER_SERIES} attempts in a curve")
+        if len(self.rows) >= MAX_POINTS:
+            raise BridgeError(f"{run.role}: more than {MAX_POINTS} attempts in all")
         try:
             self.rows.append(
                 Episode.model_validate(
@@ -627,6 +666,8 @@ class _Rows:
             )
         except ValidationError as error:
             raise BridgeError(f"{run.role}: an attempt: {_reason(error, Episode)}") from None
+        except OverflowError:  # Pydantic lets this one out of a validator.
+            raise BridgeError(f"{run.role}: an attempt: a time is out of range") from None
 
     def add_run(self, run: _Run) -> tuple[datetime, datetime]:
         """Add every attempt of the run and return when it began and ended."""
@@ -702,11 +743,12 @@ class _Rows:
                 return point
             if self.proofs.pubkeys:
                 raise BridgeError(f"{run.role}: a pass has no receipt to check")
+            if judged.accepted or judged.evidence > EvidenceLevel.LIMITED:
+                raise BridgeError(f"{run.role}: evidence above E2 LIMITED needs its receipt")
+            self.claimed[judged.attempt_id] = judged.receipt_id
             return point | {
                 "score": judged.metric,
                 "evidence_level": EvidenceLevel(judged.evidence),
-                "security_acceptance": judged.accepted,
-                "receipt_id": judged.receipt_id,
             }
         samples = by_attempt.get(judged.attempt_id, [])
         told = next((s for s in samples if s.receipt_id == judged.receipt_id), None)
@@ -728,6 +770,8 @@ class _Rows:
             raise BridgeError(f"{run.role}: telemetry and receipt disagree about a verdict")
         chosen = self.proofs.choose(run, samples)
         if chosen.verdict is not judged.verdict:
+            if judged.verdict is not Verdict.PASS:
+                raise BridgeError(f"{run.role}: replicates failed with different verdicts")
             raise BridgeError(f"{run.role}: a replicate failed but the attempt was passed")
         return point | self.proofs.claims(run, chosen)
 
@@ -740,12 +784,11 @@ class _Rows:
         by_attempt = _by_attempt(book)
         if book.attempts.keys() != by_attempt.keys():
             raise BridgeError(f"{run.role}: attempts and receipts do not match")
-        chosen = [
-            (max(s.verified_at for s in samples), key, self.proofs.choose(run, samples))
-            for key, samples in by_attempt.items()
-        ]
-        for at, key, receipt in sorted(chosen, key=lambda item: item[:2]):
-            attempt = book.attempts[key]
+        order = sorted(
+            (max(s.verified_at for s in found), key) for key, found in by_attempt.items()
+        )
+        for at, key in order:
+            receipt, attempt = self.proofs.choose(run, by_attempt[key]), book.attempts[key]
             usd, tokens = _stored_cost(attempt, run.role)
             self.add(
                 run,
@@ -778,12 +821,46 @@ class _Rows:
                 self.rows[i] = self.rows[i].model_copy(update=missing)
         return dropped
 
+    def series(self) -> tuple[FrontierSeries, ...]:
+        """Build the curves, with self-reported passes next to those that have a receipt.
+
+        ``build_series`` takes either receipts for all passes or for none. So it gets each
+        self-reported pass as an attempt without a result, and the claim is put back afterwards.
+        """
+        proofs = self.proofs.named
+        ids = [*self.claimed.values(), *(receipt.receipt_id for receipt in proofs)]
+        if len(set(ids)) != len(ids):
+            raise BridgeError("receipts: two attempts name the same receipt")
+        blank = {"verdict": Verdict.ERROR, "score": None, "evidence_level": None}
+        rows = [r.model_copy(update=blank) if r.point_id in self.claimed else r for r in self.rows]
+        built = build_series(rows, proofs, witness_pubkeys=self.proofs.pubkeys)
+        claims = {row.point_id: row for row in self.rows if row.point_id in self.claimed}
+        return tuple(self._restored(one, claims) for one in built) if claims else built
+
+    def _restored(self, series: FrontierSeries, claims: Mapping[str, Episode]) -> FrontierSeries:
+        points = list[FrontierPoint]()
+        for point in series.points:
+            row = claims.get(point.point_id)
+            if row is not None:
+                claim = {
+                    "verdict": row.verdict,
+                    "score": row.score,
+                    "evidence_level": row.evidence_level,
+                    "receipt_id": self.claimed[row.point_id],
+                }
+                try:
+                    point = FrontierPoint.model_validate({**dict(point), **claim})
+                except ValidationError as error:
+                    reason = _reason(error, FrontierPoint)
+                    raise BridgeError(f"a self-reported pass: {reason}") from None
+            points.append(point)
+        return FrontierSeries.model_validate({**dict(series), "points": tuple(points)})
+
 
 def _by_attempt(ledger: Ledger | None) -> dict[str, list[VerificationReceipt]]:
     found = defaultdict[str, list[VerificationReceipt]](list)
     for _, receipt in sorted((ledger or Ledger()).receipts.items()):
-        if receipt.verified_at.utcoffset() is None:  # The id does not cover this field.
-            raise BridgeError("receipts: verified_at has no timezone")
+        _utc(receipt.verified_at, "receipts")  # The id does not cover this field.
         found[receipt.attempt_id].append(receipt)
     return dict(found)
 
@@ -920,6 +997,8 @@ def _series_items(
             streak.clear()
         elif point.verdict is Verdict.PASS:
             streak.append(point.point_id)
+        elif len(streak) < UNVERIFIED_PASSES:
+            streak.clear()  # A full streak stays, as a failure does not verify its passes.
     if len(streak) >= UNVERIFIED_PASSES:
         yield _item(
             "unverified-passes",
@@ -975,6 +1054,13 @@ class _Chunk:
 def _in_order(chunks: Iterable[_Chunk]) -> list[_Chunk]:
     """Runs by start time. Runs of one arm form one curve, so they must not overlap."""
     ordered = sorted(chunks, key=lambda c: (c.began, c.ended, c.run.arm, c.rows[0].point_id))
+    curves = Counter((chunk.run.kind, chunk.run.arm) for chunk in ordered)
+    for chunk in ordered:
+        # Its times are those of its receipts, which do not show when the run was going.
+        if chunk.run.trace is None and curves[chunk.run.kind, chunk.run.arm] > 1:
+            raise BridgeError(
+                f"{chunk.run.role}: without telemetry it cannot join another run of the same arm"
+            )
     ends = dict[tuple[EpisodeKind, str], datetime]()
     for chunk in ordered:
         key = chunk.run.kind, chunk.run.arm
@@ -1043,7 +1129,7 @@ def collect(
     rows.rows = [row for chunk in chunks for row in chunk.rows]
     dropped = rows.level()
     proofs = rows.proofs.named
-    series = build_series(rows.rows, proofs or None, witness_pubkeys=witness_pubkeys)
+    series = rows.series()
 
     times = {row.point_id: row.recorded_at for row in rows.rows}
     decisions = DecisionInbox()
@@ -1059,7 +1145,7 @@ def collect(
     latest = max(
         [
             *(chunk.ended for chunk in chunks),
-            *(receipt.verified_at for receipt in proofs),
+            *(_utc(receipt.verified_at, "receipts") for receipt in proofs),
             *(item.last_transition_ts or item.created_at for item in decisions.items),
         ]
     )
@@ -1088,9 +1174,10 @@ def collect(
 def _run_argument(kind: EpisodeKind) -> Callable[[str], RunInput]:
     def parse(text: str) -> RunInput:
         arm, found, path = text.partition("=")
-        if found and _ARM.fullmatch(arm):
-            return RunInput(Path(path), kind, arm)
-        return RunInput(Path(text), kind)
+        named = bool(found and _ARM.fullmatch(arm))
+        if not (path if named else text):  # An empty path would mean the current directory.
+            raise argparse.ArgumentTypeError("the run directory is empty")
+        return RunInput(Path(path), kind, arm) if named else RunInput(Path(text), kind)
 
     return parse
 
