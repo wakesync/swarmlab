@@ -24,6 +24,8 @@ NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+WITNESS = "witness_attempt"
+EXECUTION = "sandbox_execution"
 FIXED = {
     "relay_lineage": (
         (
@@ -182,6 +184,57 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    WITNESS: (
+        (
+            "inv_order",
+            "inv_verdict",
+            "inv_patch_bound",
+            "inv_pass_complete",
+            "inv_mutant_conclusive",
+            "inv_evidence",
+        ),
+        (
+            "oraclePass",
+            "unchallengedPass",
+            "weakPass",
+            "mutantAccepted",
+            "mutantCut",
+            "mutantWeaker",
+            "mutantRaised",
+            "primaryCut",
+            "timedOut",
+            "falseAccept",
+            "hostile",
+            "scanStatic",
+            "scanApply",
+            "otherPatchRefused",
+        ),
+    ),
+    EXECUTION: (
+        (
+            "inv_group_stopped",
+            "inv_signal_before_reap",
+            "inv_container_gone",
+            "inv_outcome_known",
+            "inv_timeout_sticky",
+            "inv_cut_not_success",
+            "inv_cancel_no_result",
+            "inv_cleanup_bounded",
+        ),
+        (
+            "cleanExit",
+            "timedOutZero",
+            "cutReturned",
+            "escapedLocal",
+            "removedAfterTimeout",
+            "removalFailed",
+            "neverStarted",
+            "cancelled",
+            "cancelledDocker",
+            "cleanupInterrupted",
+            "spawnFailed",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
@@ -242,6 +295,21 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (WITNESS, "skipBind", 35, "inv_order"),
+    (WITNESS, "scanHostile", 35, "inv_verdict"),
+    (WITNESS, "otherPatch", 35, "inv_patch_bound"),
+    (WITNESS, "skipMutants", 35, "inv_pass_complete"),
+    (WITNESS, "ignoreRefusal", 35, "inv_pass_complete"),
+    (WITNESS, "countCut", 35, "inv_mutant_conclusive"),
+    (WITNESS, "unchallenged", 35, "inv_evidence"),
+    (EXECUTION, "leaderOnly", 35, "inv_group_stopped"),
+    (EXECUTION, "reapFirst", 35, "inv_signal_before_reap"),
+    (EXECUTION, "ignoreKept", 35, "inv_container_gone"),
+    (EXECUTION, "unknownReturns", 35, "inv_outcome_known"),
+    (EXECUTION, "lateExit", 35, "inv_timeout_sticky"),
+    (EXECUTION, "cutPasses", 35, "inv_cut_not_success"),
+    (EXECUTION, "cancelReturns", 35, "inv_cancel_no_result"),
+    (EXECUTION, "cancelSkips", 35, "inv_cleanup_bounded"),
 )
 
 

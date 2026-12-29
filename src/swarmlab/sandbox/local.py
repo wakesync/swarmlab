@@ -1,4 +1,3 @@
-import contextlib
 import hashlib
 import json
 import os
@@ -10,6 +9,7 @@ import time
 from collections.abc import Callable
 
 from swarmlab.contracts.models import SandboxKind
+from swarmlab.core.sandbox_witness import Run, execution_step, exit_class
 
 from .protocol import ExecutionOutput, ExecutionRequest
 
@@ -24,41 +24,104 @@ def environment(request: ExecutionRequest) -> dict[str, str]:
 
 
 _REAP_SECONDS = 2
+_LIMIT = 1024 * 1024  # per stream; never score a truncated result
 
 
-def _wait_leader(proc: subprocess.Popen[bytes], deadline: float) -> None:
-    """Wait for exit without reaping, so that nothing else can take over the group ID."""
-    if not hasattr(os, "waitid"):  # macOS before Python 3.13: this reaps
-        proc.wait(timeout=max(0, deadline - time.monotonic()))
-        return
-    delay = 0.0005  # the same polling as Popen.wait
-    while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(proc.args, 0)
-        time.sleep(min(delay, remaining))
-        delay = min(delay * 2, 0.05)
+class _Leader:
+    """One child in its own process group. Each method is one step of ``execution_step``."""
 
+    def __init__(self, command: tuple[str, ...], request: ExecutionRequest) -> None:
+        self.command, self.request = command, request
+        self.out, self.err = bytearray(), bytearray()
+        self.start = time.monotonic()
+        self.deadline = self.start + request.timeout_seconds
+        self.duration = 0.0
+        self.cut = False
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.poller = selectors.DefaultSelector()
 
-def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """Kill what is left of the process group, then reap its leader.
+    def spawn(self) -> str:
+        self.proc = proc = subprocess.Popen(
+            self.command,
+            cwd=self.request.workdir,
+            env=environment(self.request),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        for pipe, buffer in ((proc.stdout, self.out), (proc.stderr, self.err)):
+            self.poller.register(pipe, selectors.EVENT_READ, buffer)
+        return "spawned"
 
-    After the leader is reaped the group ID may belong to someone else, so it is never
-    signalled then. A process that left the group is not reached.
-    """
-    if proc.returncode is not None:
-        return
-    if hasattr(os, "waitid"):
-        # Fails if the leader is no longer ours, for example when SIGCHLD is ignored.
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        if sys.platform == "linux":  # elsewhere a group of zombies answers like this
-            raise
-    proc.wait(timeout=_REAP_SECONDS)
+    def wait(self) -> str:
+        """Read until both pipes end and the leader exits. A first cut is reported at once."""
+        while self.poller.get_map():
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return "deadline"
+            for key, _ in self.poller.select(remaining):
+                block = os.read(key.fd, 65536)
+                if not block:
+                    self.poller.unregister(key.fileobj)
+                    continue
+                room = _LIMIT - len(key.data)
+                key.data.extend(block[:room])
+                if len(block) > room and not self.cut:
+                    self.cut = True
+                    return "cut"
+        return "exit" if self._exited() else "deadline"
+
+    def _exited(self) -> bool:
+        assert self.proc is not None
+        if not hasattr(os, "waitid"):  # macOS before Python 3.13: this reaps
+            try:
+                self.proc.wait(timeout=max(0, self.deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                return False
+            return True
+        # Do not reap yet, so that nothing else can take over the group ID.
+        delay = 0.0005  # the same polling as Popen.wait
+        while os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return True
+
+    def signal(self) -> str:
+        """Kill what is left of the group. A process that left the group is not reached.
+
+        After the leader is reaped the group ID may belong to someone else, so it is never
+        signalled then.
+        """
+        assert self.proc is not None
+        if self.proc.returncode is None:
+            if hasattr(os, "waitid"):
+                # Fails if the leader is no longer ours, for example when SIGCHLD is ignored.
+                os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if sys.platform == "linux":  # elsewhere a group of zombies answers like this
+                    raise
+        return "signalled"
+
+    def reap(self) -> int:
+        assert self.proc is not None
+        code = self.proc.wait(timeout=_REAP_SECONDS)
+        self.duration = time.monotonic() - self.start
+        return code
+
+    def close(self) -> None:
+        self.poller.close()
+        for pipe in (self.proc.stdout, self.proc.stderr) if self.proc else ():
+            if pipe is not None:
+                pipe.close()
 
 
 def execute(
@@ -72,82 +135,58 @@ def execute(
 ) -> ExecutionOutput:
     """Run ``command`` in its own process group and stop the whole group on every way out.
 
-    ``remove`` is for a docker client: it removes the container and returns True only if
-    the container is certainly gone. An uncertain cleanup raises instead of returning.
+    ``core.sandbox_witness`` decides each next step. ``remove`` is for a docker client: it
+    removes the container and returns True only if the container is certainly gone. An
+    uncertain cleanup raises instead of returning.
     """
-    env = environment(request)
     digest = hashlib.sha256(
-        json.dumps([kind.value, identity, env], sort_keys=True).encode()
+        json.dumps([kind.value, identity, environment(request)], sort_keys=True).encode()
     ).hexdigest()
-    start = time.monotonic()
-    timeout = False
-    deadline = start + request.timeout_seconds
-    out, err = bytearray(), bytearray()
-    limit = 1024 * 1024  # per stream; never score a truncated result
-    overflow = False
-    removed = remove is None
-    proc = subprocess.Popen(
-        command,
-        cwd=request.workdir,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    leader = _Leader(command, request)
+    run = Run(docker=remove is not None)
+    failure: BaseException | None = None
+
+    def act() -> tuple[str, str]:
+        match run.todo:
+            case "spawn":
+                return leader.spawn(), ""
+            case "wait":
+                return leader.wait(), ""
+            case "signal":
+                return leader.signal(), ""
+            case "reap":
+                return "reaped", exit_class(leader.reap(), docker=run.docker)
+            case _:
+                return "removed" if remove is not None and remove() else "kept", ""
+
     try:
-        assert proc.stdout is not None and proc.stderr is not None
-        with proc.stdout, proc.stderr, selectors.DefaultSelector() as poller:
-            buffers = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
-            for fd in buffers:
-                poller.register(fd, selectors.EVENT_READ)
+        while True:
             try:
-                while poller.get_map():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command, request.timeout_seconds)
-                    for key, _ in poller.select(remaining):
-                        block = os.read(key.fd, 65536)
-                        if not block:
-                            poller.unregister(key.fd)
-                            continue
-                        buf = buffers[key.fd]
-                        room = limit - len(buf)
-                        overflow |= len(block) > room
-                        buf.extend(block[:room])
-                _wait_leader(proc, deadline)
-            except subprocess.TimeoutExpired:
-                timeout = True
-            # Before the pipes close, or a writer could die of that instead.
-            _stop_group(proc)
-        duration = time.monotonic() - start
-        # Docker answers 125 when the run did not start or its outcome is unknown.
-        unknown = proc.returncode < 0 or proc.returncode == 125
-        if remove is not None and (timeout or unknown):
-            gone = remove()
-            removed = True
-            if not gone:
-                raise RuntimeError("container removal not confirmed")
-            if not timeout:
-                raise RuntimeError("docker did not report the outcome of the run")
-    except BaseException:
-        with contextlib.suppress(Exception):
-            _stop_group(proc)
-        if remove is not None and not removed:
-            with contextlib.suppress(Exception):
-                remove()
-        raise
+                while run.todo not in ("return", "raise"):
+                    run = execution_step(run, *act())
+                break
+            except BaseException as exc:  # also between two steps
+                if run.todo in ("return", "raise"):
+                    raise
+                failure = failure or exc
+                if run.todo == "spawn" and leader.proc is not None:
+                    run = execution_step(run, "spawned")
+                run = execution_step(run, "raised")
+    finally:
+        leader.close()
+    if run.todo == "raise" or leader.proc is None:
+        raise failure or RuntimeError("the end of the docker run is not confirmed")
     return ExecutionOutput(
-        proc.returncode or int(overflow),
-        out.decode(errors="replace"),
-        err.decode(errors="replace"),
-        duration,
-        timeout,
+        0 if run.outcome == "zero" else leader.proc.returncode or 1,
+        leader.out.decode(errors="replace"),
+        leader.err.decode(errors="replace"),
+        leader.duration,
+        run.cause == "deadline",
         kind,
         False,
         reason,
         digest,
-        truncated=overflow,
+        truncated=run.cut,
     )
 
 

@@ -1,9 +1,12 @@
 import contextlib
+import hashlib
+import operator
 import os
 import select
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import tomllib
 from collections.abc import Callable, Iterator
@@ -13,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from swarmlab.contracts.fp2 import fp2_rejection_reason
 from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
@@ -24,6 +28,8 @@ from swarmlab.contracts.models import (
     VerificationReceipt,
     VerifierSpec,
 )
+from swarmlab.core.sandbox_witness import Attempt as State
+from swarmlab.core.sandbox_witness import Run, attempt_step
 from swarmlab.sandbox import (
     AntiVacuityConfig,
     DockerBackend,
@@ -39,8 +45,10 @@ from swarmlab.sandbox import (
     verify_receipt_integrity,
 )
 from swarmlab.sandbox import docker as docker_module
+from swarmlab.sandbox import local as local_module
 from swarmlab.sandbox.local import execute
 from swarmlab.sandbox.protocol import TRUNCATION_MARKER
+from swarmlab.sandbox.scan import ScanError
 
 
 def test_replay(tmp_path: Path) -> None:
@@ -549,3 +557,295 @@ def test_docker_interrupt_removes_the_container_once(
         backend.run(ExecutionRequest(tmp_path, ("true",), 30, {}))
     assert family.gone()
     assert docker.calls().count("rm") == 1
+
+
+# Decisions of core.sandbox_witness, seen through the running code --------------
+
+
+def test_receipt_names_the_patch_that_ran(
+    pinned: tuple[Path, ProblemSpec, Attempt], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    show = (sys.executable, "-c", "print('{\"score\":%s}' % open('value').read().strip())")
+    receipt = challenge(pinned, Jailed(), command=show)
+    assert receipt.metric_value == 1.0
+    assert receipt.patch_sha256 == hashlib.sha256(pinned[2].patch_diff.encode()).hexdigest()
+
+    def swap(fn: Callable[..., object], *args: object) -> object:
+        # Another patch reaches git apply; both are valid on this base.
+        return fn(*(a.replace(b"+1", b"+7") if isinstance(a, bytes) else a for a in args))
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", swap)
+    backend = Jailed()
+    receipt = challenge(pinned, backend, command=show)
+    assert receipt.verdict is Verdict.ERROR and backend.commands == []
+    assert receipt.failure_reason == "replay error: another patch was applied"
+
+
+def test_first_failure_decides(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
+    repo, problem, attempt = pinned
+    lost = attempt.model_copy(update={"base_sha": "1" * 40})
+    outside = attempt.patch_diff.replace("value", "other")
+    stale = attempt.patch_diff.replace("-0", "-7")
+    for patch, verdict, reason in (
+        (outside, Verdict.REJECTED_HOSTILE, "outside allowed paths"),
+        (stale, Verdict.ERROR, "replay error: ValueError"),  # the base, not git apply
+    ):
+        backend = Jailed()
+        both = lost.model_copy(update={"patch_diff": patch})
+        receipt = verify_attempt(problem, both, repo, backend)
+        assert (receipt.verdict, receipt.failure_reason) == (verdict, reason)
+        assert backend.commands == []
+
+
+def test_scan_failure_after_apply_is_an_error(
+    pinned: tuple[Path, ProblemSpec, Attempt], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def second_fails(fn: Callable[..., object], *args: object) -> object:
+        calls.append(fn.__name__)
+        if len(calls) == 2:
+            raise ScanError("scan broke")
+        return fn(*args)
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", second_fails)
+    backend = Jailed()
+    receipt = challenge(pinned, backend)
+    assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "scan broke")
+    assert calls == ["_static_checks", "_apply_checks"] and backend.commands == []
+
+
+def test_every_mutant_must_be_rejected_for_oracle_evidence(
+    pinned: tuple[Path, ProblemSpec, Attempt],
+) -> None:
+    for mutants, level in (
+        ((), EvidenceLevel.LIMITED),
+        ((FAILS,) * 2, EvidenceLevel.VERIFIED_ORACLE),
+    ):
+        backend = Jailed()
+        receipt = challenge(pinned, backend, *mutants)
+        assert receipt.verdict is Verdict.PASS and receipt.evidence_level is level
+        assert len(backend.commands) == 1 + len(mutants)
+    assert challenge(pinned, LocalProcessBackend("fixture"), FAILS).evidence_level is (
+        EvidenceLevel.LIMITED
+    )
+
+
+def test_primary_output_is_judged_before_a_refused_mutant(
+    pinned: tuple[Path, ProblemSpec, Attempt],
+) -> None:
+    repo, problem, attempt = pinned
+    config = AntiVacuityConfig(expected_targets=("T",), hostile_commands=(SCORE, FAILS))
+    backend = Jailed()
+    receipt = verify_attempt(problem, attempt, repo, backend, anti_vacuity=config)
+    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.failure_reason == "anti-vacuity: expected target T missing"
+    assert backend.commands == [SCORE, SCORE]  # stops at the first refused mutant
+
+
+@pytest.mark.slow
+def test_primary_timeout_and_cut_are_not_passes(
+    pinned: tuple[Path, ProblemSpec, Attempt], tmp_path: Path
+) -> None:
+    def late(_index: int, out: ExecutionOutput) -> ExecutionOutput:
+        return replace(out, timed_out=True)
+
+    assert challenge(pinned, Jailed(late), FAILS).verdict is Verdict.TIMEOUT
+    big = (sys.executable, "-c", "print('x' * (2 << 20))")
+    assert challenge(pinned, Jailed(), command=big).verdict is Verdict.FAIL
+    out = local(tmp_path, big)
+    assert (out.returncode, out.truncated, len(out.stdout)) == (1, True, 1 << 20)
+
+
+@pytest.mark.slow
+def test_interrupt_during_cleanup_still_stops_the_group(
+    tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.killpg
+    calls: list[int] = []
+
+    def once(pid: int, sig: int) -> None:
+        calls.append(sig)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        real(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", once)
+    with pytest.raises(KeyboardInterrupt):
+        local(tmp_path, family.script())
+    assert family.gone() and len(calls) == 2
+
+
+@pytest.mark.slow
+def test_leader_that_cannot_be_reaped_gives_no_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    real = subprocess.Popen.wait
+    tries: list[int] = []
+
+    def stuck(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        started.append(self)
+        tries.append(1)
+        raise subprocess.TimeoutExpired("stuck", timeout or 0)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", stuck)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            local(tmp_path, ("true",))
+    finally:
+        monkeypatch.undo()
+        real(started[0], timeout=20)
+    assert len(tries) == 2  # bounded
+
+
+def test_docker_interrupt_during_removal_is_bounded(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def interrupt(name: str, _env: dict[str, str]) -> bool:
+        calls.append(name)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(docker_module, "_remove", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        docker.answer("exit 125").run(ExecutionRequest(tmp_path, ("true",), 30, {}))
+    assert len(calls) == 2
+
+
+def test_spawn_failure_needs_no_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(_pid: int, _sig: int) -> None:
+        raise AssertionError("nothing was started")
+
+    monkeypatch.setattr(os, "killpg", refuse)
+    with pytest.raises(FileNotFoundError):
+        local(tmp_path, ("/nonexistent",))
+
+
+@pytest.mark.slow
+def test_interrupt_between_two_steps_still_stops_the_group(
+    tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = local_module.execution_step
+
+    def step(run: Run, event: str, value: str = "") -> Run:
+        if event == "spawned" and family.started():
+            monkeypatch.setattr(local_module, "execution_step", real)
+            raise KeyboardInterrupt  # the child runs, but its state was not stored
+        return real(run, event, value)
+
+    monkeypatch.setattr(local_module, "execution_step", step)
+    with pytest.raises(KeyboardInterrupt):
+        local(tmp_path, family.script("time.sleep(60)"))
+    assert family.gone()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("lost", ["exit", "signalled", "reaped", "removed"])
+def test_interrupt_after_each_step_cleans_up_and_comes_out(
+    tmp_path: Path,
+    docker: FakeDocker,
+    family: Family,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+) -> None:
+    real = local_module.execution_step
+    original = KeyboardInterrupt(lost)
+
+    def step(run: Run, event: str, value: str = "") -> Run:
+        if event == lost:
+            monkeypatch.setattr(local_module, "execution_step", real)
+            raise original  # the step was done, but its state was not stored
+        return real(run, event, value)
+
+    monkeypatch.setattr(local_module, "execution_step", step)
+    # The client leaves a child in its group and reports that the outcome is unknown.
+    client = f"exec 3> {family.fifo}; sleep 60 > /dev/null 2>&1 & echo $$ $! >&3; exit 125"
+    with pytest.raises(KeyboardInterrupt) as caught:
+        docker.answer(client).run(ExecutionRequest(tmp_path, ("true",), 30, {}))
+    assert caught.value is original
+    assert family.gone()
+    assert docker.calls() == ["run"] + ["rm"] * (2 if lost == "removed" else 1)
+
+
+@pytest.mark.slow
+def test_refused_execution_events_end_in_an_error(
+    tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = local_module.execution_step
+    events: list[str] = []
+
+    def step(run: Run, event: str, value: str = "") -> Run:
+        events.append(event)
+        if event not in ("spawned", "raised"):
+            raise ValueError("refused " + event)
+        return real(run, event, value)
+
+    monkeypatch.setattr(local_module, "execution_step", step)
+    with pytest.raises(ValueError, match="refused exit"):
+        local(tmp_path, family.script())
+    assert family.gone()
+    assert events == ["spawned", "exit", "raised", "signalled", "raised", "reaped", "raised"]
+
+
+@pytest.mark.parametrize("phase", ["bind", "apply", "primary", "mutant", "judge"])
+def test_refused_attempt_event_is_an_error_receipt(
+    pinned: tuple[Path, ProblemSpec, Attempt], monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    def step(s: State, event: str, value: str = "") -> State:
+        if s.phase == phase and event != "raised":
+            raise ValueError("refused")
+        return attempt_step(s, event, value)
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.attempt_step", step)
+    receipt = challenge(pinned, Jailed(), FAILS)
+    assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: ValueError")
+    assert receipt.metric_value is None and receipt.metrics == {}
+    assert receipt.evidence_level is EvidenceLevel.UNTESTED
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_failed_removal_of_the_work_tree_is_never_a_pass(
+    pinned: tuple[Path, ProblemSpec, Attempt], monkeypatch: pytest.MonkeyPatch, finished: bool
+) -> None:
+    class Stuck(tempfile.TemporaryDirectory[str]):
+        def __exit__(self, *_: object) -> None:
+            self.cleanup()
+            raise OSError("cannot remove")
+
+    def other(fn: Callable[..., object], *args: object) -> object:
+        result = fn(*args)
+        return "0" * 64 if isinstance(result, str) else result
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", Stuck)
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", other if finished else operator.call)
+    backend = Jailed()
+    receipt = challenge(pinned, backend, FAILS)
+    # The verdict is final before the removal only if another patch was applied.
+    assert backend.commands == ([] if finished else [SCORE, FAILS])
+    assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: OSError")
+    assert receipt.metric_value is None and receipt.metrics == {}
+
+
+@pytest.mark.parametrize("bad", ["fp2", "metric"])
+def test_unusable_primary_output_wins_over_a_refused_mutant(
+    pinned: tuple[Path, ProblemSpec, Attempt], monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    # Missing targets: test_primary_output_is_judged_before_a_refused_mutant.
+    backend = Jailed()
+    if bad == "fp2":
+
+        def invalid(*_args: object, **_kwargs: object) -> bool:
+            return True
+
+        monkeypatch.setattr("swarmlab.sandbox.witness.fp2_invalid_output", invalid)
+        receipt = challenge(pinned, backend, SCORE)
+        reason = "anti-vacuity: " + fp2_rejection_reason("test")
+        assert (receipt.verdict, receipt.failure_reason) == (Verdict.REJECTED_VACUOUS, reason)
+    else:
+        other = (sys.executable, "-c", "print('{\"other\":3}')")
+        receipt = challenge(pinned, backend, SCORE, command=other)
+        assert receipt.verdict is Verdict.ERROR
+        assert receipt.failure_reason == "replay error: ValueError"
+    assert len(backend.commands) == 2  # the accepted mutant did run

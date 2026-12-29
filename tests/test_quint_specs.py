@@ -26,6 +26,8 @@ LIFECYCLES = (
     FLEET,
     "worker_witness_pool",
     HIBERNATION,
+    "witness_attempt",
+    "sandbox_execution",
 )
 
 
@@ -123,6 +125,21 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_order step=skipBind seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_verdict step=scanHostile seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_patch_bound step=otherPatch seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_pass_complete step=skipMutants seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_pass_complete step=ignoreRefusal seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_mutant_conclusive step=countCut seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_evidence step=unchallenged seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_group_stopped step=leaderOnly seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_signal_before_reap step=reapFirst seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_container_gone step=ignoreKept seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_outcome_known step=unknownReturns seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_timeout_sticky step=lateExit seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cut_not_success step=cutPasses seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cancel_no_result step=cancelReturns seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cleanup_bounded step=cancelSkips seed=35 exit=1",
     }
 
 
