@@ -7393,7 +7393,14 @@ class LiveMicroVMAgent:
 
             # Async replay outlives worker/model admission: salvage only here and
             # drop a changed best at replay. Inline lanes also check at grant.
-            if self._stale_policy != "reject" and self._current_frontier and self._witness_screen:
+            # A static rejection belongs in the ledger, not in the lane queue
+            # or a salvage round that could discard it before _submit records it.
+            if (
+                self._stale_policy != "reject"
+                and self._current_frontier
+                and self._witness_screen
+                and (not lane or self._gate.inspect(self._problem, diff.diff).ok)
+            ):
                 max_queued_rounds = 2
                 # Check zero is before the queue. The final grant always screens.
                 for check in range(max_queued_rounds + 2 if lane else 1):
@@ -8218,15 +8225,25 @@ class LiveMicroVMAgent:
     ) -> tuple[DiffResult, SessionInfo] | Literal["original"] | None:
         problem = self._problem
         best = latest.seed_patch
+
+        def keep_original() -> Literal["original"]:
+            if self._replay_cancelled and self._replay_cancelled():
+                raise ReplayDeferred
+            return "original"
+
+        if (
+            problem.problem_id not in (FP2_INDEX, FP2_FAST)
+            or not self._gate.inspect(problem, diff.diff).ok
+        ):
+            return None
         if (
             not best
             or not latest.best_attempt_id
             or latest.best_attempt_id != latest.seed_attempt_id
-            or problem.problem_id not in (FP2_INDEX, FP2_FAST)
-            or not self._gate.inspect(problem, diff.diff).ok
             or not self._verified_niche_seed_patch(latest.best_attempt_id, best)
         ):
-            return None
+            # Never apply an unverified seed. The submission still has its own parent.
+            return keep_original()
         guest = self._worker.create_session(
             self._source,
             problem.base_sha,
@@ -8318,9 +8335,17 @@ class LiveMicroVMAgent:
 
         try:
             original = bench()
-            if merge([]) != "OK":
-                return None
-            reference = bench()
+            try:
+                restored = merge([])
+                if restored == "DROP":  # empty delta from the submission's own seed
+                    return None
+                if restored != "OK":
+                    return keep_original()
+                reference = bench()
+            except (ValueError, RecursionError, OSError):
+                # A valid original is not dominated merely because a guest cannot
+                # materialize or measure its proposed parent.
+                return keep_original()
             threshold = self._stale_threshold
             limit = reference * (1 - threshold if maximize else 1 + threshold)
             if improves(limit, original):
@@ -8336,9 +8361,7 @@ class LiveMicroVMAgent:
                     raise
                 result = None
             if result is None and faster:
-                if self._replay_cancelled and self._replay_cancelled():
-                    raise ReplayDeferred
-                return "original"
+                return keep_original()
             return result
         finally:
             with contextlib.suppress(WorkerError):

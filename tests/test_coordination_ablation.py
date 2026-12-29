@@ -50,6 +50,7 @@ from swarmlab.telemetry import TelemetryStore
 from test_fp2_packs import PATHS, real_output_data
 from test_fp2_packs import patch as fp2_patch
 from test_gateway_lease import FakeAuthority
+from test_ledger_transactions import writer_holds
 from test_live_agent_and_rlvr import _git
 from test_map_elites_fleet import _make_outcome, _PassGate
 from test_two_stage_witness import ScriptedChatClient, StubWorker, _tool_turn
@@ -2025,6 +2026,8 @@ def test_real_fleet_failover_live_to_export(
         "slow_merge",
         "slower",
         "no_metric",
+        "reference_failure",
+        "round_two_incomparable",
         "cancel",
         "budget",
         "model",
@@ -2070,7 +2073,15 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
         require_note_delivery=False,
         referee_hook_factory=None,
     )
-    fallback = case in {"conflict", "drop", "failed_port", "model", "budget", "slow_merge"}
+    fallback = case in {
+        "conflict",
+        "drop",
+        "failed_port",
+        "model",
+        "budget",
+        "slow_merge",
+        "reference_failure",
+    }
     first = 0.9 if fallback or case in ("cancel", "worker") else 1.04
     conflict = port or case in ("conflict", "slower")
     sessions: set[str] = set()
@@ -2107,11 +2118,16 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
                 pool.release(other[0])
                 witness.daemon_id = "d3"
                 pool.refresh(force=True)
-                if case == "cap":
+                if case == "cap" or (case == "round_two_incomparable" and len(rounds) == 1):
                     winners.append(publish(1.7 - 0.05 * len(rounds)))
                 self.exec_calls.clear()
             self.exec_calls.append(cmd)
             step = len(self.exec_calls)
+            if step == 3 and (
+                case == "reference_failure"
+                or (case == "round_two_incomparable" and len(rounds) == 2)
+            ):
+                return live.ExecResult(1, "", "reference failed", 1)
             if step == 4:
                 if case == "cancel":
                     raise live.ReplayDeferred
@@ -2170,13 +2186,20 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
         release(own, failed=failed)
 
     refresh = runner._refresh_frontier
+    early_failed = False
 
     def refresh_frontier(*args: Any, **kwargs: Any) -> Any:
+        nonlocal early_failed
         if kwargs.get("timeout") == 0:
             if case == "busy":
-                raise live.LedgerUnavailableError("busy")
-            if case == "refresh_error":
-                raise RuntimeError("refresh failed")
+                # Another writer commits after this holder, then briefly locks
+                # the ledger only for the opportunistic pre-release refresh.
+                _make_outcome(runner, path, 1.3, replicates=cfg.min_witness_replicates)
+                with writer_holds(cfg.ledger_root):
+                    return refresh(*args, **kwargs)
+            early_failed = case == "refresh_error"
+        if early_failed:
+            raise RuntimeError("refresh failed")
         return refresh(*args, **kwargs)
 
     with (
@@ -2203,12 +2226,22 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
     assert all(not n.inflight and not n.witness_retry_at for n in pool.nodes)
     assert releases[0] == ("wit", "d2", None, 1.7)
     if case == "refresh_error":
+        # As before inline salvage, accounting precedes the raising refresh;
+        # the third leg would only be recorded after it.
+        assert runner.summary.episodes_finished == runner.summary.submitted == 3
+        assert math.isclose(runner.summary.cost_usd, 0.02 + chat.calls * 0.001)
+        assert len(runner.summary.legs) == 2
         return
+    if case == "busy":
+        latest = runner.frontier_hint(problem.problem_id)
+        assert latest and latest.best_metric == 1.3
     assert out and runner.summary.stale_patches_saved == 1
     assert runner.summary.stale_port_attempted == int(port)
     assert runner.summary.stale_port_succeeded == int(case == "port")
     assert runner.summary.stale_rebase_merged == (
-        2 if case == "cap" else int(case in ("rebase", "busy", "slow_merge"))
+        2
+        if case == "cap"
+        else int(case in ("rebase", "busy", "slow_merge", "round_two_incomparable"))
     )
     assert runner.summary.stale_skipped_dominated == int(case == "slow_merge")
     if case in ("slower", "no_metric", "cancel", "worker"):
@@ -2219,6 +2252,9 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
     assert releases[-1] == ("wit", "d3", WITNESS_KEY.public_key_hex, 1.5)
     assert out.attempt and out.verdict and out.verdict.value == "pass", out.error
     assert out.leg_hint
+    if case == "round_two_incomparable":
+        assert len(rounds) == 2 and len(winners) == 1
+        assert out.attempt.parent_attempt_id != winners[0]
     if case == "cap":
         assert len(rounds) == 2 and len(winners) == 2
         best = winners[0]
@@ -2231,3 +2267,70 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
     )
     assert ("seed_niche_key" in out.attempt.metadata) == fallback
     assert ("seed_primary_path" in out.attempt.metadata) == fallback
+
+
+@pytest.mark.parametrize("case", ["rejected", "moved", "admission"])
+def test_inline_lane_not_needed(study: Row, tmp_path: Path, case: str) -> None:
+    study["fleet"].update({"worker": ["http://work", "http://wit"], "witness-host": ["wit"]})
+    problem, jobs, _ = a.plan(a.Study.model_validate(study), tmp_path)
+    job = next(j for j in jobs if j.arm == "PScNMP")
+    cfg = config_from_args(build_parser().parse_args(job.argv[4:]))
+    path = "verifier/src/a.rs"
+    patch_text = fp2_patch(path, "mine")
+
+    class Reject(_PassGate):
+        def inspect(self, problem: ProblemSpec, patch_diff: str) -> live.GateDecision:
+            if patch_diff == patch_text:
+                return live.GateDecision(False, live.Verdict.REJECTED_HOSTILE, "policy")
+            return super().inspect(problem, patch_diff)
+
+    class Chat(ScriptedChatClient):
+        def complete(self, *args: Any, **kwargs: Any) -> live.ChatCompletion:
+            if case == "moved" and not self.calls:
+                runner._account(
+                    problem, _make_outcome(runner, path, 1.7, replicates=cfg.min_witness_replicates)
+                )
+            return super().complete(*args, **kwargs)
+
+    def factory(_: int) -> Chat:
+        return Chat([_tool_turn("finish", {"summary": "done"})])
+
+    cfg = replace(
+        cfg,
+        tasks=(replace(cfg.tasks[0], gate=Reject()),),
+        llm_factory=factory,
+        board=None,
+        require_note_delivery=False,
+        referee_hook_factory=None,
+        witness_admission_dir=tmp_path / "permits" if case == "admission" else None,
+    )
+    clients = {
+        "http://work": StubWorker("work", "d1", problem.base_sha, patch_text),
+        "http://wit": SigningWitness("wit", "d2", problem.base_sha),
+    }
+    pool = NodePool(
+        list(clients),
+        witness_host="wit",
+        client_factory=lambda u: cast(RemoteWorkerClient, clients[u]),
+    )
+    runner = FleetRunner(cfg, pool=pool)
+    pair = pool.acquire_pair(timeout_s=5)
+    assert pair and pair[1]
+    original_run = live.LiveMicroVMAgent.run
+    offered: list[bool] = []
+
+    def run(agent: live.LiveMicroVMAgent, hint: live.FrontierHint | None) -> live.LiveRunOutcome:
+        offered.append(agent.witness_reservation.inline_lane is not None)
+        return original_run(agent, hint)
+
+    with patch.object(live.LiveMicroVMAgent, "run", run), ThreadPoolExecutor(1) as executor:
+        try:
+            out = executor.submit(runner.run_episode, 1, "slot-01").result(timeout=10)
+            assert pair[1].witness_inflight == 1
+        finally:
+            pool.release(pair[1], witness=True)
+            pool.release(pair[0])
+    assert offered == [case != "admission"]
+    assert out and out.attempt and out.attempt.patch_diff == patch_text
+    assert out.verdict == live.Verdict.REJECTED_HOSTILE
+    assert runner.summary.rejected == 1 and runner.summary.stale_patches_saved == 1

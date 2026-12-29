@@ -1689,7 +1689,6 @@ class _Admission:
     witness: NodeState | None = None
     board_episode: BoardEpisode | None = None
     queued: bool = False  # Counted in FleetRunner._pending.
-    frontier_refreshed: bool = False
     board_started: float = 0.0
     board_notes: str = ""
     board_post_seqs: tuple[int, ...] = ()
@@ -3244,8 +3243,12 @@ class FleetRunner:
             if reservation.inline_lane and outcome.receipt is not None:
                 # The next holder compares against this cache at grant, before
                 # board finalization and accounting can run on this slot.
-                self._refresh_after_publish(problem, outcome, before_release=True)
-                own.frontier_refreshed = True
+                try:
+                    self._refresh_after_publish(problem, outcome, before_release=True)
+                except Exception:
+                    # This is only a hint for the next holder. Always finish and
+                    # let the normal accounting refresh surface persistent errors.
+                    logging.getLogger(__name__).exception("Early frontier refresh failed")
         finally:
             self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id
@@ -3462,7 +3465,7 @@ class FleetRunner:
             self.stop("too many consecutive source check timeouts")
         elif too_many:
             self.stop("too many consecutive errors")
-        if outcome.receipt is not None and not (own and own.frontier_refreshed):
+        if outcome.receipt is not None:
             self._refresh_after_publish(problem, outcome)
 
         hint = outcome.leg_hint

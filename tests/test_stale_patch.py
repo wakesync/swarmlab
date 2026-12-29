@@ -17,6 +17,7 @@ from swarmlab.harness import live_agent as live
 from swarmlab.harness import stale_patch as stale
 from swarmlab.rlvr.trace_harvester import _MutableCounters, _verify_transcript
 from swarmlab.rsi.ab_report_verifier import _reconcile_turns
+from test_live_agent_and_rlvr import _git
 from test_map_elites_fleet import _make_config, _make_outcome
 from test_two_stage_witness import (
     ScriptedChatClient,
@@ -206,12 +207,19 @@ class TestAgentStub(live.LiveMicroVMAgent):
     [
         "success",
         "fallback",
+        "cancel_fallback",
         "slower",
         "advance",
         "prose",
         "budget",
         "edit",
         "added",
+        "best_added",
+        "unverified",
+        "missing_seed",
+        "reference_failure",
+        "cancel_comparison",
+        "empty_delta",
         "niche",
         "build",
         "llm",
@@ -223,6 +231,24 @@ class TestAgentStub(live.LiveMicroVMAgent):
 def test_episode(tmp_path: Path, case: str) -> None:
     cfg = _make_config(tmp_path / "fleet", niche_archive=False)
     problem = _make_problem().model_copy(update={"problem_id": live.FP2_INDEX})
+    original, best = _sample_patch(), _sample_patch(value="3")
+    if case in ("added", "best_added", "empty_delta"):
+        _git(tmp_path, "init", "-q")
+        (tmp_path / "app.py").write_text("VALUE = 1\n")
+        _git(tmp_path, "add", "app.py")
+        _git(tmp_path, "commit", "-qm", "base")
+        problem = problem.model_copy(
+            update={"base_sha": _git(tmp_path, "rev-parse", "HEAD").strip()}
+        )
+        (tmp_path / "added.py").write_text("added\n")
+        _git(tmp_path, "add", "-N", "added.py")
+        added = _git(tmp_path, "diff")
+        if case == "added":
+            original += added
+        elif case == "best_added":
+            best += added
+        else:
+            original = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 1\n"
     cfg = replace(cfg, tasks=(replace(cfg.tasks[0], problem=problem),))
     seed = _make_outcome(cfg, patch_diff=_sample_patch(value="3"))
     assert seed.attempt
@@ -230,24 +256,37 @@ def test_episode(tmp_path: Path, case: str) -> None:
     latest = live.FrontierHint(
         1,
         parent,
-        seed_patch=_sample_patch(value="3" * {"medium": 69000, "large": 130000}.get(case, 1)),
+        seed_patch=best.replace(
+            "+VALUE = 3", "+VALUE = " + "3" * {"medium": 69000, "large": 130000}.get(case, 1)
+        ),
         seed_attempt_id=parent,
         seed_niche_key="app.py",
         seed_parent_metric=1,
     )
+    if case == "missing_seed":
+        latest = replace(latest, seed_patch=None)
     frontier = [latest]
-    first = {"fallback": "0.8", "slower": "1.01"}.get(case, "1")
+    comparison_failed = False
+    first = {"fallback": "0.8", "cancel_fallback": "0.8", "slower": "1.01"}.get(case, "1")
     outputs = iter([first, "OK", "1", "{}", "OK", "0.8"])
 
     class Guest(StubWorker):
         def exec(self, session_id: str, cmd: str, *, timeout_s: int = 120) -> live.ExecResult:
             _Exec(cmd=cmd, timeout_s=timeout_s)
+            nonlocal comparison_failed
+            self.exec_calls.append(cmd)
             val = next(outputs)
-            fail = (
-                case == "build"
-                or (case == "added" and val == "OK")
-                or (case == "edit" and val == "OK" and "missing" in cmd)
-            )
+            if val == "OK" and case in ("added", "best_added", "empty_delta"):
+                proc = subprocess.run(
+                    shlex.split(cmd), cwd=tmp_path, capture_output=True, text=True
+                )
+                expected = (0, "DROP") if case == "empty_delta" else (2, "")
+                assert (proc.returncode, proc.stdout.strip()) == expected, proc.stderr
+                return live.ExecResult(proc.returncode, proc.stdout, proc.stderr, 1)
+            if len(self.exec_calls) == 3 and case in ("reference_failure", "cancel_comparison"):
+                comparison_failed = True
+                return live.ExecResult(1, "", "reference failed", 1)
+            fail = case == "build" or (case == "edit" and val == "OK" and "missing" in cmd)
             if val == "OK":
                 self.diff_text = _sample_patch(value="4")
             if val in ("1", "0.8", "1.01"):
@@ -265,7 +304,7 @@ def test_episode(tmp_path: Path, case: str) -> None:
 
     finish = _tool_turn("finish", {"summary": "done"})
     reply = "prose" if case == "prose" else '[{"path":"app.py","old":"missing","new":"ok"}]'
-    if case in ("fallback", "slower"):
+    if case in ("fallback", "slower", "cancel_fallback"):
         reply = "DROP"
     if case == "nested":
         reply = "[" * 23000
@@ -290,12 +329,19 @@ def test_episode(tmp_path: Path, case: str) -> None:
 
     class FixtureGate(PatchGuardGate):
         def inspect(self, problem: Any, patch_diff: str) -> Any:
-            return PatchGuardGate().inspect(_make_problem(), patch_diff)
+            return PatchGuardGate().inspect(
+                _make_problem().model_copy(update={"allowed_paths": ("app.py", "added.py")}),
+                patch_diff,
+            )
 
-    agent = TestAgentStub(
+    guest = Guest("g", "gid", problem.base_sha, original)
+    agent_class = live.LiveMicroVMAgent if case == "unverified" else TestAgentStub
+    if case == "unverified":
+        frontier[0] = replace(latest, seed_patch=_sample_patch(value="9"))
+    agent = agent_class(
         problem=problem,
         llm=chat,
-        worker=cast(Any, Guest("g", "gid", problem.base_sha, _sample_patch())),
+        worker=cast(Any, guest),
         witness=cast(Any, witness),
         gate=FixtureGate(),
         ledger_root=cfg.ledger_root,
@@ -318,17 +364,58 @@ def test_episode(tmp_path: Path, case: str) -> None:
         ),
         stale_policy="port",
         stale_threshold=0.05 if case in ("fallback", "slower") else 0,
+        replay_cancelled=lambda: (
+            (case == "cancel_fallback" and chat.calls == 2)
+            or (case == "cancel_comparison" and comparison_failed)
+        ),
         current_frontier=lambda: frontier[0],
         on_event=lambda kind, payload: events.append(dict(kind=kind, payload=payload)),
         parent_attempt_id=parent if case == "niche" else None,
     )
     agent.defer_submission = True
     out = agent.run(replace(latest, best_attempt_id="other") if case == "niche" else None)
-    if case in ("fallback", "slower"):
+    if case in ("medium", "large", "nested"):
+        runner = RecordingRunner(_make_config(tmp_path / "account", niche_archive=False))
+        runner._account(problem, out)
+        assert runner._consecutive_errors == 0
+        assert chat.calls == (2 if case == "nested" else 1)
+    if case in (
+        "added",
+        "best_added",
+        "medium",
+        "large",
+        "unverified",
+        "missing_seed",
+        "reference_failure",
+        "cancel_comparison",
+        "empty_delta",
+    ):
+        assert out.stale_counts == dict(dict.fromkeys(stale.COUNTERS, 0), stale_patches_saved=1)
+        assert chat.calls == 1
+        assert len(guest.exec_calls) == {
+            "unverified": 0,
+            "missing_seed": 0,
+            "medium": 1,
+            "large": 1,
+            "reference_failure": 3,
+            "cancel_comparison": 3,
+        }.get(case, 2)
+        if case in ("cancel_comparison", "empty_delta"):
+            assert out.status == "no_patch" and not agent.pending_submission
+        else:
+            assert agent.pending_submission
+            agent.pending_submission()
+            assert (
+                out.attempt
+                and out.attempt.patch_diff == original
+                and out.attempt.parent_attempt_id is None
+            )
+        return
+    if case in ("fallback", "slower", "cancel_fallback"):
         assert out.stale_counts == dict(
             dict.fromkeys(stale.COUNTERS, 0), stale_patches_saved=1, stale_port_attempted=1
         )
-        if case == "slower":
+        if case in ("slower", "cancel_fallback"):
             assert out.status == "no_patch" and not agent.pending_submission
         else:
             assert agent.pending_submission
@@ -341,11 +428,6 @@ def test_episode(tmp_path: Path, case: str) -> None:
         assert out.status == {"budget": "budget_exhausted", "llm": "llm_error"}.get(
             case, "no_patch"
         ), out.error
-        if case in ("nested", "medium", "large"):
-            runner = RecordingRunner(_make_config(tmp_path / "account", niche_archive=False))
-            runner._account(problem, out)
-            assert runner._consecutive_errors == 0
-            assert chat.calls == (2 if case == "nested" else 1)
         return
     assert agent.pending_submission, (out.status, out.stale_counts, list(outputs), chat.calls)
     if case == "advance":
