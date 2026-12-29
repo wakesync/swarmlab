@@ -2,6 +2,7 @@
 
 The session shell asks ``advance`` before each effect and ``retirement`` when it closes.
 ``Lifecycle`` composes that reducer with the pool reducer and an abstract VMM for replay.
+What is assumed about the host is listed once, in ``specs/quint/firecracker_thin_handoff.qnt``.
 """
 
 from collections.abc import Iterable
@@ -48,7 +49,7 @@ def advance(h: Handoff, op: str, disk: int = 0) -> Handoff:
 def retirement(h: Handoff) -> int | None:
     """The snapshot a closed session must queue, also when the VMM may still run.
 
-    The pool then relies on non-forced mapper removal, which refuses an open device.
+    What then protects a live VMM is the environment assumption in the spec.
     """
     return h.disk if h.phase in CLOSED and h.disk else None
 
@@ -95,7 +96,7 @@ class Lifecycle:
         return Model()
 
     def actions(self, state: Model) -> Iterable[Action]:
-        guest_ops = ("launch", "snapshot", "rolledBack", "unacknowledged", "stuck")
+        guest_ops = ("launch", "snapshot", "rolledBack", "unacknowledged", "stuck", "unbound")
         guest_ops += ("allow", "boot", "open", "exit", "close", "abandon")
         for action in (
             *((op, g) for op in guest_ops for g in range(len(GUESTS))),
@@ -121,7 +122,7 @@ class Lifecycle:
             case "launch":
                 _require(h.phase == "fresh" and vmm == "none")
                 guest = replace(guest, vmm="running")
-            case "snapshot" | "rolledBack" | "unacknowledged" | "stuck":
+            case "snapshot" | "rolledBack" | "unacknowledged" | "stuck" | "unbound":
                 i = pool.next_id
                 _require(vmm == "running" and i in IDS)
                 staging = advance(h, "stage")
@@ -129,6 +130,9 @@ class Lifecycle:
                 if op == "snapshot":
                     pool = _run(pool, i, "map", "finish")
                     guest = replace(guest, handoff=advance(staging, "bind", i))
+                elif op == "unbound":
+                    # The pool succeeded, the session failed before it recorded the ID.
+                    pool, pending = _run(pool, i, "map", "finish"), pending | {i}
                 elif op == "rolledBack":
                     pool = _run(pool, i, "map", "teardown", "unmap", "delete")
                 elif op == "unacknowledged":
@@ -167,7 +171,7 @@ class Lifecycle:
             _require(device.phase in RETIRING and device.mapped)
             pool = pool if device.phase == "quarantined" else _run(pool, i, "busy")
         else:
-            # The kernel, not the reducer, refuses to unmap an open device.
+            # Assumed of the host, not enforced by the reducer.
             attached = any(g.vmm == "attached" and g.handoff.disk == i for g in state.guests)
             _require(op == "delete" or not attached)
             pool = _run(pool, i, op)

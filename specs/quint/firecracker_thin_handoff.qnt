@@ -1,13 +1,26 @@
 // covered_files: src/swarmlab/core/firecracker_thin_handoff.py, src/swarmlab/core/thin_storage.py, src/swarmlab/sandbox/firecracker.py, src/swarmlab/sandbox/thin_storage.py, src/swarmlab/cluster/worker_daemon.py
-// last_checked_digest: 5c6e1df937cba7a6aed4de10f8b9e27366f5ec41402fdf9eb32a4e3c4b8734c7
+// last_checked_digest: 0ef61b051bc898f90893071e8ac55d2a654a8b01a95aaccbb3359dcfee546984
 // The seam between a jailed session and the thin pool. dm_thin_storage proves the
 // pool alone. Template 1 is ready and stays; two guests share child IDs 2 and 3.
-// VMM: attached means the work device is open. A drive request can be served late,
+//
+// ENVIRONMENT ASSUMPTION, not proved here and stated only once:
+// (1) mapper removal without force refuses an open device; (2) no usable jail node
+// survives its unlink; (3) no lookup of the node is in flight at that time; (4) no
+// device number is reused for a stale node. Under it a VMM cannot open a snapshot
+// after its unmap, so open requires a mapped disk. (2) is not fully enforced:
+// sandbox/thin_storage.py reads a failed lookup of the node as absence.
+//
+// VMM: attached means the work device is open. Boot is a one-shot intent to send the
+// drive request, not its delivery. The device may be opened late, while still mapped,
 // even after the session gave up or the daemon died.
 // Session: closed means the VMM is confirmed gone, uncertain means it may still run,
-// lost means the daemon died first. A session closed before launch has no snapshot
-// and is left out. Deleting an unacknowledged create is allowed here; the shell
-// keeps that ID for an operator.
+// lost means the daemon died first. One owner calls stage, allow, boot and close in
+// turn. A session closed before launch has no snapshot and is left out.
+//
+// Pool operations and restart outcomes are abstracted. Worker drain, sweep order and
+// restart order are regression-tested, not modeled: worker_daemon.py is covered only
+// as a drift fence for these assumptions. Deleting an unacknowledged create is
+// allowed here; the shell keeps that ID for an operator.
 module firecracker_thin_handoff {
   type Guest = {phase:str, disk:int, vmm:str, policy:bool, drive:bool}
   type Disk = {phase:str, owner:str, mapped:bool}
@@ -26,12 +39,14 @@ module firecracker_thin_handoff {
   action setGuest(g:str, after:Guest, e:str):bool = s' = {...s,guests:s.guests.set(g,after),event:e}
   action setDisk(i:int, after:Disk, e:str):bool = s' = {...s,disks:s.disks.set(i,after),event:e}
 
-  // One pool command under the pool lock. A failure still consumes the ID.
+  // One pool command under the pool lock. A failure still consumes the ID. An active
+  // snapshot that the session failed to bind is queued at once.
   action snapshot(g:str, e:str, left:Disk, bound:bool):bool = all {
     s.guests.get(g).phase == "fresh", s.guests.get(g).vmm == "running", s.cursor <= 3,
     ids.forall(i => s.disks.get(i).owner != g),
     s' = {...s, cursor:s.cursor+1, disks:s.disks.set(s.cursor,left), event:e,
-      guests:if(bound) s.guests.set(g,{...s.guests.get(g),phase:"staged",disk:s.cursor}) else s.guests}
+      guests:if(bound) s.guests.set(g,{...s.guests.get(g),phase:"staged",disk:s.cursor}) else s.guests,
+      pending:if(left.phase == "active" and not(bound)) s.pending.union(Set(s.cursor)) else s.pending}
   }
   action boot(g:str, before:str):bool = all {
     s.guests.get(g).phase == before,
@@ -69,7 +84,8 @@ module firecracker_thin_handoff {
     any {
       snapshot(g,"rolledBack",absent,false),
       snapshot(g,"unacknowledged",{phase:"tearing_down",owner:g,mapped:false},false),
-      snapshot(g,"stuck",{phase:"quarantined",owner:g,mapped:true},false)
+      snapshot(g,"stuck",{phase:"quarantined",owner:g,mapped:true},false),
+      snapshot(g,"unbound",{phase:"active",owner:g,mapped:true},false)
     },
     all {s.guests.get(g).phase == "staged", s.guests.get(g).vmm == "running",
       setGuest(g,{...s.guests.get(g),phase:"allowed",policy:true},"allow")},
@@ -118,19 +134,23 @@ module firecracker_thin_handoff {
   val inv_no_live_id_reuse = ids.forall(i => (s.disks.get(i).phase != "absent" or attached(i)) implies i < s.cursor)
   val inv_clean_close_means_vmm_gone = names.forall(g => s.guests.get(g).phase == "closed" implies not(alive(g)))
 
+  // Witnesses. The state has no history, so each one is written such that the last
+  // event must have hit the guest or disk it names.
+  def gaveUp(g:str):bool = Set("closed","uncertain").contains(s.guests.get(g).phase)
+  def holds(g:str, i:int):bool = s.guests.get(g).disk == i
   val bothAttached = names.forall(g => s.guests.get(g).vmm == "attached")
   val partialLeftover = Set("unacknowledged","stuck").contains(s.event)
-  val retriedAfterRollback = names.exists(g => s.guests.get(g).disk > 2) and s.disks.get(2) == absent
-  val closedWithoutPolicy = names.exists(g => Set("closed","uncertain").contains(s.guests.get(g).phase)
-    and s.guests.get(g).disk != 0 and not(s.guests.get(g).policy))
-  val cleanQueued = s.event == "close" and s.pending.size() > 0
+  val unboundQueued = s.pending.exists(i => names.forall(g => not(holds(g,i))))
+  val boundAfterFailedAttempt = names.exists(g => holds(g,3)) and s.disks.get(2) == absent and names.forall(g => not(holds(g,2)))
+  val closedWithoutPolicy = names.exists(g => gaveUp(g) and not(holds(g,0)) and not(s.guests.get(g).policy))
+  val cleanCloseQueued = names.exists(g => s.guests.get(g).phase == "closed" and s.pending.contains(s.guests.get(g).disk))
   val queuedWhileAttached = s.pending.exists(i => attached(i))
-  val openedAfterGivingUp = s.event == "open" and names.exists(g => not(isOpen(g)) and s.guests.get(g).vmm == "attached")
-  val refusedWhileAttached = s.event == "refuse" and ids.exists(i => attached(i) and s.disks.get(i).phase == "quarantined")
-  val reclaimedAfterUncertain = s.event == "delete" and names.exists(g => s.guests.get(g).phase == "uncertain"
-    and s.guests.get(g).disk != 0 and s.disks.get(s.guests.get(g).disk) == absent)
+  val openedAfterSessionEnd = s.event == "open" and names.forall(g => s.guests.get(g).vmm == "attached" implies not(isOpen(g)))
+  val refusedWhileAttached = s.event == "refuse" and ids.forall(i => s.disks.get(i).phase == "quarantined" implies attached(i))
+  val reclaimedAfterUncertain = s.event == "delete" and ids.forall(i => (i < s.cursor and s.disks.get(i) == absent) implies
+    names.exists(g => holds(g,i) and s.guests.get(g).phase == "uncertain"))
   val survivedRestart = names.exists(g => s.guests.get(g).phase == "lost" and s.guests.get(g).vmm == "attached")
-  val freshIdBesideSurvivor = survivedRestart and names.exists(g => isOpen(g) and s.guests.get(g).disk != 0)
+  val freshIdBesideSurvivor = survivedRestart and names.exists(g => isOpen(g) and not(holds(g,0)))
 
   action buggyShareStep = any {step, all {
     s.guests.get("a").phase == "fresh", s.guests.get("a").vmm == "running", isOpen("b"), s.guests.get("b").disk != 0,
@@ -143,4 +163,17 @@ module firecracker_thin_handoff {
   action buggyForgetStep = any {step, restart(false,false,s.cursor)}
   action buggyReuseStep = any {step, restart(false,true,2)}
   action buggyCleanStep = any {step, close("a",true,false,true)}
+
+  // Run by the ITF test: the witnesses ignore what happened to another guest or disk.
+  action observe(ok:bool):bool = all {assert(ok), s' = s}
+  action staged(g:str):bool = snapshot(g,"snapshot",{phase:"active",owner:g,mapped:true},true)
+  run witnessNotReclaimedThenNew = init.then(launch("a")).then(staged("a")).then(close("a",true,true,true))
+    .then(retire(2,true)).then(unmap(2,false)).then(delete(2,false)).then(launch("b")).then(staged("b"))
+    .then(observe(not(boundAfterFailedAttempt)))
+  run witnessNotOtherGuestQueued = init.then(launch("a")).then(staged("a")).then(close("a",false,false,true))
+    .then(launch("b")).then(close("b",true,true,true)).then(observe(not(cleanCloseQueued)))
+  run witnessBoundAfterFailure = init.then(launch("a")).then(snapshot("a","rolledBack",absent,false))
+    .then(staged("a")).then(observe(boundAfterFailedAttempt))
+  run witnessCleanQueued = init.then(launch("a")).then(staged("a")).then(close("a",true,true,true))
+    .then(observe(cleanCloseQueued))
 }

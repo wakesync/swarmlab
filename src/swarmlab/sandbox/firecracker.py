@@ -1687,13 +1687,21 @@ class FirecrackerInteractiveSession:
         return disk
 
     def stage_work_disk_thin(self, pool: DmThinPool, base: int) -> Path:
-        """Opt in after jail creation, instead of copy staging, before boot."""
+        """Opt in after jail creation, instead of copy staging, before boot.
+
+        One owner calls stage, allow, boot and close one after another.
+        """
         if not self.jailed or self._closed:
             raise RuntimeError("thin disk requires a fresh jail")
         staging = advance(self._thin, "stage")
         target = self.run_dir / "work.ext4"
         disk = pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid)
-        self._thin_pool, self._thin = pool, advance(staging, "bind", disk)
+        try:
+            self._thin_pool, self._thin = pool, advance(staging, "bind", disk)
+        except BaseException:
+            # The pool holds an active snapshot that close() would not know about.
+            pool.enqueue_retirement(disk)
+            raise
         return target
 
     @staticmethod
@@ -1710,6 +1718,8 @@ class FirecrackerInteractiveSession:
 
     def allow_thin_disk(self, disk: Path) -> None:
         allowed = advance(self._thin, "allow")
+        if disk != self.run_dir / "work.ext4":
+            raise RuntimeError("thin device policy is limited to this session's work disk")
         cg = self.cgroup_dir
         if (
             cg is None
@@ -2031,7 +2041,8 @@ class FirecrackerInteractiveSession:
         self.restored_from_snapshot = True
 
     def boot(self, *, track_dirty_pages: bool = False) -> None:
-        # Refuse a thin disk whose device policy is not attached.
+        # Refuse a thin disk whose device policy is not attached. For a thin disk this is
+        # a one-shot intent: after a failed boot the session can only be closed.
         self._thin = advance(getattr(self, "_thin", Handoff()), "boot")
         self.stage_readonly(self.kernel, "vmlinux")
         self.stage_readonly(self.rootfs, "rootfs.ext4")
