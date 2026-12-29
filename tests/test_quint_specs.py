@@ -19,7 +19,9 @@ HIBERNATION = "vm_hibernation_lifecycle"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+OUTBOX = "ticket_issuer_outbox_lifecycle"
 LIFECYCLES = (
+    OUTBOX,
     "relay_lineage",
     "gateway_lease_lifecycle",
     RLVR,
@@ -77,6 +79,24 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        f"PASS counterexample {OUTBOX} inv_one_ticket_per_nonce step=buggyPublishStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_published_never_reclaimed step=buggyReclaimStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_nonce_redeemed_or_refused step=buggyHoldStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_launch_after_stored_commit step=buggyDispatchStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_at_most_one_launch step=buggyLaunchStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_no_child_after_finalize step=buggyFenceStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_zero_report_is_true step=buggyFateStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_undispatched_not_ambiguous step=buggyClosingStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_open_after_reconcile step=buggyAdoptStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_settled_by_own_receipt step=buggyForeignStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_single_settlement step=buggySettleStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_ack_has_issuer_record step=buggyAckStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_no_orphan_child step=buggyOrphanStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_one_unacknowledged_write step=buggyAppendStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_issuer_history_linear step=buggyForkStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_anchor_in_journal step=buggyAnchorStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_acked_rows_stored step=buggyHeldStep seed=35 exit=1",
+        f"PASS counterexample {OUTBOX} inv_retry_same_batch step=buggyRotateStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_seed_trusted_promoted step=buggySeedStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_seed_digest_matches step=buggyDigestStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_handoff_no_prose step=buggyProseStep seed=35 exit=1",
