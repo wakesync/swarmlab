@@ -232,7 +232,13 @@ class FleetBudget(BudgetMeter):
                     state = _Balance(Fraction())
                 else:
                     row = db.execute("SELECT body,digest FROM budget WHERE id=1").fetchone()
-                    if not row or not isinstance(row[0], str) or self._digest(row[0]) != row[1]:
+                    if (
+                        not row
+                        or not isinstance(row[0], str)
+                        or not isinstance(row[1], str)
+                        or not row[1].isascii()
+                        or not hmac.compare_digest(self._digest(row[0]), row[1])
+                    ):
                         raise self._invalid("missing, damaged or foreign budget record")
                     previous = row[0]
                     state = _Balance.decode(previous)
@@ -262,8 +268,14 @@ class FleetBudget(BudgetMeter):
                 raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
             return left
 
-        if not self._mutex.acquire(timeout=remaining()):
-            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+        def acquire() -> None:
+            # The deadline bounds waiting, not use of an already completed read.
+            if self._mutex.acquire(blocking=False):
+                return
+            if not self._mutex.acquire(timeout=remaining()):
+                raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+
+        acquire()
         try:
             if self._unconfirmed:
                 return self._project(self._last)
@@ -272,8 +284,7 @@ class FleetBudget(BudgetMeter):
             self._mutex.release()
         with self._balance(timeout=remaining()) as state:
             pass
-        if not self._mutex.acquire(timeout=remaining()):
-            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+        acquire()
         try:
             if revision == self._revision:
                 return self._project(state)

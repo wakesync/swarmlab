@@ -237,7 +237,9 @@ def test_processes(tmp_path: Path) -> None:
     assert FleetRunner(config).budget.spent_usd == 0.6
 
 
-@pytest.mark.parametrize("fault", ["missing", "damaged", "foreign", "row", "amount", "identity"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "damaged", "foreign", "row", "amount", "identity", "nonascii"]
+)
 def test_record_integrity(tmp_path: Path, fault: str) -> None:
     config = fleet_config(tmp_path, None)
     meter = FleetRunner(config).budget
@@ -251,6 +253,9 @@ def test_record_integrity(tmp_path: Path, fault: str) -> None:
         other = fleet_config(tmp_path / "other", None)
         FleetRunner(other)
         shutil.copyfile(_record(other.ledger_root), path)
+    elif fault == "nonascii":
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("UPDATE budget SET digest=?", ("\u00e9",))
     elif fault == "identity":
         with transaction(config.ledger_root, write=True) as db:
             db.execute("DELETE FROM meta WHERE key LIKE 'fleet-budget-v1:%'")
@@ -924,19 +929,20 @@ def test_endings(
         if prior not in ("none", "slot"):
             runner.stop(_INITIAL[prior])
         meter.settle(ceiling, {"overrun": 0.9, "exhausted": 1.0}.get(state, 0.1))
+        # Only shorten waits on locks injected after settlement, never startup.
         if state == "timeout":
+            monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.03)
             locked_budget.execute("BEGIN EXCLUSIVE")
         elif state == "damaged":
             locked_budget.execute("DELETE FROM budget")
             locked_budget.commit()
         if publication == "ledger":
+            monkeypatch.setattr(fleet_runner, "STARTUP_LOCK_TIMEOUT_S", 0.03)
             locked_ledger.execute("BEGIN IMMEDIATE")
         if prior == "slot":
             raise RuntimeError("dead slot")
 
     monkeypatch.setattr(runner, "_worker_loop", drain)
-    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.03)
-    monkeypatch.setattr(fleet_runner, "STARTUP_LOCK_TIMEOUT_S", 0.03)
     with (
         closing(sqlite3.connect(record, check_same_thread=False)) as locked_budget,
         closing(
@@ -1152,3 +1158,32 @@ def test_fallback_sees_unconfirmed_overrun(tmp_path: Path, monkeypatch: pytest.M
     status = meter.status(required=False)
     assert failed and status["overrun_usd"] == 0.8 and status["spent_usd"] == 0.9
     assert not meter.reserve(0.01)
+
+
+@pytest.mark.parametrize("contended", [False, True], ids=["free", "held"])
+def test_completed_read_at_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contended: bool
+) -> None:
+    meter = FleetRunner(fleet_config(tmp_path, None))._budget
+    assert meter.reserve(0.75)
+    meter.settle(0.75, 0.5)
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(fleet_budget, "time", clock)
+
+    def expire(when: str, sql: str) -> None:
+        if when == "after" and sql == "COMMIT":
+            clock.monotonic.return_value = fleet_budget._READ_TIMEOUT_S + 1
+            if contended:
+                assert meter._mutex.acquire(blocking=False)
+
+    _hook(monkeypatch, expire)
+    if contended:
+        try:
+            with pytest.raises(SnapshotLockTimeoutError, match="budget busy"):
+                meter.status(required=False)
+        finally:
+            meter._mutex.release()
+    else:
+        assert meter.status(required=False)["spent_usd"] == 0.5
+    assert clock.monotonic.return_value > fleet_budget._READ_TIMEOUT_S
