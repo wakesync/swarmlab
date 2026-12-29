@@ -70,6 +70,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
+from http.client import HTTPException, InvalidURL
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import IO, Literal, cast
@@ -1166,6 +1167,10 @@ class RLVREnvClient:
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read(4096).decode("utf-8", errors="replace")
+            except (OSError, HTTPException) as error:
+                raise RLVREnvError(
+                    f"incomplete error body: {type(error).__name__}", exc.code
+                ) from None
             finally:
                 exc.close()
             message = body
@@ -1175,7 +1180,9 @@ class RLVREnvClient:
                     error = cast(dict[str, object], parsed).get("error")
                     message = error if isinstance(error, str) else body
             raise RLVREnvError(_scrub(message, 300), exc.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except InvalidURL:
+            raise
+        except (OSError, HTTPException) as exc:
             raise RLVREnvError(f"env server unreachable: {type(exc).__name__}", 503) from None
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise RLVREnvError("env server response too large", 502)

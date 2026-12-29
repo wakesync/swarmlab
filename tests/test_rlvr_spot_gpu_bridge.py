@@ -186,6 +186,7 @@ def env() -> Mock:
     client.reset.return_value = {"env_id": "e", "system_prompt": "s", "observation": "o"}
     client.step.return_value = {"done": True}
     client.score.return_value = {
+        "env_id": "e",
         "trainable": True,
         "reward": 9,
         "frontier_reward": 9,
