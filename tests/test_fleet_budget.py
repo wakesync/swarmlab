@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -12,19 +14,23 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
+from swarmlab.cluster import fleet_budget, fleet_runner
 from swarmlab.cluster.fleet_board import FleetBoardConfig
 from swarmlab.cluster.fleet_budget import FleetBudgetError
 from swarmlab.cluster.fleet_runner import FleetRunner
+from swarmlab.contracts.board import BoardValidationError
 from swarmlab.contracts.ed25519 import keypair_from_seed
-from swarmlab.contracts.ledger_db import transaction
+from swarmlab.contracts.ledger_db import SnapshotLockTimeoutError, transaction
 from swarmlab.harness.live_agent import BudgetMeter
-from test_gateway_lease import fake_pool, fleet_config
+from test_gateway_lease import WORKER_TOKEN, fake_pool, fleet_config
 from test_ledger_transactions import Hooked
-from test_referee_cost import _client
+from test_referee_cost import _body, _client
+from test_run1_staging import _fleet_args
 
 FORK = mp.get_context("fork")
 
@@ -173,7 +179,8 @@ def test_overrun_stops_even_with_higher_cap(tmp_path: Path) -> None:
     resumed = FleetRunner(replace(config, max_budget_usd=10), pool=fake_pool())
     assert resumed.budget.exhausted and not resumed.budget.reserve(0.01)
     summary = resumed.run()
-    assert summary.episodes_started == 0 and summary.stop_reason == "cluster budget exhausted"
+    assert summary.episodes_started == 0 and summary.stop_reason == "cluster budget overrun"
+    assert cast(dict[str, object], resumed.status()["budget"])["overrun_usd"] == 0.125
 
 
 def test_cap_changes_and_live_ownership(tmp_path: Path) -> None:
@@ -294,3 +301,237 @@ def test_uncertain_refund(tmp_path: Path, edge: str) -> None:
     with pytest.raises(FleetBudgetError):
         meter.release(0.75)
     assert FleetRunner(config).budget.spent_usd == (0.75 if edge == "before" else 0)
+
+
+def test_meter_guards(tmp_path: Path) -> None:
+    config = fleet_config(tmp_path, None)
+    meter = FleetRunner(config).budget
+    with pytest.raises(ValueError, match="non-negative"):
+        meter.reserve(-0.1)
+    assert meter.reserve(0.3) and meter.remaining_usd == 0.7
+    meter.settle(0.3, 0.1)
+    assert meter.held_calls == 0
+    for value in (float("inf"), -1.0):
+        assert meter.reserve(0.2)
+        meter.settle(0.2, value)
+    assert meter.held_calls == 2 and meter.held_usd == 0.4
+    assert FleetRunner(config).budget.spent_usd == 0.5
+
+    def inherited() -> None:
+        with pytest.raises(FleetBudgetError, match="fork"):
+            meter.reserve(0.1)
+        os._exit(73)
+
+    _exit_at(inherited, 73)
+
+
+def test_storage_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = fleet_config(tmp_path, None)
+    meter = FleetRunner(config).budget
+    sql: list[str] = []
+    _hook(monkeypatch, lambda when, statement: sql.append(statement) if when == "before" else None)
+    assert meter.reserve(0.3)
+    assert sql.index("PRAGMA synchronous=EXTRA") < sql.index("BEGIN IMMEDIATE")
+    path = _record(config.ledger_root)
+    other = path.rename(tmp_path / "other.db")
+    path.symlink_to(other)
+    with pytest.raises(FleetBudgetError, match="symlink"):
+        meter.reserve(0.1)
+    path.unlink()
+    other.rename(path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with pytest.raises(FleetBudgetError, match="journal mode"):
+        meter.reserve(0.1)
+
+
+def test_board_key_before_cap_change(tmp_path: Path) -> None:
+    board = FleetBoardConfig(db_path=tmp_path / "board.db", keypair=keypair_from_seed(bytes(32)))
+    config = fleet_config(tmp_path, None, board=board)
+    first = FleetRunner(config)
+    first._board_start()
+    first._board_stop()
+    with pytest.raises(BoardValidationError, match="pubkey"):
+        FleetRunner(
+            replace(
+                config,
+                board=replace(board, keypair=keypair_from_seed(bytes([1]) * 32)),
+                max_budget_usd=2,
+            )
+        )
+    assert first.budget.cap_usd == 1
+
+
+@pytest.mark.parametrize("board", [True, False])
+def test_same_second(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, board: bool) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", WORKER_TOKEN)
+    args = _fleet_args(tmp_path, *(["--board-db", str(tmp_path / "board.db")] if board else []))
+    stamp = "fleet-20200101t000000z" if board else "fleet-20200101T000000Z"
+    clock = Mock()
+    clock.now.return_value.strftime.return_value = stamp
+    monkeypatch.setattr(fleet_runner, "datetime", clock)
+    configs = [
+        fleet_runner.config_from_args(fleet_runner.build_parser().parse_args(args))
+        for _ in range(2)
+    ]
+    assert configs[0].run_id != configs[1].run_id
+    assert all(re.fullmatch(stamp + r"-[0-9a-f]{8}", cfg.run_id) for cfg in configs)
+    monkeypatch.undo()
+    assert all(FleetRunner(cfg).budget.reserve(0.6) for cfg in configs)
+
+
+@pytest.mark.parametrize("source", ["status", "snapshot", "journal"])
+def test_legacy_files(tmp_path: Path, source: str) -> None:
+    status = tmp_path / "status.json"
+    journals = tmp_path / "journals"
+    journals.mkdir()
+    config = fleet_config(tmp_path, None, status_path=status, journal_dir=journals, run_id="gw.run")
+    if source == "journal":
+        (journals / "gw.run-deadbeef-000000.jsonl").touch()
+    else:
+        path = status if source == "status" else tmp_path / "status.json.runs" / "deadbeef.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"run_id": "gw.run"}))
+    with pytest.raises(
+        FleetBudgetError, match=r"older run.*fleet-budget-.*\.sqlite3.*new --run-id"
+    ):
+        FleetRunner(config)
+    for run_id in ("gw", "gw-run", "gw.run-other"):
+        fresh = replace(config, run_id=run_id)
+        first = FleetRunner(fresh)
+        first.write_status()
+        (journals / f"{run_id}-{first.generation}-000000.jsonl").touch()
+        assert first.budget.reserve(0.1)
+        assert FleetRunner(fresh).budget.spent_usd == 0.1
+
+
+def test_orphan_and_loss(tmp_path: Path) -> None:
+    config = fleet_config(tmp_path, None)
+
+    def incomplete() -> None:
+        def crash(when: str, sql: str) -> None:
+            if when == "after" and sql.startswith("INSERT OR REPLACE INTO budget"):
+                os._exit(73)
+
+        with pytest.MonkeyPatch.context() as patch:
+            _hook(patch, crash)
+            FleetRunner(config)
+
+    _exit_at(incomplete, 73)
+    # A remnant from enrollment is more specific than legacy run evidence.
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"run_id": config.run_id}))
+    with pytest.raises(
+        FleetBudgetError, match=r"unfinished enrollment.*fleet-budget-.*new --run-id"
+    ):
+        FleetRunner(replace(config, status_path=status))
+    other = fleet_config(tmp_path / "second", None)
+    FleetRunner(other)
+    _record(other.ledger_root).unlink()
+    with pytest.raises(FleetBudgetError, match=r"lost .*fleet-budget-.*new --run-id"):
+        FleetRunner(other)
+
+
+def test_exclusive_create(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = fleet_config(tmp_path, None)
+    touch = Path.touch
+
+    def race(path: Path, mode: int = 0o666, exist_ok: bool = True) -> None:
+        if ".fleet-budget-" in path.name:
+            touch(path)
+        touch(path, mode, exist_ok)
+
+    monkeypatch.setattr(Path, "touch", race)
+    with pytest.raises(FleetBudgetError, match="unfinished enrollment"):
+        FleetRunner(config)
+
+
+def test_free_zero_cap(tmp_path: Path) -> None:
+    runner = FleetRunner(fleet_config(tmp_path, None, max_budget_usd=0), pool=fake_pool())
+    assert not runner.budget.reserve(0.01)
+    assert runner.budget.reserve(0)
+    runner.budget.settle(0, 0)
+    assert runner.run().episodes_finished == 1
+
+
+def test_busy_start_and_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet_config(tmp_path, None)
+    meter = FleetRunner(config).budget
+    assert fleet_budget.STARTUP_LOCK_TIMEOUT_S > 5
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    with closing(sqlite3.connect(_record(config.ledger_root))) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        assert fleet_runner.main(_fleet_args(tmp_path)) == 0
+        out, err = capsys.readouterr()
+        assert "retry later" in err and "snapshot_lock_timeout" in out
+        with pytest.raises(SnapshotLockTimeoutError):
+            _client("stub", lambda _: pytest.fail("sent without admission")).complete(
+                [{"role": "user", "content": "stub"}], budget=meter
+            )
+    assert meter.remaining_usd == 1
+
+
+def test_busy_settle_keeps_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = fleet_config(tmp_path, None)
+    meter = FleetRunner(config).budget
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.02)
+    with closing(sqlite3.connect(_record(config.ledger_root))) as db:
+
+        def send(_: object) -> Any:
+            db.execute("BEGIN EXCLUSIVE")
+            return _body({"content": "answer"}, 0.0001)
+
+        reply = _client("stub", send).complete([{"role": "user", "content": "stub"}], budget=meter)
+        assert reply.content == "answer"
+    assert "retaining full ceiling" in caplog.text
+    assert meter.held_calls == 1 and meter.spent_usd == meter.held_usd > 0.0001
+    assert FleetRunner(config).budget.spent_usd == meter.spent_usd
+
+
+def test_busy_read_after_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = FleetRunner(fleet_config(tmp_path, None, episodes=3), pool=fake_pool())
+
+    def busy(when: str, sql: str) -> None:
+        nonlocal fired
+        if (
+            not fired
+            and when == "before"
+            and sql.startswith("SELECT body,digest")
+            and runner.summary.episodes_started
+        ):
+            fired = True
+            raise sqlite3.OperationalError("database is locked")
+
+    fired = False
+    _hook(monkeypatch, busy)
+    summary = runner.run()
+    assert fired and "Budget stop check skipped" in caplog.text
+    assert summary.episodes_finished == 3 and not summary.slot_failures
+
+
+def test_busy_ticker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "status.json"
+    runner = FleetRunner(fleet_config(tmp_path, None, status_path=path), pool=fake_pool())
+
+    def busy(when: str, sql: str) -> None:
+        nonlocal fired
+        if not fired and when == "before" and sql.startswith("SELECT body,digest"):
+            fired = True
+            raise sqlite3.OperationalError("database table is locked")
+
+    fired = False
+    _hook(monkeypatch, busy)
+    stop = Mock()
+    stop.wait.side_effect = [False, False, True]
+    runner._status_ticker(stop)
+    assert fired and "Status snapshot skipped" in caplog.text
+    assert json.loads(path.read_text())["run_id"] == "gw-run"

@@ -133,6 +133,7 @@ from swarmlab.contracts.ledger_db import (
     SNAPSHOT_LOCK_TIMEOUT_REASON,
     STARTUP_LOCK_TIMEOUT_S,
     LedgerUnavailableError,
+    SnapshotLockTimeoutError,
     load_niche,
     lock_timeout,
     save_niche,
@@ -1961,6 +1962,8 @@ class FleetRunner:
             config.max_budget_usd,
             board=config.board,
             telemetry=config.telemetry_db,
+            status=config.status_path,
+            journals=config.journal_dir,
         )
 
     def _init_niche_archive(self) -> None:
@@ -2449,12 +2452,7 @@ class FleetRunner:
             "mode": "daemon" if self._config.daemon else "episodes",
             "episodes_target": None if self._config.daemon else self._config.episodes,
             "concurrency": self._config.concurrency,
-            "budget": {
-                "cap_usd": self._budget.cap_usd,
-                "spent_usd": round(self._budget.spent_usd, 8),
-                "remaining_usd": round(self._budget.remaining_usd, 8),
-                "held_calls": self._budget.held_calls,
-            },
+            "budget": self._budget.status(),
             "summary": summary,
             "nodes": [
                 {
@@ -2519,12 +2517,12 @@ class FleetRunner:
         path = self._config.status_path
         if path is None:
             return
-        status = self.status()
-        status["best_scope"] = self._best_scope()
-        status["problem_digest"] = self._problem_digest()
-        # Siblings share ``path``, so each generation also keeps its own snapshot.
-        own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
         try:
+            status = self.status()
+            status["best_scope"] = self._best_scope()
+            status["problem_digest"] = self._problem_digest()
+            # Siblings share ``path``, so each generation also keeps its own snapshot.
+            own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
             self._replace_status(own, status)
             _prune_status(own.parent)
             # The ledger write lock only orders the shared snapshot. Nothing is written to it.
@@ -2650,10 +2648,19 @@ class FleetRunner:
             self._summary.episodes_started = self._issued - len(self._returned)
             self._scout_done.notify_all()
 
-    def _budget_stop_check(self, outcome: LiveRunOutcome) -> None:
-        if self._budget.exhausted:
-            self.stop("cluster budget exhausted")
-        elif outcome.status == "budget_exhausted" and outcome.turns == 0:
+    def _budget_stop_check(self, outcome: LiveRunOutcome | None = None) -> None:
+        try:
+            reason = self._budget.stop_reason(starting=outcome is None)
+        except SnapshotLockTimeoutError as exc:
+            if outcome is None:
+                raise
+            logging.getLogger(__name__).warning("Budget stop check skipped: %s", exc)
+            return
+        if reason:
+            if reason == "cluster budget overrun":
+                logging.getLogger(__name__).error("Provider exceeded the fleet reservation ceiling")
+            self.stop(reason)
+        elif outcome and outcome.status == "budget_exhausted" and outcome.turns == 0:
             # Not even one call fit: either the cluster or the per-run cap is too small.
             self.stop("budget exhausted before first call")
 
@@ -3871,8 +3878,7 @@ class FleetRunner:
 
     def _run_fleet(self) -> FleetSummary:
         config = self._config
-        if self._budget.exhausted:
-            self.stop("cluster budget exhausted")
+        self._budget_stop_check()
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
         discovered = {(n.node_name or "").strip().lower() for n in self._pool.nodes}
         missing = sorted(set(config.witness_hosts) - discovered)
@@ -4651,7 +4657,12 @@ class _StatusServer:
                 elif path == "/api/state":
                     self._json(200, owner.state_payload())
                 elif path == "/api/fleet":
-                    self._json(200, owner._runner.status())
+                    try:
+                        status = owner._runner.status()
+                    except SnapshotLockTimeoutError:
+                        self._json(503, {"error": "fleet budget busy; retry later"})
+                    else:
+                        self._json(200, status)
                 elif path == "/api/events":
                     self._events()
                 else:
@@ -5060,7 +5071,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-id",
         default=None,
-        help="Run id (default: a fresh UTC timestamp). With --board-db, pass the same "
+        help="Run id (default: UTC timestamp plus random suffix). With --board-db, pass the same "
         "explicit id plus the same --board-key-env seed to resume a board run.",
     )
     parser.add_argument(
@@ -5583,9 +5594,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
     floor_name = cast(str | None, getattr(args, "evidence_floor", None))
     if floor_name is not None and floor_name not in EVIDENCE_FLOOR_CHOICES:
         raise ValueError(f"invalid --evidence-floor {floor_name!r}")
-    run_id = args.run_id or datetime.now(UTC).strftime(
-        "fleet-%Y%m%dt%H%M%Sz" if board is not None else "fleet-%Y%m%dT%H%M%SZ"
-    )
+    stamp = "fleet-%Y%m%dt%H%M%Sz" if board is not None else "fleet-%Y%m%dT%H%M%SZ"
+    run_id = args.run_id or f"{datetime.now(UTC).strftime(stamp)}-{secrets.token_hex(4)}"
     extra: dict[str, Any] = {
         key: getattr(args, key)
         for key in ("handoff", "min_delta", "noise_floor_ratio", "min_witness_replicates")
