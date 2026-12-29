@@ -11,13 +11,15 @@ reads the rows with plain SQL, and the hash chain and the Ed25519 signatures are
 Not covered: power loss (the stores use WAL with ``synchronous=NORMAL``), a clock that runs
 backwards, and the unscoped coordinator store.
 
-Known gap, P2-BUG-03: only one live runner per run ID is allowed, so a replaced owner must be
-refused on every new lease and every board write. Production fences only its old leases and
-tokens. Until that is fixed, the late owner here never asks for a free slot or a milestone, and
-its writes with a token of the current owner count as good. ``ONE_RUNNER_PER_RUN`` turns on the
-decided rule in both simulations.
+Known gap, P2-BUG-03: only one runner per run ID may be live. A replaced one must be refused on
+every new placement, lease, renewal, board write, charge and reservation. It may only record
+the real cost of a call that was open when it was replaced. Production fences only its old leases
+and tokens. ``ONE_RUNNER_PER_RUN`` turns on the rule: in the ``owner`` campaign for each request
+by itself, in ``store`` within the schedules, and in ``dst_fleet_sim`` for model calls. It also
+changes the schedules, so measure the seeds of the listed faults again. While it is off, the late
+owner never sends a request that only this rule forbids, except with a token of the current one.
 
-    python -B tests/dst_board_sim.py store|sweep|server FIRST_SEED [LAST_SEED]
+    python -B tests/dst_board_sim.py store|sweep|owner|server FIRST_SEED [LAST_SEED]
 """
 
 from __future__ import annotations
@@ -67,8 +69,13 @@ NODE, COHORT, SLOTS = "n", "c", 3
 GENESIS = "0" * 64
 SPECTATOR = "spectator-token"
 ONE_RUNNER_PER_RUN = False
-# What a replaced owner may not do. Placing and charging a shard were not decided.
-OWNER_ONLY = ("acquire", "finding", "note", "milestone")
+# What a replaced owner may not do. ``spend`` names no open call, so it is always a new charge.
+# There is no renewal yet. Releasing a lease and revoking a token only take rights away and are
+# part of the cleanup of a replaced runner, so they are not judged.
+OWNER_ONLY = (
+    *("place", "acquire", "bind", "spend"),
+    *("finding", "note", "milestone", "coordinator_note"),
+)
 
 type Op = dict[str, Any]
 type Row = dict[str, Any]
@@ -355,8 +362,9 @@ class Model:
                     return Verdict("budget")
                 spent = shard.spent + op["micros"]
                 return Verdict(effects=[lambda: setattr(shard, "spent", spent)])
-            case "milestone":
-                return self._posted(Post(run, "coordinator", op["body"], self.now, True))
+            case "milestone" | "coordinator_note":
+                pinned = op["do"] == "milestone"
+                return self._posted(Post(run, "coordinator", op["body"], self.now, pinned))
             case "read":
                 return Verdict("" if self.tokens[op["token"]].valid(self.now) else "lease")
             case "finding" | "note":
@@ -521,6 +529,8 @@ class Stores:
                 ).seq
             case "milestone":
                 return board.post_milestone(op["body"]).seq
+            case "coordinator_note":
+                return board.post_coordinator_note(op["body"], channel="dead-ends", tags=()).seq
             case "read":
                 posts = board.read_posts(op["token"], since_seq=0, limit=100)
                 return [[p.agent_id, p.body] for p in posts]
@@ -562,8 +572,7 @@ class Owner:
         self.name = name
         self.pipe, child = FORK.Pipe()
         args = (child, path, run, interval, window)
-        self.process = FORK.Process(target=_owner_main, args=args, daemon=True)
-        self.process.start()
+        self.process = start(_owner_main, args)
         child.close()
 
     def send(self, op: Op, now: float, plan: Plan) -> None:
@@ -583,6 +592,17 @@ class Owner:
             self.process.join(WAIT_S)
         assert self.process.exitcode in (0, -signal.SIGKILL), self.process.exitcode
         self.pipe.close()
+
+
+STARTED: list[Any] = []
+
+
+def start(target: Callable[..., None], args: tuple[Any, ...]) -> Any:
+    """Every process of a simulation starts here, so that a leak can be found."""
+    process = FORK.Process(target=target, args=args, daemon=True)
+    process.start()
+    STARTED.append(process)
+    return process
 
 
 def stop(process: Any) -> None:
@@ -1098,6 +1118,46 @@ def sweep_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     return trace, counts
 
 
+def owner_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
+    """Request number ``seed`` of OWNER_ONLY, from the replaced owner and then the current one.
+
+    It is the same request, so only its sender can be the reason for a refusal.
+    """
+    kind, run = OWNER_ONLY[seed], RUNS[0]
+    sim = StoreSim(seed, root)
+    sim.interval = sim.model.interval = 0
+    try:
+        sim.open(run)
+        sim.open(run)
+        owner, late = sim.owner[run], sim.late[run]
+        assert owner is not None and late is not None
+        place: Op = {"do": "place", "start": 0, "count": SLOTS, "cap": 100}
+        sim.deliver(run, owner, place)
+        post: Op = {"token": sim.seat(run, "agent-0", 0), "body": "idea", "tags": ["finding"]}
+        until = sim.model.now + 20
+        take: Op = {"do": "acquire", "lease": "free", "slot": 1, "agent": "agent-1", "until": until}
+        sim.deliver(run, owner, take)
+        ops: dict[str, Op] = {
+            "place": place | {"cap": 200},
+            "acquire": take | {"lease": "next", "slot": 2, "agent": "agent-2"},
+            "bind": {"lease": "free", "agent": "agent-1", "token": "next"},
+            "spend": {"micros": 7},
+            "finding": post,
+            "note": post | {"foreign_receipt": False},
+            "milestone": {"body": "milestone"},
+            "coordinator_note": {"body": "screen only"},
+        }
+        op = ops[kind] | {"do": kind}
+        sim.counts.clear()
+        if ONE_RUNNER_PER_RUN:
+            sim.deliver(run, late, op)
+        sim.deliver(run, owner, op)
+        sim.close()
+    finally:
+        sim.stop()
+    return sim.trace, sim.counts
+
+
 # ---------------------------------------------------------------------------
 # ClusterCoordinatorServer over loopback HTTP, and its state on a virtual clock
 # ---------------------------------------------------------------------------
@@ -1189,6 +1249,7 @@ type Campaign = Callable[[int, Path], tuple[list[Any], Counter[str]]]
 CAMPAIGNS: dict[str, Campaign] = {
     "store": store_campaign,
     "sweep": sweep_campaign,
+    "owner": owner_campaign,
     "server": server_campaign,
 }
 

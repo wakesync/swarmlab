@@ -16,7 +16,12 @@ because a restarted run begins at zero again. ``ONE_BUDGET_PER_RUN`` turns on th
 all processes of a run; set it when P2-BUG-01 is merged.
 
 Known gap, P2-BUG-03: a replaced runner that is still alive leases free slots again, which can
-stop its successor. ``ONE_RUNNER_PER_RUN`` in ``dst_board_sim`` turns on the check here as well.
+stop its successor. ``ONE_RUNNER_PER_RUN`` in ``dst_board_sim`` turns on the rule here as well: it
+starts no episode and no model call any more, but the bill of a call that was open has to be booked.
+Each runner has its own meter until P2-BUG-01 is merged. Then set ``ONE_BUDGET_PER_RUN`` too, so
+that such a late booking is judged on the budget that both runners share. To be added then: a
+process killed while it first registers its budget leaves a run ID that P2-BUG-01 refuses on
+purpose (seen at crash seed 24), which ``crash_campaign`` must accept as an end of the run.
 
     python -B tests/dst_fleet_sim.py fleet|crash|meter FIRST_SEED [LAST_SEED]
 """
@@ -57,6 +62,7 @@ from dst_board_sim import (
     one_live_owner,
     query,
     require,
+    start,
     stop,
 )
 from swarmlab.cluster.config import InferenceGatewayConfig
@@ -84,6 +90,7 @@ MAX_TOKENS = 64
 BASE_SHA = "a" * 40
 BASELINE = 1.0
 EPS = 1e-9
+MOST_PER_CALL = 0.01  # USD, more than any call of these short episodes can cost.
 PROBLEM = ProblemSpec(
     problem_id="dst-toy",
     title="toy",
@@ -163,6 +170,7 @@ class Books:
     lost_billed: float = 0.0
     calls: int = 0
     overrun: bool = False
+    kills: int = 0  # Processes that died and left this budget to a successor.
     open: dict[int, float] = field(default_factory=dict[int, float])
 
     def start(self, worst: float, cap: float) -> int:
@@ -193,6 +201,8 @@ class Books:
         least = self.billed - self.lost_billed + self.lost_worst
         unclear = sum(self.open.values())  # Of another process. One that was killed never ends.
         most = least + unclear + (self.lost + len(self.open)) * price(256 + 16 * 40, 0)
+        # A process can die between its charge and its request, or before its refund.
+        most += self.kills * MOST_PER_CALL
         if final or not self.overrun:
             # A reply that is still on its way is covered by its reservation.
             covered = spent + reserved
@@ -484,12 +494,17 @@ class Fleet:
     def start_call(self, worst: float) -> int:
         self._tell("start", worst)
         require(not self.overrun_known, "budget", "a request was sent after an overrun")
+        if ONE_RUNNER_PER_RUN:  # Nobody else runs between the reservation and this request.
+            require(not self.replaced, "lease", "a replaced runner started a model call")
+        assert worst + price(256 + 16 * 40, 0) < MOST_PER_CALL
         call = self.books.start(worst, self.cap)
         self.on_call(call)
         return call
 
     def finish_call(self, call: int, bill: float, *, known: bool) -> None:
         self._tell("finish", (call, bill, known))
+        # Open when its runner was replaced, or started later. ``settle`` checks the booking.
+        self.counts["finished_late"] += self.replaced
         self.books.finish(call, bill, known=known)
 
     def next_message(self, index: int) -> Row:
@@ -760,8 +775,7 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         books = books if ONE_BUDGET_PER_RUN else Books()
         pipe, child = FORK.Pipe()
         args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill)
-        process = FORK.Process(target=_doomed, args=args, daemon=True)
-        process.start()
+        process = start(_doomed, args)
         child.close()
         try:
             while True:
@@ -791,6 +805,7 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         want = -signal.SIGKILL if announced else 0
         assert process.exitcode == want, (process.exitcode, events[-3:])
         counts["killed"] += announced
+        books.kills += announced
         check_evidence_if_any(root, finished, counts["killed"])
         if announced:
             recovered += sum(f.attempt is not None for f in finished[reported:])
@@ -821,13 +836,20 @@ class BatonLock:
     def __init__(self, wait: Callable[[], None]) -> None:
         self._wait, self._held = wait, False
 
-    def __enter__(self) -> None:
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         while self._held:
             self._wait()
         self._held = True
+        return True
+
+    def release(self) -> None:
+        self._held = False
+
+    def __enter__(self) -> None:
+        self.acquire()
 
     def __exit__(self, *_exc: object) -> None:
-        self._held = False
+        self.release()
 
 
 def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:

@@ -10,15 +10,14 @@ the property it belongs to, or the campaigns prove nothing.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
-import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections import Counter
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +30,8 @@ import pytest
 
 import dst_board_sim
 import dst_fleet_sim
+from swarmlab.cluster.board import BoardStore
+from swarmlab.cluster.coordinator import CoordinatorStateStore
 
 pytestmark = pytest.mark.slow
 
@@ -59,12 +60,20 @@ PLANS: dict[str, tuple[int, tuple[str, ...], dict[str, int]]] = {
     "fleet": (
         6,
         (
-            *("takeover", "fenced", "deferred", "published", "model_ok", "model_lost"),
+            *(
+                "takeover",
+                "fenced",
+                "finished_late",
+                "deferred",
+                "published",
+                "model_ok",
+                "model_lost",
+            ),
             *("model_refused", "model_garbage", "model_unpriced", "model_overrun"),
         ),
         {},
     ),
-    "crash": (4, (), {"killed": 4, "recovered_results": 2}),
+    "crash": (5, (), {"killed": 5, "recovered_results": 2}),
     "meter": (10, ("settle", "hold", "release", "invalid", "refused"), {}),
 }
 
@@ -72,19 +81,6 @@ PLANS: dict[str, tuple[int, tuple[str, ...], dict[str, int]]] = {
 # Shared by all child interpreters, because compiling took most of their time.
 BYTECODE = tempfile.TemporaryDirectory(prefix="dst-pyc-")
 MTIMES = itertools.count(1)
-
-
-@pytest.fixture(autouse=True)
-def bystander() -> Generator[None]:
-    """A process of somebody else. A simulation ends its own processes and only those."""
-    process = dst_board_sim.FORK.Process(target=time.sleep, args=(600,), daemon=True)
-    process.start()
-    try:
-        yield
-        assert multiprocessing.active_children() == [process]
-    finally:
-        process.kill()
-        process.join()
 
 
 def run_seeds(name: str, seeds: range, tmp_path: Path) -> Counter[str]:
@@ -97,9 +93,60 @@ def run_seeds(name: str, seeds: range, tmp_path: Path) -> Counter[str]:
         except BaseException as exc:
             exc.add_note(f"repeat: python -B tests/{MODULES[name]} {name} {seed}")
             raise
+        finally:
+            leaked = [process for process in dst_board_sim.STARTED if process.is_alive()]
+            dst_board_sim.STARTED.clear()
+        assert not leaked, f"{name} {seed} left {leaked}"
         total += counts
         shutil.rmtree(root)
     return total
+
+
+def test_a_process_of_somebody_else_survives(tmp_path: Path) -> None:
+    release = dst_board_sim.FORK.Event()
+    other = dst_board_sim.FORK.Process(target=release.wait, daemon=True)
+    other.start()
+    try:
+        for name in ("store", "owner", "fleet", "crash", "meter"):
+            run_seeds(name, range(1), tmp_path)
+            assert other.is_alive(), f"{name} ended a process that is not its own"
+    finally:
+        if other.is_alive():  # Waking a killed waiter would block forever.
+            release.set()
+        other.join(dst_board_sim.WAIT_S)
+    assert other.exitcode == 0
+
+
+@pytest.mark.parametrize("seed", range(len(dst_board_sim.OWNER_ONLY)), ids=dst_board_sim.OWNER_ONLY)
+def test_only_the_current_owner_writes(seed: int, tmp_path: Path) -> None:
+    """The replaced owner takes part once ``ONE_RUNNER_PER_RUN`` is set, see P2-BUG-03."""
+    kind = dst_board_sim.OWNER_ONLY[seed]
+    counts = run_seeds("owner", range(seed, seed + 1), tmp_path)
+    assert counts[f"{kind}_ok"] == 1
+    assert counts[f"{kind}_refused"] == int(dst_board_sim.ONE_RUNNER_PER_RUN)
+
+
+def test_every_write_of_the_stores_is_judged() -> None:
+    """A new write, for example a lease renewal, must be added to ``OWNER_ONLY`` or named here."""
+    judged = {
+        "place": "register_placements",
+        "acquire": "acquire_lease",
+        "spend": "record_shard_spend",
+        "bind": "register_slot",
+        "finding": "post_message",
+        "note": "post_receipt_note",
+        "milestone": "post_milestone",
+        "coordinator_note": "post_coordinator_note",
+    }
+    others = {"_init_schema", "_init_schema_and_bind_key", "release_lease", "_revoke"}
+    writes = {
+        name
+        for store in (CoordinatorStateStore, BoardStore)
+        for name, method in vars(store).items()
+        if inspect.isfunction(method) and "self._write_tx(" in inspect.getsource(method)
+    }
+    assert writes == others | set(judged.values())
+    assert set(judged) == set(dst_board_sim.OWNER_ONLY)
 
 
 @pytest.mark.parametrize("seed", range(len(dst_board_sim.SWEEP)), ids=dst_board_sim.SWEEP)
@@ -153,7 +200,7 @@ def test_campaign(name: str, tmp_path: Path) -> None:
     seeds, once, minimum = PLANS[name]
     again = REPLAYED[name]
     one, two = replays(name, 0, again - 1)
-    assert [run["digest"] for run in one] == [run["digest"] for run in two]
+    assert one == two  # Seeds, digests and counts.
     assert len({run["digest"] for run in one}) == again
     counts = run_seeds(name, range(again, seeds * SCALE), tmp_path)
     for run in one:
