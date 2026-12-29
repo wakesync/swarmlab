@@ -550,13 +550,13 @@ def check_layer_imports(root: Path) -> list[str]:
         violations.extend(_runtime_checks(tree, relative))
         for node in ast.walk(tree):
             if (
-                layer == "core"
+                layer in {"core", "sim"}
                 and isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
                 and node.id
                 in {"open", "input", "print", "eval", "exec", "__import__", "breakpoint"}
             ):
-                violations.append(f"{relative}:{node.lineno}: core cannot load {node.id}")
+                violations.append(f"{relative}:{node.lineno}: {layer} cannot load {node.id}")
             if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:

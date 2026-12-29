@@ -122,6 +122,7 @@ def test_saturated_partition_recovers() -> None:
         ("slot", "slot ownership"),
         ("admit", "admission without approval"),
         ("visible", "early publication"),
+        ("pending", "early publication"),
         ("conflict", "unsafe conflict"),
         ("drain", "drain leak"),
         ("release", "released publication"),
@@ -148,9 +149,18 @@ def test_corruption_reports_exact_replay(fault: str, reason: str) -> None:
             c.job = replace(c.job, adm="held")
         elif fault == "drain":
             c.runner = replace(c.runner, phase="stopped", held=True)
-        elif fault in {"visible", "reject", "conflict", "release"}:
+        elif fault in {"pending", "visible", "reject", "conflict", "release"}:
             c.runner = replace(c.runner, visible=2)
             c.dissent = fault == "reject"
+            if fault == "pending":
+                c.job = replace(
+                    c.job,
+                    grant="settled",
+                    settles=1,
+                    evidence="commit",
+                    report="ran",
+                    endRow="pending",
+                )
             if fault == "conflict":
                 c.job = replace(c.job, grant="conflict_held")
             elif fault == "release":
