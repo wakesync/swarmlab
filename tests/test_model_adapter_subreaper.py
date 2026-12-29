@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -560,6 +561,40 @@ def test_fork_during_communicate_does_not_delay_cleanup(
             result = ma._run_in_process_group(command, "", timeout_seconds=1, cwd=None, env=None)
             assert result == (0, "ok\n", "")
         assert time.monotonic() - started < 2.0
+        assert holder is not None
+    finally:
+        if holder is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(holder, signal.SIGKILL)
+            os.waitpid(holder, 0)
+
+
+@posix_only
+def test_fork_before_popen_does_not_delay_status_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fork between os.pipe() and Popen inherits status_write; reading must not block."""
+    real_popen = subprocess.Popen
+    holder: int | None = None
+
+    def popen_with_pre_fork(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        nonlocal holder
+        if holder is None:
+            holder = os.fork()
+            if holder == 0:
+                try:
+                    time.sleep(5)
+                finally:
+                    os._exit(0)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(ma.subprocess, "Popen", popen_with_pre_fork)
+    command = [sys.executable, "-B", "-c", "print('ok')"]
+    started = time.monotonic()
+    try:
+        result = ma._run_in_process_group(command, "", timeout_seconds=1.0, cwd=None, env=None)
+        assert result == (0, "ok\n", "")
+        assert time.monotonic() - started < 1.5
         assert holder is not None
     finally:
         if holder is not None:

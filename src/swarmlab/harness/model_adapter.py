@@ -547,11 +547,16 @@ def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
 
 
 def _read_spawn_status(fd: int) -> str:
-    """A read error is not EOF: never accept a partial status record."""
+    """Drain buffered status bytes without blocking on inherited writer fds.
+
+    A read error is not EOF: never accept a partial status record.
+    """
     chunks: list[bytes] = []
     try:
         while chunk := os.read(fd, 256):
             chunks.append(chunk)
+    except BlockingIOError:
+        pass
     except OSError:
         return ""
     return b"".join(chunks).decode("ascii", "replace")
@@ -657,6 +662,7 @@ def _run_in_process_group(
         status_read, status_write = os.pipe()
         try:
             try:
+                os.set_blocking(status_read, False)
                 proc = supervisor.enter_context(
                     _supervisor(command, status_write=status_write, cwd=cwd, env=env)
                 )
