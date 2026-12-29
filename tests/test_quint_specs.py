@@ -16,6 +16,7 @@ FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+RECOVERY = "durable_recovery"
 LIFECYCLES = (
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -26,6 +27,7 @@ LIFECYCLES = (
     FLEET,
     "worker_witness_pool",
     HIBERNATION,
+    RECOVERY,
 )
 
 
@@ -123,6 +125,17 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_sealed_only step=eagerStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_barrier_atomic step=tornStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_tail_survives step=forgetStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_replay_equal step=staleStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_budget_cap step=overStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_cost_within step=dearStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_no_rewind step=rewindStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_bundle_exact step=trustStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_terminal_final step=rewriteStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_pause_bound step=endlessStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_tier step=pureStep seed=35 exit=1",
     }
 
 
