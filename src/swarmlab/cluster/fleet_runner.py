@@ -11,8 +11,8 @@ daemons (``robot-swarm-1..6`` at ``http://10.77.0.X:18910``):
   work daemon unless ``allow_same_node_witness`` is set for local debugging,
   in which case receipts are capped at ``LIMITED`` without security acceptance.
 - Enforces a cluster-wide hard USD cap (``max_budget_usd``) through a parent
-  :class:`~swarmlab.harness.live_agent.BudgetMeter`; every rollout additionally
-  has its own per-run cap.
+  meter shared by all processes and restarts of a run ID in the same ledger.
+  Unknown outcomes cost the full reservation. Each rollout also has its own cap.
 - Replays the ledger frontier from eligible attested receipts only
   (security-accepted, at or above ``evidence_floor``) after every verdict and
   hands the best metric plus a neutralized, untrusted hint to later workers.
@@ -81,6 +81,7 @@ from swarmlab.cluster.fleet_board import (
     board_node_id,
     board_slug,
 )
+from swarmlab.cluster.fleet_budget import FleetBudget
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
     board_post_event,
@@ -1869,7 +1870,6 @@ class FleetRunner:
             raise ValueError("witness_host conflicts with allow_same_host_witness")
         if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
-        self._budget = BudgetMeter(config.max_budget_usd)
         self._stop = threading.Event()
         self._launch_done = threading.Event()
         self._lock = threading.RLock()
@@ -1955,6 +1955,13 @@ class FleetRunner:
             ensure_ledger(config.ledger_root, audit=True)
         for task in config.tasks:
             self._refresh_frontier(task.problem, timeout=STARTUP_LOCK_TIMEOUT_S)
+        self._budget = FleetBudget(
+            config.ledger_root,
+            config.run_id,
+            config.max_budget_usd,
+            board=config.board,
+            telemetry=config.telemetry_db,
+        )
 
     def _init_niche_archive(self) -> None:
         config = self._config
@@ -3864,6 +3871,8 @@ class FleetRunner:
 
     def _run_fleet(self) -> FleetSummary:
         config = self._config
+        if self._budget.exhausted:
+            self.stop("cluster budget exhausted")
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
         discovered = {(n.node_name or "").strip().lower() for n in self._pool.nodes}
         missing = sorted(set(config.witness_hosts) - discovered)
@@ -4874,7 +4883,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--episodes", type=int, help="Run exactly N episodes, then exit.")
     mode.add_argument("--daemon", action="store_true", help="Run continuously until stopped.")
-    parser.add_argument("--max-budget-usd", type=float, required=True)
+    parser.add_argument(
+        "--max-budget-usd",
+        type=float,
+        required=True,
+        help="Lifetime cap for this run ID in --ledger, with or without a board. "
+        "On resume the new cap applies to the total already spent, including unresolved calls.",
+    )
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
     parser.add_argument("--max-turns", type=int, default=None, help="Default: 24.")
     parser.add_argument("--harness-profile", choices=("v1", "v2"), default="v1")
