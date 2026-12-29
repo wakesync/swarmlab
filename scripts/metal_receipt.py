@@ -4,16 +4,23 @@
 SwarmLab Phase 2 CI tooling (P2-CI-01). Pure Python stdlib, zero third-party
 runtime dependencies, fail-closed validation, and explicit TigerStyle bounds.
 
+Integrity model:
+  ``receipt_digest`` is an unkeyed domain-separated SHA-256 integrity digest.
+  It provides tamper-evidence against accidental corruption, truncation, or
+  field drift; it is NOT a cryptographic signature or MAC against an adversary
+  with write access to the receipt file.
+
 Subcommands:
   verify             Validate a swarmlab-metal-receipt/v1 JSON receipt against policy.
   write              Construct and atomically write a swarmlab-metal-receipt/v1 receipt.
-  plan-shards        Deterministic greedy LPT shard planner for pytest test files.
+  plan-shards        Deterministic greedy LPT shard planner emitting explicit pytest file lists.
   check-merge-train  Read-only git merge-tree --write-tree conflict pre-flight checker.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -26,7 +33,7 @@ import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, NoReturn, cast
 
@@ -55,6 +62,17 @@ SWARMLAB_STATIC_STAGES: Final[tuple[str, ...]] = (
     "locks",
 )
 SWARMLAB_GATE_STAGES: Final[tuple[str, ...]] = (*SWARMLAB_STATIC_STAGES, "test")
+
+# Default required passing stages enforced by `verify` per receipt mode:
+# - fast: all static gates from scripts/gate.py
+# - full: every gate in scripts/gate.py (static + test)
+# - seq:  every gate in scripts/gate.py executed sequentially (static + test)
+REQUIRED_STAGES_BY_MODE: Final[dict[ReceiptMode, tuple[str, ...]]] = {
+    "fast": SWARMLAB_STATIC_STAGES,
+    "full": SWARMLAB_GATE_STAGES,
+    "seq": SWARMLAB_GATE_STAGES,
+}
+
 DEFAULT_CI_SHARDS: Final[int] = 14
 DEFAULT_TEST_DURATION_S: Final[float] = 3.0
 
@@ -72,8 +90,12 @@ MAX_DURATIONS_BYTES: Final[int] = 2 * 1024 * 1024
 MAX_STAGES_JSON_BYTES: Final[int] = 256 * 1024
 MAX_TEST_FILES: Final[int] = 10_000
 MAX_JSON_DEPTH: Final[int] = 16
+MAX_JSON_INT_DIGITS: Final[int] = 100
 
 MAX_DURATION_S: Final[float] = 86_400.0
+# Maximum allowed drift between reported duration_s and (finished_at - started_at)
+# as well as individual stage duration vs wall-clock run duration.
+DURATION_SPAN_TOLERANCE_S: Final[float] = 5.0
 MIN_EXIT_CODE: Final[int] = -255
 MAX_EXIT_CODE: Final[int] = 255
 
@@ -90,6 +112,27 @@ MIN_GIT_TIMEOUT_S: Final[float] = 1.0
 MAX_GIT_TIMEOUT_S: Final[float] = 300.0
 MAX_GIT_OUTPUT_BYTES: Final[int] = 4 * 1024 * 1024
 
+# Git universal empty tree OID (SHA-1) used as --attr-source so tracked
+# .gitattributes entries cannot invoke custom merge drivers.
+_EMPTY_TREE_OID: Final[str] = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_SAFE_GIT_GLOBAL_ARGS: Final[tuple[str, ...]] = (
+    "--no-optional-locks",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "merge.default=text",
+    "-c",
+    "merge.renormalize=false",
+)
+
 EXIT_OK: Final[int] = 0
 EXIT_FAIL: Final[int] = 1
 EXIT_USAGE: Final[int] = 2
@@ -97,9 +140,6 @@ EXIT_USAGE: Final[int] = 2
 _SHA40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _STAGE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,63}$")
-_SKIP_TEST_DIRS: Final[frozenset[str]] = frozenset(
-    {".git", ".venv", ".build", ".runs", "__pycache__", ".pytest_cache", ".ruff_cache"}
-)
 
 _EXPECTED_RECEIPT_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -191,9 +231,10 @@ def _require_strict_int(value: object, field: str, *, min_val: int, max_val: int
             f"{field} must be strict int (not bool), got {type(value).__name__}",
         )
     if value < min_val or value > max_val:
+        val_repr = str(value) if value.bit_length() <= 256 else f"<int:{value.bit_length()}bits>"
         raise MetalReceiptError(
             "out_of_bounds",
-            f"{field} value {value} outside [{min_val}, {max_val}]",
+            f"{field} value {val_repr} outside [{min_val}, {max_val}]",
         )
     return value
 
@@ -206,7 +247,12 @@ def _require_finite_nonneg_float(
             "invalid_number",
             f"{field} must be finite number (not bool), got {type(value).__name__}",
         )
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise MetalReceiptError(
+            "out_of_bounds", f"{field} integer overflows finite float range"
+        ) from exc
     if not math.isfinite(num):
         raise MetalReceiptError("non_finite_number", f"{field} must be finite, got {value!r}")
     if num < 0.0 or num > max_val:
@@ -312,6 +358,38 @@ def _reject_json_constant(token: str) -> NoReturn:
     raise MetalReceiptError("non_finite_number", f"non-finite JSON constant rejected: {token!r}")
 
 
+def _parse_json_int(raw_int: str) -> int:
+    digits = raw_int.lstrip("-")
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise MetalReceiptError(
+            "number_out_of_range",
+            f"JSON integer literal has {len(digits)} digits (max {MAX_JSON_INT_DIGITS})",
+        )
+    try:
+        return int(raw_int)
+    except ValueError as exc:
+        raise MetalReceiptError("invalid_number", f"invalid JSON integer literal: {exc}") from exc
+
+
+def _parse_json_float(raw_float: str) -> float:
+    if len(raw_float) > MAX_JSON_INT_DIGITS:
+        raise MetalReceiptError(
+            "number_out_of_range",
+            f"JSON float literal length {len(raw_float)} exceeds max {MAX_JSON_INT_DIGITS}",
+        )
+    try:
+        val = float(raw_float)
+    except (ValueError, OverflowError) as exc:
+        raise MetalReceiptError(
+            "number_out_of_range", f"JSON float literal out of range: {exc}"
+        ) from exc
+    if not math.isfinite(val):
+        raise MetalReceiptError(
+            "non_finite_number", f"non-finite JSON float rejected: {raw_float!r}"
+        )
+    return val
+
+
 def _unique_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
@@ -350,6 +428,8 @@ def loads_strict_json(raw: str, *, max_bytes: int = MAX_RECEIPT_BYTES) -> object
         parsed: object = json.loads(
             raw,
             parse_constant=_reject_json_constant,
+            parse_int=_parse_json_int,
+            parse_float=_parse_json_float,
             object_pairs_hook=_unique_object_pairs,
         )
     except MetalReceiptError:
@@ -358,6 +438,10 @@ def loads_strict_json(raw: str, *, max_bytes: int = MAX_RECEIPT_BYTES) -> object
         raise MetalReceiptError("json_depth_exceeded", "JSON nesting depth exceeded") from exc
     except json.JSONDecodeError as exc:
         raise MetalReceiptError("invalid_json", f"malformed JSON: {exc.msg}") from exc
+    except (ValueError, OverflowError) as exc:
+        raise MetalReceiptError(
+            "number_out_of_range", f"JSON numeric value rejected: {exc}"
+        ) from exc
     _check_json_depth(parsed)
     return parsed
 
@@ -366,6 +450,11 @@ def _normalize_canonical(obj: object) -> JsonValue:
     if obj is None or type(obj) is bool:
         return cast(JsonScalar, obj)
     if isinstance(obj, int):
+        if obj.bit_length() > 256:
+            raise MetalReceiptError(
+                "number_out_of_range",
+                f"integer with {obj.bit_length()} bits exceeds canonical JSON bound",
+            )
         return int(obj)
     if isinstance(obj, float):
         if not math.isfinite(obj):
@@ -433,7 +522,15 @@ def digest_stage_output(stdout: str | bytes, stderr: str | bytes = b"") -> str:
 def refuse_symlinks(path: Path) -> None:
     """Fail closed if ``path`` or any existing parent component is a symlink."""
     for part in (*reversed(path.parents), path):
-        if part.is_symlink():
+        try:
+            st = os.lstat(part)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise MetalReceiptError(
+                "io_error", f"unable to inspect path component {part}: {exc.strerror or exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
             raise MetalReceiptError("symlink_rejected", f"refusing symlink path component: {part}")
 
 
@@ -446,34 +543,50 @@ def read_regular_file(path: Path, *, max_bytes: int) -> bytes:
     except FileNotFoundError as exc:
         raise MetalReceiptError("file_not_found", f"file does not exist: {path}") from exc
     except OSError as exc:
-        raise MetalReceiptError("io_error", f"unable to open {path}: {exc.strerror}") from exc
+        raise MetalReceiptError(
+            "io_error", f"unable to open {path}: {exc.strerror or exc}"
+        ) from exc
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode):
-            raise MetalReceiptError("not_regular_file", f"path is not a regular file: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise MetalReceiptError(
-                    "file_too_large",
-                    f"file {path} exceeds maximum size of {max_bytes} bytes",
-                )
-            chunks.append(chunk)
-        return b"".join(chunks)
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode):
+                raise MetalReceiptError("not_regular_file", f"path is not a regular file: {path}")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65_536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise MetalReceiptError(
+                        "file_too_large",
+                        f"file {path} exceeds maximum size of {max_bytes} bytes",
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except OSError as exc:
+            raise MetalReceiptError(
+                "io_error", f"unable to read {path}: {exc.strerror or exc}"
+            ) from exc
     finally:
         os.close(fd)
 
 
 def _fsync_dir(directory: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(directory, flags)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"unable to open parent directory {directory}: {exc.strerror or exc}"
+        ) from exc
     try:
         os.fsync(fd)
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"unable to fsync parent directory {directory}: {exc.strerror or exc}"
+        ) from exc
     finally:
         os.close(fd)
 
@@ -486,11 +599,31 @@ def write_file_atomic(path: Path, data: bytes, *, max_bytes: int = MAX_RECEIPT_B
             f"output size {len(data)} exceeds maximum of {max_bytes} bytes",
         )
     refuse_symlinks(path)
-    if path.exists() and not path.is_file():
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"unable to inspect target {path}: {exc.strerror or exc}"
+        ) from exc
+    if st is not None and not stat.S_ISREG(st.st_mode):
         raise MetalReceiptError("not_regular_file", f"target is not a regular file: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"unable to create parent directory {path.parent}: {exc.strerror or exc}"
+        ) from exc
     refuse_symlinks(path.parent)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"unable to create temp file in {path.parent}: {exc.strerror or exc}"
+        ) from exc
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -499,8 +632,15 @@ def write_file_atomic(path: Path, data: bytes, *, max_bytes: int = MAX_RECEIPT_B
             os.fsync(handle.fileno())
         refuse_symlinks(path)
         os.replace(tmp_path, path)
+    except MetalReceiptError:
+        raise
+    except OSError as exc:
+        raise MetalReceiptError(
+            "io_error", f"atomic write failed for {path}: {exc.strerror or exc}"
+        ) from exc
     finally:
-        tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
     _fsync_dir(path.parent)
 
 
@@ -635,6 +775,32 @@ def _validate_stages_mapping(raw_stages: object) -> dict[str, StageResult]:
     return {name: validated[name] for name in sorted(validated)}
 
 
+def _validate_duration_consistency(
+    duration_s: float,
+    span_s: float,
+    stages: Mapping[str, StageResult],
+) -> None:
+    """Cross-check wall duration against timestamp span and individual stage durations.
+
+    Parallel stages may sum to more than wall-clock duration, so each individual
+    stage duration is bounded by ``max(duration_s, span_s) + DURATION_SPAN_TOLERANCE_S``.
+    """
+    if abs(duration_s - span_s) > DURATION_SPAN_TOLERANCE_S:
+        raise MetalReceiptError(
+            "duration_span_mismatch",
+            f"duration_s ({duration_s:.3f}s) differs from (finished_at - started_at) "
+            f"({span_s:.3f}s) by more than {DURATION_SPAN_TOLERANCE_S}s",
+        )
+    wall_limit = max(duration_s, span_s) + DURATION_SPAN_TOLERANCE_S
+    for stage_name, stage in stages.items():
+        if stage.duration_s > wall_limit:
+            raise MetalReceiptError(
+                "stage_duration_exceeds_wall",
+                f"stages[{stage_name!r}].duration_s ({stage.duration_s:.3f}s) exceeds "
+                f"wall duration limit ({wall_limit:.3f}s)",
+            )
+
+
 def build_receipt(
     *,
     head_sha: str,
@@ -668,6 +834,7 @@ def build_receipt(
     clean_duration = _require_finite_nonneg_float(duration_s, "duration_s")
     clean_shards = _require_strict_int(shards, "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
     clean_stages = _validate_stages_mapping(stages)
+    _validate_duration_consistency(clean_duration, span_s, clean_stages)
     failed_stages = tuple(
         sorted(name for name, stage in clean_stages.items() if stage.exit_code != 0)
     )
@@ -765,13 +932,15 @@ def parse_and_validate_receipt(raw: bytes | str) -> MetalReceipt:
     finished_at, finished_dt = _parse_iso8601_tz(obj["finished_at"], "finished_at")
     if finished_dt < started_dt:
         raise MetalReceiptError("invalid_timestamp_order", "finished_at must be >= started_at")
-    if (finished_dt - started_dt).total_seconds() > MAX_DURATION_S:
+    span_s = (finished_dt - started_dt).total_seconds()
+    if span_s > MAX_DURATION_S:
         raise MetalReceiptError(
             "out_of_bounds", f"elapsed timestamp span exceeds {MAX_DURATION_S}s"
         )
     duration_s = _require_finite_nonneg_float(obj["duration_s"], "duration_s")
     shards = _require_strict_int(obj["shards"], "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
     stages = _validate_stages_mapping(obj["stages"])
+    _validate_duration_consistency(duration_s, span_s, stages)
 
     raw_failed = obj["failed_stages"]
     if not isinstance(raw_failed, list):
@@ -922,13 +1091,16 @@ def verify_receipt_file(
             "mode_mismatch",
             f"receipt mode {receipt.mode!r} does not match required {clean_require_mode!r}",
         )
-    if clean_require_stages:
-        missing_stages = [name for name in clean_require_stages if name not in receipt.stages]
-        if missing_stages:
-            raise MetalReceiptError(
-                "missing_required_stages",
-                f"receipt is missing required stages: {missing_stages}",
-            )
+    # Enforce default required stages for the receipt's mode, plus any extra
+    # caller-specified stages (strictly additive so defaults cannot be weakened).
+    mode_defaults = REQUIRED_STAGES_BY_MODE[receipt.mode]
+    effective_required = tuple(dict.fromkeys((*mode_defaults, *clean_require_stages)))
+    missing_stages = [name for name in effective_required if name not in receipt.stages]
+    if missing_stages:
+        raise MetalReceiptError(
+            "missing_required_stages",
+            f"receipt (mode={receipt.mode!r}) is missing required stages: {missing_stages}",
+        )
     return receipt
 
 
@@ -939,7 +1111,13 @@ def verify_receipt_file(
 
 @dataclass(frozen=True, slots=True)
 class ShardAssignment:
-    """One deterministic shard bucket (1-based index aligned with gate.py --shard I/N)."""
+    """One deterministic shard bucket with explicit pytest file paths.
+
+    Callers should execute ``pytest <files...>`` using ``self.files`` directly
+    rather than ``scripts/gate.py --shard I/N``, because ``plan-shards``
+    partitions by caller-supplied timing data via greedy LPT whereas
+    ``gate.py --shard`` uses its static ``TEST_SECONDS`` table.
+    """
 
     index: int
     total: int
@@ -974,6 +1152,7 @@ class ShardPlan:
     imbalance_ratio: float
     shards: tuple[ShardAssignment, ...]
     plan_digest: str
+    unknown_duration_keys: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -985,6 +1164,7 @@ class ShardPlan:
             "max_shard_s": round(self.max_shard_s, 6),
             "min_shard_s": round(self.min_shard_s, 6),
             "imbalance_ratio": round(self.imbalance_ratio, 6),
+            "unknown_duration_keys": list(self.unknown_duration_keys),
             "plan_digest": self.plan_digest,
             "shards": [shard.to_dict() for shard in self.shards],
         }
@@ -1034,13 +1214,30 @@ def load_durations_file(path: Path) -> dict[str, float]:
 def discover_test_files(tests_dir: Path) -> list[tuple[str, str]]:
     """Discover pytest test files under ``tests_dir`` deterministically.
 
-    Returns sorted ``(display_path, rel_to_tests_dir)`` pairs matching pytest's
-    default ``test_*.py`` and ``*_test.py`` collection patterns.
+    Returns sorted ``(display_path, rel_to_tests_dir)`` pairs matching
+    ``scripts/gate.py`` and pytest's default ``test_*.py`` / ``*_test.py``
+    collection patterns. Never skips subdirectories silently and fails closed
+    on symlinks or unreadable directories.
     """
     refuse_symlinks(tests_dir)
-    if not tests_dir.exists() or not tests_dir.is_dir():
+    try:
+        st = os.lstat(tests_dir)
+    except FileNotFoundError as exc:
+        raise ShardPlanError(
+            "invalid_tests_dir", f"tests_dir is not a directory: {tests_dir}"
+        ) from exc
+    except OSError as exc:
+        raise ShardPlanError(
+            "io_error", f"unable to inspect tests_dir {tests_dir}: {exc.strerror or exc}"
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
         raise ShardPlanError("invalid_tests_dir", f"tests_dir is not a directory: {tests_dir}")
-    resolved = tests_dir.resolve()
+    try:
+        resolved = tests_dir.resolve()
+    except OSError as exc:
+        raise ShardPlanError(
+            "io_error", f"unable to resolve tests_dir {tests_dir}: {exc.strerror or exc}"
+        ) from exc
     if resolved == resolved.parent:
         raise ShardPlanError("invalid_tests_dir", "refusing filesystem root as tests_dir")
 
@@ -1051,16 +1248,31 @@ def discover_test_files(tests_dir: Path) -> list[tuple[str, str]]:
     else:
         prefix = Path(resolved.name)
 
+    def _on_walk_error(exc: OSError) -> NoReturn:
+        target = exc.filename if exc.filename else str(tests_dir)
+        raise ShardPlanError(
+            "unreadable_tests_dir",
+            f"unable to traverse tests directory {target}: {exc.strerror or exc}",
+        ) from exc
+
     found: list[tuple[str, str]] = []
-    for root_str, dirnames, filenames in os.walk(tests_dir, followlinks=False):
+    for root_str, dirnames, filenames in os.walk(
+        tests_dir, followlinks=False, onerror=_on_walk_error
+    ):
         root_path = Path(root_str)
-        # Filter and sort dirnames in place for deterministic traversal.
+        # Sort dirnames in place for deterministic traversal without skipping any
+        # directory that scripts/gate.py's rglob() would include.
         kept_dirs: list[str] = []
         for dirname in sorted(dirnames):
-            if dirname in _SKIP_TEST_DIRS:
-                continue
             candidate_dir = root_path / dirname
-            if candidate_dir.is_symlink():
+            try:
+                dir_st = os.lstat(candidate_dir)
+            except OSError as exc:
+                raise ShardPlanError(
+                    "io_error",
+                    f"unable to inspect directory {candidate_dir}: {exc.strerror or exc}",
+                ) from exc
+            if stat.S_ISLNK(dir_st.st_mode):
                 raise ShardPlanError(
                     "symlink_rejected", f"refusing symlink directory inside tests: {candidate_dir}"
                 )
@@ -1073,9 +1285,16 @@ def discover_test_files(tests_dir: Path) -> list[tuple[str, str]]:
             if not (filename.startswith("test_") or filename.endswith("_test.py")):
                 continue
             file_path = root_path / filename
-            if file_path.is_symlink():
+            try:
+                file_st = os.lstat(file_path)
+            except OSError as exc:
+                raise ShardPlanError(
+                    "io_error",
+                    f"unable to inspect test file {file_path}: {exc.strerror or exc}",
+                ) from exc
+            if stat.S_ISLNK(file_st.st_mode):
                 raise ShardPlanError("symlink_rejected", f"refusing symlink test file: {file_path}")
-            if not file_path.is_file():
+            if not stat.S_ISREG(file_st.st_mode):
                 continue
             rel = file_path.relative_to(tests_dir).as_posix()
             display = rel if prefix is None else (prefix / rel).as_posix()
@@ -1100,15 +1319,18 @@ def plan_shards(
     durations: Mapping[str, float] | None = None,
     default_duration_s: float = DEFAULT_TEST_DURATION_S,
     tests_dir_label: str = "tests",
+    extra_unknown_duration_keys: Sequence[str] = (),
 ) -> ShardPlan:
-    """Partition ``files`` into ``shards`` balanced buckets via deterministic greedy LPT.
+    """Partition ``files`` into ``shards`` balanced non-empty buckets via greedy LPT.
 
     Algorithm:
-    1. Sort files by ``(-duration_s, path)`` (longest processing time first,
+    1. Reject ``shards > len(files)`` so every shard receives at least one test file
+       (preventing an empty pytest invocation from running the full suite).
+    2. Sort files by ``(-duration_s, path)`` (longest processing time first,
        lexicographic tie-break independent of ``PYTHONHASHSEED`` and input order).
-    2. Assign each file to the shard minimizing ``(load_s, file_count, shard_index)``.
-    3. Sort each shard's file list lexicographically and verify zero dropped or
-       duplicated files.
+    3. Assign each file to the shard minimizing ``(load_s, file_count, shard_index)``.
+    4. Sort each shard's file list lexicographically and verify zero dropped,
+       duplicated, or empty shards.
     """
     total_shards = _require_strict_int(shards, "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
     default_dur = _require_finite_nonneg_float(default_duration_s, "default_duration_s")
@@ -1127,7 +1349,17 @@ def plan_shards(
         seen_files.add(clean_file)
         validated_files.append(clean_file)
 
+    if total_shards > len(validated_files):
+        raise ShardPlanError(
+            "too_many_shards",
+            f"requested {total_shards} shards for only {len(validated_files)} test files "
+            "(every shard must contain at least one test file)",
+        )
+
     validated_durations: dict[str, float] = {}
+    unknown_keys_set: set[str] = {
+        _validate_test_path(k, "unknown_duration_keys") for k in extra_unknown_duration_keys
+    }
     if durations is not None:
         if len(durations) > MAX_TEST_FILES:
             raise ShardPlanError(
@@ -1136,9 +1368,10 @@ def plan_shards(
             )
         for key, raw_val in durations.items():
             clean_key = _validate_test_path(key, "durations key")
-            validated_durations[clean_key] = _require_finite_nonneg_float(
-                raw_val, f"durations[{clean_key!r}]"
-            )
+            val = _require_finite_nonneg_float(raw_val, f"durations[{clean_key!r}]")
+            validated_durations[clean_key] = val
+            if clean_key not in seen_files:
+                unknown_keys_set.add(clean_key)
 
     weighted = [(path, validated_durations.get(path, default_dur)) for path in validated_files]
     # Strict LPT with lexicographic tie-break.
@@ -1168,12 +1401,16 @@ def plan_shards(
         for idx in range(total_shards)
     )
 
-    # TigerStyle post-condition: exact partition (zero dropped, zero duplicated).
+    # TigerStyle post-condition: exact non-empty partition (zero dropped, zero duplicated).
     flattened = [name for shard in assignments for name in shard.files]
-    if len(flattened) != len(validated_files) or sorted(flattened) != sorted(validated_files):
+    if (
+        any(not shard.files for shard in assignments)
+        or len(flattened) != len(validated_files)
+        or sorted(flattened) != sorted(validated_files)
+    ):
         raise ShardPlanError(
             "partition_invariant_violation",
-            "internal error: shard plan dropped or duplicated test files",
+            "internal error: shard plan produced empty, dropped, or duplicated test files",
         )
 
     total_est = sum(loads)
@@ -1205,6 +1442,7 @@ def plan_shards(
         imbalance_ratio=imbalance,
         shards=assignments,
         plan_digest=plan_digest,
+        unknown_duration_keys=tuple(sorted(unknown_keys_set)),
     )
 
 
@@ -1218,8 +1456,10 @@ def plan_shards_for_dir(
     """Discover tests under ``tests_dir`` and build a deterministic LPT shard plan."""
     discovered = discover_test_files(tests_dir)
     resolved_durations: dict[str, float] = {}
+    unknown_keys: list[str] = []
     if durations_path is not None:
         raw_durations = load_durations_file(durations_path)
+        matched_keys: set[str] = set()
         for display, rel in discovered:
             has_display = display in raw_durations
             has_rel = display != rel and rel in raw_durations
@@ -1230,8 +1470,11 @@ def plan_shards_for_dir(
                 )
             if has_display:
                 resolved_durations[display] = raw_durations[display]
+                matched_keys.add(display)
             elif has_rel:
                 resolved_durations[display] = raw_durations[rel]
+                matched_keys.add(rel)
+        unknown_keys = sorted(k for k in raw_durations if k not in matched_keys)
 
     label = tests_dir.as_posix() if not tests_dir.is_absolute() else tests_dir.resolve().name
     return plan_shards(
@@ -1240,6 +1483,7 @@ def plan_shards_for_dir(
         durations=resolved_durations,
         default_duration_s=default_duration_s,
         tests_dir_label=label,
+        extra_unknown_duration_keys=unknown_keys,
     )
 
 
@@ -1346,10 +1590,11 @@ def _run_git(
     repo_dir: Path,
     env: Mapping[str, str],
     timeout_s: float,
+    extra_git_args: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", *_SAFE_GIT_GLOBAL_ARGS, *extra_git_args, *args],
             cwd=repo_dir,
             env=dict(env),
             stdin=subprocess.DEVNULL,
@@ -1363,12 +1608,75 @@ def _run_git(
         raise MergeTrainError(
             "git_timeout", f"git {' '.join(args[:3])} timed out after {timeout_s}s"
         ) from exc
+    except OSError as exc:
+        raise MergeTrainError(
+            "io_error", f"unable to execute git {' '.join(args[:3])}: {exc.strerror or exc}"
+        ) from exc
     if len(proc.stdout) > MAX_GIT_OUTPUT_BYTES or len(proc.stderr) > MAX_GIT_OUTPUT_BYTES:
         raise MergeTrainError(
             "git_output_too_large",
             f"git output exceeded maximum of {MAX_GIT_OUTPUT_BYTES} bytes",
         )
     return proc
+
+
+def _validate_git_alternate_path(path_str: str, label: str) -> None:
+    """Reject paths containing git alternate-object delimiters (':', os.pathsep, quotes, newlines)."""
+    if (
+        ":" in path_str
+        or os.pathsep in path_str
+        or '"' in path_str
+        or "\n" in path_str
+        or "\r" in path_str
+    ):
+        raise MergeTrainError(
+            "invalid_repo_path",
+            f"{label} contains unsupported git alternate path character (':' or quote): {path_str!r}",
+        )
+
+
+def _discover_custom_merge_driver_keys(
+    *,
+    repo_dir: Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> tuple[str, ...]:
+    """Return every repo-local ``merge.*.driver`` config key so it can be neutralized."""
+    proc = _run_git(
+        ["config", "--null", "--name-only", "--get-regexp", r"^merge\..*\.driver$"],
+        repo_dir=repo_dir,
+        env=env,
+        timeout_s=timeout_s,
+    )
+    if proc.returncode == 1:
+        return ()
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise MergeTrainError("git_error", f"unable to inspect repo merge driver config: {detail}")
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw_key in proc.stdout.split(b"\x00"):
+        if not raw_key:
+            continue
+        key = raw_key.decode("utf-8", errors="replace").strip()
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return tuple(keys)
+
+
+def _apply_merge_driver_neutralization(env: dict[str, str], driver_keys: Sequence[str]) -> None:
+    """Neutralize discovered ``merge.*.driver`` keys via ``GIT_CONFIG_COUNT`` env vars.
+
+    Using ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_i``/``GIT_CONFIG_VALUE_i`` avoids
+    ``-c key=value`` delimiter ambiguity when a subsection name itself contains ``=``.
+    """
+    if not driver_keys:
+        return
+    env["GIT_CONFIG_COUNT"] = str(len(driver_keys))
+    for idx, key in enumerate(driver_keys):
+        env[f"GIT_CONFIG_KEY_{idx}"] = key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = ""
 
 
 def _resolve_commit_sha(
@@ -1462,6 +1770,7 @@ def _merge_tree_commits(
         repo_dir=repo_dir,
         env=env,
         timeout_s=timeout_s,
+        extra_git_args=(f"--attr-source={_EMPTY_TREE_OID}",),
     )
     return _parse_merge_tree_output(proc.returncode, proc.stdout, proc.stderr)
 
@@ -1494,9 +1803,10 @@ def check_merge_train(
 ) -> MergeTrainReport:
     """Check whether ``branches`` merge cleanly onto ``base_ref`` without mutating the repo.
 
-    Uses ``git merge-tree --write-tree`` with an ephemeral ``GIT_OBJECT_DIRECTORY``
-    backed by ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` pointing to the repository's
-    object store, so the working tree, index, refs, and real ``.git/objects``
+    Configures an ephemeral ``GIT_OBJECT_DIRECTORY`` backed by
+    ``GIT_ALTERNATE_OBJECT_DIRECTORIES``, disables lazy fetch and external
+    protocols, and neutralizes custom merge drivers BEFORE resolving any commit
+    or tree refs, so the working tree, index, refs, and real ``.git/objects``
     remain strictly untouched.
     """
     clean_base_ref = _validate_git_ref(base_ref, "base")
@@ -1520,7 +1830,13 @@ def check_merge_train(
         seen_branches.add(branch)
         clean_branches.append(branch)
 
-    if not repo_dir.exists() or not repo_dir.is_dir():
+    try:
+        is_valid_dir = repo_dir.exists() and repo_dir.is_dir()
+    except OSError as exc:
+        raise MergeTrainError(
+            "io_error", f"unable to inspect repo directory {repo_dir}: {exc.strerror or exc}"
+        ) from exc
+    if not is_valid_dir:
         raise MergeTrainError("invalid_repo", f"repo directory does not exist: {repo_dir}")
 
     base_env: dict[str, str] = {
@@ -1530,8 +1846,12 @@ def check_merge_train(
         in {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
     }
     base_env["GIT_TERMINAL_PROMPT"] = "0"
+    base_env["GIT_NO_LAZY_FETCH"] = "1"
+    base_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    base_env["GIT_CONFIG_GLOBAL"] = os.devnull
+    base_env["GIT_ATTR_NOSYSTEM"] = "1"
 
-    # Discover the real shared objects directory (works for both standard repos and worktrees).
+    # Discover the real shared objects directory (path lookup only; no object access).
     obj_proc = _run_git(
         ["rev-parse", "--git-path", "objects"],
         repo_dir=repo_dir,
@@ -1542,25 +1862,32 @@ def check_merge_train(
         detail = obj_proc.stderr.decode("utf-8", errors="replace").strip()
         raise MergeTrainError("invalid_repo", f"not a valid git repository: {detail}")
     raw_obj_path = Path(obj_proc.stdout.decode("utf-8", errors="replace").strip())
-    real_objects_dir = (
-        raw_obj_path if raw_obj_path.is_absolute() else (repo_dir / raw_obj_path)
-    ).resolve()
-
-    base_sha = _resolve_commit_sha(
-        clean_base_ref, repo_dir=repo_dir, env=base_env, timeout_s=clean_timeout
-    )
-    base_tree_oid = _resolve_tree_oid(
-        base_sha, repo_dir=repo_dir, env=base_env, timeout_s=clean_timeout
-    )
-    branch_shas = {
-        branch: _resolve_commit_sha(
-            branch, repo_dir=repo_dir, env=base_env, timeout_s=clean_timeout
+    try:
+        real_objects_dir = (
+            raw_obj_path if raw_obj_path.is_absolute() else (repo_dir / raw_obj_path)
+        ).resolve()
+        obj_dir_ok = real_objects_dir.is_dir()
+    except OSError as exc:
+        raise MergeTrainError(
+            "io_error", f"unable to resolve repository objects path: {exc.strerror or exc}"
+        ) from exc
+    if not obj_dir_ok:
+        raise MergeTrainError(
+            "invalid_repo", f"repository objects directory does not exist: {real_objects_dir}"
         )
-        for branch in clean_branches
-    }
+    _validate_git_alternate_path(str(real_objects_dir), "repository objects path")
 
-    # All ephemeral tree and synthetic merge commits live strictly inside tmp_obj_dir.
-    with tempfile.TemporaryDirectory(prefix="swarmlab-merge-train-") as tmp_obj_dir:
+    # Isolate GIT_OBJECT_DIRECTORY BEFORE resolving any commit/tree refs so even
+    # partial clones or lazy-fetch hooks can never write into real .git/objects.
+    try:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="swarmlab-merge-train-")
+    except OSError as exc:
+        raise MergeTrainError(
+            "io_error", f"unable to create ephemeral object directory: {exc.strerror or exc}"
+        ) from exc
+
+    with tmp_ctx as tmp_obj_dir:
+        _validate_git_alternate_path(tmp_obj_dir, "ephemeral object directory")
         eph_env = dict(base_env)
         existing_alts = base_env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
         eph_env["GIT_OBJECT_DIRECTORY"] = tmp_obj_dir
@@ -1576,6 +1903,24 @@ def check_merge_train(
         eph_env["GIT_AUTHOR_DATE"] = "1700000000 +0000"
         eph_env["GIT_COMMITTER_DATE"] = "1700000000 +0000"
 
+        driver_keys = _discover_custom_merge_driver_keys(
+            repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
+        )
+        _apply_merge_driver_neutralization(eph_env, driver_keys)
+
+        base_sha = _resolve_commit_sha(
+            clean_base_ref, repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
+        )
+        base_tree_oid = _resolve_tree_oid(
+            base_sha, repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
+        )
+        branch_shas = {
+            branch: _resolve_commit_sha(
+                branch, repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
+            )
+            for branch in clean_branches
+        }
+
         branch_checks: list[BranchCheckResult] = []
         merged_on_base: dict[str, str] = {}
         all_colliding: set[str] = set()
@@ -1584,7 +1929,11 @@ def check_merge_train(
         for branch in clean_branches:
             b_sha = branch_shas[branch]
             clean, tree_oid, conflicts = _merge_tree_commits(
-                base_sha, b_sha, repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
+                base_sha,
+                b_sha,
+                repo_dir=repo_dir,
+                env=eph_env,
+                timeout_s=clean_timeout,
             )
             branch_checks.append(
                 BranchCheckResult(
@@ -1653,8 +2002,8 @@ def check_merge_train(
                     )
                 )
 
-        # 3. Pairwise conflict matrix between base-clean branches so batch planners
-        #    know every exact pair that collides.
+        # 3. Pairwise conflict matrix between base-clean branches (informational
+        #    metadata for reordering/batch planners; does not fail a clean stacked train).
         pairwise_conflicts: list[PairwiseConflict] = []
         for i, branch_a in enumerate(clean_branches):
             merged_a = merged_on_base.get(branch_a)
@@ -1671,7 +2020,6 @@ def check_merge_train(
                     timeout_s=clean_timeout,
                 )
                 if not clean:
-                    all_colliding.update(conflicts)
                     pairwise_conflicts.append(
                         PairwiseConflict(
                             branch_a=branch_a,
@@ -1680,7 +2028,11 @@ def check_merge_train(
                         )
                     )
 
-    all_clean = not serial_staging and not train_conflicts and not pairwise_conflicts
+    all_clean = (
+        not serial_staging
+        and not train_conflicts
+        and all(check.clean_against_base for check in branch_checks)
+    )
     return MergeTrainReport(
         base_ref=clean_base_ref,
         base_sha=base_sha,
@@ -1730,6 +2082,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         require_mode=cast(ReceiptMode | None, args.require_mode),
         require_stages=require_stages,
     )
+    effective_required = sorted(
+        set(REQUIRED_STAGES_BY_MODE[receipt.mode]).union(require_stages or ())
+    )
     _print_json(
         {
             "ok": True,
@@ -1740,6 +2095,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             "mode": receipt.mode,
             "shards": receipt.shards,
             "stages": sorted(receipt.stages),
+            "required_stages": effective_required,
             "verdict": receipt.verdict,
             "receipt_digest": receipt.receipt_digest,
         }
@@ -1767,20 +2123,54 @@ def _cmd_write(args: argparse.Namespace) -> int:
         )
 
     stages = _validate_stages_mapping(raw_stages)
-    now_iso = datetime.now(UTC).isoformat()
+    now_dt = datetime.now(UTC)
     raw_started = cast(str | None, args.started_at)
     raw_finished = cast(str | None, args.finished_at)
     raw_host = cast(str | None, args.host)
-    started_at = raw_started if raw_started is not None else now_iso
-    finished_at = raw_finished if raw_finished is not None else now_iso
-    _, started_dt = _parse_iso8601_tz(started_at, "started_at")
-    _, finished_dt = _parse_iso8601_tz(finished_at, "finished_at")
     duration_arg = cast(float | None, args.duration_s)
-    duration_s = (
-        duration_arg
-        if duration_arg is not None
-        else max(0.0, round((finished_dt - started_dt).total_seconds(), 6))
-    )
+    max_stage_dur = max((s.duration_s for s in stages.values()), default=0.0)
+
+    if raw_started is not None and raw_finished is not None:
+        started_at, started_dt = _parse_iso8601_tz(raw_started, "started_at")
+        finished_at, finished_dt = _parse_iso8601_tz(raw_finished, "finished_at")
+        duration_s = (
+            duration_arg
+            if duration_arg is not None
+            else max(0.0, round((finished_dt - started_dt).total_seconds(), 6))
+        )
+    elif raw_started is not None:
+        started_at, started_dt = _parse_iso8601_tz(raw_started, "started_at")
+        if duration_arg is not None:
+            clean_dur = _require_finite_nonneg_float(duration_arg, "duration_s")
+            finished_dt = started_dt + timedelta(seconds=clean_dur)
+            finished_at = finished_dt.isoformat()
+            duration_s = clean_dur
+        else:
+            finished_dt = max(now_dt, started_dt + timedelta(seconds=max_stage_dur))
+            finished_at = finished_dt.isoformat()
+            duration_s = round((finished_dt - started_dt).total_seconds(), 6)
+    elif raw_finished is not None:
+        finished_at, finished_dt = _parse_iso8601_tz(raw_finished, "finished_at")
+        clean_dur = (
+            _require_finite_nonneg_float(duration_arg, "duration_s")
+            if duration_arg is not None
+            else max_stage_dur
+        )
+        started_dt = finished_dt - timedelta(seconds=clean_dur)
+        started_at = started_dt.isoformat()
+        duration_s = clean_dur
+    else:
+        clean_dur = (
+            _require_finite_nonneg_float(duration_arg, "duration_s")
+            if duration_arg is not None
+            else max_stage_dur
+        )
+        finished_dt = now_dt
+        started_dt = finished_dt - timedelta(seconds=clean_dur)
+        started_at = started_dt.isoformat()
+        finished_at = finished_dt.isoformat()
+        duration_s = clean_dur
+
     host = raw_host if raw_host is not None else socket.gethostname()
 
     receipt = build_receipt(
@@ -1838,11 +2228,21 @@ def _cmd_check_merge_train(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="metal_receipt.py",
-        description="SwarmLab bare-metal verification receipt, shard planner, and merge-train checker.",
+        description=(
+            "SwarmLab bare-metal verification receipt, shard planner, and merge-train checker. "
+            "Note: receipt_digest is an unkeyed SHA-256 integrity digest (tamper-evident against "
+            "corruption/drift, not a cryptographic signature against an attacker with write access)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_verify = sub.add_parser("verify", help="Strictly verify a bare-metal receipt JSON file.")
+    p_verify = sub.add_parser(
+        "verify",
+        help=(
+            "Strictly verify a bare-metal receipt JSON file (checks unkeyed integrity digest, "
+            "HEAD SHA, clean tree, duration consistency, and mode-required passing stages)."
+        ),
+    )
     p_verify.add_argument("--receipt", required=True, help="Path to receipt JSON file.")
     p_verify.add_argument(
         "--expected-sha", required=True, help="Expected 40-char lowercase hex git HEAD SHA."
@@ -1856,10 +2256,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--require-stages",
         default=None,
-        help="Comma-separated list of required passing stage names (e.g. static,itf,pytest).",
+        help=(
+            "Comma-separated additional required passing stage names enforced on top of mode "
+            f"defaults (fast: {','.join(SWARMLAB_STATIC_STAGES)}; "
+            f"full/seq: {','.join(SWARMLAB_GATE_STAGES)})."
+        ),
     )
 
-    p_write = sub.add_parser("write", help="Construct and atomically write a bare-metal receipt.")
+    p_write = sub.add_parser(
+        "write",
+        help=(
+            "Construct and atomically write a bare-metal receipt sealed with an unkeyed "
+            "SHA-256 integrity digest."
+        ),
+    )
     p_write.add_argument("--output", required=True, help="Destination path for receipt JSON.")
     p_write.add_argument("--head-sha", required=True, help="40-char lowercase hex git HEAD SHA.")
     p_write.add_argument("--base-sha", required=True, help="40-char lowercase hex git base SHA.")
@@ -1889,14 +2299,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser(
         "plan-shards",
-        help="Plan balanced deterministic pytest shards via greedy LPT.",
+        help=(
+            "Plan balanced non-empty deterministic pytest shards via greedy LPT "
+            "(emits explicit file lists aligned with scripts/gate.py discovery)."
+        ),
     )
     p_plan.add_argument("--tests-dir", required=True, help="Directory containing pytest files.")
     p_plan.add_argument(
         "--shards",
         required=True,
         type=int,
-        help=f"Number of shards ({MIN_SHARDS}..{MAX_SHARDS}).",
+        help=f"Number of non-empty shards ({MIN_SHARDS}..{MAX_SHARDS}, <= test file count).",
     )
     p_plan.add_argument(
         "--durations",
@@ -1954,6 +2367,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "status": "rejected",
                 "reason": exc.reason,
                 "error": exc.message,
+            }
+        )
+        return EXIT_FAIL
+    except OSError as exc:
+        _print_json(
+            {
+                "ok": False,
+                "status": "rejected",
+                "reason": "io_error",
+                "error": exc.strerror or str(exc),
             }
         )
         return EXIT_FAIL

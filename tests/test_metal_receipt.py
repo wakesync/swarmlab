@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -41,26 +43,50 @@ BASE_SHA = "b" * 40
 OTHER_SHA = "c" * 40
 STARTED = "2026-12-29T10:00:00+00:00"
 FINISHED = "2026-12-29T10:05:30+00:00"
+DEFAULT_DURATION_S = 330.0
 
 
-def _sample_stages(*, fail_stage: str | None = None) -> dict[str, dict[str, object]]:
+def _sample_stages(
+    *, fail_stage: str | None = None, include_test: bool = True
+) -> dict[str, dict[str, object]]:
     stages: dict[str, dict[str, object]] = {
-        "static": {
+        "lint": {
             "exit_code": 0,
-            "duration_s": 12.5,
-            "digest": mr.digest_stage_output("static ok"),
+            "duration_s": 8.5,
+            "digest": mr.digest_stage_output("lint ok"),
         },
-        "itf": {
+        "types": {
+            "exit_code": 0,
+            "duration_s": 14.0,
+            "digest": mr.digest_stage_output("types ok"),
+        },
+        "quint": {
             "exit_code": 0,
             "duration_s": 24.0,
-            "digest": mr.digest_stage_output("itf ok"),
+            "digest": mr.digest_stage_output("quint ok"),
         },
-        "pytest": {
+        "arch": {
             "exit_code": 0,
-            "duration_s": 180.25,
-            "digest": mr.digest_stage_output("pytest ok"),
+            "duration_s": 3.5,
+            "digest": mr.digest_stage_output("arch ok"),
+        },
+        "docs": {
+            "exit_code": 0,
+            "duration_s": 2.0,
+            "digest": mr.digest_stage_output("docs ok"),
+        },
+        "locks": {
+            "exit_code": 0,
+            "duration_s": 1.5,
+            "digest": mr.digest_stage_output("locks ok"),
         },
     }
+    if include_test:
+        stages["test"] = {
+            "exit_code": 0,
+            "duration_s": 180.25,
+            "digest": mr.digest_stage_output("test ok"),
+        }
     if fail_stage is not None:
         stages[fail_stage]["exit_code"] = 1
     return stages
@@ -75,7 +101,7 @@ def _make_receipt(
     host: str = "metal-runner-01",
     started_at: str = STARTED,
     finished_at: str = FINISHED,
-    duration_s: float = 216.75,
+    duration_s: float = DEFAULT_DURATION_S,
     shards: int = 14,
     stages: Mapping[str, Mapping[str, object]] | None = None,
 ) -> Any:
@@ -89,7 +115,7 @@ def _make_receipt(
         finished_at=finished_at,
         duration_s=duration_s,
         shards=shards,
-        stages=_sample_stages() if stages is None else stages,
+        stages=_sample_stages(include_test=(mode != "fast")) if stages is None else stages,
     )
 
 
@@ -129,7 +155,7 @@ def test_receipt_write_and_verify_roundtrip_all_modes(tmp_path: Path, mode: str)
         path,
         expected_sha=HEAD_SHA,
         require_mode=mode,
-        require_stages=["static", "itf", "pytest"],
+        require_stages=list(mr.REQUIRED_STAGES_BY_MODE[mode]),
     )
     assert verified == receipt
 
@@ -185,7 +211,7 @@ def test_cli_write_and_verify_end_to_end(tmp_path: Path) -> None:
         "--finished-at",
         FINISHED,
         "--duration-s",
-        "216.75",
+        str(DEFAULT_DURATION_S),
     )
     assert code == 0
     assert write_out["ok"] is True
@@ -200,12 +226,13 @@ def test_cli_write_and_verify_end_to_end(tmp_path: Path) -> None:
         "--require-mode",
         "full",
         "--require-stages",
-        "static,itf,pytest",
+        ",".join(mr.SWARMLAB_GATE_STAGES),
     )
     assert v_code == 0
     assert v_out["ok"] is True
     assert v_out["status"] == "verified"
     assert v_out["receipt_digest"] == write_out["receipt_digest"]
+    assert v_out["required_stages"] == sorted(mr.SWARMLAB_GATE_STAGES)
 
 
 @pytest.mark.parametrize(
@@ -217,7 +244,7 @@ def test_cli_write_and_verify_end_to_end(tmp_path: Path) -> None:
         ("host", "tampered-host"),
         ("started_at", "2026-12-29T10:00:01+00:00"),
         ("finished_at", "2026-12-29T10:05:31+00:00"),
-        ("duration_s", 217.0),
+        ("duration_s", 330.25),
         ("shards", 8),
         ("receipt_digest", "0" * 64),
     ],
@@ -241,7 +268,7 @@ def test_verify_rejects_tampered_stage_digest(tmp_path: Path) -> None:
     receipt = _make_receipt()
     data = receipt.to_dict()
     stages = cast(dict[str, dict[str, object]], data["stages"])
-    stages["pytest"]["digest"] = "f" * 64
+    stages["test"]["digest"] = "f" * 64
     path = tmp_path / "tampered_stage.json"
     path.write_text(json.dumps(data), encoding="utf-8")
 
@@ -291,9 +318,9 @@ def test_verify_rejects_dirty_tree_passed_and_failed(tmp_path: Path) -> None:
 def test_verify_rejects_failed_stage_and_missing_required_stages_and_wrong_mode(
     tmp_path: Path,
 ) -> None:
-    failed = _make_receipt(stages=_sample_stages(fail_stage="pytest"))
+    failed = _make_receipt(stages=_sample_stages(fail_stage="test"))
     assert failed.verdict == "FAILED"
-    assert failed.failed_stages == ("pytest",)
+    assert failed.failed_stages == ("test",)
     failed_path = tmp_path / "failed.json"
     mr.write_receipt_atomic(failed_path, failed)
 
@@ -323,7 +350,7 @@ def test_verify_rejects_failed_stage_and_missing_required_stages_and_wrong_mode(
         "--expected-sha",
         HEAD_SHA,
         "--require-stages",
-        "static,itf,pytest,quint",
+        "hygiene,test",
     )
     assert s_code == 1
     assert s_out["reason"] == "missing_required_stages"
@@ -383,7 +410,7 @@ def test_cli_write_inline_stages_and_dirty_tree_forces_failed(tmp_path: Path) ->
 
 @pytest.mark.parametrize("bad_token", ["NaN", "Infinity", "-Infinity"])
 def test_verify_rejects_nan_and_infinity(tmp_path: Path, bad_token: str) -> None:
-    raw = json.dumps(_make_receipt().to_dict()).replace("216.75", bad_token, 1)
+    raw = json.dumps(_make_receipt().to_dict()).replace("330.0", bad_token, 1)
     path = tmp_path / "nan.json"
     path.write_text(raw, encoding="utf-8")
 
@@ -413,11 +440,11 @@ def test_verify_rejects_bool_coercion_and_float_for_int(tmp_path: Path) -> None:
     cases.append(("dirty_int", c4, "invalid_bool"))
 
     c5 = json.loads(json.dumps(base))
-    c5["stages"]["pytest"]["exit_code"] = False
+    c5["stages"]["test"]["exit_code"] = False
     cases.append(("stage_exit_bool", c5, "invalid_int"))
 
     c6 = json.loads(json.dumps(base))
-    c6["stages"]["pytest"]["duration_s"] = True
+    c6["stages"]["test"]["duration_s"] = True
     cases.append(("stage_dur_bool", c6, "invalid_number"))
 
     for name, payload, expected_reason in cases:
@@ -440,7 +467,7 @@ def test_verify_rejects_unknown_extra_fields_and_missing_fields(tmp_path: Path) 
     assert out["reason"] == "unknown_fields"
 
     extra_stage = json.loads(json.dumps(base))
-    extra_stage["stages"]["static"]["extra"] = 1
+    extra_stage["stages"]["lint"]["extra"] = 1
     p_stage = tmp_path / "extra_stage.json"
     p_stage.write_text(json.dumps(extra_stage), encoding="utf-8")
     with pytest.raises(mr.MetalReceiptError) as exc:
@@ -489,10 +516,19 @@ def test_receipt_enforces_tigerstyle_bounds_timestamps_control_chars_and_symlink
         )
     assert exc_order.value.reason == "invalid_timestamp_order"
 
-    # Non-UTC offset and Z suffix accepted
+    # Non-UTC offset and Z suffix accepted (span = 60s, matching duration_s=60.0)
     offset_receipt = _make_receipt(
         started_at="2026-12-29T05:00:00-05:00",
         finished_at="2026-12-29T10:01:00Z",
+        duration_s=60.0,
+        stages={
+            name: {
+                "exit_code": 0,
+                "duration_s": 10.0,
+                "digest": mr.digest_stage_output(f"{name} ok"),
+            }
+            for name in mr.SWARMLAB_GATE_STAGES
+        },
     )
     assert offset_receipt.verdict == "PASSED"
 
@@ -862,6 +898,17 @@ def test_check_merge_train_rejects_bad_inputs_and_bounds(tmp_path: Path) -> None
             )
 
 
+def _snapshot_worktree_state(wt_dir: Path) -> tuple[str, str, dict[str, bytes]]:
+    head = _git(wt_dir, "rev-parse", "HEAD")
+    status = _git(wt_dir, "status", "--porcelain")
+    files = {
+        p.relative_to(wt_dir).as_posix(): p.read_bytes()
+        for p in sorted(wt_dir.rglob("*"))
+        if p.is_file() and p.name != ".git"
+    }
+    return head, status, files
+
+
 def test_check_merge_train_works_on_linked_git_worktree(tmp_path: Path) -> None:
     repo = _init_sample_repo(tmp_path)
     _git(repo, "checkout", "-b", "wt-a", "main")
@@ -875,14 +922,637 @@ def test_check_merge_train_works_on_linked_git_worktree(tmp_path: Path) -> None:
     _git(repo, "checkout", "main")
     wt_dir = tmp_path / "linked-wt"
     _git(repo, "worktree", "add", "--detach", str(wt_dir), "main")
-    before = _snapshot_repo_state(repo)
+    # Dirty the linked worktree as well to prove zero mutation on linked checkout.
+    (wt_dir / "shared.py").write_text("wt uncommitted edit\n", encoding="utf-8")
+    (wt_dir / "wt_untracked.txt").write_text("keep untouched\n", encoding="utf-8")
+
+    before_main = _snapshot_repo_state(repo)
+    before_wt = _snapshot_worktree_state(wt_dir)
 
     report = mr.check_merge_train(
         base_ref="main",
         branches=["wt-a", "wt-b"],
         repo_dir=wt_dir,
     )
-    after = _snapshot_repo_state(repo)
+    after_main = _snapshot_repo_state(repo)
+    after_wt = _snapshot_worktree_state(wt_dir)
     assert report.all_clean is True
     assert report.clean_batch == ("wt-a", "wt-b")
-    assert after == before
+    assert after_main == before_main
+    assert after_wt == before_wt
+
+
+# ---------------------------------------------------------------------------
+# Round 1 hardening regression tests (P1 + P2 + P3)
+# ---------------------------------------------------------------------------
+
+
+def test_required_stages_by_mode_aligned_with_gate_and_enforced_by_default(
+    tmp_path: Path,
+) -> None:
+    # Stage tables must stay aligned with scripts/gate.py.
+    gate_keys = set(gate._gate_commands().keys())
+    assert set(mr.SWARMLAB_GATE_STAGES) == gate_keys
+    assert set(mr.SWARMLAB_STATIC_STAGES) == gate_keys - {"test"}
+    assert mr.REQUIRED_STAGES_BY_MODE["full"] == mr.SWARMLAB_GATE_STAGES
+    assert mr.REQUIRED_STAGES_BY_MODE["seq"] == mr.SWARMLAB_GATE_STAGES
+    assert mr.REQUIRED_STAGES_BY_MODE["fast"] == mr.SWARMLAB_STATIC_STAGES
+
+    # mode="full" containing only "lint" MUST be rejected by default without --require-stages.
+    lint_only = {
+        "lint": {
+            "exit_code": 0,
+            "duration_s": 5.0,
+            "digest": mr.digest_stage_output("lint ok"),
+        }
+    }
+    incomplete_full = _make_receipt(
+        mode="full",
+        duration_s=10.0,
+        started_at="2026-12-29T10:00:00+00:00",
+        finished_at="2026-12-29T10:00:10+00:00",
+        stages=lint_only,
+    )
+    full_path = tmp_path / "incomplete_full.json"
+    mr.write_receipt_atomic(full_path, incomplete_full)
+    code, out = _run_cli("verify", "--receipt", str(full_path), "--expected-sha", HEAD_SHA)
+    assert code == 1
+    assert out["reason"] == "missing_required_stages"
+
+    # Passing --require-stages lint CANNOT weaken mode="full" defaults.
+    code_w, out_w = _run_cli(
+        "verify",
+        "--receipt",
+        str(full_path),
+        "--expected-sha",
+        HEAD_SHA,
+        "--require-stages",
+        "lint",
+    )
+    assert code_w == 1
+    assert out_w["reason"] == "missing_required_stages"
+
+    # mode="seq" missing "test" is rejected by default.
+    incomplete_seq = _make_receipt(mode="seq", stages=_sample_stages(include_test=False))
+    seq_path = tmp_path / "incomplete_seq.json"
+    mr.write_receipt_atomic(seq_path, incomplete_seq)
+    with pytest.raises(mr.MetalReceiptError) as exc_seq:
+        mr.verify_receipt_file(seq_path, expected_sha=HEAD_SHA)
+    assert exc_seq.value.reason == "missing_required_stages"
+
+    # mode="fast" containing only "lint" is rejected by default, while all static stages pass.
+    incomplete_fast = _make_receipt(
+        mode="fast",
+        duration_s=10.0,
+        started_at="2026-12-29T10:00:00+00:00",
+        finished_at="2026-12-29T10:00:10+00:00",
+        stages=lint_only,
+    )
+    fast_bad_path = tmp_path / "incomplete_fast.json"
+    mr.write_receipt_atomic(fast_bad_path, incomplete_fast)
+    with pytest.raises(mr.MetalReceiptError) as exc_fast:
+        mr.verify_receipt_file(fast_bad_path, expected_sha=HEAD_SHA)
+    assert exc_fast.value.reason == "missing_required_stages"
+
+    complete_fast = _make_receipt(mode="fast", stages=_sample_stages(include_test=False))
+    fast_ok_path = tmp_path / "complete_fast.json"
+    mr.write_receipt_atomic(fast_ok_path, complete_fast)
+    assert mr.verify_receipt_file(fast_ok_path, expected_sha=HEAD_SHA).mode == "fast"
+
+
+def test_duration_cross_checks_and_parallel_stages_sum_gt_wall(tmp_path: Path) -> None:
+    # Parallel stages summing > wall time are allowed when each individual stage <= wall + tol.
+    parallel_stages = {
+        name: {
+            "exit_code": 0,
+            "duration_s": 55.0,
+            "digest": mr.digest_stage_output(f"{name} ok"),
+        }
+        for name in mr.SWARMLAB_GATE_STAGES
+    }
+    # 7 stages * 55s = 385s sum, but wall span is 60s and each stage is 55s <= 65s.
+    ok_parallel = _make_receipt(
+        started_at="2026-12-29T10:00:00+00:00",
+        finished_at="2026-12-29T10:01:00+00:00",
+        duration_s=60.0,
+        stages=parallel_stages,
+    )
+    p_ok = tmp_path / "parallel.json"
+    mr.write_receipt_atomic(p_ok, ok_parallel)
+    assert mr.verify_receipt_file(p_ok, expected_sha=HEAD_SHA).verdict == "PASSED"
+
+    # duration_s diverging from (finished_at - started_at) > tolerance fails in build & parse.
+    with pytest.raises(mr.MetalReceiptError) as exc_span:
+        _make_receipt(
+            started_at="2026-12-29T10:00:00+00:00",
+            finished_at="2026-12-29T10:01:00+00:00",
+            duration_s=60.0 + mr.DURATION_SPAN_TOLERANCE_S + 1.0,
+            stages=parallel_stages,
+        )
+    assert exc_span.value.reason == "duration_span_mismatch"
+
+    # Even with recomputed digest, parser rejects duration_span_mismatch.
+    forged_span = ok_parallel.to_dict()
+    forged_span["duration_s"] = 10.0
+    forged_span["receipt_digest"] = mr.compute_receipt_digest(
+        {k: v for k, v in forged_span.items() if k != "receipt_digest"}
+    )
+    p_span = tmp_path / "forged_span.json"
+    p_span.write_text(json.dumps(forged_span), encoding="utf-8")
+    with pytest.raises(mr.MetalReceiptError) as exc_parse_span:
+        mr.verify_receipt_file(p_span, expected_sha=HEAD_SHA)
+    assert exc_parse_span.value.reason == "duration_span_mismatch"
+
+    # Single stage duration > max(duration_s, span_s) + tolerance fails in build & parse.
+    bad_stage = json.loads(json.dumps(parallel_stages))
+    bad_stage["test"]["duration_s"] = 60.0 + mr.DURATION_SPAN_TOLERANCE_S + 1.0
+    with pytest.raises(mr.MetalReceiptError) as exc_stage:
+        _make_receipt(
+            started_at="2026-12-29T10:00:00+00:00",
+            finished_at="2026-12-29T10:01:00+00:00",
+            duration_s=60.0,
+            stages=bad_stage,
+        )
+    assert exc_stage.value.reason == "stage_duration_exceeds_wall"
+
+    forged_stage = ok_parallel.to_dict()
+    cast(dict[str, dict[str, object]], forged_stage["stages"])["test"]["duration_s"] = 999.0
+    forged_stage["receipt_digest"] = mr.compute_receipt_digest(
+        {k: v for k, v in forged_stage.items() if k != "receipt_digest"}
+    )
+    p_stage = tmp_path / "forged_stage_dur.json"
+    p_stage.write_text(json.dumps(forged_stage), encoding="utf-8")
+    with pytest.raises(mr.MetalReceiptError) as exc_parse_stage:
+        mr.verify_receipt_file(p_stage, expected_sha=HEAD_SHA)
+    assert exc_parse_stage.value.reason == "stage_duration_exceeds_wall"
+
+
+def test_failed_stages_mismatch_duplicates_and_unjustified_failed_verdict(tmp_path: Path) -> None:
+    def _seal(data: dict[str, object]) -> Path:
+        body = {k: v for k, v in data.items() if k != "receipt_digest"}
+        data["receipt_digest"] = mr.compute_receipt_digest(body)
+        path = tmp_path / f"case_{len(list(tmp_path.iterdir()))}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    # 1. failed_stages missing a failing stage.
+    failed = _make_receipt(stages=_sample_stages(fail_stage="test")).to_dict()
+    missing_failed = dict(failed)
+    missing_failed["failed_stages"] = []
+    with pytest.raises(mr.MetalReceiptError) as exc1:
+        mr.parse_and_validate_receipt(_seal(missing_failed).read_bytes())
+    assert exc1.value.reason == "inconsistent_failed_stages"
+
+    # 2. failed_stages listing a passing stage.
+    extra_failed = dict(failed)
+    extra_failed["failed_stages"] = ["lint", "test"]
+    with pytest.raises(mr.MetalReceiptError) as exc2:
+        mr.parse_and_validate_receipt(_seal(extra_failed).read_bytes())
+    assert exc2.value.reason == "inconsistent_failed_stages"
+
+    # 3. Duplicate entries in failed_stages.
+    dup_failed = dict(failed)
+    dup_failed["failed_stages"] = ["test", "test"]
+    with pytest.raises(mr.MetalReceiptError) as exc3:
+        mr.parse_and_validate_receipt(_seal(dup_failed).read_bytes())
+    assert exc3.value.reason == "inconsistent_failed_stages"
+
+    # 4. Unsorted failed_stages.
+    both_stages = _sample_stages(fail_stage="test")
+    both_stages["lint"]["exit_code"] = 1
+    both = _make_receipt(stages=both_stages).to_dict()
+    unsorted_failed = dict(both)
+    unsorted_failed["failed_stages"] = ["test", "lint"]
+    with pytest.raises(mr.MetalReceiptError) as exc4:
+        mr.parse_and_validate_receipt(_seal(unsorted_failed).read_bytes())
+    assert exc4.value.reason == "inconsistent_failed_stages"
+
+    # 5. verdict="FAILED" with no failed stage and tree_dirty=False rejected.
+    passed = _make_receipt().to_dict()
+    unjustified_failed = dict(passed)
+    unjustified_failed["verdict"] = "FAILED"
+    with pytest.raises(mr.MetalReceiptError) as exc5:
+        mr.parse_and_validate_receipt(_seal(unjustified_failed).read_bytes())
+    assert exc5.value.reason == "inconsistent_verdict"
+
+
+def test_digest_domain_separation_and_integrity_disclaimer() -> None:
+    payload = {"a": 1, "b": "x"}
+    d1 = mr.canonical_domain_sha256("domain-alpha/v1", payload)
+    d2 = mr.canonical_domain_sha256("domain-beta/v1", payload)
+    assert d1 != d2
+
+    receipt = _make_receipt()
+    raw_sha = hashlib.sha256(mr.canonical_json_bytes(receipt.body_dict())).hexdigest()
+    assert receipt.receipt_digest != raw_sha
+    assert receipt.receipt_digest == mr.canonical_domain_sha256(
+        mr.RECEIPT_DIGEST_DOMAIN, receipt.body_dict()
+    )
+
+    # Length-prefixed stdout/stderr framing prevents boundary ambiguity.
+    assert mr.digest_stage_output("ab", "c") != mr.digest_stage_output("a", "bc")
+
+    # Module docstring and CLI help must clearly state unkeyed integrity digest semantics.
+    assert "unkeyed" in (mr.__doc__ or "").lower()
+    help_text = mr.build_parser().format_help().lower()
+    assert "unkeyed" in help_text
+    assert "not a cryptographic signature" in help_text
+
+
+def test_parent_symlink_rejected_for_verify_write_and_plan_shards(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir)
+
+    real_receipt = real_dir / "receipt.json"
+    mr.write_receipt_atomic(real_receipt, _make_receipt())
+
+    with pytest.raises(mr.MetalReceiptError) as exc_v:
+        mr.verify_receipt_file(sym_parent / "receipt.json", expected_sha=HEAD_SHA)
+    assert exc_v.value.reason == "symlink_rejected"
+
+    with pytest.raises(mr.MetalReceiptError) as exc_w:
+        mr.write_receipt_atomic(sym_parent / "new_receipt.json", _make_receipt())
+    assert exc_w.value.reason == "symlink_rejected"
+
+    (real_dir / "test_sample.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    with pytest.raises(mr.MetalReceiptError) as exc_p:
+        mr.plan_shards_for_dir(sym_parent, shards=1)
+    assert exc_p.value.reason == "symlink_rejected"
+
+
+@pytest.mark.parametrize("fail_point", ["write", "fsync", "replace"])
+def test_atomic_write_cleans_up_temp_file_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_point: str
+) -> None:
+    target = tmp_path / "receipt.json"
+    data = b'{"ok":true}\n'
+
+    if fail_point == "write":
+        real_fdopen = os.fdopen
+
+        class _FailingHandle:
+            def __init__(self, wrapped: Any) -> None:
+                self._wrapped = wrapped
+
+            def __enter__(self) -> _FailingHandle:
+                self._wrapped.__enter__()
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self._wrapped.__exit__(*args)
+
+            def write(self, _buf: bytes) -> int:
+                raise OSError(28, "No space left on device")
+
+            def flush(self) -> None:
+                self._wrapped.flush()
+
+            def fileno(self) -> int:
+                return int(self._wrapped.fileno())
+
+        def failing_fdopen(fd: int, mode: str = "r") -> _FailingHandle:
+            return _FailingHandle(real_fdopen(fd, mode))
+
+        monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    elif fail_point == "fsync":
+
+        def failing_fsync(_fd: int) -> None:
+            raise OSError(5, "I/O error")
+
+        monkeypatch.setattr(os, "fsync", failing_fsync)
+    elif fail_point == "replace":
+
+        def failing_replace(_src: object, _dst: object) -> None:
+            raise OSError(13, "Permission denied")
+
+        monkeypatch.setattr(os, "replace", failing_replace)
+
+    with pytest.raises(mr.MetalReceiptError) as exc:
+        mr.write_file_atomic(target, data)
+    assert exc.value.reason == "io_error"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("digits", [400, 5000])
+def test_oversized_json_integers_rejected_as_structured_json(tmp_path: Path, digits: int) -> None:
+    huge_int = "9" * digits
+
+    # 1. Receipt JSON with 400-digit / 5000-digit duration_s via CLI -> exit 1 JSON, no traceback.
+    raw_receipt = json.dumps(_make_receipt().to_dict()).replace("330.0", huge_int, 1)
+    r_path = tmp_path / f"huge_{digits}.json"
+    r_path.write_text(raw_receipt, encoding="utf-8")
+    code, out = _run_cli("verify", "--receipt", str(r_path), "--expected-sha", HEAD_SHA)
+    assert code == 1
+    assert out["ok"] is False
+    assert out["reason"] == "number_out_of_range"
+
+    # 2. Durations JSON with 400-digit / 5000-digit int via plan-shards CLI.
+    tests_dir = tmp_path / f"tests_{digits}"
+    tests_dir.mkdir()
+    (tests_dir / "test_a.py").write_text("", encoding="utf-8")
+    d_path = tmp_path / f"dur_{digits}.json"
+    d_path.write_text(f'{{"tests_{digits}/test_a.py": {huge_int}}}', encoding="utf-8")
+    p_code, p_out = _run_cli(
+        "plan-shards", "--tests-dir", str(tests_dir), "--shards", "1", "--durations", str(d_path)
+    )
+    assert p_code == 1
+    assert p_out["ok"] is False
+    assert p_out["reason"] == "number_out_of_range"
+
+    # 3. Direct Python API calls with 10**digits must not raise raw OverflowError/ValueError.
+    with pytest.raises(mr.MetalReceiptError) as exc_f:
+        mr._require_finite_nonneg_float(10**digits, "duration_s")
+    assert exc_f.value.reason == "out_of_bounds"
+    with pytest.raises(mr.MetalReceiptError) as exc_i:
+        mr._require_strict_int(10**digits, "shards", min_val=1, max_val=64)
+    assert exc_i.value.reason == "out_of_bounds"
+
+
+def test_os_errors_return_structured_json_rejections(tmp_path: Path) -> None:
+    stages_json = json.dumps(_sample_stages())
+
+    # 1. Overlong filename (>255 bytes on Linux) on both verify and write.
+    overlong = tmp_path / ("x" * 300 + ".json")
+    v_code, v_out = _run_cli("verify", "--receipt", str(overlong), "--expected-sha", HEAD_SHA)
+    assert v_code == 1
+    assert v_out["reason"] == "io_error"
+
+    w_code, w_out = _run_cli(
+        "write",
+        "--output",
+        str(overlong),
+        "--head-sha",
+        HEAD_SHA,
+        "--base-sha",
+        BASE_SHA,
+        "--mode",
+        "full",
+        "--shards",
+        "14",
+        "--stages-json",
+        stages_json,
+    )
+    assert w_code == 1
+    assert w_out["reason"] == "io_error"
+
+    # 2. File used as parent directory.
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file", encoding="utf-8")
+    f_code, f_out = _run_cli(
+        "write",
+        "--output",
+        str(blocker / "receipt.json"),
+        "--head-sha",
+        HEAD_SHA,
+        "--base-sha",
+        BASE_SHA,
+        "--mode",
+        "full",
+        "--shards",
+        "14",
+        "--stages-json",
+        stages_json,
+    )
+    assert f_code == 1
+    assert f_out["reason"] == "io_error"
+
+    # 3. Unwritable output directory (skip only if running as root).
+    if os.geteuid() != 0:
+        ro_dir = tmp_path / "readonly_dir"
+        ro_dir.mkdir()
+        ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            ro_code, ro_out = _run_cli(
+                "write",
+                "--output",
+                str(ro_dir / "receipt.json"),
+                "--head-sha",
+                HEAD_SHA,
+                "--base-sha",
+                BASE_SHA,
+                "--mode",
+                "full",
+                "--shards",
+                "14",
+                "--stages-json",
+                stages_json,
+            )
+            assert ro_code == 1
+            assert ro_out["reason"] == "io_error"
+        finally:
+            ro_dir.chmod(0o755)
+
+
+def test_plan_shards_unreadable_subdir_non_empty_shards_discovery_and_unknown_keys(
+    tmp_path: Path,
+) -> None:
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_a.py").write_text("", encoding="utf-8")
+    # Subdir named ".build" must NOT be silently skipped (matches gate.py rglob).
+    hidden_sub = tests_dir / ".build"
+    hidden_sub.mkdir()
+    (hidden_sub / "test_in_build.py").write_text("", encoding="utf-8")
+
+    # Reject shards > len(files) so no empty shard can be emitted.
+    code_many, out_many = _run_cli("plan-shards", "--tests-dir", str(tests_dir), "--shards", "3")
+    assert code_many == 1
+    assert out_many["reason"] == "too_many_shards"
+
+    # Discovery includes .build/test_in_build.py and reports unknown_duration_keys.
+    dur_file = tmp_path / "durs.json"
+    dur_file.write_text(
+        json.dumps(
+            {
+                "tests/test_a.py": 5.0,
+                "tests/test_stale_removed.py": 99.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = mr.plan_shards_for_dir(tests_dir, shards=2, durations_path=dur_file)
+    discovered = sorted(f for s in plan.shards for f in s.files)
+    assert discovered == ["tests/.build/test_in_build.py", "tests/test_a.py"]
+    assert plan.unknown_duration_keys == ("tests/test_stale_removed.py",)
+    assert plan.to_dict()["unknown_duration_keys"] == ["tests/test_stale_removed.py"]
+
+    # Unreadable (chmod 000) subdirectory must fail closed instead of dropping tests.
+    if os.geteuid() != 0:
+        locked = tests_dir / "locked_sub"
+        locked.mkdir()
+        (locked / "test_hidden.py").write_text("", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            u_code, u_out = _run_cli("plan-shards", "--tests-dir", str(tests_dir), "--shards", "1")
+            assert u_code == 1
+            assert u_out["reason"] == "unreadable_tests_dir"
+        finally:
+            locked.chmod(0o755)
+
+
+def test_check_merge_train_isolates_object_dir_before_resolving_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    _git(repo, "checkout", "-b", "br-a", "main")
+    (repo / "alpha.py").write_text("alpha = 7\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "br-a")
+    _git(repo, "checkout", "main")
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    real_run_git = mr._run_git
+
+    def spy_run_git(
+        args: Any,
+        *,
+        repo_dir: Path,
+        env: Mapping[str, str],
+        timeout_s: float,
+        extra_git_args: Any = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((list(args), dict(env)))
+        return real_run_git(
+            args,
+            repo_dir=repo_dir,
+            env=env,
+            timeout_s=timeout_s,
+            extra_git_args=extra_git_args,
+        )
+
+    monkeypatch.setattr(mr, "_run_git", spy_run_git)
+    report = mr.check_merge_train(base_ref="main", branches=["br-a"], repo_dir=repo)
+    assert report.all_clean is True
+
+    # Every commit/tree rev-parse call must ALREADY have isolated GIT_OBJECT_DIRECTORY
+    # and disabled lazy-fetch / global+system git config.
+    verify_calls = [(a, e) for a, e in calls if a[:2] == ["rev-parse", "--verify"]]
+    assert len(verify_calls) >= 3
+    real_objects = str((repo / ".git" / "objects").resolve())
+    for _args, env in verify_calls:
+        assert "GIT_OBJECT_DIRECTORY" in env
+        assert env["GIT_OBJECT_DIRECTORY"] != real_objects
+        assert real_objects in env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+        assert env.get("GIT_NO_LAZY_FETCH") == "1"
+        assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
+        assert env.get("GIT_CONFIG_GLOBAL") == os.devnull
+
+
+def test_check_merge_train_neutralizes_custom_merge_drivers(tmp_path: Path) -> None:
+    repo = _init_sample_repo(tmp_path)
+    marker = tmp_path / "driver_pwned_marker"
+
+    _git(repo, "config", "merge.evil.name", "evil custom merge driver")
+    _git(repo, "config", "merge.evil.driver", f"touch {marker}")
+    _git(repo, "config", "merge.eq=drv.driver", f"touch {marker}")
+    _git(repo, "config", "merge.default", "evil")
+    (repo / ".gitattributes").write_text("shared.py merge=evil\n", encoding="utf-8")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-m", "add gitattributes with custom merge driver")
+
+    _git(repo, "checkout", "-b", "drv-1", "main")
+    (repo / "shared.py").write_text("drv1\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "drv1")
+
+    _git(repo, "checkout", "-b", "drv-2", "main")
+    (repo / "shared.py").write_text("drv2\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "drv2")
+
+    _git(repo, "checkout", "main")
+    # Also test .git/info/attributes vector alongside tracked .gitattributes.
+    (repo / ".git" / "info" / "attributes").write_text("shared.py merge=evil\n", encoding="utf-8")
+
+    report = mr.check_merge_train(base_ref="main", branches=["drv-1", "drv-2"], repo_dir=repo)
+    assert not marker.exists(), "custom merge driver must NEVER execute"
+    assert report.all_clean is False
+    assert report.serial_staging == ("drv-2",)
+    assert "shared.py" in report.colliding_files
+
+
+def test_check_merge_train_rejects_colon_in_repo_path(tmp_path: Path) -> None:
+    colon_parent = tmp_path / "dir:with:colon"
+    colon_parent.mkdir()
+    repo = _init_sample_repo(colon_parent)
+
+    code, out = _run_cli(
+        "check-merge-train",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "main",
+    )
+    assert code == 1
+    assert out["ok"] is False
+    assert out["reason"] == "invalid_repo_path"
+
+
+def test_check_merge_train_stacked_branches_all_clean_semantics(tmp_path: Path) -> None:
+    repo = _init_sample_repo(tmp_path)
+
+    _git(repo, "checkout", "-b", "pr-a", "main")
+    (repo / "shared.py").write_text("from-a\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "pr-a")
+
+    _git(repo, "checkout", "-b", "pr-b", "main")
+    (repo / "shared.py").write_text("from-b\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "pr-b")
+
+    # Stacked resolution branch pr-c merges pr-a and pr-b and resolves shared.py cleanly.
+    _git(repo, "checkout", "-b", "pr-c", "pr-b")
+    merge_proc = subprocess.run(
+        ["git", "merge", "--no-commit", "pr-a"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert merge_proc.returncode == 1  # expected conflict before resolution
+    (repo / "shared.py").write_text("resolved-a-and-b\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "add", "shared.py")
+    _git(repo, "commit", "-m", "pr-c resolves pr-a + pr-b")
+
+    _git(repo, "checkout", "main")
+    # In order [pr-b, pr-c, pr-a], the ordered merge train succeeds completely cleanly,
+    # even though (pr-b, pr-a) has a pairwise conflict in isolation.
+    report = mr.check_merge_train(
+        base_ref="main",
+        branches=["pr-b", "pr-c", "pr-a"],
+        repo_dir=repo,
+    )
+    assert report.all_clean is True
+    assert report.clean_batch == ("pr-b", "pr-c", "pr-a")
+    assert report.serial_staging == ()
+    assert report.train_conflicts == ()
+    assert report.colliding_files == ()
+    assert len(report.pairwise_conflicts) == 1
+    assert report.pairwise_conflicts[0].branch_a == "pr-b"
+    assert report.pairwise_conflicts[0].branch_b == "pr-a"
+    assert report.pairwise_conflicts[0].conflicting_files == ("shared.py",)
+
+
+def test_check_merge_train_merge_tree_error_exit_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct merge-tree error exit code and empty stdout handling.
+    for rc in (2, 128):
+        with pytest.raises(mr.MergeTrainError) as exc_rc:
+            mr._parse_merge_tree_output(rc, b"", b"fatal: bad object")
+        assert exc_rc.value.reason == "git_merge_tree_error"
+
+    with pytest.raises(mr.MergeTrainError) as exc_empty:
+        mr._parse_merge_tree_output(0, b"", b"")
+    assert exc_empty.value.reason == "git_merge_tree_error"
+
+    # 2. Subprocess timeout converted to structured MergeTrainError("git_timeout", ...).
+    repo = _init_sample_repo(tmp_path)
+
+    def fake_timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(cmd=["git", "rev-parse"], timeout=1.0)
+
+    monkeypatch.setattr(subprocess, "run", fake_timeout)
+    with pytest.raises(mr.MergeTrainError) as exc_to:
+        mr.check_merge_train(base_ref="main", branches=["main"], repo_dir=repo, timeout_s=1.0)
+    assert exc_to.value.reason == "git_timeout"
