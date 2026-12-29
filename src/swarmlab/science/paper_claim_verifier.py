@@ -7,7 +7,11 @@ code 0 and ``"verdict": "VERIFIED"`` mean verified. It needs Python 3.12+ and no
 ``local_isolated`` runs each arm in its own process and scratch directory and applies the same
 decision rule. Each output must name the case, arm and seed that were asked for, but the
 operation counts are the worker's own. ``firecracker_spec`` also compiles a ``swarmlab.firecracker-manifest/v1`` manifest
-from caller-supplied image digests. No VM is started, so its verdict is always ``INCONCLUSIVE``.
+from caller-supplied image digests. No VM is started, so its verdict is always ``INCONCLUSIVE``,
+and its pack command exits non-zero with that verdict.
+
+Claims may be stricter than the registered threshold, or swap the arms, but never weaker. The
+adversarial controls therefore pass the same validation as every other claim.
 """
 
 import json
@@ -75,6 +79,7 @@ class RegisteredPaper(Frozen):
     title: str
     metric: Metric
     minimum_saving: int
+    direction: Literal["lower", "higher"] = "lower"
     threshold_basis: ThresholdBasis
     fixture_scope: str
 
@@ -189,6 +194,12 @@ class PaperSpec(Frozen):
             raise ValueError("title or DOI does not match the registered paper")
         if any(c.check.metric != entry.metric for c in self.claims):
             raise ValueError("metric is not registered for this paper")
+        if any(c.check.direction != entry.direction for c in self.claims):
+            raise ValueError("direction is not registered for this paper")
+        # A tolerance lowers the bar too, so compare what the decision rule really requires.
+        required = min(c.check.minimum_saving - c.check.tolerance for c in self.claims)
+        if required < entry.minimum_saving:
+            raise ValueError("threshold is weaker than the registered one")
         if self.repo_pin != REPO_PIN:
             raise ValueError("unknown repository pin")
         if len({c.claim_id for c in self.claims}) != len(self.claims):
@@ -276,6 +287,7 @@ def compile_claim_to_pack_spec(paper: PaperSpec, claim: PaperClaim) -> Execution
         "benchmark_id": paper.benchmark_id,
         "doi": paper.doi,
         "claim_id": claim.claim_id,
+        "backend": claim.backend,
         "case": claim.check.metric,
         "baseline": claim.baseline,
         "proposed": claim.proposed,
@@ -388,7 +400,9 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
             fixture_scope=entry.fixture_scope,
             # Workers run under sys.executable, so this is their interpreter too.
             python_version=f"{platform.python_implementation()} {platform.python_version()}",
-            run_timeout_seconds=max(spec.timeout_seconds for spec in plan.runs),
+            run_timeout_seconds=max(
+                (spec.timeout_seconds for spec in plan.runs), default=RUN_TIMEOUT_SECONDS
+            ),
             input_sha256=digest("input", claim_input.model_dump(mode="json")),
             pack_sha256=plan.pack.spec_sha256(),
             runs_sha256=digest("runs", [spec.model_dump(mode="json") for spec in plan.runs]),
@@ -409,7 +423,7 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
     if any(spec.command[0] != INTERPRETER for spec in plan.runs):
         return receipt("EXECUTION_ERROR", "unexpected interpreter")
     if claim.backend == "firecracker_spec":
-        return receipt("INCONCLUSIVE", "guest not executed")
+        return receipt("INCONCLUSIVE", workers.GUEST_ERROR)
     try:
         with TemporaryDirectory() as base:
             for index, spec in enumerate(plan.runs):

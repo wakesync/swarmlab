@@ -4,7 +4,8 @@ This file imports nothing from swarmlab, so its source can be embedded in one ar
 
 - ``run CASE ARM SEED`` prints the canonical artifact of one arm.
 - ``verify CLAIM_JSON`` runs both arms for every seed, checks equal results and the claimed
-  saving, prints one JSON verdict, and exits 0 only when the verdict is ``VERIFIED``.
+  saving, prints one JSON verdict, and exits 0 only when the verdict is ``VERIFIED``. A claim
+  for the guest backend runs nothing and is ``INCONCLUSIVE``, because no VM is started here.
 
 Costs count scalar products, peak table cells or character comparisons, never wall time.
 """
@@ -26,6 +27,7 @@ type Decision = Literal["VERIFIED", "CONTRADICTED", "INCONCLUSIVE"]
 MATRIX_SIZES = (2, 4, 8)
 MATRIX_PAIRS = 2
 INVARIANT_ERROR = "result invariant failed"
+GUEST_ERROR = "guest not executed"
 ARMS = {"reference": False, "optimized": True}
 
 
@@ -135,8 +137,12 @@ def hirschberg(x: str, y: str, meter: CellMeter) -> str:
     half = len(x) // 2
     head = lcs_row(x[:half], y, meter)
     tail = lcs_row(x[half:][::-1], y[::-1], meter)
-    split = max(range(len(y) + 1), key=lambda k: head[k] + tail[len(y) - k])
+    # The first best split: the longest total, then the smallest index.
+    pairs = enumerate(zip(head, reversed(tail), strict=True))
+    split = -max((a + b, -k) for k, (a, b) in pairs)[1]
     meter.free(head, tail)
+    # Drop the rows for real: this frame outlives both recursive calls.
+    del head, tail, pairs
     return hirschberg(x[:half], y[:split], meter) + hirschberg(x[half:], y[split:], meter)
 
 
@@ -262,24 +268,45 @@ def judge(
     return savings, "CONTRADICTED" if max(savings) < threshold else "INCONCLUSIVE", None
 
 
-def verify(claim: dict[str, Any]) -> dict[str, Any]:
-    """Run every pair of a claim in this process and return the full verdict payload."""
+def _check_claim(claim: dict[str, Any]) -> None:
+    """Repeat the claim model's rules, because this file also accepts hand-written JSON."""
     if claim["invariant"] != "equal_results":
         raise ValueError("unknown invariant")
-    runs = [
-        measure(claim["case"], arm, seed)
-        for seed in range(claim["reps"])
-        for arm in (claim["baseline"], claim["proposed"])
-    ]
-    savings, verdict, error = judge(
-        runs, claim["direction"], claim["minimum_saving"], claim["tolerance"]
-    )
+    if claim["backend"] not in ("local_isolated", "firecracker_spec"):
+        raise ValueError("unknown backend")
+    reps, minimum_saving, tolerance = (claim[k] for k in ("reps", "minimum_saving", "tolerance"))
+    if any(type(value) is not int for value in (reps, minimum_saving, tolerance)):
+        raise ValueError("claim numbers must be integers")
+    if reps < 2:
+        raise ValueError("too few repetitions")
+    if claim["baseline"] == claim["proposed"]:
+        raise ValueError("identical arms")
+    if minimum_saving <= 0 or not 0 <= tolerance < minimum_saving:
+        raise ValueError("trivial threshold")
+
+
+def verify(claim: dict[str, Any]) -> dict[str, Any]:
+    """Run every pair of a claim in this process and return the full verdict payload."""
+    _check_claim(claim)
+    runs: list[tuple[int, list[int]]] = []
+    savings: list[int] = []
+    verdict: Decision = "INCONCLUSIVE"
+    error: str | None = GUEST_ERROR
+    if claim["backend"] == "local_isolated":
+        runs = [
+            measure(claim["case"], arm, seed)
+            for seed in range(claim["reps"])
+            for arm in (claim["baseline"], claim["proposed"])
+        ]
+        savings, verdict, error = judge(
+            runs, claim["direction"], claim["minimum_saving"], claim["tolerance"]
+        )
     return {
         **claim,
         "costs": [cost for cost, _ in runs],
         "result_sha256": [sha256(json.dumps(result).encode()).hexdigest() for _, result in runs],
         "savings": savings,
-        # Null after a broken invariant, so no consumer can read a metric from it.
+        # Null after a broken invariant or an unexecuted guest, so no consumer reads a metric.
         "worst_saving": None if error else min(savings),
         "verdict": verdict,
         "error": error,

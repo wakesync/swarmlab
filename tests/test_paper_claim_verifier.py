@@ -1,5 +1,6 @@
 """Real paired executions and negative controls."""
 
+import gc
 import json
 import subprocess
 import sys
@@ -97,12 +98,6 @@ def test_pack_alone_decides_the_claim(paper: PaperSpec, tmp_path: Path) -> None:
         ({"minimum_saving": 34751, "tolerance": 83}, {"reps": 6}, "INCONCLUSIVE"),
         ({"minimum_saving": 10**9}, {}, "CONTRADICTED"),
         ({}, {"baseline": "optimized", "proposed": "reference"}, "CONTRADICTED"),
-        ({"direction": "higher"}, {}, "CONTRADICTED"),
-        (
-            {"direction": "higher"},
-            {"baseline": "optimized", "proposed": "reference"},
-            "VERIFIED",
-        ),
     ],
 )
 def test_every_claim_field_reaches_both_verifiers(
@@ -115,6 +110,29 @@ def test_every_claim_field_reaches_both_verifiers(
     assert receipt.verdict == payload["verdict"] == verdict
     assert receipt.savings == tuple(payload["savings"])
     assert run.returncode == (verdict != "VERIFIED")
+
+
+@pytest.mark.parametrize("paper", PAPERS)
+@pytest.mark.parametrize("weaken", ["minimum", "tolerance", "direction"])
+def test_weakened_registered_claim_is_rejected(paper: PaperSpec, weaken: str) -> None:
+    registered = paper.registration().minimum_saving
+    checks: dict[str, dict[str, object]] = {
+        "minimum": {"minimum_saving": 1},
+        "tolerance": {"minimum_saving": registered, "tolerance": 1},
+        "direction": {"direction": "higher"},
+    }
+    weak = with_claim(paper, checks[weaken])
+    match = "direction is not registered" if weaken == "direction" else "weaker than the registered"
+    with pytest.raises(ValidationError, match=match):
+        verify_paper(weak)
+    with pytest.raises(ValidationError, match=match):
+        compile_claim_to_pack_spec(weak, weak.claims[0])
+
+
+def test_judge_applies_the_direction() -> None:
+    runs = [(10, [1]), (4, [1])]
+    assert worker.judge(runs, "lower", 6, 0) == ([6], "VERIFIED", None)
+    assert worker.judge(runs, "higher", 6, 0) == ([-6], "CONTRADICTED", None)
 
 
 def test_wrong_algorithm_breaks_the_result_invariant(
@@ -231,12 +249,13 @@ def test_silent_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     assert verify_paper(PAPERS[0])[0].verdict == "EXECUTION_ERROR"
 
 
-def test_missing_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("kept", [0, 4])
+def test_missing_pair(monkeypatch: pytest.MonkeyPatch, kept: int) -> None:
     paper = PAPERS[0]
     plan = compile_claim_to_pack_spec(paper, paper.claims[0])
 
     def truncated(*args: object) -> verifier.ExecutionPlan:
-        return plan.model_copy(update={"runs": plan.runs[:-2]})
+        return plan.model_copy(update={"runs": plan.runs[:kept]})
 
     monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", truncated)
     assert verify_paper(paper)[0].error == "incomplete experiment plan"
@@ -355,6 +374,45 @@ def test_worker_cli_rejects_bad_arguments(argv: tuple[str, ...]) -> None:
     assert run.returncode != 0 and run.stdout == b"" and run.stderr
 
 
+def test_worker_verify_rejects_hand_written_claims() -> None:
+    claim: dict[str, object] = {
+        "backend": "local_isolated",
+        "case": "products",
+        "baseline": "reference",
+        "proposed": "optimized",
+        "reps": 2,
+        "minimum_saving": 370,
+        "tolerance": 0,
+        "direction": "lower",
+        "invariant": "equal_results",
+    }
+
+    def run(payload: dict[str, object]) -> subprocess.CompletedProcess[bytes]:
+        argv = (sys.executable, "-I", worker.__file__, "verify", json.dumps(payload))
+        return subprocess.run(argv, capture_output=True)
+
+    assert run(claim).returncode == 0
+    faults: tuple[dict[str, object], ...] = (
+        {"reps": 1},
+        {"reps": 0},
+        {"reps": True},
+        {"proposed": "reference"},
+        {"minimum_saving": 0},
+        {"minimum_saving": -1},
+        {"minimum_saving": 0.5},
+        {"tolerance": -1},
+        {"tolerance": 370},
+        {"tolerance": float("nan")},
+        {"backend": "other"},
+        {"invariant": "none"},
+        {"direction": "any"},
+    )
+    missing = {key: value for key, value in claim.items() if key != "backend"}
+    for payload in (*({**claim, **fault} for fault in faults), missing):
+        bad = run(payload)
+        assert bad.returncode != 0 and bad.stdout == b"" and bad.stderr, payload
+
+
 def guest_paper(directory: Path) -> PaperSpec:
     """Write synthetic image files, not a bootable guest, and describe them."""
 
@@ -413,6 +471,16 @@ def test_guest_plan_is_never_verified_without_a_vm(tmp_path: Path) -> None:
     (receipt,) = verify_paper(paper)
     assert (receipt.verdict, receipt.error) == ("INCONCLUSIVE", "guest not executed")
     assert receipt.runs == () and receipt.guest_manifest_sha256 is not None
+    # The standalone pack must fail closed too, although its command could run without a VM.
+    pack = compile_claim_to_pack_spec(paper, paper.claims[0]).pack
+    run = run_pack(paper, tmp_path)
+    payload = json.loads(run.stdout)
+    assert (run.returncode, run.stderr) == (1, b"")
+    assert (payload["verdict"], payload["error"]) == ("INCONCLUSIVE", "guest not executed")
+    assert payload["backend"] == "firecracker_spec"
+    assert payload["costs"] == payload["savings"] == [] and payload["worst_saving"] is None
+    with pytest.raises(PackSpecError):
+        pack.verify.validate_output_payload(payload)
     with pytest.raises(ValidationError, match="guest image digests"):
         verify_paper(paper.model_copy(update={"guest": None}))
 
@@ -448,6 +516,44 @@ def test_hirschberg_rebuilds_a_longest_subsequence_in_linear_space(n: int) -> No
         assert worker.is_subsequence(part, x) and worker.is_subsequence(part, y)
     assert full.peak == (n + 1) ** 2 and linear.peak <= 3 * (n + 1)
     assert full.live == linear.live == 0
+
+
+def live_cells() -> int:
+    """Sum the integer lists that the collector can see, whoever still refers to them."""
+    return sum(
+        len(item)
+        for item in gc.get_objects()
+        if type(item) is list and all(type(cell) is int for cell in item)
+    )
+
+
+def test_reported_cells_match_the_rows_really_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    fill = worker._fill  # pyright: ignore[reportPrivateUsage]
+    peak = 0
+
+    def observed(prev: list[int], row: list[int], a: str, y: str) -> None:
+        nonlocal peak
+        peak = max(peak, live_cells())
+        fill(prev, row, a, y)
+
+    monkeypatch.setattr(worker, "_fill", observed)
+
+    def measured(arm: str, seed: int) -> int:
+        nonlocal peak
+        peak = 0
+        cost, _ = worker.measure("cells", arm, seed)
+        assert peak == cost
+        return peak
+
+    # Frozen objects are invisible to get_objects, so only lists made from here on count.
+    gc.collect()
+    gc.freeze()
+    try:
+        for seed in range(16):
+            saving = measured("reference", seed) - measured("optimized", seed)
+            assert saving >= 16000
+    finally:
+        gc.unfreeze()
 
 
 @pytest.mark.parametrize("solve", [worker.lcs_table, worker.hirschberg])
