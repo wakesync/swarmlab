@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import Final, Literal, cast
 
 _SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
@@ -154,6 +154,10 @@ _SAFE_GIT_GLOBAL_ARGS: Final[tuple[str, ...]] = (
 )
 
 # Sanitized child environment policy aligned with scripts/gate.py.
+# Behavioral PYTHON* variables (PYTHONPATH, PYTHONOPTIMIZE, PYTHONSTARTUP,
+# PYTHONHOME, PYTHONUSERBASE, PYTHONBREAKPOINT, PYTHONINSPECT, etc.) are
+# stripped by omitting the "PYTHON" prefix and allowlisting only safe
+# non-behavioral keys.
 _ALLOWED_ENV_KEYS: Final[tuple[str, ...]] = (
     "PATH",
     "HOME",
@@ -176,11 +180,16 @@ _ALLOWED_ENV_KEYS: Final[tuple[str, ...]] = (
     "SYSTEMROOT",
     "COMSPEC",
     "PATHEXT",
+    "PYTHONHASHSEED",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "PYTHONUNBUFFERED",
+    "PYTHONFAULTHANDLER",
+    "PYTHONDONTWRITEBYTECODE",
 )
 _ALLOWED_ENV_PREFIXES: Final[tuple[str, ...]] = (
     "LC_",
     "UV_",
-    "PYTHON",
     "RUFF_",
     "PYRIGHT_",
     "NODE_",
@@ -203,6 +212,19 @@ _EXCLUDED_ENV_KEYS: Final[frozenset[str]] = frozenset(
         "PYTEST_CURRENT_TEST",
         "PYTEST_XDIST_WORKER",
         "PYTEST_VERSION",
+        "PYTHONPATH",
+        "PYTHONOPTIMIZE",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONBREAKPOINT",
+        "PYTHONINSPECT",
+        "PYTHONWARNINGS",
+        "PYTHONNOUSERSITE",
+        "PYTHONCASEOK",
+        "PYTHONDEVMODE",
+        "PYTHONMALLOC",
+        "PYTHONEXECUTABLE",
     }
 )
 _SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
@@ -211,28 +233,93 @@ _SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-# Canonical static gate commands aligned with scripts/gate.py.
-DEFAULT_STATIC_GATE_COMMANDS: Final[dict[str, tuple[tuple[str, ...], ...]]] = {
-    "lint": (
-        ("uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"),
-        ("uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"),
-    ),
-    "types": (("uv", "run", "--locked", "pyright"),),
-    "quint": (
-        ("python3", "-B", "scripts/check_spec_drift.py"),
-        (
-            "uv",
-            "run",
-            "--locked",
-            "pytest",
-            "-s",
-            "tests/test_quint_specs.py::test_lifecycle_simulations",
+# Standard ignored env/build/cache directories skipped when scanning gitignored
+# files for Python/pytest-affecting artifacts.
+MAX_IGNORED_SCAN_ENTRIES: Final[int] = 200_000
+_IGNORED_STANDARD_DIRS: Final[frozenset[str]] = frozenset(
+    {
+        ".venv",
+        "venv",
+        ".git",
+        "target",
+        "node_modules",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "__pycache__",
+        ".tox",
+        ".nox",
+        "dist",
+        "build",
+    }
+)
+_IGNORED_PYTHON_AFFECTING_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "conftest.py",
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "sitecustomize.py",
+        "usercustomize.py",
+    }
+)
+_IGNORED_PYTHON_AFFECTING_SUFFIXES: Final[tuple[str, ...]] = (".py", ".pth")
+_IGNORED_GIT_PATHSPEC_EXCLUDES: Final[tuple[str, ...]] = (
+    ":(exclude).venv",
+    ":(exclude)venv",
+    ":(exclude).git",
+    ":(exclude)target",
+    ":(exclude)node_modules",
+    ":(exclude).pytest_cache",
+    ":(exclude).ruff_cache",
+    ":(exclude).mypy_cache",
+    ":(exclude)__pycache__",
+    ":(exclude).tox",
+    ":(exclude).nox",
+    ":(exclude)dist",
+    ":(exclude)build",
+    ":(exclude,glob)**/.venv/**",
+    ":(exclude,glob)**/venv/**",
+    ":(exclude,glob)**/.git/**",
+    ":(exclude,glob)**/target/**",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/.ruff_cache/**",
+    ":(exclude,glob)**/.mypy_cache/**",
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/.tox/**",
+    ":(exclude,glob)**/.nox/**",
+    ":(exclude,glob)**/dist/**",
+    ":(exclude,glob)**/build/**",
+    ":(exclude,glob)*.egg-info/**",
+    ":(exclude,glob)**/*.egg-info/**",
+)
+
+# Canonical static gate commands aligned with scripts/gate.py (immutable mapping).
+DEFAULT_STATIC_GATE_COMMANDS: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = MappingProxyType(
+    {
+        "lint": (
+            ("uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"),
+            ("uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"),
         ),
-    ),
-    "arch": (("uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"),),
-    "docs": (("uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"),),
-    "locks": (("uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"),),
-}
+        "types": (("uv", "run", "--locked", "pyright"),),
+        "quint": (
+            ("python3", "-B", "scripts/check_spec_drift.py"),
+            (
+                "uv",
+                "run",
+                "--locked",
+                "pytest",
+                "-s",
+                "tests/test_quint_specs.py::test_lifecycle_simulations",
+            ),
+        ),
+        "arch": (("uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"),),
+        "docs": (("uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"),),
+        "locks": (("uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"),),
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -292,9 +379,11 @@ class RunContext:
 
 
 # Lightweight isolated Linux subreaper shim executed in a child process ONLY
-# (never mutating the parent runner process). Sets PR_SET_CHILD_SUBREAPER (36),
-# launches the target command in its own process group, forwards its exit code,
-# and on timeout/SIGTERM/exit kills both the child process group and any
+# (never mutating the parent runner process). Sets PR_SET_CHILD_SUBREAPER (36)
+# and PR_SET_PDEATHSIG (1, SIGTERM) with a parent-PID race check, failing closed
+# BEFORE spawning the target child if either prctl fails. Launches the target
+# command in its own process group, forwards its exit code, and on
+# timeout/SIGTERM/parent-death/exit kills both the child process group and any
 # re-parented descendants (including setsid() escapees) discovered under
 # /proc/<pid>/task/*/children in bounded sweeps.
 _SUBREAPER_SHIM_CODE: Final[str] = r"""
@@ -306,26 +395,51 @@ import subprocess
 import sys
 import time
 
+PR_SET_PDEATHSIG = 1
 PR_SET_CHILD_SUBREAPER = 36
 MAX_TREE_NODES = 4096
 MAX_SWEEP_ITERS = 32
 GRACE_S = 0.05
 
 
-def _set_subreaper() -> None:
+def _write_stderr(msg: str) -> None:
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl.argtypes = [
-            ctypes.c_int,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-        ]
-        libc.prctl.restype = ctypes.c_int
-        libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-    except Exception:
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+    except OSError:
         pass
+
+
+def _configure_prctl(expected_ppid: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    libc.prctl.restype = ctypes.c_int
+
+    ctypes.set_errno(0)
+    rc = libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    if rc != 0:
+        err = ctypes.get_errno()
+        detail = os.strerror(err) if err else f"rc={rc}"
+        raise OSError(err, f"PR_SET_CHILD_SUBREAPER failed: {detail}")
+
+    ctypes.set_errno(0)
+    rc_pdeath = libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+    if rc_pdeath != 0:
+        err = ctypes.get_errno()
+        detail = os.strerror(err) if err else f"rc={rc_pdeath}"
+        raise OSError(err, f"PR_SET_PDEATHSIG failed: {detail}")
+
+    actual_ppid = os.getppid()
+    if actual_ppid != expected_ppid:
+        raise RuntimeError(
+            f"parent process exited before child spawn (expected ppid={expected_ppid}, actual={actual_ppid})"
+        )
 
 
 def _direct_children(pid: int) -> list[int]:
@@ -410,14 +524,16 @@ def _kill_all_descendants(self_pid: int, self_pgid: int) -> None:
 
 
 def _main() -> int:
-    if len(sys.argv) < 3 or sys.argv[1] != "--":
-        sys.stderr.write("internal subreaper shim usage error\n")
-        sys.stderr.flush()
+    if len(sys.argv) < 4 or sys.argv[2] != "--" or not sys.argv[1].isdigit():
+        _write_stderr("internal subreaper shim usage error\n")
         return 127
-    target_cmd = sys.argv[2:]
+    expected_ppid = int(sys.argv[1])
+    if expected_ppid <= 0:
+        _write_stderr("internal subreaper shim invalid parent pid\n")
+        return 127
+    target_cmd = sys.argv[3:]
     self_pid = os.getpid()
     self_pgid = os.getpgid(0)
-    _set_subreaper()
 
     stop_sig = [0]
 
@@ -429,10 +545,20 @@ def _main() -> int:
     signal.signal(signal.SIGINT, _on_stop)
 
     try:
+        _configure_prctl(expected_ppid)
+    except Exception as exc:
+        _write_stderr(
+            f"subreaper shim fail-closed: prctl containment setup failed before spawning child: {exc}\n"
+        )
+        return 126
+
+    if stop_sig[0] != 0:
+        return min(255, 128 + stop_sig[0])
+
+    try:
         child = subprocess.Popen(target_cmd, start_new_session=True)
     except OSError as exc:
-        sys.stderr.write(f"failed to spawn command {target_cmd[0]!r}: {exc.strerror or exc}\n")
-        sys.stderr.flush()
+        _write_stderr(f"failed to spawn command {target_cmd[0]!r}: {exc.strerror or exc}\n")
         return 127
 
     child_rc = None
@@ -847,6 +973,21 @@ def _run_git(
     return proc
 
 
+def _is_ignored_python_affecting_path(rel_path: str) -> bool:
+    """Return True if a gitignored repo-relative path can influence Python/pytest execution."""
+    normalized = rel_path.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = normalized.split("/")
+    for dir_part in parts[:-1]:
+        if dir_part in _IGNORED_STANDARD_DIRS or dir_part.endswith(".egg-info"):
+            return False
+    basename = parts[-1].lower()
+    if basename in _IGNORED_PYTHON_AFFECTING_NAMES:
+        return True
+    return basename.endswith(_IGNORED_PYTHON_AFFECTING_SUFFIXES)
+
+
 def inspect_git_state(
     repo_dir: Path,
     *,
@@ -951,7 +1092,46 @@ def inspect_git_state(
                 if len(dirty_items) < MAX_DIRTY_PREVIEW:
                     dirty_items.append(f"index-flag:{entry}")
 
-    tree_dirty = bool(status_proc.stdout) or has_hidden_index_flag
+    # Also detect gitignored Python/pytest-affecting files (e.g., conftest.py,
+    # sitecustomize.py, *.py, *.pth, pytest.ini, pyproject.toml, setup.cfg,
+    # tox.ini) outside standard env/build/cache directories.
+    ignored_proc = _run_git(
+        [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+            *_IGNORED_GIT_PATHSPEC_EXCLUDES,
+        ],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+    if ignored_proc.returncode != 0:
+        detail = ignored_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError("git_error", f"git ls-files --ignored failed: {detail}")
+
+    has_ignored_python_artifact = False
+    if ignored_proc.stdout:
+        scanned_ignored = 0
+        for raw_tok in ignored_proc.stdout.split(b"\x00"):
+            if not raw_tok:
+                continue
+            scanned_ignored += 1
+            if scanned_ignored > MAX_IGNORED_SCAN_ENTRIES:
+                raise SwarmCIRunnerError(
+                    "git_output_too_large",
+                    f"gitignored file scan exceeded maximum of {MAX_IGNORED_SCAN_ENTRIES} entries",
+                )
+            entry = raw_tok.decode("utf-8", errors="replace")
+            if _is_ignored_python_affecting_path(entry):
+                has_ignored_python_artifact = True
+                if len(dirty_items) < MAX_DIRTY_PREVIEW:
+                    dirty_items.append(f"ignored_python_artifact:{entry}")
+
+    tree_dirty = bool(status_proc.stdout) or has_hidden_index_flag or has_ignored_python_artifact
     return GitRepoState(
         head_sha=head_sha,
         base_sha=resolved_base,
@@ -1063,6 +1243,62 @@ def _unlink_stale_receipt_output(path: Path) -> None:
         ) from exc
 
 
+def _unlink_stale_run_receipt_outputs(
+    *,
+    plan_only: object,
+    receipt_out: Path | None,
+    shard_receipt_out: Path | None,
+    shard_receipts_dir: Path | None,
+    shards: object,
+    shard_index: object,
+) -> None:
+    """Unlink any pre-existing regular receipt outputs BEFORE early validation errors.
+
+    Preserves symlink and regular-file safety checks while guaranteeing that
+    early flag, static-stage, or tests-dir validation errors never leave a
+    prior passing receipt behind on disk.
+    """
+    if plan_only is True:
+        return
+    if receipt_out is not None:
+        _unlink_stale_receipt_output(receipt_out)
+    if shard_receipt_out is not None:
+        _unlink_stale_receipt_output(shard_receipt_out)
+    if shard_receipts_dir is not None:
+        metal_receipt.refuse_symlinks(shard_receipts_dir)
+        try:
+            dir_st = os.lstat(shard_receipts_dir)
+        except FileNotFoundError:
+            dir_st = None
+        except OSError as exc:
+            raise SwarmCIRunnerError(
+                "io_error",
+                f"unable to inspect shard_receipts_dir {shard_receipts_dir}: {exc.strerror or exc}",
+            ) from exc
+        if dir_st is not None:
+            if stat.S_ISLNK(dir_st.st_mode):
+                raise SwarmCIRunnerError(
+                    "symlink_rejected",
+                    f"refusing symlink shard_receipts_dir: {shard_receipts_dir}",
+                )
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise SwarmCIRunnerError(
+                    "invalid_output_path",
+                    f"shard_receipts_dir exists and is not a directory: {shard_receipts_dir}",
+                )
+            if type(shards) is int and MIN_SHARDS <= shards <= MAX_SHARDS:
+                if type(shard_index) is int and 1 <= shard_index <= shards:
+                    target_indices: tuple[int, ...] = (shard_index,)
+                elif shard_index is None:
+                    target_indices = tuple(range(1, shards + 1))
+                else:
+                    target_indices = ()
+                for idx in target_indices:
+                    _unlink_stale_receipt_output(
+                        shard_receipts_dir / _shard_receipt_filename(idx, shards)
+                    )
+
+
 def _safe_cleanup_dir(path: Path, *, max_entries: int | None = None) -> int:
     """Remove a runner-owned temp directory bottom-up without following symlinks."""
     effective_max = MAX_TMP_CLEANUP_ENTRIES if max_entries is None else max_entries
@@ -1112,6 +1348,30 @@ def _safe_cleanup_dir(path: Path, *, max_entries: int | None = None) -> int:
 # ---------------------------------------------------------------------------
 # Deterministic test discovery + explicit exclusions + LPT shard planning
 # ---------------------------------------------------------------------------
+
+
+def _require_canonical_tests_dir(repo_dir: Path, tests_dir: Path) -> Path:
+    """Require ``tests_dir`` to resolve strictly to ``<repo_dir>/tests``.
+
+    Verified full/shard receipts and multi-node aggregation must always cover
+    the repository's canonical ``tests/`` root rather than a narrower subtree.
+    """
+    _require_str(str(tests_dir), "tests_dir", min_len=1, max_len=metal_receipt.MAX_PATH_LEN)
+    metal_receipt.refuse_symlinks(repo_dir)
+    full_tests_dir = tests_dir if tests_dir.is_absolute() else repo_dir / tests_dir
+    metal_receipt.refuse_symlinks(full_tests_dir)
+    canonical_tests_dir = repo_dir / "tests"
+    metal_receipt.refuse_symlinks(canonical_tests_dir)
+    resolved_repo = repo_dir.resolve()
+    resolved_canonical = (resolved_repo / "tests").resolve()
+    resolved_tests = full_tests_dir.resolve()
+    if resolved_tests != resolved_canonical:
+        raise SwarmCIRunnerError(
+            "non_canonical_tests_dir_refused",
+            f"refusing non-canonical tests_dir {str(tests_dir)!r} (resolved {resolved_tests}); "
+            f"verified receipts and aggregation require canonical tests/ root {resolved_canonical}",
+        )
+    return full_tests_dir
 
 
 def discover_and_plan_shards(
@@ -1467,7 +1727,15 @@ def run_command_bounded(
     deadline = t0 + clean_timeout
 
     spawn_cmd = (
-        [sys.executable, "-B", "-c", _SUBREAPER_SHIM_CODE, "--", *clean_cmd]
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _SUBREAPER_SHIM_CODE,
+            str(os.getpid()),
+            "--",
+            *clean_cmd,
+        ]
         if sys.platform == "linux"
         else list(clean_cmd)
     )
@@ -1484,130 +1752,140 @@ def run_command_bounded(
             start_new_session=(os.name != "nt"),
         )
 
-    try:
-        proc = ctx.register_or_cancel(_start)
-    except OSError as exc:
-        elapsed = round(max(0.0, time.monotonic() - t0), 6)
-        finished_dt = started_dt + timedelta(seconds=elapsed)
-        err_text = f"failed to spawn command {clean_cmd[0]!r}: {exc.strerror or exc}"
-        err_bytes = err_text.encode("utf-8")[:clean_cap]
-        return BoundedCommandOutcome(
-            exit_code=127,
-            timed_out=False,
-            started_at=started_dt.isoformat(),
-            finished_at=finished_dt.isoformat(),
-            duration_s=elapsed,
-            stdout="",
-            stderr=err_bytes.decode("utf-8", errors="replace"),
-            stdout_bytes=0,
-            stderr_bytes=len(err_bytes),
-            stdout_truncated=False,
-            stderr_truncated=False,
-            output_digest=metal_receipt.digest_stage_output(b"", err_bytes),
-        )
-
-    stdout_buf = bytearray()
-    stderr_buf = bytearray()
-    stdout_total = 0
-    stderr_total = 0
-    stdout_truncated = False
-    stderr_truncated = False
-    timed_out = False
-    post_exit_deadline: float | None = None
-
-    assert proc.stdout is not None and proc.stderr is not None
     sel = selectors.DefaultSelector()
+    sel_closed = False
     try:
-        for stream_name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-            fd = pipe.fileno()
-            os.set_blocking(fd, False)
-            sel.register(pipe, selectors.EVENT_READ, data=stream_name)
+        try:
+            proc = ctx.register_or_cancel(_start)
+        except OSError as exc:
+            elapsed = round(max(0.0, time.monotonic() - t0), 6)
+            finished_dt = started_dt + timedelta(seconds=elapsed)
+            err_text = f"failed to spawn command {clean_cmd[0]!r}: {exc.strerror or exc}"
+            err_bytes = err_text.encode("utf-8")[:clean_cap]
+            return BoundedCommandOutcome(
+                exit_code=127,
+                timed_out=False,
+                started_at=started_dt.isoformat(),
+                finished_at=finished_dt.isoformat(),
+                duration_s=elapsed,
+                stdout="",
+                stderr=err_bytes.decode("utf-8", errors="replace"),
+                stdout_bytes=0,
+                stderr_bytes=len(err_bytes),
+                stdout_truncated=False,
+                stderr_truncated=False,
+                output_digest=metal_receipt.digest_stage_output(b"", err_bytes),
+            )
 
-        while True:
-            if ctx.cancel_requested:
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        stdout_total = 0
+        stderr_total = 0
+        stdout_truncated = False
+        stderr_truncated = False
+        timed_out = False
+        post_exit_deadline: float | None = None
+
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            for stream_name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                fd = pipe.fileno()
+                os.set_blocking(fd, False)
+                sel.register(pipe, selectors.EVENT_READ, data=stream_name)
+
+            while True:
+                if ctx.cancel_requested:
+                    _terminate_process_group(proc)
+                    raise RunnerCancelled("run cancelled during command execution")
+
+                now_mono = time.monotonic()
+                if now_mono >= deadline:
+                    timed_out = True
+                    _terminate_process_group(proc)
+                    # Final bounded non-blocking drain of whatever buffered before pipes closed.
+                    final_drain_deadline = time.monotonic() + POST_EXIT_DRAIN_S
+                    for key in list(sel.get_map().values()):
+                        stream_name = cast(str, key.data)
+                        if stream_name == "stdout":
+                            _, stdout_total, stdout_truncated = _drain_fd_nonblocking(
+                                key.fd,
+                                stdout_buf,
+                                max_output_bytes=clean_cap,
+                                total_bytes=stdout_total,
+                                truncated=stdout_truncated,
+                                deadline=final_drain_deadline,
+                            )
+                        else:
+                            _, stderr_total, stderr_truncated = _drain_fd_nonblocking(
+                                key.fd,
+                                stderr_buf,
+                                max_output_bytes=clean_cap,
+                                total_bytes=stderr_total,
+                                truncated=stderr_truncated,
+                                deadline=final_drain_deadline,
+                            )
+                    break
+
+                proc_rc = proc.poll()
+                if proc_rc is not None and not sel.get_map():
+                    break
+                if proc_rc is not None and post_exit_deadline is None:
+                    post_exit_deadline = min(deadline, now_mono + POST_EXIT_DRAIN_S)
+                if post_exit_deadline is not None and now_mono >= post_exit_deadline:
+                    # Leader exited, but a stray descendant is holding stdout/stderr open.
+                    _terminate_process_group(proc)
+                    break
+
+                active_deadline = deadline if post_exit_deadline is None else post_exit_deadline
+                wait_s = max(0.001, min(POLL_INTERVAL_S, active_deadline - now_mono))
+                if sel.get_map():
+                    ready = sel.select(timeout=wait_s)
+                    for key, _events in ready:
+                        stream_name = cast(str, key.data)
+                        if stream_name == "stdout":
+                            eof, stdout_total, stdout_truncated = _drain_fd_nonblocking(
+                                key.fd,
+                                stdout_buf,
+                                max_output_bytes=clean_cap,
+                                total_bytes=stdout_total,
+                                truncated=stdout_truncated,
+                                deadline=active_deadline,
+                            )
+                        else:
+                            eof, stderr_total, stderr_truncated = _drain_fd_nonblocking(
+                                key.fd,
+                                stderr_buf,
+                                max_output_bytes=clean_cap,
+                                total_bytes=stderr_total,
+                                truncated=stderr_truncated,
+                                deadline=active_deadline,
+                            )
+                        if eof:
+                            sel.unregister(key.fileobj)
+                else:
+                    time.sleep(wait_s)
+
+            # Ensure no orphaned child processes survive in the shard's process group.
+            if _is_process_group_alive(proc.pid):
                 _terminate_process_group(proc)
-                raise RunnerCancelled("run cancelled during command execution")
-
-            now_mono = time.monotonic()
-            if now_mono >= deadline:
-                timed_out = True
-                _terminate_process_group(proc)
-                # Final bounded non-blocking drain of whatever buffered before pipes closed.
-                final_drain_deadline = time.monotonic() + POST_EXIT_DRAIN_S
-                for key in list(sel.get_map().values()):
-                    stream_name = cast(str, key.data)
-                    if stream_name == "stdout":
-                        _, stdout_total, stdout_truncated = _drain_fd_nonblocking(
-                            key.fd,
-                            stdout_buf,
-                            max_output_bytes=clean_cap,
-                            total_bytes=stdout_total,
-                            truncated=stdout_truncated,
-                            deadline=final_drain_deadline,
-                        )
-                    else:
-                        _, stderr_total, stderr_truncated = _drain_fd_nonblocking(
-                            key.fd,
-                            stderr_buf,
-                            max_output_bytes=clean_cap,
-                            total_bytes=stderr_total,
-                            truncated=stderr_truncated,
-                            deadline=final_drain_deadline,
-                        )
-                break
-
-            proc_rc = proc.poll()
-            if proc_rc is not None and not sel.get_map():
-                break
-            if proc_rc is not None and post_exit_deadline is None:
-                post_exit_deadline = min(deadline, now_mono + POST_EXIT_DRAIN_S)
-            if post_exit_deadline is not None and now_mono >= post_exit_deadline:
-                # Leader exited, but a stray descendant is holding stdout/stderr open.
-                _terminate_process_group(proc)
-                break
-
-            active_deadline = deadline if post_exit_deadline is None else post_exit_deadline
-            wait_s = max(0.001, min(POLL_INTERVAL_S, active_deadline - now_mono))
-            if sel.get_map():
-                ready = sel.select(timeout=wait_s)
-                for key, _events in ready:
-                    stream_name = cast(str, key.data)
-                    if stream_name == "stdout":
-                        eof, stdout_total, stdout_truncated = _drain_fd_nonblocking(
-                            key.fd,
-                            stdout_buf,
-                            max_output_bytes=clean_cap,
-                            total_bytes=stdout_total,
-                            truncated=stdout_truncated,
-                            deadline=active_deadline,
-                        )
-                    else:
-                        eof, stderr_total, stderr_truncated = _drain_fd_nonblocking(
-                            key.fd,
-                            stderr_buf,
-                            max_output_bytes=clean_cap,
-                            total_bytes=stderr_total,
-                            truncated=stderr_truncated,
-                            deadline=active_deadline,
-                        )
-                    if eof:
-                        sel.unregister(key.fileobj)
-            else:
-                time.sleep(wait_s)
-
-        # Ensure no orphaned child processes survive in the shard's process group.
-        if _is_process_group_alive(proc.pid):
+        except BaseException:
             _terminate_process_group(proc)
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
+            raise
+        finally:
+            if not sel_closed:
+                sel.close()
+                sel_closed = True
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            ctx.unregister(proc)
     finally:
-        sel.close()
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
-        with contextlib.suppress(OSError):
-            proc.stderr.close()
-        ctx.unregister(proc)
+        if not sel_closed:
+            sel.close()
+            sel_closed = True
 
     elapsed = round(max(0.0, time.monotonic() - t0), 6)
     finished_dt = started_dt + timedelta(seconds=elapsed)
@@ -2416,6 +2694,18 @@ def run_shards(
     git_timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
 ) -> ShardRunReport:
     """Execute deterministic test shards and emit fail-closed self-verified receipts."""
+    # Unlink any pre-existing regular receipt outputs FIRST (preserving symlink
+    # and non-regular-file safety checks) so early flag, static-stage, or
+    # tests-dir validation errors can never leave a stale passing receipt on disk.
+    _unlink_stale_run_receipt_outputs(
+        plan_only=plan_only,
+        receipt_out=receipt_out,
+        shard_receipt_out=shard_receipt_out,
+        shard_receipts_dir=shard_receipts_dir,
+        shards=shards,
+        shard_index=shard_index,
+    )
+
     clean_shards = _require_strict_int(shards, "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
     clean_workers = _require_strict_int(
         workers, "workers", min_val=MIN_WORKERS, max_val=MAX_WORKERS
@@ -2480,50 +2770,11 @@ def run_shards(
         receipt_out is not None or shard_receipt_out is not None or shard_receipts_dir is not None
     )
 
-    # Validate receipt output paths and remove any stale prior passing receipts
-    # before running checks or shards so a failed/aborted rerun never leaves a
-    # stale passing receipt behind on disk.
-    if not clean_plan_only:
-        if receipt_out is not None:
-            _unlink_stale_receipt_output(receipt_out)
-        if shard_receipt_out is not None:
-            _unlink_stale_receipt_output(shard_receipt_out)
-        if shard_receipts_dir is not None:
-            metal_receipt.refuse_symlinks(shard_receipts_dir)
-            try:
-                dir_st = os.lstat(shard_receipts_dir)
-            except FileNotFoundError:
-                dir_st = None
-            except OSError as exc:
-                raise SwarmCIRunnerError(
-                    "io_error",
-                    f"unable to inspect shard_receipts_dir {shard_receipts_dir}: "
-                    f"{exc.strerror or exc}",
-                ) from exc
-            if dir_st is not None:
-                if stat.S_ISLNK(dir_st.st_mode):
-                    raise SwarmCIRunnerError(
-                        "symlink_rejected",
-                        f"refusing symlink shard_receipts_dir: {shard_receipts_dir}",
-                    )
-                if not stat.S_ISDIR(dir_st.st_mode):
-                    raise SwarmCIRunnerError(
-                        "invalid_output_path",
-                        f"shard_receipts_dir exists and is not a directory: {shard_receipts_dir}",
-                    )
-                target_indices = (
-                    (clean_shard_index,)
-                    if clean_shard_index is not None
-                    else tuple(range(1, clean_shards + 1))
-                )
-                for idx in target_indices:
-                    _unlink_stale_receipt_output(
-                        shard_receipts_dir / _shard_receipt_filename(idx, clean_shards)
-                    )
-
     # Fail closed: never emit any verified full or shard receipt when tests are
-    # excluded/deselected or when custom pytest/static commands override defaults.
+    # excluded/deselected, when custom pytest/static commands override defaults,
+    # or when --tests-dir points away from the canonical <repo>/tests root.
     if not clean_plan_only and wants_any_receipt:
+        _require_canonical_tests_dir(repo_dir, tests_dir)
         if exclude_patterns:
             raise SwarmCIRunnerError(
                 "excluded_tests_receipt_refused",
@@ -3073,6 +3324,10 @@ def aggregate_shard_receipts(
     # so a failed aggregation never leaves a stale passing receipt on disk.
     _unlink_stale_receipt_output(output_path)
 
+    # Unconditionally require the canonical <repo_dir>/tests root for aggregation
+    # so verified aggregated receipts can never be produced against a test subtree.
+    _require_canonical_tests_dir(repo_dir, tests_dir)
+
     if not shard_receipt_paths:
         raise SwarmCIRunnerError("no_shard_receipts", "at least one shard receipt is required")
     if len(shard_receipt_paths) > MAX_SHARDS:
@@ -3540,6 +3795,24 @@ def _print_json(payload: Mapping[str, object]) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    receipt_out = Path(cast(str, args.receipt_out)) if args.receipt_out is not None else None
+    shard_receipt_out = (
+        Path(cast(str, args.shard_receipt_out)) if args.shard_receipt_out is not None else None
+    )
+    shard_receipts_dir = (
+        Path(cast(str, args.shard_receipts_dir)) if args.shard_receipts_dir is not None else None
+    )
+    # Unlink stale regular receipt outputs before any CLI flag parsing or
+    # validation can fail closed.
+    _unlink_stale_run_receipt_outputs(
+        plan_only=bool(args.plan_only),
+        receipt_out=receipt_out,
+        shard_receipt_out=shard_receipt_out,
+        shard_receipts_dir=shard_receipts_dir,
+        shards=args.shards,
+        shard_index=args.shard_index,
+    )
+
     raw_command_json = cast(str | None, args.command_json)
     command_prefix: tuple[str, ...] | None = None
     if raw_command_json is not None:
@@ -3575,15 +3848,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         command_prefix=command_prefix,
         allow_dirty=bool(args.allow_dirty),
         plan_only=bool(args.plan_only),
-        receipt_out=Path(cast(str, args.receipt_out)) if args.receipt_out is not None else None,
-        shard_receipt_out=(
-            Path(cast(str, args.shard_receipt_out)) if args.shard_receipt_out is not None else None
-        ),
-        shard_receipts_dir=(
-            Path(cast(str, args.shard_receipts_dir))
-            if args.shard_receipts_dir is not None
-            else None
-        ),
+        receipt_out=receipt_out,
+        shard_receipt_out=shard_receipt_out,
+        shard_receipts_dir=shard_receipts_dir,
         static_receipt_path=(
             Path(cast(str, args.static_receipt)) if args.static_receipt is not None else None
         ),
@@ -3597,6 +3864,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_aggregate(args: argparse.Namespace) -> int:
+    output_path = Path(cast(str, args.output))
+    # Unlink any stale prior passing receipt at --output BEFORE validating flags
+    # or discovering --shard-receipts-dir so early errors never leave a stale
+    # passing receipt behind.
+    _unlink_stale_receipt_output(output_path)
+
     raw_paths = cast(list[str] | None, args.shard_receipts)
     raw_dir = cast(str | None, args.shard_receipts_dir)
     if raw_paths and raw_dir is not None:
@@ -3615,7 +3888,7 @@ def _cmd_aggregate(args: argparse.Namespace) -> int:
 
     report = aggregate_shard_receipts(
         paths,
-        output_path=Path(cast(str, args.output)),
+        output_path=output_path,
         repo_dir=Path(cast(str, args.repo_root)),
         tests_dir=Path(cast(str, args.tests_dir)),
         durations_path=Path(cast(str, args.durations)) if args.durations is not None else None,

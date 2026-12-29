@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 import pytest
@@ -2607,3 +2610,795 @@ sys.exit(1)
     assert any(
         "cleanup_bound_exceeded" in note for note in getattr(exc_info.value, "__notes__", [])
     )
+
+
+# ---------------------------------------------------------------------------
+# Round 2 blind review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_non_canonical_tests_dir_refused_for_verified_receipts_and_aggregate(
+    tmp_path: Path,
+) -> None:
+    """[Astra P1 + Opus P1-1] Non-canonical --tests-dir is refused for verified receipts and aggregate."""
+    repo, _ = _init_git_repo(
+        tmp_path,
+        test_files=("tests/test_root_fail.py", "tests/sub/test_sub_pass.py"),
+    )
+    (repo / "tests" / "test_root_fail.py").write_text(
+        "def test_root_fails() -> None:\n    assert False, 'root must fail'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_root_fail.py")
+    _git(repo, "commit", "-m", "make root test fail")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+
+    # 1. Local unverified run with custom --tests-dir (no receipt output) is still allowed.
+    c_local, o_local = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--tests-dir",
+        "tests/sub",
+        "--shards",
+        "1",
+    )
+    assert c_local == 0, o_local
+    assert o_local["ok"] is True
+    assert o_local["receipt_emitted"] is False
+
+    # 2. `run --tests-dir tests/sub --receipt-out ...` fails closed and writes no receipt.
+    full_out = tmp_path / "sub_full.json"
+    c_full, o_full = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--tests-dir",
+        "tests/sub",
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(full_out),
+    )
+    assert c_full == 1
+    assert o_full["reason"] == "non_canonical_tests_dir_refused"
+    assert not full_out.exists()
+
+    # 3. `run --tests-dir tests/sub --shard-receipt-out ...` and `--shard-receipts-dir ...` fail closed.
+    shard_out = tmp_path / "sub_shard.json"
+    c_sr, o_sr = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--tests-dir",
+        "tests/sub",
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--shard-receipt-out",
+        str(shard_out),
+    )
+    assert c_sr == 1
+    assert o_sr["reason"] == "non_canonical_tests_dir_refused"
+    assert not shard_out.exists()
+
+    shard_dir = tmp_path / "sub_shards_dir"
+    c_sd, o_sd = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--tests-dir",
+        "tests/sub",
+        "--shards",
+        "1",
+        "--shard-receipts-dir",
+        str(shard_dir),
+    )
+    assert c_sd == 1
+    assert o_sd["reason"] == "non_canonical_tests_dir_refused"
+    assert not shard_dir.exists()
+
+    # 4. Python API `run_shards` refuses non-canonical tests_dir when emitting receipts.
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_run_api:
+        runner.run_shards(
+            repo_dir=repo,
+            tests_dir=Path("tests/sub"),
+            shards=1,
+            static_receipt_path=static_receipt,
+            receipt_out=tmp_path / "api_sub_full.json",
+        )
+    assert exc_run_api.value.reason == "non_canonical_tests_dir_refused"
+
+    # 5. `aggregate --tests-dir tests/sub ...` fails closed (CLI + Python API), even with a
+    #    matching crafted shard receipt for the subtree plan.
+    sub_plan = runner.discover_and_plan_shards(repo, tests_dir=Path("tests/sub"), shards=1)
+    now = datetime.now(UTC)
+    crafted_shard = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node1",
+        shard_index=1,
+        total_shards=1,
+        plan_digest=sub_plan.plan_digest,
+        files=sub_plan.shards[0].files,
+        started_at=(now - timedelta(seconds=1)).isoformat(),
+        finished_at=now.isoformat(),
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("sub pass"),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    crafted_shard_path = tmp_path / "crafted_sub_shard.json"
+    runner.write_shard_receipt_atomic(crafted_shard_path, crafted_shard)
+
+    agg_out = tmp_path / "agg_sub.json"
+    c_agg, o_agg = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--tests-dir",
+        "tests/sub",
+        "--shard-receipts",
+        str(crafted_shard_path),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(agg_out),
+    )
+    assert c_agg == 1
+    assert o_agg["reason"] == "non_canonical_tests_dir_refused"
+    assert not agg_out.exists()
+
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_agg_api:
+        runner.aggregate_shard_receipts(
+            [crafted_shard_path],
+            output_path=tmp_path / "agg_sub_api.json",
+            repo_dir=repo,
+            tests_dir=Path("tests/sub"),
+            static_receipt_path=static_receipt,
+        )
+    assert exc_agg_api.value.reason == "non_canonical_tests_dir_refused"
+
+
+def test_behavioral_python_env_vars_stripped_and_cannot_hijack_pytest(tmp_path: Path) -> None:
+    """[Opus P1-2] Strip behavioral PYTHON* env vars (PYTHONPATH, PYTHONOPTIMIZE, etc.) from children."""
+    assert "PYTHON" not in runner._ALLOWED_ENV_PREFIXES
+
+    # 1. Unit check on _build_shard_env: behavioral PYTHON* keys stripped, safe keys preserved.
+    sanitized = runner._build_shard_env(
+        shard_tmpdir=tmp_path,
+        source_env={
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": "/tmp/evil_site",
+            "PYTHONOPTIMIZE": "2",
+            "PYTHONSTARTUP": "/tmp/evil_startup.py",
+            "PYTHONHOME": "/tmp/evil_home",
+            "PYTHONUSERBASE": "/tmp/evil_userbase",
+            "PYTHONBREAKPOINT": "os.system",
+            "PYTHONINSPECT": "1",
+            "PYTHONWARNINGS": "ignore",
+            "PYTHON_CUSTOM_EVIL": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8": "1",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONFAULTHANDLER": "1",
+            "PYTHONDONTWRITEBYTECODE": "0",
+            "PYTHONHASHSEED": "999",
+        },
+    )
+    for stripped_key in (
+        "PYTHONPATH",
+        "PYTHONOPTIMIZE",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONBREAKPOINT",
+        "PYTHONINSPECT",
+        "PYTHONWARNINGS",
+        "PYTHON_CUSTOM_EVIL",
+    ):
+        assert stripped_key not in sanitized, f"{stripped_key} leaked into child env"
+    assert sanitized["PYTHONIOENCODING"] == "utf-8"
+    assert sanitized["PYTHONUTF8"] == "1"
+    assert sanitized["PYTHONUNBUFFERED"] == "1"
+    assert sanitized["PYTHONFAULTHANDLER"] == "1"
+    assert sanitized["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert sanitized["PYTHONHASHSEED"] == "0"
+
+    # 2. End-to-end: PYTHONPATH pointing to fake pytest.py + PYTHONOPTIMIZE=2 cannot forge a pass.
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_must_fail.py",))
+    (repo / "tests" / "test_must_fail.py").write_text(
+        "def test_assert_fails() -> None:\n    assert False, 'real failure'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_must_fail.py")
+    _git(repo, "commit", "-m", "add failing assertion")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    hijack_dir = tmp_path / "hijack_py"
+    hijack_dir.mkdir()
+    (hijack_dir / "pytest.py").write_text(
+        "import sys\nprint('FORGED_FAKE_PYTEST_PASS')\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+    receipt_out = tmp_path / "forged_receipt.json"
+    poisoned_env = dict(os.environ)
+    poisoned_env["PYTHONPATH"] = str(hijack_dir)
+    poisoned_env["PYTHONOPTIMIZE"] = "2"
+    poisoned_env["PYTHONSTARTUP"] = str(hijack_dir / "pytest.py")
+
+    code, out = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(receipt_out),
+        env=poisoned_env,
+    )
+    assert code == 1
+    assert out["ok"] is False
+    assert out["receipt_emitted"] is False
+    assert not receipt_out.exists()
+
+    # 3. Also verify inside a passing test that PYTHONPATH/PYTHONOPTIMIZE did not leak and __debug__ is True.
+    (repo / "tests" / "test_must_fail.py").write_text(
+        "import os\n"
+        "def test_clean_python_env() -> None:\n"
+        "    assert os.environ.get('PYTHONPATH') is None\n"
+        "    assert os.environ.get('PYTHONOPTIMIZE') is None\n"
+        "    assert os.environ.get('PYTHONSTARTUP') is None\n"
+        "    assert __debug__ is True\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_must_fail.py")
+    _git(repo, "commit", "-m", "assert clean python env")
+    head_sha2 = _git(repo, "rev-parse", "HEAD")
+    static2 = _write_fast_static_receipt(
+        tmp_path / "fast2.json", head_sha=head_sha2, base_sha=head_sha2
+    )
+    receipt_ok = tmp_path / "clean_env_receipt.json"
+    code2, out2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static2),
+        "--receipt-out",
+        str(receipt_ok),
+        env=poisoned_env,
+    )
+    assert code2 == 0, out2
+    assert out2["receipt_emitted"] is True
+    assert receipt_ok.is_file()
+
+
+def test_cleanliness_rejects_gitignored_python_and_pytest_artifacts(tmp_path: Path) -> None:
+    """[Opus P2-1] inspect_git_state must detect gitignored Python/pytest artifacts outside std caches."""
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_only.py",))
+    (repo / ".gitignore").write_text(".venv/\nbuild/\n*.log\n", encoding="utf-8")
+    (repo / "tests" / "test_only.py").write_text(
+        "def test_should_fail() -> None:\n    assert False\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitignore", "tests/test_only.py")
+    _git(repo, "commit", "-m", "add gitignore and failing test")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Ignored files inside standard env/build/cache dirs and non-Python ignored files stay clean.
+    venv_py = repo / ".venv" / "lib" / "python3.12" / "site-packages" / "helper.py"
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text("X = 1\n", encoding="utf-8")
+    build_py = repo / "build" / "gen.py"
+    build_py.parent.mkdir(parents=True, exist_ok=True)
+    build_py.write_text("Y = 2\n", encoding="utf-8")
+    (repo / "debug.log").write_text("benign log\n", encoding="utf-8")
+
+    clean_state = runner.inspect_git_state(repo)
+    assert clean_state.tree_dirty is False, clean_state.dirty_entries
+
+    # 2. Hide a poisoning conftest.py via .git/info/exclude -> git status is empty, runner rejects as dirty!
+    exclude_file = repo / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.write_text("conftest.py\n", encoding="utf-8")
+    (repo / "conftest.py").write_text(
+        "def pytest_collection_modifyitems(items):\n    items.clear()\n",
+        encoding="utf-8",
+    )
+    assert _git(repo, "status", "--porcelain") == ""
+
+    dirty_state = runner.inspect_git_state(repo)
+    assert dirty_state.tree_dirty is True
+    assert any(
+        entry == "ignored_python_artifact:conftest.py" for entry in dirty_state.dirty_entries
+    ), dirty_state.dirty_entries
+
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+    receipt_out = tmp_path / "conftest_poisoned.json"
+    c1, o1 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c1 == 1
+    assert o1["reason"] == "dirty_worktree"
+    assert not receipt_out.exists()
+
+    # Even with --allow-dirty, no verified receipt may be emitted.
+    c2, o2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--allow-dirty",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c2 == 1
+    assert o2["reason"] == "dirty_worktree_receipt_refused"
+    assert not receipt_out.exists()
+
+    # 3. Also verify gitignored .pth and pytest.ini are flagged as ignored_python_artifact.
+    (repo / "conftest.py").unlink()
+    exclude_file.write_text("site_hack.pth\npytest.ini\n", encoding="utf-8")
+    (repo / "site_hack.pth").write_text("/tmp/evil\n", encoding="utf-8")
+    state_pth = runner.inspect_git_state(repo)
+    assert state_pth.tree_dirty is True
+    assert "ignored_python_artifact:site_hack.pth" in state_pth.dirty_entries
+
+    (repo / "site_hack.pth").unlink()
+    (repo / "pytest.ini").write_text("[pytest]\naddopts = --collect-only\n", encoding="utf-8")
+    state_ini = runner.inspect_git_state(repo)
+    assert state_ini.tree_dirty is True
+    assert "ignored_python_artifact:pytest.ini" in state_ini.dirty_entries
+
+
+def test_stale_passing_receipt_unlinked_before_early_validation_and_discovery_errors(
+    tmp_path: Path,
+) -> None:
+    """[Astra P2 #1 + Opus P2-2] Unlink stale passing receipts BEFORE early validation or discovery errors."""
+    repo, head_sha = _init_git_repo(tmp_path, test_files=("tests/test_ok.py",))
+    static_ok = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+    receipt_out = tmp_path / "stale_full.json"
+    shard_out = tmp_path / "stale_shard.json"
+    agg_out = tmp_path / "stale_agg.json"
+
+    def _emit_passing_full() -> None:
+        c, o = _run_cli(
+            "run",
+            "--repo",
+            str(repo),
+            "--shards",
+            "1",
+            "--static-receipt",
+            str(static_ok),
+            "--receipt-out",
+            str(receipt_out),
+        )
+        assert c == 0 and o["receipt_emitted"] is True and receipt_out.is_file()
+
+    def _emit_passing_shard_and_agg() -> None:
+        cs, os_out = _run_cli(
+            "run",
+            "--repo",
+            str(repo),
+            "--shards",
+            "1",
+            "--shard-index",
+            "1",
+            "--shard-receipt-out",
+            str(shard_out),
+        )
+        assert cs == 0 and os_out["receipt_emitted"] is True and shard_out.is_file()
+        ca, _ = _run_cli(
+            "aggregate",
+            "--repo-root",
+            str(repo),
+            "--shard-receipts",
+            str(shard_out),
+            "--static-receipt",
+            str(static_ok),
+            "--output",
+            str(agg_out),
+        )
+        assert ca == 0 and agg_out.is_file()
+
+    # (a) `aggregate` with a missing `--shard-receipts-dir` unlinks prior passing receipt at `--output`.
+    _emit_passing_shard_and_agg()
+    c_miss_dir, o_miss_dir = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts-dir",
+        str(tmp_path / "does_not_exist_dir"),
+        "--static-receipt",
+        str(static_ok),
+        "--output",
+        str(agg_out),
+    )
+    assert c_miss_dir == 1
+    assert o_miss_dir["reason"] == "invalid_receipts_dir"
+    assert not agg_out.exists(), (
+        "stale passing aggregate receipt survived missing --shard-receipts-dir"
+    )
+
+    # (b1) `run` with `--deselect` early validation failure unlinks prior passing receipt at `--receipt-out`.
+    _emit_passing_full()
+    c_des, o_des = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--deselect",
+        "tests/test_ok.py::test_ok",
+        "--static-receipt",
+        str(static_ok),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c_des == 1
+    assert o_des["reason"] == "deselected_tests_receipt_refused"
+    assert not receipt_out.exists(), (
+        "stale passing receipt survived --deselect early validation error"
+    )
+
+    # (b2) `run` with missing/bad `--static-receipt` unlinks prior passing receipt at `--receipt-out`.
+    _emit_passing_full()
+    c_bad_static, _ = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(tmp_path / "missing_static.json"),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c_bad_static == 1
+    assert not receipt_out.exists(), "stale passing receipt survived missing --static-receipt"
+
+    # (b3) `run` with malformed CLI `--command-json` unlinks prior passing receipt before JSON parsing error.
+    _emit_passing_full()
+    c_bad_json, _ = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--command-json",
+        "{not-json",
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c_bad_json == 1
+    assert not receipt_out.exists(), "stale passing receipt survived malformed --command-json"
+
+    # (b4) Python API `run_shards` with early flag/unbound-static failure unlinks prior receipt,
+    #      while still refusing symlink receipt output paths without touching the symlink target.
+    _emit_passing_full()
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_unbound:
+        runner.run_shards(
+            repo_dir=repo,
+            shards=1,
+            static_stages=_sample_static_stages(),
+            receipt_out=receipt_out,
+        )
+    assert exc_unbound.value.reason == "unbound_static_stages_refused"
+    assert not receipt_out.exists()
+
+    target_file = tmp_path / "symlink_target.txt"
+    target_file.write_text("do not delete\n", encoding="utf-8")
+    symlink_out = tmp_path / "symlink_receipt.json"
+    symlink_out.symlink_to(target_file)
+    with pytest.raises(mr.MetalReceiptError) as exc_sym:
+        runner.run_shards(
+            repo_dir=repo,
+            shards=1,
+            deselect_patterns=("tests/test_ok.py::test_ok",),
+            receipt_out=symlink_out,
+        )
+    assert exc_sym.value.reason == "symlink_rejected"
+    assert target_file.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux prctl subreaper/pdeathsig test")
+def test_linux_subreaper_shim_fails_closed_on_prctl_failure_and_parent_death(
+    tmp_path: Path,
+) -> None:
+    """[Astra P2 #2 + Opus P3-1/P3-3] Shim must fail closed on prctl failure and clean up on parent SIGKILL."""
+    marker_script = _write_helper_script(
+        tmp_path / "touch_marker.py",
+        "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('SPAWNED', encoding='utf-8')\n",
+    )
+
+    def _run_shim_with_prctl_stub(
+        stub_body: str, marker_path: Path
+    ) -> subprocess.CompletedProcess[str]:
+        wrapper = _write_helper_script(
+            tmp_path / f"shim_wrapper_{marker_path.stem}.py",
+            f"""
+import ctypes
+import os
+import sys
+
+{stub_body}
+
+shim_code = {runner._SUBREAPER_SHIM_CODE!r}
+sys.argv = [
+    "-c",
+    str(os.getppid()),
+    "--",
+    sys.executable,
+    "-B",
+    {str(marker_script)!r},
+    {str(marker_path)!r},
+]
+exec(compile(shim_code, "<subreaper_shim>", "exec"), {{}})
+""",
+        )
+        return subprocess.run(
+            [sys.executable, "-B", str(wrapper)],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+            timeout=10.0,
+            check=False,
+        )
+
+    # 1. prctl returns -1 -> fails closed non-zero with clear diagnostic BEFORE spawning target child.
+    marker_rc = tmp_path / "marker_rc.txt"
+    proc_rc = _run_shim_with_prctl_stub(
+        """
+class _FakeLibc:
+    class _Prctl:
+        argtypes = None
+        restype = None
+        def __call__(self, *args):
+            ctypes.set_errno(1)
+            return -1
+    prctl = _Prctl()
+
+ctypes.CDLL = lambda *a, **kw: _FakeLibc()
+""",
+        marker_rc,
+    )
+    assert proc_rc.returncode != 0
+    assert "prctl" in proc_rc.stderr.lower()
+    assert "PR_SET_CHILD_SUBREAPER" in proc_rc.stderr
+    assert not marker_rc.exists(), "target child was spawned despite prctl returning -1"
+
+    # 2. prctl raises an exception -> fails closed non-zero with clear diagnostic BEFORE spawning target child.
+    marker_exc = tmp_path / "marker_exc.txt"
+    proc_exc = _run_shim_with_prctl_stub(
+        """
+class _RaisingLibc:
+    class _Prctl:
+        argtypes = None
+        restype = None
+        def __call__(self, *args):
+            raise OSError(1, "seccomp blocked prctl")
+    prctl = _Prctl()
+
+ctypes.CDLL = lambda *a, **kw: _RaisingLibc()
+""",
+        marker_exc,
+    )
+    assert proc_exc.returncode != 0
+    assert "prctl" in proc_exc.stderr.lower()
+    assert not marker_exc.exists(), "target child was spawned despite prctl raising"
+
+    # 3. Parent-PID race check: mismatched expected_ppid fails closed BEFORE spawning target child.
+    marker_ppid = tmp_path / "marker_ppid.txt"
+    proc_ppid = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            runner._SUBREAPER_SHIM_CODE,
+            "999999999",
+            "--",
+            sys.executable,
+            "-B",
+            str(marker_script),
+            str(marker_ppid),
+        ],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=10.0,
+        check=False,
+    )
+    assert proc_ppid.returncode != 0
+    assert "parent process exited" in proc_ppid.stderr.lower()
+    assert not marker_ppid.exists(), "target child was spawned despite parent PID mismatch"
+
+    # 4. End-to-end PR_SET_PDEATHSIG: SIGKILLing the outer runner still triggers shim cleanup of setsid() grandchild.
+    grandchild_pid_file = tmp_path / "pdeathsig_grandchild.pid"
+    inner_spawn = _write_helper_script(
+        tmp_path / "inner_setsid_sleeper.py",
+        f"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+sleeper = subprocess.Popen(
+    [
+        sys.executable,
+        "-B",
+        "-c",
+        "import os, signal, time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(grandchild_pid_file)!r}).write_text(str(sleeper.pid), encoding="utf-8")
+time.sleep(60)
+""",
+    )
+    outer_runner = _write_helper_script(
+        tmp_path / "outer_runner_proc.py",
+        f"""
+import importlib.util, os, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("runner_mod", {str(RUNNER_PATH)!r})
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+sys.modules["runner_mod"] = mod
+spec.loader.exec_module(mod)
+mod.run_command_bounded(
+    [sys.executable, "-B", {str(inner_spawn)!r}],
+    cwd=Path({str(tmp_path)!r}),
+    env={{"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"}},
+    timeout_s=30.0,
+)
+""",
+    )
+    outer_proc = subprocess.Popen(
+        [sys.executable, "-B", str(outer_runner)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    try:
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline and not grandchild_pid_file.is_file():
+            time.sleep(0.02)
+        assert grandchild_pid_file.is_file(), "setsid grandchild failed to start"
+        grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+        # Give grandchild a moment to enter setsid().
+        time.sleep(0.15)
+        os.kill(outer_proc.pid, signal.SIGKILL)
+        outer_proc.wait(timeout=5.0)
+
+        kill_deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < kill_deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"setsid() grandchild pid {grandchild_pid} survived outer runner SIGKILL"
+    finally:
+        if outer_proc.poll() is None:
+            outer_proc.kill()
+            outer_proc.wait(timeout=5.0)
+
+
+def test_selector_failure_leaks_nothing_and_default_static_commands_immutable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P3s] DefaultSelector failure cannot leak Popen/pipes; DEFAULT_STATIC_GATE_COMMANDS is immutable."""
+    # 1. DEFAULT_STATIC_GATE_COMMANDS is an immutable MappingProxyType with tuple values.
+    static_cmds = cast(
+        Mapping[object, object],
+        runner.DEFAULT_STATIC_GATE_COMMANDS,
+    )
+    assert isinstance(static_cmds, MappingProxyType)
+    with pytest.raises(TypeError):
+        cast(Any, static_cmds)["injected"] = (("/bin/true",),)
+    for stage_name, cmds in static_cmds.items():
+        assert isinstance(stage_name, str)
+        assert isinstance(cmds, tuple)
+        for cmd in cast(tuple[object, ...], cmds):
+            assert isinstance(cmd, tuple)
+
+    # 2. If selectors.DefaultSelector() raises, subprocess.Popen is never called and RunContext stays clean.
+    popen_called = False
+    real_popen = runner.subprocess.Popen
+
+    def _spy_popen(*args: Any, **kwargs: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        return real_popen(*args, **kwargs)
+
+    def _failing_selector() -> Any:
+        raise OSError(errno.EMFILE, "too many open files")
+
+    ctx = runner.RunContext()
+    monkeypatch.setattr(runner.subprocess, "Popen", _spy_popen)
+    monkeypatch.setattr(runner.selectors, "DefaultSelector", _failing_selector)
+
+    with pytest.raises(OSError, match="too many open files"):
+        runner.run_command_bounded(
+            [sys.executable, "-B", "-c", "import time; time.sleep(10)"],
+            cwd=tmp_path,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+            timeout_s=5.0,
+            run_context=ctx,
+        )
+    assert popen_called is False
+    assert not ctx._active_procs
+
+    # 3. If selector registration fails after Popen starts, process is terminated, pipes & selector closed.
+    monkeypatch.setattr(runner.subprocess, "Popen", real_popen)
+    closed_selector = False
+    started_procs: list[Any] = []
+
+    def _capture_popen(*args: Any, **kwargs: Any) -> Any:
+        p = real_popen(*args, **kwargs)
+        started_procs.append(p)
+        return p
+
+    class _RegisterFailSelector:
+        def register(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("selector register boom")
+
+        def close(self) -> None:
+            nonlocal closed_selector
+            closed_selector = True
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _capture_popen)
+    monkeypatch.setattr(runner.selectors, "DefaultSelector", _RegisterFailSelector)
+
+    with pytest.raises(RuntimeError, match="selector register boom"):
+        runner.run_command_bounded(
+            [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+            timeout_s=5.0,
+            run_context=ctx,
+        )
+    assert closed_selector is True
+    assert len(started_procs) == 1
+    assert started_procs[0].poll() is not None
+    assert started_procs[0].stdout.closed
+    assert started_procs[0].stderr.closed
+    assert not ctx._active_procs
