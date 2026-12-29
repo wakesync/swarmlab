@@ -53,6 +53,7 @@ from swarmlab.contracts import (
 from swarmlab.contracts import frontier as frontier_module
 from swarmlab.contracts.hashing import RECEIPT_ID_DOMAIN, RECEIPT_ID_EXCLUDED_FIELDS
 from swarmlab.contracts.models import HostTelemetry
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "3439e485"
@@ -1043,8 +1044,13 @@ def test_frontier_trust_filters_precede_first_pass_selection() -> None:
         update={**accepted, "evidence_level": EvidenceLevel.LIMITED}
     )
     dev = _receipt(bob, Verdict.PASS, 1.0, 2)
-    oracle = _receipt(bob, Verdict.PASS, 6.0, 3).model_copy(
-        update={**accepted, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+    oracle = sign_receipt(
+        _receipt(bob, Verdict.PASS, 6.0, 3).model_copy(
+            update={**accepted, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+        ),
+        problem,
+        bob,
+        hostile=(REJECT_CMD,),
     )
     receipts = [limited, dev, oracle]
     assert compute_frontier(problem, attempts, receipts).best_metric == 1.0
@@ -1074,6 +1080,89 @@ def test_frontier_trust_filters_precede_first_pass_selection() -> None:
         compute_frontier(
             problem, attempts, [conflict, oracle], min_evidence_level=EvidenceLevel.VERIFIED_ORACLE
         )
+
+
+HIGH_LEVELS = [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+def test_frontier_counts_a_high_level_only_with_proof(level: EvidenceLevel) -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    limited = EvidenceLevel.LIMITED
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={
+            "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+            "security_acceptance": True,
+            "evidence_level": level,
+        }
+    )
+    good = sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,))
+    low = sign_receipt(
+        draft.model_copy(update={"evidence_level": limited}), problem, alice, hostile=()
+    )
+    # name: receipt, level it counts as, or None if its proof is broken
+    cases: list[tuple[VerificationReceipt, EvidenceLevel | None]] = [
+        (good, level),
+        (seal(draft), limited),
+        (seal(low.model_copy(update={"evidence_level": level})), limited),
+        (sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,), legacy=True), None),
+        (seal(good.model_copy(update={"signature_hex": "1" * 128})), None),
+        (seal(good.model_copy(update={"hostile_attestations": None})), None),
+    ]
+    for receipt, proven in cases:
+        stored = receipt.model_dump_json()
+        # Without a floor every PASS still counts. Only its published label is lowered.
+        for snap in (
+            compute_frontier(problem, [alice], [receipt]),
+            verify_frontier_determinism(problem, [alice], [receipt]),
+        ):
+            assert snap.best_metric == 5.0 and snap.passed_attempts == 1
+            assert [e.evidence_level for e in snap.frontier_history] == [proven or limited]
+        for floor in (EvidenceLevel.EXPLORATORY, limited, *HIGH_LEVELS):
+            snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
+            counted = proven is not None and proven >= floor
+            assert snap.passed_attempts == counted
+            assert snap.best_metric == (5.0 if counted else 10.0)
+        assert receipt.model_dump_json() == stored
+
+
+def test_unproven_pass_does_not_displace_a_later_proven_one() -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    level = EvidenceLevel.VERIFIED_ORACLE
+    jailed = {
+        "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+        "security_acceptance": True,
+        "evidence_level": level,
+    }
+    early = seal(_receipt(alice, Verdict.PASS, 1.0, 1).model_copy(update=jailed))
+    later = sign_receipt(
+        _receipt(alice, Verdict.PASS, 6.0, 2).model_copy(update=jailed),
+        problem,
+        alice,
+        hostile=(REJECT_CMD,),
+    )
+    snap = verify_frontier_determinism(problem, [alice], [early, later], min_evidence_level=level)
+    assert snap.best_metric == 6.0
+    assert [e.receipt_id for e in snap.frontier_history] == [later.receipt_id]
+
+
+def test_determinism_check_verifies_each_receipt_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    problem = _problem(baseline=10.0)
+    attempts = [_attempt("alice", f"h{i}") for i in range(6)]
+    receipts = [_receipt(a, Verdict.PASS, float(9 - i), i) for i, a in enumerate(attempts)]
+    seen: list[str] = []
+
+    def count(receipt: VerificationReceipt) -> bool:
+        seen.append(receipt.receipt_id)
+        return True
+
+    monkeypatch.setattr(frontier_module, "receipt_evidence_supported", count)
+    for floor in (None, EvidenceLevel.LIMITED):
+        seen.clear()
+        verify_frontier_determinism(problem, attempts, receipts, min_evidence_level=floor)
+        assert sorted(seen) == sorted(r.receipt_id for r in receipts)
 
 
 def test_verify_frontier_determinism() -> None:

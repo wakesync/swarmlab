@@ -95,6 +95,7 @@ from swarmlab.contracts.models import (
     ProblemSpec,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 
 __all__ = [
@@ -245,6 +246,24 @@ def _total_credit(deltas: Sequence[float]) -> float:
         raise ValueError("total marginal delta overflowed; metrics are out of range") from exc
 
 
+type _Levels = dict[str, EvidenceLevel | None]
+
+
+def _proven_level(receipt: VerificationReceipt, known: _Levels) -> EvidenceLevel | None:
+    """The stored level if it is proven, else at most ``LIMITED``. None if a proof is broken.
+
+    ``known`` holds earlier answers by receipt ID, which names one record per replay.
+    """
+    if receipt.receipt_id not in known:
+        level = receipt.evidence_level
+        if not receipt_evidence_supported(receipt):
+            level = min(level, EvidenceLevel.LIMITED)
+            lowered = receipt.model_copy(update={"evidence_level": level})
+            level = level if receipt_evidence_supported(lowered) else None
+        known[receipt.receipt_id] = level
+    return known[receipt.receipt_id]
+
+
 def compute_frontier(
     problem: ProblemSpec,
     attempts: Sequence[Attempt],
@@ -252,13 +271,20 @@ def compute_frontier(
     *,
     require_security_acceptance: bool = False,
     min_evidence_level: EvidenceLevel | None = None,
+    _known: _Levels | None = None,
 ) -> FrontierSnapshot:
     """Replay the earliest eligible finite PASS per attempt.
 
     By default include exploratory results. Trust filters apply after integrity
     checks but before selecting a winner for each attempt. Excluded receipts
     earn no passes or credit; their attempts still count toward totals.
+
+    A stored evidence level is only a claim. Without valid proof it counts as at most
+    ``LIMITED``, for ``min_evidence_level`` and in the history. A receipt with a broken
+    signature or proof meets no floor. No keys are pinned here: a valid proof shows that
+    a receipt is intact, not who signed it. A caller with trusted keys filters first.
     """
+    known = {} if _known is None else _known
     require_len("attempts", attempts, MAX_FRONTIER_RECORDS)
     require_len("receipts", receipts, MAX_FRONTIER_RECORDS)
     direction = problem.verifier.direction
@@ -281,9 +307,13 @@ def compute_frontier(
             continue
         if require_security_acceptance and receipt.security_acceptance is not True:
             continue
-        if min_evidence_level is not None and receipt.evidence_level < min_evidence_level:
+        if receipt.attempt_id in first_pass:
             continue
-        first_pass.setdefault(receipt.attempt_id, receipt)
+        if min_evidence_level is not None:
+            level = _proven_level(receipt, known)
+            if level is None or level < min_evidence_level:
+                continue
+        first_pass[receipt.attempt_id] = receipt
 
     tallies: dict[str, _Tally] = {}
     for attempt in attempts_by_id.values():
@@ -316,7 +346,10 @@ def compute_frontier(
                 contributor_id=attempt.contributor_id,
                 metric_value=value,
                 marginal_delta=delta,
-                evidence_level=receipt.evidence_level,
+                evidence_level=min(
+                    receipt.evidence_level,
+                    _proven_level(receipt, known) or EvidenceLevel.LIMITED,
+                ),
                 verified_at=receipt.verified_at.astimezone(UTC),
             )
         )
@@ -362,6 +395,8 @@ def verify_frontier_determinism(
     :class:`FrontierDeterminismError` on any mismatch.
     """
     _require_replay_bounds(permutations, seed)
+    # Shared by all orders, so that each signature is checked once, however large the ledger.
+    known: _Levels = {}
 
     def replay(
         ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]
@@ -372,6 +407,7 @@ def verify_frontier_determinism(
             ordered_receipts,
             require_security_acceptance=require_security_acceptance,
             min_evidence_level=min_evidence_level,
+            _known=known,
         )
 
     reference = replay(attempts, receipts)
