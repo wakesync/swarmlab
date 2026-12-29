@@ -1,11 +1,15 @@
 """Replay verdicts with a fake bench in a synthetic repo. No Rust, network or real patch."""
 
 import importlib.util
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from swarmlab.contracts.fp2 import FP2_INDEX
+from swarmlab.cluster.live_gate import GateDecision
+from swarmlab.contracts import Verdict
+from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX
 from test_fp2_packs import PATHS, patch, pinned_fixture, real_output_text
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/replay_fp2_patches.py"
@@ -16,32 +20,36 @@ assert spec is not None and spec.loader is not None
 replay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
 
-# The first word of the patched file picks the outcome. `state` lies outside the mirror.
+# `plan` maps the first word of the patched file to [exit code, output] for each of its runs, the
+# last one repeating. A word without an entry passes. Both files lie outside the mirror.
 BENCH = """
-import pathlib, sys
+import json, pathlib, sys
 state = pathlib.Path({state!r})
 word = pathlib.Path("verifier/src/hash.rs").read_text().split()[0]
 with (state / "runs").open("a") as log:
     log.write(word + "\\n")
-runs = (state / "runs").read_text().split()
-code = dict(accepts=4, mismatch=1, usage=2, notool=3, deadline=124).get(word, 0)
-if word == "flaky" and runs.count(word) == 1:
-    code = 4
-if word == "drifts":
-    code = 4 if runs.count(word) == 1 else 1
-if (state / "down").exists():
-    code = 1
-if code:
-    sys.exit(print("bench says\\n\\x1b[2J" + word, file=sys.stderr) or code)
-print("{{}}" if word == "garbled" else {stdout!r})
+seen = (state / "runs").read_text().split().count(word)
+steps = json.loads((state / "plan").read_text()).get(word) or [[0, {stdout!r}]]
+code, text = steps[min(seen, len(steps)) - 1]
+print(text, file=sys.stderr if code else sys.stdout)
+sys.exit(code)
 """
+VACUOUS = "REJECTED_VACUOUS: candidate "
+ACCEPTS = VACUOUS + "accepted or failed to refuse short (oracle rc=1, candidate rc=0)"
+MISSES_WORK = VACUOUS + "missed the proof of work in pow-only fails: 'NO: line 9 (check, ): no'"
+SECRET = "_".join(("ghp", "a" * 36))
 
 
 @pytest.fixture
 def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     script = BENCH.format(state=str(tmp_path), stdout=real_output_text(FP2_INDEX).strip())
     pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, script)
+    plan(tmp_path)
     return tmp_path
+
+
+def plan(lab: Path, **steps: list[tuple[int, str]]) -> None:
+    (lab / "plan").write_text(json.dumps(steps))
 
 
 def run(lab: Path, capsys: pytest.CaptureFixture[str], *diffs: str) -> tuple[int, list[str]]:
@@ -64,42 +72,161 @@ def bench_runs(lab: Path) -> list[str]:
 
 
 def test_all_four_verdicts(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    plan(lab, accepts=[(4, ACCEPTS)], notool=[(3, "MISSING:\n\x1b[2Jrustc")])
     code, lines = run(
         lab, capsys, edit("fine"), edit("accepts"), edit("fine", old="absent"), edit("notool")
     )
     assert code == 2
     assert lines[0] == "survives (exit 0)"
-    assert lines[1] == "rejected (exit 4: bench says ?[2Jaccepts)"
+    assert lines[1] == f"rejected (false accept, exit 4: {ACCEPTS})"
     assert lines[2].startswith("does not apply (") and PATHS[FP2_INDEX] in lines[2]
-    assert lines[3] == "could not run (exit 3: bench says ?[2Jnotool)"
+    assert lines[3] == "could not run (exit 3: MISSING: ?[2Jrustc)"
     # A rejection is confirmed: the patch, the unpatched base, then the patch again.
     assert bench_runs(lab) == ["fine", "accepts", "old", "accepts", "notool"]
 
 
 @pytest.mark.parametrize(
-    ("word", "code", "verdict"),
+    ("kind", "text"),
     [
-        ("fine", 0, "survives (exit 0)"),
-        ("mismatch", 1, "rejected (exit 1:"),
-        ("garbled", 1, "rejected (exit 0: invalid FP2 result"),
-        ("usage", 2, "could not run (exit 2:"),
-        ("deadline", 2, "could not run (exit 124:"),
-        ("flaky", 2, "could not run (failure did not repeat, first exit 4:"),
-        ("drifts", 2, "could not run (failure did not repeat, first exit 4:"),
+        ("false accept", "REJECTED_VACUOUS: accepted merkle sibling early 421"),
+        ("false accept", ACCEPTS),
+        (
+            "false accept",
+            VACUOUS + "accepted or failed to refuse fresh mutation tick_c1_mid (candidate rc=0)",
+        ),
+        ("false accept", VACUOUS + "accepted fresh invalid proof tick_c2 (rc=0)"),
+        ("missed proof of work", MISSES_WORK),
+        ("different output", VACUOUS + "verifier output diverged from base oracle"),
+        ("different output", VACUOUS + "output diverged from base oracle on tick_c1"),
+        ("different output", VACUOUS + "fv diverged on fv_check_held"),
+        ("different output", VACUOUS + "fv hold diverged from base oracle"),
+        (
+            "different refusal",
+            VACUOUS + "refusal diverged on short (oracle='NO: a (x.rs:1)', candidate='NO: b')",
+        ),
     ],
 )
-def test_exit_codes(
-    lab: Path, capsys: pytest.CaptureFixture[str], word: str, code: int, verdict: str
+def test_wrong_answers_are_evidence(
+    lab: Path, capsys: pytest.CaptureFixture[str], kind: str, text: str
 ) -> None:
-    got, (line,) = run(lab, capsys, edit(word))
-    assert got == code and line.startswith(verdict), line
+    plan(lab, bad=[(4, text)])
+    code, (line,) = run(lab, capsys, edit("bad"))
+    assert code == 1 and line == f"rejected ({kind}, exit 4: {text})"
+    assert bench_runs(lab) == ["bad", "old", "bad"]
 
 
-def test_host_failure_is_never_a_rejection(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (lab / "down").touch()
-    code, lines = run(lab, capsys, edit("fine"), edit("accepts"))
-    assert code == 2
-    assert all(x.startswith("could not run (the unpatched base fails too: exit 1") for x in lines)
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [
+        (1, "[Errno 28] No space left on device"),
+        (1, "cargo exited 137: Killed"),
+        (1, "sh exited 1: error[E0308]: mismatched types"),
+        (1, "honest proof failed (1): NO: line 3 (check, ): it differs"),
+        (1, "honest proof failed (-9): "),
+        (1, ACCEPTS),
+        (2, "invalid benchmark bounds"),
+        (124, "deadline exceeded"),
+        (137, ACCEPTS),
+        (4, "fixture tree changed"),
+        (4, "integrity mismatch: verifier"),
+        (4, VACUOUS + "fv hold failed (3)"),
+        (4, VACUOUS + "fv hold failed (-9)"),
+        (4, VACUOUS + "accepted fresh invalid proof tick_c1 (rc=-9)"),
+        (4, VACUOUS + "fv failed/diverged on invalid proof fv_late_mut_0 (rc=1)"),
+        *(
+            (4, ACCEPTS.replace("candidate rc=0", f"candidate rc={rc}"))
+            for rc in (-9, -6, 1, 3, 4, 101, 134, 137)
+        ),
+        # These do not show why the candidate refused, and the oracle itself may be at fault.
+        (
+            4,
+            VACUOUS + "diverged on fresh mutation tick_c1_mid (oracle accepted, candidate refused)",
+        ),
+        (4, VACUOUS + "diverged on short (oracle rc=-9, candidate rc=1)"),
+        (4, "REJECTED_VACUOUS: fresh proof oracle mismatch on tick_c1"),
+        (4, MISSES_WORK.replace("NO: line", "NO VERDICT: line")),
+        (
+            4,
+            VACUOUS + "refusal diverged on short (oracle='NO: a', candidate='NO: called "
+            "`Result::unwrap()` on an `Err` value: Os { code: 11 }')",
+        ),
+        (4, ACCEPTS + "\ncleanup error: [Errno 28] No space left on device"),
+        (4, "honest proof failed (3): " + ACCEPTS),
+        (0, "{}"),
+    ],
+)
+def test_other_failures_of_the_patched_run_alone_could_not_run(
+    lab: Path, capsys: pytest.CaptureFixture[str], code: int, text: str
+) -> None:
+    plan(lab, bad=[(code, text)])
+    got, (line,) = run(lab, capsys, edit("bad"))
+    shown = f"{code}: {' '.join(text.split())}" if code else "0 with invalid output"
+    assert got == 2 and line == f"could not run (exit {shown})"
+    assert bench_runs(lab) == ["bad"]
+
+
+@pytest.mark.parametrize("then", [(0, "ok"), (4, MISSES_WORK), (1, "cargo exited 137: Killed")])
+def test_rejection_needs_the_same_kind_twice(
+    lab: Path, capsys: pytest.CaptureFixture[str], then: tuple[int, str]
+) -> None:
+    plan(lab, bad=[(4, ACCEPTS), then])
+    code, (line,) = run(lab, capsys, edit("bad"))
+    assert code == 2 and line.startswith("could not run (failure did not repeat, first false")
+
+
+def test_random_probes_may_name_other_labels(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    plan(lab, bad=[(4, ACCEPTS), (4, ACCEPTS.replace("short", "rand_proof_007_off_9"))])
+    code, (line,) = run(lab, capsys, edit("bad"))
+    assert code == 1 and line.startswith("rejected (false accept, ")
+
+
+def test_accept_codes_belong_to_the_pack() -> None:
+    late = VACUOUS + "fv failed/diverged on invalid proof fv_late_mut_0 (rc={})"
+    short = ACCEPTS.replace("candidate rc=0", "candidate rc={}")
+    for text in (late, short):
+        for rc in (-9, 0, 1, 3, 4, 5, 137):
+            kind = replay._wrong_answer(FP2_FAST, 4, text.format(rc))
+            assert kind == ("false accept" if rc in (4, 5) else ""), (text, rc)
+
+
+def test_failing_base_is_never_a_rejection(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    plan(lab, bad=[(4, ACCEPTS)], old=[(1, "[Errno 28] No space left on device")])
+    code, (line,) = run(lab, capsys, edit("bad"))
+    assert code == 2 and line.startswith("could not run (the unpatched base fails too: exit 1")
+
+
+def test_credentials_are_redacted_in_every_shown_text(
+    lab: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def shown(diff: str, name: str = "x.diff", repo: str = "repo") -> str:
+        (lab / name).write_text(diff)
+        replay.main([str(lab / repo), str(lab / name)])
+        text = "".join(capsys.readouterr())
+        assert "a" * 12 not in text and "X" * 12 not in text, text
+        return text
+
+    leak = ACCEPTS.replace("short", SECRET)
+    bearer = "x" * 590 + " Authorization: Bearer\n" + "X" * 40
+    plan(lab, bearer=[(1, bearer)], rejects=[(4, leak)], once=[(4, leak), (0, "ok")])
+    assert ": could not run ([REDACTED])" in shown(edit("bearer"))
+    assert ": rejected ([REDACTED])" in shown(edit("rejects"))
+    assert ": could not run ([REDACTED])" in shown(edit("once"))
+    assert "[REDACTED]: survives (exit 0)" in shown(edit("fine"), name=SECRET)
+    # git names the file that is missing, and an exception names the clone.
+    lost = edit("fine").replace("hash.rs", SECRET + ".rs")
+    assert ": does not apply ([REDACTED])" in shown(lost)
+    monkeypatch.setattr(replay, "_stage", Mock(side_effect=OSError(f"no {SECRET}")))
+    assert ": could not run ([REDACTED])" in shown(edit("fine"))
+    monkeypatch.undo()
+
+
+def test_gate_reasons_are_redacted(
+    lab: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusal = GateDecision(False, Verdict.REJECTED_HOSTILE, "policy: " + SECRET)
+    gate = Mock(return_value=Mock(inspect=Mock(return_value=refusal)))
+    monkeypatch.setattr(replay, "PatchGuardGate", gate)
+    assert run(lab, capsys, edit("fine")) == (1, ["rejected ([REDACTED])"])
 
 
 def test_gate_rejects_before_any_code_runs(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -134,7 +261,11 @@ def test_bench_sees_the_callers_toolchain(
     assert "/toolchains /usr/bin:/bin:/extra" in line
 
 
-def test_help_warns_about_isolation(capsys: pytest.CaptureFixture[str]) -> None:
+def test_help_states_the_limits(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         replay.main(["--help"])
-    assert "isolated Witness or a disposable VM" in capsys.readouterr().out
+    text = " ".join(capsys.readouterr().out.split())
+    assert "isolated Witness or a disposable VM" in text
+    assert "one sampled pass, not proof: the bench draws random probes" in text
+    assert "Repeat the replay several times before relying on it" in text
+    assert "redacted on a best effort basis" in text

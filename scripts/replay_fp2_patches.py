@@ -9,13 +9,20 @@ pinned toolchain, make, g++) are looked up in the caller's PATH and RUSTUP_HOME.
 FLASHPROVE_REPO must be a full clone. The gate cannot read the pinned commit from a shallow one.
 
 Verdicts:
-  survives        the pack's verifier command passed and its output is valid
-  rejected        the gate refused the patch, or the verifier failed twice with the same exit
-                  code while the unpatched base passed in between
+  survives        one run of the pack's verifier command exited 0 with valid output. That is one
+                  sampled pass, not proof: the bench draws random probes, so a bad patch can pass
+                  once. Repeat the replay several times before relying on it.
+  rejected        the gate refused the patch, without running it. Or the bench reported a wrong
+                  answer by the candidate itself (a false accept, a missed proof of work, a
+                  different output or a different refusal) in two patched runs, of the same kind
+                  both times, while the unpatched base passed in between.
   does not apply  `git apply` refuses the patch on the pinned base
-  could not run   anything else: missing tools, timeouts, a base that fails too, or a failure
-                  that did not repeat. Read the reason: some of the bench's probes are random,
-                  so a bad patch can fail once and then pass.
+  could not run   everything else, even if it repeats: missing tools, compile errors, timeouts,
+                  full disks, killed processes, refused valid proofs, invalid output, a failing
+                  base. The patch may still be at fault, so read the reason.
+
+Shown text is redacted on a best effort basis, so check it before sharing. A suspected credential
+blanks the whole reason or path.
 
 Exit code: 0 if all survive, 1 if any is rejected or does not apply, 2 if any could not run.
 """
@@ -24,16 +31,19 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.adapters.flashprove2 import build_fp2_problem
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.contracts import ProblemSpec, Verdict, fp2
+from swarmlab.harness._secret_guard import redact_secrets
 from swarmlab.sandbox.flashprove_mirror import build_narrow_mirror, fp2_budget
 from swarmlab.sandbox.local import LocalProcessBackend
 from swarmlab.sandbox.protocol import ExecutionRequest
@@ -42,11 +52,48 @@ SURVIVES = "survives"
 REJECTED = "rejected"
 NO_APPLY = "does not apply"
 NOT_RUN = "could not run"
-# The driver's own codes: 1 is a failed check, 4 a false accept or a broken pin.
-# 2 (usage), 3 (missing tool), 124 (deadline) and signals say nothing about the patch.
-REJECTING_EXITS = (1, 4)
+# What the pinned driver says, with exit 4, when the candidate itself gave a wrong answer. It
+# uses that code and some of these words for killed processes and broken scratch files too, so a
+# candidate's return code, where shown, must be one that accepts a toy proof.
+ACCEPT_CODES = {fp2.FP2_INDEX: ("0",), fp2.FP2_FAST: ("4", "5")}
+EVIDENCE = (
+    ("false accept", r"accepted .+"),
+    (
+        "false accept",
+        r"candidate accepted or failed to refuse .+ \((oracle rc=1, )?candidate rc=(?P<rc>-?\d+)\)",
+    ),
+    ("false accept", r"candidate accepted fresh invalid proof \S+ \(rc=(?P<rc>-?\d+)\)"),
+    ("false accept", r"candidate fv failed/diverged on invalid proof \S+ \(rc=(?P<rc>-?\d+)\)"),
+    ("missed proof of work", r"candidate missed the proof of work in .+: ['\"]NO: .+"),
+    ("different output", r"candidate (verifier output|fv hold) diverged from base oracle"),
+    ("different output", r"candidate output diverged from base oracle on \S+"),
+    ("different output", r"candidate fv diverged on \S+"),
+    (
+        "different refusal",
+        r"candidate refusal diverged on .+ \(oracle=['\"]NO: .+, candidate=['\"]NO: .+\)",
+    ),
+)
+# fv reports every panic as a refusal, also one that a failed system call caused.
+SYSTEM_ERROR = re.compile(r"`Err` value|\bOs \{|os error")
 
-Result = tuple[str, str]
+
+class Result(NamedTuple):
+    verdict: str
+    reason: str
+    # The kind of wrong answer, only for a rejection by the bench.
+    kind: str = ""
+
+
+def _wrong_answer(problem_id: str, returncode: int, stderr: str) -> str:
+    """The kind of wrong answer that the driver's only line of output proves, or ``""``."""
+    text = stderr.strip()
+    if returncode != 4 or SYSTEM_ERROR.search(text):
+        return ""
+    for kind, pattern in EVIDENCE:
+        if match := re.fullmatch("REJECTED_VACUOUS: " + pattern, text):
+            code = match.groupdict().get("rc")
+            return kind if code is None or code in ACCEPT_CODES[problem_id] else ""
+    return ""
 
 
 def _stage(problem: ProblemSpec, repo: Path, root: Path) -> None:
@@ -83,13 +130,16 @@ def _bench(problem: ProblemSpec, root: Path) -> Result:
         ExecutionRequest(root, command, spec.timeout_seconds, {})
     )
     if out.timed_out or out.is_truncated:
-        return NOT_RUN, "verifier timed out" if out.timed_out else "verifier output truncated"
+        cause = "timed out" if out.timed_out else "output truncated"
+        return Result(NOT_RUN, "verifier " + cause)
     if out.returncode:
-        verdict = REJECTED if out.returncode in REJECTING_EXITS else NOT_RUN
-        return verdict, f"exit {out.returncode}: {out.stderr}"
+        reason = f"exit {out.returncode}: {out.stderr}"
+        kind = _wrong_answer(problem.problem_id, out.returncode, out.stderr)
+        return Result(REJECTED, f"{kind}, {reason}", kind) if kind else Result(NOT_RUN, reason)
     if fp2.fp2_invalid_output(problem.problem_id, out.stdout, command=spec.command):
-        return REJECTED, "exit 0: " + fp2.fp2_rejection_reason(problem.problem_id)
-    return SURVIVES, "exit 0"
+        # Only the frozen driver writes this, and it reports a wrong answer by a nonzero exit.
+        return Result(NOT_RUN, "exit 0 with invalid output")
+    return Result(SURVIVES, "exit 0")
 
 
 def _run(problem: ProblemSpec, repo: Path, patch: str | None) -> Result:
@@ -100,40 +150,43 @@ def _run(problem: ProblemSpec, repo: Path, patch: str | None) -> Result:
         if patch is not None:
             check = _apply(root, patch, "--check")
             if check.returncode == 1:
-                return NO_APPLY, check.stderr.decode(errors="replace")
+                return Result(NO_APPLY, check.stderr.decode(errors="replace"))
             gate = PatchGuardGate(mirror=repo).inspect(problem, patch)
             reason = "gate: " + (gate.reason or "no reason given")
             if gate.verdict is Verdict.ERROR:
-                return NOT_RUN, reason
+                return Result(NOT_RUN, reason)
             if not gate.ok:
                 # It applies to the mirror, so a gate that says otherwise failed itself.
                 failed = check.returncode == 0 and "does not apply" in reason
-                return NOT_RUN if failed else REJECTED, reason
+                return Result(NOT_RUN if failed else REJECTED, reason)
             if check.returncode or _apply(root, patch).returncode:
-                return NOT_RUN, "git apply failed"
+                return Result(NOT_RUN, "git apply failed")
         return _bench(problem, root)
 
 
 def replay(problem: ProblemSpec, repo: Path, patch: str) -> Result:
     try:
         first = _run(problem, repo, patch)
-        if first[0] != REJECTED or not first[1].startswith("exit "):
+        if not first.kind:
             return first
-        # A full disk or a killed process fails the driver with the same exit codes.
         base = _run(problem, repo, None)
-        if base[0] != SURVIVES:
-            return NOT_RUN, f"the unpatched base fails too: {base[1]}"
+        if base.verdict != SURVIVES:
+            return Result(NOT_RUN, f"the unpatched base fails too: {base.reason}")
         again = _run(problem, repo, patch)
-        if again[0] != REJECTED or again[1].split(":")[0] != first[1].split(":")[0]:
-            return NOT_RUN, f"failure did not repeat, first {first[1]}; then {again[1]}"
+        if again.kind != first.kind:
+            return Result(
+                NOT_RUN, f"failure did not repeat, first {first.reason}; then {again.reason}"
+            )
         return first
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        return NOT_RUN, f"{type(exc).__name__}: {exc}"
+        return Result(NOT_RUN, f"{type(exc).__name__}: {exc}")
 
 
 def _line(text: str, limit: int = 600) -> str:
-    """Tool output may come from the patch, so keep it on one line and printable."""
-    flat = "".join(c if c.isprintable() else "?" for c in " ".join(text.split()))
+    """Tool output may come from the patch: redact it, then keep it short and on one line."""
+    flat = " ".join(redact_secrets(text).split())
+    # Again, because joined lines can form a new match.
+    flat = redact_secrets("".join(c if c.isprintable() else "?" for c in flat))
     return flat if len(flat) <= limit else flat[:limit] + "..."
 
 
@@ -152,11 +205,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             patch = path.read_bytes().decode()
         except (OSError, ValueError) as exc:
-            verdict, reason = NOT_RUN, f"unreadable patch: {type(exc).__name__}"
+            result = Result(NOT_RUN, f"unreadable patch: {type(exc).__name__}")
         else:
-            verdict, reason = replay(problem, args.repo, patch)
-        verdicts.add(verdict)
-        print(f"{_line(str(path))}: {verdict} ({_line(reason)})", flush=True)
+            result = replay(problem, args.repo, patch)
+        verdicts.add(result.verdict)
+        print(f"{_line(str(path))}: {result.verdict} ({_line(result.reason)})", flush=True)
     return 2 if NOT_RUN in verdicts else int(verdicts != {SURVIVES})
 
 
