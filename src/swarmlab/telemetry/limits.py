@@ -100,12 +100,17 @@ def read_artifact(
     try:
         with directory_fd(root, relative.parent) as parent:
             fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as handle:
+            try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("non-regular artifact")
                 if info.st_size > limit:
                     raise ValueError("artifact byte budget exceeded")
+                handle = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 return bounded(handle, limit, update)
     except OSError:
         raise ValueError("missing or inaccessible artifact") from None

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import io
 import json
 import os
 import sqlite3
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -30,6 +32,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
 )
 from swarmlab.telemetry import (
+    artifacts,
     flusher,
     limits,
     trace_bundle,
@@ -126,6 +129,17 @@ def test_limits_read_artifact_rejects_bad_limit_empty_name_oversized_and_fifo(
         read_artifact(tmp_path, Path("pipe.fifo"), 16)
 
 
+def test_limits_read_artifact_directory_does_not_leak_fds(tmp_path: Path) -> None:
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    fd_dir = Path("/proc/self/fd") if Path("/proc/self/fd").exists() else Path("/dev/fd")
+    baseline = len(os.listdir(fd_dir))
+    for _ in range(16):
+        with pytest.raises(ValueError, match="non-regular artifact"):
+            read_artifact(tmp_path, Path("subdir"), 1024)
+    assert len(os.listdir(fd_dir)) == baseline
+
+
 # ---------------------------------------------------------------- store.py
 
 
@@ -138,12 +152,24 @@ def test_store_rejects_symlink_and_nul_paths(tmp_path: Path) -> None:
     with pytest.raises(TelemetryStoreError, match="symlinked"):
         TelemetryStore(link_db)
 
+    # Symlinked parent directory (e.g. run-dir symlink or macOS /tmp -> /private/tmp)
+    # is resolved cleanly, while a symlinked target file inside it is still rejected.
     real_dir = tmp_path / "dir"
     real_dir.mkdir()
     link_dir = tmp_path / "linkdir"
     link_dir.symlink_to(real_dir)
+    with TelemetryStore(link_dir / "t.db") as store:
+        store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=0, ts_ms=0, payload={"ok": 1})
+        assert store.count_events("run-a") == 1
+        exported = link_dir / "out.ndjson"
+        assert store.export_ndjson("run-a", exported) == 1
+        assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+    assert (real_dir / "t.db").is_file()
+
+    nested_link_db = real_dir / "nested-link.db"
+    nested_link_db.symlink_to(real_db)
     with pytest.raises(TelemetryStoreError, match="symlinked"):
-        TelemetryStore(link_dir / "t.db")
+        TelemetryStore(link_dir / "nested-link.db")
 
     with pytest.raises(TelemetryStoreError, match="invalid store path"):
         TelemetryStore(str(tmp_path / "bad\x00.db"))
@@ -252,10 +278,44 @@ def test_store_iter_events_validates_bounds_columns_and_strict_json(tmp_path: Pa
             list(store.iter_events("run-a"))
 
 
+def test_store_iter_events_snapshot_semantics_during_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_mod, "ITER_BATCH_SIZE", 2)
+    with TelemetryStore(tmp_path / "snap.db") as store:
+        for i in range(5):
+            store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=i, ts_ms=i, payload={"i": i})
+
+        # Appending on the same connection during multi-batch iteration stops at the
+        # initial snapshot boundary (seq 1..5) and does not yield newly appended events.
+        seen: list[int] = []
+        for ev in store.iter_events("run-a"):
+            seen.append(ev.seq)
+            store.append(
+                "run-a",
+                kind=EventKind.METRIC_SAMPLE,
+                tick=100 + ev.seq,
+                ts_ms=100 + ev.seq,
+                payload={"added": ev.seq},
+            )
+        assert seen == [1, 2, 3, 4, 5]
+        assert store.count_events("run-a") == 10
+
+        # Snapshot upper bound is also captured eagerly at iter_events() call time.
+        pending_iter = store.iter_events("run-a")
+        store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=200, ts_ms=200)
+        assert [ev.seq for ev in pending_iter] == list(range(1, 11))
+        assert store.count_events("run-a") == 11
+
+
 def test_store_export_ndjson_is_atomic_and_refuses_symlinks(tmp_path: Path) -> None:
     with TelemetryStore(tmp_path / "t.db") as store:
         store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=0, ts_ms=0, payload={"n": 1})
         store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=1, ts_ms=1, payload={"n": 2})
+
+        good_out = tmp_path / "good.ndjson"
+        assert store.export_ndjson("run-a", good_out) == 2
+        assert stat.S_IMODE(good_out.stat().st_mode) == 0o600
 
         victim = tmp_path / "victim.txt"
         victim.write_text("keep-me", encoding="utf-8")
@@ -313,6 +373,148 @@ def test_flusher_parameter_bounds_and_orphan_cleanup(
     assert load_and_verify_bundle(tmp_path, "run-1").manifest == old
     assert [p.name for p in (run_dir / "chunks").iterdir()] == [Path(old.chunks[0].path).name]
     assert [p.name for p in (run_dir / "keyframes").iterdir()] == [Path(old.keyframes[0].path).name]
+
+    # Failure while writing a keyframe (before manifest publication is attempted)
+    # must also clean up the newly written chunk.
+    def fail_on_keyframe(root: Path, relative: Path, data: bytes) -> None:
+        if relative.parent.name == "keyframes":
+            raise OSError("keyframe write failed")
+        real_write(root, relative, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "_write_atomic", fail_on_keyframe)
+        with pytest.raises(OSError, match="keyframe write failed"):
+            flush_bundle([ev1, ev2], tmp_path, "run-1", detail_level="full")
+
+    assert load_and_verify_bundle(tmp_path, "run-1").manifest == old
+    assert [p.name for p in (run_dir / "chunks").iterdir()] == [Path(old.chunks[0].path).name]
+    assert [p.name for p in (run_dir / "keyframes").iterdir()] == [Path(old.keyframes[0].path).name]
+
+
+@pytest.mark.parametrize(
+    ("run_id", "exc_factory", "expected_exc"),
+    [
+        ("run-eio", lambda: OSError(errno.EIO, "dir fsync EIO"), OSError),
+        ("run-ki", KeyboardInterrupt, KeyboardInterrupt),
+    ],
+)
+def test_flusher_preserves_new_artifacts_if_manifest_replace_already_succeeded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_id: str,
+    exc_factory: Any,
+    expected_exc: type[BaseException],
+) -> None:
+    ev1 = build_event(run_id=run_id, seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    ev2 = build_event(run_id=run_id, seq=2, tick=1, ts_ms=1, kind=EventKind.METRIC_SAMPLE)
+    flush_bundle([ev1], tmp_path, run_id, detail_level="full")
+
+    real_replace = artifacts.os.replace
+    real_fsync = artifacts.os.fsync
+    manifest_replaced = False
+
+    def spy_replace(src: Any, dst: Any, **kwargs: Any) -> None:
+        nonlocal manifest_replaced
+        real_replace(src, dst, **kwargs)
+        if dst == flusher.MANIFEST_NAME:
+            manifest_replaced = True
+
+    def fail_dir_fsync_after_manifest(fd: int) -> None:
+        if manifest_replaced and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise exc_factory()
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.os, "replace", spy_replace)
+        patch.setattr(artifacts.os, "fsync", fail_dir_fsync_after_manifest)
+        with pytest.raises(expected_exc):
+            flush_bundle([ev1, ev2], tmp_path, run_id, detail_level="full")
+
+    assert manifest_replaced
+    # New manifest is live on disk, so its chunks/keyframes MUST NOT have been deleted.
+    verified = load_and_verify_bundle(tmp_path, run_id)
+    assert verified.manifest.event_count == 2
+    assert [e.seq for e in verified.events] == [1, 2]
+
+
+def test_flusher_preserves_new_artifacts_when_post_failure_manifest_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev1 = build_event(run_id="run-unreadable", seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    ev2 = build_event(run_id="run-unreadable", seq=2, tick=1, ts_ms=1, kind=EventKind.METRIC_SAMPLE)
+    flush_bundle([ev1], tmp_path, "run-unreadable", detail_level="full")
+
+    real_write = flusher._write_atomic
+    real_read_state = flusher._read_manifest_state
+    calls = 0
+
+    def fail_after_manifest_replace(root: Path, relative: Path, data: bytes) -> None:
+        real_write(root, relative, data)
+        if relative.name == flusher.MANIFEST_NAME:
+            raise OSError(errno.EIO, "post-replace error")
+
+    def unreadable_second_read(root: Path, run: Path) -> tuple[str, bytes | None]:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            return ("unknown", None)
+        return real_read_state(root, run)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "_write_atomic", fail_after_manifest_replace)
+        patch.setattr(flusher, "_read_manifest_state", unreadable_second_read)
+        with pytest.raises(OSError, match="post-replace error"):
+            flush_bundle([ev1, ev2], tmp_path, "run-unreadable", detail_level="full")
+
+    # Because manifest state could not be confirmed unchanged, new artifacts stay intact.
+    verified = load_and_verify_bundle(tmp_path, "run-unreadable")
+    assert verified.manifest.event_count == 2
+    assert [e.seq for e in verified.events] == [1, 2]
+
+
+def test_flusher_handles_over_4096_vm_agent_episodes(tmp_path: Path) -> None:
+    episode_count = 4200
+    events = [
+        build_event(
+            run_id="run-long-fleet",
+            seq=i,
+            tick=i,
+            ts_ms=i * 10,
+            kind=EventKind.VM_LIFECYCLE,
+            vm_id=f"vm-{i:05d}",
+            agent_id=f"agent-{i:05d}",
+            cohort="c0",
+            payload={"state": "stopped"},
+        )
+        for i in range(1, episode_count + 1)
+    ]
+    manifest = flush_bundle(events, tmp_path, "run-long-fleet", detail_level="full")
+    assert manifest.event_count == episode_count
+    verified = load_and_verify_bundle(tmp_path, "run-long-fleet")
+    assert len(verified.events) == episode_count
+    assert len(verified.keyframes[-1].vms) == episode_count
+    assert len(verified.keyframes[-1].cohorts["c0"]["agents"]) == episode_count
+
+
+def test_flusher_clear_previous_stops_before_deleting_when_stale_limit_exceeded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev = build_event(run_id="run-stale", seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    manifest = flush_bundle([ev], tmp_path, "run-stale", detail_level="full")
+    run_dir = bundle_run_dir(tmp_path, "run-stale")
+    chunks_dir = run_dir / "chunks"
+    extra = [f"{i:06d}-{'0' * 64}.ndjson.gz" for i in range(2, 5)]
+    for name in extra:
+        (chunks_dir / name).write_bytes(b"stale")
+    before = sorted(p.name for p in chunks_dir.iterdir())
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "MAX_STALE_ARTIFACTS", 2)
+        with pytest.raises(BundleVerificationError, match="stale artifact directory limit"):
+            flusher._clear_previous(
+                tmp_path, run_dir.relative_to(tmp_path), {manifest.chunks[0].path}
+            )
+    # Budget exceeded before deletion: zero files removed.
+    assert sorted(p.name for p in chunks_dir.iterdir()) == before
 
 
 def test_flusher_fold_keyframe_and_verify_bounds(
@@ -573,6 +775,72 @@ def test_trace_bundle_strict_json_zip_bound_and_summary_nan(
     non_canonical_gz = gzip.compress(b"{}\n", mtime=12345)
     with pytest.raises(BundleVerificationError):
         trace_bundle.decode_gzip(non_canonical_gz, 1024)
+
+
+def test_trace_bundle_verify_trace_enforces_gzip_budget_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    db_path = tmp_path / "telemetry.db"
+    with TelemetryStore(db_path) as store:
+        store.append(
+            "run-gz",
+            kind=EventKind.BOARD_POST,
+            tick=1,
+            ts_ms=100,
+            payload={"body": "A" * 4096},
+        )
+        store.append(
+            "run-gz",
+            kind=EventKind.BOARD_POST,
+            tick=2,
+            ts_ms=200,
+            payload={"body": "B" * 4096},
+        )
+
+    def _empty_datasets(
+        _ledger: LedgerStore, _rows: list[TrajectoryRecord], dataset_dir: Path
+    ) -> dict[str, int]:
+        for name in ("rlvr.jsonl", "sft.jsonl", "dpo.jsonl"):
+            (dataset_dir / name).write_bytes(b"")
+        return {"rlvr": 0, "sft": 0, "dpo": 0}
+
+    out = tmp_path / "release-gz"
+    build_trace(
+        ledger_dir,
+        out,
+        "run-gz",
+        DetailLevel.FULL,
+        db_path,
+        None,
+        (),
+        _noop_scrub,
+        _empty_datasets,
+        all_problems=True,
+        allow_empty=True,
+    )
+    _, data = verify_trace(out, _noop_scrub, allow_empty=True)
+    gz_entries = [(name, body) for name, body in data.items() if name.endswith(".gz")]
+    assert len(gz_entries) >= 2
+    decompressed_sizes = [
+        len(trace_bundle.decode_gzip(body, trace_bundle.MAX_DECOMPRESSED_CHUNK_BYTES))
+        for _, body in gz_entries
+    ]
+    total_decompressed = sum(decompressed_sizes)
+    assert total_decompressed > decompressed_sizes[0] > 256
+
+    # Single-artifact budget enforcement inside verify_trace() itself.
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_bundle, "MAX_DECOMPRESSED_TOTAL_BYTES", 256)
+        with pytest.raises(BundleVerificationError, match="byte budget exceeded"):
+            verify_trace(out, _noop_scrub, allow_empty=True)
+
+    # Cumulative budget enforcement across multiple .gz artifacts inside verify_trace().
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_bundle, "MAX_DECOMPRESSED_TOTAL_BYTES", total_decompressed - 1)
+        with pytest.raises(BundleVerificationError, match="byte budget exceeded"):
+            verify_trace(out, _noop_scrub, allow_empty=True)
 
 
 def test_trace_bundle_build_refuses_symlinks_and_path_traversal_ids(

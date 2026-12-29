@@ -107,37 +107,44 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
     def walk(folder_fd: int, prefix: str, depth: int) -> None:
         nonlocal remaining, visited
-        for name in os.listdir(folder_fd):
-            visited += 1
-            if visited > MAX_TRACE_FILES:
-                raise ValueError("bundle too large")
-            st = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-            rel = f"{prefix}/{name}" if prefix else name
-            if stat.S_ISLNK(st.st_mode):
-                raise ValueError("symlink")
-            if stat.S_ISDIR(st.st_mode):
-                if depth >= MAX_TRACE_DEPTH:
-                    raise ValueError("bundle too deep")
-                child_fd = os.open(name, dir_flags, dir_fd=folder_fd)
-                try:
-                    walk(child_fd, rel, depth + 1)
-                finally:
-                    os.close(child_fd)
-            elif stat.S_ISREG(st.st_mode):
-                fd = os.open(name, file_flags, dir_fd=folder_fd)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode):
-                        raise ValueError("not a regular file")
-                    if info.st_size > remaining:
-                        raise ValueError("bundle too large")
-                    body = bounded(stream, remaining)
-                if len(body) != info.st_size:
-                    raise ValueError("file changed")
-                remaining -= len(body)
-                result[rel] = body
-            else:
-                raise ValueError("not a regular file")
+        with os.scandir(folder_fd) as entries:
+            for entry in entries:
+                visited += 1
+                if visited > MAX_TRACE_FILES:
+                    raise ValueError("bundle too large")
+                name = entry.name
+                st = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+                rel = f"{prefix}/{name}" if prefix else name
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError("symlink")
+                if stat.S_ISDIR(st.st_mode):
+                    if depth >= MAX_TRACE_DEPTH:
+                        raise ValueError("bundle too deep")
+                    child_fd = os.open(name, dir_flags, dir_fd=folder_fd)
+                    try:
+                        walk(child_fd, rel, depth + 1)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    fd = os.open(name, file_flags, dir_fd=folder_fd)
+                    try:
+                        info = os.fstat(fd)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError("not a regular file")
+                        if info.st_size > remaining:
+                            raise ValueError("bundle too large")
+                        stream = os.fdopen(fd, "rb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with stream:
+                        body = bounded(stream, remaining)
+                    if len(body) != info.st_size:
+                        raise ValueError("file changed")
+                    remaining -= len(body)
+                    result[rel] = body
+                else:
+                    raise ValueError("not a regular file")
 
     try:
         walk(root_fd, "", 0)

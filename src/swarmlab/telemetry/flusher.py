@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import bisect
 import fcntl
 import hashlib
 import io
@@ -92,9 +93,9 @@ MAX_KEYFRAME_BYTES = 4 << 20
 MAX_VERIFIED_EVENTS = 50000
 MAX_BUNDLE_BYTES = 64 << 20
 MAX_STRING_DEPTH = 64
-MAX_KEYFRAME_VMS = 4096
+MAX_KEYFRAME_VMS = MAX_VERIFIED_EVENTS
 MAX_KEYFRAME_COHORTS = 1024
-MAX_KEYFRAME_FRONTIER = 4096
+MAX_KEYFRAME_FRONTIER = MAX_VERIFIED_EVENTS
 MAX_STALE_ARTIFACTS = 100_000
 
 _STALE_ARTIFACT = re.compile(r"^[0-9]{6}(?:-[a-f0-9]{64})?\.(?:ndjson|json)\.gz$")
@@ -160,11 +161,12 @@ def _fold(state: dict[str, Any], event: SwarmEvent) -> None:
         entry["events"] = int(entry["events"]) + 1
         entry["last_tick"] = event.tick
         agents = cast("list[str]", entry["agents"])
-        if event.agent_id is not None and event.agent_id not in agents:
-            if len(agents) >= MAX_KEYFRAME_VMS:
-                raise ValueError("keyframe cohort agent cardinality limit exceeded")
-            agents.append(event.agent_id)
-            agents.sort()
+        if event.agent_id is not None:
+            pos = bisect.bisect_left(agents, event.agent_id)
+            if pos == len(agents) or agents[pos] != event.agent_id:
+                if len(agents) >= MAX_KEYFRAME_VMS:
+                    raise ValueError("keyframe cohort agent cardinality limit exceeded")
+                agents.insert(pos, event.agent_id)
     if event.kind is EventKind.VM_LIFECYCLE and event.vm_id is not None:
         if event.vm_id not in vms and len(vms) >= MAX_KEYFRAME_VMS:
             raise ValueError("keyframe vm cardinality limit exceeded")
@@ -229,17 +231,31 @@ def fold_keyframe(
     return snapshot, current
 
 
+def _has_entry(parent_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def _clear_previous(root: Path, run: Path, keep: set[str]) -> None:
     for sub in ("chunks", "keyframes"):
         if not _safe(root, run / sub).exists():
             continue
         with directory_fd(root, run / sub) as parent:
-            names = os.listdir(parent)
-            if len(names) > MAX_STALE_ARTIFACTS:
-                raise BundleVerificationError("stale artifact directory limit exceeded")
-            for name in names:
-                if _STALE_ARTIFACT.fullmatch(name) and f"{sub}/{name}" not in keep:
-                    os.unlink(name, dir_fd=parent)
+            stale: list[str] = []
+            seen = 0
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > MAX_STALE_ARTIFACTS:
+                        raise BundleVerificationError("stale artifact directory limit exceeded")
+                    name = entry.name
+                    if _STALE_ARTIFACT.fullmatch(name) and f"{sub}/{name}" not in keep:
+                        stale.append(name)
+            for name in stale:
+                os.unlink(name, dir_fd=parent)
 
 
 def _artifact_exists(root: Path, relative: Path) -> bool:
@@ -249,6 +265,18 @@ def _artifact_exists(root: Path, relative: Path) -> bool:
             return True
     except (OSError, ValueError):
         return False
+
+
+def _read_manifest_state(root: Path, run: Path) -> tuple[str, bytes | None]:
+    try:
+        with directory_fd(root, run) as parent:
+            try:
+                os.stat(MANIFEST_NAME, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return ("absent", None)
+        return ("present", read_artifact(root, run / MANIFEST_NAME, MAX_MANIFEST_BYTES))
+    except (OSError, ValueError):
+        return ("unknown", None)
 
 
 def _cleanup_created(root: Path, run: Path, created: Sequence[str]) -> None:
@@ -314,7 +342,7 @@ def flush_bundle(
     run = run_dir.relative_to(root)
     with directory_fd(root, run, create=True) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
-        if PRIVATE_MARKER in os.listdir(parent):
+        if _has_entry(parent, PRIVATE_MARKER):
             raise BundleVerificationError("refusing to publish into a private checkpoint directory")
         return _write_generation(
             root,
@@ -345,6 +373,9 @@ def _write_generation(
     keyframe_refs: list[KeyframeRef] = []
     created: list[str] = []
     state: dict[str, Any] | None = None
+    manifest_attempted = False
+    prior_manifest: tuple[str, bytes | None] = ("unknown", None)
+    manifest_bytes: bytes | None = None
     try:
         for index, start in enumerate(range(0, len(projected), max_events_per_chunk), 1):
             batch = projected[start : start + max_events_per_chunk]
@@ -358,9 +389,9 @@ def _write_generation(
                 raise ValueError("bundle byte budget exceeded")
             chunk_path = f"chunks/{index:06d}-{hashlib.sha256(chunk_bytes).hexdigest()}.ndjson.gz"
             existed = _artifact_exists(root, run / chunk_path)
-            _write_atomic(root, run / chunk_path, chunk_bytes)
             if not existed:
                 created.append(chunk_path)
+            _write_atomic(root, run / chunk_path, chunk_bytes)
             chunk_refs.append(
                 ChunkRef(
                     index=index,
@@ -390,9 +421,9 @@ def _write_generation(
                 f"keyframes/{index:06d}-{hashlib.sha256(keyframe_bytes).hexdigest()}.json.gz"
             )
             existed = _artifact_exists(root, run / keyframe_path)
-            _write_atomic(root, run / keyframe_path, keyframe_bytes)
             if not existed:
                 created.append(keyframe_path)
+            _write_atomic(root, run / keyframe_path, keyframe_bytes)
             keyframe_refs.append(
                 KeyframeRef(
                     index=index,
@@ -416,9 +447,19 @@ def _write_generation(
         manifest_bytes = _manifest_bytes(manifest)
         if len(manifest_bytes) > min(MAX_MANIFEST_BYTES, budget):
             raise ValueError("manifest byte budget exceeded")
+        prior_manifest = _read_manifest_state(root, run)
+        manifest_attempted = True
         _write_atomic(root, run / MANIFEST_NAME, manifest_bytes)
     except BaseException:
-        _cleanup_created(root, run, created)
+        if not manifest_attempted:
+            _cleanup_created(root, run, created)
+        elif prior_manifest[0] != "unknown":
+            current_manifest = _read_manifest_state(root, run)
+            if current_manifest == prior_manifest and current_manifest != (
+                "present",
+                manifest_bytes,
+            ):
+                _cleanup_created(root, run, created)
         raise
     _clear_previous(root, run, {ref.path for ref in (*chunk_refs, *keyframe_refs)})
     return manifest
@@ -443,7 +484,7 @@ def load_and_verify_bundle(bundle_dir: Path | str, run_id: str) -> VerifiedBundl
     try:
         with directory_fd(root, run_dir.relative_to(root)) as parent:
             fcntl.flock(parent, fcntl.LOCK_SH)
-            if PRIVATE_MARKER in os.listdir(parent):
+            if _has_entry(parent, PRIVATE_MARKER):
                 raise BundleVerificationError("private checkpoint is not a public DVR bundle")
             return _verify(root, run_dir, run_id)
     except OSError:

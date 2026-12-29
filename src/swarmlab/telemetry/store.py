@@ -90,12 +90,20 @@ class TelemetryStore:
         if "\x00" in raw_path:
             raise TelemetryStoreError("invalid store path")
         self._path = Path(path)
+        connect_path = raw_path
         if raw_path != ":memory:":
-            if self._path.is_symlink() or self._path.parent.is_symlink():
+            if not self._path.name or self._path.name in (".", ".."):
+                raise TelemetryStoreError("invalid store path")
+            if self._path.is_symlink():
                 raise TelemetryStoreError("refusing symlinked store path")
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = self._path.parent.resolve()
+            resolved_target = resolved_parent / self._path.name
+            if resolved_target.is_symlink():
+                raise TelemetryStoreError("refusing symlinked store path")
+            resolved_parent.mkdir(parents=True, exist_ok=True)
+            connect_path = str(resolved_target)
         # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
-        self._conn = sqlite3.connect(raw_path, isolation_level=None, timeout=30.0)
+        self._conn = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
         try:
             # Simultaneous first opens can return SQLITE_BUSY during the WAL switch
             # without invoking SQLite's normal busy handler.
@@ -301,16 +309,28 @@ class TelemetryStore:
     def iter_events(
         self, run_id: str, after_seq: int = 0, limit: int | None = None
     ) -> Iterator[SwarmEvent]:
-        """Yield validated events for ``run_id`` with ``seq > after_seq`` in seq order."""
+        """Yield validated events for ``run_id`` with ``seq > after_seq`` in seq order.
+
+        Captures the snapshot upper bound ``MAX(seq)`` at call time so events
+        appended during iteration are not yielded by the active iterator.
+        """
         if type(after_seq) is not int or not 0 <= after_seq <= MAX_INT64:
             raise TelemetryStoreError("after_seq must be an int between 0 and MAX_INT64")
         if limit is not None and (type(limit) is not int or not 0 <= limit <= MAX_INT64):
             raise TelemetryStoreError("limit must be an int between 0 and MAX_INT64")
+        max_seq = self.latest_seq(run_id)
+        if max_seq <= after_seq or limit == 0:
+            return iter(())
+        return self._stream_events(run_id, after_seq, max_seq, limit)
+
+    def _stream_events(
+        self, run_id: str, after_seq: int, max_seq: int, limit: int | None
+    ) -> Iterator[SwarmEvent]:
         sql = (
             "SELECT run_id, seq, tick, kind, event_json, event_sha256 "
-            "FROM events WHERE run_id = ? AND seq > ? ORDER BY seq"
+            "FROM events WHERE run_id = ? AND seq > ? AND seq <= ? ORDER BY seq"
         )
-        params: tuple[object, ...] = (run_id, after_seq)
+        params: tuple[object, ...] = (run_id, after_seq, max_seq)
         if limit is not None:
             sql += " LIMIT ?"
             params = (*params, limit)
@@ -359,7 +379,8 @@ class TelemetryStore:
         """Mirror a run's raw (unscrubbed) events to NDJSON for local debugging.
 
         This mirror is NOT a public export: it is not scrubbed. Use the flusher
-        for anything that leaves the coordinator.
+        for anything that leaves the coordinator. The output file is published
+        atomically with owner-only permissions (``0o600``).
         """
         raw_out = str(out_path)
         if "\x00" in raw_out:
@@ -367,12 +388,16 @@ class TelemetryStore:
         target = Path(out_path)
         if not target.name or target.name in (".", ".."):
             raise TelemetryStoreError("invalid export path")
-        if target.is_symlink() or target.parent.is_symlink():
+        if target.is_symlink():
             raise TelemetryStoreError("refusing symlinked export path")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_parent = target.parent.resolve()
+        resolved_target = resolved_parent / target.name
+        if resolved_target.is_symlink():
+            raise TelemetryStoreError("refusing symlinked export path")
+        resolved_parent.mkdir(parents=True, exist_ok=True)
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            parent_fd = os.open(target.parent, dir_flags)
+            parent_fd = os.open(resolved_parent, dir_flags)
         except OSError as exc:
             raise TelemetryStoreError("inaccessible export directory") from exc
         tmp_name = f".{target.name}.{secrets.token_hex(12)}.tmp"
@@ -392,7 +417,12 @@ class TelemetryStore:
                 dir_fd=parent_fd,
             )
             try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                try:
+                    handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with handle:
                     for event in self.iter_events(run_id):
                         handle.write(canonical_json(event.model_dump(mode="json")))
                         handle.write("\n")
