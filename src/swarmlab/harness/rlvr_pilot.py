@@ -52,14 +52,17 @@ from swarmlab.contracts import (
     compute_receipt_id,
     compute_trajectory_id,
 )
-from swarmlab.harness.scrub import scrub_text
-from swarmlab.harness.trajectories import (
-    REWARD_ERROR,
-    REWARD_FAIL,
-    REWARD_HOSTILE,
-    REWARD_MAX,
-    REWARD_VACUOUS,
+from swarmlab.core.harness_grounding import (
+    REFUSED,
+    admit,
+    admitted,
+    audit_status,
+    first_mismatch,
+    group_outcome,
+    redaction,
 )
+from swarmlab.harness.scrub import ScrubError, assert_identifiers_clean, scrub_text
+from swarmlab.harness.trajectories import reward_matches_record
 
 DEFAULT_KILL_THRESHOLD_PP = 5.0
 DEFAULT_RISK1_MAX_VACUOUS_RATE = 0.05
@@ -110,91 +113,59 @@ def _normalize_for_leak_check(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _validate_verdict_reward_band(record: TrajectoryRecord, *, lineno: int) -> None:
-    """Enforce ``compute_reward_scalar`` reward bounds per Witness verdict fail-closed."""
-    reward = record.reward_scalar
-    if not math.isfinite(reward):
-        raise RlvrPilotError(f"non-finite reward_scalar at line {lineno}: {reward!r}")
-    if record.verdict is Verdict.REJECTED_HOSTILE:
-        if not math.isclose(reward, REWARD_HOSTILE, abs_tol=_REWARD_TOL):
-            raise RlvrPilotError(
-                f"verdict/reward mismatch at line {lineno}: REJECTED_HOSTILE requires "
-                f"reward={REWARD_HOSTILE}, got {reward!r}"
-            )
-        return
-    if record.verdict is Verdict.REJECTED_VACUOUS:
-        if not math.isclose(reward, REWARD_VACUOUS, abs_tol=_REWARD_TOL):
-            raise RlvrPilotError(
-                f"verdict/reward mismatch at line {lineno}: REJECTED_VACUOUS requires "
-                f"reward={REWARD_VACUOUS}, got {reward!r}"
-            )
-        return
-    if record.verdict in (Verdict.ERROR, Verdict.TIMEOUT):
-        if not math.isclose(reward, REWARD_ERROR, abs_tol=_REWARD_TOL):
-            raise RlvrPilotError(
-                f"verdict/reward mismatch at line {lineno}: {record.verdict.value} requires "
-                f"reward={REWARD_ERROR}, got {reward!r}"
-            )
-        return
-    if record.verdict is Verdict.FAIL:
-        if not math.isclose(reward, REWARD_FAIL, abs_tol=_REWARD_TOL):
-            raise RlvrPilotError(
-                f"verdict/reward mismatch at line {lineno}: FAIL requires "
-                f"reward={REWARD_FAIL}, got {reward!r}"
-            )
-        return
-    if record.verdict is Verdict.PASS:
-        if reward < 0.0 - _REWARD_TOL or reward > REWARD_MAX + _REWARD_TOL:
-            raise RlvrPilotError(
-                f"verdict/reward mismatch at line {lineno}: PASS requires reward in "
-                f"[0.0, {REWARD_MAX}], got {reward!r}"
-            )
-        return
-    raise RlvrPilotError(f"unsupported verdict at line {lineno}: {record.verdict!r}")
+def _require(position: int, check: str, problem: str | None) -> int:
+    """Pass one admission check or raise its problem."""
+    position = admit(position, check, problem is None)
+    if position == REFUSED:
+        raise RlvrPilotError(problem or f"admission check {check} failed")
+    return position
 
 
-def _verify_record_against_ledger(
-    record: TrajectoryRecord,
-    ledger: LedgerStore,
-    *,
-    lineno: int,
-) -> None:
+def _reward_problem(record: TrajectoryRecord, *, lineno: int) -> str | None:
+    """Compare the reward with the ones ``compute_reward_scalar`` gives for this record."""
+    if not math.isfinite(record.reward_scalar):
+        return f"non-finite reward_scalar at line {lineno}: {record.reward_scalar!r}"
+    if reward_matches_record(record, tolerance=_REWARD_TOL):
+        return None
+    return (
+        f"verdict/reward mismatch at line {lineno}: {record.verdict.value} with "
+        f"marginal_delta={record.marginal_delta!r} cannot earn {record.reward_scalar!r}"
+    )
+
+
+def _ledger_problem(record: TrajectoryRecord, ledger: LedgerStore, *, lineno: int) -> str | None:
     """Cross-verify a trajectory's Witness receipt against a canonical LedgerStore."""
     if record.receipt_id is None:
-        raise RlvrPilotError(f"missing receipt_id at line {lineno}")
+        return f"missing receipt_id at line {lineno}"
     try:
         receipt = ledger.load_receipt(record.receipt_id)
     except LedgerError as exc:
-        raise RlvrPilotError(
+        return (
             f"receipt verification failed at line {lineno} for receipt_id={record.receipt_id}: "
             f"{exc}"
-        ) from exc
-
-    expected_receipt_id = compute_receipt_id(receipt)
-    if receipt.receipt_id != expected_receipt_id:
-        raise RlvrPilotError(
-            f"ledger receipt content_id mismatch at line {lineno}: "
-            f"declared={receipt.receipt_id} computed={expected_receipt_id}"
         )
-    if receipt.attempt_id != record.attempt_id:
-        raise RlvrPilotError(
-            f"receipt attempt_id mismatch at line {lineno}: "
-            f"trajectory={record.attempt_id} receipt={receipt.attempt_id}"
-        )
-    if receipt.problem_id != record.problem_id:
-        raise RlvrPilotError(
-            f"receipt problem_id mismatch at line {lineno}: "
-            f"trajectory={record.problem_id!r} receipt={receipt.problem_id!r}"
-        )
-    if receipt.verdict is not record.verdict:
-        raise RlvrPilotError(
-            f"receipt verdict mismatch at line {lineno}: "
-            f"trajectory={record.verdict.value} receipt={receipt.verdict.value}"
-        )
+    pairs = (
+        ("content_id", compute_receipt_id(receipt), receipt.receipt_id),
+        ("attempt_id", record.attempt_id, receipt.attempt_id),
+        ("problem_id", record.problem_id, receipt.problem_id),
+        ("verdict", record.verdict.value, receipt.verdict.value),
+        ("metric_value", record.metric_value, receipt.metric_value),
+        ("base_sha", record.base_sha, receipt.replayed_from_base_sha),
+    )
+    mismatch = first_mismatch(pairs)
+    if mismatch is None:
+        return None
+    expected, actual = next((a, b) for name, a, b in pairs if name == mismatch)
+    side = "computed" if mismatch == "content_id" else "trajectory"
+    return f"receipt {mismatch} mismatch at line {lineno}: {side}={expected!r} receipt={actual!r}"
 
 
-def _assert_no_residual_secrets(record: TrajectoryRecord) -> None:
-    """Fail closed if any text field in a supposedly scrubbed trajectory still contains secrets."""
+def _secret_problem(record: TrajectoryRecord) -> str | None:
+    """Find text or identifiers of a supposedly scrubbed trajectory that still hold secrets."""
+    try:
+        assert_identifiers_clean(record)
+    except ScrubError as exc:
+        return f"trajectory {record.trajectory_id} failed defense-in-depth secret check: {exc}"
     fields_to_check: list[tuple[str, str]] = [
         ("patch_diff", record.patch_diff),
         ("model.family", record.model.family),
@@ -207,25 +178,27 @@ def _assert_no_residual_secrets(record: TrajectoryRecord) -> None:
         if step.reasoning_content:
             fields_to_check.append((f"steps[{idx}].reasoning_content", step.reasoning_content))
     for field_name, text in fields_to_check:
-        _, hits = scrub_text(text)
-        if hits:
-            raise RlvrPilotError(
+        cleaned, hits = scrub_text(text)
+        if redaction(False, hits, cleaned != text) == "refuse":
+            return (
                 f"trajectory {record.trajectory_id} failed defense-in-depth secret check "
                 f"in {field_name} ({hits} redaction hit(s))"
             )
+    return None
 
 
-def _assert_no_content_leakage(
+def _leakage_problem(
     record: TrajectoryRecord,
     forbidden_snippets: Sequence[tuple[str, str]],
     *,
     lineno: int,
-) -> None:
-    """Reject any trajectory whose diff or step summaries contain held-out source text."""
+) -> str | None:
+    """Find held-out source text in the diff or in any step text that reaches a completion."""
     if not forbidden_snippets:
-        return
+        return None
     fields = [("patch_diff", record.patch_diff)]
     for idx, step in enumerate(record.steps):
+        fields.append((f"steps[{idx}].tool_name", step.tool_name))
         fields.append((f"steps[{idx}].input_summary", step.input_summary))
         fields.append((f"steps[{idx}].output_summary", step.output_summary))
         if step.reasoning_content:
@@ -236,10 +209,27 @@ def _assert_no_content_leakage(
         unmarked = _normalize_for_leak_check(re.sub(r"(?m)^[+-]", "", text))
         for label, snippet in forbidden_snippets:
             if snippet in plain or snippet in unmarked:
-                raise RlvrPilotError(
+                return (
                     f"held-out content leakage detected at line {lineno} in {field_name} "
                     f"(matched held-out artifact {label!r})"
                 )
+    return None
+
+
+def _split_problem(
+    record: TrajectoryRecord, held_out: set[str], allowed: set[str] | None, *, lineno: int
+) -> str | None:
+    if record.problem_id in held_out:
+        return (
+            f"held-out leakage detected at line {lineno}: "
+            f"problem_id={record.problem_id!r} belongs to held_out split"
+        )
+    if allowed is not None and record.problem_id not in allowed:
+        return (
+            f"trajectory at line {lineno} has problem_id={record.problem_id!r} "
+            "outside allowed train split"
+        )
+    return None
 
 
 class Risk1AuditAttestation(BaseModel):
@@ -481,8 +471,9 @@ def load_verified_rlvr_trajectories(
     - No duplicate JSON keys or malformed records.
     - ``record.scrubbed is True`` and zero defense-in-depth secret hits.
     - Canonical 64-hex ``receipt_id`` plus optional ``LedgerStore`` receipt
-      cross-verification (existence, content_id, attempt_id, problem_id, verdict).
-    - Strict ``compute_reward_scalar`` reward bounds per Witness verdict.
+      cross-verification (existence, content_id, attempt_id, problem_id, verdict,
+      metric_value, base_sha).
+    - A reward that ``compute_reward_scalar`` can give for the verdict and marginal delta.
     - ``record.trajectory_id == compute_trajectory_id(record)``.
     - No duplicate ``trajectory_id`` rows.
     - Zero held-out leakage by ``problem_id`` AND by normalized held-out source
@@ -529,41 +520,53 @@ def load_verified_rlvr_trajectories(
         except ValidationError as exc:
             raise RlvrPilotError(f"invalid TrajectoryRecord at line {lineno}: {exc}") from exc
 
-        if not record.scrubbed:
-            raise RlvrPilotError(
-                f"refusing unscrubbed trajectory {record.trajectory_id} at line {lineno}"
-            )
-        if record.receipt_id is None or not _HEX64_RE.fullmatch(record.receipt_id):
-            raise RlvrPilotError(
-                f"refusing trajectory {record.trajectory_id} at line {lineno} without "
-                "a canonical Witness receipt_id"
-            )
+        position = _require(
+            0,
+            "scrubbed",
+            None
+            if record.scrubbed
+            else f"refusing unscrubbed trajectory {record.trajectory_id} at line {lineno}",
+        )
+        position = _require(
+            position,
+            "receipt",
+            None
+            if record.receipt_id is not None and _HEX64_RE.fullmatch(record.receipt_id)
+            else f"refusing trajectory {record.trajectory_id} at line {lineno} without "
+            "a canonical Witness receipt_id",
+        )
         expected_id = compute_trajectory_id(record)
-        if record.trajectory_id != expected_id:
-            raise RlvrPilotError(
-                f"trajectory_id mismatch at line {lineno}: "
-                f"declared={record.trajectory_id} computed={expected_id}"
-            )
-        if record.trajectory_id in seen_ids:
-            raise RlvrPilotError(f"duplicate trajectory_id {record.trajectory_id} at line {lineno}")
+        position = _require(
+            position,
+            "address",
+            None
+            if record.trajectory_id == expected_id
+            else f"trajectory_id mismatch at line {lineno}: "
+            f"declared={record.trajectory_id} computed={expected_id}",
+        )
+        position = _require(
+            position,
+            "fresh",
+            None
+            if record.trajectory_id not in seen_ids
+            else f"duplicate trajectory_id {record.trajectory_id} at line {lineno}",
+        )
         seen_ids.add(record.trajectory_id)
-
-        if record.problem_id in held_out_set:
-            raise RlvrPilotError(
-                f"held-out leakage detected at line {lineno}: "
-                f"problem_id={record.problem_id!r} belongs to held_out split"
-            )
-        if allowed_set is not None and record.problem_id not in allowed_set:
-            raise RlvrPilotError(
-                f"trajectory at line {lineno} has problem_id={record.problem_id!r} "
-                "outside allowed train split"
-            )
-
-        _validate_verdict_reward_band(record, lineno=lineno)
-        if ledger is not None:
-            _verify_record_against_ledger(record, ledger, lineno=lineno)
-        _assert_no_residual_secrets(record)
-        _assert_no_content_leakage(record, normalized_forbidden, lineno=lineno)
+        position = _require(
+            position, "split", _split_problem(record, held_out_set, allowed_set, lineno=lineno)
+        )
+        position = _require(position, "reward", _reward_problem(record, lineno=lineno))
+        position = _require(
+            position,
+            "ledger",
+            None if ledger is None else _ledger_problem(record, ledger, lineno=lineno),
+        )
+        position = _require(position, "secrets", _secret_problem(record))
+        position = _require(
+            position, "leakage", _leakage_problem(record, normalized_forbidden, lineno=lineno)
+        )
+        if not admitted(position):
+            raise RlvrPilotError(f"incomplete admission at line {lineno}")
         records.append(record)
 
     if not records:
@@ -599,16 +602,16 @@ def build_grpo_training_examples(
     for key in sorted(grouped):
         problem_id, base_sha, prompt_sha = key
         group = sorted(grouped[key], key=lambda r: r.trajectory_id)
-        if len(group) < min_group_size:
-            undersized_groups_dropped += 1
-            dropped_records += len(group)
-            continue
-
         rewards = [rec.reward_scalar for rec in group]
         mean_r = sum(rewards) / len(rewards)
         variance = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
         std_r = math.sqrt(variance)
-        has_signal = std_r > _STD_EPSILON
+        outcome = group_outcome(len(group), min_group_size, std_r > _STD_EPSILON)
+        if outcome == "undersized":
+            undersized_groups_dropped += 1
+            dropped_records += len(group)
+            continue
+        has_signal = outcome == "informative"
         if has_signal:
             informative_groups += 1
         else:
@@ -683,25 +686,25 @@ def prepare_grpo_pilot_dataset(
         ledger=ledger,
     )
 
+    recorded_audit_sha: str | None = None
+    audit_matches = False
     if risk1_audit_path is not None:
-        attestation, audit_sha = load_and_verify_risk1_audit(
+        attestation, recorded_audit_sha = load_and_verify_risk1_audit(
             risk1_audit_path,
             expected_source_sha256=source_sha,
         )
-        if attestation.audited_passes != sum(r.verdict is Verdict.PASS for r in records):
-            raise RlvrPilotError("Risk 1 audited_passes does not match input PASS count")
-        audit_status: Risk1InputProvenance = "audited"
-        recorded_audit_sha: str | None = audit_sha
-        recorded_override = False
-    elif allow_unaudited_input:
-        audit_status = "unaudited_override"
-        recorded_audit_sha = None
-        recorded_override = True
-    else:
+        audit_matches = attestation.audited_passes == sum(
+            r.verdict is Verdict.PASS for r in records
+        )
+    status = audit_status(risk1_audit_path is not None, audit_matches, allow_unaudited_input)
+    if status == "refused":
         raise RlvrPilotError(
-            "refusing unaudited RLVR input: provide --risk1-audit attestation bound to "
+            "Risk 1 audited_passes does not match input PASS count"
+            if risk1_audit_path is not None
+            else "refusing unaudited RLVR input: provide --risk1-audit attestation bound to "
             "the input JSONL SHA-256, or pass --allow-unaudited-input explicitly"
         )
+    provenance: Risk1InputProvenance = "audited" if status == "audited" else "unaudited_override"
 
     grouped = build_grpo_training_examples(
         records,
@@ -740,9 +743,9 @@ def prepare_grpo_pilot_dataset(
         created_at=datetime.now(UTC),
         source_jsonl_sha256=source_sha,
         prepared_jsonl_sha256=prepared_sha,
-        risk1_audit_status=audit_status,
+        risk1_audit_status=provenance,
         risk1_audit_sha256=recorded_audit_sha,
-        allow_unaudited_input=recorded_override,
+        allow_unaudited_input=provenance == "unaudited_override",
         ledger_verified=ledger is not None,
         train_problem_ids=train_ids,
         held_out_problem_ids=tuple(sorted(set(held_out_problem_ids))),
