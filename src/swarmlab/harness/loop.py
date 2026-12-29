@@ -28,6 +28,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     sha256_text,
 )
+from swarmlab.core.harness_turns import Schedule, Turn
 from swarmlab.harness.model_adapter import ModelAdapter, ModelProposal
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory
@@ -106,12 +107,15 @@ def _frontier_promotion(
     the frontier: it is promoted with ``marginal_delta == 0.0``. Non-PASS
     verdicts and non-finite metrics never promote.
     """
-    if verdict is not Verdict.PASS or metric_value is None or not math.isfinite(metric_value):
-        return False, 0.0
-    if reference_best is None:
-        return True, 0.0
-    delta = compute_marginal_delta(direction, reference_best, metric_value)
-    return delta > 0.0, delta
+    passed = verdict is Verdict.PASS
+    delta = (
+        compute_marginal_delta(direction, reference_best, metric_value)
+        if passed and metric_value is not None and math.isfinite(metric_value)
+        else 0.0
+    )
+    return Turn("pass" if passed else "fail", "", metric_value, delta).promotes(
+        reference_best
+    ), delta
 
 
 def _format_frontier_context(
@@ -596,6 +600,33 @@ class ResearchLoop:
         reference_best = (
             baseline_or_best if baseline_or_best is not None else problem.baseline_metric
         )
+        schedule = Schedule(
+            (id(adapter),), 1, turns_cap, metric=reference_best, parent=parent_attempt_id
+        )
+        episode, _ = self.run_scheduled_episode(
+            schedule, problem, adapter, contributor_id, task, frontier_context, seen_patches, ledger
+        )
+        return episode
+
+    def run_scheduled_episode(
+        self,
+        schedule: Schedule,
+        problem: ProblemSpec,
+        adapter: ModelAdapter,
+        contributor_id: str,
+        task: BoardTask | None,
+        frontier_context: str | None,
+        seen_patches: set[str] | None,
+        ledger: LedgerStore | None,
+    ) -> tuple[RepairEpisodeOutcome, Schedule]:
+        """Consume one participant's slots and return the next admission cursor."""
+        if schedule.done or schedule.adapters[schedule.index] != id(adapter):
+            raise ValueError("adapter is not scheduled")
+        reference_best, parent_attempt_id, turns_cap = (
+            schedule.metric,
+            schedule.parent,
+            schedule.cap,
+        )
         base_context = (
             frontier_context
             if frontier_context is not None
@@ -605,7 +636,8 @@ class ResearchLoop:
         turns: list[IterationOutcome] = []
         carried_steps: list[ToolStep] = []
 
-        for turn_index in range(1, turns_cap + 1):
+        while True:
+            turn_index = schedule.used + 1
             context = _format_repair_context(
                 base_context,
                 turns,
@@ -638,11 +670,16 @@ class ResearchLoop:
                 _persist_outcome(ledger, outcome)
             turns.append(outcome)
 
-            if outcome.receipt.verdict is Verdict.PASS:
-                break
-            if outcome.timed_out_phase == "proposal":
-                # Do not invoke a potentially stateful adapter again while the
-                # abandoned proposal thread may still be running.
+            schedule = schedule.settle(
+                Turn(
+                    outcome.timed_out_phase
+                    or ("pass" if outcome.receipt.verdict is Verdict.PASS else "fail"),
+                    outcome.attempt.attempt_id,
+                    outcome.receipt.metric_value,
+                    outcome.marginal_delta,
+                )
+            )
+            if not schedule.used:
                 break
 
             carried_steps = list(outcome.trajectory.steps)
@@ -660,7 +697,7 @@ class ResearchLoop:
             turns=tuple(turns),
             final=final,
             repaired=final.receipt.verdict is Verdict.PASS,
-        )
+        ), schedule
 
     def run_budget(
         self,
@@ -690,29 +727,13 @@ class ResearchLoop:
         current_best: float | None = (
             initial_best if initial_best is not None else problem.baseline_metric
         )
-        best_attempt_id: str | None = None
+        schedule = Schedule((id(adapter),), max_iterations, turns_cap, metric=current_best)
         outcomes: list[IterationOutcome] = []
         seen_patches: set[str] = set()
-
-        for _ in range(max_iterations):
-            context = _format_frontier_context(problem, current_best, best_attempt_id, outcomes)
-            episode = self.run_repair_episode(
-                problem=problem,
-                adapter=adapter,
-                contributor_id=contributor_id,
-                baseline_or_best=current_best,
-                task=task,
-                max_repair_turns=turns_cap,
-                parent_attempt_id=best_attempt_id,
-                frontier_context=context,
-                seen_patches=seen_patches,
-                ledger=ledger,
+        while not schedule.done:
+            context = _format_frontier_context(problem, schedule.metric, schedule.parent, outcomes)
+            episode, schedule = self.run_scheduled_episode(
+                schedule, problem, adapter, contributor_id, task, context, seen_patches, ledger
             )
             outcomes.extend(episode.turns)
-            if episode.final.timed_out_phase == "proposal":
-                break
-            if episode.final.promoted and episode.final.receipt.metric_value is not None:
-                current_best = episode.final.receipt.metric_value
-                best_attempt_id = episode.final.attempt.attempt_id
-
         return outcomes

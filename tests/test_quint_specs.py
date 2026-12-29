@@ -17,6 +17,8 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 LIFECYCLES = (
+    "task_ownership",
+    "harness_turns",
     "relay_lineage",
     "gateway_lease_lifecycle",
     RLVR,
@@ -69,6 +71,17 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample task_ownership inv_create step=overwrite seed=35 exit=1",
+        "PASS counterexample task_ownership inv_claim step=steal seed=35 exit=1",
+        "PASS counterexample task_ownership inv_complete step=foreign seed=35 exit=1",
+        "PASS counterexample task_ownership inv_dependency step=bypass seed=35 exit=1",
+        "PASS counterexample task_ownership inv_release step=reopen seed=35 exit=1",
+        "PASS counterexample harness_turns inv_slots step=extra seed=35 exit=1",
+        "PASS counterexample harness_turns inv_quarantine step=forget seed=35 exit=1",
+        "PASS counterexample harness_turns inv_alias step=split seed=35 exit=1",
+        "PASS counterexample harness_turns inv_solved step=repeatSolved seed=35 exit=1",
+        "PASS counterexample harness_turns inv_promotion step=regress seed=35 exit=1",
+        "PASS counterexample harness_turns inv_parent step=move seed=35 exit=1",
         "PASS counterexample relay_lineage inv_seed_trusted_promoted step=buggySeedStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_seed_digest_matches step=buggyDigestStep seed=35 exit=1",
         "PASS counterexample relay_lineage inv_handoff_no_prose step=buggyProseStep seed=35 exit=1",

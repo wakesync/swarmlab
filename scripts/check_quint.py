@@ -25,6 +25,23 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 FIXED = {
+    "task_ownership": (
+        ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
+        ("contention", "released", "direct", "waiting", "terminal"),
+    ),
+    "harness_turns": (
+        (
+            "inv_slots",
+            "inv_quarantine",
+            "inv_alias",
+            "inv_solved",
+            "inv_promotion",
+            "inv_parent",
+            "inv_cursor",
+            "inv_terminal",
+        ),
+        ("repaired", "capped", "pinned", "sharedTimeout", "skipped", "timedOut"),
+    ),
     "relay_lineage": (
         (
             "inv_seed_trusted_promoted",
@@ -186,6 +203,17 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("task_ownership", "overwrite", 35, "inv_create"),
+    ("task_ownership", "steal", 35, "inv_claim"),
+    ("task_ownership", "foreign", 35, "inv_complete"),
+    ("task_ownership", "bypass", 35, "inv_dependency"),
+    ("task_ownership", "reopen", 35, "inv_release"),
+    ("harness_turns", "extra", 35, "inv_slots"),
+    ("harness_turns", "forget", 35, "inv_quarantine"),
+    ("harness_turns", "split", 35, "inv_alias"),
+    ("harness_turns", "repeatSolved", 35, "inv_solved"),
+    ("harness_turns", "regress", 35, "inv_promotion"),
+    ("harness_turns", "move", 35, "inv_parent"),
     ("relay_lineage", "buggySeedStep", 35, "inv_seed_trusted_promoted"),
     ("relay_lineage", "buggyDigestStep", 35, "inv_seed_digest_matches"),
     ("relay_lineage", "buggyProseStep", 35, "inv_handoff_no_prose"),

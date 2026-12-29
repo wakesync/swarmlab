@@ -15,6 +15,7 @@ from typing import cast
 import yaml
 
 from swarmlab.contracts import BoardTask, TaskStatus
+from swarmlab.core.task_ownership import Operation, Task, decide
 
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 
@@ -174,7 +175,8 @@ class TaskBoard:
             validated_deps.append(valid_dep)
 
         path = self._task_path(valid_id)
-        if path.exists():
+        initial = decide(Task("present" if path.exists() else "missing"), "create", initial=status)
+        if initial.reason:
             raise FileExistsError(f"Task already exists: {valid_id}")
 
         now = created_at if created_at is not None else datetime.now(UTC)
@@ -183,7 +185,7 @@ class TaskBoard:
             problem_id=problem_id,
             title=title,
             description=description,
-            status=status,
+            status=TaskStatus(initial.task.status),
             claimed_by=None,
             depends_on=tuple(validated_deps),
             tags=tuple(tags),
@@ -193,86 +195,57 @@ class TaskBoard:
         self._publish_new_task(task)
         return task
 
-    def _assert_dependencies_completed(self, task: BoardTask) -> None:
+    def _dependency_error(self, task: BoardTask) -> str | None:
         for dep_id in task.depends_on:
             try:
                 dep_task = self.load_task(dep_id)
-            except FileNotFoundError as exc:
-                raise TaskBoardError(
-                    f"Task {task.task_id!r} depends on missing task {dep_id!r}"
-                ) from exc
+            except FileNotFoundError:
+                return f"Task {task.task_id!r} depends on missing task {dep_id!r}"
             if dep_task.status is not TaskStatus.COMPLETED:
-                raise TaskBoardError(
+                return (
                     f"Task {task.task_id!r} blocked by unfinished dependency "
                     f"{dep_id!r} (status={dep_task.status.value})"
                 )
+        return None
 
     def claim_task(self, task_id: str, contributor_id: str) -> BoardTask:
         """Claim an open task whose dependencies are all completed."""
-        contributor = contributor_id.strip()
-        if not contributor:
-            raise TaskBoardError("contributor_id must be non-empty")
-
-        with self._task_lock(task_id):
-            task = self.load_task(task_id)
-            if task.status is not TaskStatus.OPEN or task.claimed_by is not None:
-                raise TaskBoardError(
-                    f"Task {task.task_id!r} cannot be claimed (status={task.status.value}, "
-                    f"claimed_by={task.claimed_by!r})"
-                )
-
-            self._assert_dependencies_completed(task)
-
-            updated = task.model_copy(
-                update={
-                    "status": TaskStatus.CLAIMED,
-                    "claimed_by": contributor,
-                    "updated_at": datetime.now(UTC),
-                }
-            )
-            self._write_task(updated)
-            return updated
+        return self._transition(task_id, "claim", contributor_id.strip())
 
     def complete_task(self, task_id: str, contributor_id: str) -> BoardTask:
-        """Mark a task completed by its claiming contributor."""
-        contributor = contributor_id.strip()
-        if not contributor:
-            raise TaskBoardError("contributor_id must be non-empty")
-
-        with self._task_lock(task_id):
-            task = self.load_task(task_id)
-            if task.status is TaskStatus.COMPLETED:
-                raise TaskBoardError(f"Task {task.task_id!r} is already completed")
-            if task.status is TaskStatus.BLOCKED:
-                raise TaskBoardError(f"Task {task.task_id!r} is blocked and cannot be completed")
-            if task.status is TaskStatus.CLAIMED and task.claimed_by != contributor:
-                raise TaskBoardError(
-                    f"Task {task.task_id!r} is claimed by {task.claimed_by!r}, not {contributor!r}"
-                )
-
-            self._assert_dependencies_completed(task)
-
-            updated = task.model_copy(
-                update={
-                    "status": TaskStatus.COMPLETED,
-                    "claimed_by": contributor,
-                    "updated_at": datetime.now(UTC),
-                }
-            )
-            self._write_task(updated)
-            return updated
+        """Complete an open task directly or finish one's own claim."""
+        return self._transition(task_id, "complete", contributor_id.strip())
 
     def release_task(self, task_id: str) -> BoardTask:
-        """Release a claimed or blocked task back to open status."""
+        """Administratively reopen any nonterminal task."""
+        return self._transition(task_id, "release", None)
+
+    def _transition(self, task_id: str, op: Operation, actor: str | None) -> BoardTask:
+        if actor == "":
+            raise TaskBoardError("contributor_id must be non-empty")
         with self._task_lock(task_id):
             task = self.load_task(task_id)
-            if task.status is TaskStatus.COMPLETED:
-                raise TaskBoardError(f"Cannot release completed task {task.task_id!r}")
-
+            state = Task(task.status, task.claimed_by)
+            decision = decide(state, op, actor)
+            dependency_error = None
+            if decision.reason == "read":
+                dependency_error = self._dependency_error(task)
+                decision = decide(state, op, actor, dependencies=dependency_error is None)
+            if decision.reason:
+                messages = {
+                    "terminal": f"Cannot release completed task {task_id!r}",
+                    "unavailable": f"Task {task_id!r} cannot be claimed (status={task.status.value}, claimed_by={task.claimed_by!r})",
+                    "completed": f"Task {task_id!r} is already completed",
+                    "blocked": f"Task {task_id!r} is blocked and cannot be completed",
+                    "foreign": f"Task {task_id!r} is claimed by {task.claimed_by!r}, not {actor!r}",
+                }
+                raise TaskBoardError(
+                    dependency_error or messages.get(decision.reason, decision.reason)
+                )
             updated = task.model_copy(
                 update={
-                    "status": TaskStatus.OPEN,
-                    "claimed_by": None,
+                    "status": TaskStatus(decision.task.status),
+                    "claimed_by": decision.task.owner,
                     "updated_at": datetime.now(UTC),
                 }
             )

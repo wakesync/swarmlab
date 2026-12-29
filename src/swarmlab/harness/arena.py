@@ -34,6 +34,7 @@ from swarmlab.contracts import (
     validate_lineage,
     verify_frontier_determinism,
 )
+from swarmlab.core.harness_turns import Schedule
 from swarmlab.harness.loop import IterationOutcome, RepairEpisodeOutcome, ResearchLoop, VerifierFn
 from swarmlab.harness.model_adapter import ModelAdapter
 from swarmlab.harness.scrub import scrub_text
@@ -417,7 +418,6 @@ class ArenaRunner:
         *,
         suite: bool,
     ) -> TaskBenchmarkResult:
-        abandoned: set[int] = set()
         active = self._effective_participants(participants)
         turns_cap = self._effective_turns()
         problem = entry.problem
@@ -435,9 +435,6 @@ class ArenaRunner:
         all_outcomes: list[IterationOutcome] = []
         seen_patches: set[str] = set()
         passing_patch_hashes: set[str] = set()
-        solved_contributors: set[str] = set()
-        current_best: float | None = problem.baseline_metric
-        best_attempt_id: str | None = None
         best_pass_outcome: IterationOutcome | None = None
         winning_contributor_id: str | None = None
         winning_model_family: str | None = None
@@ -454,7 +451,7 @@ class ArenaRunner:
             *,
             is_round_1: bool,
         ) -> None:
-            nonlocal current_best, best_attempt_id, best_pass_outcome
+            nonlocal best_pass_outcome
             nonlocal winning_contributor_id, winning_model_family, frontier_improved
             nonlocal cost_usd, total_repair_turns, novel_passes, copied_passes
 
@@ -466,7 +463,6 @@ class ArenaRunner:
                 )
             for turn_outcome in episode.turns:
                 if turn_outcome.receipt.verdict is Verdict.PASS:
-                    solved_contributors.add(participant.contributor_id)
                     phash = sha256_text(turn_outcome.attempt.patch_diff)
                     if phash in passing_patch_hashes:
                         copied_passes += 1
@@ -476,85 +472,57 @@ class ArenaRunner:
                     if best_pass_outcome is None:
                         best_pass_outcome = turn_outcome
             all_outcomes.extend(episode.turns)
-            if episode.final.timed_out_phase == "proposal":
-                if suite:
-                    raise RuntimeError(
-                        f"Proposal timeout for {participant.contributor_id} on {problem.problem_id}; "
-                        "cannot continue suite with an abandoned adapter"
-                    )
-                abandoned.add(id(participant.adapter))
-            if episode.final.promoted and episode.final.receipt.metric_value is not None:
-                current_best = episode.final.receipt.metric_value
-                best_attempt_id = episode.final.attempt.attempt_id
+            if suite and episode.final.timed_out_phase == "proposal":
+                raise RuntimeError(
+                    f"Proposal timeout for {participant.contributor_id} on {problem.problem_id}; "
+                    "cannot continue suite with an abandoned adapter"
+                )
+            if episode.final.promoted:
                 best_pass_outcome = episode.final
                 winning_contributor_id = episode.final.attempt.contributor_id
                 winning_model_family = episode.final.attempt.model.family
                 frontier_improved = True
 
-        # Round 1: independent fan-out from the exact same ProblemSpec + base_sha.
-        round_1_outcomes: list[IterationOutcome] = []
-        for participant in active:
-            if id(participant.adapter) in abandoned:
-                continue
-            episode = loop.run_repair_episode(
-                problem=problem,
-                adapter=participant.adapter,
-                contributor_id=participant.contributor_id,
-                baseline_or_best=current_best,
-                max_repair_turns=turns_cap,
-                parent_attempt_id=None,
-                seen_patches=seen_patches,
-                ledger=ledger,
+        grafts = (
+            self._config.grafting_rounds if self._config.enable_grafting and len(active) > 1 else 0
+        )
+        schedule = Schedule(
+            tuple(id(p.adapter) for p in active),
+            1 + grafts,
+            turns_cap,
+            self._config.graft_unsolved_only,
+            metric=problem.baseline_metric,
+        )
+        round_outcomes: list[IterationOutcome] = []
+        context = None
+        while not schedule.done:
+            participant = active[schedule.index]
+            round_no = schedule.round_no
+            episode, schedule = loop.run_scheduled_episode(
+                schedule,
+                problem,
+                participant.adapter,
+                participant.contributor_id,
+                None,
+                context,
+                seen_patches,
+                ledger,
             )
-            _record_episode(participant, episode, is_round_1=True)
-            round_1_outcomes.extend(episode.turns)
-
-        # Optional grafting rounds in multi_model_arena mode.
-        if (
-            self._config.mode == "multi_model_arena"
-            and self._config.enable_grafting
-            and self._config.grafting_rounds > 0
-            and len(active) > 1
-        ):
-            prior_round_outcomes = round_1_outcomes
-            for round_idx in range(2, 2 + self._config.grafting_rounds):
-                graft_targets = (
-                    tuple(p for p in active if p.contributor_id not in solved_contributors)
-                    if self._config.graft_unsolved_only
-                    else active
-                )
-                graft_targets = tuple(p for p in graft_targets if id(p.adapter) not in abandoned)
-                if not graft_targets:
-                    break
-                graft_parent = best_attempt_id
-                graft_ctx = _build_graft_context(
+            _record_episode(participant, episode, is_round_1=round_no == 1)
+            round_outcomes.extend(episode.turns)
+            if schedule.round_no != round_no and not schedule.done:
+                context = _build_graft_context(
                     problem,
-                    round_idx,
-                    current_best,
-                    best_attempt_id,
+                    schedule.round_no,
+                    schedule.metric,
+                    schedule.parent,
                     best_pass_outcome,
-                    prior_round_outcomes,
+                    round_outcomes,
                     max_graft_diff_bytes=self._config.max_graft_diff_bytes,
                     max_diagnostic_bytes=self._config.max_diagnostic_bytes,
                 )
-                next_round_outcomes: list[IterationOutcome] = []
-                for participant in graft_targets:
-                    if id(participant.adapter) in abandoned:
-                        continue
-                    episode = loop.run_repair_episode(
-                        problem=problem,
-                        adapter=participant.adapter,
-                        contributor_id=participant.contributor_id,
-                        baseline_or_best=current_best,
-                        max_repair_turns=turns_cap,
-                        parent_attempt_id=graft_parent,
-                        frontier_context=graft_ctx,
-                        seen_patches=seen_patches,
-                        ledger=ledger,
-                    )
-                    _record_episode(participant, episode, is_round_1=False)
-                    next_round_outcomes.extend(episode.turns)
-                prior_round_outcomes = next_round_outcomes
+                round_outcomes = []
+        current_best, best_attempt_id = schedule.metric, schedule.winner
 
         # Anchor best metrics / winner to canonical compute_frontier replay.
         attempts = [o.attempt for o in all_outcomes]
