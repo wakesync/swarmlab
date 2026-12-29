@@ -11,7 +11,8 @@
 // "older" restores the first export, taken before any request. A journal that then moves
 // counts as forked. The code compares bytes, so repeating the identical requests is no fork there.
 // "damaged" is any bundle whose hashes do not fit. "cut" has hashes made to fit the first event,
-// with the summary digest of the whole log.
+// with the summary digest of the whole log. That digest names who is pending and the totals, so a
+// reservation of zero does not show in it: a cut that loses only those is accepted, and is no edge here.
 module durable_recovery {
   type Slot = { kind: str, ceiling: int, cost: int }
   // Disk: the last barrier (round, spent, losses, posts), the rows on the board and the open tail.
@@ -40,6 +41,9 @@ module durable_recovery {
   pure def rebuild(d: Disk): Cache = { round: d.round, spent: d.spent + total(d.slots, spends),
     reserved: total(d.slots, holds), losses: d.losses + d.pauses, posts: d.posts, pauses: d.pauses,
     paused: d.paused, sku: d.sku, mixed: d.mixed }
+  // What the summary digest of a manifest covers. (Only losses are in it, but in round 0 they equal pauses.)
+  pure def summary(d: Disk): { totals: Cache, pending: Set[str] } =
+    { totals: rebuild(d), pending: AG.filter(a => not(settled(d.slots.get(a)))) }
   pure def moves(rel: str): str = if (rel == "none") "none"
     else if (Set("equal", "restored", "ahead").contains(rel)) "ahead" else "forked"
   // Accepted event: append to the log, fold the same event into the cache.
@@ -106,7 +110,7 @@ module durable_recovery {
     else if (op == "older" and not(x.up) and x.pub.mark == "good") Set(load(x, GEN, FRESH, if (x.pub.disk == GEN) "restored" else "behind"))
     else if (op == "damage" and not(x.up) and x.pub.mark == "good") Set({ ...x, pub: { ...x.pub, mark: "damaged" } })
     // Consistent hashes over a prefix, with the summary digest of the whole log.
-    else if (op == "cut" and not(x.up) and x.pub.mark == "good" and x.pub.disk != GEN) Set({ ...x, pub: { ...x.pub, mark: "cut" } })
+    else if (op == "cut" and not(x.up) and x.pub.mark == "good" and summary(x.pub.disk) != summary(GEN)) Set({ ...x, pub: { ...x.pub, mark: "cut" } })
     else Set()
   }
   pure def succ(x: State, b: Bounds): Set[State] = OPS.map(o => edges(x, o, b, "none")).flatten()
