@@ -26,6 +26,7 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 IG = "inference_gateway_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+RECOVERY = "durable_recovery"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
@@ -326,6 +327,39 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    RECOVERY: (
+        (
+            "inv_sealed_only",
+            "inv_barrier_atomic",
+            "inv_tail_survives",
+            "inv_replay_equal",
+            "inv_budget_cap",
+            "inv_cost_within",
+            "inv_no_rewind",
+            "inv_bundle_exact",
+            "inv_terminal_final",
+            "inv_pause_bound",
+            "inv_tier",
+        ),
+        (
+            "twoRounds",
+            "crashedInSeal",
+            "crashedMidRound",
+            "restoredPaused",
+            "restoredTail",
+            "exportedAhead",
+            "forkRefused",
+            "rewindRefused",
+            "damagedRefused",
+            "cutRefused",
+            "mixedSealed",
+            "backToFirstSku",
+            "limitReached",
+            "capReached",
+            "zeroCeiling",
+            "terminalPaid",
+        ),
+    ),
     ADAPTER_SUBREAPER: (
         (
             "inv_no_double_close",
@@ -525,6 +559,26 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    *(
+        (RECOVERY, f"{fault}Step", 35, inv)
+        for fault, inv in zip(
+            (
+                "eager",
+                "torn",
+                "forget",
+                "stale",
+                "over",
+                "dear",
+                "rewind",
+                "trust",
+                "rewrite",
+                "endless",
+                "pure",
+            ),
+            FIXED[RECOVERY][0],
+            strict=True,
+        )
+    ),
     (ADAPTER_SUBREAPER, "buggyDoubleCloseStep", 35, "inv_no_double_close"),
     (ADAPTER_SUBREAPER, "buggyPipeLeakStep", 35, "inv_pipes_closed_on_settle"),
     (ADAPTER_SUBREAPER, "buggyMaskExitStep", 35, "inv_exit_status_preserved"),

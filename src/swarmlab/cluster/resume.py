@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, 
 
 from swarmlab.cluster.workspace_replay import WorkspaceOracle, apply_delta, workspace_digest
 from swarmlab.contracts.hashing import canonical_json_bytes, canonical_sha256
+from swarmlab.core import durable_recovery as core
 from swarmlab.telemetry.checkpoint import PATCH_BYTES, RecoveryFiles, digest
 from swarmlab.telemetry.limits import confined
 from swarmlab.telemetry.schema import (
@@ -28,7 +29,6 @@ from swarmlab.telemetry.schema import (
     Digest,
     EventKind,
     Identifier,
-    ReproducibilityTier,
     SwarmEvent,
     build_event,
     turn_key,
@@ -106,20 +106,34 @@ class Turn(BaseModel):
 
 @dataclass
 class _Round:
-    index: int
-    watermark: int
+    """The core state, with what only the host knows about the same events."""
+
+    core: core.Round
     frontier: str
     chains: dict[str, str]
-    spent: int
-    losses: int
-    sku: str
-    tier: ReproducibilityTier
-    paused: bool
-    pauses: int
-    reserved_micro: int
-    reserved: dict[str, int]
     staged: dict[str, Turn]
-    terminal: dict[str, tuple[Terminal, int]]
+
+
+def _fact(e: SwarmEvent) -> core.Fact | None:
+    """What an event means to the core. Board, verdict and frontier rows add nothing."""
+    p = e.payload
+    phase = p.get("phase")
+    if e.kind is EventKind.LLM_TURN:
+        return core.Settled(p["agent_id"], "staged", p["cost_micro"])
+    if phase == "turn_reserved" and e.agent_id is not None:
+        return core.Reserved(e.agent_id, p["ceiling_micro"])
+    if phase == "turn_terminal" and e.agent_id is not None:
+        return core.Settled(e.agent_id, "terminal", p["cost_micro"], p["status"])
+    if phase == "paused_preemption":
+        return core.Paused()
+    if phase == "resumed_checkpoint":
+        return core.Resumed(p["gpu_sku"])
+    if phase == "sku_transition":
+        return core.Mixed()
+    if phase == "round_checkpoint":
+        losses = p["preemption_count"]
+        return core.Barrier(e.tick, p["board_seq_watermark"], p["spent_micro"], losses)
+    return None
 
 
 class RoundJournal:
@@ -181,6 +195,12 @@ class RoundJournal:
                     raise ValueError("empty journal")
                 self._agents = frozenset(self._config.agents)
                 self._ordered_agents = tuple(sorted(self._agents))
+                self._rules = core.Rules(
+                    self._agents,
+                    self._config.budget_cap_micro,
+                    self._config.reproducibility_tier == "strict_inference",
+                    MAX_PAUSES_PER_ROUND,
+                )
         except BaseException:
             self.close()
             raise
@@ -188,6 +208,10 @@ class RoundJournal:
     @property
     def config(self) -> RunConfig:
         return self._config.model_copy(deep=True)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._db.in_transaction
 
     def close(self) -> None:
         self._db.close()
@@ -278,88 +302,60 @@ class RoundJournal:
     def _round(self) -> _Round:
         if self._state is not None:
             return self._state
-        cfg = self._config
         last = self._rows("WHERE phase='round_checkpoint' ORDER BY seq DESC LIMIT 1")
         p = last[0].payload if last else {}
-        r = _Round(
-            last[0].tick + 1 if last else 0,
-            p.get("board_seq_watermark", 0),
+        replacement = self._rows("WHERE phase='resumed_checkpoint' ORDER BY seq DESC LIMIT 1")
+        sealed = [fact for e in (*last, *replacement) if (fact := _fact(e))]
+        if self._db.execute("SELECT 1 FROM events WHERE phase='sku_transition' LIMIT 1").fetchone():
+            sealed.append(core.Mixed())
+        tail = self.events_after(last[0].seq if last else 1)
+        staged = [Turn.model_validate(e.payload) for e in tail if e.kind is EventKind.LLM_TURN]
+        self._state = _Round(
+            core.rebuild(self._config.gpu_sku, sealed, [f for e in tail if (f := _fact(e))]),
             p.get("frontier_sha256", _EMPTY),
             p.get("agent_workspaces", {}),
-            p.get("spent_micro", 0),
-            p.get("preemption_count", 0),
-            cfg.gpu_sku,
-            cfg.reproducibility_tier,
-            False,
-            0,
-            0,
-            {},
-            {},
-            {},
+            {t.agent_id: t for t in staged},
         )
-        replacement = self._rows("WHERE phase='resumed_checkpoint' ORDER BY seq DESC LIMIT 1")
-        if replacement:
-            r.sku = replacement[0].payload["gpu_sku"]
-        if self._db.execute("SELECT 1 FROM events WHERE phase='sku_transition' LIMIT 1").fetchone():
-            r.tier = "execution_exact_mixed_sku"
-        for e in self.events_after(last[0].seq if last else 1):
-            self._apply(r, e)
-        self._state = r
-        return r
+        return self._state
 
     def _apply(self, r: _Round, e: SwarmEvent) -> None:
-        p = e.payload
-        phase = p.get("phase")
-        if phase == "turn_reserved" and e.agent_id is not None:
-            r.reserved[e.agent_id] = p["ceiling_micro"]
-            r.reserved_micro += p["ceiling_micro"]
-        elif e.kind is EventKind.LLM_TURN:
-            t = Turn.model_validate(p)
+        fact = _fact(e)
+        if fact is None:
+            return
+        r.core = core.apply(r.core, fact)
+        if e.kind is EventKind.LLM_TURN:
+            t = Turn.model_validate(e.payload)
             r.staged[t.agent_id] = t
-            r.reserved_micro -= r.reserved.pop(t.agent_id)
-            r.spent += t.cost_micro
-        elif phase == "turn_terminal" and e.agent_id is not None:
-            r.terminal[e.agent_id] = (p["status"], p["cost_micro"])
-            r.reserved_micro -= r.reserved.pop(e.agent_id, 0)
-            r.spent += p["cost_micro"]
-        elif phase == "paused_preemption":
-            r.paused = True
-            r.losses += 1
-            r.pauses += 1
-        elif phase == "resumed_checkpoint":
-            r.paused = False
-            r.sku = p["gpu_sku"]
-        elif phase == "sku_transition":
-            r.tier = "execution_exact_mixed_sku"
-        elif phase == "round_checkpoint":
+        elif isinstance(fact, core.Barrier):
+            r.frontier = e.payload["frontier_sha256"]
+            r.chains = e.payload["agent_workspaces"]
             # A reopened journal may have staged turns but no cached trees.
             for agent in r.staged:
                 self._trees.pop(agent, None)
             self._trees.update(self._staged_trees)
             self._staged_trees.clear()
             r.staged.clear()
-            r.terminal.clear()
-            r.pauses = 0
-            r.index += 1
 
-    def _is_pending(self, r: _Round, agent: str) -> bool:
-        return agent in self._agents and agent not in r.staged and agent not in r.terminal
+    def _admit(self, request: core.Request) -> tuple[core.Fact, ...]:
+        return core.admit(self._round().core, request, self._rules)
 
     def _pending(self, r: _Round) -> tuple[str, ...]:
-        return tuple(a for a in self._ordered_agents if self._is_pending(r, a))
+        return tuple(a for a in self._ordered_agents if r.core.pending(a))
 
     def summary_in_transaction(self) -> dict[str, Any]:
         r = self._round()
         return {
             "run_id": self._config.run_id,
-            "round_idx": r.index,
-            "spent_micro": r.spent,
-            "reserved_micro": r.reserved_micro,
-            "losses": r.losses,
-            "tier": r.tier,
-            "paused": r.paused,
-            "gpu_sku": r.sku,
-            "board_seq_watermark": r.watermark,
+            "round_idx": r.core.index,
+            "spent_micro": r.core.spent,
+            "reserved_micro": r.core.reserved,
+            "losses": r.core.losses,
+            "tier": "execution_exact_mixed_sku"
+            if r.core.mixed
+            else self._config.reproducibility_tier,
+            "paused": r.core.paused,
+            "gpu_sku": r.core.sku,
+            "board_seq_watermark": r.core.posts,
             "frontier_sha256": r.frontier,
             "pending_agents": self._pending(r),
         }
@@ -372,17 +368,10 @@ class RoundJournal:
         if type(ceiling) is not int or not 0 <= ceiling < 2**63 or type(round_idx) is not int:
             raise ValueError("invalid reservation")
         with self.transaction():
-            r = self._round()
-            if r.index != round_idx or not self._is_pending(r, agent) or r.paused:
-                raise ValueError("turn not pending")
-            if agent in r.reserved:
-                if r.reserved[agent] != ceiling:
-                    raise ValueError("reservation mismatch")
+            if not self._admit(core.Reserve(round_idx, agent, ceiling)):
                 return
-            if r.spent + r.reserved_micro + ceiling > self._config.budget_cap_micro:
-                raise ValueError("budget cap exceeded")
             self._emit(
-                r.index,
+                round_idx,
                 EventKind.RUN_LIFECYCLE,
                 {"phase": "turn_reserved", "ceiling_micro": ceiling},
                 agent,
@@ -398,18 +387,10 @@ class RoundJournal:
         ):
             raise ValueError("invalid terminal outcome")
         with self.transaction():
-            r = self._round()
-            if r.index == round_idx and r.terminal.get(agent) == (status, cost_micro):
+            if not self._admit(core.Terminal(round_idx, agent, status, cost_micro)):
                 return
-            if (
-                r.index != round_idx
-                or r.paused
-                or not self._is_pending(r, agent)
-                or cost_micro > r.reserved.get(agent, 0)
-            ):
-                raise ValueError("invalid terminal slot or cost")
             self._emit(
-                r.index,
+                round_idx,
                 EventKind.RUN_LIFECYCLE,
                 {"phase": "turn_terminal", "status": status, "cost_micro": cost_micro},
                 agent,
@@ -433,7 +414,7 @@ class RoundJournal:
 
     def workspace(self, agent: str) -> dict[str, str]:
         with self.transaction():
-            return self._workspace(agent, self._round().index).copy()
+            return self._workspace(agent, self._round().core.index).copy()
 
     def stage(self, t: Turn, patch: bytes) -> None:
         t = Turn.model_validate(t.model_dump())
@@ -441,19 +422,19 @@ class RoundJournal:
             raise ValueError("patch digest mismatch")
         with self.transaction():
             r = self._round()
-            if t.round_idx == r.index and r.staged.get(t.agent_id) == t:
+            request = core.Stage(
+                t.round_idx,
+                t.agent_id,
+                t.cost_micro,
+                t.gpu_sku,
+                t.preemption_count_at_commit,
+                repeat=t.round_idx == r.core.index and r.staged.get(t.agent_id) == t,
+            )
+            if not self._admit(request):
                 return
             seed = turn_seed(self._config.run_seed, t.agent_id, t.round_idx)
             key = turn_key(self._config.run_id, t.agent_id, t.round_idx, 0, t.prompt_sha256, seed)
-            if (
-                r.paused
-                or t.round_idx != r.index
-                or t.cost_micro > r.reserved.get(t.agent_id, -1)
-                or t.turn_seed != seed
-                or t.turn_key != key
-                or t.gpu_sku != r.sku
-                or t.preemption_count_at_commit != r.losses
-            ):
+            if t.turn_seed != seed or t.turn_key != key:
                 raise ValueError("turn does not match active reservation or backend")
             if self._config.reproducibility_tier == "strict_inference":
                 profile = tuple(getattr(t, k) for k in _PROFILE_PINS)
@@ -466,14 +447,14 @@ class RoundJournal:
                     )
                 if self._pins != profile:
                     raise ValueError("strict inference profile changed")
-            tree = apply_delta(self._workspace(t.agent_id, r.index), patch)
+            tree = apply_delta(self._workspace(t.agent_id, t.round_idx), patch)
             if (
                 workspace_digest(tree) != t.workspace_sha256
                 or self._config.oracle.verdict(tree) != t.oracle_verdict
             ):
                 raise ValueError("workspace or oracle mismatch")
             self.files.put_patch(patch)
-            self._emit(r.index, EventKind.LLM_TURN, t.model_dump(mode="json"), t.agent_id)
+            self._emit(t.round_idx, EventKind.LLM_TURN, t.model_dump(mode="json"), t.agent_id)
             self._staged_trees[t.agent_id] = tree
 
     def board_chain(self) -> tuple[str, ...]:
@@ -484,57 +465,58 @@ class RoundJournal:
     def seal(self) -> None:
         with self.transaction():
             r = self._round()
-            if self._pending(r) or r.paused:
-                raise ValueError("incomplete or paused round")
+            (barrier,) = self._admit(core.Seal())
+            assert isinstance(barrier, core.Barrier)
             if self._board_head is None:
                 last = self._rows("WHERE kind='board.post' ORDER BY seq DESC LIMIT 1")
                 self._board_head = last[0].payload["post_sha256"] if last else _EMPTY
-            head = self._board_head
+            head, watermark, frontier = self._board_head, r.core.posts, r.frontier
+            chains = {a: r.chains.get(a, _EMPTY) for a in self._config.agents}
             for agent, t in sorted(r.staged.items()):
-                r.watermark += 1
-                head = canonical_sha256((head, r.index, agent, r.watermark, t.board_post_draft))
+                watermark += 1
+                head = canonical_sha256((head, barrier.index, agent, watermark, t.board_post_draft))
                 self._emit(
-                    r.index,
+                    barrier.index,
                     EventKind.BOARD_POST,
-                    {"text": t.board_post_draft, "board_seq": r.watermark, "post_sha256": head},
+                    {"text": t.board_post_draft, "board_seq": watermark, "post_sha256": head},
                     agent,
                 )
                 verdict = {"verdict": t.oracle_verdict, "workspace_sha256": t.workspace_sha256}
-                self._emit(r.index, EventKind.ORACLE_VERDICT, verdict, agent)
+                self._emit(barrier.index, EventKind.ORACLE_VERDICT, verdict, agent)
                 if t.oracle_verdict == "pass":
-                    r.frontier = canonical_sha256((r.frontier, r.index, agent, verdict))
+                    frontier = canonical_sha256((frontier, barrier.index, agent, verdict))
                     self._emit(
-                        r.index, EventKind.FRONTIER_UPDATE, {"frontier_sha256": r.frontier}, agent
+                        barrier.index,
+                        EventKind.FRONTIER_UPDATE,
+                        {"frontier_sha256": frontier},
+                        agent,
                     )
-                r.chains[agent] = canonical_sha256((r.chains.get(agent, _EMPTY), t.patch_sha256))
+                chains[agent] = canonical_sha256((chains[agent], t.patch_sha256))
             self._board_head = head
             self._emit(
-                r.index,
+                barrier.index,
                 EventKind.RUN_LIFECYCLE,
                 {
                     "phase": "round_checkpoint",
-                    "round_idx": r.index,
-                    "board_seq_watermark": r.watermark,
-                    "frontier_sha256": r.frontier,
-                    "agent_workspaces": {a: r.chains.get(a, _EMPTY) for a in self._config.agents},
-                    "spent_micro": r.spent,
-                    "preemption_count": r.losses,
+                    "round_idx": barrier.index,
+                    "board_seq_watermark": barrier.posts,
+                    "frontier_sha256": frontier,
+                    "agent_workspaces": chains,
+                    "spent_micro": barrier.spent,
+                    "preemption_count": barrier.losses,
                 },
             )
 
     def pause(self, backend: str, reason: str) -> None:
         with self.transaction():
             r = self._round()
-            if r.paused:
-                raise ValueError("run already paused")
-            if r.pauses >= MAX_PAUSES_PER_ROUND:
-                raise ValueError("round preemption limit exceeded")
+            self._admit(core.Pause())
             self._emit(
-                r.index,
+                r.core.index,
                 EventKind.RUN_LIFECYCLE,
                 {
                     "phase": "paused_preemption",
-                    "round_idx": r.index,
+                    "round_idx": r.core.index,
                     "pending_agents": self._pending(r),
                     "lost_backend_id": backend,
                     "reason": reason,
@@ -548,27 +530,26 @@ class RoundJournal:
             raise ValueError("invalid SKU policy")
         with self.transaction():
             r = self._round()
-            if not r.paused:
-                raise ValueError("run not paused")
-            if sku != r.sku:
-                if self._config.reproducibility_tier == "strict_inference" and not allow_mixed_sku:
-                    return False
+            facts = self._admit(core.Replace(sku, allow_mixed_sku))
+            if not facts:
+                return False
+            if core.Mixed() in facts:
                 self._emit(
-                    r.index,
+                    r.core.index,
                     EventKind.RUN_LIFECYCLE,
                     {
                         "phase": "sku_transition",
-                        "from_sku": r.sku,
+                        "from_sku": r.core.sku,
                         "to_sku": sku,
                         "reproducibility_tier": "execution_exact_mixed_sku",
                     },
                 )
             self._emit(
-                r.index,
+                r.core.index,
                 EventKind.RUN_LIFECYCLE,
                 {
                     "phase": "resumed_checkpoint",
-                    "from_round_idx": r.index,
+                    "from_round_idx": r.core.index,
                     "resumed_from_manifest_sha256": manifest,
                     "replacement_backend_id": backend,
                     "gpu_sku": sku,
