@@ -21,7 +21,7 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Final, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -45,7 +45,10 @@ CONFIG_FILE: Final = "vm-config.json"
 INTERPRETER: Final = "python3"
 RUN_TIMEOUT_SECONDS: Final = 10
 PACK_TIMEOUT_SECONDS: Final = 60
-MAX_STDOUT_BYTES: Final = 8192
+MAX_STDOUT_BYTES: Final = workers.MAX_OUTPUT_BYTES
+MAX_WORKER_SOURCE_BYTES: Final = 65536
+MAX_GUEST_CONFIG_BYTES: Final = 16384
+MAX_EXIT_CODE: Final = 1024
 REPO_PIN: Final = PackRepoPin(
     repo_url="https://github.com/wakesync/swarmlab.git",
     base_sha="0f5c760ddaa67cc1a228107537c882ad8ef4752c",
@@ -75,13 +78,13 @@ class RegisteredPaper(Frozen):
     """The only paper identity that may use a worker, and what that worker measures."""
 
     benchmark_id: BenchmarkId
-    doi: str
-    title: str
+    doi: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=256)
     metric: Metric
-    minimum_saving: int
+    minimum_saving: int = Field(gt=0, le=workers.MAX_SAVING)
     direction: Literal["lower", "higher"] = "lower"
     threshold_basis: ThresholdBasis
-    fixture_scope: str
+    fixture_scope: str = Field(min_length=1, max_length=1024)
 
 
 REGISTRY: Final = (
@@ -121,8 +124,8 @@ REGISTRY: Final = (
 
 class ClaimCheckSpec(Frozen):
     metric: Metric
-    minimum_saving: int = Field(gt=0, le=10**9)
-    tolerance: int = Field(default=0, ge=0)
+    minimum_saving: int = Field(gt=0, le=workers.MAX_SAVING)
+    tolerance: int = Field(default=0, ge=0, le=workers.MAX_SAVING - 1)
     direction: Literal["lower", "higher"] = "lower"
     invariant: Literal["equal_results"] = "equal_results"
 
@@ -139,7 +142,7 @@ class PaperClaim(Frozen):
     baseline: Arm = "reference"
     proposed: Arm = "optimized"
     backend: Backend = "local_isolated"
-    reps: int = Field(default=3, ge=2, le=16)
+    reps: int = Field(default=3, ge=workers.MIN_REPS, le=workers.MAX_REPS)
 
     @model_validator(mode="after")
     def distinct(self) -> Self:
@@ -181,8 +184,8 @@ class GuestImage(Frozen):
 
 class PaperSpec(Frozen):
     benchmark_id: BenchmarkId
-    title: str
-    doi: str
+    title: str = Field(min_length=1, max_length=256)
+    doi: str = Field(min_length=1, max_length=128)
     claims: tuple[PaperClaim, ...] = Field(min_length=1, max_length=32)
     repo_pin: PackRepoPin = REPO_PIN
     guest: GuestImage | None = None
@@ -209,24 +212,29 @@ class PaperSpec(Frozen):
         return self
 
     def registration(self) -> RegisteredPaper:
-        return next(entry for entry in REGISTRY if entry.benchmark_id == self.benchmark_id)
+        for entry in REGISTRY:
+            if entry.benchmark_id == self.benchmark_id:
+                return entry
+        raise ValueError(f"unknown benchmark_id: {self.benchmark_id!r}")
 
 
 class GuestPlan(Frozen):
     """A manifest and the exact text of the VM configuration file that it pins."""
 
     manifest: dict[str, JsonValue]
-    config_json: str
+    config_json: str = Field(min_length=2, max_length=MAX_GUEST_CONFIG_BYTES)
 
 
 class ExecutionPlan(Frozen):
     claim: PaperClaim
     pack: DeclarativePackSpec
-    runs: tuple[PackVerifySpec, ...]
+    runs: tuple[PackVerifySpec, ...] = Field(max_length=2 * workers.MAX_REPS)
     guest: GuestPlan | None = None
 
 
 def compile_guest_plan(guest: GuestImage, isolation: PackIsolationSpec) -> GuestPlan:
+    guest = GuestImage.model_validate(guest)
+    isolation = PackIsolationSpec.model_validate(isolation)
     config = OpenSwarmJailedRunner(
         OpenSwarmRunnerConfig(
             # File names, as seen from inside the jail.
@@ -236,8 +244,10 @@ def compile_guest_plan(guest: GuestImage, isolation: PackIsolationSpec) -> Guest
             memory_mib=isolation.mem_mib,
         )
     ).build_firecracker_vm_config()
-    config_json = json.dumps(config, sort_keys=True)
-    raw = config_json.encode()
+    config_json = json.dumps(config, sort_keys=True, allow_nan=False)
+    raw = config_json.encode("utf-8")
+    if len(raw) > MAX_GUEST_CONFIG_BYTES:
+        raise ValueError("guest config too large")
     return GuestPlan(
         manifest={
             "schema": MANIFEST_SCHEMA,
@@ -266,9 +276,12 @@ def compile_guest_plan(guest: GuestImage, isolation: PackIsolationSpec) -> Guest
 
 def compile_claim_to_pack_spec(paper: PaperSpec, claim: PaperClaim) -> ExecutionPlan:
     paper = PaperSpec.model_validate(paper)
+    claim = PaperClaim.model_validate(claim)
     if claim not in paper.claims:
         raise ValueError("claim not registered")
     source = Path(workers.__file__).read_text(encoding="utf8")
+    if not 0 < len(source.encode("utf8")) <= MAX_WORKER_SOURCE_BYTES:
+        raise ValueError("worker source size out of bounds")
     worker = (INTERPRETER, "-I", "-S", "-c", f"exec({source!r})")
     runs = tuple(
         PackVerifySpec(
@@ -297,13 +310,16 @@ def compile_claim_to_pack_spec(paper: PaperSpec, claim: PaperClaim) -> Execution
         "direction": claim.check.direction,
         "invariant": claim.check.invariant,
     }
+    paired_claim_json = json.dumps(paired_claim, allow_nan=False)
+    if len(paired_claim_json.encode("utf8")) > workers.MAX_CLAIM_JSON_BYTES:
+        raise ValueError("claim JSON size out of bounds")
     pack = DeclarativePackSpec(
         problem_id=claim.claim_id,
         title=paper.title,
         description=paper.registration().fixture_scope,
         repo_pin=paper.repo_pin,
         verify=PackVerifySpec(
-            command=(*worker, "verify", json.dumps(paired_claim)),
+            command=(*worker, "verify", paired_claim_json),
             metric_key="worst_saving",
             # The sign of a saving already accounts for the claimed direction.
             direction=MetricDirection.MAXIMIZE,
@@ -326,17 +342,25 @@ def compile_claim_to_pack_spec(paper: PaperSpec, claim: PaperClaim) -> Execution
 
 
 class Evidence(Frozen):
-    seed: int = Field(ge=0)
+    seed: int = Field(ge=workers.MIN_SEED, le=workers.MAX_SEED)
     arm: Arm
-    cost: int = Field(gt=0, le=10**9)
+    cost: int = Field(gt=0, le=workers.MAX_COST)
     case: Metric
-    result: tuple[int, ...] = Field(min_length=1, max_length=256)
+    result: tuple[
+        Annotated[int, Field(ge=-workers.MAX_RESULT_ABS, le=workers.MAX_RESULT_ABS)], ...
+    ] = Field(min_length=1, max_length=workers.MAX_RESULT_LEN)
 
 
 def parse_evidence(
     stdout: bytes, spec: PackVerifySpec, case: Metric, arm: Arm, seed: int
 ) -> Evidence:
     """Accept only strict JSON that names the requested case, arm and seed."""
+    if len(stdout) > MAX_STDOUT_BYTES:
+        raise ValueError("worker stdout too large")
+    if type(seed) is not int or not workers.MIN_SEED <= seed <= workers.MAX_SEED:
+        raise ValueError("seed out of bounds")
+    if case not in workers.CASES or arm not in workers.ARMS:
+        raise ValueError("unknown case or arm")
     text = stdout.decode()
     payload = loads_strict_json(text)
     if not isinstance(payload, dict):
@@ -351,30 +375,34 @@ def parse_evidence(
 class RunRecord(Frozen):
     """What one worker process did. The exit code is null when the run timed out."""
 
-    exit_code: int | None
-    stdout_sha256: str
-    stderr_sha256: str
+    exit_code: int | None = Field(ge=-MAX_EXIT_CODE, le=MAX_EXIT_CODE)
+    stdout_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stderr_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ClaimVerificationReceipt(Frozen):
     kind: Literal["swarmlab.paper_claim_receipt.v1"] = RECEIPT_KIND
     benchmark_id: BenchmarkId
-    doi: str
-    claim_id: str
+    doi: str = Field(min_length=1, max_length=128)
+    claim_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")
     backend: Backend
     threshold_basis: ThresholdBasis
-    fixture_scope: str
-    python_version: str
-    run_timeout_seconds: int
-    input_sha256: str
-    pack_sha256: str
-    runs_sha256: str
-    guest_manifest_sha256: str | None
-    runs: tuple[RunRecord, ...]
-    costs: tuple[int, ...]
-    savings: tuple[int, ...]
+    fixture_scope: str = Field(min_length=1, max_length=1024)
+    python_version: str = Field(min_length=1, max_length=128)
+    run_timeout_seconds: int = Field(ge=1, le=PACK_TIMEOUT_SECONDS)
+    input_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pack_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    runs_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    guest_manifest_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    runs: tuple[RunRecord, ...] = Field(max_length=2 * workers.MAX_REPS)
+    costs: tuple[Annotated[int, Field(gt=0, le=workers.MAX_COST)], ...] = Field(
+        max_length=2 * workers.MAX_REPS
+    )
+    savings: tuple[Annotated[int, Field(ge=-workers.MAX_COST, le=workers.MAX_COST)], ...] = Field(
+        max_length=workers.MAX_REPS
+    )
     verdict: Verdict
-    error: str | None = None
+    error: str | None = Field(default=None, min_length=1, max_length=256)
 
     @property
     def receipt_id(self) -> str:
@@ -382,6 +410,8 @@ class ClaimVerificationReceipt(Frozen):
 
 
 def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerificationReceipt:
+    paper = PaperSpec.model_validate(paper)
+    claim = PaperClaim.model_validate(claim)
     plan = compile_claim_to_pack_spec(paper, claim)
     entry = paper.registration()
     # Sibling claims cannot affect this verdict, so they stay out of its receipt.
@@ -391,6 +421,12 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
     savings: list[int] = []
 
     def receipt(verdict: Verdict, error: str | None = None) -> ClaimVerificationReceipt:
+        valid_timeouts = [
+            spec.timeout_seconds
+            for spec in plan.runs
+            if type(spec.timeout_seconds) is int
+            and 1 <= spec.timeout_seconds <= PACK_TIMEOUT_SECONDS
+        ]
         return ClaimVerificationReceipt(
             benchmark_id=entry.benchmark_id,
             doi=entry.doi,
@@ -400,9 +436,7 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
             fixture_scope=entry.fixture_scope,
             # Workers run under sys.executable, so this is their interpreter too.
             python_version=f"{platform.python_implementation()} {platform.python_version()}",
-            run_timeout_seconds=max(
-                (spec.timeout_seconds for spec in plan.runs), default=RUN_TIMEOUT_SECONDS
-            ),
+            run_timeout_seconds=max(valid_timeouts, default=RUN_TIMEOUT_SECONDS),
             input_sha256=digest("input", claim_input.model_dump(mode="json")),
             pack_sha256=plan.pack.spec_sha256(),
             runs_sha256=digest("runs", [spec.model_dump(mode="json") for spec in plan.runs]),
@@ -420,9 +454,17 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
 
     if len(plan.runs) != 2 * claim.reps:
         return receipt("EXECUTION_ERROR", "incomplete experiment plan")
-    if any(spec.command[0] != INTERPRETER for spec in plan.runs):
+    if any(len(spec.command) < 2 or spec.command[0] != INTERPRETER for spec in plan.runs):
         return receipt("EXECUTION_ERROR", "unexpected interpreter")
+    if any(
+        type(spec.timeout_seconds) is not int
+        or not 1 <= spec.timeout_seconds <= PACK_TIMEOUT_SECONDS
+        for spec in plan.runs
+    ):
+        return receipt("EXECUTION_ERROR", "invalid run timeout")
     if claim.backend == "firecracker_spec":
+        if plan.guest is None:
+            return receipt("EXECUTION_ERROR", "missing guest plan")
         return receipt("INCONCLUSIVE", workers.GUEST_ERROR)
     try:
         with TemporaryDirectory() as base:
@@ -453,6 +495,8 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
         return receipt("EXECUTION_ERROR", "TimeoutExpired")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return receipt("EXECUTION_ERROR", type(exc).__name__)
+    if len(evidence) != 2 * claim.reps:
+        return receipt("EXECUTION_ERROR", "incomplete evidence")
     savings, verdict, error = workers.judge(
         [(e.cost, e.result) for e in evidence],
         claim.check.direction,
@@ -463,14 +507,17 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
 
 
 def verify_paper(paper: PaperSpec) -> tuple[ClaimVerificationReceipt, ...]:
+    paper = PaperSpec.model_validate(paper)
     return tuple(verify_paper_claim(paper, c) for c in paper.claims)
 
 
 def adversarial_checks(paper: PaperSpec, claim: PaperClaim) -> tuple[ClaimVerificationReceipt, ...]:
     """Execute impossible and reversed controls rather than trusting positive results."""
+    paper = PaperSpec.model_validate(paper)
+    claim = PaperClaim.model_validate(claim)
     if claim not in paper.claims:
         raise ValueError("claim not registered")
-    inflated = claim.check.model_copy(update={"minimum_saving": 10**9, "tolerance": 0})
+    inflated = claim.check.model_copy(update={"minimum_saving": workers.MAX_SAVING, "tolerance": 0})
     variants = (
         claim.model_copy(update={"check": inflated}),
         claim.model_copy(update={"baseline": claim.proposed, "proposed": claim.baseline}),
