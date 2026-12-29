@@ -3431,3 +3431,158 @@ def test_cli_is_deterministic_and_read_only(tmp_path: Path) -> None:
         result = cli(root, *bad)
         assert result.returncode == 2 and "Traceback" not in result.stderr
     assert tree(root) == before
+
+
+def _salvage_study(
+    tmp_path: Path, ports: int, *, failed: bool = False, merges: int = 0, fallback: bool = False
+) -> list[RunInput]:
+    """The last episode works across two promotions and may port after each one."""
+    swarm_plan = Plan(
+        [
+            Episode(0.9, cost=0.125),
+            Episode(0.8, "3", at=20, cost=0.125),
+            Episode(None if failed else 0.4, "4", at=30, cost=0.375, seeded=not failed),
+        ]
+    )
+    inputs = study(
+        tmp_path, lambda arm, _: swarm_plan if arm == "swarm" else Plan([Episode(0.7, cost=0.5)])
+    )
+    db = inputs[1].path / "telemetry.sqlite"
+    with TelemetryStore(db) as store:
+        events = list(store.iter_events(store.run_ids()[0]))
+    turn = events.pop(_find(events, 2, "llm.turn"))
+    leg = events[_find(events, 2, "leg.completed")]
+    counters = {
+        "stale_patches_saved": 1,
+        "stale_port_attempted": ports,
+        "stale_port_succeeded": 0 if failed or fallback else ports,
+        "stale_rebase_merged": merges,
+        "stale_skipped_dominated": int(fallback),
+    }
+    db.unlink()
+    with TelemetryStore(db) as store:
+
+        def emit(at: SwarmEvent, name: str, **fields: object) -> None:
+            payload = {"rollout_id": turn.payload["rollout_id"], **fields}
+            store.append(
+                at.run_id,
+                kind=FLEET_EVENT_KINDS[name],
+                tick=at.tick,
+                ts_ms=at.ts_ms,
+                payload={"event": name, **project_fleet_payload(name, payload)},
+            )
+
+        for event in events:
+            if event.payload["event"] == "frontier.update" and event.tick == 10:
+                emit(event, "vm.session", phase="started")
+                emit(
+                    event, "llm.turn", turn=0, cost_usd=0.375 - ports * 0.125, cost_source="pricing"
+                )
+                emit(event, "vm.session", phase="deleted")
+            if event.tick == 20 and event.payload["event"] == "llm.turn" and ports == 2:
+                emit(event, "llm.turn", turn=1, cost_usd=0.125, cost_source="pricing")
+            if event.tick == 30 and event.payload["event"] == (
+                "leg.completed" if failed else "frontier.update"
+            ):
+                if ports:
+                    emit(event, "llm.turn", turn=ports, cost_usd=0.125, cost_source="pricing")
+                if not failed:
+                    emit(event, "oracle.started", attempt_id=leg.payload["attempt_id"])
+            payload = event.payload | counters if event == leg else event.payload
+            store.append(
+                event.run_id, kind=event.kind, tick=event.tick, ts_ms=event.ts_ms, payload=payload
+            )
+    return inputs
+
+
+@pytest.mark.parametrize(
+    "case", ["failed-port", "rebase", "port", "two-ports", "merge-then-fallback", "unused-merge"]
+)
+def test_salvage_spend_order(tmp_path: Path, case: str) -> None:
+    ports = {"failed-port": 1, "port": 1, "two-ports": 2, "merge-then-fallback": 1}.get(case, 0)
+    failed = case == "failed-port"
+    # An unused mechanical merge also counts. A misplaced turn before the original
+    # seed's verdict is indistinguishable from a legitimate change of seed here.
+    fallback = case in ("merge-then-fallback", "unused-merge")
+    inputs = _salvage_study(
+        tmp_path, ports, failed=failed, merges=int(case == "rebase" or fallback), fallback=fallback
+    )
+    report = analyze(inputs)
+    swarm = run_of(report, "swarm")
+    assert swarm.usable
+    expected = [(0.0, 1.0), (0.5 - ports * 0.125, 0.9), (0.5 if ports else 0.625, 0.8)]
+    if not failed:
+        expected.append((0.625, 0.4))
+    expected.append((0.625, 0.8 if failed else 0.4))
+    assert [(p.spent_usd, p.best_score) for p in swarm.score_vs_budget] == expected
+    assert swarm.metrics["score_at_matched_spend"].value == (0.8 if ports else 0.9)
+    assert run_of(report, "solo").metrics["score_at_matched_spend"].value == 0.7
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "too-many",
+        "unnumbered",
+        "repeat",
+        "gap",
+        "after-start",
+        "after-verdict",
+        "before-session",
+        "seed-after-start",
+        "no-salvage",
+        "missing",
+        "negative",
+        "float",
+        "bool",
+        "contradiction",
+        "zero",
+    ],
+)
+def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
+    rebase = case in ("seed-after-start", "no-salvage")
+    inputs = _salvage_study(tmp_path, 0 if rebase else 2, merges=int(case == "seed-after-start"))
+    run = inputs[1].path
+
+    def move(events: list[SwarmEvent]) -> list[SwarmEvent]:
+        if case == "seed-after-start":
+            start = events.pop(_find(events, 2, "oracle.started"))
+            events.insert(_find(events, 1, "oracle.verdict"), start)
+        elif case == "before-session":
+            start = events.pop(_find(events, 2, "vm.session", "started"))
+            events.insert(_find(events, 2, "llm.turn") + 1, start)
+        else:
+            turn = events.pop(_find(events, 2, "oracle.started") - 1)
+            target = "oracle.started" if case == "after-start" else "oracle.verdict"
+            events.insert(_find(events, 2, target) + 1, turn)
+        return events
+
+    def damage(event: SwarmEvent) -> dict[str, Any]:
+        payload = event.payload.copy()
+        if payload.get("turn") == 2:
+            if case == "unnumbered":
+                del payload["turn"]
+            elif case in ("repeat", "gap"):
+                payload["turn"] = 1 if case == "repeat" else 3
+        if payload.get("stale_port_attempted"):
+            if case == "missing":
+                del payload["stale_rebase_merged"]
+            elif case in ("negative", "float", "bool"):
+                payload["stale_rebase_merged"] = {"negative": -1, "float": 0.0, "bool": False}[case]
+            elif case == "contradiction":
+                payload["stale_port_succeeded"] = 3
+            elif case in ("too-many", "zero"):
+                payload["stale_port_succeeded"] = payload["stale_port_attempted"] = int(
+                    case == "too-many"
+                )
+                payload["stale_rebase_merged"] = 1
+        return {"payload": payload}
+
+    if case in ("seed-after-start", "before-session", "after-start", "after-verdict"):
+        _move_events(move)(run)
+    elif case != "no-salvage":
+        _rewrite_telemetry(run, damage)
+    swarm = run_of(analyze(inputs), "swarm")
+    assert swarm.usable and not swarm.score_vs_budget
+    assert "out of order" in (swarm.score_vs_budget_reason or "")
+    assert swarm.metrics["score_at_matched_spend"].value is None

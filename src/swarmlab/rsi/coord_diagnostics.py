@@ -190,18 +190,29 @@ amount or id. Differences up to 1 s are tolerated unless the table says otherwis
 +----------------------------------+------------------------------+--------------------------------+
 | Event order within an episode    | Session start, model turns   | Spend curve withheld           |
 |                                  | by number, session end,      |                                |
+|                                  | numbered port turns, then    |                                |
 |                                  | ``oracle.started`` and       |                                |
 |                                  | ``witness.screen``, verdict, |                                |
 |                                  | completion. Only events that |                                |
 |                                  | are present and name their   |                                |
-|                                  | episode                      |                                |
+|                                  | episode. Port turns continue |                                |
+|                                  | the numbering, up to the     |                                |
+|                                  | leg's stale_port_attempted.  |                                |
 +----------------------------------+------------------------------+--------------------------------+
 | Event order across episodes      | The first recorded model     | Spend curve withheld           |
 |                                  | turn of a seeded episode     |                                |
 |                                  | follows the verdict on its   |                                |
 |                                  | seed, when both are present. |                                |
-|                                  | Its session start is not     |                                |
-|                                  | compared                     |                                |
+|                                  | For a positive leg count of  |                                |
+|                                  | stale_rebase_merged or       |                                |
+|                                  | stale_port_succeeded, check  |                                |
+|                                  | the first of oracle start,   |                                |
+|                                  | screen or completion.        |                                |
+|                                  | A merge can apply but go     |                                |
+|                                  | unused: a turn before the    |                                |
+|                                  | original seed's verdict then |                                |
+|                                  | goes unnoticed. Session      |                                |
+|                                  | start is not compared.       |                                |
 +----------------------------------+------------------------------+--------------------------------+
 | Ledger publication order         | Each decision's score to     | Ledger refused                 |
 |                                  | beat. Swapping batches that  |                                |
@@ -1312,7 +1323,9 @@ class _Telemetry:
     backwards: bool = False
     disorder: bool = False
     progress: dict[str, tuple[int, int]] = field(default_factory=dict[str, tuple[int, int]])
-    first_turn: dict[str, int] = field(default_factory=dict[str, int])
+    late_turns: Counter[str] = field(default_factory=Counter[str])
+    first_check: dict[str, int] = field(default_factory=dict[str, int])
+    seed_deadline: dict[str, int] = field(default_factory=dict[str, int])
     # Cumulative USD after each model turn, by event order.
     spend: list[tuple[int, float]] = field(default_factory=list[tuple[int, float]])
     sources: Counter[str] = field(default_factory=Counter[str])
@@ -1349,13 +1362,32 @@ def _note_order(out: _Telemetry, seq: int, data: Record) -> None:
     episode = _id(data, "leg_id" if name == "leg.completed" else "rollout_id")
     if step is None or episode is None:
         return
+    previous, last = out.progress.get(episode, (step, -1))
+    turn = -1
     if name == "llm.turn":
-        out.first_turn.setdefault(episode, seq)
-    before = out.progress.get(episode, (step, 0))
-    turn = _count(data.get("turn")) if name == "llm.turn" else 0
-    if turn is None:  # Unnumbered, so only its step can be out of order.
-        turn = before[1] if before[0] == step else 0
-    out.disorder |= (step, turn) < before
+        out.seed_deadline.setdefault(episode, seq)
+        number = _count(data.get("turn"))
+        turn = last if number is None else number
+        if previous == _STEPS["vm.session", "deleted"]:
+            # A port is a separate conversation after deletion. Its allowance
+            # is only known once this episode's completion arrives.
+            out.disorder |= last < 0 or number != last + 1
+            out.late_turns[episode] += 1
+            step = previous
+    elif name == "vm.session" and phase == "deleted":
+        turn = last
+    elif name in ("oracle.started", "witness.screen"):
+        out.first_check.setdefault(episode, seq)
+    elif name == "leg.completed":
+        attempts = _count(data.get("stale_port_attempted"))
+        ports = _count(data.get("stale_port_succeeded"))
+        merges = _count(data.get("stale_rebase_merged"))
+        if attempts is not None and ports is not None and merges is not None and ports <= attempts:
+            out.disorder |= out.late_turns.pop(episode, 0) > attempts
+            if merges or ports:
+                # The final seed may have been chosen after the session.
+                out.seed_deadline[episode] = out.first_check.get(episode, seq)
+    out.disorder |= (step, turn) < (previous, last)
     out.progress[episode] = step, turn
 
 
@@ -1433,6 +1465,7 @@ def _read_telemetry(run: int) -> _Telemetry:
                     )
         if not total or total != expected:
             raise _Unavailable("telemetry has missing events")
+    out.disorder |= bool(out.late_turns)  # No valid completion to account for them.
     return out
 
 
@@ -1920,10 +1953,10 @@ def _settle_cost(run: _Run) -> None:
 
 
 def _turns_before_seed(telemetry: _Telemetry, summary: _Summary) -> bool:
-    """Whether an episode called its model before the verdict on the attempt it started from."""
+    """Whether a seed verdict arrived after the episode needed that seed."""
     return any(
         leg.seed in telemetry.verdicts
-        and telemetry.first_turn.get(leg.leg_id, math.inf) < telemetry.verdicts[leg.seed].seq
+        and telemetry.seed_deadline.get(leg.leg_id, math.inf) < telemetry.verdicts[leg.seed].seq
         for leg in summary.legs
         if leg.seed
     )
