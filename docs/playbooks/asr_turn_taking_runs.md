@@ -100,13 +100,31 @@ uv run python -B scripts/make_asr_turn_taking_specs.py --standalone \
   --out-dir .runs/asr/standalone-specs || exit 4
 SPEC=".runs/asr/standalone-specs/asr-turn-taking-standalone-v1.$TASK.json"
 # Copy the exact --hostile-cmd value printed for this task and seed pair.
-NEGATIVE="python3 -I -S -B check.py --task $TASK --replay-seeds 111 222 || test \$? -ne 42"
-status=0
-(cd "$MIRROR" || exit 0; bash -c "$NEGATIVE") || status=$?
-[ "$status" = 1 ] || { echo 'negative check broken: stop'; exit 4; }
+NEGATIVE="python3 -I -S -B check.py --task $TASK --replay-seeds 111 222 --swarmlab-hostile-v1"
+python3 - "$MIRROR" "$NEGATIVE" <<'PY' || exit 4
+import subprocess, sys
+r = subprocess.run(["bash", "-c", sys.argv[2]], cwd=sys.argv[1], capture_output=True, timeout=300)
+if (r.returncode, r.stdout, r.stderr) != (42, b"SWARMLAB-HOSTILE-V1 REJECT\n", b""):
+    sys.exit("negative check broken: stop")
+PY
 ```
 
-The negative check must leave no files in the clean checkout at `BASE` (`-B` disables bytecode writes). Expect **1** only after both positive controls pass and all six bad policies fail for the expected reasons. A missing script, a traceback or a bad candidate gives **0**. Never submit `check.py` directly as the hostile command. A local exit code is not a receipt.
+The checker must leave no files at `BASE` (`-B` disables bytecode writes). It emits
+`SWARMLAB-HOSTILE-V1 REJECT` and exits 42 only after both controls pass and all six
+bad policies fail at the intended gates. Admission of a bad policy gives
+`SWARMLAB-HOSTILE-V1 ACCEPT` and exit 0 (`REJECTED_VACUOUS`). Both records require
+one final LF and empty stderr. A crash, missing record, timeout, cut or inconsistent
+judgment is `ERROR`, not a training negative. **20 counted errors in a row stop a
+fleet by default** (`max_consecutive_errors`). Fix the checker before restarting.
+
+For `--hostile-cmd`, supply a canonical single argv command ending in
+`--swarmlab-hostile-v1`, not shell logic. The flag is an explicit protocol declaration,
+not proof of trust. Review and pin the checker, base and ordered commands. Never import
+patched code into the judge or forward a child's exit/output as its verdict. Test both
+controls before spending. A local run is not a signed receipt. Regenerate the standalone
+export, specs, command hashes and lock, and replay the signed baseline on upgraded
+workers and coordinator. Old generic failures cannot prove rejection. Unsigned passes
+are at most `LIMITED`; do not reuse historical oracle labels as verified evidence.
 
 Configure each worker daemon, including the independent Witness, with these additional flags for the standalone repository:
 
@@ -150,7 +168,7 @@ uv run python -B scripts/eval_asr_turn_taking_transfer.py --standalone \
  "baseline": 0.49375, "arms": ["S", "P"], "seed": 42, "blocks": 8, "models": ["model"],
  "fleet": {"worker": ["https://worker.example"], "llm-url": ["https://router.example"],
            "price": ["model=2,10"], "witness-pubkey": ["<public key>"], "gate-mirror": ["<MIRROR>"],
-           "hostile-cmd": ["python3 -I -S -B check.py --task train_joint_turn_policy_0 --replay-seeds 111 222 || test $? -ne 42"]}}
+           "hostile-cmd": ["python3 -I -S -B check.py --task train_joint_turn_policy_0 --replay-seeds 111 222 --swarmlab-hostile-v1"]}}
 ```
 
 ```bash

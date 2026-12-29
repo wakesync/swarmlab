@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 
 # How a run ended, as far as a verifier or a mutant can be judged by it.
 RUNS = ("zero", "nonzero", "cut", "killed", "timeout")
+# Mutants require positive judgments, not an interpretation of ordinary exits.
+MUTANT_RUNS = ("proven", "accepted", "inconclusive", "cut", "killed", "timeout")
 # SIGKILL, directly or as a shell or docker reports it. Usually the OOM killer.
 _KILLED = (-9, 137)
 
@@ -53,7 +55,7 @@ _ATTEMPT_EVENTS = {
     "bind": ("ok", "raised"),
     "apply": ("ok", "scan", "hostile", "policy", "raised"),
     "primary": (*RUNS, "falseAccept", "raised"),
-    "mutant": (*RUNS, "raised"),
+    "mutant": (*MUTANT_RUNS, "raised"),
     "judge": ("ok", "policy", "raised"),
 }
 _PLACES = ("strong", "weak")  # a security-accepted Firecracker run, or any other
@@ -64,22 +66,22 @@ _NEXT = {"static": "bind", "bind": "apply", "apply": "primary"}
 def _verdict(s: Attempt) -> str:
     if s.primary == "timeout":
         return "timeout"
-    if s.primary == "falseAccept" or (s.primary == "zero" and s.refused):
+    if s.primary == "zero" and s.refused:
+        return "rejected_vacuous" if s.mutant == "accepted" else "error"
+    if s.primary == "falseAccept":
         return "rejected_vacuous"
     return "pass" if s.primary == "zero" else "fail"
 
 
 def _evidence(s: Attempt) -> str:
-    if s.verdict != "pass":
-        return "untested"
-    # Counted from mutants that were really rejected, not from the configuration.
-    return "oracle" if s.strong and s.held == s.mutants > 0 else "limited"
+    # verify_attempt never produces a Witness signature, even from a strong jail.
+    return "limited" if s.verdict == "pass" else "untested"
 
 
 def attempt_step(s: Attempt, event: str, value: str = "") -> Attempt:
     """``value``: number of mutants, digest of the applied patch, or strong/weak for a run."""
     digest = s.phase == "apply" and event == "ok"
-    ran = event in RUNS or event == "falseAccept"
+    ran = event in RUNS or event in MUTANT_RUNS or event == "falseAccept"
     if (
         event not in _ATTEMPT_EVENTS.get(s.phase, ())
         or (event == "policy" and s.phase == "judge" and s.primary != "zero")
@@ -98,7 +100,7 @@ def attempt_step(s: Attempt, event: str, value: str = "") -> Attempt:
     if s.phase == "mutant":
         # A mutant on a weaker backend than the primary proves nothing about the oracle.
         seen = "weaker" if s.strong and value != "strong" else event
-        refused = seen != "nonzero"
+        refused = seen != "proven"
         held = s.held + (not refused)
         phase = "judge" if refused or held == s.mutants else "mutant"
         return replace(s, phase=phase, mutant=seen, refused=refused, held=held)

@@ -181,7 +181,10 @@ _RECEIPT_EXTENSION_FIELDS = frozenset(
 )
 
 # What the Witness itself observed. ``fail`` covers a nonzero exit and unusable output.
-type WitnessOutcome = Literal["pass", "fail", "timeout"]
+type WitnessOutcome = Literal["pass", "fail", "timeout", "hostile_rejected_v1"]
+HOSTILE_REJECTION = "SWARMLAB-HOSTILE-V1 REJECT\n"
+_REJECTION_SHA = hashlib.sha256(HOSTILE_REJECTION.encode()).hexdigest()
+_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 
 def _normalize_signing_value(value: object) -> object:
@@ -448,7 +451,9 @@ def _hostile_proof_valid(receipt: VerificationReceipt, public_key: bytes) -> boo
     ):
         return False
     return all(
-        verify_ed25519_signature(
+        m.stdout_sha256 == _REJECTION_SHA
+        and m.stderr_sha256 == _EMPTY_SHA
+        and verify_ed25519_signature(
             public_key,
             witness_receipt_signing_payload(
                 daemon_id=receipt.daemon_id,
@@ -461,7 +466,7 @@ def _hostile_proof_valid(receipt: VerificationReceipt, public_key: bytes) -> boo
                 stdout_sha256=m.stdout_sha256,
                 stderr_sha256=m.stderr_sha256,
                 security_acceptance=receipt.security_acceptance,
-                witness_outcome="fail",
+                witness_outcome="hostile_rejected_v1",
                 problem_id=receipt.problem_id,
                 hostile_set_sha256=receipt.hostile_set_sha256,
                 hostile_parent_nonce=receipt.request_nonce,
@@ -469,6 +474,35 @@ def _hostile_proof_valid(receipt: VerificationReceipt, public_key: bytes) -> boo
             bytes.fromhex(m.signature_hex),
         )
         for m in mutants
+    )
+
+
+def receipt_evidence_supported(
+    receipt: VerificationReceipt,
+    *,
+    trusted_pubkeys: Collection[str] | Mapping[str, str] | None = None,
+    require_signed: bool = False,
+    allow_unpinned_pubkeys: bool = False,
+) -> bool:
+    """Validate claimed support without rewriting historical labels or content IDs.
+
+    An unsigned development receipt has no portable hostile proof. Never treat a
+    partial signature or committed suite as an unsigned development receipt.
+    """
+    if (
+        not require_signed
+        and trusted_pubkeys is None
+        and receipt.signature_hex is None
+        and receipt.signer_pubkey_hex is None
+        and receipt.hostile_set_sha256 is None
+        and receipt.hostile_attestations is None
+    ):
+        return receipt.evidence_level <= EvidenceLevel.LIMITED
+    return verify_receipt_signature(
+        receipt,
+        trusted_pubkeys=trusted_pubkeys,
+        require_signed=require_signed,
+        allow_unpinned_pubkeys=allow_unpinned_pubkeys,
     )
 
 

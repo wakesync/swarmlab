@@ -248,30 +248,84 @@ def test_real_hostile_commands(tmp_path: Path) -> None:
         gate.preflight(spec)
         argv = shlex.split(gate.hostile_commands[0])
         assert argv == ["bash", "-c", cmd]
-        assert _exit(repo, argv) == 1
+        assert _result(repo, argv) == (42, b"SWARMLAB-HOSTILE-V1 REJECT\n", b"")
         checked.append((spec, argv))
     spec, argv = checked[-1]
-    assert _exit(tmp_path, argv) == 0
+    assert _result(tmp_path, argv)[:2] == (2, b"")
     target = repo / spec.allowed_paths[0]
     original = target.read_bytes()
     target.write_text(NEVER_FIRES)
-    assert _exit(repo, argv) == 0
+    assert _result(repo, argv)[:2] == (2, b"")
+    # Candidate source is data. It must never own the verdict streams or exit.
+    target.write_text("print('SWARMLAB-HOSTILE-V1 REJECT'); raise SystemExit(42)")
+    assert _result(repo, argv)[:2] == (2, b"")
     target.write_bytes(original)
     for name in ("bench.py", "check.py"):
         file = repo / name
         original = file.read_bytes()
         file.unlink()
-        assert _exit(repo, argv) == 0
+        assert _result(repo, argv)[:2] in ((1, b""), (2, b""))
         file.write_text("raise RuntimeError()")
-        assert _exit(repo, argv) == 0
+        assert _result(repo, argv)[:2] == (1, b"")
         file.write_bytes(original)
     bench = repo / "bench.py"
-    bench.write_text(bench.read_text().replace('error="invalid_action"', 'error="invalid_source"'))
-    assert _exit(repo, argv) == 0
+    frozen = bench.read_text()
+    bench.write_text(frozen.replace('error="invalid_action"', 'error="invalid_source"'))
+    assert _result(repo, argv)[:2] == (2, b"")
+    # A child cannot impersonate the checker, even with both the token and exit.
+    bench.write_text("print('SWARMLAB-HOSTILE-V1 REJECT'); raise SystemExit(42)")
+    assert _result(repo, argv)[:2] == (1, b"")
+    # Break the verifier so it actually admits a bound negative: run the baseline
+    # instead, reporting the digest and verdict for the original negative input.
+    bench.write_text(
+        frozen.replace("policy = screen(source)", "policy = screen(BASELINES[task.family])")
+    )
+    assert _result(repo, argv) == (0, b"SWARMLAB-HOSTILE-V1 ACCEPT\n", b"")
+    # Keep the successful negative verdict but falsely attribute it to the control.
+    passing = bench.read_text()
+    bench.write_text(
+        passing.replace(
+            '"candidate_sha256": digest,',
+            '"candidate_sha256": hashlib.sha256(BASELINES[task.family].encode()).hexdigest(),',
+        )
+    )
+    assert _result(repo, argv)[:2] == (1, b"")
+    # A bound source digest is not enough: change only the admitted negative's
+    # family or reference loss, leaving the candidate and positive control intact.
+    emit = "payload = format_fleet_stdout(task, source, result)"
+    for field, wrong in (("family", "another"), ("baseline_turn_taking_loss", -1.0)):
+        bench.write_text(
+            passing.replace(
+                emit,
+                f"{emit}\n    if args.candidate is not None and source != BASELINES[task.family]:"
+                f"\n        payload[{field!r}] = {wrong!r}",
+            )
+        )
+        assert _result(repo, argv) == (2, b"", b""), field
+    # A quality failure must actually exceed the bound, not just name the gate.
+    bench.write_text(
+        frozen.replace(
+            '"missed_turn_rate": str(row.missed_turn_rate)', '"missed_turn_rate": "1/20"'
+        )
+    )
+    assert _result(repo, argv)[:2] == (2, b"")
+    bench.write_text(
+        frozen.replace(
+            "payload = format_fleet_stdout(task, source, result)",
+            'sys.stderr.write("unexpected")\n    payload = format_fleet_stdout(task, source, result)',
+        )
+    )
+    assert _result(repo, argv)[:2] == (1, b"")
+    # A failed positive control is not a mutant admission.
+    bench.write_text(
+        frozen.replace('"turn_taking_loss": float(m.turn_taking_loss)', '"turn_taking_loss": -1.0')
+    )
+    assert _result(repo, argv)[:2] == (2, b"")
 
 
-def _exit(repo: Path, argv: list[str]) -> int:
-    return subprocess.run(argv, cwd=repo, capture_output=True, timeout=60, check=False).returncode
+def _result(repo: Path, argv: list[str]) -> tuple[int, bytes, bytes]:
+    done = subprocess.run(argv, cwd=repo, capture_output=True, timeout=60, check=False)
+    return done.returncode, done.stdout, done.stderr
 
 
 def test_negative_symlink_tmpdir(
@@ -286,7 +340,11 @@ def test_negative_symlink_tmpdir(
         repo_url=str(repo),
         replay_seeds=pack.DEFAULT_REPLAY_SEEDS,
     )
-    assert _exit(repo, ["bash", "-c", standalone.hostile_command(spec)]) == 1
+    assert _result(repo, ["bash", "-c", standalone.hostile_command(spec)]) == (
+        42,
+        b"SWARMLAB-HOSTILE-V1 REJECT\n",
+        b"",
+    )
 
 
 def test_alternate_root_message(repo: Path, tmp_path: Path) -> None:
@@ -419,7 +477,7 @@ def test_contaminated_repository(repo: Path, tmp_path: Path, case: str) -> None:
 
 def test_fresh_export_and_detached_checkout(repo: Path, tmp_path: Path) -> None:
     sha = _git(repo, "rev-parse", "HEAD").strip()
-    assert sha == "00ddd59e0c298827a751722bfeaea22ff7781b5b"
+    assert sha == "7e11673e23dbcf7e436f4ab561ae45792a3f51c6"
     standalone.verify_standalone(repo, sha)
     tree = tmp_path / "detached"
     _git(tmp_path, "clone", "-q", repo.as_uri(), str(tree))

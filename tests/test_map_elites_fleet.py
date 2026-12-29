@@ -34,7 +34,7 @@ from swarmlab.telemetry.store import TelemetryStore
 from test_fleet_dvr_board import NoteChat, _problem_stub, _receipt
 from test_live_agent_and_rlvr import WORKER_TOKEN
 from test_referee_wiring import _base_cli_args
-from witness_signing import WITNESS_KEY, sign_receipt, sign_reply
+from witness_signing import REJECT_CMD, WITNESS_KEY, sign_receipt, sign_reply
 
 
 def _make_config(
@@ -119,7 +119,7 @@ def _make_outcome(
     *,
     replicates: int = 1,
     scores: list[float] | None = None,
-    evidence_level: EvidenceLevel = EvidenceLevel.VERIFIED_ORACLE,
+    evidence_level: EvidenceLevel | None = None,
     security_acceptance: bool = True,
     verdict: Verdict = Verdict.PASS,
     patch_diff: str | None = None,
@@ -147,6 +147,9 @@ def _make_outcome(
         parent_attempt_id=parent,
     )
     sample_scores = scores if scores is not None else [score] * max(1, replicates)
+    sign = cfg.require_signed_witness and security_acceptance and verdict is Verdict.PASS
+    if evidence_level is None:
+        evidence_level = EvidenceLevel.VERIFIED_ORACLE if sign else EvidenceLevel.LIMITED
     receipts: list[VerificationReceipt] = []
     for idx, val in enumerate(sample_scores):
         updates: dict[str, Any] = {
@@ -159,7 +162,7 @@ def _make_outcome(
         if environment_digest is not None:
             updates["environment_digest"] = environment_digest
         draft = _receipt(problem, attempt.attempt_id, verdict).model_copy(update=updates)
-        if cfg.require_signed_witness and security_acceptance and verdict is Verdict.PASS:
+        if sign:
             receipts.append(sign_receipt(draft, problem, attempt))
         else:
             receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
@@ -261,9 +264,9 @@ class _FakeAttestedWitness:
             metric = self._screen_scores.pop(0)
             stdout = json.dumps({"score": metric}) + "\n"
             exit_code = 0
-        elif "hostile" in verify_cmd or "false" in verify_cmd:
-            stdout = ""
-            exit_code = 1
+        elif verify_cmd == "check --swarmlab-hostile-v1":
+            stdout = "SWARMLAB-HOSTILE-V1 REJECT\n"
+            exit_code = 42
         else:
             self.verify_calls.append(verify_cmd)
             metric = self._verify_scores.pop(0)
@@ -302,7 +305,7 @@ class _FakeAttestedWitness:
 class _PassGate:
     """Minimal SubmissionGate that accepts patches and supplies one hostile command."""
 
-    hostile_commands: tuple[str, ...] = ("false",)
+    hostile_commands: tuple[str, ...] = ("check --swarmlab-hostile-v1",)
 
     def inspect(self, problem: ProblemSpec, patch_diff: str) -> live.GateDecision:
         del problem, patch_diff
@@ -860,9 +863,8 @@ def test_substantive_diff_boundaries_and_batch_verification(tmp_path: Path) -> N
             "environment_digest": "a" * 32,
         }
     )
-    extra_rec = extra_rec_draft.model_copy(
-        update={"receipt_id": compute_receipt_id(extra_rec_draft)}
-    )
+    extra_rec = sign_receipt(extra_rec_draft, problem_pool, batch1.attempt, hostile=(REJECT_CMD,))
+    assert live.is_eligible_receipt(extra_rec, cfg_pool.evidence_floor)
     # A receipt saved on its own is its own batch.
     LedgerStore(cfg_pool.ledger_root).save_receipt(extra_rec)
 
