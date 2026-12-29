@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -795,7 +795,10 @@ def _upstream(
     sent, hung_up = threading.Event(), threading.Event()
 
     def serve() -> None:
-        connection, _ = listener.accept()
+        try:
+            connection, _ = listener.accept()
+        except OSError:  # The test ended without a call.
+            return
         with connection:
             connection.recv(4096)
             connection.sendall(prefix)
@@ -818,9 +821,13 @@ def _upstream(
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        # Long timeouts, so that only the behavior under test can end a call early.
-        yield ProxySource(url, timeout_seconds=30), sent, hung_up
-        thread.join(5)
+        try:
+            # Long timeouts, so that only the behavior under test can end a call early.
+            yield ProxySource(url, timeout_seconds=30), sent, hung_up
+        finally:
+            with suppress(OSError):
+                listener.shutdown(socket.SHUT_RDWR)  # Ends an accept that is still waiting.
+            thread.join(5)
         assert not thread.is_alive()
 
 
@@ -871,7 +878,7 @@ def test_stop_interrupts_a_blocked_upstream_call(
             response = None
         handlers = _handlers(server)
         assert len(handlers) == 1
-        assert httpd.upstreams._sockets
+        assert len(httpd.upstreams._sockets) == 1
         started = time.monotonic()
         server.stop()
         assert time.monotonic() - started < server_mod.SHUTDOWN_GRACE_SECONDS
@@ -893,16 +900,173 @@ def test_stop_interrupts_a_blocked_upstream_call(
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux listen queue behavior")
+def test_shutdown_interrupts_upstream_calls_before_the_server_closes() -> None:
+    with _upstream(b"") as (source, sent, hung_up):
+        server = DashboardServer(source, port=0)
+        server.start()
+        try:
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as client:
+                client.sendall(b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert sent.wait(5)
+                _httpd(server).shutdown()
+                assert hung_up.wait(5)
+                assert client.recv(4096).startswith(b"HTTP/1.1 502 ")
+        finally:
+            server.stop()
+
+
+@contextmanager
+def _listener(*, full: bool) -> Generator[tuple[socket.socket, set[int]]]:
+    """Listener that nobody accepts from, and the ports of the clients that fill its queue.
+
+    If it is ``full``, another connect to it stays pending.
+    """
+    fillers: list[socket.socket] = []
+    with socket.create_server(("127.0.0.1", 0), backlog=0 if full else 16) as listener:
+        try:
+            for _ in range(4 if full else 0):
+                filler = socket.socket()
+                fillers.append(filler)
+                filler.setblocking(False)
+                filler.connect_ex(listener.getsockname())
+            yield listener, {filler.getsockname()[1] for filler in fillers}
+        finally:
+            for filler in fillers:
+                filler.close()
+
+
+needs_linux_queue = pytest.mark.skipif(
+    sys.platform != "linux", reason="needs Linux listen queue behavior"
+)
+
+
+@pytest.mark.parametrize("full", [False, pytest.param(True, marks=needs_linux_queue)])
+@pytest.mark.parametrize("started", [False, True], ids=["before-connect", "after-connect"])
+def test_an_interrupt_around_the_start_of_a_connect_ends_the_call(
+    full: bool, started: bool
+) -> None:
+    class Interleaved(server_mod.UpstreamSockets):
+        """Interrupts right before or right after the connect is started."""
+
+        def start_connect(self, sock: socket.socket, address: Any) -> int:
+            if not started:
+                self.interrupt()
+            code = super().start_connect(sock, address)
+            self.interrupt()
+            return code
+
+    before = _descriptors()
+    with _listener(full=full) as (listener, filler_ports):
+        source = ProxySource(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout_seconds=30)
+        upstreams = Interleaved()
+        began = time.monotonic()
+        with pytest.raises(UpstreamError):
+            source.state_bytes(upstreams)
+        assert time.monotonic() - began < server_mod.SHUTDOWN_GRACE_SECONDS / 2
+        assert not upstreams._sockets
+
+        listener.setblocking(False)
+        connected = 0
+        while True:
+            try:
+                connection, peer = listener.accept()
+            except BlockingIOError:
+                break
+            with connection:
+                if peer[1] not in filler_ports:
+                    connected += 1
+                    connection.settimeout(5)
+                    assert connection.recv(1) == b""  # Closed without a request.
+        # Only a connect that was started before the interrupt can reach the queue.
+        assert connected == (1 if started and not full else 0)
+    assert _descriptors() == before
+
+
+@needs_linux_queue
+def test_a_connect_that_times_out_leaves_no_descriptors() -> None:
+    before = _descriptors()
+    with _listener(full=True) as (listener, _):
+        upstreams = server_mod.UpstreamSockets()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        began = time.monotonic()
+        with pytest.raises(UpstreamError):
+            ProxySource(url, timeout_seconds=0.2).state_bytes(upstreams)
+        assert 0.15 < time.monotonic() - began < 2
+        assert not upstreams._sockets
+    assert _descriptors() == before
+
+
+def test_a_failed_address_is_released_before_the_next_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    upstreams = server_mod.UpstreamSockets()
+    with _listener(full=False) as (listener, _), socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))  # Bound but not listening, so it refuses.
+        found = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", sock.getsockname())
+            for sock in (closed, closed, listener)
+        ]
+
+        def resolve(*args: object, **options: object) -> list[Any]:
+            return found
+
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        before = _descriptors()
+        with (
+            upstreams.lease() as lease,
+            server_mod._dial("coordinator", 1, 5.0, lease) as sock,
+        ):
+            assert sock.getpeername() == listener.getsockname()
+            assert sock.gettimeout() == 5.0
+            assert len(upstreams._sockets) == 1
+            if before:  # The connection and its one duplicate.
+                assert _descriptors() == before + 2
+        assert not upstreams._sockets
+        assert _descriptors() == before
+
+
+@pytest.mark.parametrize("failure", [BrokenPipeError, ConnectionResetError])
+def test_event_frames_are_closed_if_the_client_leaves_during_the_headers(
+    monkeypatch: pytest.MonkeyPatch, start: Start, failure: type[OSError]
+) -> None:
+    class Frames:
+        """Not a generator, because garbage collection would close that one too."""
+
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def __iter__(self) -> Iterator[bytes]:
+            return self
+
+        def __next__(self) -> bytes:
+            return server_mod.PING_FRAME
+
+        def close(self) -> None:
+            self.closed.set()
+
+    def leave(self: server_mod.DashboardRequestHandler) -> None:
+        raise failure
+
+    frames = Frames()
+
+    def event_frames(stop: threading.Event) -> Frames:
+        return frames
+
+    server = start(max_sse_subscribers=1)
+    monkeypatch.setattr(server.source, "event_frames", event_frames)
+    monkeypatch.setattr(server_mod.DashboardRequestHandler, "end_headers", leave)
+    assert _raw(server, b"GET /api/events HTTP/1.1\r\nHost: x\r\n\r\n") == b""
+    assert frames.closed.wait(5)
+    slots = _httpd(server).sse_slots
+    assert slots.acquire(timeout=5)
+    slots.release()
+
+
+@pytest.mark.slow
+@needs_linux_queue
 def test_an_interrupt_ends_a_pending_connect() -> None:
     upstreams = server_mod.UpstreamSockets()
-    with socket.create_server(("127.0.0.1", 0), backlog=0) as listener:
-        address = listener.getsockname()
-        fillers = [socket.socket() for _ in range(4)]  # Fill the queue, so a connect hangs.
-        for filler in fillers:
-            filler.setblocking(False)
-            filler.connect_ex(address)
-        source = ProxySource(f"http://127.0.0.1:{address[1]}", timeout_seconds=30)
+    with _listener(full=True) as (listener, _):
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        source = ProxySource(url, timeout_seconds=30)
         failures: list[UpstreamError] = []
 
         def call() -> None:
@@ -913,15 +1077,15 @@ def test_an_interrupt_ends_a_pending_connect() -> None:
 
         thread = threading.Thread(target=call, daemon=True)
         thread.start()
-        time.sleep(0.2)
-        assert thread.is_alive()
-        upstreams.interrupt()
-        thread.join(5)
+        try:
+            time.sleep(0.2)
+            assert thread.is_alive()
+        finally:
+            upstreams.interrupt()
+            thread.join(server_mod.SHUTDOWN_GRACE_SECONDS / 2)
         assert not thread.is_alive()
         assert len(failures) == 1
         assert not upstreams._sockets
-        for filler in fillers:
-            filler.close()
 
 
 @pytest.mark.slow

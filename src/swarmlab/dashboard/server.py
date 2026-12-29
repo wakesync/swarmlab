@@ -35,7 +35,9 @@ import errno
 import io
 import json
 import mimetypes
+import os
 import queue
+import selectors
 import socket
 import ssl
 import sys
@@ -44,7 +46,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Generator, Iterator
 from email.message import Message
 from functools import partial
 from http.client import HTTPS_PORT, HTTPConnection, HTTPException, HTTPResponse
@@ -158,14 +160,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-type Hold = Callable[[socket.socket], None]
-
-
 class UpstreamSockets:
     """Sockets of running upstream calls, so that another thread can end those calls.
 
-    It keeps duplicates: shutting one down ends the connection even after TLS took over the
-    original, and a descriptor number reused by another thread is never touched.
+    It keeps duplicates of connected sockets: shutting one down ends the connection even after
+    TLS took over the original, and a descriptor number reused by another thread is never
+    touched. A pending connect is represented by one end of a socket pair instead.
     """
 
     def __init__(self) -> None:
@@ -173,26 +173,49 @@ class UpstreamSockets:
         self._sockets: set[socket.socket] = set()
         self._interrupted = False
 
+    def _refuse_if_interrupted(self) -> None:
+        if self._interrupted:
+            raise OSError(errno.ECANCELED, "the server is stopping")
+
     @contextlib.contextmanager
-    def lease(self) -> Generator[Hold]:
-        """Yield a function that registers a socket until the end of the ``with`` block."""
+    def lease(self) -> Generator[UpstreamLease]:
+        """Yield a lease whose sockets stay registered until the end of the ``with`` block."""
         held: list[socket.socket] = []
-
-        def hold(sock: socket.socket) -> None:
-            with self._lock:
-                if self._interrupted:
-                    raise OSError(errno.ECANCELED, "the server is stopping")
-                duplicate = sock.dup()
-                held.append(duplicate)
-                self._sockets.add(duplicate)
-
         try:
-            yield hold
+            yield UpstreamLease(self, held)
         finally:
             with self._lock:
                 self._sockets.difference_update(held)
                 for duplicate in held:
                     duplicate.close()
+
+    def hold(self, sock: socket.socket, held: list[socket.socket]) -> None:
+        """Register a duplicate of a connected socket, and add it to ``held``."""
+        with self._lock:
+            self._refuse_if_interrupted()
+            duplicate = sock.dup()
+            held.append(duplicate)
+            self._sockets.add(duplicate)
+
+    @contextlib.contextmanager
+    def wakeup(self) -> Generator[socket.socket]:
+        """Yield a socket that becomes readable when :meth:`interrupt` runs."""
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            with self._lock:
+                self._refuse_if_interrupted()
+                self._sockets.add(writer)
+            try:
+                yield reader
+            finally:
+                with self._lock:
+                    self._sockets.discard(writer)
+
+    def start_connect(self, sock: socket.socket, address: Any) -> int:
+        """Start a nonblocking connect, unless interrupted. No interrupt fits in between."""
+        with self._lock:
+            self._refuse_if_interrupted()
+            return sock.connect_ex(address)
 
     def interrupt(self) -> None:
         """End every running call, and refuse new ones from now on."""
@@ -201,6 +224,17 @@ class UpstreamSockets:
             for sock in self._sockets:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
+
+
+class UpstreamLease:
+    """Access of one upstream call to the :class:`UpstreamSockets` that can end it."""
+
+    def __init__(self, upstreams: UpstreamSockets, held: list[socket.socket]) -> None:
+        self.upstreams = upstreams
+        self._held = held
+
+    def hold(self, sock: socket.socket) -> None:
+        self.upstreams.hold(sock, self._held)
 
 
 class _DeadlineReader(io.RawIOBase):
@@ -249,44 +283,73 @@ class _UpstreamResponse(HTTPResponse):
         self.fp = io.BufferedReader(self.reader)
 
 
-def _dial(host: str, port: int, timeout: float | None, hold: Hold) -> socket.socket:
+def _finish_connect(sock: socket.socket, wakeup: socket.socket, deadline: float | None) -> None:
+    """Wait until a started connect succeeds. Raise if it fails, times out or is interrupted."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_WRITE)
+        selector.register(wakeup, selectors.EVENT_READ)
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        ready = {key.fileobj for key, _ in selector.select(remaining)}
+    if wakeup in ready:
+        raise OSError(errno.ECANCELED, "the server is stopping")
+    if not ready:
+        raise TimeoutError("upstream connect timed out")
+    if code := sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+        raise OSError(code, os.strerror(code))
+
+
+def _dial(host: str, port: int, timeout: float | None, lease: UpstreamLease) -> socket.socket:
+    """Connect to the first address that answers. All addresses share one ``timeout``."""
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    deadline = None if timeout is None else time.monotonic() + timeout
     failure = OSError("host has no address")
-    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
-        sock = socket.socket(family, kind, proto)
-        try:
-            sock.settimeout(timeout)
-            hold(sock)  # An interrupt can end a pending connect.
-            sock.connect(address)
-            hold(sock)  # One that came just before the connect had no effect, so check again.
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            return sock
-        except OSError as exc:
-            sock.close()
-            failure = exc
-        except BaseException:
-            sock.close()
-            raise
+    with lease.upstreams.wakeup() as wakeup:
+        for family, kind, proto, _, address in addresses:
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.setblocking(False)
+                code = lease.upstreams.start_connect(sock, address)
+                if code == errno.EINPROGRESS:
+                    _finish_connect(sock, wakeup, deadline)
+                elif code:
+                    raise OSError(code, os.strerror(code))
+                sock.settimeout(timeout)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                # Last, so a failed address leaves nothing behind. Refuses after an interrupt.
+                lease.hold(sock)
+                return sock
+            except OSError as exc:
+                sock.close()
+                failure = exc
+            except BaseException:
+                sock.close()
+                raise
     raise failure
 
 
 class _UpstreamConnection(HTTPConnection):
     response_class = _UpstreamResponse
 
-    def __init__(self, hold: Hold, host: str, *, timeout: float | None = None) -> None:
+    def __init__(self, lease: UpstreamLease, host: str, *, timeout: float | None = None) -> None:
         super().__init__(host, timeout=timeout)
-        self._hold = hold
+        self._lease = lease
 
     def connect(self) -> None:
-        self.sock = _dial(self.host, self.port, self.timeout, self._hold)
+        self.sock = _dial(self.host, self.port, self.timeout, self._lease)
 
 
 class _UpstreamTLSConnection(_UpstreamConnection):
     default_port = HTTPS_PORT
 
     def __init__(
-        self, hold: Hold, context: ssl.SSLContext, host: str, *, timeout: float | None = None
+        self,
+        lease: UpstreamLease,
+        context: ssl.SSLContext,
+        host: str,
+        *,
+        timeout: float | None = None,
     ) -> None:
-        super().__init__(hold, host, timeout=timeout)
+        super().__init__(lease, host, timeout=timeout)
         self._context = context
 
     def connect(self) -> None:
@@ -295,15 +358,15 @@ class _UpstreamTLSConnection(_UpstreamConnection):
 
 
 class _UpstreamRequest(urllib.request.Request):
-    def __init__(self, url: str, accept: str, hold: Hold) -> None:
+    def __init__(self, url: str, accept: str, lease: UpstreamLease) -> None:
         super().__init__(url, headers={"Accept": accept}, method="GET")
-        self.hold = hold
+        self.lease = lease
 
 
 class _UpstreamHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req: urllib.request.Request) -> HTTPResponse:
-        hold = cast(_UpstreamRequest, req).hold
-        connection: Any = partial(_UpstreamConnection, hold)
+        lease = cast(_UpstreamRequest, req).lease
+        connection: Any = partial(_UpstreamConnection, lease)
         return self.do_open(connection, req)
 
 
@@ -314,8 +377,8 @@ class _UpstreamHTTPSHandler(urllib.request.HTTPSHandler):
         super().__init__(context=self._tls)
 
     def https_open(self, req: urllib.request.Request) -> HTTPResponse:
-        hold = cast(_UpstreamRequest, req).hold
-        connection: Any = partial(_UpstreamTLSConnection, hold, self._tls)
+        lease = cast(_UpstreamRequest, req).lease
+        connection: Any = partial(_UpstreamTLSConnection, lease, self._tls)
         return self.do_open(connection, req)
 
 
@@ -440,8 +503,8 @@ class ProxySource:
         self.keepalive_seconds = keepalive_seconds
         self._opener = _build_upstream_opener()
 
-    def _open(self, path: str, accept: str, hold: Hold) -> _UpstreamResponse:
-        request = _UpstreamRequest(self.base_url + path, accept, hold)
+    def _open(self, path: str, accept: str, lease: UpstreamLease) -> _UpstreamResponse:
+        request = _UpstreamRequest(self.base_url + path, accept, lease)
         try:
             response = cast(
                 _UpstreamResponse, self._opener.open(request, timeout=self.timeout_seconds)
@@ -458,8 +521,8 @@ class ProxySource:
         return response
 
     def state_bytes(self, upstreams: UpstreamSockets | None = None) -> bytes:
-        with (upstreams or UpstreamSockets()).lease() as hold:
-            response = self._open("/api/state", "application/json", hold)
+        with (upstreams or UpstreamSockets()).lease() as lease:
+            response = self._open("/api/state", "application/json", lease)
             try:
                 body = self._read_state(response)
             except TimeoutError as exc:
@@ -504,8 +567,8 @@ class ProxySource:
         worker thread. Comment-only frames become ``event: ping`` frames,
         throttled to one per ``keepalive_seconds``.
         """
-        with (upstreams or UpstreamSockets()).lease() as hold:
-            response = self._open("/api/events", "text/event-stream", hold)
+        with (upstreams or UpstreamSockets()).lease() as lease:
+            response = self._open("/api/events", "text/event-stream", lease)
             try:
                 yield from self._relay_frames(response, stop)
             finally:
@@ -636,6 +699,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self.upstreams.interrupt()
         super().shutdown()
 
     def process_request(
@@ -928,15 +992,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except StopIteration:
             self._send_json(502, {"error": "upstream_closed"})
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self._common_headers()
-        self.end_headers()
         self.close_connection = True
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._common_headers()
+            self.end_headers()
             self.wfile.write(first)
             self.wfile.flush()
             for frame in frames:
