@@ -34,7 +34,19 @@ def test_coverage_and_chunked_replay() -> None:
         "restore",
         "execute_rollback",
         "stop",
-        *("mutant." + f for f in ("accept", "reject", "cut", "timeout", "killed", "weaker")),
+        *(
+            "mutant." + f
+            for f in (
+                "accept",
+                "reject",
+                "inconclusive",
+                "cut",
+                "timeout",
+                "killed",
+                "weaker",
+                "raised",
+            )
+        ),
     } <= a.counts.keys()
     assert Simulation(1).event_trace_digest != Simulation(2).event_trace_digest
     assert 0 < a.clock <= 128 * MAX_EVENTS * 3

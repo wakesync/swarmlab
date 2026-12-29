@@ -218,16 +218,40 @@ class Simulation:
         self.require(mismatch.verdict == "error" and mismatch.phase == "done", "patch binding")
         s = witness.attempt_step(s, "ok", "patch")
         s = witness.attempt_step(s, self.execution(False, 0), "strong")
-        fault = self.rng.choice(("reject", "accept", "cut", "killed", "timeout", "weaker"))
-        self.event("mutant." + fault)
-        code = {"accept": 0, "cut": 0, "killed": 137}.get(fault, 1)
-        result = self.execution(False, code, fault == "cut", fault == "timeout")
-        s = witness.attempt_step(s, result, "weak" if fault == "weaker" else "strong")
-        s = witness.attempt_step(s, "ok")
-        expected = (
-            ("pass", "oracle", 1) if fault == "reject" else ("rejected_vacuous", "untested", 0)
+        # This core-only simulator supplies the judge observation, not its parser.
+        # Equal raw exit classes can represent different judgments. Check the raw
+        # execution separately so a broken run_observation cannot hide behind one.
+        fault = self.rng.choice(
+            ("reject", "accept", "inconclusive", "cut", "killed", "timeout", "weaker", "raised")
         )
-        self.require((s.verdict, s.evidence, s.held) == expected, "mutant evidence")
+        self.event("mutant." + fault)
+        if fault == "raised":
+            s = witness.attempt_step(s, self.execution(True, 125))
+            self.require(s.cause == "raised", "mutant evidence")
+        else:
+            code, raw, observation = {
+                "reject": (42, "nonzero", "proven"),
+                "accept": (0, "zero", "accepted"),
+                "inconclusive": (1, "nonzero", "inconclusive"),
+                "cut": (0, "cut", "cut"),
+                "killed": (137, "killed", "killed"),
+                "timeout": (1, "timeout", "timeout"),
+                "weaker": (42, "nonzero", "proven"),
+            }[fault]
+            result = self.execution(False, code, fault == "cut", fault == "timeout")
+            self.require(result == raw, "mutant evidence")
+            s = witness.attempt_step(s, observation, "weak" if fault == "weaker" else "strong")
+            self.require(
+                s.mutant == ("weaker" if fault == "weaker" else observation), "mutant evidence"
+            )
+            s = witness.attempt_step(s, "ok")
+        expected = {
+            "reject": ("pass", "limited", 1),
+            "accept": ("rejected_vacuous", "untested", 0),
+        }.get(fault, ("error", "untested", 0))
+        self.require(
+            s.phase == "done" and (s.verdict, s.evidence, s.held) == expected, "mutant evidence"
+        )
         return s.verdict
 
     def harness(self) -> None:
@@ -301,9 +325,8 @@ class Simulation:
             ground.Episode(),
             ground.Event("build", verdict, flags=("score" in metrics, True, False, False, False)),
         )
-        self.require(
-            episode.reward == ("improving" if verdict == "pass" else "vacuous"), "reward identity"
-        )
+        expected_reward = {"pass": "improving", "rejected_vacuous": "vacuous", "error": "error"}
+        self.require(episode.reward == expected_reward[verdict], "reward identity")
         self.event("non-pass metric")
         self.require(
             ground.reward_class(

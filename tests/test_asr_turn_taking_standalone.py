@@ -290,6 +290,18 @@ def test_real_hostile_commands(tmp_path: Path) -> None:
         )
     )
     assert _result(repo, argv)[:2] == (1, b"")
+    # A bound source digest is not enough: change only the admitted negative's
+    # family or reference loss, leaving the candidate and positive control intact.
+    emit = "payload = format_fleet_stdout(task, source, result)"
+    for field, wrong in (("family", "another"), ("baseline_turn_taking_loss", -1.0)):
+        bench.write_text(
+            passing.replace(
+                emit,
+                f"{emit}\n    if args.candidate is not None and source != BASELINES[task.family]:"
+                f"\n        payload[{field!r}] = {wrong!r}",
+            )
+        )
+        assert _result(repo, argv) == (2, b"", b""), field
     # A quality failure must actually exceed the bound, not just name the gate.
     bench.write_text(
         frozen.replace(
