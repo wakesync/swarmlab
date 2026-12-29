@@ -28,6 +28,7 @@ from swarmlab.contracts import (
 from swarmlab.harness.live_agent import DEFAULT_EVIDENCE_FLOOR, compute_trusted_frontier
 from swarmlab.rlvr import triage_shadow as t
 from swarmlab.rlvr.distill import DataRightsLane, classify_data_rights, triage_example
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 _BASE = "a" * 12
 _START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -61,14 +62,17 @@ def _attempt(i: int) -> Attempt:
     return a.model_copy(update={"attempt_id": compute_attempt_id(a)})
 
 
-def _receipt(a: Attempt, score: float) -> VerificationReceipt:
+def _receipt(
+    a: Attempt, score: float, level: EvidenceLevel = EvidenceLevel.LIMITED
+) -> VerificationReceipt:
+    """Unsigned, so only LIMITED is supported. ``_signed`` makes stronger evidence."""
     r = VerificationReceipt(
         receipt_id="r" * 16,
         attempt_id=a.attempt_id,
         problem_id=a.problem_id,
         verdict=Verdict.PASS,
         metric_value=score,
-        evidence_level=EvidenceLevel.VERIFIED_ORACLE,
+        evidence_level=level,
         sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
         security_acceptance=True,
         stdout_sha256="0" * 64,
@@ -79,6 +83,12 @@ def _receipt(a: Attempt, score: float) -> VerificationReceipt:
         verified_at=a.created_at + timedelta(seconds=1),
     )
     return r.model_copy(update={"receipt_id": compute_receipt_id(r)})
+
+
+def _signed(
+    a: Attempt, score: float, level: EvidenceLevel = EvidenceLevel.VERIFIED_ORACLE
+) -> VerificationReceipt:
+    return sign_receipt(_receipt(a, score, level), _PROBLEM, a, hostile=(REJECT_CMD,))
 
 
 def _history(n: int = 120) -> tuple[list[Attempt], list[VerificationReceipt]]:
@@ -348,11 +358,9 @@ def test_newton_rare_advances_and_separable_platt() -> None:
 
 
 def test_live_frontier_and_excluded_pass_population(tmp_path: Path) -> None:
-    from witness_signing import REJECT_CMD, sign_receipt
-
     a, _ = _history(4)
-    limited = _receipt(a[0], 10).model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
-    oracle = sign_receipt(_receipt(a[1], 5), _PROBLEM, a[1], hostile=(REJECT_CMD,))
+    limited = _receipt(a[0], 10)
+    oracle = _signed(a[1], 5)
     exploratory = _receipt(a[2], 50).model_copy(
         update={"evidence_level": EvidenceLevel.EXPLORATORY}
     )
@@ -367,13 +375,31 @@ def test_live_frontier_and_excluded_pass_population(tmp_path: Path) -> None:
     model.save(tmp_path / "m")
     assert t.ShadowTriageScorer.load(tmp_path / "m").evidence_floor == DEFAULT_EVIDENCE_FLOOR
     # An excluded replay of an included attempt is not another exclusion.
-    retry = _receipt(a[2], 7).model_copy(update={"evidence_level": EvidenceLevel.REPLICATED})
+    retry = _signed(a[2], 7, EvidenceLevel.REPLICATED)
     assert t.ShadowTriageScorer.fit(_PROBLEM, a, [*r, retry]).excluded_pass_attempts == 1
     a, r = _history()
-    only_limited = [x.model_copy(update={"evidence_level": EvidenceLevel.LIMITED}) for x in r]
-    full = t.ShadowTriageScorer.fit(_PROBLEM, a, only_limited)
+    assert {x.evidence_level for x in r} == {EvidenceLevel.LIMITED}
+    full = t.ShadowTriageScorer.fit(_PROBLEM, a, r)
     assert full.frontier_positives == 60 and full.passing_attempts == 120
     assert full.excluded_pass_attempts == 0
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE])
+@pytest.mark.parametrize("kind", ["unsigned", "forged"])
+def test_unsupported_evidence_trains_nothing(level: EvidenceLevel, kind: str) -> None:
+    a, _ = _history(2)
+    good, bad = _signed(a[0], 5, level), _signed(a[1], 50, level)
+    if kind == "unsigned":
+        bad = _receipt(a[1], 50, level)
+    else:
+        bad = seal(bad.model_copy(update={"signature_hex": "0" * 128}))
+    live = compute_trusted_frontier(_PROBLEM, a, [good, bad])
+    assert [e.attempt_id for e in live.frontier_history] == [a[0].attempt_id]
+    model = t.ShadowTriageScorer.fit(_PROBLEM, a, [good, bad])
+    assert model.passing_attempts == live.passed_attempts == 1
+    assert model.frontier_positives == 1
+    # It is still counted as a pass that was left out.
+    assert (model.excluded_pass_attempts, model.receipts_seen) == (1, 2)
 
 
 def test_cross_cut_counts_and_validation(tmp_path: Path) -> None:

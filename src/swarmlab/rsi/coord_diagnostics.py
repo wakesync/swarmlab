@@ -279,6 +279,7 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_telemetry_text
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.core.relay import witnessed_median
 from swarmlab.rsi import _bounded
@@ -910,11 +911,13 @@ class _Ledger:
 def _candidate(
     problem: ProblemSpec, samples: Sequence[VerificationReceipt], floor: EvidenceLevel
 ) -> float | None:
-    """Median score of a batch whose unsigned records all meet the evidence floor.
+    """Median score of a batch whose records all meet the evidence floor.
 
-    This cross-checks recorded fields only. It verifies no Witness signature, trusted key, nonce
-    or signed patch and command digest, as ``measured_candidate`` in harness/live_agent.py does
-    on current ``main``. A score from here is therefore not cryptographically attested.
+    A floor above ``LIMITED`` needs a valid Witness signature and hostile proof on each receipt,
+    under any key. At ``LIMITED`` this cross-checks recorded fields only, so older ledgers stay
+    readable. It never checks trusted keys, nonces or the patch and command digests against the
+    attempt, as ``measured_candidate`` in harness/live_agent.py does. A score from here is
+    therefore not fully attested.
     """
     values: list[float] = []
     for r in samples:
@@ -927,6 +930,7 @@ def _candidate(
             or r.evidence_level < floor
             or r.environment_digest != samples[0].environment_digest
             or r.replayed_from_base_sha != problem.base_sha
+            or (floor > EvidenceLevel.LIMITED and not receipt_evidence_supported(r))
         ):
             return None
         values.append(r.metric_value)

@@ -32,6 +32,7 @@ from swarmlab.contracts.models import (
     ProblemSpec,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 from swarmlab.rlvr._secret_guard import refuse_symlinks_in_path
 
@@ -406,16 +407,18 @@ class ShadowTriageScorer(_Strict):
             if r.metric_value is not None and not math.isfinite(r.metric_value):
                 raise ValueError("nonfinite metric")
         validate_lineage(attempts)
+        # As in live_agent.compute_trusted_frontier. The rest still count as excluded passes.
+        supported = [r for r in receipts if receipt_evidence_supported(r)]
         snapshot = compute_frontier(
             problem,
             attempts,
-            receipts,
+            supported,
             require_security_acceptance=True,
             min_evidence_level=_EVIDENCE,
         )
         advanced = {entry.attempt_id for entry in snapshot.frontier_history}
         first: dict[str, VerificationReceipt] = {}
-        for r in sorted(receipts, key=receipt_replay_key):
+        for r in sorted(supported, key=receipt_replay_key):
             if (
                 r.verdict is Verdict.PASS
                 and r.security_acceptance

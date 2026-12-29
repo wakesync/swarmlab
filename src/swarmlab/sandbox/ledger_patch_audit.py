@@ -44,6 +44,7 @@ from swarmlab.contracts.models import (
     Verdict,
     VerificationReceipt,
     normalize_host_name,
+    receipt_evidence_supported,
     signed_outcome_for,
     verify_receipt_signature,
 )
@@ -2481,6 +2482,17 @@ def _audit_single_attempt(
             )
 
         has_signature = receipt.signature_hex is not None or receipt.signer_pubkey_hex is not None
+        # Holds with or without pinned keys. The branches below judge signed receipts.
+        unsupported = not has_signature and not receipt_evidence_supported(receipt)
+        if unsupported:
+            flagged.append(
+                AuditFinding(
+                    "UNSUPPORTED_EVIDENCE_CLAIM",
+                    "flagged",
+                    "signature",
+                    "Unsigned VerificationReceipt claims evidence that needs a signed Witness proof",
+                )
+            )
         if has_signature:
             trusted_arg = pubkey_policy.as_trusted_arg(receipt.daemon_id)
             if verify_receipt_signature(
@@ -2535,13 +2547,13 @@ def _audit_single_attempt(
             else:
                 sig_states.add("unsigned")
         else:
-            sig_states.add("not_required")
+            sig_states.add("unsigned" if unsupported else "not_required")
 
     if "forged" in sig_states:
         sig_status = "forged"
     elif "untrusted_key" in sig_states:
         sig_status = "untrusted_key"
-    elif "unsigned" in sig_states and pubkey_policy.required:
+    elif "unsigned" in sig_states:
         sig_status = "unsigned"
     elif "verified" in sig_states:
         sig_status = "verified"

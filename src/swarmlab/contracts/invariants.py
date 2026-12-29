@@ -21,7 +21,9 @@ Checked invariants:
    :func:`max_evidence_level` allows: non-PASS verdicts are always
    ``UNTESTED``, and only a security-accepted Firecracker PASS may claim
    ``VERIFIED_ORACLE``. The Witness imports the same function, so the writer and
-   the auditor cannot drift apart.
+   the auditor cannot drift apart. Within that ceiling, a claim above ``LIMITED`` needs the
+   signed hostile proof that ``receipt_evidence_supported`` checks, and a receipt that
+   carries any signature or hostile field must verify in full. Keys are not pinned here.
 4. **Lineage.** ``parent_attempt_id`` links are acyclic per problem.
 5. **Frontier consistency.** The frontier is replayed deterministically from
    the records that passed checks 1 to 3 (``REPLAY_MUTANT`` self-test). The
@@ -72,6 +74,7 @@ from swarmlab.contracts.models import (
     SandboxKind,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 
 __all__ = [
@@ -364,6 +367,14 @@ def check_ledger_invariants(
                 f"{receipt.verdict.value} on {receipt.sandbox_kind.value} "
                 f"(security_acceptance={receipt.security_acceptance}) claims "
                 f"{receipt.evidence_level.name}, ceiling {ceiling.name}",
+            )
+        if not receipt_evidence_supported(receipt):
+            bad_receipts.add(rid)
+            audit.add(
+                "EVIDENCE_UNSUPPORTED",
+                "receipt",
+                rid,
+                f"{receipt.evidence_level.name} claim has no valid Witness signature and proof",
             )
 
     for trajectory in trajectories:

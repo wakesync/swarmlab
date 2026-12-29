@@ -37,7 +37,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
-from swarmlab.contracts import EvidenceLevel, ProblemSpec
+from swarmlab.contracts import EvidenceLevel, ProblemSpec, VerificationReceipt
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
 from swarmlab.harness.live_agent import (
@@ -127,6 +128,15 @@ def _events(path: Path) -> tuple[dict[str, tuple[Span, Json]], dict[str, float]]
             elif payload.get("event") == "oracle.verdict" and seconds is not None:
                 verdicts[payload["attempt_id"]] = seconds
     return screens, verdicts
+
+
+def _meets(receipt: Json, floor: EvidenceLevel) -> bool:
+    """Whether a receipt reaches ``floor``. Above LIMITED its label alone is not enough."""
+    if int(receipt["evidence_level"]) < floor:
+        return False
+    return floor <= EvidenceLevel.LIMITED or receipt_evidence_supported(
+        VerificationReceipt.model_validate_json(json.dumps(receipt))
+    )
 
 
 def _possible(states: Sequence[State], when: Span) -> Sequence[State]:
@@ -258,7 +268,7 @@ def load(run: Path) -> Hill:
             if not (
                 r["verdict"] == "pass"
                 and r["security_acceptance"]
-                and int(r["evidence_level"]) >= floor
+                and _meets(r, floor)
                 and r["metric_value"] is not None
                 and r["environment_digest"] == samples[0]["environment_digest"]
             ):

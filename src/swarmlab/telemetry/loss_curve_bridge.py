@@ -73,7 +73,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.invariants import max_evidence_level
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.models import receipt_evidence_supported, verify_receipt_signature
 from swarmlab.telemetry.loss_curve_inbox import (
     MAX_POINTS,
     MAX_POINTS_PER_SERIES,
@@ -552,15 +552,20 @@ class _Proofs:
         if receipt.evidence_level > ceiling:
             raise BridgeError(f"{role}: a receipt claims more than its sandbox allows")
         passed, signed = receipt.verdict is Verdict.PASS, receipt.signature_hex is not None
-        if signed or (passed and (receipt.security_acceptance or self.pubkeys)):
+        if signed:
             valid = verify_receipt_signature(
                 receipt,
                 trusted_pubkeys=self.pubkeys or None,
                 expected_patch_sha256=patch,
                 expected_command_sha256=command,
             )
-            if not signed or not valid:
-                raise BridgeError(f"{role}: no valid Witness signature")
+        elif passed:
+            needed = receipt.security_acceptance or bool(self.pubkeys)
+            valid = not needed and receipt_evidence_supported(receipt)
+        else:
+            valid = True  # The ceiling holds a failure at E0, so it claims no evidence.
+        if not valid:
+            raise BridgeError(f"{role}: no valid Witness signature")
         exit_code = problem is not None and problem.verifier.parse_mode == "exit_code"
         if signed and passed and exit_code and receipt.metric_value != 1:
             raise BridgeError(f"{role}: a nonzero exit was signed, so this is not a pass")

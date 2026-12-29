@@ -78,6 +78,7 @@ from swarmlab.contracts.models import (
     ProblemSpec,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 from swarmlab.dashboard.bounded_io import open_directory, read_at, read_regular_fd
 from swarmlab.dashboard.loss_curve import (
@@ -322,6 +323,7 @@ def _is_verified_oracle(receipt: VerificationReceipt) -> bool:
         receipt.verdict is Verdict.PASS
         and receipt.security_acceptance is True
         and receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+        and receipt_evidence_supported(receipt)
     )
 
 
@@ -349,6 +351,7 @@ def _tier_view(
     attempts_by_id: Mapping[str, Attempt],
     receipts: Sequence[VerificationReceipt],
     verified_oracle_attempts: int,
+    verified_ids: frozenset[str],
 ) -> dict[str, Any]:
     counted = _counted_passes(attempts_by_id, receipts)
     advance_by_receipt = {e.receipt_id: e for e in snapshot.frontier_history}
@@ -413,7 +416,7 @@ def _tier_view(
                 "model_family": attempt.model.family,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
-                "is_verified_oracle": _is_verified_oracle(receipt),
+                "is_verified_oracle": receipt.receipt_id in verified_ids,
                 "security_acceptance": receipt.security_acceptance,
                 "verified_at": _iso(receipt.verified_at),
             }
@@ -456,7 +459,9 @@ def _problem_payload(
     require_security_acceptance: bool,
 ) -> dict[str, Any]:
     attempts_by_id = {a.attempt_id: a for a in attempts}
+    # Signature checks are slow, so each receipt is judged once.
     verified_receipts = [r for r in receipts if _is_verified_oracle(r)]
+    verified_ids = frozenset(r.receipt_id for r in verified_receipts)
     # One definition for both tiers: attempts with at least one finite verified
     # oracle PASS receipt. Counting E4 among the All tier's earliest passes
     # instead would read 0 there and 1 in the Verified tier when a limited PASS
@@ -498,7 +503,7 @@ def _problem_payload(
                 "parent_attempt_id": attempt.parent_attempt_id,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
-                "is_verified_oracle": _is_verified_oracle(receipt),
+                "is_verified_oracle": receipt.receipt_id in verified_ids,
                 "security_acceptance": receipt.security_acceptance,
                 "verdict": receipt.verdict.value,
                 "verified_at": _iso(receipt.verified_at),
@@ -529,9 +534,15 @@ def _problem_payload(
         "rows": rows,
         "tags": _labels(problem.tags),
         "tiers": {
-            TRUST_ALL: _tier_view(snap_all, attempts_by_id, receipts, verified_oracle_attempts),
+            TRUST_ALL: _tier_view(
+                snap_all, attempts_by_id, receipts, verified_oracle_attempts, verified_ids
+            ),
             TRUST_VERIFIED: _tier_view(
-                snap_verified, attempts_by_id, verified_receipts, verified_oracle_attempts
+                snap_verified,
+                attempts_by_id,
+                verified_receipts,
+                verified_oracle_attempts,
+                verified_ids,
             ),
         },
         "title": _label(problem.title),

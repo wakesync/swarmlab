@@ -59,7 +59,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
     receipt_id_matches_content,
 )
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.telemetry.limits import read_artifact
 from swarmlab.telemetry.loss_curve_inbox import (
     MAX_ARMS,
@@ -284,9 +284,10 @@ def _index_receipts(
             or receipt.evidence_level > EvidenceLevel.LIMITED
             or (bool(pubkeys) and receipt.verdict is Verdict.PASS)
         )
-        if (needed or receipt.signature_hex is not None) and not verify_receipt_signature(
-            receipt, trusted_pubkeys=tuple(pubkeys) or None
-        ):
+        signed = receipt.signature_hex is not None
+        # Unsigned failures stay allowed with pinned keys, so those are only for signed receipts.
+        keys = tuple(pubkeys) if signed and pubkeys else None
+        if (needed and not signed) or not receipt_evidence_supported(receipt, trusted_pubkeys=keys):
             raise IngestError(f"{where}: no valid Witness signature")
         index[receipt.receipt_id] = receipt
     return index

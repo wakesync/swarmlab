@@ -129,7 +129,8 @@ outcome and ``security_acceptance``. Among the fields it does not cover are ``at
 receipt by its patch digest. ``verified_at`` only serves to refuse a verdict that precedes it, or a
 screen that refers to its score too early.
 An unsigned receipt only shows that its content still matches its identifier: anyone who can write
-the ledger could have made it. Costs, event order and launch records are never signed.
+the ledger could have made it. It therefore supports at most ``LIMITED`` evidence, and none at all
+once the caller names trusted keys. Costs, event order and launch records are never signed.
 
 Statistics: one run is one observation, and runs pair by problem and seed. Progress is the best
 verified score so far, as a fraction of the way from the baseline to the target, held within 0
@@ -189,7 +190,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.telemetry.limits import confined, read_artifact
 from swarmlab.telemetry.schema import EventKind, SwarmEvent
 
@@ -277,6 +278,7 @@ _UNATTESTED: Final = sha256_text("swarmlab:remote-witness:unattested:v1")
 _TURNLESS: Final = ("worker_error", "budget_exhausted", "llm_error")
 _LOW_EVIDENCE: Final = "evidence below the floor"
 _BAD_SIGNATURE: Final = "signature is invalid or its key is not trusted"
+_NO_PROOF: Final = "evidence has no signed proof"
 _TURN_ORDER: Final = "a model turn is missing or out of order within its own episode"
 _LATE_VERDICT: Final = "a frontier update precedes the verdict that caused it"
 _NOT_SEPARATE: Final = "replicates are not shown to be separate Witness runs"
@@ -341,6 +343,11 @@ class Plan:
             raise ComparisonRefused("a trusted key must be 64 lowercase hex digits")
         if self.require_signed and not self.trusted_keys:
             raise ComparisonRefused("requiring signatures needs at least one trusted key")
+
+    @property
+    def signatures_required(self) -> bool:
+        """Naming trusted keys is enough: an unsigned receipt matches none of them."""
+        return self.require_signed or bool(self.trusted_keys)
 
 
 @dataclass(frozen=True)
@@ -865,8 +872,8 @@ def _supported(
             return None, "Witness environment or evidence changed between replicates"
         if r.signature_hex and problem.verifier.parse_mode == "exit_code" and r.metric_value != 1:
             return None, "a nonzero exit was signed, so this is not a pass"
-        if r.signature_hex and not verify_receipt_signature(r):
-            return None, _BAD_SIGNATURE
+        if not receipt_evidence_supported(r):
+            return None, _BAD_SIGNATURE if r.signature_hex else _NO_PROOF
         values.append(r.metric_value)
     for ids in ([_replay_id(r) for r in samples], [r.request_nonce for r in samples]):
         known = [i for i in ids if i is not None]
@@ -887,12 +894,13 @@ def _judge(
         return None, why
     if samples[0].evidence_level < plan.evidence_floor:
         return None, _LOW_EVIDENCE
-    if plan.require_signed and not all(r.signature_hex for r in samples):
+    if plan.signatures_required and not all(r.signature_hex for r in samples):
         return None, "not signed"
-    if plan.trusted_keys and not all(
-        verify_receipt_signature(r, trusted_pubkeys=plan.trusted_keys, require_signed=True)
+    if not all(
+        receipt_evidence_supported(
+            r, trusted_pubkeys=plan.trusted_keys or None, require_signed=plan.require_signed
+        )
         for r in samples
-        if r.signature_hex
     ):
         return None, _BAD_SIGNATURE
     if len(samples) < plan.min_replicates:
@@ -1785,7 +1793,7 @@ def analyze(root: Path, plan: Plan) -> Report:
         seed=plan.seed,
         evidence_floor=plan.evidence_floor.name.lower(),
         min_replicates=plan.min_replicates,
-        signatures_required=plan.require_signed,
+        signatures_required=plan.signatures_required,
         axes=axes,
         notices=tuple(_notices(launches, paired, primary_axis, problems, (x, y))),
     )

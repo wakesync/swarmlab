@@ -71,6 +71,7 @@ from swarmlab.contracts import (
     canonical_sha256,
 )
 from swarmlab.contracts.invariants import max_evidence_level
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.telemetry.anytime_aupc import normalized_area, progress
 from swarmlab.telemetry.phase1_packager import MAX_JSON_BYTES, publish, strict_object
@@ -269,12 +270,18 @@ class FrontierPoint(_Strict):
         tokens: int | None = None,
         note: str = "",
     ) -> Self:
-        """Take the outcome and evidence from a Witness receipt. Its signature is not checked."""
+        """Take the outcome and evidence from a Witness receipt.
+
+        A signature must be valid, and evidence above E2 needs one. Whose key it is, and whether
+        an accepted sandbox needs a signature, is left to the caller.
+        """
         ceiling = max_evidence_level(
             receipt.verdict, receipt.sandbox_kind, receipt.security_acceptance
         )
         if receipt.evidence_level > ceiling:
             raise DashboardError("the receipt claims more evidence than its sandbox allows")
+        if not receipt_evidence_supported(receipt):
+            raise DashboardError("the receipt has no valid Witness signature for its evidence")
         return cls(
             point_id=receipt.attempt_id,
             verdict=receipt.verdict,

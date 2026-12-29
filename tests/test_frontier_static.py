@@ -44,6 +44,7 @@ from swarmlab.dashboard import (
     scan_export_for_leaks,
     verify_static_bundle,
 )
+from witness_signing import REJECT_CMD, sign_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 T0 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
@@ -156,7 +157,15 @@ def _receipt(
         verified_at=T0 + timedelta(minutes=minute + 1),
         failure_reason=failure,
     )
+    if level is EvidenceLevel.VERIFIED_ORACLE:
+        return _signed(draft, attempt)
     return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+
+
+def _signed(draft: VerificationReceipt, attempt: Attempt) -> VerificationReceipt:
+    """E4 needs a signed hostile proof. Every problem here has the same command."""
+    problem = _problem(attempt.problem_id, MetricDirection.MINIMIZE, None)
+    return sign_receipt(draft, problem, attempt, hostile=(REJECT_CMD,))
 
 
 FC = SandboxKind.OPENSWARM_FIRECRACKER
@@ -909,7 +918,7 @@ def _replay_ledger(
         draft = base.model_copy(
             update={"verified_at": stamp, "metric_value": metric, "metrics": {"score": metric}}
         )
-        return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+        return _signed(draft, attempt)
 
     exact = at(datetime(2026, 12, 9, 0, 0, 1, tzinfo=UTC), 90.0)
     fractional = at(datetime(2026, 12, 9, 0, 0, 1, 250000, tzinfo=UTC), 50.0)
