@@ -386,7 +386,8 @@ class SupervisorClient:
         return reply
 
     def call(self, op: str, epoch: int, head: Position, **kw: Any) -> Data:
-        while True:
+        # Match the issuer channel: one attempt and at most three stale-anchor retries.
+        for _ in range(4):
             self.prefix(self.cp)
             if head[0] < self.cp[0]:
                 head = self.current()
@@ -396,6 +397,7 @@ class SupervisorClient:
                 self.cp = head
                 return reply
             self.cp = (reply["cp"][0], reply["cp"][1])
+        raise ValueError("supervisor stale-anchor retry limit exceeded")
 
     def checkpoint(self, epoch: int, head: Position) -> bool:
         self.prefix(head)
