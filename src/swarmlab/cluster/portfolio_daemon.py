@@ -62,10 +62,14 @@ type Payload = Mapping[str, object]
 type Dispatch = tuple[str, str, str]
 
 
-def _mapping(value: object) -> Payload:
-    if not isinstance(value, Mapping) or not all(
-        isinstance(k, str) for k in cast(Mapping[object, object], value)
-    ):
+def _mapping(value: object, *, max_items: int | None = None) -> Payload:
+    if not isinstance(value, Mapping):
+        raise ValueError("expected JSON object")
+    raw = cast(Mapping[object, object], value)
+    # Before the key check, which reads every key.
+    if max_items is not None and len(raw) > max_items:
+        raise ValueError(f"expected at most {max_items} entries")
+    if not all(isinstance(k, str) for k in raw):
         raise ValueError("expected JSON object")
     return cast(Payload, value)
 
@@ -166,13 +170,11 @@ def parse_router_snapshot(payload: Payload, *, safety_margin: int = 0) -> Router
     ``safety_margin`` reserves frontier slots from ``frontier_limit``.
     """
     data = _mapping(payload)
-    limits = _mapping(data.get("pool_limits", {}))
-    busy = _mapping(data.get("pool_inflight", {}))
-    backends = _mapping(data.get("oss_backends", {}))
-    caps = _mapping(data.get("oss_limits", {}))
-    used = _mapping(data.get("oss_inflight", {}))
-    if max(len(limits), len(backends), len(caps)) > MAX_ROUTER_POOLS:
-        raise ValueError(f"router status must have at most {MAX_ROUTER_POOLS} pools")
+    limits = _mapping(data.get("pool_limits", {}), max_items=MAX_ROUTER_POOLS)
+    busy = _mapping(data.get("pool_inflight", {}), max_items=MAX_ROUTER_POOLS)
+    backends = _mapping(data.get("oss_backends", {}), max_items=MAX_ROUTER_POOLS)
+    caps = _mapping(data.get("oss_limits", {}), max_items=MAX_ROUTER_POOLS)
+    used = _mapping(data.get("oss_inflight", {}), max_items=MAX_ROUTER_POOLS)
     frontier_limit_raw = 0
     frontier_free_raw = 0
     for name, limit in limits.items():

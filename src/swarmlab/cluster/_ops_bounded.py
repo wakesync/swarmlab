@@ -179,7 +179,8 @@ class Connections(HTTPHandler, HTTPSHandler):
         """Ignores proxy variables, which could intercept a private probe or leak its token."""
         return build_opener(ProxyHandler({}), _NoRedirect(), self)
 
-    def _open(self, kind: type[HTTPConnection], req: Request) -> HTTPResponse:
+    # Not ``_open``: urllib registers every ``<scheme>_open`` method, even for an empty scheme.
+    def _open_connection(self, kind: type[HTTPConnection], req: Request) -> HTTPResponse:
         def connect(host: str, **kwargs: Any) -> HTTPConnection:
             self.body = None
             self.current = kind(host, **kwargs)
@@ -193,10 +194,10 @@ class Connections(HTTPHandler, HTTPSHandler):
         return response
 
     def http_open(self, req: Request) -> HTTPResponse:
-        return self._open(HTTPConnection, req)
+        return self._open_connection(HTTPConnection, req)
 
     def https_open(self, req: Request) -> HTTPResponse:
-        return self._open(HTTPSConnection, req)
+        return self._open_connection(HTTPSConnection, req)
 
     @contextmanager
     def cut_after(self, seconds: float) -> Generator[None]:

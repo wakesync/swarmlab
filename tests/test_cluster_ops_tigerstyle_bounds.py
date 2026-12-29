@@ -542,12 +542,32 @@ def test_tick_never_tracks_more_slots_than_the_limit(monkeypatch: pytest.MonkeyP
     assert len(sup.tick(1.0, headroom=room).dispatched) == 1
 
 
-def test_router_pool_count_is_checked_before_any_pool_is_read() -> None:
-    for key in ("pool_limits", "oss_backends", "oss_limits"):
-        # Every value is invalid too, so the error shows which check ran first.
-        pools = {f"p{i}": -1 for i in range(pd.MAX_ROUTER_POOLS + 1)}
-        with pytest.raises(ValueError, match="pools"):
-            pd.parse_router_snapshot({"pool_limits": {"p": -1}, key: pools})
+class Unreadable(dict[str, object]):
+    def __iter__(self) -> Any:
+        raise AssertionError("must not iterate")
+
+
+@pytest.mark.parametrize(
+    "key", ["pool_limits", "pool_inflight", "oss_backends", "oss_limits", "oss_inflight"]
+)
+def test_router_pool_count_is_checked_before_any_pool_is_read(key: str) -> None:
+    value: object = {} if key == "oss_backends" else 1
+    pools = {f"p{i}": value for i in range(pd.MAX_ROUTER_POOLS)}
+    pd.parse_router_snapshot({key: pools})
+    # The invalid count shows that no pool value is read first either.
+    status: dict[str, object] = {"pool_limits": {"p": -1}}
+    status[key] = Unreadable(pools | {"extra": value})
+    with pytest.raises(ValueError, match=f"at most {pd.MAX_ROUTER_POOLS} entries"):
+        pd.parse_router_snapshot(status)
+
+
+def test_connections_only_handle_http_and_https() -> None:
+    connections = ops.Connections()
+    handlers: dict[str, list[object]] = vars(connections.opener())["handle_open"]
+    assert {scheme for scheme, found in handlers.items() if connections in found} == {
+        "http",
+        "https",
+    }
 
 
 @pytest.mark.parametrize(
