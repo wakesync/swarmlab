@@ -3,16 +3,27 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+from itertools import pairwise
+from operator import eq
+from pathlib import Path
+from random import Random
 
 import pytest
 from pydantic import ValidationError
 
-from swarmlab.contracts.pack_spec import parse_pack_spec
+from swarmlab.cluster import rootfs_manifest
+from swarmlab.contracts.pack_spec import PackSpecError, parse_pack_spec
+from swarmlab.science import benchmark_worker as worker
 from swarmlab.science import paper_claim_verifier as verifier
-from swarmlab.science.benchmark_papers import artifact, benchmark_papers
+from swarmlab.science.benchmark_papers import benchmark_papers
 from swarmlab.science.paper_claim_verifier import (
     ClaimCheckSpec,
+    GuestArtifact,
+    GuestImage,
+    GuestRootfs,
     PaperSpec,
     adversarial_checks,
     compile_claim_to_pack_spec,
@@ -20,24 +31,43 @@ from swarmlab.science.paper_claim_verifier import (
 )
 
 PAPERS = benchmark_papers()
+SAVINGS = ((370,) * 3, (16254,) * 3, (34668, 34751, 34952))
 
 
-@pytest.mark.parametrize(
-    ("paper", "expected"),
-    zip(PAPERS, ((64,) * 3, (16383,) * 3, (29729, 29759, 29789)), strict=True),
-)
+def with_claim(paper: PaperSpec, check: dict[str, object], **update: object) -> PaperSpec:
+    claim = paper.claims[0]
+    changed = claim.model_copy(update={"check": claim.check.model_copy(update=check), **update})
+    return paper.model_copy(update={"claims": (changed,)})
+
+
+def run_pack(paper: PaperSpec, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    """Act as a consumer that holds only the serialized pack."""
+    text = compile_claim_to_pack_spec(paper, paper.claims[0]).pack.model_dump_json()
+    command = parse_pack_spec(text).verify.command
+    return subprocess.run((sys.executable, *command[1:]), cwd=cwd, env={}, capture_output=True)
+
+
+def replace_first_command(monkeypatch: pytest.MonkeyPatch, script: str, timeout: int = 10) -> None:
+    plan = compile_claim_to_pack_spec(PAPERS[0], PAPERS[0].claims[0])
+    first = plan.runs[0].model_copy(
+        update={"command": ("python3", "-I", "-c", script), "timeout_seconds": timeout}
+    )
+    bad = plan.model_copy(update={"runs": (first, *plan.runs[1:])})
+
+    def compile_bad(*args: object) -> verifier.ExecutionPlan:
+        return bad
+
+    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_bad)
+
+
+@pytest.mark.parametrize(("paper", "expected"), zip(PAPERS, SAVINGS, strict=True))
 def test_executable(paper: PaperSpec, expected: tuple[int, ...]) -> None:
     claim = paper.claims[0]
-    plan = compile_claim_to_pack_spec(paper, claim)
-    assert parse_pack_spec(plan.pack.model_dump_json()) == plan.pack
-    run = subprocess.run(
-        (sys.executable, *plan.pack.verify.command[1:]), capture_output=True, check=True
-    )
     (receipt,) = verify_paper(paper)
-    assert plan.pack.verify.validate_output_payload(json.loads(run.stdout)) == receipt.costs[1]
     assert receipt.verdict == "VERIFIED" and receipt.savings == expected
-    assert len(receipt.raw_sha256) == 6
-    assert receipt.raw_sha256[1] == sha256(run.stdout).hexdigest()
+    assert [run.exit_code for run in receipt.runs] == [0] * 6
+    raw = worker.artifact(claim.check.metric, "optimized", 0)
+    assert receipt.runs[1].stdout_sha256 == sha256(raw).hexdigest()
     assert receipt.receipt_id == verify_paper(paper)[0].receipt_id
     inflated, swapped = adversarial_checks(paper, claim)
     assert inflated.verdict == swapped.verdict == "CONTRADICTED"
@@ -45,57 +75,220 @@ def test_executable(paper: PaperSpec, expected: tuple[int, ...]) -> None:
     assert inflated.receipt_id != receipt.receipt_id
 
 
+@pytest.mark.parametrize("paper", PAPERS)
+def test_pack_alone_decides_the_claim(paper: PaperSpec, tmp_path: Path) -> None:
+    pack = compile_claim_to_pack_spec(paper, paper.claims[0]).pack
+    run = run_pack(paper, tmp_path)
+    payload = json.loads(run.stdout)
+    (receipt,) = verify_paper(paper)
+    assert (run.returncode, run.stderr, payload["verdict"]) == (0, b"", "VERIFIED")
+    assert pack.verify.validate_output_payload(payload) == min(receipt.savings)
+    assert (tuple(payload["costs"]), tuple(payload["savings"])) == (receipt.costs, receipt.savings)
+    assert (payload["doi"], payload["reps"]) == (paper.doi, 3)
+    assert pack.tags == (f"doi:{paper.doi}",)
+    assert receipt.pack_sha256 == pack.spec_sha256()
+
+
 @pytest.mark.parametrize(
-    "fault",
+    ("check", "update", "verdict"),
     [
-        "NaN",
-        "Infinity",
-        "-1",
-        "true",
-        "0",
-        "1000000001",
-        "511",
-        '512,"cost":512',
-        "missing",
-        "crash",
+        ({"minimum_saving": 34751}, {}, "INCONCLUSIVE"),
+        ({"minimum_saving": 34751, "tolerance": 83}, {}, "VERIFIED"),
+        ({"minimum_saving": 34751, "tolerance": 83}, {"reps": 6}, "INCONCLUSIVE"),
+        ({"minimum_saving": 10**9}, {}, "CONTRADICTED"),
+        ({}, {"baseline": "optimized", "proposed": "reference"}, "CONTRADICTED"),
+        ({"direction": "higher"}, {}, "CONTRADICTED"),
+        (
+            {"direction": "higher"},
+            {"baseline": "optimized", "proposed": "reference"},
+            "VERIFIED",
+        ),
     ],
 )
-def test_bad_worker(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+def test_every_claim_field_reaches_both_verifiers(
+    check: dict[str, object], update: dict[str, object], verdict: str, tmp_path: Path
+) -> None:
+    paper = with_claim(PAPERS[2], check, **update)
+    (receipt,) = verify_paper(paper)
+    run = run_pack(paper, tmp_path)
+    payload = json.loads(run.stdout)
+    assert receipt.verdict == payload["verdict"] == verdict
+    assert receipt.savings == tuple(payload["savings"])
+    assert run.returncode == (verdict != "VERIFIED")
+
+
+def test_wrong_algorithm_breaks_the_result_invariant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = Path(worker.__file__).read_text()
+    broken = source.replace("_add(q, s)", "_add(q, r)")
+    assert broken != source
+    path = tmp_path / "broken_worker.py"
+    path.write_text(broken)
+    spec = spec_from_file_location("broken_worker", path)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(verifier, "workers", module)
+
+    (receipt,) = verify_paper(PAPERS[0])
+    assert (receipt.verdict, receipt.error) == ("CONTRADICTED", "result invariant failed")
+    assert receipt.savings == () and len(receipt.costs) == 6
+    run = run_pack(PAPERS[0], tmp_path)
+    payload = json.loads(run.stdout)
+    assert run.returncode == 1 and payload["error"] == receipt.error
+    pack = compile_claim_to_pack_spec(PAPERS[0], PAPERS[0].claims[0]).pack
+    with pytest.raises(PackSpecError):
+        pack.verify.validate_output_payload(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "fault", "error"),
+    [
+        ('"cost":1168', '"cost":NaN', "ValueError"),
+        ('"cost":1168', '"cost":Infinity', "ValueError"),
+        ('"cost":1168', '"cost":1168,"cost":1168', "ValueError"),
+        ('"cost":1168', '"cost":true', "PackSpecError"),
+        ('"cost":1168', '"price":1168', "PackSpecError"),
+        ('"cost":1168', '"cost":-1', "ValidationError"),
+        ('"cost":1168', '"cost":0', "ValidationError"),
+        ('"cost":1168', '"cost":1168.0', "ValidationError"),
+        ('"cost":1168', '"cost":1000000001', "ValidationError"),
+        ('"cost":1168', '"cost":1168,"extra":1', "ValidationError"),
+        ('"case":"products"', '"case":"cells"', "PackSpecError"),
+        ('"case":"products"', '"case":"other"', "ValidationError"),
+        ('"arm":"reference"', '"arm":"optimized"', "PackSpecError"),
+        ('"seed":0', '"seed":1', "PackSpecError"),
+        ('"seed":0', '"seed":-1', "ValidationError"),
+        ('"case"', '\udcff"case"', "UnicodeDecodeError"),
+    ],
+)
+def test_bad_artifact(monkeypatch: pytest.MonkeyPatch, field: str, fault: str, error: str) -> None:
+    good = worker.artifact("products", "reference", 0)
+    raw = good.replace(field.encode(), fault.encode(errors="surrogateescape"))
+    assert raw != good
+    replace_first_command(monkeypatch, f"import sys;sys.stdout.buffer.write({raw!r})")
+    (receipt,) = verify_paper(PAPERS[0])
+    assert (receipt.verdict, receipt.error) == ("EXECUTION_ERROR", error)
+    assert receipt.runs[0].stdout_sha256 == sha256(raw).hexdigest()
+
+
+def test_output_must_be_an_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    replace_first_command(monkeypatch, "print([])")
+    assert verify_paper(PAPERS[0])[0].error == "PackSpecError"
+
+
+def test_wrong_result_from_a_process_is_a_contradiction(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.loads(worker.artifact("products", "reference", 0))
+    payload["result"][0] += 1
+    replace_first_command(monkeypatch, f"print({json.dumps(payload)!r})")
+    (receipt,) = verify_paper(PAPERS[0])
+    assert (receipt.verdict, receipt.error) == ("CONTRADICTED", "result invariant failed")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "timeout", "error"),
+    [
+        ("import time;time.sleep(30)", 1, "TimeoutExpired"),
+        ("sys.stderr.write('warning')", 10, "worker stderr"),
+        ("sys.stdout.write(' ' * 8192)", 10, "worker stdout too large"),
+        ("raise SystemExit(2)", 10, "worker exit code"),
+    ],
+)
+def test_worker_failure_after_a_valid_artifact(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, timeout: int, error: str
+) -> None:
+    raw = worker.artifact("products", "reference", 0)
+    script = f"import sys;sys.stdout.buffer.write({raw!r});sys.stdout.flush();{suffix}"
+    replace_first_command(monkeypatch, script, timeout)
+    (receipt,) = verify_paper(PAPERS[0])
+    assert (receipt.verdict, receipt.error) == ("EXECUTION_ERROR", error)
+    assert receipt.costs == () and receipt.runs[0].stdout_sha256 != sha256(b"").hexdigest()
+    assert (receipt.runs[0].exit_code is None) == (error == "TimeoutExpired")
+
+
+def test_receipt_separates_failures_with_equal_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    receipts: list[verifier.ClaimVerificationReceipt] = []
+    for script in (
+        "raise SystemExit(1)",
+        "raise SystemExit(2)",
+        "import sys;sys.stderr.write('a')",
+        "import sys;sys.stderr.write('b')",
+    ):
+        with monkeypatch.context() as patch:
+            replace_first_command(patch, script)
+            receipts += verify_paper(PAPERS[0])
+    assert len({receipt.runs[0].stdout_sha256 for receipt in receipts}) == 1
+    assert len({receipt.runs for receipt in receipts}) == 4
+    # The records alone separate the identifiers, whatever else the receipts hold.
+    same = [receipts[0].model_copy(update={"runs": receipt.runs}) for receipt in receipts]
+    assert len({receipt.receipt_id for receipt in same}) == 4
+
+
+def test_silent_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    replace_first_command(monkeypatch, "pass")
+    assert verify_paper(PAPERS[0])[0].verdict == "EXECUTION_ERROR"
+
+
+def test_missing_pair(monkeypatch: pytest.MonkeyPatch) -> None:
     paper = PAPERS[0]
     plan = compile_claim_to_pack_spec(paper, paper.claims[0])
-    raw = artifact("products", "reference", 0).replace(b'"cost":512', b'"cost":' + fault.encode())
-    script = {"missing": "pass", "crash": "raise SystemExit(2)"}.get(
-        fault, f"import sys;sys.stdout.buffer.write({raw!r})"
-    )
-    bad = plan.model_copy(
-        update={"commands": (("python3", "-I", "-c", script), *plan.commands[1:])}
-    )
 
-    def compile_bad(*args: object) -> verifier.ExecutionPlan:
-        return bad
+    def truncated(*args: object) -> verifier.ExecutionPlan:
+        return plan.model_copy(update={"runs": plan.runs[:-2]})
 
-    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_bad)
-    assert verify_paper(paper)[0].verdict == "EXECUTION_ERROR"
+    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", truncated)
+    assert verify_paper(paper)[0].error == "incomplete experiment plan"
 
 
-def test_guest_only() -> None:
-    paper = PAPERS[1]
-    claim = paper.claims[0].model_copy(update={"backend": "firecracker_spec"})
-    guest = paper.model_copy(update={"claims": (claim,)})
-    plan = compile_claim_to_pack_spec(guest, claim)
-    assert plan.pack.isolation.per_rep_tmp and plan.pack.isolation.network_mode == "none"
-    assert len(plan.commands) == 6 and plan.commands[1] == plan.pack.verify.command
-    assert verifier.ExecutionPlan.model_validate_json(plan.model_dump_json()) == plan
-    (receipt,) = verify_paper(guest)
-    assert receipt.verdict == "INCONCLUSIVE" and not receipt.raw_sha256
+def test_unexpected_interpreter_is_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    paper = PAPERS[0]
+    plan = compile_claim_to_pack_spec(paper, paper.claims[0])
+    last = plan.runs[-1]
+    other = last.model_copy(update={"command": ("sh", *last.command[1:])})
+
+    def compile_other(*args: object) -> verifier.ExecutionPlan:
+        return plan.model_copy(update={"runs": (*plan.runs[:-1], other)})
+
+    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_other)
+    (receipt,) = verify_paper(paper)
+    assert (receipt.verdict, receipt.error) == ("EXECUTION_ERROR", "unexpected interpreter")
+    assert receipt.runs == ()
 
 
-def test_consistency_and_tolerance() -> None:
-    paper = PAPERS[2]
-    for tolerance, expected in ((0, "INCONCLUSIVE"), (30, "VERIFIED")):
-        check = ClaimCheckSpec(metric="comparisons", minimum_saving=29759, tolerance=tolerance)
-        claim = paper.claims[0].model_copy(update={"check": check})
-        assert verify_paper(paper.model_copy(update={"claims": (claim,)}))[0].verdict == expected
+def test_repository_pin() -> None:
+    for paper in PAPERS:
+        pin = compile_claim_to_pack_spec(paper, paper.claims[0]).pack.repo_pin
+        assert pin.repo_url == "https://github.com/wakesync/swarmlab.git"
+        assert pin.base_sha == "0f5c760ddaa67cc1a228107537c882ad8ef4752c"
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"doi": "10.9999/not-a-real-paper"},
+        {"doi": PAPERS[1].doi},
+        {"doi": PAPERS[0].doi + "\x00"},
+        {"doi": PAPERS[0].doi + "\x7f"},
+        {"title": "An unrelated paper"},
+        {"title": PAPERS[1].title},
+        {"title": PAPERS[1].title, "doi": PAPERS[1].doi},
+        {"benchmark_id": "hirschberg-1975"},
+        {"benchmark_id": "unknown"},
+        {"claims": PAPERS[1].claims},
+        {"claims": PAPERS[0].claims * 2},
+        {"claims": ()},
+        {"repo_pin": verifier.REPO_PIN.model_copy(update={"base_sha": "0" * 40})},
+    ],
+)
+def test_unregistered_identity_is_rejected(update: dict[str, object]) -> None:
+    paper = PAPERS[0].model_copy(update=update)
+    with pytest.raises(ValidationError):
+        PaperSpec.model_validate(paper)
+    # model_copy skips validation, so the entry point has to repeat it.
+    with pytest.raises(ValidationError):
+        verifier.verify_paper_claim(paper, PAPERS[0].claims[0])
 
 
 @pytest.mark.parametrize(
@@ -108,19 +301,182 @@ def test_consistency_and_tolerance() -> None:
         {"extra": 1},
     ],
 )
-def test_invalid(update: dict[str, object]) -> None:
+def test_invalid_check(update: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         ClaimCheckSpec.model_validate({"metric": "products", "minimum_saving": 64, **update})
-    with pytest.raises(ValidationError):
-        PaperSpec.model_validate(PAPERS[0].model_copy(update={"claims": PAPERS[0].claims * 2}))
 
 
-def test_missing_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_receipt_provenance() -> None:
+    (receipt,) = verify_paper(PAPERS[0])
+    version = ".".join(map(str, sys.version_info[:3]))
+    assert receipt.kind == "swarmlab.paper_claim_receipt.v1"
+    assert version in receipt.python_version
+    assert receipt.run_timeout_seconds == 10
+    assert receipt.threshold_basis == "bounded_fixture"
+    assert "order 2, 4 and 8" in receipt.fixture_scope
+    assert receipt.guest_manifest_sha256 is None
+    # The identifier is domain separated, not a bare hash of the record.
+    assert receipt.receipt_id != verifier.canonical_sha256(receipt.model_dump(mode="json"))
+    for field, value in (
+        ("python_version", "CPython 0"),
+        ("run_timeout_seconds", 11),
+        ("backend", "firecracker_spec"),
+        ("pack_sha256", "0" * 64),
+    ):
+        assert receipt.model_copy(update={field: value}).receipt_id != receipt.receipt_id
+
+
+def test_sibling_claims_do_not_change_a_receipt() -> None:
     paper = PAPERS[0]
+    claim = paper.claims[0]
+    sibling = claim.model_copy(update={"claim_id": "sibling", "reps": 2})
+    (alone,) = verify_paper(paper)
+    first, second = verify_paper(paper.model_copy(update={"claims": (claim, sibling)}))
+    assert first == alone and first.receipt_id == alone.receipt_id
+    assert second.input_sha256 != first.input_sha256
+
+
+def test_controls_need_a_registered_claim() -> None:
+    with pytest.raises(ValueError, match="claim not registered"):
+        adversarial_checks(PAPERS[0], PAPERS[1].claims[0])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("run", "products", "optimised", "0"),
+        ("run", "unknown", "optimized", "0"),
+        ("run", "products", "optimized"),
+        (),
+    ],
+)
+def test_worker_cli_rejects_bad_arguments(argv: tuple[str, ...]) -> None:
+    run = subprocess.run((sys.executable, "-I", worker.__file__, *argv), capture_output=True)
+    assert run.returncode != 0 and run.stdout == b"" and run.stderr
+
+
+def guest_paper(directory: Path) -> PaperSpec:
+    """Write synthetic image files, not a bootable guest, and describe them."""
+
+    def write(name: str, data: bytes, mode: int = 0o644) -> dict[str, object]:
+        path = directory / name
+        path.write_bytes(data)
+        path.chmod(mode)
+        return {"file": name, "sha256": sha256(data).hexdigest(), "size_bytes": len(data)}
+
+    guest = GuestImage(
+        firecracker_version="1.10.1",
+        kernel=GuestArtifact.model_validate(write("vmlinux", b"kernel")),
+        rootfs=GuestRootfs.model_validate(
+            {**write("rootfs.ext4", b"\0" * 1080 + b"\x53\xef" + b"image"), "format": "ext4"}
+        ),
+        firecracker=GuestArtifact.model_validate(write("firecracker", b"vmm", 0o755)),
+        jailer=GuestArtifact.model_validate(write("jailer", b"jailer", 0o755)),
+    )
+    return with_claim(PAPERS[1], {}, backend="firecracker_spec").model_copy(update={"guest": guest})
+
+
+def test_guest_manifest_passes_the_repository_checker(tmp_path: Path) -> None:
+    images = tmp_path / "images"
+    images.mkdir()
+    paper = guest_paper(images)
     plan = compile_claim_to_pack_spec(paper, paper.claims[0])
+    assert verifier.ExecutionPlan.model_validate_json(plan.model_dump_json()) == plan
+    assert plan.guest is not None
 
-    def truncated(*args: object) -> verifier.ExecutionPlan:
-        return plan.model_copy(update={"commands": plan.commands[:-2]})
+    text = json.dumps(plan.guest.manifest)
+    artifacts = json.loads(text)["artifacts"]
+    pins = {
+        "schema": rootfs_manifest.PINS_SCHEMA,
+        "firecracker_version": "1.10.1",
+        "sha256": {
+            "manifest": sha256(text.encode()).hexdigest(),
+            **{role: entry["sha256"] for role, entry in artifacts.items()},
+        },
+    }
+    for path, content in (
+        (images / artifacts["config"]["file"], plan.guest.config_json),
+        (tmp_path / "manifest.json", text),
+        (tmp_path / "pins.json", json.dumps(pins)),
+    ):
+        path.write_text(content)
+        path.chmod(0o644)
+    report = rootfs_manifest.verify(tmp_path / "manifest.json", tmp_path / "pins.json", images)
+    assert report.failing == [] and report.verdict == "SECURITY_ACCEPTED"
+    isolation = plan.pack.isolation
+    assert report.facts["vcpu_count"] == isolation.vcpus
+    assert report.facts["mem_size_mib"] == isolation.mem_mib
 
-    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", truncated)
-    assert verify_paper(paper)[0].verdict == "EXECUTION_ERROR"
+
+def test_guest_plan_is_never_verified_without_a_vm(tmp_path: Path) -> None:
+    paper = guest_paper(tmp_path)
+    (receipt,) = verify_paper(paper)
+    assert (receipt.verdict, receipt.error) == ("INCONCLUSIVE", "guest not executed")
+    assert receipt.runs == () and receipt.guest_manifest_sha256 is not None
+    with pytest.raises(ValidationError, match="guest image digests"):
+        verify_paper(paper.model_copy(update={"guest": None}))
+
+
+@pytest.mark.parametrize("k", range(4))
+def test_strassen_recurses_to_scalars(k: int) -> None:
+    n = 2**k
+    x = [[i * n + j - 3 for j in range(n)] for i in range(n)]
+    y = [[i - 2 * j for j in range(n)] for i in range(n)]
+    calls: list[tuple[int, int]] = []
+
+    def mul(a: int, b: int) -> int:
+        calls.append((a, b))
+        return a * b
+
+    expected = [[sum(x[i][m] * y[m][j] for m in range(n)) for j in range(n)] for i in range(n)]
+    assert worker.classical(x, y, mul) == expected
+    assert len(calls) == 8**k
+    calls.clear()
+    assert worker.strassen(x, y, mul) == expected
+    assert len(calls) == 7**k
+
+
+@pytest.mark.parametrize("n", [1, 2, 7, 32, 100])
+def test_hirschberg_rebuilds_a_longest_subsequence_in_linear_space(n: int) -> None:
+    rng = Random(n)
+    x, y = ("".join(rng.choices("ACGT", k=n)) for _ in range(2))
+    full, linear = worker.CellMeter(), worker.CellMeter()
+    expected = worker.lcs_table(x, y, full)
+    actual = worker.hirschberg(x, y, linear)
+    assert len(actual) == len(expected)
+    for part in (actual, expected):
+        assert worker.is_subsequence(part, x) and worker.is_subsequence(part, y)
+    assert full.peak == (n + 1) ** 2 and linear.peak <= 3 * (n + 1)
+    assert full.live == linear.live == 0
+
+
+@pytest.mark.parametrize("solve", [worker.lcs_table, worker.hirschberg])
+@pytest.mark.parametrize(
+    ("x", "y", "length"),
+    [("", "A", 0), ("A", "", 0), ("AC", "GT", 0), ("ABCBDAB", "BDCABA", 4), ("AAAA", "AA", 2)],
+)
+def test_lcs_known_lengths(
+    solve: Callable[[str, str, worker.CellMeter], str], x: str, y: str, length: int
+) -> None:
+    common = solve(x, y, worker.CellMeter())
+    assert len(common) == length
+    assert worker.is_subsequence(common, x) and worker.is_subsequence(common, y)
+
+
+def test_kmp_table_is_the_optimized_one_from_the_paper() -> None:
+    # Knuth, Morris and Pratt print 0 1 1 0 1 1 0 5 0 1 for this pattern, counting from 1.
+    table = worker.kmp_next("abcabcacab", eq)
+    assert [entry + 1 for entry in table[:-1]] == [0, 1, 1, 0, 1, 1, 0, 5, 0, 1]
+
+
+def test_kmp_fixtures_are_diverse_and_match_str_find() -> None:
+    fixtures = [pair for seed in range(16) for pair in worker.search_fixtures(seed)]
+    assert len(set(fixtures)) == len(fixtures)
+    overlapping = False
+    for text, pattern in (*fixtures, ("aaaa", "aa"), ("abc", "d"), ("a", "ab")):
+        expected = [i for i in range(len(text)) if text.startswith(pattern, i)]
+        assert worker.kmp_search(text, pattern, eq) == expected
+        assert worker.naive_search(text, pattern, eq) == expected
+        gaps = [b - a for a, b in pairwise(expected)]
+        overlapping |= any(gap < len(pattern) for gap in gaps)
+    assert overlapping
