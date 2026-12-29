@@ -1,3 +1,5 @@
+import itertools
+import random
 import threading
 import time
 from collections import defaultdict
@@ -476,13 +478,13 @@ def test_a_waiter_that_leaves_wakes_the_next_one(end: str) -> None:
     line = Line(pool)
     lane = take(pool, work)
     gone, broken = threading.Event(), threading.Event()
-    candidates, now = pool._witness_candidates_locked, time.monotonic
+    fits, now = pool._witness_fits, time.monotonic
     late = 0.0
 
-    def choose(*args: Any, **kwargs: Any) -> list[NodeState]:
+    def choose(*args: Any) -> bool:
         if broken.is_set() and threading.current_thread().name == "first":
             raise KeyboardInterrupt if end == "interrupt" else RuntimeError("choose")
-        return candidates(*args, **kwargs)
+        return fits(*args)
 
     def first_wait() -> NodeState:
         if end == "window":
@@ -498,7 +500,7 @@ def test_a_waiter_that_leaves_wakes_the_next_one(end: str) -> None:
     )
     with (
         patch("swarmlab.cluster.fleet_runner.time", clock),
-        patch.object(pool, "_witness_candidates_locked", choose),
+        patch.object(pool, "_witness_fits", choose),
     ):
         first = queue_up(line, "first", first_wait)
         second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
@@ -523,6 +525,191 @@ def test_a_waiter_that_leaves_wakes_the_next_one(end: str) -> None:
             pool.release(lane, witness=True)
         assert second.result(WAIT_S) is lane
     assert not pool._line
+
+
+@pytest.mark.parametrize("end", ["window", "deadline"])
+def test_lane_freed_before_a_late_waiter_leaves_goes_to_the_next_one(end: str) -> None:
+    """The next waiter steps back for one whose time is already up. No release follows."""
+    pool, work = lane_pool()
+    line = Line(pool, poll=True)
+    lane = take(pool, work)
+    leaving, resume = threading.Event(), threading.Event()
+    leave = pool._leave
+
+    def slow_leave(place: int | None) -> None:
+        if threading.current_thread().name == "first":
+            leaving.set()
+            assert resume.wait(WAIT_S)
+        leave(place)
+
+    def first_wait() -> NodeState | None:
+        if end == "window":
+            return pool.acquire_witness(work, timeout_s=0.05)
+        return pool.wait_for_lane(work, WAIT_S, lambda: False, deadline_s=0.05)
+
+    with patch.object(pool, "_leave", slow_leave):
+        first = spawn("first", first_wait)
+        assert leaving.wait(WAIT_S)
+        line.poll = False
+        pool.release(lane, witness=True)
+        second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+        assert not second.done()
+        resume.set()
+        assert second.result(WAIT_S) is lane
+        if end == "window":
+            assert first.result(WAIT_S) is None
+        else:
+            with pytest.raises(WorkerError, match="deadline"):
+                first.result(WAIT_S)
+
+
+def only(pool: NodePool, work: NodeState, hosts: str) -> Callable[[], NodeState]:
+    """A wait that can use only ``hosts``."""
+    excluded = frozenset(n.url for n in pool.nodes if n.url not in hosts)
+
+    def wait() -> NodeState:
+        lane = pool.acquire_witness(work, timeout_s=WAIT_S, excluded=excluded)
+        assert lane is not None
+        return lane
+
+    return wait
+
+
+def test_waiters_for_different_free_hosts_do_not_block_each_other() -> None:
+    pool, work = lane_pool(hosts=("a", "b"))
+    line = Line(pool)
+    lanes = {n.url: n for n in (take(pool, work), take(pool, work))}
+    old = queue_up(line, "old", only(pool, work, "a"))
+    with pool._lock:
+        for lane in lanes.values():
+            pool.release(lane, witness=True)
+        new = pool.acquire_witness(work, timeout_s=0, excluded=frozenset({"a"}))
+        assert new is lanes["b"]
+    assert old.result(WAIT_S) is lanes["a"]
+
+
+@pytest.mark.parametrize(
+    ("needs", "served"),
+    [
+        (("ab", "ab", "ab"), "01"),
+        (("ab", "a", "ab"), "01"),
+        (("ab", "b", "ab"), "01"),
+        (("ab", "ab", "a"), "01"),
+        (("a", "a", "ab"), "02"),
+    ],
+)
+@pytest.mark.parametrize("look", ["0", "1", "2"])
+def test_three_waiters_on_two_free_hosts(needs: tuple[str, ...], served: str, look: str) -> None:
+    """The same two are served, whoever looks first."""
+    pool, work = lane_pool(hosts=("a", "b"))
+    line = Line(pool)
+    lanes = take(pool, work), take(pool, work)
+    waiters = [queue_up(line, str(i), only(pool, work, need)) for i, need in enumerate(needs)]
+    with pool._lock:
+        line.first = look
+        for lane in lanes:
+            pool.release(lane, witness=True)
+    got = {i: waiters[int(i)].result(WAIT_S) for i in served}
+    assert {n.url for n in got.values()} == {"a", "b"}
+    assert all(n.url in needs[int(i)] for i, n in got.items())
+    (last,) = (w for i, w in enumerate(waiters) if str(i) not in served)
+    assert not last.done()
+    for lane in got.values():
+        line.release(lane)
+    assert last.result(WAIT_S)
+
+
+def test_two_slots_on_one_host_serve_the_first_two() -> None:
+    pool, work = lane_pool()
+    pool.witness_concurrency = 2
+    lane = pool.nodes[0]
+    assert lane.health
+    lane.health = replace(lane.health, verify_slots=2)
+    line = Line(pool)
+    assert take(pool, work) is take(pool, work) is lane
+    waiters = [queue_up(line, n, only(pool, work, "a")) for n in ("one", "two", "three", "four")]
+    with pool._lock:
+        line.first = "three"
+        pool.release(lane, witness=True)
+        pool.release(lane, witness=True)
+    assert waiters[0].result(WAIT_S) is waiters[1].result(WAIT_S) is lane
+    assert lane.witness_inflight == 2 and not waiters[2].done() and not waiters[3].done()
+    line.release(lane, first="four")
+    assert waiters[2].result(WAIT_S) is lane and not waiters[3].done()
+    line.release(lane)
+    assert waiters[3].result(WAIT_S) is lane
+
+
+@pytest.mark.parametrize("hosts", ["ab", "abc"])
+def test_no_free_slot_is_kept_from_a_waiter_that_could_use_it(hosts: str) -> None:
+    """Random needs. On two hosts with one slot each, brute force gives the same answer."""
+    rng = random.Random(35)
+    pool, _ = lane_pool(hosts=tuple(hosts))
+    pool.witness_concurrency = 1 if hosts == "ab" else 2
+    nodes = pool.nodes[: len(hosts)]
+
+    def servable(needs: list[str], slots: str) -> bool:
+        return any(
+            all(host in need for host, need in zip(chosen, needs, strict=True))
+            for chosen in itertools.permutations(slots, len(needs))
+        )
+
+    def fit(need: str) -> Callable[[NodeState], bool]:
+        return lambda node: node.url in need
+
+    for _ in range(300):
+        slots = ""
+        for node in nodes:
+            size = rng.randint(1, pool.witness_concurrency)
+            used = rng.randint(0, size)
+            assert node.health
+            node.health = replace(node.health, verify_slots=size)
+            node.inflight, node.bookings = used, [node.identity] * used
+            slots += node.url * (size - used)
+        needs = ["".join(h for h in hosts if rng.random() < 0.6) for _ in range(5)]
+        pool._line = {i: (lambda: False, fit(need)) for i, need in enumerate(needs)}
+        before = [(n.inflight, list(n.bookings)) for n in nodes]
+        turns = [pool._turn(i) for i in range(len(needs))]
+        assert [(n.inflight, n.bookings) for n in nodes] == before
+        left, best = slots, list[int]()
+        for i, (could, node) in enumerate(turns):
+            assert could == bool(set(needs[i]) & set(slots))
+            if node is not None:
+                assert node.url in needs[i] and node.url in left
+                left = left.replace(node.url, "", 1)
+            else:  # Everything it can use went to earlier ones.
+                assert not set(needs[i]) & set(left)
+            if servable([needs[k] for k in (*best, i)], slots):
+                best.append(i)
+        if hosts == "ab":
+            assert [i for i, (_, node) in enumerate(turns) if node] == best, (needs, slots)
+
+
+def test_strict_waiter_without_a_jailed_host_is_not_held_back() -> None:
+    """An older ordinary waiter keeps the free lane. For this one it is still unavailable."""
+    pool, work = lane_pool()
+    lane = take(pool, work)
+    line = Line(pool)
+    old = queue_up(line, "old", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    with pool._lock:
+        line.asleep = "old"
+        pool.release(lane, witness=True)
+    windows = Mock(side_effect=pool.acquire_witness)
+    with (
+        patch.object(pool, "acquire_witness", windows),
+        patch.object(pool, "has_jailed_witness", return_value=False) as probe,
+        pytest.raises(WorkerError, match="unavailable"),
+    ):
+        # The limit only ends a failing test.
+        line.poll = True
+        pool.wait_for_lane(
+            work, 0.05, lambda: windows.call_count > 4, deadline_s=WAIT_S, require_jailed=True
+        )
+    assert windows.call_count == probe.call_count == 1 and not old.done()
+    with pool._lock:
+        line.asleep = None
+        pool._cond.notify_all()
+    assert old.result(WAIT_S) is lane
 
 
 def test_stopped_waiter_that_still_sleeps_holds_nobody_back() -> None:

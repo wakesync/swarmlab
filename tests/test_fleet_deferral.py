@@ -65,6 +65,7 @@ from test_live_agent_and_rlvr import problem as problem
 from test_live_agent_and_rlvr import repo as repo
 from test_live_agent_and_rlvr import workers as workers
 from test_map_elites_fleet import _make_config, _make_healthy_pool, _make_outcome
+from test_witness_lane import Line, spawn
 
 WAIT_S = 20.0
 WEIGHTS = {"p-a": 3, "p-b": 2, "p-c": 1}
@@ -1689,6 +1690,86 @@ def test_strict_failover_keeps_its_place_in_the_lane_order(
     runner.run()
     assert len(places) == 2 and places[0] == places[1] < min(late)
     assert not runner.pool._line and not any(n.inflight for n in runner.pool.nodes)
+
+
+def lane_waits(runner: FleetRunner) -> tuple[Line, dict[str, int], list[int]]:
+    """Trace the real lane waits: who arrives, by place, and who is served."""
+    line = Line(runner.pool, poll=True)
+    arrived: dict[str, int] = {}
+    served: list[int] = []
+    wait_for_lane = runner.pool.wait_for_lane
+
+    def traced(*args: Any, **kwargs: Any) -> Any:
+        arrived[threading.current_thread().name] = kwargs["place"]
+        lane = wait_for_lane(*args, **kwargs)
+        served.append(kwargs["place"])
+        return lane
+
+    runner.pool.wait_for_lane = traced
+    return line, arrived, served
+
+
+@pytest.mark.slow
+def test_async_replays_get_the_lane_in_arrival_order(async_runner: FleetRunner) -> None:
+    runner = two_slots(async_runner, concurrency=3, episodes=3, witness_drain_s=3600.0)
+    pool = runner.pool
+    pool.refresh()
+    work, witness = pool.nodes
+    held = pool.acquire_witness(work, timeout_s=WAIT_S)
+    assert held and held is witness and pool.lane_busy()
+    line, arrived, served = lane_waits(runner)
+    replays = [f"fleet-witness_{i}" for i in range(3)]
+    with ThreadPoolExecutor(1) as executor:
+        run = executor.submit(run_unaided, runner)
+        try:
+            for name in replays:
+                line.park(name)
+            line.release(held, first=max(replays, key=arrived.__getitem__))
+            run.result(timeout=WAIT_S)
+        finally:
+            line.first = None
+            runner.stop("rescue", cancel_replays=True)
+    assert len(arrived) == 3 and served == sorted(arrived.values())
+    assert runner.summary.episodes_finished == 3 and not pool._line
+    check_settled(runner)
+
+
+@pytest.mark.slow
+def test_async_replay_behind_an_earlier_waiter_is_deferred_at_its_deadline(
+    async_runner: FleetRunner,
+) -> None:
+    runner = two_slots(async_runner, concurrency=1, episodes=1, witness_drain_s=0.2)
+    pool = runner.pool
+    pool.refresh()
+    work, witness = pool.nodes
+    held = pool.acquire_witness(work, timeout_s=WAIT_S)
+    assert held and held is witness
+    line, arrived, served = lane_waits(runner)
+    old = spawn("old", lambda: pool.acquire_witness(work, timeout_s=3600.0))
+    line.park("old")
+    with pool._lock:
+        line.asleep = "old"  # The lane is free, but not for the replay.
+        pool.release(held, witness=True)
+    outcomes: list[Any] = []
+    account = runner._account
+
+    def traced_account(problem: Any, outcome: Any, **kwargs: Any) -> None:
+        outcomes.append(outcome)
+        account(problem, outcome, **kwargs)
+
+    runner._account = traced_account
+    try:
+        run_unaided(runner)
+        assert len(arrived) == 1 and not served and not old.done()
+    finally:
+        with pool._lock:
+            line.asleep = None
+            pool._cond.notify_all()
+    assert old.result(WAIT_S) is witness
+    (outcome,) = outcomes
+    assert outcome.error == "witness replay deferred: deadline expired"
+    assert outcome.receipt is None and runner.summary.passed == 0
+    check_settled(runner)
 
 
 @pytest.mark.slow
