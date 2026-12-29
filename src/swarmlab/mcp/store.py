@@ -571,12 +571,14 @@ class McpStore:
             )
             return cur.rowcount == 1
 
-    def requeue(self, sub: Submission) -> None:
+    def requeue(self, sub: Submission) -> bool:
+        """Give the submission back. Returns False if this worker no longer owns it."""
         with self._tx() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE leases SET state='queued',worker_id=NULL,heartbeat_at=NULL WHERE lease_id=? AND state='running' AND worker_id=?",
                 (sub.lease_id, sub.worker_id),
             )
+            return cur.rowcount == 1
 
     def last_commitment(self) -> int:
         with self._tx() as conn:
