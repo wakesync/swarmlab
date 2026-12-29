@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from http.client import HTTPException
 from typing import IO, Any, cast
 
+from swarmlab.contracts import Verdict
 from swarmlab.rlvr.env_server import RLVREnvClient, RLVREnvError, verifiers_rollout_adapter
 
 type Messages = Sequence[Mapping[str, object]]
@@ -291,6 +292,25 @@ class VLLMPolicyClient:
         return _parse(raw, params)
 
 
+def trusted_reward(score: Mapping[str, object], env_id: object) -> float | None:
+    """The learning reward of this environment's own valid score, else None. Never raises.
+
+    A null verdict stays valid: an empty diff and a refused patch have fixed rewards.
+    A score without an env_id is accepted, one that names another environment is not.
+    """
+    if (
+        score.get("trainable") is not True
+        or score.get("reward") is None
+        or score.get("verdict") == Verdict.ERROR.value
+        or score.get("env_id", env_id) != env_id
+    ):
+        return None
+    try:
+        return _number(score.get("learning_reward"))
+    except TokenAlignmentError:
+        return None
+
+
 @dataclass
 class SpotGPUGRPOBridge:
     """Templates must preserve reasoning history or supply only new observation encodings."""
@@ -356,14 +376,15 @@ class SpotGPUGRPOBridge:
         except (OSError, HTTPException):
             record = {}
         score = cast(dict[str, object], record.get("info", {}))
-        reward = score.get("learning_reward")
-        valid = score.get("trainable") is True and score.get("reward") is not None
-        reason = "scored" if valid and reward is not None else "env_untrainable"
-        status = score.get("status")
-        if not record or (isinstance(status, int) and status >= 500):
+        reward = trusted_reward(score, record.get("env_id"))
+        reason = "scored" if reward is not None else "env_untrainable"
+        # A score has a status name. Only a failed environment call leaves an HTTP code.
+        if not record or isinstance(score.get("status"), int):
             reason = "infrastructure_error"
         if not self.train_on_truncated and any(t.finish_reason == "length" for t in turns):
             reason = "truncated"
+        if any(t.finish_reason == "abort" for t in turns):
+            reason = "aborted"  # Incomplete whatever the length policy says.
         reason = failure or reason
         trainable = reason == "scored"
         completion = cast(Messages, record.get("completion", ()))
@@ -372,7 +393,7 @@ class SpotGPUGRPOBridge:
             prompt=cast(Messages, record.get("prompt", ())),
             completion=completion[: max(0, cursor - prompt_size)] if turns else (),
             trainable=trainable,
-            reward=_number(reward) if trainable else None,
+            reward=reward if trainable else None,
             stop_reason=reason,
         )
 

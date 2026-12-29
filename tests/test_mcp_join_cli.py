@@ -2192,6 +2192,22 @@ def test_p2_1_5000_digit_content_length_and_64_char_hostname_label(
     assert cl_data["ok"] is False
     assert "content-length" in cl_data["error"].lower()
 
+    # 1b. Simulate patched CPython http.client raising int_max_str_digits ValueError in getresponse
+    def _boom_content_length_digits(self: object) -> object:
+        raise ValueError(
+            "Exceeds the limit (4300 digits) for integer string conversion: value has 5000 digits"
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(join_cli.http.client.HTTPConnection, "getresponse", _boom_content_length_digits)
+        rc_cl_digits = join_cli.main(
+            ["status", "--url", f"{stub_arena_server.base_url}/status", "--json"]
+        )
+    cl_digits_data = json.loads(capsys.readouterr().out)
+    assert rc_cl_digits == 1
+    assert cl_digits_data["ok"] is False
+    assert "content-length" in cl_digits_data["error"].lower()
+
     # 2. 64-char hostname label fails closed as UnsafeUrlError (never uncaught UnicodeError)
     long_label_url = f"https://{'a' * 64}.example.com/status"
     rc_host = join_cli.main(["status", "--url", long_label_url, "--json"])

@@ -22,19 +22,22 @@ from typing import cast
 # on any listed edge the code does not use, so a new edge is a deliberate,
 # reviewed widening and a removed one must tighten the table.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
-    # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
+    # Layer 0: models, hashing, ledger, frontier math. Core depends on nothing internal;
+    # contracts may delegate pure decisions to core.
     "core": frozenset(),
-    "contracts": frozenset(),
-    # Telemetry is a domain-agnostic firehose over contracts only.
-    "telemetry": frozenset({"swarmlab.contracts"}),
+    "contracts": frozenset({"swarmlab.core"}),
+    # Telemetry is a domain-agnostic firehose over contracts and pure core decisions.
+    "telemetry": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     # Layer 1: sandbox and harness use contracts and deterministic core.
     # The live agent talks to workers over HTTP and never imports the sandbox.
     "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     "harness": frozenset({"swarmlab.contracts", "swarmlab.core"}),
+    "sim": frozenset({"swarmlab.core"}),
     # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.
     "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
+    "science": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
     "cluster": frozenset(
         {
             "swarmlab.core",
@@ -71,44 +74,49 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
 }
 
 # Stdlib and third-party deny lists that apply on top of the internal matrix.
+CORE_BANS = (
+    "threading",
+    "multiprocessing",
+    "concurrent",
+    "asyncio",
+    "subprocess",
+    "os",
+    "signal",
+    "socket",
+    "http",
+    "urllib",
+    "httpx",
+    "requests",
+    "ssl",
+    "time",
+    "datetime",
+    "random",
+    "tempfile",
+    "shutil",
+    "pathlib",
+    "sqlite3",
+    "io",
+    "sys",
+    "secrets",
+    "logging",
+    "importlib",
+    "ctypes",
+    "queue",
+    "sched",
+    "selectors",
+    "select",
+    "mmap",
+    "glob",
+    "pickle",
+    "uuid",
+    "_thread",
+    "posix",
+)
+
 FORBIDDEN_IMPORTS = {
+    "sim": tuple(name for name in CORE_BANS if name not in {"random", "sys"}),
     "core": (
-        "threading",
-        "multiprocessing",
-        "concurrent",
-        "asyncio",
-        "subprocess",
-        "os",
-        "signal",
-        "socket",
-        "http",
-        "urllib",
-        "httpx",
-        "requests",
-        "ssl",
-        "time",
-        "datetime",
-        "random",
-        "tempfile",
-        "shutil",
-        "pathlib",
-        "sqlite3",
-        "io",
-        "sys",
-        "secrets",
-        "logging",
-        "importlib",
-        "ctypes",
-        "queue",
-        "sched",
-        "selectors",
-        "select",
-        "mmap",
-        "glob",
-        "pickle",
-        "uuid",
-        "_thread",
-        "posix",
+        *CORE_BANS,
         *(f"swarmlab.{layer}" for layer in ALLOWED_INTERNAL_IMPORTS if layer != "core"),
     ),
     "contracts": (

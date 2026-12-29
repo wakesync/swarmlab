@@ -27,6 +27,8 @@ from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import IO, cast
 
+from swarmlab.core import inference_gateway as protocol
+
 from .board import (
     BoardAuthError,
     BoardIntegrityError,
@@ -415,6 +417,7 @@ class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
         self._serving_done = threading.Event()
         self._serving_done.set()
         self._serve_lock = threading.Lock()
+        self._handlers = 0
         super().__init__(server_address, handler_cls)
         try:
             self._wake_reader, self._wake_writer = socket.socketpair()
@@ -457,14 +460,37 @@ class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
         if not self.verify_request(request, client_address):
             self.shutdown_request(request)
             return
+        with self._serve_lock:
+            admitted = protocol.permit(
+                self._handlers, self.gateway.max_connections, self._stop_requested.is_set()
+            )
+            if admitted:
+                self._handlers += 1
+        if not admitted:
+            self.shutdown_request(request)
+            return
         try:
             self.process_request(request, client_address)
         except Exception:
+            self._release_handler()
             self.handle_error(request, client_address)
             self.shutdown_request(request)
         except BaseException:
+            self._release_handler()
             self.shutdown_request(request)
             raise
+
+    def _release_handler(self) -> None:
+        with self._serve_lock:
+            self._handlers -= 1
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release_handler()
 
     def shutdown(self) -> None:
         """Stop the one-shot serve loop, including before thread entry."""
@@ -733,7 +759,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         start = time.monotonic()
 
         auth_header = self.headers.get("Authorization", "")
-        slot_id = gateway.validate_guest_auth(auth_header)
+        slot_id, stamp = gateway.authenticate_attempt(auth_header)
         if slot_id is None:
             gateway.record_telemetry(
                 slot_id="unknown",
@@ -838,6 +864,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                         method,
                         start,
                         slot_id,
+                        stamp,
                         attempt_label,
                         session_key,
                         body,
@@ -854,6 +881,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         method: str,
         start: float,
         slot_id: str,
+        stamp: tuple[int, int],
         attempt_label: str,
         session_key: str,
         body: bytes,
@@ -863,12 +891,8 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
         requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
 
-        run_id = gateway.slot_run(slot_id)
-        reservation = gateway.reserve_slot_budget(
-            slot_id=slot_id,
-            body=body,
-            requested_deadline=requested_deadline,
-            requested_budget=requested_budget,
+        run_id, reservation = gateway.reserve_attempt(
+            slot_id, stamp, body, requested_deadline, requested_budget
         )
         remaining_seconds, reserved_tokens, prompt_est, budget_error, budget_epoch = reservation
         if budget_error is not None:
@@ -903,18 +927,13 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
             )
 
             prompt_toks, completion_toks, total_toks, has_usage = _extract_token_usage(resp_body)
-            if has_usage:
-                charged_tokens = total_toks
-            else:
-                # Fail closed against missing/unparseable usage: charge conservative byte estimate.
-                response_est = (len(resp_body) + 3) // 4 if resp_body else 0
-                charged_tokens = max(1, prompt_est + response_est)
-                total_toks = charged_tokens
-
+            total_toks = protocol.charge(
+                prompt_est, total_toks if has_usage else None, len(resp_body)
+            )
             gateway.settle_slot_budget(
                 slot_id=slot_id,
                 reserved_tokens=reserved_tokens,
-                actual_tokens=charged_tokens,
+                actual_tokens=total_toks,
                 epoch=budget_epoch,
             )
             settled = True
@@ -931,7 +950,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 gateway.settle_slot_budget(
                     slot_id=slot_id,
                     reserved_tokens=reserved_tokens,
-                    actual_tokens=prompt_est,
+                    actual_tokens=protocol.charge(prompt_est, None, 0),
                     epoch=budget_epoch,
                 )
 
@@ -990,7 +1009,12 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
 
 
 class InferenceGatewayServer:
-    """Host-side HTTP inference proxy mapping secret per-slot tokens to real upstream auth."""
+    """Host-side HTTP inference proxy mapping secret per-slot tokens to real upstream auth.
+
+    Set ``max_connections`` above the peak number of simultaneous clients. Health
+    checks count, and idle connections hold a slot. Excess connections are closed
+    before dispatch, which clients can interpret as an ambiguous loss.
+    """
 
     def __init__(
         self,
@@ -999,9 +1023,13 @@ class InferenceGatewayServer:
         upstream_api_key: str | None = None,
         telemetry_sink: Callable[[GatewayTelemetryEvent], None] | None = None,
         backend_name: str = "inference-gateway",
+        max_connections: int = 256,
         board_store: BoardStore | None = None,
         allowlisted_backend_origins: frozenset[str] = frozenset(),
     ) -> None:
+        if type(max_connections) is not int or max_connections < 1:
+            raise ValueError("max_connections must be a positive integer")
+        self.max_connections = max_connections
         self.config = config
         self.board_store = board_store
         self.router = TurnRouter(
@@ -1022,6 +1050,8 @@ class InferenceGatewayServer:
         self._slot_runs: dict[str, str] = {}
         self._slot_tokens: dict[str, str] = {}
         self._slots: dict[str, _SlotBudgetState] = {}
+        # Credential and attempt revisions survive budget deletion, including ABA changes.
+        self._admission: dict[str, tuple[int, int]] = {}
         self._budget_epoch = 0
         self._events: deque[GatewayTelemetryEvent] = deque(maxlen=config.max_telemetry_events)
         self._active_requests = 0
@@ -1092,8 +1122,16 @@ class InferenceGatewayServer:
                 len(self._slot_tokens) >= self.config.max_tracked_slots
             ):
                 raise ValueError("max_tracked_slots limit reached")
+            if self._slot_tokens.get(slot_id) != secret_token:
+                credential, attempt = self._admission.get(slot_id, (0, 0))
+                self._admission[slot_id] = credential + 1, attempt
             self._slot_tokens[slot_id] = secret_token
         return secret_token
+
+    def _advance_attempt(self, slot_id: str) -> None:
+        if slot_id in self._admission:
+            credential, attempt = self._admission[slot_id]
+            self._admission[slot_id] = credential, attempt + 1
 
     def bind_slot_run(self, slot_id: str, run_id: str) -> None:
         """Host-only attribution for a leased slot on a shared gateway."""
@@ -1102,11 +1140,14 @@ class InferenceGatewayServer:
                 raise ValueError("invalid slot or run ID")
             if self.config.run_id is not None and self.config.run_id != run_id:
                 raise ValueError("gateway is pinned to a different run")
+            if self._slot_runs.get(slot_id) != run_id:
+                self._advance_attempt(slot_id)
             self._slot_runs[slot_id] = run_id
 
     def unbind_slot_run(self, slot_id: str) -> None:
         with self._lock:
-            self._slot_runs.pop(slot_id, None)
+            if self._slot_runs.pop(slot_id, None) is not None:
+                self._advance_attempt(slot_id)
 
     def slot_run(self, slot_id: str) -> str | None:
         with self._lock:
@@ -1122,11 +1163,14 @@ class InferenceGatewayServer:
         if not _SLOT_SUFFIX_RE.fullmatch(slot_id):
             raise ValueError(f"invalid slot_id: {slot_id!r}")
         with self._lock:
+            self._advance_attempt(slot_id)
             self._slots.pop(slot_id, None)
 
     def reset_all_slot_budgets(self) -> None:
         """Host-only: re-arm every slot's wall clock and token counters."""
         with self._lock:
+            for slot_id in self._admission:
+                self._advance_attempt(slot_id)
             self._slots.clear()
 
     def slot_token(self, slot_id: str) -> str:
@@ -1156,6 +1200,7 @@ class InferenceGatewayServer:
         self._thread = thread
 
     def stop(self) -> None:
+        """Close the listener. Accepted handlers may finish and charge after return."""
         httpd = self._httpd
         thread = self._thread
         self._httpd = None
@@ -1232,6 +1277,36 @@ class InferenceGatewayServer:
                 matched_slot = slot_id
         return matched_slot
 
+    def authenticate_attempt(self, header: str) -> tuple[str | None, tuple[int, int]]:
+        """Capture the credential and host attempt with the authentication decision."""
+        with self._lock:
+            slot_id = self.validate_guest_auth(header)
+            return slot_id, self._admission[slot_id] if slot_id is not None else (0, 0)
+
+    def reserve_attempt(
+        self,
+        slot_id: str,
+        stamp: tuple[int, int],
+        body: bytes,
+        requested_deadline: float | None,
+        requested_budget: int | None,
+    ) -> tuple[str | None, tuple[float, int, int, str | None, int]]:
+        """Fence stale handlers before creating a budget or reading run attribution."""
+        with self._lock:
+            status = protocol.fence(stamp, self._admission[slot_id])
+            if status == 401:
+                raise RoutingError(401, "invalid_guest_token")
+            if status == 409:
+                raise RoutingError(409, "stale_slot_attempt")
+            run_id = self.slot_run(slot_id)
+            reservation = self.reserve_slot_budget(
+                slot_id=slot_id,
+                body=body,
+                requested_deadline=requested_deadline,
+                requested_budget=requested_budget,
+            )
+            return run_id, reservation
+
     def reserve_slot_budget(
         self,
         *,
@@ -1273,20 +1348,15 @@ class InferenceGatewayServer:
 
             elapsed = now - state.started_monotonic
             remaining = state.deadline_seconds - elapsed
-            if remaining <= 0.0:
-                return 0.0, 0, prompt_est, "attempt_deadline_exceeded", state.epoch
-
-            available = state.token_budget - (state.tokens_used + state.tokens_reserved)
-            if available <= 0 or prompt_est > available:
-                return remaining, 0, prompt_est, "token_budget_exceeded", state.epoch
-
-            if explicit_cap is not None:
-                reserve = prompt_est + explicit_cap
-                if reserve > available:
-                    return remaining, 0, prompt_est, "token_budget_exceeded", state.epoch
-            else:
-                reserve = min(available, max(prompt_est, self.config.default_request_token_reserve))
-
+            reserve, error = protocol.reserve(
+                state.token_budget - state.tokens_used - state.tokens_reserved,
+                remaining,
+                prompt_est,
+                explicit_cap,
+                self.config.default_request_token_reserve,
+            )
+            if error:
+                return max(0.0, remaining), 0, prompt_est, error, state.epoch
             state.tokens_reserved += reserve
             return remaining, reserve, prompt_est, None, state.epoch
 
@@ -1305,9 +1375,15 @@ class InferenceGatewayServer:
         """
         with self._lock:
             state = self._slots.get(slot_id)
-            if state is not None and (epoch is None or state.epoch == epoch):
-                state.tokens_reserved = max(0, state.tokens_reserved - max(0, reserved_tokens))
-                state.tokens_used += max(0, actual_tokens)
+            if state is not None:
+                state.tokens_used, state.tokens_reserved = protocol.settle(
+                    state.tokens_used,
+                    state.tokens_reserved,
+                    state.epoch,
+                    epoch,
+                    reserved_tokens,
+                    actual_tokens,
+                )
 
     def forward_to_upstream(
         self,

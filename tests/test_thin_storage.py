@@ -1,6 +1,7 @@
 """Exercise kernel effect ordering without host device privileges."""
 
 import base64
+import errno
 import io
 import json
 import os
@@ -329,6 +330,45 @@ def test_stale_node(env: Env) -> None:
     assert q.state.get(i).phase == "quarantined" and node.read_text() == "foreign"
     node.unlink()
     assert q.sweep() == (i,)
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_unreadable_node_keeps_mapping(
+    env: Env, absent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p, k, image, _ = env
+    b = p.import_base(image)
+    node = image.parent / "work.ext4"
+    i = p.snapshot(b, "guest", node, 10, 11)
+    p.enqueue_retirement(i)
+    if absent:
+        assert not os.path.lexists(node)
+        assert p.sweep() == (i,) and k.ids == {b}
+        return
+    node.touch()
+    path_lstat, os_lstat = Path.lstat, os.lstat
+
+    def block(path: Path) -> os.stat_result:
+        if path == node:
+            return Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, i))
+        return path_lstat(path)
+
+    def unreadable(path: str | Path) -> os.stat_result:
+        if Path(path) == node:
+            raise OSError(errno.EIO, "injected")
+        return os_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", block)
+    k.history.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", unreadable)
+        for _ in range(2):
+            assert p.sweep() == ()
+            assert node.exists() and p.name(i) in k.maps and k.ids == {b, i}
+            assert p.state.get(i).phase == "quarantined" and p.state.get(b).refs == 1
+    assert not any(args[1] in ("remove", "message") for args in k.history)
+    assert p.sweep() == (i,)
+    assert not node.exists() and p.name(i) not in k.maps and k.ids == {b}
 
 
 def test_integer_boundary(env: Env) -> None:
@@ -1053,6 +1093,11 @@ def test_sweep_cursor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_subprocess_shutdown(tmp_path: Path) -> None:
     from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
 
+    ramdisk = tmp_path / "ramdisk"
+    repos = tmp_path / "repos"
+    ramdisk.mkdir()
+    repos.mkdir()
+
     script = """
 import os, sqlite3, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -1061,10 +1106,37 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from swarmlab.cluster import worker_daemon as worker
 from swarmlab.cluster.worker_ticket import TicketEnforcer
+from swarmlab.sandbox import firecracker
 
 root = Path(sys.argv[1])
+ramdisk = root / 'ramdisk'
+repos = root / 'repos'
 os.environ['SWARMLAB_WORKER_TOKEN'] = 'a' * 40
-pool = worker.FirecrackerSnapshotPool(root, lock_dir=root/'locks', cgroup_root=root/'cg')
+real_pool = worker.FirecrackerSnapshotPool
+real_digest = firecracker._digest
+digest_checked = False
+
+def make_pool(*args, **kwargs):
+    assert kwargs['ramdisk'] == ramdisk, kwargs
+    assert kwargs['rootfs_path'] == ramdisk / 'flashprove-rootfs.ext4', kwargs
+    assert kwargs['kernel_path'] == ramdisk / 'vmlinux-6.1.102', kwargs
+    return real_pool(
+        *args,
+        **kwargs,
+        firecracker_bin=ramdisk / 'firecracker',
+        jailer_bin=ramdisk / 'jailer',
+        lock_dir=root / 'locks',
+        cgroup_root=root / 'cg',
+    )
+
+def guarded_digest(files, config, *, executable_indices=frozenset()):
+    global digest_checked
+    digest_checked = True
+    resolved_root = root.resolve()
+    for path in files:
+        assert Path(path).resolve(strict=False).is_relative_to(resolved_root), path
+    return real_digest(files, config, executable_indices=executable_indices)
+
 class Tickets(TicketEnforcer):
     def __init__(self):
         self.pool = ThreadPoolExecutor(1)
@@ -1079,19 +1151,38 @@ class Tickets(TicketEnforcer):
 
 class Worker(worker.ClusterWorkerDaemon):
     def start(self):
+        assert self.pool.ramdisk == ramdisk.resolve()
+        assert self.pool.rootfs == ramdisk / 'flashprove-rootfs.ext4'
+        assert self.pool.kernel == ramdisk / 'vmlinux-6.1.102'
+        assert self.backend.rootfs_path == ramdisk / 'flashprove-rootfs.ext4'
+        assert self.repo_root == repos.resolve()
         self.thin_shutdown_s = 0.15
         self.idle_seconds = 0.2
         self.ticket_enforcer = Tickets()
         super().start()
+        assert digest_checked
     def close(self):
         super().close()
         (root/'bounded').touch()
 
-with patch.object(worker, 'FirecrackerSnapshotPool', return_value=pool), patch.object(worker, 'ClusterWorkerDaemon', Worker):
-    raise SystemExit(worker.main(['--port', '0']))
+with (
+    patch.object(worker, 'RAMDISK', root / 'forbidden-default-ramdisk'),
+    patch.object(firecracker, '_digest', guarded_digest),
+    patch.object(worker, 'FirecrackerSnapshotPool', side_effect=make_pool),
+    patch.object(worker, 'ClusterWorkerDaemon', Worker),
+):
+    raise SystemExit(
+        worker.main(['--port', '0', '--ramdisk', str(ramdisk), '--repo-root', str(repos)])
+    )
 """
     rival = FirecrackerSnapshotPool(
-        tmp_path, lock_dir=tmp_path / "locks", cgroup_root=tmp_path / "cg"
+        ramdisk,
+        firecracker_bin=ramdisk / "firecracker",
+        kernel_path=ramdisk / "vmlinux-6.1.102",
+        rootfs_path=ramdisk / "flashprove-rootfs.ext4",
+        jailer_bin=ramdisk / "jailer",
+        lock_dir=tmp_path / "locks",
+        cgroup_root=tmp_path / "cg",
     )
     with subprocess.Popen(
         [sys.executable, "-c", script, str(tmp_path)], stderr=subprocess.PIPE

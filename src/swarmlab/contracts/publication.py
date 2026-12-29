@@ -36,6 +36,14 @@ from typing import Annotated, Any, Literal, Never, cast
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, field_validator
 
+from swarmlab.core.srps_harness_rsi import (
+    baseline_recomputation_status,
+    classify_srps_verdict,
+    heldout_blinding_issues,
+    keys_disjoint,
+    quorum_claim_status,
+)
+
 from . import ed25519
 from .atomic import atomic_place_new
 from .hashing import canonical_json_bytes as encode
@@ -492,7 +500,10 @@ def build_srps_bundle(bundle: Bundle, output_dir: Path, publisher_seed: bytes) -
         if (
             not re.fullmatch("[a-f0-9]{64}", r.receipt_id)
             or name in files
-            or r.signer_pubkey_hex == key.public_key_hex
+            or not keys_disjoint(
+                (key.public_key_hex,),
+                (r.signer_pubkey_hex,) if r.signer_pubkey_hex else (),
+            )
         ):
             raise ValueError("invalid receipt identity")
         files[name] = encode(r.model_dump(mode="json"))
@@ -537,8 +548,12 @@ class Findings(set[str]):
 
 
 def _result(codes: Findings) -> Result:
+    verdict = cast(
+        Literal["VALID", "REFUSED", "INCOMPLETE", "UNUSABLE"],
+        classify_srps_verdict(codes, INCOMPLETE),
+    )
     return Result(
-        verdict="REFUSED" if codes - INCOMPLETE else "INCOMPLETE" if codes else "VALID",
+        verdict=verdict,
         codes=sorted(codes),
         gaps=sorted(codes.gaps),
     )
@@ -726,16 +741,18 @@ def _harness_evidence(
 ) -> None:
     lock = b.harness
     baseline = receipts.get(b.audit.baseline_receipt_id or "")
-    if (
-        not lock
-        or lock.baseline_metric is None
-        or lock.patch_sha256 == _sha(b"")
-        or not baseline
-        or baseline.verdict != Verdict.PASS
-        or baseline.metric_value is None
-    ):
+    status = baseline_recomputation_status(
+        has_lock=lock is not None,
+        lock_baseline=lock.baseline_metric if lock is not None else None,
+        patch_is_empty=lock is not None and lock.patch_sha256 == _sha(b""),
+        has_baseline_receipt=baseline is not None,
+        baseline_passed=baseline is not None and baseline.verdict == Verdict.PASS,
+        baseline_metric=baseline.metric_value if baseline is not None else None,
+        noise_floor=lock.noise_floor if lock is not None else 0.0,
+    )
+    if status == "gap":
         codes.gap("No signed run of the unmodified base reproduces the locked baseline.")
-    elif abs(baseline.metric_value - lock.baseline_metric) > lock.noise_floor:
+    elif status == "unsupported":
         codes.add(UNSUPPORTED)
     if not lock or not lock.hostile_mutants:
         # With mutants locked, a passing receipt is valid only with their signed rejections.
@@ -942,31 +959,54 @@ def _sensitive(b: Bundle) -> bool:
 
 def _heldout(b: Bundle, codes: Findings) -> None:
     heldout, audit = b.metadata.heldout, b.audit
+    has_sealed_meta = bool(heldout.sealed_runs or audit.sealed_ids or audit.sealed_digests)
     if heldout.status != "sealed":
-        if heldout.sealed_runs or audit.sealed_ids or audit.sealed_digests:
-            codes.add("HELDOUT_LEAK")
+        for issue in heldout_blinding_issues(
+            status=heldout.status,
+            sealed_runs=heldout.sealed_runs,
+            has_split_digest=bool(heldout.split_sha256),
+            all_surfaces_present=False,
+            searchable_items_ok=False,
+            leak_detected=False,
+            has_sealed_metadata=has_sealed_meta,
+        ):
+            codes.add(issue)
         return
-    if not heldout.sealed_runs:
-        codes.gap("No sealed run is recorded.")
-    if not heldout.split_sha256:
-        codes.gap("The sealed split has no digest.")
-    for surface in (audit.prompts, audit.traces, audit.dev_data):
-        if not any(_fold(text) for text in surface):
-            codes.gap("Prompts, traces and development data are not all present to check.")
+    all_surfaces = all(
+        any(_fold(text) for text in surface)
+        for surface in (audit.prompts, audit.traces, audit.dev_data)
+    )
     # A digest can match an exact item, but cannot rule out one inside a longer text.
     items = {_fold(item) for item in audit.sealed_ids}
     readable = {_sha(item.encode()) for item in audit.sealed_ids}
-    if not items or "" in items or not set(audit.sealed_digests) <= readable:
-        codes.gap("Some sealed items are not given in a form that can be searched for.")
+    searchable = bool(items) and "" not in items and set(audit.sealed_digests) <= readable
     data = b.model_dump(mode="json")
     data["audit"].pop("sealed_ids")
     data["audit"].pop("sealed_digests")
     views = _views(data)
     text = "\n".join(map(_fold, views))
-    if any(item in text for item in (items | set(audit.sealed_digests)) - {""}) or _digest_leak(
+    leak = any(item in text for item in (items | set(audit.sealed_digests)) - {""}) or _digest_leak(
         views, set(audit.sealed_digests)
+    )
+    gap_messages = {
+        "no_sealed_runs": "No sealed run is recorded.",
+        "no_split_digest": "The sealed split has no digest.",
+        "missing_surfaces": "Prompts, traces and development data are not all present to check.",
+        "unsearchable_sealed_items": "Some sealed items are not given in a form that can be searched for.",
+    }
+    for issue in heldout_blinding_issues(
+        status=heldout.status,
+        sealed_runs=heldout.sealed_runs,
+        has_split_digest=bool(heldout.split_sha256),
+        all_surfaces_present=all_surfaces,
+        searchable_items_ok=searchable,
+        leak_detected=leak,
+        has_sealed_metadata=has_sealed_meta,
     ):
-        codes.add("HELDOUT_LEAK")
+        if issue == "HELDOUT_LEAK":
+            codes.add("HELDOUT_LEAK")
+        else:
+            codes.gap(gap_messages[issue])
 
 
 def _digest_leak(texts: Collection[str], digests: set[str]) -> bool:
@@ -1131,15 +1171,13 @@ def _claims(
             codes.add(UNSUPPORTED)
         if claim.status == "independently_replicated":
             verdicts = {quorum.get(rid, NO_QUORUM) for rid in cited}
-            if "QUORUM_REFUSED" in verdicts:
+            q_status = quorum_claim_status(verdicts, has_audit=quorum_audit is not None)
+            if q_status == "unsupported":
                 codes.add(UNSUPPORTED)
-            elif verdicts != {"QUORUM_VERIFIED"}:
-                codes.gap(
-                    "No reader-supplied Witness registry confirms the quorum."
-                    if quorum_audit is None
-                    else "The quorum audit does not confirm every cited receipt.",
-                    NO_QUORUM,
-                )
+            elif q_status == "missing_audit":
+                codes.gap("No reader-supplied Witness registry confirms the quorum.", NO_QUORUM)
+            elif q_status == "incomplete":
+                codes.gap("The quorum audit does not confirm every cited receipt.", NO_QUORUM)
 
 
 def _key_values(pins: Collection[str]) -> Collection[str]:
@@ -1185,7 +1223,7 @@ def _verify(
         codes.add("UNTRUSTED_PUBLISHER")
         return
     witness_keys = _key_values(witnesses)
-    if (set(publishers) | {sig.public_key_hex}) & {k.strip().lower() for k in witness_keys}:
+    if not keys_disjoint(set(publishers) | {sig.public_key_hex}, witness_keys):
         codes.add(FORGED)
     files = _load(fd, m)
     obj.pop("files")

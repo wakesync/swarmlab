@@ -19,14 +19,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from swarmlab.core import multi_host_witness_quorum as policy
 from swarmlab.harness.live_agent import (
     RemoteVerifyResult,
     RemoteWorkerClient,
     ReplayDeferred,
     RepoSource,
+    WitnessReservation,
     WorkerError,
     WorkerHealth,
     WorkerProtocolError,
+    sha256_utf8,
     witness_rpc,
 )
 
@@ -246,7 +249,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
         daemon_id: str | None = None,
         episode_deadline: float | None = None,
         completed_primary: bool = False,
+        reservation: WitnessReservation | None = None,
     ) -> None:
+        self._reservation = reservation
         self._client = client
         self._gate = gate
         self._host = host.strip().lower()
@@ -341,6 +346,8 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                 cancelled=self._cancelled,
             ) as permit:
                 timing.slot = permit.slot
+                daemon = self._daemon_id
+                patch_digest, command_digest = sha256_utf8(patch), sha256_utf8(verify_cmd)
                 while True:
                     if not probe_failed:
                         probe_deadline = time.monotonic() + PROBE_GRACE_S
@@ -359,15 +366,27 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                         delay = min(2.0, delay * 2)
                         continue
                     probe_failed = False
-                    if self._daemon_id is not None and health.daemon_id != self._daemon_id:
-                        raise WorkerProtocolError("Witness daemon changed during admission")
-                    if health.node.strip().lower() != self._host:
-                        raise WorkerProtocolError("Witness unavailable or host changed")
+                    if daemon is None:
+                        daemon = health.daemon_id
+                    pin = policy.Booking(self._host, daemon, base_sha, patch_digest, command_digest)
+                    if not pin.matches(
+                        policy.Booking(
+                            health.node.strip().lower(),
+                            health.daemon_id,
+                            base_sha,
+                            patch_digest,
+                            command_digest,
+                        )
+                    ):
+                        raise WorkerProtocolError("Witness identity changed during admission")
                     _remaining(deadline, self._cancelled)
-                    if (
-                        health.active_verifies >= min(self._gate.limit, health.verify_slots)
-                        or health.available_verify_slots == 0
-                        or (health.exclusive_verify and health.active_sessions)
+                    if not policy.capacity(
+                        self._gate.limit,
+                        health.verify_slots,
+                        health.active_verifies,
+                        health.available_verify_slots,
+                        health.exclusive_verify,
+                        health.active_sessions,
                     ):
                         timing.orphan_waits += 1
                     else:
@@ -383,12 +402,31 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                                 mem_mib=mem_mib,
                                 work_mib=work_mib,
                             )
+                        except WorkerProtocolError:
+                            if self._reservation is not None:
+                                self._reservation.failed = True
+                            raise
                         except WorkerError as exc:
-                            if exc.status != 429 or isinstance(exc, WorkerProtocolError):
+                            if not policy.retry_post(
+                                exc.status, isinstance(exc, WorkerProtocolError)
+                            ):
                                 raise
                             timing.retries_429 += 1
                             executing = None
                         else:
+                            if not pin.matches(
+                                policy.Booking(
+                                    result.node.strip().lower(),
+                                    result.daemon_id,
+                                    result.base_sha,
+                                    result.patch_sha256,
+                                    result.verify_cmd_sha256,
+                                )
+                            ):
+                                # Deferral skips the normal attestation failure accounting.
+                                if self._reservation is not None:
+                                    self._reservation.failed = True
+                                raise WorkerProtocolError("Witness result differs from booking")
                             self.completed_primary |= timing.stage == "verify"
                             timing.outcome = "ok"
                             timing.vm_wall_ms = result.vm_wall_ms

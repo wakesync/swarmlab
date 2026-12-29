@@ -6,6 +6,10 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.core.srps_harness_rsi import (
+    lint_research_ticket_rules,
+    validate_research_receipt_outcome,
+)
 
 
 class _Frozen(BaseModel):
@@ -49,13 +53,6 @@ _START = rf"https?://{_HOST}(?::(?:80|443))?(?:[/?][^\s#\\]*)?"
 
 def lint_research_ticket(ticket: ResearchTicket) -> ResearchLint:
     """Accept only literal DNS names. No public suffix database or wildcard expansion."""
-    errors: list[str] = []
-    if not ticket.allowed_urls:
-        errors.append("missing_urls")
-    if any(not re.fullmatch(_START, url) for url in ticket.allowed_urls):
-        errors.append("invalid_url")
-    if any(not re.fullmatch(_HOST, domain) for domain in ticket.allowed_domains):
-        errors.append("invalid_domain")
     # Compare default ports, empty paths and empty queries as the proxy will.
     starts: set[tuple[str, str, str]] = set()
     for url in ticket.allowed_urls:
@@ -69,27 +66,19 @@ def lint_research_ticket(ticket: ResearchTicket) -> ResearchLint:
                 path + ("?" + query if query else ""),
             )
         )
-    if len(starts) > ticket.max_fetches:
-        errors.append("fetch_limit")
-    if ticket.kind == "research":
-        if ticket.output_mode != "markdown_brief":
-            errors.append("research_mode")
-        if not ticket.min_verified_citations:
-            errors.append("citation_minimum")
-        if ticket.required_fields is not None or ticket.min_records is not None:
-            errors.append("scrape_fields")
-    else:
-        if ticket.output_mode != "structured_records":
-            errors.append("scrape_mode")
-        if not ticket.min_records:
-            errors.append("record_minimum")
-        if not ticket.required_fields or len(set(ticket.required_fields)) != len(
-            ticket.required_fields
-        ):
-            errors.append("invalid_fields")
-        if ticket.min_verified_citations is not None:
-            errors.append("research_fields")
-    return ResearchLint(errors=tuple(sorted(errors)))
+    errors = lint_research_ticket_rules(
+        kind=ticket.kind,
+        output_mode=ticket.output_mode,
+        has_urls=bool(ticket.allowed_urls),
+        all_urls_valid=all(re.fullmatch(_START, url) for url in ticket.allowed_urls),
+        all_domains_valid=all(re.fullmatch(_HOST, domain) for domain in ticket.allowed_domains),
+        unique_starts=len(starts),
+        max_fetches=ticket.max_fetches,
+        min_verified_citations=ticket.min_verified_citations,
+        required_fields=ticket.required_fields,
+        min_records=ticket.min_records,
+    )
+    return ResearchLint(errors=errors)
 
 
 class SkippedLink(_Frozen):
@@ -119,19 +108,21 @@ class ResearchReceipt(_Frozen):
 
     @model_validator(mode="after")
     def _check_outcome(self) -> Self:
-        if self.passed:
-            if (
-                self.error is not None
-                or not self.artifact_sha256
-                or not self.head_chain_sha256
-                or not self.fetches
-                or not self.quote_attested
-                or self.citation_verdict != "QUOTE_ATTESTED_ONLY"
-                or self.schema_verdict != ("passed" if self.kind == "scrape" else "not_checked")
-            ):
-                raise ValueError("incomplete evidence for passed job")
-        elif not self.error or self.artifact_sha256 or self.draft_followups:
-            raise ValueError("failed job needs an error and cannot publish")
+        err = validate_research_receipt_outcome(
+            kind=self.kind,
+            passed=self.passed,
+            has_error=self.error is not None and (self.passed or bool(self.error)),
+            has_artifact=bool(self.artifact_sha256),
+            has_head_chain=bool(self.head_chain_sha256),
+            fetches=self.fetches,
+            quote_attested=self.quote_attested,
+            claim_truth_checked=self.claim_truth_checked,
+            citation_verdict=self.citation_verdict,
+            schema_verdict=self.schema_verdict,
+            has_followups=bool(self.draft_followups),
+        )
+        if err is not None:
+            raise ValueError(err)
         return self
 
     @property
