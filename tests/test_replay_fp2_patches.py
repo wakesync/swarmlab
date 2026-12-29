@@ -239,6 +239,48 @@ def test_different_refusal_needs_two_whole_reasons() -> None:
             assert not replay._wrong_answer(FP2_FAST, 4, refuses(FAST_WORK, text[:end]))
 
 
+# What repr() never prints: broken, unknown and needless escapes, a raw NUL, the wrong quotes.
+NOT_REPR = [
+    *(rf"'NO: {bad}'" for bad in (r"\x", r"\N{nope}", r"\u12", r"\U00110000", r"\z", "\0")),
+    repr(INDEX_OTHER).replace("NO", r"\x4eO"),
+    f'"{INDEX_OTHER}"',
+]
+
+
+@pytest.mark.parametrize("quoted", NOT_REPR)
+def test_malformed_quote_does_not_stop_the_batch(
+    lab: Path, capsys: pytest.CaptureFixture[str], quoted: str
+) -> None:
+    plan(lab, bad=[(4, VACUOUS + f"missed the proof of work in pow-only fails: {quoted}")])
+    code, lines = run(lab, capsys, edit("bad"), edit("fine"))
+    assert code == 2 and lines[0].startswith("could not run (exit 4: ")
+    assert lines[1] == "survives (exit 0)"
+
+
+def test_malformed_quote_is_no_evidence_in_either_field(recwarn: pytest.WarningsRecorder) -> None:
+    for quoted in (*NOT_REPR, repr(FAST_WORK).replace("NO", r"\x4eO"), f'"{FAST_WORK}"'):
+        for oracle, said in ((quoted, repr(FAST_OTHER)), (repr(FAST_WORK), quoted)):
+            text = VACUOUS + f"refusal diverged on short (oracle={oracle}, candidate={said})"
+            assert not replay._wrong_answer(FP2_FAST, 4, text), text
+    assert not recwarn.list
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "why",
+    ["it's", 'a "b"', """it's "b\"""", r"a\b \x \z", "a\0\x1b\t b", "\u00e9 \u200b \U0001f600"],
+)
+def test_genuine_repr_is_still_evidence(why: str) -> None:
+    def collapse(text: str) -> str:
+        return " ".join(text.split())  # as the driver prints it
+
+    index = collapse(misses_work(f"NO: line 9 (check, ): {why}"))
+    assert replay._wrong_answer(FP2_INDEX, 4, index) == "missed proof of work"
+    for pair in ((FAST_WORK, f"NO: {why} (a.rs:1:2)"), (f"NO: {why} (a.rs:1:2)", FAST_OTHER)):
+        fast = collapse(refuses(*pair))
+        assert replay._wrong_answer(FP2_FAST, 4, fast) == "different refusal"
+
+
 def test_failing_base_is_never_a_rejection(lab: Path, capsys: pytest.CaptureFixture[str]) -> None:
     plan(lab, bad=[(4, ACCEPTS)], old=[(1, "[Errno 28] No space left on device")])
     code, (line,) = run(lab, capsys, edit("bad"))
@@ -326,4 +368,5 @@ def test_help_states_the_limits(capsys: pytest.CaptureFixture[str]) -> None:
     assert "Repeat the replay several times before relying on it" in text
     assert "redacted on a best effort basis" in text
     assert "that this script recognizes as proof of a wrong answer" in text
+    assert "A refusal that may be a cut piece of the correct one is not proof" in text
     assert "This neither clears the patch nor proves it bad" in text

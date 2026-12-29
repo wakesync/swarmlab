@@ -16,7 +16,7 @@ Verdicts:
                   passing run of the unpatched base in between, both ended with a message of the
                   driver that this script recognizes as proof of a wrong answer, of the same kind:
                   a false accept, a missed proof of work, a different output or a different
-                  refusal. A refusal line that may have been cut short is not proof.
+                  refusal. A refusal that may be a cut piece of the correct one is not proof.
   does not apply  `git apply --check` refuses the patch on the pinned base (exit code 1)
   could not run   everything else, even if it repeats: missing tools, compile errors, timeouts,
                   full disks, killed processes, refused valid proofs, invalid output, a failing
@@ -38,6 +38,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -94,20 +95,32 @@ class Result(NamedTuple):
     kind: str = ""
 
 
+def _unquote(quoted: str) -> str | None:
+    """The string that repr() printed as ``quoted``, or ``None`` if it cannot have printed it."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # for unknown escapes
+            text = ast.literal_eval(quoted)
+    except (SyntaxError, ValueError):
+        return None
+    return text if repr(text) == quoted else None
+
+
 def _refuses_otherwise(problem_id: str, said: str, oracle: str | None) -> bool:
     """Whether a refusal differs from the right one, and is not just a piece of it.
 
     A line that was cut short is a prefix of the whole line.
     """
     form, work = REFUSALS[problem_id]
-    line = ast.literal_eval(said)
-    match = re.fullmatch(form, line)
-    if match is None:
+    line = _unquote(said)
+    match = re.fullmatch(form, line or "")
+    if line is None or match is None:
         return False
     if oracle is None:
         return not work.startswith(match["why"])
     # The oracle's line may be the one that was cut. The candidate's has its end.
-    return not line.startswith(ast.literal_eval(oracle))
+    right = _unquote(oracle)
+    return right is not None and not line.startswith(right)
 
 
 def _wrong_answer(problem_id: str, returncode: int, stderr: str) -> str:
