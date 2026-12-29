@@ -129,7 +129,10 @@ class TaskBoard:
         raw: object = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise TaskBoardError(f"Task file is not a YAML mapping: {path.name}")
-        return BoardTask.model_validate(cast(dict[str, object], raw))
+        task = BoardTask.model_validate(cast(dict[str, object], raw))
+        if task.task_id != task_id:
+            raise TaskBoardError(f"Task ID mismatch in {path.name!r}")
+        return task
 
     def list_tasks(
         self,
@@ -141,10 +144,7 @@ class TaskBoard:
             return []
         tasks: list[BoardTask] = []
         for path in sorted(self._tasks_dir.glob("*.yaml")):
-            raw: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise TaskBoardError(f"Task file is not a YAML mapping: {path.name}")
-            task = BoardTask.model_validate(cast(dict[str, object], raw))
+            task = self.load_task(path.stem)
             if status is not None and task.status is not status:
                 continue
             if problem_id is not None and task.problem_id != problem_id:

@@ -407,6 +407,17 @@ class ArenaRunner:
         ledger: LedgerStore | None = None,
     ) -> TaskBenchmarkResult:
         """Evaluate one problem under the configured arena or baseline mode."""
+        return self._run_task(entry, participants, ledger, suite=False)
+
+    def _run_task(
+        self,
+        entry: BenchmarkTaskEntry,
+        participants: Sequence[ArenaParticipant],
+        ledger: LedgerStore | None,
+        *,
+        suite: bool,
+    ) -> TaskBenchmarkResult:
+        abandoned: set[int] = set()
         active = self._effective_participants(participants)
         turns_cap = self._effective_turns()
         problem = entry.problem
@@ -465,6 +476,13 @@ class ArenaRunner:
                     if best_pass_outcome is None:
                         best_pass_outcome = turn_outcome
             all_outcomes.extend(episode.turns)
+            if episode.final.timed_out_phase == "proposal":
+                if suite:
+                    raise RuntimeError(
+                        f"Proposal timeout for {participant.contributor_id} on {problem.problem_id}; "
+                        "cannot continue suite with an abandoned adapter"
+                    )
+                abandoned.add(id(participant.adapter))
             if episode.final.promoted and episode.final.receipt.metric_value is not None:
                 current_best = episode.final.receipt.metric_value
                 best_attempt_id = episode.final.attempt.attempt_id
@@ -476,6 +494,8 @@ class ArenaRunner:
         # Round 1: independent fan-out from the exact same ProblemSpec + base_sha.
         round_1_outcomes: list[IterationOutcome] = []
         for participant in active:
+            if id(participant.adapter) in abandoned:
+                continue
             episode = loop.run_repair_episode(
                 problem=problem,
                 adapter=participant.adapter,
@@ -503,8 +523,10 @@ class ArenaRunner:
                     if self._config.graft_unsolved_only
                     else active
                 )
+                graft_targets = tuple(p for p in graft_targets if id(p.adapter) not in abandoned)
                 if not graft_targets:
                     break
+                graft_parent = best_attempt_id
                 graft_ctx = _build_graft_context(
                     problem,
                     round_idx,
@@ -517,13 +539,15 @@ class ArenaRunner:
                 )
                 next_round_outcomes: list[IterationOutcome] = []
                 for participant in graft_targets:
+                    if id(participant.adapter) in abandoned:
+                        continue
                     episode = loop.run_repair_episode(
                         problem=problem,
                         adapter=participant.adapter,
                         contributor_id=participant.contributor_id,
                         baseline_or_best=current_best,
                         max_repair_turns=turns_cap,
-                        parent_attempt_id=best_attempt_id,
+                        parent_attempt_id=graft_parent,
                         frontier_context=graft_ctx,
                         seen_patches=seen_patches,
                         ledger=ledger,
@@ -601,7 +625,7 @@ class ArenaRunner:
 
         task_results: list[TaskBenchmarkResult] = []
         for entry in entries:
-            task_results.append(self.run_task(entry, active, ledger=ledger))
+            task_results.append(self._run_task(entry, active, ledger, suite=True))
 
         # Audit every persisted problem in the ledger fail-closed.
         lineage_valid = True

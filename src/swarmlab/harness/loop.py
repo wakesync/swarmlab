@@ -709,6 +709,8 @@ class ResearchLoop:
                 ledger=ledger,
             )
             outcomes.extend(episode.turns)
+            if episode.final.timed_out_phase == "proposal":
+                break
             if episode.final.promoted and episode.final.receipt.metric_value is not None:
                 current_best = episode.final.receipt.metric_value
                 best_attempt_id = episode.final.attempt.attempt_id
