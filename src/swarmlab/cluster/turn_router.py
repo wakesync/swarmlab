@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from swarmlab.core import inference_gateway as protocol
+
 type Reply = tuple[int, dict[str, str], bytes, str | None]
 type CacheKey = tuple[str, str, str]
 
@@ -167,15 +169,26 @@ class TurnRouter:
             hit = slot.completed.get(key)
             tombstone = slot.evicted.get(key)
             existing = hit[0] if hit else tombstone[0] if tombstone else slot.pending.get(key)
-            if existing is not None and existing != fingerprint:
-                raise RoutingError(409, "turn_key_payload_mismatch")
-            if tombstone:
-                raise RoutingError(410, "turn_replay_window_expired")
-            if hit:
+            decision = protocol.claim(
+                existing is None or existing == fingerprint,
+                tombstone is not None,
+                hit is not None,
+                key in slot.pending or len(slot.pending) >= self.slot_pending,
+            )
+            if decision == 200:
+                assert hit is not None
                 slot.completed.move_to_end(key)
+            elif decision:
+                raise RoutingError(
+                    decision,
+                    {
+                        409: "turn_key_payload_mismatch",
+                        410: "turn_replay_window_expired",
+                        425: "turn_pending",
+                    }[decision],
+                )
             else:
-                if key in slot.pending or len(slot.pending) >= self.slot_pending:
-                    raise RoutingError(425, "turn_pending")
+                hit = None
                 slot.pending[key] = fingerprint
         try:
             yield hit[1] if hit else None
@@ -193,19 +206,28 @@ class TurnRouter:
 
     def finish(self, lease: Lease, key: CacheKey | None, reply: Reply) -> Reply:
         with self.lock:
-            if self.backends.get(lease.name) != (lease, True):
-                raise RoutingError(503, "backend_preempted")
-            if key is None or not 200 <= reply[0] < 300 or reply[3] is not None:
+            current = self.backends.get(lease.name) == (lease, True)
+            candidate = key is not None and 200 <= reply[0] < 300 and reply[3] is None
+            complete = (
+                current
+                and candidate
+                and reply[0] == 200
+                and not any(k.lower() == "content-range" for k in reply[1])
+                and complete_json(reply[2])
+            )
+            size = (
+                len(reply[2]) + sum(len(k) + len(v) for k, v in reply[1].items()) if complete else 0
+            )
+            decision = protocol.finish(current, candidate, complete, size <= self.slot_bytes)
+            if decision == "backend_preempted":
+                raise RoutingError(503, decision)
+            if decision == "pass":
                 return reply
-            if (
-                reply[0] != 200
-                or any(k.lower() == "content-range" for k in reply[1])
-                or not complete_json(reply[2])
-            ):
-                raise RoutingError(502, "incomplete_completion")
-            size = len(reply[2]) + sum(len(k) + len(v) for k, v in reply[1].items())
+            if decision == "incomplete_completion":
+                raise RoutingError(502, decision)
+            assert key is not None
             slot = self._slots[key[0]]
-            if size > self.slot_bytes:
+            if decision == "completion_exceeds_cache_limit":
                 self._remember_eviction(slot, key, slot.pending[key])
                 raise RoutingError(502, "completion_exceeds_cache_limit")
             while (
