@@ -193,6 +193,7 @@ class Study(bakeoff.Config):
     models: tuple[str, ...] = Field(min_length=1)
     fleet: dict[Option, tuple[Annotated[str, Field(min_length=1)], ...]]
     replicates: PositiveInt = 3
+    witness_screen_timeout_s: int = Field(default=300, strict=True, ge=1, le=86400)
     noise_floor_ratio: float = Field(default=0.01, ge=0, lt=1)
 
     @property
@@ -292,6 +293,7 @@ def plan(s: Study, root: Path) -> tuple[ProblemSpec, list[Job], Row]:
         # Fleet tells screens from primary replays by command text, so reorder the arguments.
         screen = shlex.join((*command[:5], *command[7:], *command[5:7]) if standalone else command)
     common.extend(["--witness-screen-cmd", screen])
+    common.extend(["--witness-screen-timeout-s", str(s.witness_screen_timeout_s)])
     settings = {name: options[name] for name in s.arms}
     for name, a in settings.items():
         if a.policy != "reject" and (
