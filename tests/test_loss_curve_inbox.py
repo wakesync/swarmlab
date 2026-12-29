@@ -97,6 +97,11 @@ def item(name: str, **changes: Any) -> DecisionItem:
     return DecisionItem(**{**fields, **changes})
 
 
+def moved(name: str, status: DecisionStatus, at: datetime, **changes: Any) -> DecisionItem:
+    """An item after one status change."""
+    return item(name, status=status, decided_at=at, revision=1, last_transition_ts=at, **changes)
+
+
 def board(**changes: Any) -> LossCurveDashboard:
     fields: dict[str, Any] = {
         "title": "Nightly frontier",
@@ -229,6 +234,8 @@ def test_weak_evidence_is_labelled_and_never_replaces_the_oracle_best() -> None:
     "changes",
     [
         {"security_acceptance": False},
+        {"evidence_level": EvidenceLevel.UNTESTED},
+        {"evidence_level": EvidenceLevel.UNTESTED, "security_acceptance": False},
         {"receipt_id": None},
         {"score": None},
         {"verdict": Verdict.FAIL},
@@ -275,6 +282,65 @@ def test_a_receipt_gives_its_own_evidence_and_cannot_overclaim() -> None:
         FrontierPoint.from_receipt(receipt(evidence_level=E4), usd=2.0)
 
 
+def test_a_pass_without_evidence_never_reaches_the_frontier() -> None:
+    fields: dict[str, Any] = {
+        "point_id": "a",
+        "verdict": Verdict.PASS,
+        "score": 1.0,
+        "receipt_id": "receipt-a",
+        "usd": 1.0,
+    }
+    with pytest.raises(ValidationError, match="evidence above E0"):
+        FrontierPoint(**fields)
+    with pytest.raises(ValidationError, match="evidence above E0"):
+        FrontierPoint.model_validate_json(json.dumps(fields | {"verdict": "pass"}))
+    with pytest.raises(ValidationError, match="evidence above E0"):
+        FrontierPoint.from_receipt(receipt(evidence_level=EvidenceLevel.UNTESTED), usd=1.0)
+    weakest = FrontierPoint(**fields, evidence_level=EvidenceLevel(1))
+    run = series(weakest, point("b", None, 3.0))
+    assert run.advances() == (weakest,)
+    assert run.cost_per_verified_point(USD) == 3.0
+
+
+def test_a_recorded_zero_cost_is_not_a_missing_cost() -> None:
+    free = series(point("z", 5.0, 0.0, tokens=0), series_id="free", ablation_group="cached")
+    assert free.total_cost(USD) == 0.0
+    assert free.aupc(USD) is None and free.aupc(USD, 0.0) is None
+    assert free.cost_per_verified_point(USD) == 0.0
+    with pytest.raises(m.DashboardError):
+        free.aupc(USD, 1.0)
+    with pytest.raises(m.DashboardError):
+        curve().aupc(USD, -1.0)
+
+    both = board(series=(curve(), free))
+    assert both.horizon(RunKind.REPEAT_TASK, USD) == 0.0
+    assert both.horizon(RunKind.REPEAT_TASK, CostAxis.WALL_S) is None
+    text = m.render_dashboard_json(both)
+    derived = json.loads(text)["derived"]["series"]
+    for name, total in (("full-repeat", 5.0), ("free", 0.0)):
+        usd = derived[name]["axes"]["usd"]
+        assert (usd["total"], usd["aupc_horizon"], usd["aupc"]) == (total, 0.0, None)
+    unmetered = derived["full-repeat"]["axes"]["tokens"]
+    assert (unmetered["total"], unmetered["aupc_horizon"]) == (None, None)
+    assert m.load_dashboard_json(text) == both
+
+    page = m.render_dashboard_html(both)
+    usd_plot = page.split('data-axis="usd"')[1].split('data-axis="wall_s"')[0]
+    assert "cached, model-a: z, advance" in usd_plot and "Not drawn" not in usd_plot
+    assert "AUPC is undefined" in usd_plot
+    assert "Not drawn, no tokens recorded: full-repeat<" in page
+
+
+def test_a_page_with_only_zero_costs_still_draws() -> None:
+    free = series(point("y", None, 0.0, tokens=0), point("z", 5.0, 0.0, tokens=0))
+    page = Page(m.render_dashboard_html(board(series=(free,))))
+    axes = [a["data-value"] for _, a in page.tags if a.get("data-group") == "axis"]
+    assert axes == ["usd", "tokens"]
+    assert page.count("circle", "advance") == 2 + 1  # One per axis, and the legend.
+    assert page.count("path", "fail") == 2 + 1
+    assert "nan" not in " ".join(page.having("x1") + page.having("cx"))
+
+
 def test_missing_costs_are_never_read_as_zero() -> None:
     with pytest.raises(ValidationError, match="missing for some"):
         series(point("a", 1.0, 1.0, tokens=5), point("b", 1.0, 2.0))
@@ -314,8 +380,8 @@ def test_priority_order_does_not_depend_on_input_order() -> None:
         item("older", urgency=1),
         item("tie-a", urgency=1, created_at=later),
         item("tie-b", urgency=1, created_at=later),
-        item("parked", urgency=0, status=DecisionStatus.DEFERRED, decided_at=later),
-        item("done", urgency=0, status=DecisionStatus.APPROVED, decided_at=later),
+        moved("parked", DecisionStatus.DEFERRED, later, urgency=0),
+        moved("done", DecisionStatus.APPROVED, later, urgency=0),
     )
     assert DecisionInbox(items=expected[::-1]).items == expected
     assert DecisionInbox(items=expected[3:] + expected[:3]).items == expected
@@ -370,9 +436,52 @@ def test_a_receipt_only_applies_to_the_item_that_was_shown() -> None:
         m.decision_receipt(done.items[0], DecisionStatus.REJECTED)
 
 
+@pytest.mark.parametrize("step", [timedelta(0), timedelta(hours=1)])
+def test_reopening_does_not_revive_older_receipts(step: timedelta) -> None:
+    start = DecisionInbox(items=(item("one"),))
+    stale = m.decision_receipt(start.items[0], DecisionStatus.APPROVED)
+    deferred = start.decide("one", DecisionStatus.DEFERRED, at=NOW + step)
+    stale_deferred = m.decision_receipt(deferred.items[0], DecisionStatus.APPROVED)
+    reopened = deferred.decide("one", DecisionStatus.PENDING, at=NOW + 2 * step)
+    now = reopened.items[0]
+    assert (now.status, now.decided_at) == (DecisionStatus.PENDING, None)
+    assert (now.revision, now.last_transition_ts) == (2, NOW + 2 * step)
+    assert now.sha256() != start.items[0].sha256()
+    for old in (stale, stale_deferred):
+        for at in (NOW, NOW + 3 * step):
+            with pytest.raises(m.DashboardError, match="changed"):
+                m.apply_receipt(reopened, old, at=at)
+    # The revision is checked by itself too, not only through the digest.
+    forged = json.loads(stale) | {"item_sha256": now.sha256()}
+    with pytest.raises(m.DashboardError, match="changed"):
+        m.apply_receipt(reopened, json.dumps(forged), at=NOW + 3 * step)
+
+    fresh = m.decision_receipt(now, DecisionStatus.APPROVED)
+    with pytest.raises(m.DashboardError, match="precedes"):
+        m.apply_receipt(reopened, fresh, at=NOW + 2 * step - timedelta(seconds=1))
+    done = m.apply_receipt(reopened, fresh, at=NOW + 2 * step).items[0]
+    assert (done.status, done.revision) == (DecisionStatus.APPROVED, 3)
+
+    # The history survives an export, so a receipt stays stale after a reload.
+    loaded = m.load_dashboard_json(m.render_dashboard_json(board(inbox=reopened)))
+    with pytest.raises(m.DashboardError, match="changed"):
+        m.apply_receipt(loaded.inbox, stale, at=NOW + 3 * step)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
+        {"revision": -1},
+        {"revision": 2},
+        {"last_transition_ts": NOW},
+        {"revision": 2, "last_transition_ts": NOW - timedelta(seconds=1)},
+        {"status": DecisionStatus.DEFERRED, "decided_at": NOW},
+        {
+            "status": DecisionStatus.DEFERRED,
+            "decided_at": NOW,
+            "revision": 1,
+            "last_transition_ts": NOW + timedelta(seconds=1),
+        },
         {"category": DecisionCategory.SPEND_GO, "cost_usd_micros": 0},
         {"urgency": 4},
         {"deadline": NOW - timedelta(seconds=1)},

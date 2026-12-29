@@ -8,14 +8,16 @@ Curves:
 
 - A series holds one run kind, ablation group and model version, so repeat-task and transfer
   results cannot be mixed in one curve. The page draws the two kinds in separate panels.
-- Only a pass with a receipt has a score. A failed attempt is still a point: its cost counts and
+- Only a pass with a receipt and evidence of at least E1 has a score. A failed attempt is still a point: its cost counts and
   the page marks it. So does a pass that did not beat the frontier.
 - A pass from an unaccepted sandbox is at most E2 LIMITED, as in
   :func:`swarmlab.contracts.invariants.max_evidence_level`. The frontier is dashed where weaker
   evidence than E4 holds it, and the best E4 score is reported on its own.
-- An unmetered cost is ``None``, never zero. It must be missing from the whole series.
+- An unmetered cost is ``None``, never zero. It must be missing from the whole series. A
+  recorded zero is a real cost: it is drawn and counts towards the shared horizon.
 - AUPC is the mean progress from baseline (0) to target (1) up to a cost horizon. A panel uses the
-  smallest final cost among its series, so no curve is extended past what was observed.
+  smallest final cost among its series, so no curve is extended past what was observed. Over
+  a horizon of zero it is undefined, and reported as ``None``.
 
 Inbox:
 
@@ -23,6 +25,8 @@ Inbox:
 - Approved and rejected are final. A full inbox refuses new items instead of dropping old ones.
 - The page cannot change anything. Its buttons copy a :class:`DecisionReceipt`, which
   :func:`apply_receipt` accepts only while the item is exactly the one that was shown.
+- Every status change raises the item's revision and records its time. A reopened item is
+  therefore never the item it was before, and receipts copied earlier stay stale.
 
 Limits: Witness receipts are referenced, not replayed, so the evidence labels are as good as the
 caller's input. Decision receipts are unsigned: whoever applies one must know who sent it.
@@ -229,6 +233,8 @@ class FrontierPoint(_Strict):
         if self.verdict is Verdict.PASS:
             if self.score is None or self.receipt_id is None:
                 raise ValueError("a pass needs a score and a receipt")
+            if self.evidence_level is EvidenceLevel.UNTESTED:
+                raise ValueError("a pass needs evidence above E0 UNTESTED")
             if self.evidence_level > EvidenceLevel.LIMITED and not self.security_acceptance:
                 raise ValueError("evidence above E2 LIMITED needs an accepted sandbox")
         elif self.score is not None:
@@ -348,14 +354,19 @@ class FrontierSeries(_Strict):
         return self.points[-1].cost(axis)
 
     def aupc(self, axis: CostAxis, horizon: float | None = None) -> float | None:
-        """Mean progress up to ``horizon``, by default the final cost. None without a cost."""
+        """Mean progress up to ``horizon``, by default the final cost.
+
+        None if the cost was not metered, or if the horizon is zero and there is no mean.
+        """
         total = self.total_cost(axis)
-        if not total:
+        if total is None:
             return None
         if horizon is None:
             horizon = total
-        elif not 0 < horizon <= total:
+        elif not 0 <= horizon <= total:
             raise DashboardError("the horizon must lie within the observed cost")
+        if horizon == 0:
+            return None
         metric = self.metric
         minimize = metric.direction is MetricDirection.MINIMIZE
         curve = [
@@ -444,6 +455,9 @@ class DecisionItem(_Strict):
     status: DecisionStatus = DecisionStatus.PENDING
     decided_at: Time | None = None
     decision_note: Note = ""
+    # Status changes so far, and the time of the last one. Reopening clears decided_at, not these.
+    revision: Annotated[int, Field(ge=0, le=10**9)] = 0
+    last_transition_ts: Time | None = None
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -457,6 +471,12 @@ class DecisionItem(_Strict):
             raise ValueError("the decision precedes the item")
         if self.decision_note and self.decided_at is None:
             raise ValueError("a pending item has no decision note")
+        if (self.last_transition_ts is None) != (self.revision == 0):
+            raise ValueError("last_transition_ts must be set exactly when the revision is not zero")
+        if self.last_transition_ts is not None and self.last_transition_ts < self.created_at:
+            raise ValueError("the last transition precedes the item")
+        if self.decided_at is not None and self.decided_at != self.last_transition_ts:
+            raise ValueError("decided_at must be the time of the last transition")
         return self
 
     @property
@@ -485,6 +505,7 @@ class DecisionReceipt(_Strict):
     schema_id: Literal["swarmlab-decision-receipt/v1"] = RECEIPT_SCHEMA
     item_id: Id
     item_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    item_revision: Annotated[int, Field(ge=0, le=10**9)]
     decision: DecisionStatus
 
 
@@ -523,10 +544,15 @@ class DecisionInbox(_Strict):
         if item is None:
             raise DashboardError("no such item")
         _check_transition(item, status)
-        if item.decided_at is not None and at < item.decided_at:
+        if item.last_transition_ts is not None and at < item.last_transition_ts:
             raise DashboardError("the decision precedes the previous one")
-        decided_at = None if status is DecisionStatus.PENDING else at
-        changed = item._with(status=status, decided_at=decided_at, decision_note=note)
+        changed = item._with(
+            status=status,
+            decided_at=None if status is DecisionStatus.PENDING else at,
+            decision_note=note,
+            revision=item.revision + 1,
+            last_transition_ts=at,
+        )
         return self._with(items=tuple(changed if i is item else i for i in self.items))
 
 
@@ -538,7 +564,12 @@ def _check_transition(item: DecisionItem, status: DecisionStatus) -> None:
 def decision_receipt(item: DecisionItem, decision: DecisionStatus) -> str:
     """Canonical JSON of the receipt for ``decision`` on ``item`` as it is now."""
     _check_transition(item, decision)
-    receipt = DecisionReceipt(item_id=item.item_id, item_sha256=item.sha256(), decision=decision)
+    receipt = DecisionReceipt(
+        item_id=item.item_id,
+        item_sha256=item.sha256(),
+        item_revision=item.revision,
+        decision=decision,
+    )
     return canonical_json(receipt.model_dump(mode="json"))
 
 
@@ -549,7 +580,10 @@ def apply_receipt(
     strict_object(receipt, "receipt")  # Refuses duplicate keys, which pydantic accepts.
     parsed = DecisionReceipt.model_validate_json(receipt)
     for item in inbox.items:
-        if item.item_id == parsed.item_id and item.sha256() != parsed.item_sha256:
+        if item.item_id == parsed.item_id and (item.revision, item.sha256()) != (
+            parsed.item_revision,
+            parsed.item_sha256,
+        ):
             raise DashboardError("the item changed after this receipt was copied")
     return inbox.decide(parsed.item_id, parsed.decision, at=at, note=note)
 
@@ -584,9 +618,9 @@ class LossCurveDashboard(_Strict):
         return tuple(series for series in self.series if series.run_kind is kind)
 
     def horizon(self, kind: RunKind, axis: CostAxis) -> float | None:
-        """Largest cost that every metered series of the panel reached."""
-        totals = [total for series in self.panel(kind) if (total := series.total_cost(axis))]
-        return min(totals, default=None)
+        """Largest cost that every metered series of the panel reached. It can be zero."""
+        totals = [series.total_cost(axis) for series in self.panel(kind)]
+        return min((total for total in totals if total is not None), default=None)
 
 
 def _derived_series(board: LossCurveDashboard, series: FrontierSeries) -> dict[str, object]:
@@ -594,7 +628,7 @@ def _derived_series(board: LossCurveDashboard, series: FrontierSeries) -> dict[s
     axes: dict[str, object] = {}
     for axis in CostAxis:
         total = series.total_cost(axis)
-        horizon = board.horizon(series.run_kind, axis) if total else None
+        horizon = board.horizon(series.run_kind, axis) if total is not None else None
         axes[axis.value] = {
             "aupc": series.aupc(axis, horizon),
             "aupc_horizon": horizon,
@@ -813,7 +847,8 @@ def _series_marks(
 
 def _svg(panel: Sequence[FrontierSeries], tones: Tones, axis: CostAxis, kind: RunKind) -> str:
     metric = panel[0].metric
-    x_max = max(cast(float, series.total_cost(axis)) for series in panel)
+    # If every cost is zero, any positive width will do: all marks sit at the origin.
+    x_max = max(cast(float, series.total_cost(axis)) for series in panel) or 1.0
     values = [p.score for s in panel for p in s.points if p.score is not None]
     values += [metric.baseline, metric.target]
     pad = (max(values) - min(values)) * 0.06
@@ -898,11 +933,15 @@ def _summary(
         "Total cost",
         "Cost per pass",
     )
-    note = (
-        f"AUPC runs to {_cost_text(horizon, axis)}, the largest cost that every metered series reached."
-        if horizon
-        else "AUPC needs a recorded cost."
-    )
+    if horizon is None:
+        note = "AUPC needs a recorded cost."
+    elif horizon == 0:
+        note = (
+            "AUPC is undefined: a metered series recorded zero cost, so the shared horizon is zero."
+        )
+    else:
+        reached = _cost_text(horizon, axis)
+        note = f"AUPC runs to {reached}, the largest cost that every metered series reached."
     return f'{_table(head, rows)}<p class="fine">{_e(note)}</p>'
 
 
@@ -955,8 +994,8 @@ def _panel_html(board: LossCurveDashboard, kind: RunKind, tones: Tones) -> str:
         f'<p class="sub">{_e(metric.name + unit)}, {goal} is better</p>',
     ]
     for axis in CostAxis:
-        drawn = [series for series in panel if series.total_cost(axis)]
-        missing = [series.series_id for series in panel if not series.total_cost(axis)]
+        drawn = [series for series in panel if series.total_cost(axis) is not None]
+        missing = [series.series_id for series in panel if series.total_cost(axis) is None]
         out.append(f'<div class="plot" data-axis="{axis.value}">')
         if drawn:
             out.append(f'<div class="scroll" tabindex="0">{_svg(drawn, tones, axis, kind)}</div>')
@@ -1282,7 +1321,11 @@ def render_dashboard_html(board: LossCurveDashboard) -> str:
         if pending
         else "No decisions waiting"
     )
-    axes = [axis for axis in CostAxis if any(s.total_cost(axis) for s in board.series)]
+    axes = [
+        axis
+        for axis in CostAxis
+        if any(series.total_cost(axis) is not None for series in board.series)
+    ]
     switch = _chips("Cost axis", (_chip("axis", axis.value, _AXIS_NAME[axis]) for axis in axes))
     policy = (
         f"default-src 'none'; style-src {_csp_hash(_CSS)}; script-src {_csp_hash(_JS)}; "
