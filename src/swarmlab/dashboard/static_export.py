@@ -34,6 +34,10 @@ Guarantees:
   with sorted keys, so rebuilding from the same ledger yields identical bytes
   across the whole output tree. ``manifest.json`` records the SHA-256 and size
   of every other file and :func:`verify_static_bundle` re-checks it.
+- **Key trust is stated.** With ``trusted_pubkeys`` every PASS must be signed by one of those
+  Witness keys, or the export is refused. Without it a signature by any key counts, so
+  ``verification.keys_pinned`` is false. If the ledger then holds evidence above ``LIMITED``,
+  ``verification.unpinned_warning`` and a banner on the page say that nobody vouched for the keys.
 - **Optional loss-curve view.** With ``loss_curve_dir`` and ``loss_curve_codec`` the bundle
   also holds ``loss-curve/`` with the verified page, its JSON and the decision inbox. All
   three files are present and in the manifest, or none is. See
@@ -69,7 +73,11 @@ from swarmlab.contracts.frontier import (
     receipt_replay_key,
     verify_frontier_determinism,
 )
-from swarmlab.contracts.invariants import check_ledger_invariants
+from swarmlab.contracts.invariants import (
+    TrustedPubkeys,
+    check_ledger_invariants,
+    receipt_binding_matches,
+)
 from swarmlab.contracts.ledger import LedgerError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
@@ -318,12 +326,32 @@ def _verdict_counts(receipts: Sequence[VerificationReceipt]) -> dict[str, int]:
     return counts
 
 
-def _is_verified_oracle(receipt: VerificationReceipt) -> bool:
+def _is_verified_oracle(
+    receipt: VerificationReceipt,
+    problem: ProblemSpec,
+    attempt: Attempt | None,
+    trusted_pubkeys: TrustedPubkeys | None,
+) -> bool:
     return (
-        receipt.verdict is Verdict.PASS
+        attempt is not None
+        and receipt_binding_matches(receipt, problem, attempt)
+        and receipt.verdict is Verdict.PASS
         and receipt.security_acceptance is True
         and receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
-        and receipt_evidence_supported(receipt)
+        and receipt_evidence_supported(receipt, trusted_pubkeys=trusted_pubkeys)
+    )
+
+
+def _unpinned_warning(
+    receipts: Sequence[VerificationReceipt], trusted_pubkeys: TrustedPubkeys | None
+) -> str | None:
+    count = sum(r.evidence_level > EvidenceLevel.LIMITED for r in receipts)
+    if trusted_pubkeys is not None or not count:
+        return None
+    return (
+        f"Witness keys are not pinned. Receipts above E2 LIMITED: {count}. Their signatures are "
+        "valid, but no signature was checked against a trusted key. They are only as trustworthy "
+        "as whoever can write the ledger."
     )
 
 
@@ -457,10 +485,15 @@ def _problem_payload(
     attempts: Sequence[Attempt],
     receipts: Sequence[VerificationReceipt],
     require_security_acceptance: bool,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> dict[str, Any]:
     attempts_by_id = {a.attempt_id: a for a in attempts}
     # Signature checks are slow, so each receipt is judged once.
-    verified_receipts = [r for r in receipts if _is_verified_oracle(r)]
+    verified_receipts = [
+        r
+        for r in receipts
+        if _is_verified_oracle(r, problem, attempts_by_id.get(r.attempt_id), trusted_pubkeys)
+    ]
     verified_ids = frozenset(r.receipt_id for r in verified_receipts)
     # One definition for both tiers: attempts with at least one finite verified
     # oracle PASS receipt. Counting E4 among the All tier's earliest passes
@@ -557,11 +590,13 @@ def build_frontier_payload(
     title: str = "SwarmLab Frontier",
     problem_ids: Sequence[str] | None = None,
     require_security_acceptance: bool = False,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> dict[str, Any]:
     """Verify ``ledger_dir`` and return the deterministic explorer payload.
 
     Raises :class:`StaticExportError` if the ledger is missing, fails an
-    invariant, or yields a non-deterministic frontier.
+    invariant, or yields a non-deterministic frontier. ``trusted_pubkeys`` pins the
+    Witness keys, so a PASS that none of them signed also fails an invariant.
     """
     root = Path(ledger_dir)
     if not root.is_dir():
@@ -570,9 +605,12 @@ def build_frontier_payload(
     wanted = sorted(set(problem_ids)) if problem_ids else None
     try:
         reports = (
-            [check_ledger_invariants(store, problem_id=pid) for pid in wanted]
+            [
+                check_ledger_invariants(store, problem_id=pid, trusted_pubkeys=trusted_pubkeys)
+                for pid in wanted
+            ]
             if wanted
-            else [check_ledger_invariants(store)]
+            else [check_ledger_invariants(store, trusted_pubkeys=trusted_pubkeys)]
         )
         for report in reports:
             if not report.ok:
@@ -593,7 +631,9 @@ def build_frontier_payload(
             scoped_attempts += len(attempts)
             scoped_receipts.extend(receipts)
             problem_payloads.append(
-                _problem_payload(problem, attempts, receipts, require_security_acceptance)
+                _problem_payload(
+                    problem, attempts, receipts, require_security_acceptance, trusted_pubkeys
+                )
             )
     except (LedgerError, FrontierDeterminismError, ValueError) as exc:
         raise StaticExportError(f"ledger verification failed: {type(exc).__name__}") from exc
@@ -627,9 +667,11 @@ def build_frontier_payload(
             "determinism_seed": 0,
             "determinism_verified": True,
             "invariants_ok": True,
+            "keys_pinned": bool(trusted_pubkeys),
             "problems_checked": sorted({pid for r in reports for pid in r.problems_checked}),
             "receipts_checked": sum(r.receipts_checked for r in reports[:1]),
             "trajectories_checked": sum(r.trajectories_checked for r in reports[:1]),
+            "unpinned_warning": _unpinned_warning(scoped_receipts, trusted_pubkeys),
             "verify_content_ids": True,
         },
     }
@@ -640,6 +682,9 @@ def _dump_json(obj: object) -> str:
         return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except ValueError as exc:
         raise StaticExportError("payload contains a non-finite number") from exc
+
+
+_MAIN_TAG = '<main id="main">'
 
 
 def _render_bundle(
@@ -658,6 +703,13 @@ def _render_bundle(
     )
     html = html.replace("__SWARMLAB_TITLE__", escaped)
     html = html.replace(ASSET_VERSION_TOKEN, asset_version(files["explorer.js"]))
+    warning = payload["verification"]["unpinned_warning"]
+    if warning is not None:
+        # Fixed text and a count. Part of the page itself, so it does not depend on the script.
+        if html.count(_MAIN_TAG) != 1:
+            raise StaticExportError("packaged index.html has no place for the key warning")
+        notice = f'<div id="key-warning" class="banner" role="note">{warning}</div>\n\n'
+        html = html.replace(_MAIN_TAG, notice + _MAIN_TAG)
     files["index.html"] = html.encode("utf-8")
     files[DATA_FILE] = _dump_json(payload).encode("utf-8")
     mismatch = _consistency_problems(files)
@@ -1046,6 +1098,7 @@ def export_static_frontier(
     require_security_acceptance: bool = False,
     loss_curve_dir: Path | None = None,
     loss_curve_codec: LossCurveCodec | None = None,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> StaticExportResult:
     """Verify the ledger, render the explorer, leak-scan it, and install it into ``output_dir``.
 
@@ -1053,6 +1106,7 @@ def export_static_frontier(
     as a whole, so stale files from an earlier export never survive. It must be
     absent, empty, or a clean earlier export, and must not overlap an input directory.
     ``loss_curve_dir`` adds the verified loss-curve view and needs ``loss_curve_codec``.
+    ``trusted_pubkeys`` pins the Witness keys. Without it the page warns about E3 and E4 receipts.
     """
     out = Path(output_dir)
     if (loss_curve_dir is None) != (loss_curve_codec is None):
@@ -1072,6 +1126,7 @@ def export_static_frontier(
         title=title,
         problem_ids=problem_ids,
         require_security_acceptance=require_security_acceptance,
+        trusted_pubkeys=trusted_pubkeys,
     )
     files = _render_bundle(payload, loss_curve)
     _scan_bundle(payload, files)

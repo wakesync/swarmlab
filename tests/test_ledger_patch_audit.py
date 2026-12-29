@@ -39,7 +39,7 @@ from swarmlab.sandbox.ledger_patch_audit import (
     _mask_python_block,  # pyright: ignore[reportPrivateUsage]
     audit_ledger_patches,
 )
-from witness_signing import WITNESS_KEY, seal, sign_receipt
+from witness_signing import REJECT_CMD, WITNESS_KEY, seal, sign_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "audit_ledger_patches.py"
@@ -2608,6 +2608,38 @@ def test_unsigned_overclaim_is_flagged_with_or_without_pinned_keys(
     # The same receipt at LIMITED is legacy history, not an overclaim.
     _, status, codes = audit("plain.jsonl", plain)
     assert status == ("unsigned" if pins else "not_required") and codes == set()
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, EvidenceLevel.VERIFIED_ORACLE])
+def test_self_signed_receipt_is_never_verified_without_pinned_keys(
+    tmp_path: Path, level: EvidenceLevel
+) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    draft = _receipt(spec, att, signed=False).model_copy(
+        update={"evidence_level": level, "daemon_id": "witness-1"}
+    )
+    receipt = sign_receipt(draft, spec, att, key=OTHER_KEY, hostile=(REJECT_CMD,))
+    events = [
+        _event("ProblemSpec", spec),
+        _event("Attempt", att),
+        _event("VerificationReceipt", receipt),
+    ]
+    ledger = _write_jsonl(tmp_path / "self.jsonl", events)
+
+    report = audit_ledger_patches(ledger)
+    (record,) = report.promoted_or_passing
+    assert report.verdict is AuditVerdict.INCOMPLETE and report.exit_code == 2
+    assert record.signature_status == "unpinned" and not record.flagged_findings
+    assert [f.code for f in record.incomplete_findings] == ["UNPINNED_WITNESS_PUBKEY"]
+    assert "UNPINNED_WITNESS_PUBKEY" in report.to_markdown()
+
+    trusted = audit_ledger_patches(ledger, witness_pubkeys=[OTHER_KEY.public_key_hex])
+    assert trusted.verdict is AuditVerdict.CLEAN
+    assert trusted.promoted_or_passing[0].signature_status == "verified"
+    foreign = audit_ledger_patches(ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert foreign.verdict is AuditVerdict.FLAGGED
+    assert foreign.promoted_or_passing[0].signature_status == "untrusted_key"
 
 
 def test_forged_oracle_claim_is_flagged_without_pinned_keys(tmp_path: Path) -> None:

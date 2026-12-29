@@ -401,7 +401,10 @@ def test_forged_signatures_are_refused(tmp_path: Path) -> None:
 def test_keys_must_be_trusted(tmp_path: Path) -> None:
     run = Run(tmp_path)
     run.episode(6.0, key=OTHER)
-    assert collect(run).series[0].best_verified_oracle() == 6.0
+    board = collect(run)
+    assert board.series[0].best_verified_oracle() == 6.0
+    assert "Witness keys are not pinned: 1 receipts above E2" in board.source
+    assert "not pinned" not in collect(run, witness_pubkeys=(OTHER.public_key_hex,)).source
     refused("no valid Witness signature", run, witness_pubkeys=(KEY,))
     refused("expected 64 lowercase hex", run, witness_pubkeys=("private",))
     weak = Run(tmp_path, "weak")
@@ -819,8 +822,14 @@ def test_overrun_keeps_its_identity_while_the_run_goes_on(tmp_path: Path) -> Non
 
 def test_vacuous_oracle_asks_once(run: Run) -> None:
     def overrule(proof: VerificationReceipt) -> VerificationReceipt:
-        # The coordinator drops the signature when it disagrees with the Witness.
-        return seal(proof.model_copy(update={"signature_hex": None, "signer_pubkey_hex": None}))
+        # The coordinator drops the whole proof when it disagrees with the Witness.
+        fields = (
+            "signature_hex",
+            "signer_pubkey_hex",
+            "hostile_set_sha256",
+            "hostile_attestations",
+        )
+        return seal(proof.model_copy(update=dict.fromkeys(fields)))
 
     run.episode(None, VACUOUS, edit=overrule)
     run.episode(None, VACUOUS)

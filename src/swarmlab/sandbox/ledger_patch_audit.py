@@ -2503,7 +2503,19 @@ def _audit_single_attempt(
                 require_signed=pubkey_policy.required,
                 allow_unpinned_pubkeys=not pubkey_policy.required,
             ):
-                sig_states.add("verified")
+                # Anyone can sign with a key of their own, so only a pinned key verifies.
+                sig_states.add("verified" if pubkey_policy.required else "unpinned")
+                if not pubkey_policy.required and (
+                    receipt.verdict is Verdict.PASS or status == "promoted_or_passing"
+                ):
+                    incomplete.append(
+                        AuditFinding(
+                            "UNPINNED_WITNESS_PUBKEY",
+                            "incomplete",
+                            "signature",
+                            "VerificationReceipt signature is valid, but no Witness pubkey is pinned to trust it",
+                        )
+                    )
             elif pubkey_policy.required and verify_receipt_signature(
                 receipt,
                 trusted_pubkeys=None,
@@ -2555,6 +2567,8 @@ def _audit_single_attempt(
         sig_status = "untrusted_key"
     elif "unsigned" in sig_states:
         sig_status = "unsigned"
+    elif "unpinned" in sig_states:
+        sig_status = "unpinned"
     elif "verified" in sig_states:
         sig_status = "verified"
     elif not receipts:

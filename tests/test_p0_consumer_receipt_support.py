@@ -28,8 +28,10 @@ from swarmlab.contracts import (
     compute_attempt_id,
     ed25519,
 )
-from swarmlab.dashboard import StaticExportError, build_frontier_payload
+from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.dashboard import StaticExportError, build_frontier_payload, export_static_frontier
 from swarmlab.dashboard import static_export as site
+from swarmlab.rlvr.triage_shadow import ShadowTriageScorer
 from swarmlab.rsi import coord_diagnostics as coord
 from swarmlab.telemetry import anytime_aupc as aupc
 from swarmlab.telemetry import loss_curve_bridge as bridge
@@ -126,15 +128,122 @@ LOCAL: dict[str, Any] = {
 }
 
 
+FAILED: dict[str, Any] = {
+    "verdict": Verdict.FAIL,
+    "metric_value": None,
+    "evidence_level": EvidenceLevel.UNTESTED,
+}
+
+
+def partly_signed(field: str, base: VerificationReceipt) -> VerificationReceipt:
+    """An unsigned receipt that kept one half of a signature."""
+    return seal(base.model_copy(update={field: getattr(signed(), field)}))
+
+
+signature_halves = pytest.mark.parametrize("half", ["signature_hex", "signer_pubkey_hex"])
+_OTHER_DRAFT = _DRAFT.model_copy(update={"patch_diff": _DRAFT.patch_diff.replace("+b", "+c")})
+OTHER_ATTEMPT = _OTHER_DRAFT.model_copy(update={"attempt_id": compute_attempt_id(_OTHER_DRAFT)})
+OTHER_COMMAND = PROBLEM.model_copy(
+    update={"verifier": PROBLEM.verifier.model_copy(update={"command": ("other",)})}
+)
+
+
+def transplanted() -> VerificationReceipt:
+    """A real receipt of ATTEMPT, relabelled for OTHER_ATTEMPT. Its signature stays valid."""
+    moved = seal(signed().model_copy(update={"attempt_id": OTHER_ATTEMPT.attempt_id}))
+    assert receipt_evidence_supported(moved, trusted_pubkeys=(KEY,))
+    return moved
+
+
+TRANSPLANTS: dict[str, tuple[ProblemSpec, Attempt, Callable[[], VerificationReceipt]]] = {
+    "other-patch": (PROBLEM, OTHER_ATTEMPT, transplanted),
+    "other-command": (OTHER_COMMAND, ATTEMPT, signed),
+}
+transplants = pytest.mark.parametrize(
+    ("problem", "attempt", "make"), TRANSPLANTS.values(), ids=TRANSPLANTS.keys()
+)
+
+
 # Ledger invariants and static export ----------------------------------------
 
 
-def _store(root: Path, receipt: VerificationReceipt) -> LedgerStore:
+def _store(
+    root: Path,
+    receipt: VerificationReceipt,
+    problem: ProblemSpec = PROBLEM,
+    attempt: Attempt = ATTEMPT,
+) -> LedgerStore:
     store = LedgerStore(root)
-    store.save_problem(PROBLEM)
-    store.save_attempt(ATTEMPT)
+    store.save_problem(problem)
+    store.save_attempt(attempt)
     store.save_receipt(receipt)
     return store
+
+
+@transplants
+def test_a_signed_receipt_cannot_move_to_another_attempt(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    attempt: Attempt,
+    make: Callable[[], VerificationReceipt],
+) -> None:
+    receipt = make()
+    for keys in (None, (KEY,)):
+        report = check_ledger_invariants(
+            _store(tmp_path, receipt, problem, attempt), trusted_pubkeys=keys
+        )
+        assert "RECEIPT_BINDING_MISMATCH" in report.codes()
+        assert "EVIDENCE_UNSUPPORTED" not in report.codes()
+        snapshot = report.frontier("p")
+        assert snapshot is not None and snapshot.best_metric == 100.0
+        with pytest.raises(StaticExportError, match="RECEIPT_BINDING_MISMATCH"):
+            build_frontier_payload(tmp_path, trusted_pubkeys=keys)
+        payload = site._problem_payload(problem, [attempt], [receipt], False, keys)
+        assert payload["tiers"]["verified_oracle"]["receipts_considered"] == 0
+        model = ShadowTriageScorer.fit(problem, [attempt], [receipt], trusted_pubkeys=keys)
+        assert (model.passing_attempts, model.excluded_pass_attempts) == (0, 1)
+
+
+def test_pinned_keys_refuse_a_self_signed_oracle(tmp_path: Path) -> None:
+    mine, theirs = signed(), signed(key=OTHER)
+    for name, receipt, good in (("mine", mine, True), ("theirs", theirs, False)):
+        store = _store(tmp_path / name, receipt)
+        assert check_ledger_invariants(store).ok
+        assert check_ledger_invariants(store, trusted_pubkeys=(KEY,)).ok is good
+        payload = site._problem_payload(PROBLEM, [ATTEMPT], [receipt], False, (KEY,))
+        assert payload["tiers"]["verified_oracle"]["verified_oracle_passes"] == int(good)
+        assert payload["rows"][0]["is_verified_oracle"] is good
+        model = ShadowTriageScorer.fit(PROBLEM, [ATTEMPT], [receipt], trusted_pubkeys=(KEY,))
+        assert model.passing_attempts == int(good)
+    pinned = build_frontier_payload(tmp_path / "mine", trusted_pubkeys=(KEY,))
+    assert pinned["verification"]["keys_pinned"] is True
+    assert pinned["verification"]["unpinned_warning"] is None
+    with pytest.raises(StaticExportError, match="EVIDENCE_UNSUPPORTED"):
+        build_frontier_payload(tmp_path / "theirs", trusted_pubkeys=(KEY,))
+
+
+def test_unpinned_export_says_so_on_the_page(tmp_path: Path) -> None:
+    _store(tmp_path / "e4", signed(key=OTHER))
+    checks = build_frontier_payload(tmp_path / "e4")["verification"]
+    assert checks["keys_pinned"] is False
+    assert "not pinned. Receipts above E2 LIMITED: 1." in checks["unpinned_warning"]
+    export_static_frontier(tmp_path / "e4", tmp_path / "out")
+    page = (tmp_path / "out" / "index.html").read_text()
+    assert page.count('id="key-warning"') == 1 and checks["unpinned_warning"] in page
+    assert site.verify_static_bundle(tmp_path / "out") == []
+    # Nothing above E2 means nothing rests on a key.
+    _store(tmp_path / "e2", unsigned(E2))
+    checks = build_frontier_payload(tmp_path / "e2")["verification"]
+    assert (checks["keys_pinned"], checks["unpinned_warning"]) == (False, None)
+    export_static_frontier(tmp_path / "e2", tmp_path / "plain")
+    assert "key-warning" not in (tmp_path / "plain" / "index.html").read_text()
+
+
+def test_pinned_keys_still_admit_unsigned_failures(tmp_path: Path) -> None:
+    store = _store(tmp_path, unsigned(**{**FAILED, "level": EvidenceLevel.UNTESTED}))
+    assert check_ledger_invariants(store, trusted_pubkeys=(KEY,)).ok
+    plain = _store(tmp_path / "pass", unsigned(E2))
+    assert not check_ledger_invariants(plain, trusted_pubkeys=(KEY,)).ok
 
 
 @bad_receipts
@@ -213,6 +322,13 @@ def test_aupc_trusted_keys_bind_unsigned_receipts() -> None:
     assert aupc._judge(PROBLEM, ATTEMPT, [signed(key=OTHER)], pinned)[0] is None
 
 
+@signature_halves
+def test_aupc_calls_half_a_signature_a_bad_signature(half: str) -> None:
+    receipt = partly_signed(half, unsigned(E2))
+    assert aupc._supported(PROBLEM, ATTEMPT, [receipt]) == (None, aupc._BAD_SIGNATURE)
+    assert aupc._supported(PROBLEM, ATTEMPT, [unsigned()]) == (None, aupc._NO_PROOF)
+
+
 # Loss curve -----------------------------------------------------------------
 
 
@@ -237,26 +353,56 @@ def _bare_run() -> Any:
 
 
 @stray_fields
-@pytest.mark.parametrize("failed", [False, True])
-def test_loss_curve_consumers_refuse_stray_hostile_fields(field: str, failed: bool) -> None:
-    changes = dict(LOCAL)
-    if failed:
-        changes |= {
-            "verdict": Verdict.FAIL,
-            "metric_value": None,
-            "evidence_level": EvidenceLevel.UNTESTED,
-        }
-    receipt = stray(field, **changes)
+@pytest.mark.parametrize("changes", [LOCAL, {**LOCAL, **FAILED}, FAILED])
+def test_loss_curve_consumers_refuse_stray_hostile_fields(
+    field: str, changes: dict[str, Any]
+) -> None:
+    _refused_by_loss_curve(stray(field, **changes))
+
+
+@signature_halves
+@pytest.mark.parametrize("changes", [LOCAL, {**LOCAL, **FAILED}, FAILED])
+def test_loss_curve_consumers_refuse_half_a_signature(half: str, changes: dict[str, Any]) -> None:
+    base = unsigned(E2).model_copy(update=changes)
+    _refused_by_loss_curve(partly_signed(half, base))
+
+
+def _refused_by_loss_curve(receipt: VerificationReceipt) -> None:
+    for keys in ((), (KEY,)):
+        with pytest.raises(DashboardError, match="no valid Witness signature"):
+            FrontierPoint.from_receipt(receipt, trusted_pubkeys=keys or None)
+        with pytest.raises(ingestor.IngestError, match="no valid Witness signature"):
+            ingestor._index_receipts([receipt], keys)
+        with pytest.raises(bridge.BridgeError, match="no valid Witness signature"):
+            bridge._Proofs(keys).check(_bare_run(), receipt)
+
+
+@pytest.mark.parametrize("changes", [{**LOCAL, **FAILED}, FAILED])
+@pytest.mark.parametrize("keys", [(), (KEY,)])
+def test_bridge_keeps_ordinary_unsigned_failures(
+    changes: dict[str, Any], keys: tuple[str, ...]
+) -> None:
+    receipt = seal(unsigned(E2).model_copy(update=changes))
+    bridge._Proofs(keys).check(_bare_run(), receipt)
+
+
+def test_loss_curve_pinned_keys_refuse_a_self_signed_oracle() -> None:
+    theirs = signed(key=OTHER)
+    assert FrontierPoint.from_receipt(theirs).evidence_level is E4
+    assert FrontierPoint.from_receipt(signed(), trusted_pubkeys=(KEY,)).evidence_level is E4
     with pytest.raises(DashboardError, match="no valid Witness signature"):
-        FrontierPoint.from_receipt(receipt)
+        FrontierPoint.from_receipt(theirs, trusted_pubkeys=(KEY,))
     with pytest.raises(ingestor.IngestError, match="no valid Witness signature"):
-        ingestor._index_receipts([receipt], ())
-    if failed:
-        # The bridge keeps an unsigned failure, which claims no evidence. The ingestor judges it.
-        bridge._Proofs(()).check(_bare_run(), receipt)
-        return
+        ingestor._index_receipts([theirs], (KEY,))
     with pytest.raises(bridge.BridgeError, match="no valid Witness signature"):
-        bridge._Proofs(()).check(_bare_run(), receipt)
+        bridge._Proofs((KEY,)).check(_bare_run(), theirs)
+
+
+def test_loss_curve_note_names_unpinned_evidence() -> None:
+    (note,) = ingestor.unpinned_note([signed(), signed(E3), unsigned(E2)], ())
+    assert "not pinned: 2 receipts above E2" in note
+    assert list(ingestor.unpinned_note([signed()], (KEY,))) == []
+    assert list(ingestor.unpinned_note([unsigned(E2)], ())) == []
 
 
 def test_loss_curve_consumers_accept_supported_receipts() -> None:
@@ -270,11 +416,11 @@ def test_loss_curve_consumers_accept_supported_receipts() -> None:
 
 
 @bad_receipts
-def test_diagnostics_need_proof_above_limited(make: Callable[[], VerificationReceipt]) -> None:
+def test_diagnostics_need_proof_at_every_floor(make: Callable[[], VerificationReceipt]) -> None:
     receipt = make()
     meets = run_path("scripts/replay_witness_rules.py")["_meets"]
     raw = json.loads(receipt.model_dump_json())
-    for floor in (E3, E4):
+    for floor in (E2, E3, E4):
         assert coord._candidate(PROBLEM, [receipt], floor) is None
         assert coord._candidate(PROBLEM, [signed(), receipt], floor) is None
         assert meets(raw, floor) is False
@@ -286,6 +432,39 @@ def test_diagnostics_accept_proof_and_legacy_limited() -> None:
         assert coord._candidate(PROBLEM, [receipt], floor) == 50.0
         assert meets(json.loads(receipt.model_dump_json()), floor) is True
     assert coord._candidate(PROBLEM, [signed(E3)], E4) is None
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        partly_signed("signature_hex", unsigned(E2)),
+        partly_signed("signer_pubkey_hex", unsigned(E2)),
+        stray("hostile_set_sha256"),
+        stray("hostile_attestations"),
+        forged(E2),
+    ],
+    ids=["signature-only", "key-only", "stray-set", "stray-attestations", "forged"],
+)
+def test_diagnostics_refuse_broken_limited_receipts(receipt: VerificationReceipt) -> None:
+    meets = run_path("scripts/replay_witness_rules.py")["_meets"]
+    assert coord._candidate(PROBLEM, [receipt], E2) is None
+    assert meets(json.loads(receipt.model_dump_json()), E2) is False
+
+
+def test_diagnostics_pinned_keys_refuse_other_signers() -> None:
+    meets = run_path("scripts/replay_witness_rules.py")["_meets"]
+    for receipt, good in ((signed(), True), (signed(key=OTHER), False), (unsigned(E2), False)):
+        score = coord._candidate(PROBLEM, [receipt], E2, (KEY,))
+        assert score == (50.0 if good else None)
+        assert meets(json.loads(receipt.model_dump_json()), E2, (KEY,)) is good
+
+
+def test_replay_treats_a_malformed_receipt_as_unmet() -> None:
+    meets = run_path("scripts/replay_witness_rules.py")["_meets"]
+    raw = json.loads(signed().model_dump_json())
+    missing = {k: v for k, v in raw.items() if k != "evidence_level"}
+    for bad in ({}, missing, {**raw, "evidence_level": "x"}, {**raw, "extra": 1}, {"a": object()}):
+        assert meets(bad, E2) is False
 
 
 def test_fixture_binds_the_real_command() -> None:

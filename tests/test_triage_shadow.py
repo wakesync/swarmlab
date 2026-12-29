@@ -402,6 +402,17 @@ def test_unsupported_evidence_trains_nothing(level: EvidenceLevel, kind: str) ->
     assert (model.excluded_pass_attempts, model.receipts_seen) == (1, 2)
 
 
+@pytest.mark.parametrize("kind", [k for k in SandboxKind if k != "openswarm_firecracker"])
+def test_only_firecracker_receipts_train(kind: SandboxKind) -> None:
+    a, _ = _history(2)
+    good, other = _receipt(a[0], 5), _receipt(a[1], 50)
+    other = seal(other.model_copy(update={"sandbox_kind": kind}))
+    live = compute_trusted_frontier(_PROBLEM, a, [good, other])
+    model = t.ShadowTriageScorer.fit(_PROBLEM, a, [good, other])
+    assert model.passing_attempts == live.passed_attempts == 1
+    assert (model.frontier_positives, model.excluded_pass_attempts) == (1, 1)
+
+
 def test_cross_cut_counts_and_validation(tmp_path: Path) -> None:
     a, r = _history()
     independent = t.ShadowTriageScorer.fit(_PROBLEM, a, r).time_split

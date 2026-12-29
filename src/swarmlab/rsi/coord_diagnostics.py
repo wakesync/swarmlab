@@ -278,6 +278,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_telemetry_text
+from swarmlab.contracts.invariants import TrustedPubkeys
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core.map_elites import describe_unified_diff
@@ -906,17 +907,23 @@ class _Ledger:
     publications: list[tuple[str, _Publication]] = field(
         default_factory=list[tuple[str, _Publication]]
     )
+    # Scored receipts above LIMITED whose signing key nobody vouched for.
+    unpinned: set[str] = field(default_factory=set[str])
 
 
 def _candidate(
-    problem: ProblemSpec, samples: Sequence[VerificationReceipt], floor: EvidenceLevel
+    problem: ProblemSpec,
+    samples: Sequence[VerificationReceipt],
+    floor: EvidenceLevel,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> float | None:
     """Median score of a batch whose records all meet the evidence floor.
 
-    A floor above ``LIMITED`` needs a valid Witness signature and hostile proof on each receipt,
-    under any key. At ``LIMITED`` this cross-checks recorded fields only, so older ledgers stay
-    readable. It never checks trusted keys, nonces or the patch and command digests against the
-    attempt, as ``measured_candidate`` in harness/live_agent.py does. A score from here is
+    Whatever the floor, a receipt above ``LIMITED`` needs a valid Witness signature and hostile
+    proof, and a receipt with any signature or hostile field must verify in full. Unsigned
+    ``LIMITED`` receipts count, unless ``trusted_pubkeys`` is given: then one of those keys must
+    have signed each receipt. Nonces, and the patch and command digests of the attempt, are not
+    checked, as ``measured_candidate`` in harness/live_agent.py does. A score from here is
     therefore not fully attested.
     """
     values: list[float] = []
@@ -930,7 +937,7 @@ def _candidate(
             or r.evidence_level < floor
             or r.environment_digest != samples[0].environment_digest
             or r.replayed_from_base_sha != problem.base_sha
-            or (floor > EvidenceLevel.LIMITED and not receipt_evidence_supported(r))
+            or not receipt_evidence_supported(r, trusted_pubkeys=trusted_pubkeys)
         ):
             return None
         values.append(r.metric_value)
@@ -948,7 +955,9 @@ def _dead_end(receipt: VerificationReceipt, paths: Sequence[str], patch_sha256: 
     return canonical_sha256([receipt.verdict.value, sorted(set(paths)), cause])
 
 
-def _read_ledger(run: int, floor: EvidenceLevel) -> _Ledger:
+def _read_ledger(
+    run: int, floor: EvidenceLevel, trusted_pubkeys: TrustedPubkeys | None = None
+) -> _Ledger:
     out = _Ledger()
     paths: dict[str, tuple[str, ...]] = {}
     receipts: dict[str, VerificationReceipt] = {}
@@ -1020,7 +1029,11 @@ def _read_ledger(run: int, floor: EvidenceLevel) -> _Ledger:
             raise _Unavailable("ledger publication does not match its receipts")
         used.update(r.receipt_id for r in samples)
         # The receipt that record_live_attempt in harness/live_agent.py reports.
-        score = _candidate(problem, samples, floor)
+        score = _candidate(problem, samples, floor, trusted_pubkeys)
+        if score is not None and trusted_pubkeys is None:
+            out.unpinned.update(
+                r.receipt_id for r in samples if r.evidence_level > EvidenceLevel.LIMITED
+            )
         judged = next(
             (r for r in samples if r.verdict is not Verdict.PASS),
             next((r for r in samples if score is not None and r.metric_value == score), samples[0]),
@@ -1673,7 +1686,7 @@ def _iso(value: object) -> float | None:
         return None
 
 
-def _load_run(source: RunInput) -> _Run:
+def _load_run(source: RunInput, trusted_pubkeys: TrustedPubkeys | None = None) -> _Run:
     run = _Run(source)
     with ExitStack() as stack:
         # Every file of the run is read below this one descriptor.
@@ -1682,11 +1695,11 @@ def _load_run(source: RunInput) -> _Run:
             run.exclusions.append("run directory is missing, unreadable or behind a symlink")
             run.best = run.cost = Metric(None, "run directory not available")
         else:
-            _read_run(run, root)
+            _read_run(run, root, trusted_pubkeys)
     return run
 
 
-def _read_run(run: _Run, root: int) -> None:
+def _read_run(run: _Run, root: int, trusted_pubkeys: TrustedPubkeys | None) -> None:
     status = _attempt_read(
         run, "status", lambda: _read_status(_find(root, STATUS_PATHS, "status.json"), root)
     )
@@ -1704,7 +1717,9 @@ def _read_run(run: _Run, root: int) -> None:
     _settle_process(run, len(log or []))
     # An unknown floor blocks pairing. The lowest one the runner accepts is used to describe.
     floor = _FLOORS[run.floor or "limited"]
-    run.ledger = ledger = _attempt_read(run, "ledger", lambda: _read_ledger(root, floor))
+    run.ledger = ledger = _attempt_read(
+        run, "ledger", lambda: _read_ledger(root, floor, trusted_pubkeys)
+    )
     for name in ("status", "snapshots", "log", "telemetry", "ledger", "journals"):
         if name in run.missing:
             run.warnings.append(run.why(name))
@@ -2521,8 +2536,13 @@ def analyze(
     arms: Sequence[str] | None = None,
     target: float | None = None,
     warnings: Sequence[str] = (),
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> Report:
-    """Compare exactly three arms. ``arms`` fixes their order and the expected set."""
+    """Compare exactly three arms. ``arms`` fixes their order and the expected set.
+
+    With ``trusted_pubkeys`` only receipts signed by one of those Witness keys give a score.
+    Without it any valid signature counts, and the report warns about evidence above ``LIMITED``.
+    """
     names = list(arms) if arms is not None else sorted({item.arm for item in inputs})
     if len(names) != 3 or len(set(names)) != 3:
         raise AnalysisInputError(f"expected three distinct arms, found {len(set(names))}")
@@ -2535,7 +2555,7 @@ def analyze(
     if len({(item.block, item.arm) for item in inputs}) != len(inputs):
         raise AnalysisInputError("a block has two runs for the same arm")
     ordered = sorted(inputs, key=lambda item: (item.block, names.index(item.arm)))
-    runs = [_load_run(item) for item in ordered]
+    runs = [_load_run(item, trusted_pubkeys) for item in ordered]
     _exclude_copies(runs)
     blocks: dict[str, dict[str, _Run]] = defaultdict(dict)
     for run in runs:
@@ -2570,6 +2590,11 @@ def analyze(
     extra = list(warnings)
     if len(bases) > 1:
         extra.append("Arms use different cost sources (provider bills against price estimates).")
+    if unpinned := sum(len(run.ledger.unpinned) for run in runs if run.ledger):
+        extra.append(
+            f"Witness keys are not pinned: {unpinned} scored receipts above E2 LIMITED are signed, "
+            "but not checked against a trusted key."
+        )
     summaries = tuple(
         _summarize(name, [s for s in flat if s.run.source.arm == name]) for name in names
     )

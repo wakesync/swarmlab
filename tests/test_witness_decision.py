@@ -944,10 +944,15 @@ UNSIGNED = dict.fromkeys(
         ("verified_oracle", UNSIGNED, 0),
         ("replicated", UNSIGNED, 0),
         ("verified_oracle", {"signature_hex": "0" * 128}, 0),
-        ("limited", UNSIGNED, 1),
+        ("limited", {}, 1),
+        # The floor does not excuse a label above it, or a broken signature.
+        ("limited", UNSIGNED, 0),
+        ("limited", {"signature_hex": "0" * 128}, 0),
+        ("limited", {"signature_hex": None}, 0),
+        ("limited", {**UNSIGNED, "evidence_level": 2}, 1),
     ],
 )
-def test_replay_needs_proof_for_an_oracle_floor(
+def test_replay_needs_proof_for_an_oracle_label(
     tmp_path: Path, floor: str, change: dict[str, object], promotions: int
 ) -> None:
     run = ReplayRun(tmp_path)

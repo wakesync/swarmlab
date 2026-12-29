@@ -873,7 +873,8 @@ def _supported(
         if r.signature_hex and problem.verifier.parse_mode == "exit_code" and r.metric_value != 1:
             return None, "a nonzero exit was signed, so this is not a pass"
         if not receipt_evidence_supported(r):
-            return None, _BAD_SIGNATURE if r.signature_hex else _NO_PROOF
+            partly_signed = r.signature_hex or r.signer_pubkey_hex
+            return None, _BAD_SIGNATURE if partly_signed else _NO_PROOF
         values.append(r.metric_value)
     for ids in ([_replay_id(r) for r in samples], [r.request_nonce for r in samples]):
         known = [i for i in ids if i is not None]

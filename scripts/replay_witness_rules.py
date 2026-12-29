@@ -38,6 +38,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
 from swarmlab.contracts import EvidenceLevel, ProblemSpec, VerificationReceipt
+from swarmlab.contracts.invariants import TrustedPubkeys
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
@@ -130,12 +131,19 @@ def _events(path: Path) -> tuple[dict[str, tuple[Span, Json]], dict[str, float]]
     return screens, verdicts
 
 
-def _meets(receipt: Json, floor: EvidenceLevel) -> bool:
-    """Whether a receipt reaches ``floor``. Above LIMITED its label alone is not enough."""
-    if int(receipt["evidence_level"]) < floor:
+def _meets(
+    receipt: Json, floor: EvidenceLevel, trusted_pubkeys: TrustedPubkeys | None = None
+) -> bool:
+    """Whether a receipt reaches ``floor`` and its evidence is supported, whatever the floor.
+
+    A malformed receipt does not. Pydantic's ``ValidationError`` is a ``ValueError``.
+    """
+    try:
+        parsed = VerificationReceipt.model_validate_json(json.dumps(receipt))
+    except (TypeError, ValueError, OverflowError):
         return False
-    return floor <= EvidenceLevel.LIMITED or receipt_evidence_supported(
-        VerificationReceipt.model_validate_json(json.dumps(receipt))
+    return parsed.evidence_level >= floor and receipt_evidence_supported(
+        parsed, trusted_pubkeys=trusted_pubkeys
     )
 
 
@@ -195,7 +203,7 @@ def _stop_range(
     return fewest, total
 
 
-def load(run: Path) -> Hill:
+def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
     screens, verdicts = _events(run / "telemetry.sqlite")
     with _open(run / "ledger" / "ledger.sqlite3") as db:
         # One snapshot for every query, so a batch published meanwhile is either fully
@@ -268,7 +276,7 @@ def load(run: Path) -> Hill:
             if not (
                 r["verdict"] == "pass"
                 and r["security_acceptance"]
-                and _meets(r, floor)
+                and _meets(r, floor, trusted_pubkeys)
                 and r["metric_value"] is not None
                 and r["environment_digest"] == samples[0]["environment_digest"]
             ):
@@ -486,8 +494,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--allowance", action="append", type=float, default=[])
+    parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        metavar="HEX",
+        help="trusted Witness key, repeatable; without one, any valid signature counts",
+    )
     args = parser.parse_args()
-    reports = [report(load(run), args.allowance) for run in args.runs]
+    reports = [report(load(run, args.witness_pubkey), args.allowance) for run in args.runs]
     print(json.dumps(reports, indent=1))
     totals: Counter[str] = Counter()
     for item in reports:
