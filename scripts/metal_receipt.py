@@ -1709,41 +1709,17 @@ def _apply_merge_driver_neutralization(env: dict[str, str], driver_keys: Sequenc
         env[f"GIT_CONFIG_VALUE_{idx}"] = ""
 
 
-def _parse_gitattributes_tokens(line: str) -> tuple[str, list[str]]:
-    """Return ``(pattern, attr_tokens)`` for a single gitattributes line."""
-    stripped = line.lstrip(" \t\r")
-    if not stripped or stripped.startswith("#"):
-        return "", []
-    idx = 0
-    length = len(stripped)
-    if stripped[0] == '"':
-        idx = 1
-        closed = False
-        while idx < length:
-            ch = stripped[idx]
-            if ch == "\\" and idx + 1 < length:
-                idx += 2
-                continue
-            if ch == '"':
-                idx += 1
-                closed = True
-                break
-            idx += 1
-        if not closed:
-            # Malformed unclosed quote: inspect all tokens fail-closed.
-            return stripped, stripped.split()
-    else:
-        while idx < length and stripped[idx] not in (" ", "\t"):
-            if stripped[idx] == "\\" and idx + 1 < length:
-                idx += 2
-                continue
-            idx += 1
-    return stripped[:idx], stripped[idx:].split()
-
-
-def _is_merge_attr_token(token: str) -> bool:
-    """Return True if a gitattributes token sets, unsets, or resets the ``merge`` attribute."""
-    return token in ("merge", "-merge", "!merge") or token.startswith("merge=")
+def _is_unsafe_gitattributes_token(token: str) -> bool:
+    """Return True if a gitattributes token defines a macro or touches ``merge``."""
+    for candidate in (token, token.strip('"')):
+        lower = candidate.lower()
+        if (
+            lower.startswith("[attr]")
+            or lower in ("merge", "-merge", "!merge")
+            or lower.startswith("merge=")
+        ):
+            return True
+    return False
 
 
 def _check_info_attributes(
@@ -1752,29 +1728,45 @@ def _check_info_attributes(
     env: Mapping[str, str],
     timeout_s: float,
 ) -> None:
-    """Fail closed if ``.git/info/attributes`` sets any ``merge`` attribute.
+    """Fail closed if ``.git/info/attributes`` sets any ``merge`` attribute or macro.
 
     ``--attr-source=<empty tree>`` neutralizes tracked ``.gitattributes`` and
     blanking ``merge.*.driver`` stops custom drivers, but Git still reads
-    ``.git/info/attributes`` where built-in drivers like ``merge=union`` can
-    silently mask real conflicts and produce false ``all_clean: true``.
+    ``.git/info/attributes`` where built-in drivers like ``merge=union`` or
+    custom ``[attr]`` macros can silently mask real conflicts and produce false
+    ``all_clean: true``.
     """
     proc = _run_git(
-        ["rev-parse", "--git-path", "info/attributes"],
+        ["rev-parse", "--git-common-dir"],
         repo_dir=repo_dir,
         env=env,
         timeout_s=timeout_s,
     )
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise MergeTrainError("git_error", f"unable to resolve info/attributes path: {detail}")
-    raw_attr_str = proc.stdout.decode("utf-8", errors="replace").strip()
-    if not raw_attr_str:
+        raise MergeTrainError("git_error", f"unable to resolve git common dir: {detail}")
+    raw_common_str = proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+    if not raw_common_str:
+        raise MergeTrainError("git_error", "git rev-parse --git-common-dir returned empty path")
+    raw_common_path = Path(raw_common_str)
+    common_dir_candidate = (
+        raw_common_path if raw_common_path.is_absolute() else (repo_dir / raw_common_path)
+    )
+    try:
+        git_common_dir = Path(os.path.realpath(common_dir_candidate, strict=True))
+        common_dir_ok = git_common_dir.is_dir()
+    except OSError as exc:
         raise MergeTrainError(
-            "git_error", "git rev-parse --git-path info/attributes returned empty path"
+            "io_error", f"unable to resolve git common dir: {exc.strerror or exc}"
+        ) from exc
+    if not common_dir_ok:
+        raise MergeTrainError(
+            "invalid_repo", f"git common directory does not exist: {git_common_dir}"
         )
-    raw_attr_path = Path(raw_attr_str)
-    attr_path = raw_attr_path if raw_attr_path.is_absolute() else (repo_dir / raw_attr_path)
+
+    # Resolve the git common directory first so symlinked --repo paths work,
+    # while read_regular_file still refuses symlinked info/ or info/attributes.
+    attr_path = git_common_dir / "info" / "attributes"
 
     try:
         raw_bytes = read_regular_file(attr_path, max_bytes=MAX_GIT_ATTRIBUTES_BYTES)
@@ -1788,20 +1780,28 @@ def _check_info_attributes(
             "unsafe_git_attributes",
             f"info/attributes contains NUL byte: {attr_path}",
         )
-    text = raw_bytes.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="replace")
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        pattern, tokens = _parse_gitattributes_tokens(line)
-        if pattern == "[attr]merge":
-            raise MergeTrainError(
-                "unsafe_git_attributes",
-                f"{attr_path}:{lineno} redefines 'merge' attribute macro; refusing fail-closed",
-            )
-        for token in tokens:
-            if _is_merge_attr_token(token):
+    try:
+        text = raw_bytes.removeprefix(b"\xef\xbb\xbf").decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MergeTrainError(
+            "unsafe_git_attributes",
+            f"info/attributes is not valid UTF-8: {attr_path}",
+        ) from exc
+
+    # Split strictly on LF (not str.splitlines(), which splits on CR/FF/VT/NEL/LS
+    # that Git does not treat as line endings) and inspect every token fail-closed.
+    for lineno, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line.removesuffix("\r")
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        for token in stripped.split():
+            if _is_unsafe_gitattributes_token(token):
                 raise MergeTrainError(
                     "unsafe_git_attributes",
-                    f"{attr_path}:{lineno} sets merge attribute {token!r}, which can override "
-                    "conflict detection; remove merge attributes from info/attributes",
+                    f"{attr_path}:{lineno} contains unsafe gitattributes token {token!r}, "
+                    "which can override conflict detection; remove merge attributes and "
+                    "custom macros from info/attributes",
                 )
 
 

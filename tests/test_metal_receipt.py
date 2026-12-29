@@ -1533,13 +1533,152 @@ def test_check_merge_train_rejects_info_attributes_merge_union(tmp_path: Path) -
     assert exc_sym.value.reason == "symlink_rejected"
     info_attrs.unlink()
 
-    # Comments and harmless non-merge attributes (including a file literally named 'merge')
-    # are allowed and real conflicts are still detected.
-    info_attrs.write_text("# *.txt merge=union\n*.txt text eol=lf\nmerge text\n", encoding="utf-8")
+    # Comments and harmless non-merge attributes are allowed and real conflicts
+    # are still detected.
+    info_attrs.write_text("# *.txt merge=union\n*.txt text eol=lf\n", encoding="utf-8")
     report = mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
     assert report.all_clean is False
     assert report.serial_staging == ("txt-b",)
     assert "notes.txt" in report.colliding_files
+
+
+def test_check_merge_train_rejects_info_attributes_whitespace_and_quote_bypasses(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    (repo / "notes.txt").write_text("header\nshared-line\nfooter\n", encoding="utf-8")
+    _git(repo, "add", "notes.txt")
+    _git(repo, "commit", "-m", "add notes.txt")
+
+    _git(repo, "checkout", "-b", "txt-a", "main")
+    (repo / "notes.txt").write_text("header\nfrom-a\nfooter\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "txt-a")
+
+    _git(repo, "checkout", "-b", "txt-b", "main")
+    (repo / "notes.txt").write_text("header\nfrom-b\nfooter\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "txt-b")
+    _git(repo, "checkout", "main")
+
+    info_attrs = repo / ".git" / "info" / "attributes"
+
+    bypass_payloads: list[tuple[str, bytes]] = [
+        ("inline_cr", b"*.txt\rmerge=union\n"),
+        ("attr_then_cr", b"*.txt text\rmerge=union\n"),
+        ("form_feed", b"*.txt foo=bar\x0c merge=union\n"),
+        ("vertical_tab", b"*.txt foo=bar\x0b merge=union\n"),
+        ("nel_u0085", "*.txt foo=bar\u0085 merge=union\n".encode()),
+        ("line_sep_u2028", "*.txt foo=bar\u2028 merge=union\n".encode()),
+        ("invalid_c_quote_middle", b'"\\q* merge=union foo=x"\n'),
+        ("invalid_c_quote_end", b'"\\q* foo=x merge=union"\n'),
+        ("custom_macro_without_merge", b"[attr]custom text\n"),
+        ("nul_byte", b"*.txt\x00text\n"),
+        ("invalid_utf8", b"\xff*.txt text\n"),
+    ]
+    for label, payload in bypass_payloads:
+        info_attrs.write_bytes(payload)
+        with pytest.raises(mr.MergeTrainError) as exc_info:
+            mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
+        assert exc_info.value.reason == "unsafe_git_attributes", f"bypass not rejected: {label}"
+
+    # Harmless CRLF lines (including leading UTF-8 BOM and comments) remain accepted.
+    for harmless in (
+        b"*.txt text\r\n",
+        b"\xef\xbb\xbf# *.txt merge=union\r\n*.txt text\r\n",
+    ):
+        info_attrs.write_bytes(harmless)
+        report = mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
+        assert report.all_clean is False
+        assert "notes.txt" in report.colliding_files
+
+
+def test_check_merge_train_allows_symlinked_repo_but_rejects_symlinked_info_attributes(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    _git(repo, "checkout", "-b", "br-clean", "main")
+    (repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "extra.py")
+    _git(repo, "commit", "-m", "add extra.py")
+    _git(repo, "checkout", "main")
+
+    repo_link = tmp_path / "repo-symlink"
+    repo_link.symlink_to(repo)
+    info_dir = repo / ".git" / "info"
+    info_attrs = info_dir / "attributes"
+    if info_attrs.exists():
+        info_attrs.unlink()
+
+    # 1. Symlinked --repo succeeds when info/attributes is absent.
+    code_absent, out_absent = _run_cli(
+        "check-merge-train",
+        "--repo",
+        str(repo_link),
+        "--base",
+        "main",
+        "--branches",
+        "br-clean",
+    )
+    assert code_absent == 0, out_absent
+    assert out_absent["all_clean"] is True
+    assert out_absent["clean_batch"] == ["br-clean"]
+
+    # 2. Symlinked --repo succeeds when info/attributes is present and harmless.
+    info_attrs.write_bytes(b"*.txt text\r\n")
+    code_harmless, out_harmless = _run_cli(
+        "check-merge-train",
+        "--repo",
+        str(repo_link),
+        "--base",
+        "main",
+        "--branches",
+        "br-clean",
+    )
+    assert code_harmless == 0, out_harmless
+    assert out_harmless["all_clean"] is True
+    assert out_harmless["clean_batch"] == ["br-clean"]
+
+    # 3. Symlinked info/attributes inside the repo is still refused fail-closed.
+    external_attrs = tmp_path / "external_attrs"
+    external_attrs.write_text("*.txt text\n", encoding="utf-8")
+    info_attrs.unlink()
+    info_attrs.symlink_to(external_attrs)
+    code_sym_file, out_sym_file = _run_cli(
+        "check-merge-train",
+        "--repo",
+        str(repo_link),
+        "--base",
+        "main",
+        "--branches",
+        "br-clean",
+    )
+    assert code_sym_file == 1
+    assert out_sym_file["ok"] is False
+    assert out_sym_file["reason"] == "symlink_rejected"
+    info_attrs.unlink()
+
+    # 4. Symlinked .git/info directory itself is also refused fail-closed.
+    external_info_dir = tmp_path / "external_info"
+    external_info_dir.mkdir()
+    (external_info_dir / "attributes").write_text("*.txt text\n", encoding="utf-8")
+    backup_info_dir = tmp_path / "orig_info"
+    info_dir.rename(backup_info_dir)
+    info_dir.symlink_to(external_info_dir)
+    try:
+        code_sym_dir, out_sym_dir = _run_cli(
+            "check-merge-train",
+            "--repo",
+            str(repo_link),
+            "--base",
+            "main",
+            "--branches",
+            "br-clean",
+        )
+        assert code_sym_dir == 1
+        assert out_sym_dir["ok"] is False
+        assert out_sym_dir["reason"] == "symlink_rejected"
+    finally:
+        info_dir.unlink()
+        backup_info_dir.rename(info_dir)
 
 
 def test_write_extreme_timestamps_return_structured_out_of_bounds(tmp_path: Path) -> None:
