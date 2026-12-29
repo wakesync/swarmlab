@@ -10,25 +10,12 @@ def fallback_allowed(*, strict: bool, opted_in: bool, dedicated: bool) -> bool:
     return opted_in and not (strict or dedicated)
 
 
-def signal_request(seen: bool) -> tuple[bool, bool]:
-    """Force this stop, remember delivery for the next nonzero pipe byte."""
-    return seen, True
-
-
 def preflight_mode(policy: str, *, rust: bool, force_pin: bool, declared: bool) -> str:
     if policy == "none":
         return "pin" if rust or force_pin else "skip"
     if policy == "static":
         return "declaredPin" if declared else "pin"
     return "tree" if declared or policy == "ensures" else "optionalTree"
-
-
-def preflight_result(observation: str) -> str:
-    return {"ready": "eligible", "io": "retry", "invalid": "blocked"}[observation]
-
-
-def target_result(observation: str) -> str:
-    return "vacuous" if observation == "missing" else "clear"
 
 
 @dataclass(frozen=True)
@@ -144,8 +131,7 @@ def transition(s: State, event: str) -> State:
     if s.phase == "dispatch":
         if event == "eof":
             return replace(s, phase="done", cause=event)
-        force, seen = signal_request(s.passed > 0)
-        return replace(s, passed=s.passed + int(seen), decision="force" if force else "grace")
+        return replace(s, passed=s.passed + 1, decision="force" if s.passed else "grace")
     if s.phase in _CHECKS and event == "ok":
         return replace(s, phase=_after(s), passed=s.passed + _CHECKS[s.phase][0])
     if s.phase == "primary" and event == "usable":
@@ -153,9 +139,9 @@ def transition(s: State, event: str) -> State:
     if s.phase == "primary":
         decision = "blocked"
     elif s.phase == "output":
-        decision = target_result(event)
+        decision = "vacuous" if event == "missing" else "clear"
     elif s.phase == "preflight":
-        decision = preflight_result(event)
+        decision = {"ready": "eligible", "io": "retry", "invalid": "blocked"}[event]
     else:
         decision = rejection(event)
     return replace(s, phase="done", cause=event, decision=decision)

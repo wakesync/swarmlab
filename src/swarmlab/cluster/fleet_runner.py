@@ -5709,12 +5709,14 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         if reader is None:
             return
         try:
-            received_signal = False
+            state = live_gate.State("dispatch")
             while data := os.read(reader, 256):
                 for signum in data:
                     if not signum:
                         return
-                    force, received_signal = live_gate.signal_request(received_signal)
+                    # After two bytes the bounded window stutters at force.
+                    state = live_gate.transition(state, "byte")
+                    force = state.decision == "force"
                     runner.stop(f"signal {signum}", cancel_replays=force)
         finally:
             os.close(reader)

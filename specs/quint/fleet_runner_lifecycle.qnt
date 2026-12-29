@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 956f92f4dcdc72094d2544d1a20d2f923a39b7479f4d462815a480e317b05967
+// last_checked_digest: 5602600aad7a48f02c05bd1ee5ec19cb8cbf008ab4fe157dbb06632a381b80aa
 // verifying_sync includes pre-screen work. Inline lane waits, yields and
 // salvage rounds stutter there: one accepted episode, still cancellable, no
 // publication evidence yet. Waiting episodes, also dispatched async replays, take

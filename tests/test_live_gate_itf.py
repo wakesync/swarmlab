@@ -1,7 +1,9 @@
 """Live patch protocol: full finite relation, counterexamples and runtime boundaries."""
 
+import io
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -17,7 +19,7 @@ import pytest
 from swarmlab.cluster import fleet_runner as fleet
 from swarmlab.cluster import live_gate as gate
 from swarmlab.contracts import EvidenceLevel, LedgerStore, ModelInfo, Verdict
-from swarmlab.contracts.fp2 import FP2_INDEX, FP2_PLAN
+from swarmlab.contracts.fp2 import FP2_CORE, FP2_INDEX, FP2_PLAN
 from swarmlab.core import live_gate as core
 from swarmlab.core.itf import replay_itf_trace
 from swarmlab.harness import live_agent as live
@@ -208,6 +210,8 @@ def test_host_preflight(tmp_path: Path) -> None:
     try:
         for error, status, raised in (
             (OSError(), 503, gate.TransientPreflightError),
+            (io.UnsupportedOperation(), 503, gate.TransientPreflightError),
+            (subprocess.SubprocessError(), 503, gate.TransientPreflightError),
             (ValueError(), 422, ValueError),
         ):
             with (
@@ -239,35 +243,102 @@ def test_host_real_spawn_failure(tmp_path: Path) -> None:
     assert isinstance(caught.value.__cause__, FileNotFoundError)
 
 
+_FULL = ["guard", "inline", "builtin", "rust", "configured", "base", "patched"]
+_DEFAULT = AntiVacuityConfig()
+_STATIC = AntiVacuityConfig(forbid_dafny_cheats=False)
+_ENSURES = AntiVacuityConfig(required_ensures=("ensures x",))
+
+
 @pytest.mark.parametrize(
-    ("fault", "decision", "last"),
+    ("pid", "paths", "policy", "fault", "decision", "expected"),
     [
-        ("length", Verdict.ERROR, "guard"),
-        ("guard", Verdict.REJECTED_HOSTILE, "guard"),
-        ("inline", Verdict.REJECTED_HOSTILE, "inline"),
-        ("builtin", Verdict.REJECTED_VACUOUS, "builtin"),
-        ("apply", Verdict.REJECTED_HOSTILE, "rust"),
-        ("protected", Verdict.REJECTED_HOSTILE, "rust"),
-        ("rust", Verdict.REJECTED_VACUOUS, "rust"),
-        ("read", Verdict.ERROR, "rust"),
-        ("long", Verdict.ERROR, "rust"),
-        ("configured", Verdict.REJECTED_VACUOUS, "configured"),
-        ("base", Verdict.ERROR, "base"),
-        ("patched", Verdict.REJECTED_VACUOUS, "patched"),
-        ("success", None, "patched"),
+        (FP2_INDEX, ("a.rs", "a.dfy"), _DEFAULT, fault, verdict, _FULL[:count])
+        for fault, verdict, count in (
+            ("length", Verdict.ERROR, 1),
+            ("guard", Verdict.REJECTED_HOSTILE, 1),
+            ("inline", Verdict.REJECTED_HOSTILE, 2),
+            ("builtin", Verdict.REJECTED_VACUOUS, 3),
+            ("apply", Verdict.REJECTED_HOSTILE, 4),
+            ("protected", Verdict.REJECTED_HOSTILE, 4),
+            ("rust", Verdict.REJECTED_VACUOUS, 4),
+            ("read", Verdict.ERROR, 4),
+            ("long", Verdict.ERROR, 4),
+            ("configured", Verdict.REJECTED_VACUOUS, 5),
+            ("base", Verdict.ERROR, 6),
+            ("patched", Verdict.REJECTED_VACUOUS, 7),
+            ("success", None, 7),
+        )
+    ]
+    + [
+        pytest.param(FP2_CORE, ("a.lean",), None, "success", None, _FULL[:3], id="rust-plain"),
+        pytest.param(
+            FP2_PLAN,
+            ("a.py",),
+            _STATIC,
+            "configured",
+            Verdict.REJECTED_VACUOUS,
+            [*_FULL[:3], "configured"],
+            id="planner-configured",
+        ),
+        pytest.param(
+            FP2_PLAN,
+            ("a.py",),
+            None,
+            "builtin",
+            Verdict.REJECTED_VACUOUS,
+            _FULL[:3],
+            id="planner-builtin",
+        ),
+        pytest.param("plain", ("a.py",), None, "success", None, ["guard"], id="plain"),
+        pytest.param(
+            "plain", ("a.py",), _STATIC, "success", None, ["guard", "configured"], id="static"
+        ),
+        pytest.param(
+            "plain",
+            ("a.py",),
+            _DEFAULT,
+            "success",
+            None,
+            ["guard", "configured", "base"],
+            id="base-only",
+        ),
+        pytest.param(
+            "plain",
+            ("a.py",),
+            _ENSURES,
+            "success",
+            None,
+            ["guard", "configured", "base", "patched"],
+            id="ensures",
+        ),
+        pytest.param(
+            "plain",
+            ("a.py",),
+            None,
+            "length",
+            Verdict.REJECTED_HOSTILE,
+            ["guard"],
+            id="ordinary-length",
+        ),
     ],
 )
-def test_host_inspection(fault: str, decision: Verdict | None, last: str) -> None:
-    problem = _make_problem().model_copy(update={"problem_id": FP2_INDEX})
-    paths = ("a.rs", "a.dfy")
-    checker = gate.PatchGuardGate(AntiVacuityConfig())
-    order = ["guard", "inline", "builtin", "rust", "configured", "base", "patched"]
+def test_host_inspection(
+    pid: str,
+    paths: tuple[str, ...],
+    policy: AntiVacuityConfig | None,
+    fault: str,
+    decision: Verdict | None,
+    expected: list[str],
+) -> None:
+    problem = _make_problem().model_copy(update={"problem_id": pid, "allowed_paths": paths})
+    checker = gate.PatchGuardGate(policy)
+    reads: list[str] = []
     seen: list[str] = []
 
     def observe(stage: str) -> bool:
         seen.append(stage)
         # Later checks would also fail; they must never be reached.
-        return fault != "success" and (stage == fault or order.index(stage) > order.index(last))
+        return fault != "success" and (stage == fault or len(seen) > len(expected))
 
     def guard(*args: Any, **kwargs: Any) -> PatchGuardResult:
         bad = observe("guard")
@@ -276,6 +347,7 @@ def test_host_inspection(fault: str, decision: Verdict | None, last: str) -> Non
         )
 
     def index(repo: Path, sha: str, diff: str | None, **kwargs: Any) -> dict[str, str]:
+        reads.append("rust" if kwargs.get("protected") else "base" if diff is None else "patched")
         if kwargs.get("protected"):
             if observe("rust"):
                 raise gate._RustPolicyViolation
@@ -311,9 +383,59 @@ def test_host_inspection(fault: str, decision: Verdict | None, last: str) -> Non
         _patched_index_files=index,
     ):
         result = checker._inspect(problem, "patch")
-    assert seen == order[: order.index(last) + 1]
+    assert seen == expected
+    assert reads == [stage for stage in expected if stage in ("rust", "base", "patched")]
     assert result.ok == (decision is None) and result.verdict is decision
-    assert result.touched_paths == (() if fault == "length" else paths)
+    assert result.touched_paths == (
+        () if fault == "length" and decision is Verdict.ERROR else paths
+    )
+
+
+def test_host_incomplete_inspection() -> None:
+    with patch.object(core, "transition", return_value=core.State("guard")):
+        result = gate.PatchGuardGate()._inspect(_make_problem(), _sample_patch())
+    assert not result.ok and result.verdict is Verdict.ERROR
+
+
+def test_host_result_windows() -> None:
+    checker = gate.PatchGuardGate(AntiVacuityConfig(expected_targets=("x",)))
+    with patch.object(core, "transition", wraps=core.transition) as advance:
+        with (
+            patch.object(gate, "_patched_index_files", side_effect=io.UnsupportedOperation),
+            pytest.raises(gate.TransientPreflightError),
+        ):
+            checker.preflight(_make_problem())
+        assert gate.PatchGuardGate().check_verifier_output("") is None
+        assert checker.check_verifier_output("{}") == "expected target x missing"
+        assert checker.check_verifier_output('{"targets":{"x":"passed"}}') is None
+    assert [(c.args[0].phase, c.args[1]) for c in advance.call_args_list] == [
+        ("preflight", "io"),
+        ("output", "absent"),
+        ("output", "missing"),
+        ("output", "matched"),
+    ]
+
+
+def test_host_dispatch_window() -> None:
+    stops: queue.Queue[bool] = queue.Queue()
+    runner = Mock()
+
+    def stop(reason: str, *, cancel_replays: bool) -> None:
+        stops.put(cancel_replays)
+
+    runner.stop.side_effect = stop
+    with (
+        patch.object(core, "transition", wraps=core.transition) as advance,
+        fleet._dispatch_signals(runner),
+    ):
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        for force in (False, True, True):
+            handler(signal.SIGTERM, None)
+            assert stops.get(timeout=5) is force
+    assert [(c.args[0].phase, c.args[0].passed, c.args[1]) for c in advance.call_args_list] == [
+        ("dispatch", n, "byte") for n in range(3)
+    ]
 
 
 def test_host_base_on_plain_edit() -> None:
@@ -445,6 +567,8 @@ def _signal_child(root: Path) -> None:
             inserted.set()
             assert release.wait(5)
 
+    # Exercise the transaction boundary here. test_sync_stop_during_verify in
+    # test_live_agent_and_rlvr.py checks the real runner-to-agent callback.
     def check() -> None:
         if runner._cancel_replay.is_set():
             raise live.ReplayDeferred

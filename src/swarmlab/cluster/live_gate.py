@@ -294,7 +294,8 @@ class PatchGuardGate:
                 pin_only=mode in ("pin", "declaredPin"),
             )
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            if core.preflight_result("invalid" if isinstance(exc, ValueError) else "io") == "retry":
+            event = "io" if isinstance(exc, (OSError, subprocess.SubprocessError)) else "invalid"
+            if core.transition(core.State("preflight", policy=mode), event).decision == "retry":
                 raise TransientPreflightError("gate preflight temporarily unavailable") from exc
             raise ValueError(
                 f"gate preflight: {exc}; supply --gate-mirror, --repo-path, or a local repo_url "
@@ -338,8 +339,18 @@ class PatchGuardGate:
             policy=kind,
         )
 
+        def incomplete() -> GateDecision:
+            return GateDecision(
+                ok=False,
+                verdict=Verdict.ERROR,
+                reason="incomplete patch inspection",
+                touched_paths=paths,
+            )
+
         def reject(event: str, reason: str, touched: tuple[str, ...] = paths) -> GateDecision:
             result = core.transition(state, event)
+            if result.decision not in _VERDICTS:
+                return incomplete()
             return GateDecision(
                 ok=False, verdict=_VERDICTS[result.decision], reason=reason, touched_paths=touched
             )
@@ -402,7 +413,8 @@ class PatchGuardGate:
                 state = core.transition(state, "ok")
                 if state.phase == "primary":
                     return GateDecision(ok=True, touched_paths=paths)
-                assert state.phase == "patched"
+                if state.phase != "patched":
+                    return incomplete()
                 files = _patched_index_files(repo, problem.base_sha, patch_diff)
                 report = check_workspace_anti_vacuity(files, policy)
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -410,17 +422,17 @@ class PatchGuardGate:
             if not report.ok:
                 return reject("weakPatch", "anti-vacuity: " + scrub_credentials(report.diagnostics))
             state = core.transition(state, "ok")
-        assert state.phase == "primary"
+        if state.phase != "primary":
+            return incomplete()
         return GateDecision(ok=True, touched_paths=paths)
 
     def check_verifier_output(self, stdout: str) -> str | None:
         if self.anti_vacuity is None or not self.anti_vacuity.expected_targets:
-            return None
-        ok, reasons = evaluate_expected_targets(
-            self.anti_vacuity.expected_targets, parse_target_verdicts(stdout)
-        )
-        return (
-            None
-            if core.target_result("matched" if ok else "missing") == "clear"
-            else "; ".join(reasons)
-        )
+            event, reasons = "absent", ()
+        else:
+            ok, reasons = evaluate_expected_targets(
+                self.anti_vacuity.expected_targets, parse_target_verdicts(stdout)
+            )
+            event = "matched" if ok else "missing"
+        result = core.transition(core.State("output"), event)
+        return None if result.decision == "clear" else "; ".join(reasons)
