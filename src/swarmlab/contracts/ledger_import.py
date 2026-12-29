@@ -460,10 +460,10 @@ def export_ledger(
             raise ValueError(f"relay file {name} exceeds {MAX_RECORD_BYTES} bytes")
         relay.setdefault(name, []).append(batch)
     files.update((name, f"[{', '.join(parts)}]".encode()) for name, parts in relay.items())
-    # The importer applies this limit to the same files, relay separators included.
-    if sum(map(len, files.values())) > MAX_LEDGER_BYTES:
-        raise ValueError(f"exported ledger files exceed {MAX_LEDGER_BYTES} bytes")
     files.update((name, body) for name, body in niches.items() if name not in skipped)
+    # Everything assembled here counts: records, relay separators and niche archives.
+    if sum(map(len, files.values())) > MAX_LEDGER_BYTES:
+        raise LedgerIntegrityError(f"exported ledger files exceed {MAX_LEDGER_BYTES} bytes")
     with _staged(out, durable=durable) as stage:
         for name, body in files.items():
             _write_new(stage, name, body, durable=durable)

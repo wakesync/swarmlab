@@ -780,6 +780,32 @@ def test_export_refuses_a_relay_file_its_importer_would_refuse(
     assert sorted(os.listdir(tmp_path)) == ["exact", "full", "ledger"]
 
 
+def test_export_total_counts_records_relay_and_niches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _db_ledger(tmp_path / "ledger")
+    niche = b"n" * 200
+    with transaction(root, write=True) as db:
+        save_niche(db, "niche.json", niche)
+    export_ledger(root, tmp_path / "full")
+    kinds = ("problems", "attempts", "receipts", "relay")
+    files = [path for kind in kinds for path in (tmp_path / "full" / kind).iterdir()]
+    assert len(files) == 6
+    total = sum(path.stat().st_size for path in files) + len(niche)
+    monkeypatch.setattr(ledger_import, "MAX_LEDGER_BYTES", total)
+    export_ledger(root, tmp_path / "exact")
+    assert (tmp_path / "exact" / "niche.json").read_bytes() == niche
+    ensure_ledger(tmp_path / "exact", audit=True)
+    assert replay_frontier(LedgerStore(tmp_path / "exact"), "toy").best_metric == 6.0
+    # The stored rows still fit, so only the check of the assembled files can refuse.
+    monkeypatch.setattr(ledger_import, "MAX_LEDGER_BYTES", total - 1)
+    with transaction(root) as db:
+        ledger_import._check_table_sizes(db)
+    with pytest.raises(LedgerIntegrityError, match="exported ledger files exceed"):
+        export_ledger(root, tmp_path / "out")
+    assert sorted(os.listdir(tmp_path)) == ["exact", "full", "ledger"]
+
+
 @pytest.mark.parametrize(
     "sql",
     [
