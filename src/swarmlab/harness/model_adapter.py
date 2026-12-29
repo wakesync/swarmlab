@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast, runtime_checkable
@@ -565,41 +565,37 @@ def _command_returncode(spawn_status: str, supervisor_returncode: int) -> int:
         raise ModelAdapterError(str(exc)) from None
 
 
-def _communicate_supervised(
+@contextlib.contextmanager
+def _supervisor(
     command: Sequence[str],
-    stdin_text: str,
     *,
     status_write: int,
-    proc_box: list[subprocess.Popen[str]],
-    timeout_seconds: float,
     cwd: Path | None,
     env: Mapping[str, str] | None,
-) -> tuple[str, str]:
-    """Spawn the supervisor with a dedicated cancel pipe and communicate until exit."""
+) -> Generator[subprocess.Popen[str]]:
+    """Keep only the cancellation writer open while communicating."""
     cancel_read, cancel_write = os.pipe()
     try:
         try:
-            proc_box.append(
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        str(_SUBREAPER_SCRIPT),
-                        "--cancel-fd",
-                        str(cancel_read),
-                        str(status_write),
-                        *command,
-                    ],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd=cwd,
-                    env=dict(env) if env is not None else None,
-                    start_new_session=True,
-                    pass_fds=(status_write, cancel_read),
-                )
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(_SUBREAPER_SCRIPT),
+                    "--cancel-fd",
+                    str(cancel_read),
+                    str(status_write),
+                    *command,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                env=dict(env) if env is not None else None,
+                start_new_session=True,
+                pass_fds=(status_write, cancel_read),
             )
         except OSError as exc:
             raise ModelAdapterError(
@@ -613,7 +609,13 @@ def _communicate_supervised(
         finally:
             os.close(cancel_read)
 
-        return proc_box[0].communicate(input=stdin_text, timeout=timeout_seconds)
+        try:
+            yield proc
+        finally:
+            # A fork without exec can keep another writer open and prevent EOF.
+            if proc.returncode is None:
+                with contextlib.suppress(OSError):
+                    os.write(cancel_write, b"x")
     finally:
         os.close(cancel_write)
 
@@ -650,46 +652,43 @@ def _run_in_process_group(
     if os.name != "posix":
         return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
 
-    proc_box: list[subprocess.Popen[str]] = []
-    status_read, status_write = os.pipe()
-    try:
+    proc: subprocess.Popen[str] | None = None
+    with contextlib.ExitStack() as supervisor:
+        status_read, status_write = os.pipe()
         try:
-            stdout_text, stderr_text = _communicate_supervised(
-                command,
-                stdin_text,
-                status_write=status_write,
-                proc_box=proc_box,
-                timeout_seconds=timeout_seconds,
-                cwd=cwd,
-                env=env,
-            )
+            try:
+                proc = supervisor.enter_context(
+                    _supervisor(command, status_write=status_write, cwd=cwd, env=env)
+                )
+            finally:
+                # No concurrent fork during communicate should inherit the status writer.
+                os.close(status_write)
+            stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+            spawn_status = _read_spawn_status(status_read)
+        except BaseException as exc:
+            supervisor.close()
+            if proc is not None:
+                _stop_supervisor(proc)
+                if proc.returncode is None:
+                    detail = "supervisor did not exit after SIGKILL"
+                else:
+                    try:
+                        child = resolve_supervisor_status(
+                            _read_spawn_status(status_read), proc.returncode
+                        )
+                        detail = f"child returncode {child}"
+                    except ValueError as failure:
+                        detail = str(failure)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise ModelAdapterError(
+                        f"External command timed out after {timeout_seconds}s: {detail}"
+                    ) from None
+                exc.add_note(detail)
+            raise
         finally:
-            os.close(status_write)
-        spawn_status = _read_spawn_status(status_read)
-    except BaseException as exc:
-        if proc_box:
-            proc = proc_box[0]
-            _stop_supervisor(proc)
-            if proc.returncode is None:
-                detail = "supervisor did not exit after SIGKILL"
-            else:
-                try:
-                    child = resolve_supervisor_status(
-                        _read_spawn_status(status_read), proc.returncode
-                    )
-                    detail = f"child returncode {child}"
-                except ValueError as failure:
-                    detail = str(failure)
-            if isinstance(exc, subprocess.TimeoutExpired):
-                raise ModelAdapterError(
-                    f"External command timed out after {timeout_seconds}s: {detail}"
-                ) from None
-            exc.add_note(detail)
-        raise
-    finally:
-        os.close(status_read)
+            os.close(status_read)
 
-    returncode = _command_returncode(spawn_status, proc_box[0].returncode)
+    returncode = _command_returncode(spawn_status, proc.returncode)
     return returncode, stdout_text, stderr_text
 
 

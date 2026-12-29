@@ -479,3 +479,90 @@ def test_isolated_supervisor_without_site_packages(tmp_path: Path) -> None:
         assert ma._read_spawn_status(reader) == "X37"
     finally:
         os.close(reader)
+
+
+@posix_only
+def test_pipe_fds_closed_exactly_once_on_cancel_pipe_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status pipe ends must close exactly once when the cancel os.pipe() fails."""
+    real_pipe = os.pipe
+    real_close = os.close
+    created: list[int] = []
+    closed: list[int] = []
+
+    def _pipe_fail_second() -> tuple[int, int]:
+        if created:
+            raise OSError(errno.EMFILE, "too many open files")
+        r, w = real_pipe()
+        created.extend((r, w))
+        return r, w
+
+    def _tracked_close(fd: int) -> None:
+        if fd in created:
+            closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(ma.os, "pipe", _pipe_fail_second)
+    monkeypatch.setattr(ma.os, "close", _tracked_close)
+
+    before_fds = _open_fd_count()
+    adapter = ExternalCommandAdapter([sys.executable, "-c", "pass"], timeout_seconds=5.0)
+    with pytest.raises(OSError, match="too many open files"):
+        adapter.propose(_make_problem(), "none")
+
+    assert len(created) == 2
+    assert sorted(closed) == sorted(created)
+    assert len(closed) == 2
+    assert _open_fd_count() == before_fds
+
+
+@posix_only
+@pytest.mark.parametrize("slow", [False, True], ids=["status_eof", "timeout_cancel"])
+def test_fork_during_communicate_does_not_delay_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow: bool
+) -> None:
+    """An unrelated fork keeps inherited writers open past the command deadline."""
+    pid_file = tmp_path / "target.pid"
+    script = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(10)"
+        if slow
+        else "print('ok')"
+    )
+    original = subprocess.Popen[str].communicate
+    holder: int | None = None
+
+    def communicate_with_fork(
+        proc: subprocess.Popen[str], input: str, timeout: float
+    ) -> tuple[str, str]:
+        nonlocal holder
+        if slow:
+            _wait_for_file(pid_file)
+        holder = os.fork()
+        if holder == 0:
+            try:
+                time.sleep(5)
+            finally:
+                os._exit(0)
+        return original(proc, input=input, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate_with_fork)
+    command = [sys.executable, "-B", "-c", script]
+    started = time.monotonic()
+    try:
+        if slow:
+            with pytest.raises(ModelAdapterError, match=r"timed out.*child returncode -15"):
+                ma._run_in_process_group(command, "", timeout_seconds=0.3, cwd=None, env=None)
+            assert _pid_gone(int(pid_file.read_text()))
+        else:
+            result = ma._run_in_process_group(command, "", timeout_seconds=1, cwd=None, env=None)
+            assert result == (0, "ok\n", "")
+        assert time.monotonic() - started < 2.0
+        assert holder is not None
+    finally:
+        if holder is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(holder, signal.SIGKILL)
+            os.waitpid(holder, 0)

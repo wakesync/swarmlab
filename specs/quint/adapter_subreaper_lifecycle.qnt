@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/adapter_subreaper.py, src/swarmlab/harness/model_adapter.py, src/swarmlab/harness/_subreaper.py
-// last_checked_digest: d8c0b0fed42286fa8c276328b7682915dc95a41b7c51131b99f0dd49ae362480
+// last_checked_digest: 07fabc18b131b551724daf8b9c3954550973e105d6343132605d57f4ea05afd9
 // Joint lifecycle of ExternalCommandAdapter and its POSIX subreaper supervisor.
 // Models pipe descriptor ownership (parent read, parent write, child write),
 // boot-phase cancellation before target launch, separation of parent settlement

@@ -212,6 +212,9 @@ def test_quint_mutants_rejected(tmp_path: Path, fault_step: str, target_inv: str
         ("double_close", "inv_no_double_close"),
         ("pipe_leak", "inv_pipes_closed_on_settle"),
         ("mask_exit", "inv_exit_status_preserved"),
+        ("stop_mask", "inv_exit_status_preserved"),
+        ("retroactive_stop", "inv_exit_status_preserved"),
+        ("boot_cancel_spawn", "inv_boot_cancel_prevents_spawn"),
         ("early_drain", "inv_drained_requires_empty_tree"),
         ("stale_pgid", "inv_no_stale_pgid_signal"),
         ("cleanup_ignore", "inv_cleanup_timeout_fails_closed"),
@@ -252,6 +255,25 @@ def test_python_reducer_mutants_killed(fault: str, target_inv: str) -> None:
                     auto_reaped=True,
                     outcome="ok",
                 )
+            if op == "drain_complete" and fault in ("stop_mask", "retroactive_stop"):
+                report = super().step(state, action)
+                if report is not state:
+                    if fault == "stop_mask" and report.record == "Szero":
+                        return replace(report, record="X0")
+                    if fault == "retroactive_stop" and state.parent_stop != "none":
+                        return replace(report, record="S" + state.target_exit)
+                return report
+            if fault == "boot_cancel_spawn" and op == "stop" and state.phase == "boot":
+                stopped = super().step(state, action)
+                if stopped.record == "Sboot":
+                    return replace(
+                        state,
+                        phase="running",
+                        leader="alive",
+                        record="Sboot",
+                        parent_stop=stopped.parent_stop,
+                        supervisor_stop=True,
+                    )
             if (
                 fault == "early_drain"
                 and op == "drain_complete"
