@@ -44,7 +44,7 @@ import re
 import secrets
 import stat
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -487,6 +487,7 @@ def publish(report: g.Row, output: Path) -> None:
             ):
                 raise ValueError("stage replaced")
             atomic_place_new(root / stage, root / output.name)
-            os.fsync(parent)
+            with suppress(OSError):
+                os.fsync(parent)
         finally:
             os.close(folder)

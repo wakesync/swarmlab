@@ -753,7 +753,8 @@ def _publish(files: dict[str, bytes], output: Path) -> None:
             base = handle if handle.is_dir() else full.parent
             atomic_place_new(base / staging, base / full.name)
             placed = True
-            os.fsync(parent)
+            with suppress(OSError):
+                os.fsync(parent)
         except FileExistsError:
             raise RefusedError("output: already exists") from None
         except OSError:

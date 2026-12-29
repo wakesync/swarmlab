@@ -811,8 +811,8 @@ def test_distill_router_log_limits_aligned_with_arm_matcher(
 ) -> None:
     assert distill.MAX_EVENT_FILE_BYTES == arm_matcher.MAX_FILE_BYTES == (1 << 30)
     assert distill.MAX_EVENT_ROWS == arm_matcher.MAX_EVENTS == 1_000_000
-    assert distill.MAX_FILE_BYTES == arm_matcher.MAX_FILE_BYTES
-    assert distill.MAX_ROWS == arm_matcher.MAX_EVENTS
+    assert distill.MAX_FILE_BYTES == distill.MAX_CORPUS_FILE_BYTES == (64 << 20)
+    assert distill.MAX_ROWS == distill.MAX_CORPUS_TOTAL_ROWS == 500_000
 
     # Both arm_matcher and distill accept a router event log exceeding corpus split limits.
     events_path = tmp_path / "events.jsonl"
@@ -836,11 +836,15 @@ def test_distill_router_log_limits_aligned_with_arm_matcher(
     )
 
     arm_loaded = arm_matcher._read(events_path, "router events", arm_matcher.MAX_EVENTS)
-    distill_loaded = distill.read_rows(events_path)
+    distill_loaded = distill.read_rows(
+        events_path,
+        max_bytes=distill.MAX_EVENT_FILE_BYTES,
+        max_rows=distill.MAX_EVENT_ROWS,
+    )
     assert arm_loaded == distill_loaded
 
     # Tighten corpus split limits below the router log size/rows while keeping event limits intact:
-    # enrich_corpus must still accept the router log using event-log limits.
+    # default read_rows keeps tighter corpus bounds while enrich_corpus accepts the router log.
     src_dir = tmp_path / "corpus_src"
     src_dir.mkdir()
     (src_dir / "train.jsonl").write_text(
@@ -860,10 +864,14 @@ def test_distill_router_log_limits_aligned_with_arm_matcher(
         + "\n",
         encoding="utf-8",
     )
+    monkeypatch.setattr(distill, "MAX_FILE_BYTES", 512)
+    monkeypatch.setattr(distill, "MAX_ROWS", 2)
     monkeypatch.setattr(distill, "MAX_CORPUS_FILE_BYTES", 512)
     monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_BYTES", 512)
     monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_ROWS", 2)
-    assert events_path.stat().st_size > distill.MAX_CORPUS_FILE_BYTES
+    assert events_path.stat().st_size > distill.MAX_FILE_BYTES
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        distill.read_rows(events_path)
     report = distill.enrich_corpus(src_dir, events_path, tmp_path / "enriched_out")
     assert report["attested"] == 1
 
@@ -1110,3 +1118,222 @@ def test_write_file_atomic_and_publish_succeed_when_post_commit_dir_fsync_raises
     assert (out_dir / "split.jsonl").is_file()
     assert (out_dir / "report.json").is_file()
     assert "sha256" in report
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 2 regression tests (strict HF symlink resolution, SQLite generated
+#    columns / SQLITE_LIMIT_LENGTH / runs byte budgets, post-commit dir fsync)
+# ---------------------------------------------------------------------------
+
+
+def test_gym_chat_rejects_intermediate_hop_dangling_traversal_and_chained_symlinks(
+    tmp_path: Path,
+) -> None:
+    repo_cache = tmp_path / "models--Qwen--Qwen3.5-4B"
+    blobs = repo_cache / "blobs"
+    blobs.mkdir(parents=True)
+    snap = repo_cache / "snapshots" / "0123456789abcdef"
+    (snap / "chat_templates").mkdir(parents=True)
+    (snap / "additional_chat_templates").mkdir(parents=True)
+
+    benign_bytes = b'{"version": "1.0", "benign": true}'
+    sha = hashlib.sha256(benign_bytes).hexdigest()
+    (blobs / sha).write_bytes(benign_bytes)
+
+    # Valid additional_chat_templates 1-level relative blob symlink succeeds.
+    tpl_bytes = b"{{ messages }}"
+    tpl_sha = hashlib.sha256(tpl_bytes).hexdigest()
+    (blobs / tpl_sha).write_bytes(tpl_bytes)
+    (snap / "additional_chat_templates" / "extra.jinja").symlink_to(f"../../../blobs/{tpl_sha}")
+    assert len(gym_chat.tokenizer_digest(snap)) == 64
+
+    # 1. Intermediate directory symlink pin bypass (Opus P1):
+    #    hop -> <outside>/x/y/z, tokenizer.json -> hop/../../../blobs/<sha>
+    #    Lexical normpath resolves to <repo_cache>/blobs/<sha>, while the kernel opens
+    #    <outside>/blobs/<sha>. Must fail closed.
+    outside = tmp_path / "outside_root"
+    (outside / "x" / "y" / "z").mkdir(parents=True)
+    (outside / "blobs").mkdir(parents=True)
+    (outside / "blobs" / sha).write_bytes(b'{"version": "1.0", "evil": true}')
+    hop_link = snap / "hop"
+    hop_link.symlink_to(outside / "x" / "y" / "z")
+    tok_link = snap / "tokenizer.json"
+    tok_link.symlink_to(f"hop/../../../blobs/{sha}")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    tok_link.unlink()
+    hop_link.unlink()
+
+    # 2. Nonexistent intermediate directory + .. dangling symlink (Astra P2):
+    #    tokenizer.json -> missing/../../../blobs/<sha>
+    tok_link.symlink_to(f"missing/../../../blobs/{sha}")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    tok_link.unlink()
+
+    # 3a. Chained symlink inside snapshot dir: tokenizer.json -> link2 -> ../../blobs/<sha>
+    link2 = snap / "link2"
+    link2.symlink_to(f"../../blobs/{sha}")
+    tok_link.symlink_to("link2")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    tok_link.unlink()
+    link2.unlink()
+
+    # 3b. Chained symlink inside blobs dir: tokenizer.json -> ../../blobs/blob_link -> blobs/<sha>
+    blob_link = blobs / "blob_link"
+    blob_link.symlink_to(blobs / sha)
+    tok_link.symlink_to("../../blobs/blob_link")
+    with pytest.raises(ValueError, match="must not chain to symlink"):
+        gym_chat.tokenizer_digest(snap)
+    tok_link.unlink()
+    blob_link.unlink()
+
+    # 4. Wrong relative depth from snapshot root or template subdir must be rejected.
+    tok_link.symlink_to(f"../../../blobs/{sha}")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    tok_link.unlink()
+
+    bad_sub = snap / "chat_templates" / "bad.jinja"
+    bad_sub.symlink_to(f"../../blobs/{tpl_sha}")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    bad_sub.unlink()
+
+    # 5. Symlinked snapshots parent directory must disqualify HF blob symlink allowance.
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "blobs").mkdir(parents=True)
+    (fake_repo / "blobs" / sha).write_bytes(benign_bytes)
+    real_snaps = tmp_path / "real_snaps"
+    (real_snaps / "rev1").mkdir(parents=True)
+    (fake_repo / "snapshots").symlink_to(real_snaps)
+    (real_snaps / "rev1" / "tokenizer.json").symlink_to(f"../../blobs/{sha}")
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        gym_chat.tokenizer_digest(fake_repo / "snapshots" / "rev1")
+
+
+def test_trace_harvester_sqlite_rejects_generated_columns_and_bounds_runs_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Tiny SQLite DB with VIRTUAL generated column in events (would allocate 100 MiB if evaluated).
+    gen_events_virtual = tmp_path / "run_gen_events_virtual"
+    gen_events_virtual.mkdir()
+    con = sqlite3.connect(gen_events_virtual / "telemetry.sqlite")
+    try:
+        con.execute("CREATE TABLE runs (run_id TEXT)")
+        con.execute(
+            "CREATE TABLE events ("
+            "run_id TEXT, seq INTEGER, kind TEXT, "
+            "event_json TEXT GENERATED ALWAYS AS (replace(hex(zeroblob(50000000)), '0', 'a')) VIRTUAL"
+            ")"
+        )
+        con.execute("INSERT INTO runs (run_id) VALUES ('run-0')")
+        con.execute("INSERT INTO events (run_id, seq, kind) VALUES ('run-0', 1, 'witness.screen')")
+        con.commit()
+    finally:
+        con.close()
+    assert (gen_events_virtual / "telemetry.sqlite").stat().st_size < 65_536
+    with pytest.raises(ValueError, match="must not define generated columns"):
+        trace_harvester._load_telemetry(gen_events_virtual, trace_harvester._MutableCounters())
+
+    # 2. Tiny SQLite DB with STORED generated column in events.
+    gen_events_stored = tmp_path / "run_gen_events_stored"
+    gen_events_stored.mkdir()
+    con = sqlite3.connect(gen_events_stored / "telemetry.sqlite")
+    try:
+        con.execute("CREATE TABLE runs (run_id TEXT)")
+        con.execute(
+            "CREATE TABLE events ("
+            "run_id TEXT, seq INTEGER, kind TEXT, raw_body TEXT, "
+            "event_json TEXT GENERATED ALWAYS AS (raw_body) STORED"
+            ")"
+        )
+        con.execute("INSERT INTO runs (run_id) VALUES ('run-0')")
+        con.execute(
+            "INSERT INTO events (run_id, seq, kind, raw_body) VALUES ('run-0', 1, 'witness.screen', '{}')"
+        )
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="must not define generated columns"):
+        trace_harvester._load_telemetry(gen_events_stored, trace_harvester._MutableCounters())
+
+    # 3. Tiny SQLite DB with VIRTUAL generated column in runs (would allocate 100 MiB if evaluated).
+    gen_runs_virtual = tmp_path / "run_gen_runs_virtual"
+    gen_runs_virtual.mkdir()
+    con = sqlite3.connect(gen_runs_virtual / "telemetry.sqlite")
+    try:
+        con.execute(
+            "CREATE TABLE runs ("
+            "id INTEGER, "
+            "run_id TEXT GENERATED ALWAYS AS (replace(hex(zeroblob(50000000)), '0', 'a')) VIRTUAL"
+            ")"
+        )
+        con.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        con.execute("INSERT INTO runs (id) VALUES (1)")
+        con.commit()
+    finally:
+        con.close()
+    assert (gen_runs_virtual / "telemetry.sqlite").stat().st_size < 65_536
+    with pytest.raises(ValueError, match="must not define generated columns"):
+        trace_harvester._load_telemetry(gen_runs_virtual, trace_harvester._MutableCounters())
+
+    # 4. Tiny SQLite DB with STORED generated column in runs.
+    gen_runs_stored = tmp_path / "run_gen_runs_stored"
+    gen_runs_stored.mkdir()
+    con = sqlite3.connect(gen_runs_stored / "telemetry.sqlite")
+    try:
+        con.execute(
+            "CREATE TABLE runs (raw_id TEXT, run_id TEXT GENERATED ALWAYS AS (raw_id) STORED)"
+        )
+        con.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        con.execute("INSERT INTO runs (raw_id) VALUES ('run-0')")
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="must not define generated columns"):
+        trace_harvester._load_telemetry(gen_runs_stored, trace_harvester._MutableCounters())
+
+    # 5. SQLITE_LIMIT_LENGTH is configured tightly on readonly connection.
+    normal_run = tmp_path / "run_normal_limit"
+    normal_run.mkdir()
+    _make_telemetry_db(normal_run / "telemetry.sqlite", num_runs=1, num_events=1)
+    ro_con = trace_harvester._open_sqlite_readonly(normal_run / "telemetry.sqlite")
+    try:
+        assert ro_con.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) <= trace_harvester.MAX_JSONL_LINE_BYTES
+    finally:
+        ro_con.close()
+
+    # 6. Streamed runs per-field and aggregate byte budgets fail closed.
+    big_field_run = tmp_path / "run_big_run_id"
+    big_field_run.mkdir()
+    con = sqlite3.connect(big_field_run / "telemetry.sqlite")
+    try:
+        con.execute("CREATE TABLE runs (run_id TEXT)")
+        con.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        con.execute("INSERT INTO runs (run_id) VALUES (?)", ("r" * 128,))
+        con.commit()
+    finally:
+        con.close()
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_RUN_FIELD_BYTES", 64)
+    with pytest.raises(ValueError, match="telemetry run_id exceeds maximum byte limit"):
+        trace_harvester._load_telemetry(big_field_run, trace_harvester._MutableCounters())
+    monkeypatch.undo()
+
+    agg_runs_run = tmp_path / "run_agg_runs_bytes"
+    agg_runs_run.mkdir()
+    con = sqlite3.connect(agg_runs_run / "telemetry.sqlite")
+    try:
+        con.execute("CREATE TABLE runs (run_id TEXT)")
+        con.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        for idx in range(6):
+            con.execute("INSERT INTO runs (run_id) VALUES (?)", (f"run-{idx}-" + "x" * 24,))
+        con.commit()
+    finally:
+        con.close()
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_RUN_FIELD_BYTES", 64)
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_RUNS_BYTES", 100)
+    with pytest.raises(ValueError, match="telemetry runs exceed maximum byte budget"):
+        trace_harvester._load_telemetry(agg_runs_run, trace_harvester._MutableCounters())
+    monkeypatch.undo()
