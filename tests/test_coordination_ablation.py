@@ -13,7 +13,8 @@ import sys
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +33,7 @@ from swarmlab.cluster.fleet_runner import (
     build_parser,
     config_from_args,
 )
+from swarmlab.cluster.gateway_lease import GatewayRoute
 from swarmlab.contracts import (
     Attempt,
     ProblemSpec,
@@ -47,8 +49,10 @@ from swarmlab.harness.live_agent import RemoteWorkerClient
 from swarmlab.telemetry import TelemetryStore
 from test_fp2_packs import PATHS, real_output_data
 from test_fp2_packs import patch as fp2_patch
+from test_gateway_lease import FakeAuthority
 from test_live_agent_and_rlvr import _git
-from test_two_stage_witness import StubWorker
+from test_map_elites_fleet import _make_outcome, _PassGate
+from test_two_stage_witness import ScriptedChatClient, StubWorker, _tool_turn
 from witness_signing import WITNESS_KEY, seal, sign_receipt, sign_reply
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_coordination_ablation.py"
@@ -2007,3 +2011,223 @@ def test_real_fleet_failover_live_to_export(
     assert a.main([*cmd, *export]) == 0
     swarm = a.read(dest / "publication_manifest.json")["swarm"]
     assert Decimal(swarm["spend_usd"]) == Decimal("0.75") * (len(served) - failed_calls)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "rebase",
+        "port",
+        "cap",
+        "conflict",
+        "drop",
+        "failed_port",
+        "slow_merge",
+        "slower",
+        "no_metric",
+        "cancel",
+        "budget",
+        "model",
+        "worker",
+        "busy",
+        "refresh_error",
+    ],
+)
+def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: str) -> None:
+    port = case in {"port", "drop", "failed_port", "model", "budget"}
+    arm = "PScNMP" if port else "PScNMR"
+    study.update(arms=["PScNM", arm], replicates=3 if case in ("rebase", "port") else 1)
+    study["fleet"].update({"worker": ["http://work", "http://wit"], "witness-host": ["wit"]})
+    problem, jobs, _ = a.plan(a.Study.model_validate(study), tmp_path)
+    job = next(j for j in jobs if j.arm == arm)
+    cfg = config_from_args(build_parser().parse_args(job.argv[4:]))
+    assert not cfg.async_witness and cfg.witness_concurrency == 1 and cfg.concurrency == 4
+    path = "verifier/src/a.rs"
+    original, merged = fp2_patch(path, "mine"), fp2_patch(path, "merged")
+    finish = _tool_turn("finish", {"summary": "done"})
+    edits = json.dumps([dict(path=path, old="parent", new="merged")])
+
+    class Chat(ScriptedChatClient):
+        def complete(self, *args: Any, **kwargs: Any) -> live.ChatCompletion:
+            if self.calls:
+                if case == "model":
+                    raise live.LLMClientError("model error")
+                if case == "budget":
+                    raise live.BudgetExceededError("budget")
+            return super().complete(*args, **kwargs)
+
+    reply = "DROP" if case == "drop" else edits
+    chat = Chat([finish, replace(finish, content=reply, tool_calls=())])
+
+    def client_factory(*_: object) -> Chat:
+        return chat
+
+    cfg = replace(
+        cfg,
+        tasks=(replace(cfg.tasks[0], gate=_PassGate()),),
+        gateway=GatewayRoute(FakeAuthority(), client_factory, turn_retries=0),
+        board=None,
+        require_note_delivery=False,
+        referee_hook_factory=None,
+    )
+    fallback = case in {"conflict", "drop", "failed_port", "model", "budget", "slow_merge"}
+    first = 0.9 if fallback or case in ("cancel", "worker") else 1.04
+    conflict = port or case in ("conflict", "slower")
+    sessions: set[str] = set()
+    rounds: list[str] = []
+    releases: list[tuple[str | None, str | None, str | None, float | None]] = []
+    winners: list[str] = []
+
+    class Witness(SigningWitness):
+        def health(self) -> live.WorkerHealth:
+            key = WITNESS_KEY.public_key_hex if self.daemon_id == "d3" else None
+            return replace(super().health(), witness_pubkey_hex=key)
+
+    witness = Witness("wit", "d2", problem.base_sha)
+
+    class Worker(StubWorker):
+        def create_session(self, *args: Any, **kwargs: Any) -> live.SessionInfo:
+            session = super().create_session(*args, **kwargs)
+            sessions.add(session.session_id)
+            return session
+
+        def delete_session(self, session_id: str) -> None:
+            sessions.remove(session_id)
+
+        def exec(self, session_id: str, cmd: str, *, timeout_s: int = 120) -> live.ExecResult:
+            assert not pool.lane_busy(), "salvage must not hold the Witness lane"
+            assert runner._gateway_slots and runner._gateway_slots.active_leases()
+            if session_id not in rounds:
+                rounds.append(session_id)
+                assert len(rounds) <= 2
+                # Another slot takes the real lane. Change identity before reacquisition.
+                other = pool.acquire_pair(timeout_s=1)
+                assert other and other[1]
+                pool.release(other[1], witness=True)
+                pool.release(other[0])
+                witness.daemon_id = "d3"
+                pool.refresh(force=True)
+                if case == "cap":
+                    winners.append(publish(1.7 - 0.05 * len(rounds)))
+                self.exec_calls.clear()
+            self.exec_calls.append(cmd)
+            step = len(self.exec_calls)
+            if step == 4:
+                if case == "cancel":
+                    raise live.ReplayDeferred
+                if case == "worker":
+                    raise live.WorkerError("unavailable")
+            self.diff_text = merged if len(rounds) == 1 else fp2_patch(path, "twice")
+            if step in (1, 3) or step == (6 if port else 5):
+                value = first if step == 1 else 1 if step == 3 or case == "slow_merge" else 0.95
+                text = (
+                    "missing"
+                    if case == "no_metric"
+                    else f"current core 0 n 3 median_s {value} spread_s 0"
+                )
+            else:
+                text = "{}" if step == 4 and conflict else "OK"
+            return live.ExecResult(int(case == "failed_port" and step == 5), text, "", 1)
+
+    clients = {
+        "http://work": Worker("work", "d1", problem.base_sha, original),
+        "http://wit": witness,
+    }
+    pool = NodePool(
+        list(clients),
+        witness_host="wit",
+        client_factory=lambda u: cast(RemoteWorkerClient, clients[u]),
+    )
+    runner = FleetRunner(cfg, pool=pool)
+
+    def publish(metric: float) -> str:
+        other = _make_outcome(runner, path, metric, replicates=cfg.min_witness_replicates)
+        runner._account(problem, other)
+        assert other.attempt
+        return other.attempt.attempt_id
+
+    seed = publish(1.9)
+    pair = pool.acquire_pair(timeout_s=5)
+    assert pair and pair[1]
+    waiting = threading.Event()
+    # The pool already has a healthy research slot. Signal when the agent actually
+    # blocks on the occupied Witness lane, not on a timer or a guessed turn count.
+    wait = pool._cond.wait
+
+    def signal_wait(timeout: float | None = None) -> bool:
+        if list((cfg.ledger_root / "submitted-patches").glob("*.json")):
+            waiting.set()
+        return wait(timeout)
+
+    release = runner._release_witness
+
+    def record_release(own: Any, *, failed: bool) -> None:
+        if own.witness:
+            assert not failed
+            r = own.reservation
+            h = runner.frontier_hint(problem.problem_id)
+            releases.append((r.host, r.daemon_id, r.pubkey_hex, h.best_metric if h else None))
+        release(own, failed=failed)
+
+    refresh = runner._refresh_frontier
+
+    def refresh_frontier(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") == 0:
+            if case == "busy":
+                raise live.LedgerUnavailableError("busy")
+            if case == "refresh_error":
+                raise RuntimeError("refresh failed")
+        return refresh(*args, **kwargs)
+
+    with (
+        patch.object(pool._cond, "wait", signal_wait),
+        patch.object(runner, "_release_witness", record_release),
+        patch.object(runner, "_refresh_frontier", refresh_frontier),
+        ThreadPoolExecutor(1) as executor,
+    ):
+        future = executor.submit(runner.run_episode, 1, "slot-01")
+        try:
+            assert waiting.wait(10) and pool.lane_busy()
+            best = publish(1.7)
+        finally:
+            pool.release(pair[1], witness=True)
+            pool.release(pair[0])
+        if case == "refresh_error":
+            with pytest.raises(RuntimeError, match="refresh failed"):
+                future.result(timeout=15)
+            out = None
+        else:
+            out = future.result(timeout=15)
+    assert not pool.lane_busy() and not sessions
+    assert runner._gateway_slots and not runner._gateway_slots.active_leases()
+    assert all(not n.inflight and not n.witness_retry_at for n in pool.nodes)
+    assert releases[0] == ("wit", "d2", None, 1.7)
+    if case == "refresh_error":
+        return
+    assert out and runner.summary.stale_patches_saved == 1
+    assert runner.summary.stale_port_attempted == int(port)
+    assert runner.summary.stale_port_succeeded == int(case == "port")
+    assert runner.summary.stale_rebase_merged == (
+        2 if case == "cap" else int(case in ("rebase", "busy", "slow_merge"))
+    )
+    assert runner.summary.stale_skipped_dominated == int(case == "slow_merge")
+    if case in ("slower", "no_metric", "cancel", "worker"):
+        assert len(releases) == 1 and not out.attempt
+        assert out.status == ("worker_error" if case == "worker" else "no_patch")
+        return
+    assert len(releases) == len(rounds) + 1
+    assert releases[-1] == ("wit", "d3", WITNESS_KEY.public_key_hex, 1.5)
+    assert out.attempt and out.verdict and out.verdict.value == "pass", out.error
+    assert out.leg_hint
+    if case == "cap":
+        assert len(rounds) == 2 and len(winners) == 2
+        best = winners[0]
+        merged = fp2_patch(path, "twice")
+    assert out.attempt.patch_diff == (original if fallback else merged)
+    assert (
+        out.attempt.parent_attempt_id
+        == out.leg_hint.seed_attempt_id
+        == (seed if fallback else best)
+    )
+    assert ("seed_niche_key" in out.attempt.metadata) == fallback
+    assert ("seed_primary_path" in out.attempt.metadata) == fallback

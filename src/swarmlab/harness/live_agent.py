@@ -3712,6 +3712,14 @@ def witness_rpc[**P, R](
     raise ReplayDeferred
 
 
+@dataclass(frozen=True)
+class InlineWitnessLane:
+    """The fleet owns final cleanup; release here only to yield during salvage."""
+
+    acquire: Callable[[], RemoteWorkerClient]
+    release: Callable[[], None]
+
+
 @dataclass
 class WitnessReservation:
     host: str | None = None
@@ -3720,6 +3728,7 @@ class WitnessReservation:
     require_jailed: bool = False
     failed: bool = False
     retry: Callable[[float], RemoteWorkerClient] | None = None
+    inline_lane: InlineWitnessLane | None = None
 
 
 @dataclass(frozen=True)
@@ -7366,6 +7375,7 @@ class LiveMicroVMAgent:
             outcome.status = "submitted"
 
         expected_best = hint.best_attempt_id if hint else None
+        lane = None if self.defer_submission else self.witness_reservation.inline_lane
         if (
             diff.base_sha == self._problem.base_sha
             and find_sensitive_content(diff.diff, self._sensitive_values) is None
@@ -7381,23 +7391,43 @@ class LiveMicroVMAgent:
                     outcome.status, outcome.error = "no_patch", "submission archive unavailable"
                     return outcome
 
-            # A deferred replay may outlive both worker admission and the LLM lease.
-            # Finish all guest/model work here, then recheck the parent at replay.
+            # Async replay outlives worker/model admission: salvage only here and
+            # drop a changed best at replay. Inline lanes also check at grant.
             if self._stale_policy != "reject" and self._current_frontier and self._witness_screen:
-                latest = self._current_frontier()
-                initial = expected_best
-                if latest:
-                    expected_best = latest.best_attempt_id
-                if (
-                    latest
-                    and latest.best_attempt_id
-                    and latest.best_attempt_id not in (initial, self._parent_attempt_id)
-                ):
+                max_queued_rounds = 2
+                # Check zero is before the queue. The final grant always screens.
+                for check in range(max_queued_rounds + 2 if lane else 1):
+                    if check and lane:
+                        try:
+                            lane.acquire()
+                        except (WorkerError, ReplayDeferred):
+                            outcome.status, outcome.error = (
+                                "worker_error",
+                                "witness lane unavailable",
+                            )
+                            return outcome
+                    latest = self._current_frontier()
+                    initial = expected_best
+                    if latest:
+                        expected_best = latest.best_attempt_id
+                    if (
+                        not latest
+                        or not latest.best_attempt_id
+                        or latest.best_attempt_id in (initial, self._parent_attempt_id)
+                        or check > max_queued_rounds
+                    ):
+                        if check:
+                            break  # screen as-is, including at the cap
+                        continue
+                    if check and lane:
+                        lane.release()
                     try:
                         salvaged = self._salvage(diff, latest, outcome, port_turn)
                         if salvaged is None:
                             outcome.status = "no_patch"
                             return outcome
+                        if salvaged == "original":
+                            continue  # Keep the candidate's lineage, not the comparison parent's.
                         diff, session = salvaged
                         self._parent_attempt_id = latest.best_attempt_id
                         self._seed_patch = latest.seed_patch
@@ -7428,7 +7458,7 @@ class LiveMicroVMAgent:
 
         def submit() -> None:
             try:
-                if self._stale_policy != "reject" and self._current_frontier:
+                if not lane and self._stale_policy != "reject" and self._current_frontier:
                     current = self._current_frontier()
                     if current and current.best_attempt_id != expected_best:
                         outcome.status = "no_patch"
@@ -8185,7 +8215,7 @@ class LiveMicroVMAgent:
         latest: FrontierHint,
         outcome: LiveRunOutcome,
         port_turn: Callable[[str], str],
-    ) -> tuple[DiffResult, SessionInfo] | None:
+    ) -> tuple[DiffResult, SessionInfo] | Literal["original"] | None:
         problem = self._problem
         best = latest.seed_patch
         if (
@@ -8232,14 +8262,12 @@ class LiveMicroVMAgent:
                 stale_patch.command(problem.base_sha, self._seed_patch, diff.diff, best, edits)
             )
 
-        try:
-            original = bench()
-            if merge([]) != "OK":
-                return None
-            reference = bench()
-            if original > reference * (1 + self._stale_threshold):
-                counts["stale_skipped_dominated"] += 1
-                return None
+        maximize = problem.verifier.direction.value == "maximize"
+
+        def improves(value: float, reference: float) -> bool:
+            return value > reference if maximize else value < reference
+
+        def apply_delta(reference: float) -> tuple[DiffResult, SessionInfo] | None:
             result = merge(None)
             if result == "DROP":
                 return None
@@ -8281,12 +8309,37 @@ class LiveMicroVMAgent:
                 or not self._gate.inspect(problem, new.diff).ok
             ):
                 return None
-            if bench() >= reference:
+            if not improves(bench(), reference):
                 counts["stale_skipped_dominated"] += 1
                 return None
             if port:
                 counts["stale_port_succeeded"] += 1
             return new, guest
+
+        try:
+            original = bench()
+            if merge([]) != "OK":
+                return None
+            reference = bench()
+            threshold = self._stale_threshold
+            limit = reference * (1 - threshold if maximize else 1 + threshold)
+            if improves(limit, original):
+                counts["stale_skipped_dominated"] += 1
+                return None
+            # Only a measured improvement can survive a failed merge/port. Never
+            # turn cancellation or a worker transport failure into a submission.
+            faster = improves(original, reference)
+            try:
+                result = apply_delta(reference)
+            except (ValueError, RecursionError, OSError, BudgetExceededError, LLMClientError):
+                if not faster:
+                    raise
+                result = None
+            if result is None and faster:
+                if self._replay_cancelled and self._replay_cancelled():
+                    raise ReplayDeferred
+                return "original"
+            return result
         finally:
             with contextlib.suppress(WorkerError):
                 self._worker.delete_session(guest.session_id)

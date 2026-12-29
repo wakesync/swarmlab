@@ -98,17 +98,21 @@ def test_guest_three_way(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "policy,original,merge,reply,final,success,counter",
+    "direction,policy,original,merge,reply,final,success,counter",
     [
-        ("rebase", 1, "OK", "", 0.9, True, "stale_rebase_merged"),
-        ("rebase", 1, "{}", "", 0.9, False, None),
-        ("port", 1.2, "{}", "DROP", 0.9, False, "stale_skipped_dominated"),
-        ("port", 1.01, "{}", "DROP", 0.9, False, "stale_port_attempted"),
-        ("port", 1.01, "{}", "[{}]", 0.9, True, "stale_port_succeeded"),
-        ("port", 1.01, "{}", "[{}]", 1, False, "stale_skipped_dominated"),
+        ("maximize", "rebase", 1.01, "{}", "", 1, True, None),
+        ("maximize", "rebase", 0.99, "{}", "", 1, False, None),
+        ("maximize", "rebase", 1, "{}", "", 1, False, None),
+        ("minimize", "rebase", 1, "OK", "", 0.9, True, "stale_rebase_merged"),
+        ("minimize", "rebase", 1, "{}", "", 0.9, False, None),
+        ("minimize", "port", 1.2, "{}", "DROP", 0.9, False, "stale_skipped_dominated"),
+        ("minimize", "port", 1.01, "{}", "DROP", 0.9, False, "stale_port_attempted"),
+        ("minimize", "port", 1.01, "{}", "[{}]", 0.9, True, "stale_port_succeeded"),
+        ("minimize", "port", 1.01, "{}", "[{}]", 1, False, "stale_skipped_dominated"),
     ],
 )
 def test_screen_gate(
+    direction: str,
     policy: str,
     original: float,
     merge: str,
@@ -119,7 +123,11 @@ def test_screen_gate(
 ) -> None:
     agent = Mock()
     agent._problem = Obj(
-        problem_id=live.FP2_INDEX, base_sha="a" * 40, allowed_paths=(), frozen_paths=()
+        problem_id=live.FP2_INDEX,
+        base_sha="a" * 40,
+        allowed_paths=(),
+        frozen_paths=(),
+        verifier=Obj(direction=Obj(value=direction)),
     )
     agent._seed_patch = None
     agent._limits.bench_timeout_s = 60
@@ -153,6 +161,8 @@ def test_screen_gate(
         outcome,
         port,
     )
+    if direction == "maximize" and success:
+        assert result == "original"
     assert (result is not None) == success
     if counter:
         assert outcome.stale_counts[counter] == 1
@@ -195,6 +205,8 @@ class TestAgentStub(live.LiveMicroVMAgent):
     "case",
     [
         "success",
+        "fallback",
+        "slower",
         "advance",
         "prose",
         "budget",
@@ -224,7 +236,8 @@ def test_episode(tmp_path: Path, case: str) -> None:
         seed_parent_metric=1,
     )
     frontier = [latest]
-    outputs = iter(["1", "OK", "1", "{}", "OK", "0.8"])
+    first = {"fallback": "0.8", "slower": "1.01"}.get(case, "1")
+    outputs = iter([first, "OK", "1", "{}", "OK", "0.8"])
 
     class Guest(StubWorker):
         def exec(self, session_id: str, cmd: str, *, timeout_s: int = 120) -> live.ExecResult:
@@ -237,7 +250,7 @@ def test_episode(tmp_path: Path, case: str) -> None:
             )
             if val == "OK":
                 self.diff_text = _sample_patch(value="4")
-            if val in ("1", "0.8"):
+            if val in ("1", "0.8", "1.01"):
                 val = f"current core 0 n 3 median_s {val} spread_s 0"
             return live.ExecResult(int(fail), val, "", 1)
 
@@ -252,6 +265,8 @@ def test_episode(tmp_path: Path, case: str) -> None:
 
     finish = _tool_turn("finish", {"summary": "done"})
     reply = "prose" if case == "prose" else '[{"path":"app.py","old":"missing","new":"ok"}]'
+    if case in ("fallback", "slower"):
+        reply = "DROP"
     if case == "nested":
         reply = "[" * 23000
     model = "qwen/qwen3-coder"
@@ -302,12 +317,26 @@ def test_episode(tmp_path: Path, case: str) -> None:
             )
         ),
         stale_policy="port",
+        stale_threshold=0.05 if case in ("fallback", "slower") else 0,
         current_frontier=lambda: frontier[0],
         on_event=lambda kind, payload: events.append(dict(kind=kind, payload=payload)),
         parent_attempt_id=parent if case == "niche" else None,
     )
     agent.defer_submission = True
     out = agent.run(replace(latest, best_attempt_id="other") if case == "niche" else None)
+    if case in ("fallback", "slower"):
+        assert out.stale_counts == dict(
+            dict.fromkeys(stale.COUNTERS, 0), stale_patches_saved=1, stale_port_attempted=1
+        )
+        if case == "slower":
+            assert out.status == "no_patch" and not agent.pending_submission
+        else:
+            assert agent.pending_submission
+            agent.pending_submission()
+            assert any(event["kind"] == "oracle.started" for event in events)
+            assert out.attempt and out.attempt.patch_diff == _sample_patch()
+            assert out.attempt.parent_attempt_id is None
+        return
     if case not in ("success", "advance", "niche"):
         assert out.status == {"budget": "budget_exhausted", "llm": "llm_error"}.get(
             case, "no_patch"
