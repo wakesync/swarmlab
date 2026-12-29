@@ -25,8 +25,9 @@ never repo-path. The mirror is verified before the study and before every launch
 The tool cannot check that repo_url serves what the mirror holds. Verify a fresh
 mirror clone of repo_url yourself (docs/playbooks/asr_turn_taking_runs.md, section 4).
 Before spending, obtain a signed baseline receipt with the same hostile-cmd list.
-Check that each command fails for the intended reason: any nonzero exit, even
-command not found, counts as a rejection. An exit of zero rejects every patch.
+A trusted checker reports SWARMLAB-HOSTILE-V1 REJECT with exit 42 or
+SWARMLAB-HOSTILE-V1 ACCEPT with exit 0 (patch rejected as vacuous). Require exactly
+one LF-terminated record, empty stderr and clean completion. Anything else is ERROR.
 Without hostile-cmd, live use requires --allow-non-exportable and cannot export.
 Time to best is elapsed to the last improving verdict, null if no improvement over baseline.
 --report --router-events events.jsonl reconciles a shared router log (run_id from
