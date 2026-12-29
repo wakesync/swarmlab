@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from swarmlab.telemetry.store import TelemetryStore
 from test_fleet_deferral import Trace
 
 WAIT_S = 10.0
+RUN_S = 60.0
 SHORT_S = 0.05
 
 
@@ -55,6 +57,9 @@ def gate(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], Gate]]:
     yield make
     for item in gates:
         item.opened.set()
+    for thread in threading.enumerate():
+        if thread.name == "fleet-telemetry":
+            thread.join(WAIT_S)
 
 
 def short_bound(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,11 +72,45 @@ def emit(writer: _TelemetryWriter, *numbers: int) -> None:
         writer.emit("llm.turn", {"turn": number})
 
 
-def close_returns(writer: _TelemetryWriter) -> bool:
-    closing = threading.Thread(target=writer.close, daemon=True)
-    closing.start()
-    closing.join(WAIT_S)
-    return not closing.is_alive()
+def bounded[T](call: Callable[[], T], limit_s: float = WAIT_S) -> T:
+    """Run ``call`` on a thread, so that a hang fails the test instead of the whole suite."""
+    results: list[T] = []
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            results.append(call())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(limit_s)
+    assert not thread.is_alive(), f"still running after {limit_s:g} s"
+    if errors:
+        raise errors[0]
+    return results[0]
+
+
+class BrokenHandler(logging.Handler):
+    """A log sink that fails on the loss report."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reports: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "Telemetry of run" in record.getMessage():
+            self.reports.append(record.getMessage())
+            raise RuntimeError("log sink failed")
+
+
+@pytest.fixture
+def broken_handler() -> Iterator[BrokenHandler]:
+    handler, logger = BrokenHandler(), logging.getLogger(fleet_runner.__name__)
+    logger.addHandler(handler)
+    yield handler
+    logger.removeHandler(handler)
 
 
 def stored(path: Path) -> list[object]:
@@ -103,7 +142,7 @@ def test_close_returns_with_a_blocked_append_and_a_full_queue(
     writer._queue.maxsize = 2
     emit(writer, 1, 2, 3)
     assert writer._queue.full()
-    assert close_returns(writer), "close() hangs: the full queue never takes the end marker"
+    bounded(writer.close)  # Before the fix: the full queue never takes the end marker.
     (message,) = losses(caplog)
     assert "4 of 4 events not stored (writer still busy" in message
     # Events reported as lost stay lost. Only the append already in progress may land.
@@ -122,7 +161,7 @@ def test_close_returns_with_a_blocked_append_and_an_empty_queue(
     writer = _TelemetryWriter(tmp_path / "e.db", "run")
     emit(writer, 0)
     assert blocked.entered.wait(WAIT_S) and writer._queue.empty()
-    assert close_returns(writer)
+    bounded(writer.close)
     (message,) = losses(caplog)
     assert "1 of 1 events not stored (writer still busy" in message
     finish(writer, blocked)
@@ -143,7 +182,9 @@ def test_a_slow_writer_still_flushes_everything_in_order(
     emit(writer, *range(1, queued + 1))
     closing = threading.Thread(target=writer.close, daemon=True)
     closing.start()
+    limit = time.monotonic() + WAIT_S
     while writer._deadline is None:
+        assert time.monotonic() < limit, "close() never began"
         time.sleep(0.001)
     blocked.opened.set()
     closing.join(WAIT_S)
@@ -164,7 +205,7 @@ def test_failed_appends_are_counted_and_the_rest_is_stored(
     monkeypatch.setattr(TelemetryStore, "append", flaky)
     writer = _TelemetryWriter(tmp_path / "e.db", "run")
     emit(writer, 0, 1, 2)
-    writer.close()
+    bounded(writer.close)
     assert stored(tmp_path / "e.db") == [0, 2]
     (message,) = losses(caplog)
     assert "1 of 3 events not stored (refused or failed)" in message
@@ -188,7 +229,7 @@ def test_store_that_blocks_while_opening(
         writer = _TelemetryWriter(tmp_path / "e.db", "run")
     assert blocked.entered.wait(WAIT_S)
     emit(writer, 0, 1)
-    assert close_returns(writer)
+    bounded(writer.close)
     (message,) = losses(caplog)
     assert "2 of 2 events not stored (writer still busy" in message
     finish(writer, blocked)
@@ -203,31 +244,32 @@ def test_store_that_blocks_while_closing(
 ) -> None:
     blocked = gate("close")
     writer = _TelemetryWriter(tmp_path / "e.db", "run")
-    emit(writer, 0)
     clock = FakeClock(monkeypatch, writer)
+    emit(writer, 0)
     reached: list[bool] = []
     clock.at_bound = lambda: reached.append(blocked.entered.wait(WAIT_S))
-    writer.close()
+    bounded(writer.close)
     assert reached == [True] and clock.waits == [30.0]
     (message,) = losses(caplog)
     assert "0 of 1 events not stored (writer still busy" in message
-    blocked.opened.set()
-    clock.thread.join(WAIT_S)
-    assert not writer._thread.is_alive() and stored(tmp_path / "e.db") == [0]
+    clock.finish(blocked)
+    assert stored(tmp_path / "e.db") == [0]
 
 
 class FakeClock:
     """Stands in for the time module and the writer thread: join() only moves the clock."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, writer: _TelemetryWriter) -> None:
-        self.now, self.waits = 1000.0, list[float]()
+        # Never before the real start, so an event processed during the switch keeps a valid
+        # tick. A whole number keeps the arithmetic exact.
+        self.start = self.now = float(math.ceil(writer._started))
+        self.waits: list[float] = []
         self.at_bound: Callable[[], None] = lambda: None
         self.thread = writer._thread
         monkeypatch.setattr(
             fleet_runner, "time", SimpleNamespace(monotonic=lambda: self.now, time=time.time)
         )
         monkeypatch.setattr(writer, "_thread", self)
-        monkeypatch.setattr(writer, "_started", self.now)
 
     def join(self, timeout: float) -> None:
         self.waits.append(timeout)
@@ -236,6 +278,11 @@ class FakeClock:
 
     def is_alive(self) -> bool:
         return self.thread.is_alive()
+
+    def finish(self, blocked: Gate) -> None:
+        blocked.opened.set()
+        self.thread.join(WAIT_S)
+        assert not self.thread.is_alive()
 
 
 @pytest.mark.parametrize("in_time", [True, False], ids=["at-the-bound", "beyond-the-bound"])
@@ -253,18 +300,13 @@ def test_the_bound_is_30_s_in_total(
     writer._queue.maxsize = 1
     emit(writer, 1)
     clock = FakeClock(monkeypatch, writer)
-
-    def release() -> None:
-        blocked.opened.set()
-        clock.thread.join(WAIT_S)
-
     if in_time:
-        clock.at_bound = release
-    writer.close()
-    assert clock.waits == [30.0] and clock.now == 1030.0
+        clock.at_bound = lambda: clock.finish(blocked)
+    bounded(writer.close)
+    assert clock.waits == [30.0] and clock.now - clock.start == 30.0
     assert len(losses(caplog)) == (0 if in_time else 1)
-    release()
-    writer.close()
+    clock.finish(blocked)
+    bounded(writer.close)
     assert clock.waits == [30.0, 0.0] and len(losses(caplog)) == (0 if in_time else 1)
     assert stored(tmp_path / "e.db") == ([0, 1] if in_time else [0])
 
@@ -288,10 +330,11 @@ def test_a_later_close_only_gets_the_time_that_is_left(
 
     monkeypatch.setattr(clock, "join", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        writer.close()
+        bounded(writer.close)
     monkeypatch.setattr(clock, "join", join)
-    writer.close()
+    bounded(writer.close)
     assert clock.waits == [10.0] and len(losses(caplog)) == 1
+    clock.finish(blocked)
 
 
 def test_two_threads_close_a_blocked_writer(
@@ -335,8 +378,8 @@ def test_normal_close_stores_all_and_closes_once_on_the_owning_thread(
         patch.setattr(TelemetryStore, "close", close)
         writer = _TelemetryWriter(tmp_path / "e.db", "run")
         emit(writer, *range(50))
-        writer.close()
-        writer.close()
+        bounded(writer.close)
+        bounded(writer.close)
     assert owners == [writer._thread] and not writer._thread.is_alive()
     assert stored(tmp_path / "e.db") == list(range(50)) and not losses(caplog)
 
@@ -355,15 +398,68 @@ def test_an_event_after_close_is_refused(
 
     def late() -> None:  # close() has begun, and the writer then finishes in time.
         emit(writer, 1)
-        blocked.opened.set()
-        clock.thread.join(WAIT_S)
+        clock.finish(blocked)
 
     clock.at_bound = late
-    writer.close()
+    bounded(writer.close)
     (message,) = losses(caplog)
     assert "1 of 2 events not stored" in message
     emit(writer, 2)
     assert writer._queue.empty() and stored(tmp_path / "e.db") == [0]
+
+
+def test_an_event_between_snapshot_and_log_call_does_not_change_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(TelemetryStore, "append", fail)
+    writer = _TelemetryWriter(tmp_path / "e.db", "run")
+    emit(writer, 0)
+    late: list[str] = []
+
+    def get_logger(name: str) -> logging.Logger:  # Called after the snapshot was taken.
+        assert writer._reported
+        late.append(name)
+        emit(writer, 1)
+        return logging.getLogger(name)
+
+    monkeypatch.setattr(fleet_runner, "logging", SimpleNamespace(getLogger=get_logger))
+    bounded(writer.close)
+    bounded(writer.close)
+    (message,) = losses(caplog)
+    assert len(late) == 1 and writer._emitted == 2
+    assert "1 of 1 events not stored" in message
+
+
+def test_a_failing_log_handler_does_not_escape_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken_handler: BrokenHandler
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(TelemetryStore, "append", fail)
+    writer = _TelemetryWriter(tmp_path / "e.db", "run")
+    emit(writer, 0)
+    bounded(writer.close)
+    assert len(broken_handler.reports) == 1 and not writer._thread.is_alive()
+
+
+def test_run_keeps_its_result_when_the_loss_report_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: Callable[[str], Gate],
+    broken_handler: BrokenHandler,
+) -> None:
+    short_bound(monkeypatch)
+    gate("append")
+    runner = Trace(tmp_path).runner(concurrency=1, episodes=1, telemetry_db=tmp_path / "e.db")
+    stopped: list[bool] = []
+    monkeypatch.setattr(runner, "_board_stop", lambda: stopped.append(True))
+    summary = bounded(runner.run, RUN_S)
+    assert summary.stop_reason == "episodes complete" and stopped == [True]
+    assert len(broken_handler.reports) == 1
 
 
 def test_run_ends_normally_when_telemetry_is_stuck(
@@ -382,7 +478,7 @@ def test_run_ends_normally_when_telemetry_is_stuck(
     stopped: list[bool] = []
     monkeypatch.setattr(runner, "_board_stop", lambda: stopped.append(True))
     with caplog.at_level(logging.ERROR):
-        summary = runner.run()
+        summary = bounded(runner.run, RUN_S)
     assert summary.stop_reason == "episodes complete" and stopped == [True]
     assert json.loads(status.read_text())["summary"]["stop_reason"] == "episodes complete"
     (message,) = losses(caplog)

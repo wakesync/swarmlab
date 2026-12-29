@@ -1758,7 +1758,10 @@ class _TelemetryWriter:
     def close(self) -> None:
         """Flush and stop the writer, or give up at the deadline and log what is missing.
 
-        After giving up, at most the append already in progress can still be stored.
+        The bound covers the writer thread, its queue and the store. It does not cover a
+        log handler that blocks; one that raises is ignored. After giving up, the one
+        event already being processed can still be stored, even if its append has not
+        started. The report counts events up to that moment, later ones are only refused.
         """
         with self._lock:
             if self._deadline is None:
@@ -1771,17 +1774,20 @@ class _TelemetryWriter:
                 return
             self._reported = True
             self._abandoned = self._thread.is_alive()
-            missing = self._emitted - self._stored
+            total = self._emitted
+            missing = total - self._stored
         if self._abandoned or missing:
-            logging.getLogger(__name__).error(
-                "Telemetry of run %s is incomplete or unconfirmed: %d of %d events not stored (%s)",
-                self._run_id,
-                missing,
-                self._emitted,
-                f"writer still busy {self._CLOSE_S:g} s after close"
-                if self._abandoned
-                else self._error or "refused or failed",
-            )
+            with contextlib.suppress(Exception):  # Must not replace the result of the run.
+                logging.getLogger(__name__).error(
+                    "Telemetry of run %s is incomplete or unconfirmed: "
+                    "%d of %d events not stored (%s)",
+                    self._run_id,
+                    missing,
+                    total,
+                    f"writer still busy {self._CLOSE_S:g} s after close"
+                    if self._abandoned
+                    else self._error or "refused or failed",
+                )
 
 
 # ---------------------------------------------------------------------------
