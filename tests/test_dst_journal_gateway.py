@@ -2,10 +2,14 @@ import os
 import random
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
+from swarmlab.core import firecracker_thin_handoff as handoff
+from swarmlab.core import gateway_lease as lease
 from swarmlab.core import inference_gateway as inference
+from swarmlab.core import thin_storage as thin
 from swarmlab.core import ticket_issuer_outbox as outbox
 from swarmlab.sim.dst_journal_gateway import MAX_EVENTS, MAX_STEPS, Simulation
 
@@ -142,3 +146,56 @@ def test_no_live_retirement(op: str) -> None:
     s.attached = True
     with pytest.raises(AssertionError, match=r" live VMM retirement$"):
         s.disk(op)
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError, AssertionError, KeyError, IndexError, handoff.HandoffError]
+)
+def test_reducer_failure(monkeypatch: pytest.MonkeyPatch, error: type[Exception]) -> None:
+    def broken(*args: object) -> None:
+        raise error("refusal")
+
+    monkeypatch.setattr(handoff, "advance", broken)
+    s = Simulation(11)
+    assert s.event_trace_digest != Simulation(12).event_trace_digest
+    with pytest.raises(AssertionError) as caught:
+        s.run(1)
+    assert isinstance(caught.value.__cause__, error)
+    assert (
+        str(caught.value)
+        == f"(seed=11, step=1, tick={s.clock}, digest={s.event_trace_digest}) {caught.value.__cause__}"
+    )
+
+
+@pytest.mark.parametrize("reason", ["disabled unmap", "premature boot", "pin while closing"])
+def test_guard_mutants(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    advance = thin.advance
+    boot = handoff.advance
+    transition = lease.transition
+
+    def unsafe_disk(s: thin.State, op: str, i: int = 0, owner: str = "") -> thin.State:
+        if op == "unmap":
+            return s.update(replace(s.get(i), mapped=False))
+        return advance(s, op, i, owner)
+
+    def unsafe_boot(h: handoff.Handoff, op: str, disk: int = 0) -> handoff.Handoff:
+        if op == "boot" and h.phase == "staged":
+            h = boot(h, "allow")
+        return boot(h, op, disk)
+
+    def unsafe_pin(
+        s: lease.Slot, event: str, generation: int, *, limit: int, key: str = ""
+    ) -> lease.Slot:
+        if event == "pin" and s.phase == "closing":
+            s = replace(s, phase="open")
+        return transition(s, event, generation, limit=limit, key=key)
+
+    if reason == "disabled unmap":
+        monkeypatch.setattr(thin, "advance", unsafe_disk)
+    elif reason == "premature boot":
+        monkeypatch.setattr(handoff, "advance", unsafe_boot)
+    else:
+        monkeypatch.setattr(lease, "transition", unsafe_pin)
+    with pytest.raises(AssertionError) as failure:
+        Simulation(1).run(64)
+    assert str(failure.value).split(") ", 1)[1] == reason

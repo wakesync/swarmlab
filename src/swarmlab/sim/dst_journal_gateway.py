@@ -20,6 +20,10 @@ MAX_EVENTS = 96
 MAX_DRAIN = 4
 
 
+class InvariantFailure(AssertionError):
+    """An oracle failure already carrying replay context."""
+
+
 class Simulation:
     def __init__(self, seed: int):
         if type(seed) is not int or not 0 <= seed < 2**64:
@@ -28,7 +32,7 @@ class Simulation:
         self.rng = random.Random(seed)
         self.clock = self.steps = self.events = 0
         self.counts: Counter[str] = Counter()
-        self.digest = hashlib.sha256()
+        self.digest = hashlib.sha256(seed.to_bytes(8, "big"))
         self.link = outbox.Link()
         self.slot = lease.Slot()
         self.server = inference.Server()
@@ -41,7 +45,7 @@ class Simulation:
 
     def require(self, ok: bool, name: str) -> None:
         if not ok:
-            raise AssertionError(
+            raise InvariantFailure(
                 f"(seed={self.seed}, step={self.steps}, tick={self.clock}, digest={self.event_trace_digest}) {name}"
             )
 
@@ -121,6 +125,11 @@ class Simulation:
                 "replay fence",
             )
 
+    def refuse_pin(self, limit: int, reason: str) -> None:
+        self.event(reason)
+        probe = lease.transition(self.slot, "pin", self.slot.generation, limit=limit)
+        self.require(probe == self.slot, reason)
+
     def gateway(self) -> None:
         self.slot = lease.Slot()
         for gen in (1, 2):
@@ -129,6 +138,7 @@ class Simulation:
                 self.slot.generation == gen and self.slot.phase == "open", "lease acquisition"
             )
             self.slot_event("pin")
+            self.refuse_pin(1, "pin over limit")
             self.slot_event("finish", stale=True)
             self.slot_event("acquire")
             self.server = inference.Server()
@@ -137,13 +147,28 @@ class Simulation:
                 self.turn(op)
             if lane == "auth":
                 self.turn(self.rng.choice(("bind", "rotate")))
+            model = inference.Lifecycle()
+            if lane == "budget":
+                self.event("over budget")
+                rival = model.step(model.step(self.server, "reserve"), "rival")
+                self.require(
+                    rival.status == 429 and rival.held == 2 and not rival.rival, "over budget"
+                )
             self.turn("reserve")
             self.slot_event("release" if gen == 1 else "stop")
             self.slot_event("acquire")
+            self.refuse_pin(2, "pin while closing")
             deadline = self.clock + self.rng.randint(4, 30)
             if self.server.phase == "held":
                 if lane == "budget":
                     self.turn("conflict")
+                if lane == "backend":
+                    self.event("stale send")
+                    stale = model.step(model.step(self.server, "preempt"), "send")
+                    self.require(
+                        not stale.calls and not stale.held and stale.phase == "charged",
+                        "stale send",
+                    )
                 self.turn("send")
                 if lane == "backend":
                     self.turn("preempt")
@@ -183,19 +208,41 @@ class Simulation:
                 "dirty quarantine",
             )
 
+    def refuse_disk(self, op: str, i: int) -> None:
+        self.event("disabled " + op)
+        try:
+            thin.advance(self.pool, op, i)
+        except ValueError as exc:
+            if str(exc) != "disabled " + op:
+                raise
+        else:
+            self.require(False, "disabled " + op)
+
+    def refuse_handoff(self, h: handoff.Handoff, op: str) -> None:
+        self.event("premature " + op)
+        try:
+            handoff.advance(h, op)
+        except handoff.HandoffError:
+            return
+        self.require(False, "premature " + op)
+
     def storage(self) -> None:
         self.pool = thin.State()
         self.disk("base", 0)
         self.disk("finish", 1)
         h = handoff.advance(handoff.Handoff(), "stage")
         self.disk("snap", 1)
+        self.refuse_disk("teardown", 1)
+        self.refuse_handoff(h, "bind")
         fault = self.rng.choice(("create_fail", "bind_fail", "clean", "uncertain", "restart"))
         self.event(fault)
         if fault != "create_fail":
             self.disk("map")
             self.disk("finish")
+            self.refuse_disk("unmap", 2)
         if fault not in ("create_fail", "bind_fail"):
             h = handoff.advance(h, "bind", 2)
+            self.refuse_handoff(h, "boot")
             h = handoff.advance(h, "allow")
             h = handoff.advance(h, "boot")
             self.require(
@@ -230,6 +277,7 @@ class Simulation:
             self.attached = False
             self.event("vmm.exit")
         if self.pool.get(2).mapped:
+            self.refuse_disk("delete", 2)
             self.disk("unmap")
         self.disk("delete")
         self.require(not self.pool.recovery() and not self.pool.get(1).refs, "storage drain")
@@ -240,6 +288,13 @@ class Simulation:
         for _ in range(steps):
             self.steps += 1
             self.events = 0
-            self.replicate()
-            self.gateway()
-            self.storage()
+            try:
+                self.replicate()
+                self.gateway()
+                self.storage()
+            except InvariantFailure:
+                raise
+            except Exception as exc:
+                raise AssertionError(
+                    f"(seed={self.seed}, step={self.steps}, tick={self.clock}, digest={self.event_trace_digest}) {exc}"
+                ) from exc
