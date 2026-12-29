@@ -1,5 +1,7 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 1024d3476613e7380e7d4804b51bce95f1176a9b9afca77a50620b040c93714d
+// last_checked_digest: 5f2a8a12e865f6592dd94c00224c862c4282d5f41c32e1608cc66f902f02e186
+// Both exhaustion and overrun drain as budget stops. code is the lifecycle
+// jail check; after it passes, the CLI reports overrun separately (exit 1).
 // verifying_sync includes pre-screen work. Inline lane waits, yields and
 // salvage rounds stutter there: one accepted episode, still cancellable, no
 // publication evidence yet. Waiting episodes, also dispatched async replays, take

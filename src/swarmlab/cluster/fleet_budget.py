@@ -18,10 +18,11 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 from collections import Counter
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import chain
 from pathlib import Path
@@ -38,6 +39,8 @@ from swarmlab.contracts.ledger_db import (
     transaction,
 )
 from swarmlab.harness.live_agent import BudgetMeter
+
+_READ_TIMEOUT_S = 2.0
 
 
 class FleetBudgetError(ValueError):
@@ -84,8 +87,11 @@ def _legacy_files(run_id: str, status: Path | None, journals: Path | None) -> bo
                 data = json.loads(path.read_bytes())
             except FileNotFoundError:
                 continue  # Another runner can prune its snapshot concurrently.
-            except ValueError as exc:
-                raise FleetBudgetError(f"cannot check prior fleet status in {path}") from exc
+            except (ValueError, RecursionError, OSError) as exc:
+                raise FleetBudgetError(
+                    f"cannot check prior fleet status in {path}; move the unreadable file "
+                    "aside or use another --status-path"
+                ) from exc
             if isinstance(data, dict) and cast(dict[str, object], data).get("run_id") == run_id:
                 return True
     if journals is not None and journals.exists():
@@ -110,6 +116,18 @@ class _Balance:
     held: Fraction = Fraction()
     calls: int = 0
     overrun: Fraction = Fraction()
+    reserved: Fraction = Fraction()  # Local snapshot only, never serialized.
+
+    @property
+    def remaining(self) -> float:
+        return max(0.0, float(self.cap - self.spent - self.reserved))
+
+    def reconcile(self, amount: Fraction, delta: Fraction) -> None:
+        self.spent += delta
+        self.held -= amount
+        self.calls -= 1
+        if delta > 0:
+            self.overrun += delta
 
     def encode(self) -> str:
         return f"{self.cap} {self.spent} {self.held} {self.calls} {self.overrun}"
@@ -139,6 +157,11 @@ class FleetBudget(BudgetMeter):
         self._pid = os.getpid()
         self._open: Counter[Fraction] = Counter()
         self._pending = Fraction()
+        # A failed COMMIT may have landed. Never merge an uncertain delta
+        # with a later database read or replay it. Keep a local projection
+        # from the last confirmed precharge for the terminal status instead.
+        self._unconfirmed = Fraction()
+        self._last: _Balance
         self._path = (
             root.absolute()
             / f"{DB_NAME}.fleet-budget-{hashlib.sha256(run_id.encode()).hexdigest()}.sqlite3"
@@ -165,6 +188,7 @@ class FleetBudget(BudgetMeter):
                     self._identity = str(row[0])
                 with self._balance(create=row is None, write=True) as balance:
                     balance.cap = Fraction(str(cap))
+                self._last = balance
         except LedgerUnavailableError:
             raise
         except OSError as exc:
@@ -179,7 +203,9 @@ class FleetBudget(BudgetMeter):
         return hashlib.sha256(f"{self._key}:{self._identity}:{text}".encode()).hexdigest()
 
     @contextmanager
-    def _balance(self, *, create: bool = False, write: bool = False) -> Generator[_Balance]:
+    def _balance(
+        self, *, create: bool = False, write: bool = False, timeout: float | None = None
+    ) -> Generator[_Balance]:
         if os.getpid() != self._pid:
             raise FleetBudgetError("reopen fleet budget after fork")
         try:
@@ -190,7 +216,7 @@ class FleetBudget(BudgetMeter):
                     self._path.as_uri() + "?mode=rw",
                     uri=True,
                     isolation_level=None,
-                    timeout=STARTUP_LOCK_TIMEOUT_S,
+                    timeout=STARTUP_LOCK_TIMEOUT_S if timeout is None else timeout,
                 )
             ) as db:
                 db.execute("PRAGMA synchronous=EXTRA")
@@ -222,25 +248,41 @@ class FleetBudget(BudgetMeter):
                 raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}") from exc
             raise self._invalid("lost or unreadable budget record") from exc
 
-    def _snapshot(self) -> _Balance:
-        with self._mutex, self._balance() as state:
-            state.spent -= self._pending
-            state.held -= self._pending
-            state.calls -= self._open.total()
-            return state
+    def _snapshot(self, *, starting: bool = False) -> _Balance:
+        # One deadline for the queue AND SQLite, so queued readers cannot
+        # each add another full busy timeout ahead of a settlement.
+        timeout = STARTUP_LOCK_TIMEOUT_S if starting else _READ_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        if not self._mutex.acquire(timeout=timeout):
+            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+        try:
+            if self._unconfirmed:
+                state = self._last
+            else:
+                with self._balance(timeout=max(0.0, deadline - time.monotonic())) as durable:
+                    state = durable
+            return replace(
+                state,
+                spent=state.spent - self._pending,
+                held=state.held - self._pending,
+                calls=state.calls - self._open.total(),
+                reserved=self._pending,
+            )
+        finally:
+            self._mutex.release()
 
     def status(self) -> dict[str, float | int]:
-        with self._mutex, self._balance() as state:
-            return {
-                "cap_usd": float(state.cap),
-                "spent_usd": round(float(state.spent - self._pending), 8),
-                "remaining_usd": round(max(0.0, float(state.cap - state.spent)), 8),
-                "held_calls": state.calls - self._open.total(),
-                "overrun_usd": float(state.overrun),
-            }
+        state = self._snapshot()
+        return {
+            "cap_usd": float(state.cap),
+            "spent_usd": round(float(state.spent), 8),
+            "remaining_usd": round(state.remaining, 8),
+            "held_calls": state.calls,
+            "overrun_usd": float(state.overrun),
+        }
 
     def stop_reason(self, *, starting: bool) -> str | None:
-        state = self._snapshot()
+        state = self._snapshot(starting=starting)
         if state.overrun:
             return "cluster budget overrun"
         if state.spent >= state.cap and (not starting or state.cap or state.spent):
@@ -274,8 +316,7 @@ class FleetBudget(BudgetMeter):
 
     @property
     def remaining_usd(self) -> float:
-        with self._balance() as state:
-            return max(0.0, float(state.cap - state.spent))
+        return self._snapshot().remaining
 
     @property
     def exhausted(self) -> bool:
@@ -287,12 +328,15 @@ class FleetBudget(BudgetMeter):
             raise ValueError("reservation must be finite and non-negative")
         amount = Fraction(str(amount_usd))
         with self._mutex:
+            if self._unconfirmed:
+                return False
             with self._balance(write=True) as state:
                 if state.overrun or state.spent + amount > state.cap:
                     return False
                 state.spent += amount
                 state.held += amount
                 state.calls += 1
+            self._last = state
             self._open[amount] += 1
             self._pending += amount
         return True
@@ -311,24 +355,35 @@ class FleetBudget(BudgetMeter):
             if actual is None:
                 return
             delta = Fraction(str(actual)) - amount
+            excess = max(Fraction(), delta)
+            self._unconfirmed += excess
+            if excess:
+                self._last.reconcile(amount, delta)
             try:
-                # SQLite's busy handler retries lock acquisition within the
-                # timeout. Never replay a refund after an uncertain COMMIT.
+                # Never replay a refund or excess after an uncertain COMMIT.
                 with self._balance(write=True) as state:
-                    state.spent += delta
-                    state.held -= amount
-                    state.calls -= 1
-                    if delta > 0:
-                        state.overrun += delta
-            except SnapshotLockTimeoutError as exc:
-                if delta > 0:
-                    raise  # An overrun cannot be covered by the ceiling.
-                busy = str(exc)
+                    state.reconcile(amount, delta)
+            except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
+                if not excess and not isinstance(exc, SnapshotLockTimeoutError):
+                    raise
+                failure = str(exc)
             else:
+                self._unconfirmed -= excess
+                if not self._unconfirmed:
+                    self._last = state
+                elif not excess:
+                    self._last.reconcile(amount, delta)
                 return
-        logging.getLogger(__name__).warning(
-            "%s; reconciliation timed out, retaining full ceiling of %s USD", busy, reserved
-        )
+        if excess:
+            logging.getLogger(__name__).error(
+                "%s; unconfirmed provider overrun of %s USD; stopping this fleet meter",
+                failure,
+                float(excess),
+            )
+        else:
+            logging.getLogger(__name__).warning(
+                "%s; reconciliation timed out, retaining full ceiling of %s USD", failure, reserved
+            )
 
     def settle(self, reserved_usd: float, actual_usd: float) -> None:
         if not math.isfinite(actual_usd) or actual_usd < 0:

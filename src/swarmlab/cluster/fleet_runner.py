@@ -5829,7 +5829,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"error: {_JAIL_ERROR}\n")
         return code
     sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
-    return 0
+    # Drain normally and keep the summary, but do not report a provider
+    # ceiling violation as a successful completion to the caller.
+    return 1 if summary.stop_reason == "cluster budget overrun" else 0
 
 
 if __name__ == "__main__":

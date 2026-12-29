@@ -535,3 +535,162 @@ def test_busy_ticker(
     runner._status_ticker(stop)
     assert fired and "Status snapshot skipped" in caplog.text
     assert json.loads(path.read_text())["run_id"] == "gw-run"
+
+
+@pytest.mark.parametrize("failure", ["locked", "before", "after"])
+def test_unconfirmed_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
+) -> None:
+    config = fleet_config(tmp_path, None)
+    runner = FleetRunner(config, pool=fake_pool())
+    meter = runner._budget
+    assert meter.reserve(0.1) and meter.reserve(0.02)
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(fleet_budget, "_READ_TIMEOUT_S", 0.02)
+    attempts = 0
+
+    def interrupt(when: str, sql: str) -> None:
+        nonlocal attempts
+        if sql == "COMMIT" and when == failure:
+            attempts += 1
+            raise sqlite3.OperationalError("commit outcome unknown")
+
+    with closing(sqlite3.connect(_record(config.ledger_root))) as blocker:
+        if failure == "locked":
+            blocker.execute("BEGIN EXCLUSIVE")
+        with pytest.MonkeyPatch.context() as patch:
+            _hook(patch, interrupt)
+            meter.settle(0.1, 0.9)
+        assert attempts == int(failure != "locked")
+        if failure != "locked":
+            blocker.execute("BEGIN EXCLUSIVE")
+        assert meter.status()["overrun_usd"] == 0.8 and meter.spent_usd == 0.9
+        assert meter.stop_reason(starting=False) == "cluster budget overrun"
+        assert meter.exhausted and not meter.reserve(0.01)
+    assert any(r.levelname == "ERROR" and "0.8 USD" in r.getMessage() for r in caplog.records)
+    assert not meter.reserve(0.01)
+    with pytest.raises(FleetBudgetError):
+        meter.settle(0.1, 0.9)
+    # An unrelated live call finishing cannot clear or duplicate the excess.
+    meter.settle(0.02, 0.01)
+    assert meter.spent_usd == 0.91 and meter.overrun_usd == 0.8
+    assert not meter.reserve(0.01)
+    summary = runner.run()
+    assert summary.stop_reason == "cluster budget overrun" and not summary.episodes_started
+    recovered = FleetRunner(config).budget
+    assert recovered.overrun_usd == (0.8 if failure == "after" else 0)
+    assert recovered.spent_usd == (0.91 if failure == "after" else 0.11)
+
+
+def test_overrun_aborts_three_episodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(fleet_budget, "_READ_TIMEOUT_S", 0.03)
+    sent: list[object] = []
+
+    def send(request: object) -> Any:
+        sent.append(request)
+        blocker.execute("BEGIN EXCLUSIVE")
+        return _body(
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "done",
+                        "type": "function",
+                        "function": {"name": "finish", "arguments": '{"summary":"done"}'},
+                    }
+                ],
+            },
+            0.9,
+        )
+
+    config = fleet_config(
+        tmp_path, None, episodes=3, llm_factory=Mock(return_value=_client("stub", send))
+    )
+    runner = FleetRunner(config, pool=fake_pool())
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
+    with closing(sqlite3.connect(_record(config.ledger_root), check_same_thread=False)) as blocker:
+        assert fleet_runner.main(_fleet_args(tmp_path)) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["stop_reason"] == "cluster budget overrun"
+    assert len(sent) == summary["episodes_started"] == summary["episodes_finished"] == 1
+    assert summary["cost_usd"] == 0.9 and not summary["errors"]
+
+
+@pytest.mark.parametrize(
+    "text", ["", '{"run_id":', '{"run_id":[]}'], ids=["empty", "partial", "deep"]
+)
+def test_bad_status_guidance(tmp_path: Path, text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "broken.json"
+    path.write_text(text)
+    config = fleet_config(tmp_path, None, status_path=path)
+    if text.endswith("}"):
+        # Decoder depth limits differ across Python builds.
+        monkeypatch.setattr(fleet_budget, "json", Mock(loads=Mock(side_effect=RecursionError)))
+    with pytest.raises(FleetBudgetError, match=r"broken.json.*move.*--status-path"):
+        FleetRunner(config)
+    assert FleetRunner(replace(config, status_path=tmp_path / "other.json")).budget.spent_usd == 0
+
+
+def test_read_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = fleet_config(tmp_path, None)
+    meter = FleetRunner(config)._budget
+    assert fleet_budget._READ_TIMEOUT_S == 2 and fleet_budget.STARTUP_LOCK_TIMEOUT_S == 60
+    real = sqlite3.connect
+    timeouts: list[float] = []
+
+    def observe(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        timeouts.append(kwargs["timeout"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", observe)
+    meter.status()
+    meter.stop_reason(starting=False)
+    meter.stop_reason(starting=True)
+    assert meter.reserve(0.1)
+    meter.settle(0.1, 0.01)
+    assert len(timeouts) == 5
+    assert all(0 < t <= 2 for t in timeouts[:2])
+    assert all(59 < t <= 60 for t in timeouts[2:])
+
+    # Force all readers to contend for one mutex and one locked file. They
+    # share a time horizon, rather than multiplying the writer's wait by six.
+    monkeypatch.setattr(fleet_budget, "_READ_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 2.0)
+    start = threading.Barrier(7, timeout=5)
+    reading = threading.Event()
+    writer = threading.Event()
+
+    def read() -> None:
+        start.wait()
+        try:
+            meter.status()
+        except SnapshotLockTimeoutError:
+            return
+        assert writer.is_set()  # The lock was released only once the writer got through.
+
+    with ThreadPoolExecutor(7) as pool, closing(real(_record(config.ledger_root))) as db:
+        db.execute("BEGIN EXCLUSIVE")
+
+        def notify(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            if kwargs["timeout"] == 2:
+                writer.set()
+            else:
+                reading.set()
+            return observe(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", notify)
+        reads = [pool.submit(read) for _ in range(6)]
+        start.wait()
+        assert reading.wait(1)
+        admission = pool.submit(meter.reserve, 0.1)
+        assert writer.wait(0.8)
+        db.rollback()
+        assert admission.result(timeout=2)
+        for job in reads:
+            job.result(timeout=1)
+    meter.settle(0.1, 0.05)
+    assert meter.spent_usd == 0.06
