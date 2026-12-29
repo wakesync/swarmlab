@@ -165,6 +165,7 @@ from swarmlab.harness.live_agent import (
     ChatClient,
     FrontierHint,
     HostTelemetrySummary,
+    InlineWitnessLane,
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
@@ -2131,13 +2132,20 @@ class FleetRunner:
                     best = LedgerStore(self._config.ledger_root).load_attempt(seed.attempt_id)
             return self._set_frontier(problem, seed, delta, best)
 
-    def _refresh_after_publish(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> None:
+    def _refresh_after_publish(
+        self, problem: ProblemSpec, outcome: LiveRunOutcome, *, before_release: bool = False
+    ) -> None:
         """Refresh, or fall back to the committed decision when the ledger is busy."""
         with self._frontier_lock:
             before = self.frontier_hint(problem.problem_id)
             frontier: _Frontier | None = None
             try:
-                frontier = self._refresh_frontier(problem)
+                # Never wait for the ledger lock while blocking the next inline screen.
+                frontier = (
+                    self._refresh_frontier(problem, timeout=0)
+                    if before_release
+                    else self._refresh_frontier(problem)
+                )
             except LedgerUnavailableError as exc:
                 logging.getLogger(__name__).warning(
                     "Frontier refresh after publication skipped for %s: %s",
@@ -2970,6 +2978,20 @@ class FleetRunner:
                     )
                 return raw_client
 
+            if (
+                self._config.stale_patch_policy != "reject"
+                and self._replays is None
+                and self._pool.witness_host is not None
+                and self._witness_admission is None
+            ):
+                # Only a dedicated, inline lane can be returned and reacquired
+                # while this episode still owns its worker and gateway lease.
+                def release_lane() -> None:
+                    self._release_witness(own, failed=False)
+                    reservation.host = reservation.daemon_id = reservation.pubkey_hex = None
+
+                reservation.inline_lane = InlineWitnessLane(witness_client, release_lane)
+
             llm = self._episode_llm(index, own.lease)
             model_name = llm.model_info.model_name
             active = _ActiveRollout(
@@ -3217,6 +3239,18 @@ class FleetRunner:
                 infrastructure_error=lock_timeout(exc),
             )
             failed = outcome.infrastructure_error is None
+        else:
+            if reservation.inline_lane and outcome.receipt is not None:
+                # The next holder compares against this cache at grant, before
+                # board finalization and accounting can run on this slot.
+                try:
+                    self._refresh_after_publish(problem, outcome, before_release=True)
+                except Exception as exc:
+                    # This is only a hint for the next holder. Always finish and
+                    # let the normal accounting refresh surface persistent errors.
+                    logging.getLogger(__name__).warning(
+                        "Early frontier refresh failed: %s", type(exc).__name__
+                    )
         finally:
             self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id
