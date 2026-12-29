@@ -56,6 +56,7 @@ from pydantic import (
     AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     model_validator,
@@ -121,6 +122,18 @@ def _ascii(text: str) -> str:
     return text
 
 
+def _no_negative_zero(value: float) -> float:
+    # -0.0 equals 0.0 but is written differently, so equal input would not give equal bytes.
+    return value + 0.0
+
+
+def _not_bool(value: object) -> object:
+    # From JSON, pydantic reads true as 1 and false as 0 for an IntEnum, even in strict mode.
+    if isinstance(value, bool):
+        raise ValueError("an evidence level is not a boolean")
+    return value
+
+
 def _cost(value: float) -> float:
     if 0 < value < MIN_COST:
         raise ValueError("cost is too small")
@@ -151,8 +164,11 @@ Href = Annotated[
     ),
     AfterValidator(_href),
 ]
-Cost = Annotated[float, Field(ge=0, le=MAX_COST), AfterValidator(_cost)]
-Score = Annotated[float, Field(ge=-MAX_COST, le=MAX_COST)]
+Cost = Annotated[
+    float, Field(ge=0, le=MAX_COST), AfterValidator(_cost), AfterValidator(_no_negative_zero)
+]
+Score = Annotated[float, Field(ge=-MAX_COST, le=MAX_COST), AfterValidator(_no_negative_zero)]
+Evidence = Annotated[EvidenceLevel, BeforeValidator(_not_bool)]
 Time = Annotated[AwareDatetime, AfterValidator(_utc)]
 
 
@@ -220,7 +236,7 @@ class FrontierPoint(_Strict):
     point_id: Id
     verdict: Verdict
     score: Score | None = None
-    evidence_level: EvidenceLevel = EvidenceLevel.UNTESTED
+    evidence_level: Evidence = EvidenceLevel.UNTESTED
     security_acceptance: bool = False
     receipt_id: Id | None = None
     usd: Cost | None = None
@@ -409,6 +425,7 @@ class DecisionStatus(StrEnum):
     REJECTED = "rejected"
 
 
+_NO_DEADLINE = datetime.max.replace(tzinfo=UTC)
 _CATEGORY_RANK = {category: rank for rank, category in enumerate(DecisionCategory)}
 _STATUS_RANK = {
     DecisionStatus.PENDING: 0,
@@ -492,7 +509,7 @@ class DecisionItem(_Strict):
             _STATUS_RANK[self.status],
             self.urgency,
             self.deadline is None,
-            self.deadline or self.created_at,
+            self.deadline or _NO_DEADLINE,
             _CATEGORY_RANK[self.category],
             self.created_at,
             self.item_id,
@@ -502,7 +519,7 @@ class DecisionItem(_Strict):
 class DecisionReceipt(_Strict):
     """What the page copies: a decision bound to the exact item that was on screen."""
 
-    schema_id: Literal["swarmlab-decision-receipt/v1"] = RECEIPT_SCHEMA
+    schema_id: Literal["swarmlab-decision-receipt/v1"]  # Required: receipts are untrusted input.
     item_id: Id
     item_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     item_revision: Annotated[int, Field(ge=0, le=10**9)]
@@ -540,6 +557,8 @@ class DecisionInbox(_Strict):
     def decide(
         self, item_id: str, status: DecisionStatus, *, at: datetime, note: str = ""
     ) -> DecisionInbox:
+        if at.utcoffset() is None:
+            raise DashboardError("the decision time needs a timezone")
         item = next((item for item in self.items if item.item_id == item_id), None)
         if item is None:
             raise DashboardError("no such item")
@@ -565,6 +584,7 @@ def decision_receipt(item: DecisionItem, decision: DecisionStatus) -> str:
     """Canonical JSON of the receipt for ``decision`` on ``item`` as it is now."""
     _check_transition(item, decision)
     receipt = DecisionReceipt(
+        schema_id=RECEIPT_SCHEMA,
         item_id=item.item_id,
         item_sha256=item.sha256(),
         item_revision=item.revision,

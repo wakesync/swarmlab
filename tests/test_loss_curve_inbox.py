@@ -302,6 +302,59 @@ def test_a_pass_without_evidence_never_reaches_the_frontier() -> None:
     assert run.cost_per_verified_point(USD) == 3.0
 
 
+@pytest.mark.parametrize("flag", [True, False])
+def test_a_json_boolean_is_not_an_evidence_level(flag: bool, tmp_path: Path) -> None:
+    # Each point would be valid if the boolean were read as 1 or 0.
+    source = point("a", 1.0, 1.0) if flag else point("a", None, 1.0)
+    raw = source.model_dump(mode="json")
+    as_number = FrontierPoint.model_validate_json(json.dumps(raw | {"evidence_level": int(flag)}))
+    assert as_number.evidence_level == int(flag)
+    raw["evidence_level"] = flag
+    with pytest.raises(ValidationError, match="not a boolean"):
+        FrontierPoint.model_validate_json(json.dumps(raw))
+
+    dump = board(series=(series(source),)).model_dump(mode="json")
+    dump["series"][0]["points"][0] = raw
+    text = json.dumps(dump)
+    with pytest.raises(ValidationError, match="not a boolean"):
+        LossCurveDashboard.model_validate_json(text)
+    path = tmp_path / "input.json"
+    path.write_text(text)
+    assert m.main([str(path), str(tmp_path / "out")]) == 1
+    assert not (tmp_path / "out").exists()
+
+
+def test_negative_zero_is_stored_and_written_as_zero() -> None:
+    def zeros(zero: float) -> LossCurveDashboard:
+        down = MetricSpec(
+            name="loss", direction=MetricDirection.MINIMIZE, baseline=10.0, target=zero
+        )
+        up = MetricSpec(name="gain", direction=MetricDirection.MAXIMIZE, baseline=zero, target=1.0)
+        first = series(point("a", zero, zero, wall_s=zero), metric=down)
+        second = series(point("b", zero, 1.0), series_id="up", run_kind=RunKind.TRANSFER, metric=up)
+        return board(series=(first, second))
+
+    negative, positive = zeros(-0.0), zeros(0.0)
+    first = negative.series[0].points[0]
+    values = (first.score, first.usd, first.wall_s, negative.series[0].metric.target)
+    assert [math.copysign(1, value) for value in values if value is not None] == [1.0] * 4
+    text = m.render_dashboard_json(negative)
+    assert "-0.0" not in text and text == m.render_dashboard_json(positive)
+    assert m.render_dashboard_html(negative) == m.render_dashboard_html(positive)
+    raw = positive.model_dump_json()
+    signed = raw.replace('"usd":0.0', '"usd":-0.0')
+    assert signed != raw
+    loaded = LossCurveDashboard.model_validate_json(signed)
+    assert m.render_dashboard_json(loaded) == text
+    # Token counts are integers, so a negative zero is either refused or already plain.
+    whole = json.dumps(point("c", None, 1.0, tokens=0).model_dump(mode="json"))
+    assert '"tokens": 0' in whole
+    parsed = FrontierPoint.model_validate_json(whole.replace('"tokens": 0', '"tokens": -0'))
+    assert '"tokens":0' in parsed.model_dump_json()
+    with pytest.raises(ValidationError):
+        FrontierPoint.model_validate_json(whole.replace('"tokens": 0', '"tokens": -0.0'))
+
+
 def test_a_recorded_zero_cost_is_not_a_missing_cost() -> None:
     free = series(point("z", 5.0, 0.0, tokens=0), series_id="free", ablation_group="cached")
     assert free.total_cost(USD) == 0.0
@@ -387,6 +440,16 @@ def test_priority_order_does_not_depend_on_input_order() -> None:
     assert DecisionInbox(items=expected[3:] + expected[:3]).items == expected
 
 
+def test_category_comes_before_age_without_deadlines() -> None:
+    newer_spend = item(
+        "spend", category=DecisionCategory.SPEND_GO, created_at=NOW + timedelta(hours=1)
+    )
+    older_spec = item("spec", category=DecisionCategory.SPEC_TRADEOFF)
+    assert newer_spend.deadline is None and older_spec.deadline is None
+    for items in ((older_spec, newer_spend), (newer_spend, older_spec)):
+        assert DecisionInbox(items=items).items == (newer_spend, older_spec)
+
+
 def test_status_changes_follow_the_table() -> None:
     start = DecisionInbox(items=(item("one"),))
     for source in DecisionStatus:
@@ -434,6 +497,31 @@ def test_a_receipt_only_applies_to_the_item_that_was_shown() -> None:
         m.apply_receipt(inbox, doubled, at=NOW)
     with pytest.raises(m.DashboardError):
         m.decision_receipt(done.items[0], DecisionStatus.REJECTED)
+
+
+@pytest.mark.parametrize("revision", [0, 1, 2])
+def test_a_decision_time_without_a_timezone_is_refused(revision: int) -> None:
+    inbox = DecisionInbox(items=(item("one"),))
+    for status in (DecisionStatus.DEFERRED, DecisionStatus.PENDING)[:revision]:
+        inbox = inbox.decide("one", status, at=NOW)
+    assert inbox.items[0].revision == revision
+    naive = (NOW + timedelta(hours=1)).replace(tzinfo=None)
+    with pytest.raises(m.DashboardError, match="timezone"):
+        inbox.decide("one", DecisionStatus.APPROVED, at=naive)
+    approve = m.decision_receipt(inbox.items[0], DecisionStatus.APPROVED)
+    with pytest.raises(m.DashboardError, match="timezone"):
+        m.apply_receipt(inbox, approve, at=naive)
+
+
+def test_a_receipt_must_name_its_schema() -> None:
+    inbox = DecisionInbox(items=(item("one"),))
+    fields = json.loads(m.decision_receipt(inbox.items[0], DecisionStatus.APPROVED))
+    assert fields["schema_id"] == m.RECEIPT_SCHEMA
+    with pytest.raises(ValidationError, match="schema_id"):
+        m.apply_receipt(inbox, json.dumps(fields | {"schema_id": "other/v1"}), at=NOW)
+    del fields["schema_id"]
+    with pytest.raises(ValidationError, match="schema_id"):
+        m.apply_receipt(inbox, json.dumps(fields), at=NOW)
 
 
 @pytest.mark.parametrize("step", [timedelta(0), timedelta(hours=1)])
