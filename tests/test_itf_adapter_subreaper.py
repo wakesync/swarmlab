@@ -104,7 +104,11 @@ def test_exhaustive_bidirectional_quint_parity(tmp_path: Path) -> None:
             assert len(actual) == len(row["edges"]["#set"])
             assert expected.pop(source) == actual, source
     assert not expected
-    assert len(seen) == 841
+    assert len(seen) == 1139
+    assert any(s.record == "Sboot" and s.outcome == "cancelled" for s in seen)
+    assert any(
+        s.record == "Xnonzero" and s.outcome == "timeout" and not s.supervisor_stop for s in seen
+    )
     assert any(s.phase == "settled" and s.outcome == "ok" and s.drained for s in seen)
     assert any(
         s.phase == "settled" and s.outcome == "spawn_error" and not s.c_write_created for s in seen
@@ -176,6 +180,8 @@ def test_seeded_itf_replay(tmp_path: Path) -> None:
         ("buggyPipeLeakStep", "inv_pipes_closed_on_settle"),
         ("buggyMaskExitStep", "inv_exit_status_preserved"),
         ("buggyStopMaskStep", "inv_exit_status_preserved"),
+        ("buggyLateStopRecordStep", "inv_exit_status_preserved"),
+        ("buggyBootCancelSpawnStep", "inv_boot_cancel_prevents_spawn"),
         ("buggyEarlyDrainStep", "inv_drained_requires_empty_tree"),
         ("buggyStalePgidStep", "inv_no_stale_pgid_signal"),
         ("buggyCleanupIgnoreStep", "inv_cleanup_timeout_fails_closed"),
@@ -201,18 +207,18 @@ def test_quint_mutants_rejected(tmp_path: Path, fault_step: str, target_inv: str
 
 
 @pytest.mark.parametrize(
-    "fault",
+    ("fault", "target_inv"),
     [
-        "double_close",
-        "pipe_leak",
-        "mask_exit",
-        "early_drain",
-        "stale_pgid",
-        "cleanup_ignore",
-        "subreaper_spawn",
+        ("double_close", "inv_no_double_close"),
+        ("pipe_leak", "inv_pipes_closed_on_settle"),
+        ("mask_exit", "inv_exit_status_preserved"),
+        ("early_drain", "inv_drained_requires_empty_tree"),
+        ("stale_pgid", "inv_no_stale_pgid_signal"),
+        ("cleanup_ignore", "inv_cleanup_timeout_fails_closed"),
+        ("subreaper_spawn", "inv_subreaper_gates_spawn"),
     ],
 )
-def test_python_reducer_mutants_killed(fault: str) -> None:
+def test_python_reducer_mutants_killed(fault: str, target_inv: str) -> None:
     """Broken reducer variants must violate the formal invariant suite."""
 
     class Broken(Lifecycle):
@@ -254,31 +260,17 @@ def test_python_reducer_mutants_killed(fault: str) -> None:
                 and state.descendants > 0
                 and state.c_write_open
             ):
-                return replace(
-                    state,
-                    phase="reported",
-                    drained=True,
-                    record="X0",
-                    c_write_open=False,
-                    c_write_closed=state.c_write_closed + 1,
-                )
-            if (
-                fault == "stale_pgid"
-                and op == "reap_descendant"
-                and state.phase == "draining"
-                and state.leader == "reaped"
-                and state.descendants > 0
-            ):
-                return replace(
-                    state,
-                    descendants=state.descendants - 1,
-                    stale_pgid_signal=True,
-                )
+                # Drop only the empty-tree guard. Settlement still follows the real report.
+                report = super().step(replace(state, descendants=0), action)
+                return replace(report, descendants=state.descendants)
+            if fault == "stale_pgid" and op == "signal_group" and state.phase == "draining":
+                # Attempt killpg without checking ownership of the leader first.
+                return replace(state, stale_pgid_signal=state.leader == "reaped")
             if (
                 fault == "cleanup_ignore"
                 and op == "settle"
                 and state.phase == "reported"
-                and state.stop == "none"
+                and state.parent_stop == "none"
                 and state.record == "C"
                 and not state.p_write_open
                 and not state.c_write_open
@@ -309,7 +301,9 @@ def test_python_reducer_mutants_killed(fault: str) -> None:
         if cur in seen:
             continue
         seen.add(cur)
-        if not all(check_invariants(cur).values()):
+        failures = {name for name, ok in check_invariants(cur).items() if not ok}
+        if failures:
+            assert failures == {target_inv}, cur
             violated = True
             break
         for ev in machine.actions(cur):

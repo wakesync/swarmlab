@@ -1,10 +1,12 @@
 """Subreaper supervisor for external model commands.
 
 On POSIX, ``ExternalCommandAdapter`` never runs a command directly. It runs this
-file as a script with ``sys.executable -I -B <this file> <status_fd> <command...>``,
-so the supervisor imports only the standard library and the pure-stdlib
-``swarmlab.core.adapter_subreaper`` reducer, ignores ``PYTHON*`` variables and
-user site-packages, and never writes bytecode. The supervisor:
+file as a script with
+``sys.executable -I -B <this file> [--cancel-fd <fd>] <status_fd> <command...>``,
+so the supervisor imports only the standard library and loads the pure-stdlib
+``core/adapter_subreaper.py`` reducer directly by file path, ignoring ``PYTHON*``
+variables, user site-packages, and any stale installed package on ``sys.path``,
+and never writing bytecode. The supervisor:
 
 1. Marks itself a child subreaper on Linux (``PR_SET_CHILD_SUBREAPER``), so any
    descendant orphaned under the command is reparented to it instead of init. If
@@ -13,30 +15,38 @@ user site-packages, and never writes bytecode. The supervisor:
 2. Resets ``SIGCHLD`` to ``SIG_DFL``. An inherited ``SIG_IGN`` would make the kernel
    auto-reap children, so an exited command would no longer reserve its PID and
    process group ID, and ``ECHILD`` would stop meaning "every descendant is reaped".
+   Blocks stop signals and checks both pending stop signals and the parent-to-
+   supervisor cancellation pipe before launching the command. If cancellation
+   already arrived during bootstrap (even when the parent ignored ``SIGTERM`` and
+   an early signal was dropped), the command is NOT spawned: ``S<N>`` is written
+   to the status pipe and the supervisor exits with ``128 + N``.
 3. Spawns the command in a new process group with inherited stdin, stdout, and
    stderr (byte streams pass through untouched) and default signal dispositions.
-4. Waits for the command to exit, or for SIGTERM, SIGINT, or SIGHUP from the
-   parent (kept blocked and collected with ``sigtimedwait``), without reaping the
-   command first, so its process group ID cannot be recycled while it is still
-   signalled. The group is only ever signalled while the leader is a confirmed,
-   unreaped child of this process; once ownership of the leader is lost (it was
-   reaped, or ``ECHILD`` was observed) its numeric group ID is never signalled again.
+4. Waits for the command to exit, for SIGTERM/SIGINT/SIGHUP from the parent (kept
+   blocked and collected with ``sigtimedwait``), or for EOF on the cancellation
+   pipe, without reaping the command first, so its process group ID cannot be
+   recycled while it is still signalled. The group is only ever signalled while
+   the leader is a confirmed, unreaped child of this process; once ownership of
+   the leader is lost (it was reaped, or ``ECHILD`` was observed) its numeric
+   group ID is never signalled again.
 5. Signals the command's process group (SIGTERM, short grace, SIGKILL), SIGKILLs
    any other adopted children, and loops ``waitpid(-1)`` until ``ECHILD`` so every
    descendant is reaped before the supervisor exits.
 6. Mirrors the command's exit status (exit code, or the same terminating signal)
    only when cleanup completed, and first writes it explicitly to the status pipe as
    ``X<returncode>`` (``subprocess`` convention: exit code, or ``-N`` for signal N;
-   prefixed by ``S<N>:`` when stopped by a parent signal). The parent treats that record as
-   authoritative and fails closed without it, because a caller that ignores
-   ``SIGCHLD`` makes the kernel auto-reap this supervisor and CPython then reports
-   its own exit status as 0. If the reap deadline expires while children are still
-   alive (``waitpid`` keeps returning 0), ``C`` is written to the status pipe and the
-   supervisor exits with code 124; success is never reported in that case.
+   prefixed by ``S<N>:`` when stopped by a parent signal or cancel pipe). The parent
+   treats that record as authoritative and fails closed without it, because a caller
+   that ignores ``SIGCHLD`` makes the kernel auto-reap this supervisor and CPython
+   then reports its own exit status as 0. If the reap deadline expires while
+   children are still alive (``waitpid`` keeps returning 0), ``C`` is written to the
+   status pipe and the supervisor exits with code 124; success is never reported in
+   that case.
 
 If the command cannot be spawned, ``E<ExceptionName> <errno>`` is written to the
-status pipe and the supervisor exits with code 127. The status pipe is close-on-exec,
-so the command never inherits it, and the parent reads it after the supervisor exits.
+status pipe and the supervisor exits with code 127. Both control pipes are marked
+close-on-exec, so the command never inherits them, and the parent reads the status
+pipe after the supervisor exits.
 
 Non-Linux contract (weaker): there is no portable subreaper, so on macOS and other
 POSIX systems only the command's own process group is signalled and reaped. A
@@ -49,12 +59,43 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import importlib.util
 import os
 import signal
 import sys
 import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Protocol, cast
 
-from swarmlab.core.adapter_subreaper import report_record, should_signal_group
+
+class _ReportRecord(Protocol):
+    def __call__(
+        self,
+        child: int | None,
+        stop_signal: int | None,
+        *,
+        complete: bool,
+        spawned: bool = True,
+    ) -> str: ...
+
+
+def _load_core_reducer() -> tuple[_ReportRecord, Callable[[str], bool]]:
+    """Load core/adapter_subreaper.py directly so python -I never depends on sys.path."""
+    core_path = Path(__file__).resolve().parents[1] / "core" / "adapter_subreaper.py"
+    spec = importlib.util.spec_from_file_location("_swarmlab_adapter_subreaper_core", core_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {core_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return (
+        cast(_ReportRecord, module.report_record),
+        cast(Callable[[str], bool], module.should_signal_group),
+    )
+
+
+report_record, should_signal_group = _load_core_reducer()
 
 _PR_SET_CHILD_SUBREAPER = 36
 _TERM_GRACE_SECONDS = 2.0
@@ -227,11 +268,35 @@ def _exit_like(status: int | None, stop_signal: int | None) -> None:
     os._exit(os.waitstatus_to_exitcode(status))
 
 
-def _wait_for_exit_or_stop(target: int) -> int | None:
-    """Block until ``target`` exits (left unreaped) or a stop signal arrives."""
+def _cancel_signalled(cancel_fd: int | None) -> bool:
+    """True once the parent closes or writes to the cancellation pipe."""
+    if cancel_fd is None:
+        return False
+    try:
+        os.read(cancel_fd, 1)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _poll_pending_stop_signal() -> int | None:
+    sigtimedwait = getattr(signal, "sigtimedwait", None)
+    if sigtimedwait is None:
+        return None
+    info = sigtimedwait(_STOP_SIGNALS, 0.0)
+    return int(info.si_signo) if info is not None else None
+
+
+def _wait_for_exit_or_stop(target: int, cancel_fd: int | None = None) -> int | None:
+    """Block until ``target`` exits (left unreaped), a stop signal arrives, or cancel_fd closes."""
     sigtimedwait = getattr(signal, "sigtimedwait", None)
     if sigtimedwait is not None:
         while not _target_exited(target):
+            pending = _poll_pending_stop_signal()
+            if pending is not None:
+                return pending
+            if _cancel_signalled(cancel_fd):
+                return int(signal.SIGTERM)
             info = sigtimedwait(_STOP_SIGNALS, _POLL_SECONDS)
             if info is not None:
                 return int(info.si_signo)
@@ -242,6 +307,9 @@ def _wait_for_exit_or_stop(target: int) -> int | None:
         signal.signal(signum, lambda num, _frame: received.append(num))
     signal.pthread_sigmask(signal.SIG_UNBLOCK, set(_STOP_SIGNALS))
     while not received and not _target_exited(target):
+        if _cancel_signalled(cancel_fd):
+            received.append(int(signal.SIGTERM))
+            break
         time.sleep(_POLL_SECONDS)
     signal.pthread_sigmask(signal.SIG_BLOCK, set(_STOP_SIGNALS))
     return received[0] if received else None
@@ -252,23 +320,34 @@ def _report(status_fd: int, message: str) -> None:
         os.write(status_fd, message.encode("ascii", "replace"))
 
 
-def _finish_status_fd(status_fd: int, message: str) -> None:
-    """Emit the final status record and close the child pipe write end once."""
+def _finish_status_fd(status_fd: int, message: str, cancel_fd: int | None = None) -> None:
+    """Emit the final status record and close supervisor pipe ends once."""
     _report(status_fd, message)
     with contextlib.suppress(OSError):
         os.close(status_fd)
+    if cancel_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(cancel_fd)
+
+
+def _parse_args(argv: list[str]) -> tuple[int, int | None, list[str]]:
+    if len(argv) >= 5 and argv[1] == "--cancel-fd":
+        return int(argv[3]), int(argv[2]), argv[4:]
+    return int(argv[1]), None, argv[2:]
 
 
 def main(argv: list[str]) -> None:
-    status_fd = int(argv[1])
-    command = argv[2:]
+    status_fd, cancel_fd, command = _parse_args(argv)
     os.set_inheritable(status_fd, False)
+    if cancel_fd is not None:
+        os.set_inheritable(cancel_fd, False)
+        os.set_blocking(cancel_fd, False)
 
     try:
         _enable_child_subreaper()
     except OSError as exc:
         # Refuse to run the command without descendant-reaping guarantees.
-        _finish_status_fd(status_fd, f"R{exc.errno or 0}")
+        _finish_status_fd(status_fd, f"R{exc.errno or 0}", cancel_fd)
         os._exit(EXIT_SUBREAPER_FAILED)
 
     # An inherited SIG_IGN would let the kernel auto-reap the command, releasing its
@@ -281,6 +360,17 @@ def main(argv: list[str]) -> None:
     for signum in _STOP_SIGNALS:
         signal.signal(signum, signal.SIG_DFL)
 
+    # Check both pending stop signals and the level-triggered cancellation pipe
+    # before spawning the target, so a parent with SIGTERM=SIG_IGN cannot lose a
+    # bootstrap cancel and leave an orphan behind.
+    boot_stop = _poll_pending_stop_signal()
+    if boot_stop is None and _cancel_signalled(cancel_fd):
+        boot_stop = int(signal.SIGTERM)
+    if boot_stop is not None:
+        record = report_record(None, boot_stop, complete=True, spawned=False)
+        _finish_status_fd(status_fd, record, cancel_fd)
+        os._exit(128 + boot_stop)
+
     try:
         target = os.posix_spawnp(
             command[0],
@@ -291,14 +381,18 @@ def main(argv: list[str]) -> None:
             setsigdef=(*_STOP_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ, signal.SIGCHLD),
         )
     except (OSError, ValueError) as exc:
-        _finish_status_fd(status_fd, f"E{type(exc).__name__} {getattr(exc, 'errno', None)}")
+        _finish_status_fd(
+            status_fd,
+            f"E{type(exc).__name__} {getattr(exc, 'errno', None)}",
+            cancel_fd,
+        )
         os._exit(EXIT_SPAWN_FAILED)
 
-    stop_signal = _wait_for_exit_or_stop(target)
+    stop_signal = _wait_for_exit_or_stop(target, cancel_fd)
     status, complete = _terminate_and_reap(target)
     child = os.waitstatus_to_exitcode(status) if status is not None else None
     record = report_record(child, stop_signal, complete=complete)
-    _finish_status_fd(status_fd, record)
+    _finish_status_fd(status_fd, record, cancel_fd)
     if record.startswith("C"):
         os._exit(EXIT_CLEANUP_INCOMPLETE)
     _exit_like(status, stop_signal)

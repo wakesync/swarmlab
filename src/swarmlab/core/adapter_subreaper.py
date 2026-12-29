@@ -2,6 +2,8 @@
 
 Zero I/O and zero OS/subprocess/signal dependencies. Models:
 - Pipe fd lifecycle across spawn failure, normal exit, timeout, cancel, and crash.
+- Boot-phase cancellation before target launch (cancel pipe / signal).
+- Separation of parent settlement intent from supervisor-observed stop.
 - Exit status preservation across normal exit, signal death, timeout, cancel,
   and SIGCHLD=SIG_IGN auto-reaping.
 - Descendant draining and leader process-group ownership under competing signals.
@@ -12,13 +14,17 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
+from typing import TYPE_CHECKING
 
-from swarmlab.core.itf import Snapshot
+if TYPE_CHECKING:
+    from swarmlab.core.itf import Snapshot
 
 MAX_DESCENDANTS = 2
 
 # Rejects malformed records such as "", "X", "X-0", "Xabc", and trailing junk.
 EXIT_RECORD_RE = re.compile(r"X(0|[1-9][0-9]{0,3}|-[1-9][0-9]{0,3})")
+DRAINED_RECORDS = frozenset({"X0", "Xnonzero", "Xsignaled", "Szero", "Snonzero", "Ssignaled"})
+STOPPED_RECORDS = frozenset({"Sboot", "Szero", "Snonzero", "Ssignaled"})
 
 type Event = tuple[str, str]
 
@@ -67,7 +73,8 @@ class AdapterSubreaperState:
     leader: str = "none"
     descendants: int = 0
     target_exit: str = "none"
-    stop: str = "none"
+    parent_stop: str = "none"
+    supervisor_stop: bool = False
     competing_signal: bool = False
     record: str = "none"
     drained: bool = False
@@ -80,15 +87,23 @@ def should_signal_group(leader_state: str) -> bool:
     return leader_state in ("running", "exited", "alive", "zombie")
 
 
-def report_record(child: int | None, stop_signal: int | None, *, complete: bool) -> str:
+def report_record(
+    child: int | None,
+    stop_signal: int | None,
+    *,
+    complete: bool,
+    spawned: bool = True,
+) -> str:
     """ECHILD proves emptiness, not the leader status. Neither alone permits X."""
+    if not spawned:
+        return f"S{stop_signal}" if stop_signal is not None else ""
     if not complete:
         return "C" if child is None else f"C:X{child}"
     if child is None:
         return ""
     kind = _drain_record(
         "zero" if child == 0 else "signaled" if child < 0 else "nonzero",
-        "none" if stop_signal is None else "signal",
+        stop_signal is not None,
     )
     return f"S{stop_signal}:X{child}" if kind.startswith("S") else f"X{child}"
 
@@ -108,6 +123,18 @@ def resolve_supervisor_status(raw: str, supervisor: int) -> int:
         raise ValueError(
             "External command cleanup timed out: descendant processes were still alive" + suffix
         )
+    boot_stopped = re.fullmatch(r"S([1-9][0-9]?)", raw)
+    if boot_stopped:
+        stop = int(boot_stopped[1])
+        mirror = 128 + stop
+        if supervisor not in {0, mirror}:
+            raise ValueError(
+                f"External command supervisor status mismatch: reported {mirror}, supervisor returncode {supervisor}"
+            )
+        outcome = _settled_outcome("none", "Sboot")
+        if outcome == "stopped":
+            raise ValueError(f"External command stopped by signal {stop} before target launch")
+        raise ValueError("Invalid supervisor outcome")
     stopped = re.fullmatch(r"S([1-9][0-9]?):(X.+)", raw)
     stop = int(stopped[1]) if stopped else None
     match = EXIT_RECORD_RE.fullmatch(stopped[2] if stopped else raw)
@@ -135,8 +162,8 @@ def resolve_supervisor_status(raw: str, supervisor: int) -> int:
     return child
 
 
-def _drain_record(target_exit: str, stop: str) -> str:
-    if stop != "none":
+def _drain_record(target_exit: str, supervisor_stop: bool) -> str:
+    if supervisor_stop:
         return "S" + target_exit
     if target_exit == "zero":
         return "X0"
@@ -145,10 +172,10 @@ def _drain_record(target_exit: str, stop: str) -> str:
     return "Xsignaled"
 
 
-def _settled_outcome(stop: str, record: str) -> str:
-    if stop == "timeout":
+def _settled_outcome(parent_stop: str, record: str) -> str:
+    if parent_stop == "timeout":
         return "timeout"
-    if stop == "cancel":
+    if parent_stop == "cancel":
         return "cancelled"
     if record == "R":
         return "subreaper_error"
@@ -158,7 +185,7 @@ def _settled_outcome(stop: str, record: str) -> str:
         return "cleanup_timeout"
     if record == "X0":
         return "ok"
-    if record.startswith("S"):
+    if record in STOPPED_RECORDS:
         return "stopped"
     if record == "Xnonzero":
         return "nonzero"
@@ -240,11 +267,39 @@ def transition(s: AdapterSubreaperState, event: Event) -> AdapterSubreaperState:
 
     if op == "stop" and arg in ("timeout", "cancel", "signal"):
         allowed = arg == "signal" or not s.p_write_open
+        next_parent_stop = (
+            arg if (s.parent_stop == "none" and arg in ("timeout", "cancel")) else s.parent_stop
+        )
+        if s.phase == "boot" and s.c_write_open and allowed:
+            return replace(
+                s,
+                phase="reported",
+                parent_stop=next_parent_stop,
+                supervisor_stop=True,
+                record="Sboot",
+                c_write_open=False,
+                c_write_closed=s.c_write_closed + 1,
+            )
         if s.phase == "running" and allowed:
-            return replace(s, phase="draining", stop=arg)
+            return replace(
+                s,
+                phase="draining",
+                parent_stop=next_parent_stop,
+                supervisor_stop=True,
+            )
         if s.phase == "draining" and not s.competing_signal and allowed:
-            next_stop = arg if (s.stop == "none" and arg in ("timeout", "cancel")) else s.stop
-            return replace(s, stop=next_stop, competing_signal=True)
+            return replace(
+                s,
+                parent_stop=next_parent_stop,
+                competing_signal=True,
+            )
+        if (
+            s.phase == "reported"
+            and arg in ("timeout", "cancel")
+            and s.parent_stop == "none"
+            and not s.p_write_open
+        ):
+            return replace(s, parent_stop=arg)
 
     if op == "supervisor_crash" and s.phase in ("boot", "running") and s.c_write_open:
         return replace(
@@ -267,7 +322,7 @@ def transition(s: AdapterSubreaperState, event: Event) -> AdapterSubreaperState:
         op in ("leader_graceful_exit", "leader_error")
         and s.phase == "draining"
         and s.leader == "alive"
-        and s.stop != "none"
+        and s.supervisor_stop
     ):
         return replace(
             s, leader="zombie", target_exit="zero" if op == "leader_graceful_exit" else "nonzero"
@@ -289,7 +344,7 @@ def transition(s: AdapterSubreaperState, event: Event) -> AdapterSubreaperState:
         return replace(
             s,
             phase="reported",
-            record=_drain_record(s.target_exit, s.stop),
+            record=_drain_record(s.target_exit, s.supervisor_stop),
             c_write_open=False,
             c_write_closed=s.c_write_closed + 1,
         )
@@ -322,16 +377,16 @@ def transition(s: AdapterSubreaperState, event: Event) -> AdapterSubreaperState:
             phase="settled",
             p_read_open=False,
             p_read_closed=s.p_read_closed + 1,
-            drained=s.record.startswith(("X", "S")),
+            drained=s.record in DRAINED_RECORDS,
             auto_reaped=arg == "auto_reaped",
-            outcome=_settled_outcome(s.stop, s.record),
+            outcome=_settled_outcome(s.parent_stop, s.record),
         )
 
     return s
 
 
 def check_invariants(s: AdapterSubreaperState) -> dict[str, bool]:
-    """Evaluate all seven formal safety invariants on a state."""
+    """Evaluate all eight formal safety invariants on a state."""
     return {
         "inv_no_double_close": (
             s.p_read_closed <= 1 and s.p_write_closed <= 1 and s.c_write_closed <= 1
@@ -348,16 +403,22 @@ def check_invariants(s: AdapterSubreaperState) -> dict[str, bool]:
             )
         ),
         "inv_exit_status_preserved": (
-            (not s.drained or s.record == _drain_record(s.target_exit, s.stop))
+            (not s.drained or s.record == _drain_record(s.target_exit, s.supervisor_stop))
             and (
                 s.outcome != "ok"
-                or (s.target_exit == "zero" and s.stop == "none" and s.record == "X0")
+                or (
+                    s.target_exit == "zero"
+                    and s.parent_stop == "none"
+                    and not s.supervisor_stop
+                    and s.record == "X0"
+                )
             )
             and (
                 not (
                     s.phase == "settled"
                     and s.drained
-                    and s.stop == "none"
+                    and s.parent_stop == "none"
+                    and not s.supervisor_stop
                     and s.target_exit == "nonzero"
                 )
                 or s.outcome == "nonzero"
@@ -366,10 +427,20 @@ def check_invariants(s: AdapterSubreaperState) -> dict[str, bool]:
                 not (
                     s.phase == "settled"
                     and s.drained
-                    and s.stop == "none"
+                    and s.parent_stop == "none"
+                    and not s.supervisor_stop
                     and s.target_exit == "signaled"
                 )
                 or s.outcome == "signaled"
+            )
+            and (
+                not (
+                    s.phase == "settled"
+                    and s.drained
+                    and s.parent_stop == "none"
+                    and s.supervisor_stop
+                )
+                or s.outcome == "stopped"
             )
         ),
         "inv_drained_requires_empty_tree": (
@@ -394,6 +465,17 @@ def check_invariants(s: AdapterSubreaperState) -> dict[str, bool]:
         "inv_subreaper_gates_spawn": (
             s.record != "R"
             or (s.leader == "none" and s.descendants == 0 and s.target_exit == "none")
+        ),
+        "inv_boot_cancel_prevents_spawn": (
+            s.record != "Sboot"
+            or (
+                s.supervisor_stop
+                and s.leader == "none"
+                and s.descendants == 0
+                and s.target_exit == "none"
+                and not s.drained
+                and (s.phase != "settled" or s.outcome in ("stopped", "timeout", "cancelled"))
+            )
         ),
     }
 

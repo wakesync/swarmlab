@@ -110,9 +110,9 @@ def test_pipe_fds_closed_exactly_once_on_spawn_failure(
     with pytest.raises(expected_exc):
         adapter.propose(_make_problem(), "none")
 
-    assert len(created) == 2
+    assert len(created) == 4
     assert sorted(closed) == sorted(created)
-    assert len(closed) == 2
+    assert len(closed) == 4
     assert _open_fd_count() == before_fds
 
 
@@ -120,23 +120,23 @@ def test_pipe_fds_closed_exactly_once_on_spawn_failure(
 def test_pipe_fds_closed_exactly_once_on_timeout_and_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No status-pipe leak or double-close across timeout and KeyboardInterrupt cancel."""
+    """No control-pipe leak or double-close across timeout and KeyboardInterrupt cancel."""
     real_pipe = os.pipe
     real_close = os.close
-    status_fds: list[int] = []
+    control_fds: list[int] = []
     closed: list[int] = []
 
     def _tracked_pipe() -> tuple[int, int]:
         r, w = real_pipe()
-        # Only capture the adapter's status pipe (first os.pipe() call per run);
+        # Capture both control pipes, the first two allocations per run;
         # subprocess.Popen also invokes os.pipe() for stdio/errpipe and closes
         # those via C FileIO rather than Python os.close().
-        if not status_fds:
-            status_fds.extend((r, w))
+        if len(control_fds) < 4:
+            control_fds.extend((r, w))
         return r, w
 
     def _tracked_close(fd: int) -> None:
-        if fd in status_fds:
+        if fd in control_fds:
             closed.append(fd)
         real_close(fd)
 
@@ -150,9 +150,9 @@ def test_pipe_fds_closed_exactly_once_on_timeout_and_cancel(
     )
     with pytest.raises(ModelAdapterError, match="timed out"):
         slow.propose(_make_problem(), "none")
-    assert sorted(closed) == sorted(status_fds) and len(closed) == 2
+    assert sorted(closed) == sorted(control_fds) and len(closed) == 4
 
-    status_fds.clear()
+    control_fds.clear()
     closed.clear()
 
     original = subprocess.Popen[str].communicate
@@ -169,7 +169,7 @@ def test_pipe_fds_closed_exactly_once_on_timeout_and_cancel(
     with pytest.raises(KeyboardInterrupt, match="simulated cancel") as caught:
         slow.propose(_make_problem(), "none")
     assert "child returncode -15" in caught.value.__notes__[0]
-    assert sorted(closed) == sorted(status_fds) and len(closed) == 2
+    assert sorted(closed) == sorted(control_fds) and len(closed) == 4
     assert _open_fd_count() == before_fds
 
 
@@ -407,3 +407,75 @@ def test_partial_record_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(os, "read", failed_read)
     assert ma._read_spawn_status(42) == ""
+
+
+@posix_only
+def test_boot_cancel_with_ignored_sigterm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "spawned"
+    script = f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(30)"
+    adapter = ExternalCommandAdapter([sys.executable, "-c", script], timeout_seconds=5)
+
+    def cancel(proc: subprocess.Popen[str], input: str, timeout: float) -> tuple[str, str]:
+        raise KeyboardInterrupt("cancel immediately after Popen")
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", cancel)
+    before = _open_fd_count()
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            adapter.propose(_make_problem(), "none")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert "before target launch" in caught.value.__notes__[0]
+    assert not marker.exists()
+    assert _open_fd_count() == before
+
+
+@posix_only
+@pytest.mark.parametrize("flush", [True, False])
+def test_timeout_handler_output_retains_exit_code(flush: bool) -> None:
+    script = f"""
+import signal, sys, time
+def stop(*args):
+    for stream in (sys.stdout, sys.stderr):
+        print('x' * {262144 if flush else 10}, file=stream, flush={flush})
+    sys.exit(37)
+signal.signal(signal.SIGTERM, stop)
+time.sleep(30)
+"""
+    with pytest.raises(ModelAdapterError, match=r"timed out.*child returncode 37\)"):
+        ma._run_in_process_group(
+            [sys.executable, "-c", script], "", timeout_seconds=1, cwd=None, env={}
+        )
+
+
+@posix_only
+def test_isolated_supervisor_without_site_packages(tmp_path: Path) -> None:
+    reader, writer = os.pipe()
+    try:
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    str(_SUBREAPER_PATH),
+                    str(writer),
+                    sys.executable,
+                    "-c",
+                    "raise SystemExit(37)",
+                ],
+                pass_fds=(writer,),
+                cwd=tmp_path,
+                env={},
+                timeout=15,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            os.close(writer)
+        assert result.returncode == 37, result.stderr
+        assert ma._read_spawn_status(reader) == "X37"
+    finally:
+        os.close(reader)

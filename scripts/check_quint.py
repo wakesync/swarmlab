@@ -192,6 +192,7 @@ FIXED = {
             "inv_no_stale_pgid_signal",
             "inv_cleanup_timeout_fails_closed",
             "inv_subreaper_gates_spawn",
+            "inv_boot_cancel_prevents_spawn",
         ),
         (
             "normalOk",
@@ -205,6 +206,8 @@ FIXED = {
             "subreaperDenied",
             "timeoutStopped",
             "cancelStopped",
+            "timeoutDuringNormalDrain",
+            "bootCancelled",
         ),
     ),
 }
@@ -271,10 +274,12 @@ CONTROLS = (
     (ADAPTER_SUBREAPER, "buggyPipeLeakStep", 35, "inv_pipes_closed_on_settle"),
     (ADAPTER_SUBREAPER, "buggyMaskExitStep", 35, "inv_exit_status_preserved"),
     (ADAPTER_SUBREAPER, "buggyStopMaskStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyLateStopRecordStep", 35, "inv_exit_status_preserved"),
     (ADAPTER_SUBREAPER, "buggyEarlyDrainStep", 35, "inv_drained_requires_empty_tree"),
     (ADAPTER_SUBREAPER, "buggyStalePgidStep", 35, "inv_no_stale_pgid_signal"),
     (ADAPTER_SUBREAPER, "buggyCleanupIgnoreStep", 35, "inv_cleanup_timeout_fails_closed"),
     (ADAPTER_SUBREAPER, "buggySubreaperSpawnStep", 35, "inv_subreaper_gates_spawn"),
+    (ADAPTER_SUBREAPER, "buggyBootCancelSpawnStep", 35, "inv_boot_cancel_prevents_spawn"),
 )
 
 

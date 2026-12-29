@@ -12,7 +12,7 @@ import contextlib
 import json
 import os
 import re
-import signal
+import selectors
 import subprocess
 import sys
 import time
@@ -506,33 +506,42 @@ def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
 
 
 def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
-    """Ask the supervisor to kill and reap every descendant, then reap it.
+    """The cancel writer is already closed, even if SIGTERM was inherited ignored.
 
-    SIGTERM makes the supervisor signal the command's process group, SIGKILL any
-    adopted orphans, and ``waitpid`` until nothing is left. SIGKILL on the
-    supervisor itself is only a last resort. A second interrupt must not
-    orphan the command by killing the supervisor mid-drain.
+    Don't send SIGTERM during interpreter bootstrap: its default disposition
+    could kill the supervisor before it can report the pre-launch stop. Drain
+    raw bytes so handler writes and interpreter flushes retain the child status.
     """
+    deadline = time.monotonic() + _SUPERVISOR_STOP_SECONDS
     try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        with selectors.PollSelector() as outputs:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    outputs.register(stream, selectors.EVENT_READ)
+            while proc.returncode is None:
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not outputs.get_map():
+                        proc.wait(timeout=remaining)
+                        break
+                    for key, _ in outputs.select(min(0.05, remaining)):
+                        if not os.read(key.fd, 65536):
+                            outputs.unregister(key.fd)
+                    proc.poll()
+                except KeyboardInterrupt:
+                    continue
+                except subprocess.TimeoutExpired:
+                    break
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
-                proc.send_signal(signal.SIGTERM)
-        # The command may have emitted invalid text or communicate may itself
-        # have been interrupted. No more output is needed on this path.
-        _close_proc_pipes(proc)
-        deadline = time.monotonic() + _SUPERVISOR_STOP_SECONDS
-        while proc.returncode is None:
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-                break
-            except KeyboardInterrupt:
-                if time.monotonic() < deadline:
-                    continue
-            except subprocess.TimeoutExpired:
-                pass
-            proc.kill()
-            proc.wait(timeout=5.0)
-            break
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
     finally:
         _close_proc_pipes(proc)
 
@@ -554,6 +563,59 @@ def _command_returncode(spawn_status: str, supervisor_returncode: int) -> int:
         return resolve_supervisor_status(spawn_status, supervisor_returncode)
     except ValueError as exc:
         raise ModelAdapterError(str(exc)) from None
+
+
+def _communicate_supervised(
+    command: Sequence[str],
+    stdin_text: str,
+    *,
+    status_write: int,
+    proc_box: list[subprocess.Popen[str]],
+    timeout_seconds: float,
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+) -> tuple[str, str]:
+    """Spawn the supervisor with a dedicated cancel pipe and communicate until exit."""
+    cancel_read, cancel_write = os.pipe()
+    try:
+        try:
+            proc_box.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(_SUBREAPER_SCRIPT),
+                        "--cancel-fd",
+                        str(cancel_read),
+                        str(status_write),
+                        *command,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=cwd,
+                    env=dict(env) if env is not None else None,
+                    start_new_session=True,
+                    pass_fds=(status_write, cancel_read),
+                )
+            )
+        except OSError as exc:
+            raise ModelAdapterError(
+                f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
+            ) from None
+        except ValueError:
+            # For example an embedded NUL byte in an argument or environment entry.
+            raise ModelAdapterError(
+                "Failed to execute external command: ValueError (invalid argument)"
+            ) from None
+        finally:
+            os.close(cancel_read)
+
+        return proc_box[0].communicate(input=stdin_text, timeout=timeout_seconds)
+    finally:
+        os.close(cancel_write)
 
 
 def _run_in_process_group(
@@ -588,50 +650,36 @@ def _run_in_process_group(
     if os.name != "posix":
         return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
 
-    proc: subprocess.Popen[str] | None = None
+    proc_box: list[subprocess.Popen[str]] = []
     status_read, status_write = os.pipe()
     try:
         try:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    str(_SUBREAPER_SCRIPT),
-                    str(status_write),
-                    *command,
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+            stdout_text, stderr_text = _communicate_supervised(
+                command,
+                stdin_text,
+                status_write=status_write,
+                proc_box=proc_box,
+                timeout_seconds=timeout_seconds,
                 cwd=cwd,
-                env=dict(env) if env is not None else None,
-                start_new_session=True,
-                pass_fds=(status_write,),
+                env=env,
             )
-        except OSError as exc:
-            raise ModelAdapterError(
-                f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
-            ) from None
-        except ValueError:
-            # For example an embedded NUL byte in an argument or environment entry.
-            raise ModelAdapterError(
-                "Failed to execute external command: ValueError (invalid argument)"
-            ) from None
         finally:
             os.close(status_write)
-
-        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
         spawn_status = _read_spawn_status(status_read)
     except BaseException as exc:
-        if proc is not None:
+        if proc_box:
+            proc = proc_box[0]
             _stop_supervisor(proc)
-            try:
-                child = resolve_supervisor_status(_read_spawn_status(status_read), proc.returncode)
-                detail = f"child returncode {child}"
-            except ValueError as failure:
-                detail = str(failure)
+            if proc.returncode is None:
+                detail = "supervisor did not exit after SIGKILL"
+            else:
+                try:
+                    child = resolve_supervisor_status(
+                        _read_spawn_status(status_read), proc.returncode
+                    )
+                    detail = f"child returncode {child}"
+                except ValueError as failure:
+                    detail = str(failure)
             if isinstance(exc, subprocess.TimeoutExpired):
                 raise ModelAdapterError(
                     f"External command timed out after {timeout_seconds}s: {detail}"
@@ -641,7 +689,7 @@ def _run_in_process_group(
     finally:
         os.close(status_read)
 
-    returncode = _command_returncode(spawn_status, proc.returncode)
+    returncode = _command_returncode(spawn_status, proc_box[0].returncode)
     return returncode, stdout_text, stderr_text
 
 

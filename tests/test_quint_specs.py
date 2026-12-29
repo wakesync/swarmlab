@@ -129,10 +129,12 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_pipes_closed_on_settle step=buggyPipeLeakStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyMaskExitStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyStopMaskStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyLateStopRecordStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_drained_requires_empty_tree step=buggyEarlyDrainStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_stale_pgid_signal step=buggyStalePgidStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_cleanup_timeout_fails_closed step=buggyCleanupIgnoreStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_subreaper_gates_spawn step=buggySubreaperSpawnStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_boot_cancel_prevents_spawn step=buggyBootCancelSpawnStep seed=35 exit=1",
     }
 
 
