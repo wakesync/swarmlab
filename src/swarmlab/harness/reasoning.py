@@ -77,17 +77,13 @@ def _parts(value: object, depth: int = 0) -> list[str]:
     return []
 
 
-def parse_message(
-    message: Mapping[str, object], secrets: Sequence[str]
-) -> tuple[str | None, str | None]:
-    # Count repeated references too: a small shared subtree can expand exponentially.
-    pending = [
-        message.get(k) for k in ("content", "reasoning_content", "reasoning", "reasoning_details")
-    ]
+def _check_parts(values: Sequence[object]) -> None:
+    # Count repeated references too, including shared subtrees.
+    pending = [(value, 0) for value in values]
     nodes = 8192
     chars = 4194304
     while pending:
-        item = pending.pop()
+        item, depth = pending.pop()
         nodes -= 1
         if isinstance(item, str):
             chars -= len(item)
@@ -99,13 +95,20 @@ def parse_message(
             )
             if len(children) > nodes - len(pending):
                 raise ValueError("too many message parts")
-            pending.extend(children)
-        if nodes < 0 or chars < 0:
+            pending.extend((child, depth + 1) for child in children)
+        if nodes < 0 or chars < 0 or depth > 12:
             raise ValueError("oversized message")
+
+
+def parse_message(
+    message: Mapping[str, object], secrets: Sequence[str]
+) -> tuple[str | None, str | None]:
     raw = message.get("content")
     content = raw if isinstance(raw, str) else None
-    thoughts: list[str] = []
+    thoughts: list[object] = []
     if isinstance(raw, list):
+        if len(cast(list[object], raw)) > 8192:
+            raise ValueError("too many message parts")
         visible: list[str] = []
         for item in cast(list[object], raw):
             if not isinstance(item, dict):
@@ -113,17 +116,30 @@ def parse_message(
             block = cast(dict[str, object], item)
             text = block.get("text")
             if block.get("type") == "thinking":
-                thoughts.extend(_parts(block))
+                thoughts.append(block)
             elif block.get("thought") is True and isinstance(text, str):
                 thoughts.append(text)
             elif block.get("type") in ("text", "output_text", None) and isinstance(text, str):
                 visible.append(text)
+        _check_parts(visible)
         content = "".join(visible) if visible else None
+    _check_parts([content])
+    try:
+        _check_parts(
+            [
+                message.get("reasoning_content"),
+                message.get("reasoning"),
+                message.get("reasoning_details"),
+                *thoughts,
+            ]
+        )
+    except ValueError:
+        return content, None
     parts = (
         _parts(message.get("reasoning_content"))
         or _parts(message.get("reasoning"))
         or _parts(message.get("reasoning_details"))
-        or thoughts
+        or [text for thought in thoughts for text in _parts(thought)]
     )
     return content, safe_reasoning("\n".join(parts), secrets)
 

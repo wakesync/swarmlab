@@ -556,31 +556,36 @@ def copy_tree(source, dest):
         finally:
             os.close(fd)
 
+def sweep_abandoned():
+    with os.scandir(base.parent) as siblings:
+        for entry in siblings:
+            if not entry.name.startswith(RUN): continue
+            left = pathlib.Path(entry.path)
+            try:
+                make_writable(left)
+                left.unlink() if left.is_symlink() or not left.is_dir() else shutil.rmtree(left)
+            except (OSError, ValueError):
+                continue
+
 def run_bench():
-    # Every live run holds the lock, so any run directory visible here was abandoned.
-    for left in entries(base.parent):
-        if not left.name.startswith(RUN): continue
-        make_writable(left)
-        try:
-            left.unlink() if left.is_symlink() or not left.is_dir() else shutil.rmtree(left)
-        except OSError:
-            pass
+    # Live runs hold the lock; only abandoned directories remain.
+    sweep_abandoned()
 
     def pinned(path):
         if path.is_symlink() or not (path / '.git').is_dir():
             return False
-        head = bounded_run(['git', '-C', path, 'rev-parse', 'HEAD'])
+        head = bounded_run(['git', '-C', path, 'rev-parse', 'HEAD'], timeout=remaining())
         if head.returncode or head.stdout.strip() != sha:
             return False
         status = bounded_run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
-                                )
+                             timeout=remaining())
         return status.returncode == 0 and not status.stdout
 
     if not pinned(base):
         with tempfile.TemporaryDirectory(dir=base.parent, prefix=RUN) as staging:
             fresh = pathlib.Path(staging) / 'checkout'
-            bounded_run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True)
-            bounded_run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True)
+            bounded_run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True, timeout=remaining())
+            bounded_run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True, timeout=remaining())
             if not pinned(fresh):
                 sys.exit('wrong reference HEAD')
             move_aside(base, pathlib.Path(staging))

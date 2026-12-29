@@ -51,6 +51,7 @@ def publish(directory: int, name: str, data: bytes, *, mode: int = 0o644) -> Non
         finally:
             os.close(fd)
         os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
     except BaseException:
         with suppress(FileNotFoundError):
             os.unlink(tmp, dir_fd=directory)
@@ -62,8 +63,8 @@ def publish(directory: int, name: str, data: bytes, *, mode: int = 0o644) -> Non
 GUEST_IO = r"""
 import os, selectors, signal, stat, subprocess, time, contextlib, json, math
 
-def bounded_run(args, *, env=None, input=None, check=False):
-    end = time.monotonic() + 60
+def bounded_run(args, *, env=None, input=None, check=False, timeout: float = 60.0):
+    end = time.monotonic() + timeout
     out, err = bytearray(), bytearray()
     with selectors.DefaultSelector() as sel, contextlib.ExitStack() as stack:
         p = subprocess.Popen(args, env=env, start_new_session=True,
@@ -81,10 +82,13 @@ def bounded_run(args, *, env=None, input=None, check=False):
             while sel.get_map():
                 left = end - time.monotonic()
                 if left <= 0 or not (ready := sel.select(left)):
-                    raise subprocess.TimeoutExpired(args, 60)
+                    raise subprocess.TimeoutExpired(args, timeout)
                 for key, events in ready:
                     if events & selectors.EVENT_WRITE:
-                        pending = pending[os.write(key.fd, pending[:4096]):]
+                        try:
+                            pending = pending[os.write(key.fd, pending[:4096]):]
+                        except BrokenPipeError:
+                            pending = pending[:0]
                         if not pending:
                             sel.unregister(key.fd)
                             p.stdin.close()
@@ -99,7 +103,7 @@ def bounded_run(args, *, env=None, input=None, check=False):
             # EOF need not mean exit. WNOWAIT keeps the PID reserved for killpg.
             while not os.waitid(os.P_PID, p.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT):
                 if time.monotonic() >= end:
-                    raise subprocess.TimeoutExpired(args, 60)
+                    raise subprocess.TimeoutExpired(args, timeout)
                 time.sleep(0.005)
         finally:
             try:
@@ -128,13 +132,18 @@ def read_file(path, limit=4194304):
 
 def write_file(path, text):
     import tempfile
+    mode = 0o644
+    with contextlib.suppress(FileNotFoundError):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode): raise ValueError("invalid worker file")
+        mode = info.st_mode & 0o777
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         try:
             with os.fdopen(fd, 'wb', closefd=False) as stream:
                 stream.write(text.encode())
                 stream.flush()
-                os.fchmod(fd, 0o644)
+                os.fchmod(fd, mode)
                 os.fsync(fd)
         finally:
             os.close(fd)

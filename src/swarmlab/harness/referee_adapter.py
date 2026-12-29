@@ -157,7 +157,7 @@ def _parse_bench_output(
     if _BENCH_LINE_HINT.search(text):
         return None
     json_parsed = _parse_json_bench_output(text, fallback_baseline=fallback_baseline)
-    if json_parsed is not None or "{" in text:
+    if json_parsed is not None or re.search(r'\{\s*"', text):
         return json_parsed
     match = _DELTA_PCT_RE.search(text)
     if match is not None:

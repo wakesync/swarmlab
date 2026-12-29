@@ -170,7 +170,7 @@ class ProgressNotebook:
     def _replace(self, fd: int, data: bytes) -> None:
         with suppress(FileNotFoundError):
             self._regular(os.stat(self._name, dir_fd=fd, follow_symlinks=False))
-        publish(fd, self._name, data)
+        publish(fd, self._name, data, mode=0o600)
 
     def read(self) -> str:
         """Create a missing note; rewrite an existing note if normalization or scrubbing changes it."""

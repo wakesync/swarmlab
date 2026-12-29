@@ -29,7 +29,7 @@ def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
         or len(base) > 256
         or (parent and len(parent) > 1024)
     ):
-        raise ValueError("oversized submission")
+        raise OSError("oversized submission")
     directory = root.absolute() / "submitted-patches"
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(directory.anchor, flags)
@@ -78,6 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
         return bounded_run(
             ["git", *args], env=env, input=data, check=check
         )
+
+    base = git("rev-parse", "--verify", "--end-of-options", base + "^{tree}").stdout.strip()
 
     def tree(p):
         git("read-tree", base)
@@ -143,6 +145,16 @@ with tempfile.TemporaryDirectory() as tmp:
 def command(
     base: str, seed: str | None, submitted: str, best: str, edits: list[object] | None
 ) -> str:
+    if (
+        len(base) > 256
+        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./+-]*", base)
+        or ".." in base
+        or base.endswith(".")
+        or any(
+            not part or part.startswith(".") or part.endswith(".lock") for part in base.split("/")
+        )
+    ):
+        raise ValueError("invalid base revision")
     if sum(len(s) for s in (base, seed or "", submitted, best)) > MAX_EXEC_CMD_CHARS or (
         edits and len(edits) > 128
     ):

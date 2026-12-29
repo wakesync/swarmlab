@@ -1,13 +1,15 @@
 """Harness input and resource boundaries."""
 
+import ast
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from swarmlab.harness import reasoning, reference_bench, stale_patch, turn0_brief
+from swarmlab.harness import reasoning, referee_adapter, reference_bench, stale_patch, turn0_brief
 from swarmlab.harness._bounded import GUEST_IO, loads
 from swarmlab.harness.freehand import ProgressNotebook
 
@@ -48,10 +50,19 @@ def test_invalid_files_close(tmp_path: Path) -> None:
 
 
 def test_publish_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    synced: list[bool] = []
+    sync = os.fsync
+
+    def record(fd: int) -> None:
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record)
     book = ProgressNotebook(tmp_path)
     book.write("committed")
+    assert synced[-2:] == [False, True]
     path = tmp_path / "progress.txt"
-    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.stat().st_mode & 0o777 == 0o600
 
     def fail(fd: int) -> None:
         raise OSError("disk error")
@@ -82,6 +93,15 @@ def test_guest_capture() -> None:
     script = (
         GUEST_IO
         + """\nimport sys
+import tempfile, pathlib
+with tempfile.TemporaryDirectory() as d:
+    path=pathlib.Path(d)/"script"
+    path.touch(0o755)
+    path.chmod(0o755)
+    write_file(path,"updated")
+    assert path.stat().st_mode & 0o777 == 0o755
+p=bounded_run([sys.executable,"-c","import os,sys;os.close(0);print(42);sys.exit(7)"],input="x"*4000000,check=False,timeout=5)
+assert p.returncode==7 and p.stdout.strip()=="42"
 before=len(os.listdir('/proc/self/fd'))
 assert bounded_run(['cat'],input='x'*100000).stdout=='x'*100000
 try:
@@ -100,3 +120,55 @@ else:
 """
     )
     subprocess.run([sys.executable, "-IB", "-c", script], check=True, timeout=10)
+
+
+def test_optional_metadata(tmp_path: Path) -> None:
+    deep: object = "thought"
+    for _ in range(14):
+        deep = [deep]
+    for value in (deep, ["x"] * 9000, "x" * 4194305):
+        assert reasoning.parse_message({"content": "answer", "reasoning_details": value}, ()) == (
+            "answer",
+            None,
+        )
+    with pytest.raises(OSError):
+        stale_patch.archive(tmp_path, "HEAD", None, "x" * 4194305)
+    for base in ("-flag", "bad ref", "bad\0ref", "a..b", "HEAD:foo", "a\nb"):
+        with pytest.raises(ValueError):
+            stale_patch.command(base, None, "", "", None)
+    parse = referee_adapter._parse_bench_output
+    assert parse("compiler: fn main() {\ndelta_pct 10", fallback_baseline=10) == (11, 10)
+    assert parse('{"a":NaN}\ndelta_pct 10', fallback_baseline=10) is None
+
+
+def test_abandoned_sweep(tmp_path: Path) -> None:
+    for i in range(16385):
+        (tmp_path / str(i)).touch()
+    prefix = "reference-bench-run-"
+    deep, denied, stale = (tmp_path / (prefix + s) for s in ("deep", "denied", "stale"))
+    deep.joinpath(*(["d"] * 34)).mkdir(parents=True)
+    denied.mkdir()
+    stale.mkdir()
+    guest = ast.parse(reference_bench._GUEST)
+    functions = "\n".join(
+        ast.unparse(node)
+        for node in guest.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"entries", "make_writable", "sweep_abandoned"}
+    )
+    script = (
+        functions
+        + """
+import os, pathlib, shutil, sys
+base=pathlib.Path(sys.argv[1])/'cache'
+RUN='reference-bench-run-'
+scan=os.scandir
+def guarded(path):
+    if path == base.parent/(RUN+'denied'): raise PermissionError
+    return scan(path)
+os.scandir=guarded
+sweep_abandoned()
+"""
+    )
+    subprocess.run([sys.executable, "-IB", "-c", script, tmp_path], check=True, timeout=10)
+    assert deep.exists() and denied.exists() and not stale.exists()
