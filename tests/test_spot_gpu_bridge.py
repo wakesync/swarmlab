@@ -156,3 +156,61 @@ def test_sampling_snapshot(env: Mock, gpu: tuple[VLLMPolicyClient, list[dict[str
     info = to_verifiers_record(row)["info"]
     assert isinstance(info, dict)
     assert info["turn_sampling_params"] == [first.payload(), second.payload()]
+
+
+GOOD_SCORE: dict[str, object] = {
+    "env_id": "e",
+    "trainable": True,
+    "reward": 2.0,
+    "learning_reward": 2.0,
+    "verdict": "pass",
+    "status": "scored",
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"verdict": "error"},
+        {"env_id": "other"},
+        {"env_id": None},
+        {"trainable": 1},
+        {"trainable": "true"},
+        {"reward": None},
+        {"learning_reward": None},
+        {"learning_reward": True},
+        {"learning_reward": "2"},
+        {"learning_reward": float("nan")},
+        {"learning_reward": float("inf")},
+        {"learning_reward": 10**400},
+    ],
+)
+def test_untrusted_score_is_never_a_reward(env: Mock, change: dict[str, object]) -> None:
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), (1,))
+    bridge = SpotGPUGRPOBridge(env, lambda _: turn)
+    env.score.return_value = GOOD_SCORE
+    good = bridge.rollout("x")
+    env.score.return_value = GOOD_SCORE | change
+    row = bridge.rollout("x")
+    assert good.reward == 2.0 and good.trainable
+    assert row.stop_reason == "env_untrainable" and row.reward is None and not row.trainable
+    assert build_grpo_group([row, good]).advantages == (None, 0)
+
+
+@pytest.mark.parametrize("reward", [0.0, -1.0])
+def test_fixed_reward_without_a_verdict_is_kept(env: Mock, reward: float) -> None:
+    env.score.return_value = GOOD_SCORE | {
+        "verdict": None,
+        "reward": reward,
+        "learning_reward": reward,
+    }
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), (1,))
+    row = SpotGPUGRPOBridge(env, lambda _: turn).rollout("x")
+    assert row.stop_reason == "scored" and row.reward == reward
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_aborted_turn_is_untrainable(env: Mock, allow: bool) -> None:
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), (1,), finish_reason="abort")
+    row = SpotGPUGRPOBridge(env, lambda _: turn, train_on_truncated=allow).rollout("x")
+    assert row.stop_reason == "aborted" and row.reward is None and not row.trainable

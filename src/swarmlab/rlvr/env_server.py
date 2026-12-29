@@ -30,10 +30,16 @@ Capacity and exposure invariants:
   when a pair is unavailable. ``allow_same_node_witness`` is a
   single-node debugging override capped at ``LIMITED`` without acceptance.
 - /env/reset returns 422 for permanent task or mirror misconfiguration and 503 for
-  transient preflight or capacity failures. verifiers_rollout_adapter re-raises
-  422 and masks 503 as untrainable.
+  transient preflight or capacity failures. It returns 429 when max_envs is reached.
+- verifiers_rollout_adapter masks the failure of one environment as an untrainable
+  sample: every 5xx, 429, and after a successful reset also 404, 409 and 410
+  (environment gone, busy or closing). An unknown task (404 at reset), 400, 401,
+  413 and 422 are caller errors and are re-raised.
 - The first /env/score freezes the episode (done = True). Later /env/step calls
   return episode_done even across a 502 or 503 score retry.
+- An environment is idle from the end of its last operation, not from its start.
+- A step is not idempotent. If its reply is lost, the command has still run, and
+  a client that sends the step again runs it again.
 - A finished verification is kept on its environment until the ledger commits it.
   When the ledger stays unavailable, /env/score returns 503 and a retry publishes
   the same evidence under the same publication ID, without another Witness replay.
@@ -130,6 +136,8 @@ _ENV_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _STEP_CHARS = 16_000
 # A verified score may still commit this long after a stop or close was requested.
 _STOP_PUBLISH_GRACE_S = 5.0
+# After a successful reset these mean that this one environment is gone, busy or closing.
+_LOST_ENV_STATUSES = frozenset({404, 409, 410})
 
 
 class RLVREnvError(RuntimeError):
@@ -613,6 +621,8 @@ class RLVREnvServer:
         return env, payload
 
     def _finish_operation(self, env: EnvSession) -> None:
+        # Set before the release: the reaper rechecks it under the same lock.
+        env.touched = time.monotonic()
         env.lock.release()
         # If shutdown timed out on this operation, finish its cleanup now.
         if self._stop.is_set():
@@ -1181,9 +1191,12 @@ def verifiers_rollout_adapter(
     ``policy(messages)`` returns either assistant text (JSON action protocol)
     or an assistant message dict (``{"role": "assistant", "content": ...,
     "tool_calls": [...]}``). The return value has ``prompt``, ``completion``
-    (OpenAI chat messages), ``reward`` (null on infrastructure failures),
+    (OpenAI chat messages), ``env_id`` (null when no environment was allocated),
+    ``reward`` (null on infrastructure failures),
     ``trainable`` (drop the sample when false), and ``info``
     (the full ``/env/score`` payload including the anti-vacuity audit).
+    A full server and a lost, busy or closing environment give an untrainable
+    record, so one rollout cannot abort a batch. Caller errors are raised.
 
     Exact integration hook (no ML dependency inside SwarmLab)::
 
@@ -1249,7 +1262,8 @@ def verifiers_rollout_adapter(
                 break
         scored = client.score(env_id)
     except RLVREnvError as exc:
-        if exc.status < 500:
+        lost = env_id is not None and exc.status in _LOST_ENV_STATUSES
+        if exc.status < 500 and exc.status != 429 and not lost:
             raise
         scored = {
             "error": _scrub(str(exc)),
@@ -1264,6 +1278,7 @@ def verifiers_rollout_adapter(
     reward = scored.get("reward")
     return {
         "task_id": task_id,
+        "env_id": env_id,
         "prompt": prompt,
         "completion": completion,
         "reward": reward,
