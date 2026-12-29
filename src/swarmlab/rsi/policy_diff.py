@@ -49,6 +49,8 @@ from math import prod
 from pathlib import Path
 from typing import Literal, cast, get_args
 
+from swarmlab.rsi import _bounded
+
 type Role = Literal[
     "limit", "factor", "floor", "check", "text", "increase", "enable", "behavior", "version"
 ]
@@ -138,7 +140,7 @@ def _read(path: Path) -> bytes:
         fd = os.open(parts[-1], flags, dir_fd=parent)
     finally:
         os.close(parent)
-    with os.fdopen(fd, "rb") as stream:
+    with _bounded.regular(fd, "rb") as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
             raise ValueError("not a bounded regular file")
@@ -157,7 +159,7 @@ def _unique(pairs: list[tuple[str, object]]) -> Row:
 
 def load_inventory(path: Path) -> dict[str, list[str]]:
     """Read a bounded object of optional task_ids, packs and digests string arrays."""
-    data: object = json.loads(_read(path).decode("utf-8"), object_pairs_hook=_unique)
+    data: object = _bounded.loads(_read(path))
     if not isinstance(data, dict):
         raise ValueError("invalid inventory")
     result: dict[str, list[str]] = {}

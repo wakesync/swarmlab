@@ -202,9 +202,9 @@ def test_quorum_size(registry: Callable[..., wq.Registry]) -> None:
             assert report.verdict == ("QUORUM_VERIFIED" if verified else "QUORUM_INCOMPLETE")
             assert bool(report.caveats) is verified
     assert wq.audit([], fleet).groups == []
-    for bad in (1, 0, -1):
-        with pytest.raises(wq.AuditInputError):
-            wq.audit(rows, fleet, min_quorum=bad)
+    for bad in (1, 0, -1, 2.0, 2.5, True, "3"):
+        with pytest.raises(wq.AuditInputError, match="must be an integer of at least 2"):
+            wq.audit(rows, fleet, min_quorum=cast(Any, bad))
 
 
 def test_repeated_receipts_and_daemons_are_not_extra_votes(

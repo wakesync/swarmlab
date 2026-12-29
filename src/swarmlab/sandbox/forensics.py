@@ -38,6 +38,7 @@ import os
 import re
 import socket
 import stat
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -117,19 +118,52 @@ class _UnixAPI(http.client.HTTPConnection):
 def _api_call(
     api_sock: Path, method: str, path: str, payload: Mapping[str, object], timeout: float
 ) -> None:
+    """One request. ``timeout`` covers all of it, from before the connect to the last read."""
+    deadline = time.monotonic() + timeout
     body = json.dumps(dict(payload), sort_keys=True, allow_nan=False)
+    expired = threading.Event()
+
+    def late() -> bool:
+        # The timer thread may run late, so the clock decides as well.
+        return expired.is_set() or time.monotonic() >= deadline
+
     with contextlib.closing(_UnixAPI(api_sock, timeout)) as conn:
-        conn.request(
-            method,
-            path,
-            body,
-            {"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        response = conn.getresponse()
+        conn.connect()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("firecracker API deadline")
+        sock = conn.sock
+
+        def cutoff() -> None:
+            expired.set()
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        # The socket timeout restarts with every byte. This one does not.
+        timer = threading.Timer(left, cutoff)
+        timer.daemon = True
+        timer.start()
         try:
-            response.read(_MAX_API_RESPONSE_BYTES)
+            conn.request(
+                method,
+                path,
+                body,
+                {"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            response = conn.getresponse()
+            try:
+                response.read(_MAX_API_RESPONSE_BYTES)
+            finally:
+                response.close()
+        except (OSError, http.client.HTTPException) as exc:
+            if late():
+                raise TimeoutError("firecracker API deadline") from exc
+            raise
         finally:
-            response.close()
+            timer.cancel()
+            timer.join()
+        if late():
+            raise TimeoutError("firecracker API deadline")
         if response.status not in (200, 204):
             raise ForensicCaptureError(f"firecracker {method} {path}: HTTP {response.status}")
 

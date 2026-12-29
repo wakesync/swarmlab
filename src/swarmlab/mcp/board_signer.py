@@ -618,6 +618,9 @@ def _build_entries(
 ) -> tuple[ArenaEntry, ...]:
     """Admit every row or raise. The result does not depend on the order of ``rows``."""
     resolved = _resolve_pins(pins.pack_id, rows, problem_pins)
+    unique = _deduplicate(rows)
+    if len(unique) > MAX_ENTRIES:  # Before the signature checks, which take milliseconds each.
+        raise BoardSignerError(f"a board holds at most {MAX_ENTRIES} receipts")
     captured_at = datetime.fromtimestamp(snapshot_time, UTC)
     entries = [
         ArenaEntry(
@@ -631,7 +634,7 @@ def _build_entries(
                 row, resolved[row.receipt.problem_id], witness_keys, captured_at
             ),
         )
-        for row in _deduplicate(rows)
+        for row in unique
     ]
     return tuple(sorted(entries, key=lambda entry: entry.receipt.receipt_id))
 

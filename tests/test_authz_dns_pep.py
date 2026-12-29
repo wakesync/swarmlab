@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import shutil
@@ -17,12 +18,20 @@ from contextlib import ExitStack, suppress
 from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
 from swarmlab.cluster import ed25519
-from swarmlab.sandbox.authz_pep import STEWARD, SandboxIdentityRegistry, SwarmlabAuthzEngine
+from swarmlab.sandbox import synthetic_dns
+from swarmlab.sandbox.authz_pep import (
+    MAX_ADDRESSES,
+    STEWARD,
+    SandboxIdentityRegistry,
+    SwarmlabAuthzEngine,
+)
 from swarmlab.sandbox.envoy_config import generate
 from swarmlab.sandbox.network_pep import DEFAULT_BUNDLE, NetworkPepManager
 from swarmlab.sandbox.synthetic_dns import SyntheticDnsStub, question, synthetic
@@ -688,3 +697,191 @@ def test_jwt_headers() -> None:
         else:
             with pytest.raises(ValueError):
                 registry().bind(IP, "sb", 1, signed)
+
+
+def test_address_count_is_bounded(engine: SwarmlabAuthzEngine) -> None:
+    drawn = 0
+
+    def addresses(count: int) -> Iterator[str]:
+        nonlocal drawn
+        for _ in range(count):
+            drawn += 1
+            yield PUBLIC
+
+    for count, status in ((MAX_ADDRESSES, 200), (MAX_ADDRESSES + 1, 403), (10**9, 403)):
+        drawn = 0
+        engine.resolver = lambda name, count=count: addresses(count)
+        assert engine.authorize(IP, 19100, HOST)[0] == status
+        assert drawn == min(count, MAX_ADDRESSES + 1)
+
+
+def test_dns_udp_limit(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = SyntheticDnsStub(engine)
+    real, entered, gate = stub.reply, threading.Semaphore(0), threading.Event()
+
+    def held(data: bytes, ip: str) -> bytes:
+        entered.release()
+        assert gate.wait(5)
+        return real(data, ip)
+
+    monkeypatch.setattr(stub, "reply", held)
+    udp, tcp = stub.servers(IP, 0, udp_limit=2)
+    with udp, tcp, socket.socket(type=socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect(udp.server_address)
+        for ident in range(3):  # One datagram each, handled in order by this thread.
+            sock.send(ident.to_bytes(2, "big") + query()[2:])
+            udp.handle_request()
+        assert entered.acquire(timeout=3) and entered.acquire(timeout=3)
+        assert not entered.acquire(timeout=0.1)
+        gate.set()
+        assert {sock.recv(512)[:2] for _ in range(2)} == {b"\0\0", b"\0\1"}
+        for _ in range(50):  # A slot is released just after its reply.
+            sock.send(query())
+            udp.handle_request()
+            if entered.acquire(timeout=0.1):
+                break
+        assert sock.recv(512)[:2] == query()[:2]
+
+
+def test_dns_tcp_lifetime(engine: SwarmlabAuthzEngine) -> None:
+    udp, tcp = SyntheticDnsStub(engine).servers(IP, 0, tcp_lifetime_s=1)
+    with udp, tcp, socket.create_connection((IP, tcp.server_address[1]), 5) as sock:
+        tcp.handle_request()
+        start = time.monotonic()
+        frame = len(query()).to_bytes(2, "big") + query()
+        for part in (frame[:1], frame[1:9], frame[9:]):  # In parts, within the lifetime
+            sock.sendall(part)
+            time.sleep(0.02)
+        size = int.from_bytes(sock.recv(2, socket.MSG_WAITALL), "big")
+        assert sock.recv(size, socket.MSG_WAITALL).endswith(synthetic("sb", HOST).packed)
+        sock.sendall(b"\xff\xff")
+        closed = False
+        while not closed and time.monotonic() < start + 4:  # Each byte beats the read timeout.
+            try:
+                sock.sendall(b"x")
+                sock.settimeout(0.05)
+                closed = sock.recv(1) == b""
+            except TimeoutError:
+                continue
+            except OSError:
+                closed = True
+        assert closed and time.monotonic() - start >= 0.9
+
+
+@pytest.mark.parametrize(
+    ("read_at", "reply_at", "timeouts"),
+    [
+        (9.5, 9.75, [3, 0.25]),
+        (9.5, 10, [3]),
+        (10, 10, [3]),
+        (6, 6.5, [3, 3]),
+    ],
+    ids=["just in time", "reply too late", "frame too late", "write limit"],
+)
+def test_dns_tcp_deadline_covers_the_reply(
+    engine: SwarmlabAuthzEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    read_at: float,
+    reply_at: float,
+    timeouts: list[float],
+) -> None:
+    """Two frames on one connection, with a clock that only the reads and replies move."""
+    now, asked = 0.0, 0
+    sent: list[tuple[bytes, float]] = []
+    chunks = [(b"\0\1", 1.0), (b"a", 2.0), (b"\0\1", 5.0), (b"b", read_at)]
+    intervals: list[float] = []
+
+    class Wire:
+        limit = 0.0
+
+        def settimeout(self, value: float) -> None:
+            self.limit = value
+
+        def recv(self, size: int) -> bytes:
+            nonlocal now
+            if not chunks:
+                return b""
+            assert self.limit == min(3, 10 - now)
+            data, now = chunks.pop(0)
+            return data
+
+        def sendall(self, data: bytes) -> None:
+            sent.append((data, self.limit))
+
+        def makefile(self, *args: object) -> io.BytesIO:
+            return io.BytesIO()
+
+    class IdleTimer(threading.Timer):
+        def start(self) -> None:
+            intervals.append(self.interval)
+
+        def join(self, timeout: float | None = None) -> None:
+            assert self.finished.is_set()
+
+    def reply(data: bytes, ip: str) -> bytes:
+        nonlocal now, asked
+        asked += 1
+        now = 4.0 if data == b"a" else reply_at
+        return data
+
+    stub = SyntheticDnsStub(engine)
+    monkeypatch.setattr(stub, "reply", reply)
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=10)
+    with udp, tcp, monkeypatch.context() as patch:
+        patch.setattr(synthetic_dns, "time", SimpleNamespace(monotonic=lambda: now))
+        patch.setattr(threading, "Timer", IdleTimer)
+        tcp.finish_request(cast(Any, Wire()), (IP, 1))
+    assert sent == list(zip((b"\0\1a", b"\0\1b"), timeouts, strict=False))
+    assert asked == (1 if read_at == 10 else 2)
+    assert intervals == [10]
+
+
+def test_dns_tcp_is_cut_off_during_a_policy_check(
+    engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, gate = SyntheticDnsStub(engine), threading.Event()
+
+    def held(data: bytes, ip: str) -> bytes:
+        assert gate.wait(10)
+        return b"late"
+
+    monkeypatch.setattr(stub, "reply", held)
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=0.5)
+    with udp, tcp, socket.create_connection((IP, tcp.server_address[1]), 5) as sock:
+        try:
+            start = time.monotonic()
+            tcp.handle_request()
+            sock.sendall(b"\0\1x")
+            assert sock.recv(8) == b"" and 0.4 <= time.monotonic() - start < 4
+        finally:
+            gate.set()
+
+
+def test_dns_tcp_slow_reader(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reader takes a little at a time, so that the reply is sent in many parts."""
+    stub, done = SyntheticDnsStub(engine), threading.Event()
+    monkeypatch.setattr(stub, "reply", Mock(return_value=b"x" * 60000))
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=1)
+    ours, theirs = socket.socketpair()
+    taken = 0
+
+    def read() -> None:
+        nonlocal taken
+        while not done.wait(0.02):
+            taken += len(theirs.recv(256))
+
+    with udp, tcp, ours, theirs:
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        theirs.sendall(b"\0\1x")
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        start = time.monotonic()
+        try:
+            with pytest.raises(OSError):  # The send times out or finds the socket shut down.
+                tcp.finish_request(ours, (IP, 1))
+            assert 0.9 <= time.monotonic() - start < 3
+        finally:
+            done.set()
+            reader.join(5)
+    assert 0 < taken < 60000

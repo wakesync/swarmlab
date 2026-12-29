@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import math
 import re
 from collections import Counter
@@ -46,10 +45,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.telemetry.flusher import bundle_run_dir, flush_bundle
 from swarmlab.telemetry.limits import read_artifact
 from swarmlab.telemetry.schema import (
     OPENSWARM_ATTESTATION_NOTE,
+    RUN_ID_PATTERN,
     DetailLevel,
     EventKind,
     RunManifest,
@@ -71,6 +72,11 @@ MAX_IMPORT_LINE_BYTES = MAX_ROW_BYTES = 1 << 20
 MAX_IMPORT_FILE_BYTES = 16 << 20
 MAX_IMPORT_TOTAL_BYTES = 32 << 20
 MAX_IMPORT_EVENTS = 50000
+MAX_IMPORT_ROWS = 200000
+MAX_MANIFEST_FILES = 256
+MAX_INT64 = (1 << 63) - 1
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_RUN_ID_RE = re.compile(RUN_ID_PATTERN)
 _RECORD_FORMAT = {"name": "openswarm-run", "version": 1}
 _ARENA_KINDS = frozenset({"task.post", "task.refused", "task.frame", "task.frame.dropped", "score"})
 _WORLD_ACTORS = frozenset({"", "world", "engine", "system", "host"})
@@ -125,19 +131,34 @@ def _capture(root: Path, name: str, limit: int) -> tuple[bytes, str]:
     return raw, digest.hexdigest()
 
 
+def _loads_strict(raw: bytes) -> object:
+    return loads_strict_json(raw.decode("utf-8"))
+
+
 def _manifest_digests(manifest: Mapping[str, Any]) -> dict[str, str]:
     raw: object = manifest.get("files")
     out: dict[str, str] = {}
     entries: list[tuple[str, object]] = []
     if isinstance(raw, Mapping):
-        entries = [(str(k), v) for k, v in cast("Mapping[object, object]", raw).items()]
+        mapping = cast("Mapping[object, object]", raw)
+        if len(mapping) > MAX_MANIFEST_FILES:
+            raise OpenSwarmImportError("manifest file count budget exceeded")
+        entries = [(str(k), v) for k, v in mapping.items()]
     elif isinstance(raw, list):
-        for item in cast("list[object]", raw):
+        items = cast("list[object]", raw)
+        if len(items) > MAX_MANIFEST_FILES:
+            raise OpenSwarmImportError("manifest file count budget exceeded")
+        for item in items:
             if isinstance(item, Mapping):
                 entry = cast("Mapping[str, object]", item)
-                entries.append((str(entry.get("path", "")), entry))
+                path = entry.get("path")
+                if not isinstance(path, str):
+                    raise OpenSwarmImportError("invalid sealed file entry")
+                entries.append((path, entry))
             else:
                 raise OpenSwarmImportError("invalid sealed file entry")
+    else:
+        raise OpenSwarmImportError("invalid sealed files section")
     for name, value in entries:
         digest: object = value
         if isinstance(value, Mapping):
@@ -148,15 +169,18 @@ def _manifest_digests(manifest: Mapping[str, Any]) -> dict[str, str]:
             or name in out
         ):
             raise OpenSwarmImportError("invalid sealed file entry")
-        out[name] = digest.removeprefix("sha256:").lower()
+        normalized = digest.removeprefix("sha256:").lower()
+        if not _SHA256_HEX_RE.fullmatch(normalized):
+            raise OpenSwarmImportError("invalid sealed file digest")
+        out[name] = normalized
     return out
 
 
 def _load_manifest(export_dir: Path) -> dict[str, bytes]:
     raw, _ = _capture(export_dir, "manifest.json", min(1 << 20, MAX_IMPORT_TOTAL_BYTES))
     try:
-        manifest: object = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest: object = _loads_strict(raw)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise OpenSwarmImportError("manifest.json is not valid JSON") from exc
     if not isinstance(manifest, dict):
         raise OpenSwarmImportError("manifest.json must be a JSON object")
@@ -185,14 +209,16 @@ def _iter_rows(
         index = -1
         while raw := handle.readline(MAX_IMPORT_LINE_BYTES + 1):
             index += 1
+            if index >= MAX_IMPORT_ROWS:
+                raise OpenSwarmImportError("import row budget exceeded")
             if len(raw) > MAX_IMPORT_LINE_BYTES:
                 raise OpenSwarmImportError("row byte budget exceeded")
             line = raw.strip()
             if not line:
                 continue
             try:
-                row: object = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                row: object = _loads_strict(line)
+            except (UnicodeDecodeError, ValueError):
                 report.skipped[f"{label}:malformed"] += 1
                 continue
             if not isinstance(row, dict):
@@ -204,6 +230,15 @@ def _iter_rows(
 def _int_field(row: Mapping[str, Any], name: str) -> int | None:
     value: object = row.get(name)
     if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if not -(1 << 63) <= value <= MAX_INT64:
+        return None
+    return value
+
+
+def _nonneg_int(row: Mapping[str, Any], name: str) -> int | None:
+    value = _int_field(row, name)
+    if value is None or value < 0:
         return None
     return value
 
@@ -238,8 +273,8 @@ def _map_event(
     index: int, row: dict[str, Any], row_sha: str, open_t: int | None, clock: str
 ) -> tuple[_Draft | None, str | None]:
     kind = _str_field(row, "kind")
-    t = _int_field(row, "t")
-    if kind is None or t is None or t < 0:
+    t = _nonneg_int(row, "t")
+    if kind is None or t is None:
         return None, "events:malformed"
     if kind not in _ARENA_KINDS:
         return None, "events:unknown_kind"
@@ -260,6 +295,8 @@ def _map_event(
     )
     actor = _str_field(row, "actor")
     ts_ms = t + open_t if open_t is not None else t
+    if ts_ms > MAX_INT64:
+        return None, "events:malformed"
     if kind == "task.post" and data_type == "open":
         return _Draft(
             EventKind.RUN_LIFECYCLE,
@@ -276,10 +313,14 @@ def _map_event(
         if data_type == "msg":
             chars: object = data_map.get("chars")
             text: object = data_map.get("text")
+            if isinstance(chars, int) and not isinstance(chars, bool):
+                if not 0 <= chars <= MAX_INT64:
+                    return None, "events:malformed"
+                msg_chars: int | None = chars
+            else:
+                msg_chars = len(text) if isinstance(text, str) else None
             payload["message"] = {
-                "chars": chars
-                if isinstance(chars, int) and not isinstance(chars, bool)
-                else (len(text) if isinstance(text, str) else None),
+                "chars": msg_chars,
                 "has_recipient": data_map.get("to") is not None,
             }
     allowed = {"type"} if kind == "task.post" else set[str]()
@@ -344,6 +385,8 @@ def _map_spend(
     elif rel_t is not None:
         tick = rel_t
         ts_ms = rel_t + open_t if open_t is not None else rel_t
+        if ts_ms > MAX_INT64:
+            return None, "spend:malformed"
         spend_clock = clock
         tick_clock = "game_ms"
     else:
@@ -355,12 +398,19 @@ def _map_spend(
         ("cached_tokens", "cached_tokens"),
         ("ms", "latency_ms"),
     ):
-        value = _int_field(row, src)
-        if value is not None:
+        if src in row and row[src] is not None:
+            value = _nonneg_int(row, src)
+            if value is None:
+                return None, "spend:malformed"
             payload[dst] = value
-    cost = row.get("cost_usd")
-    if type(cost) is int or (type(cost) is float and math.isfinite(cost)):
-        payload["cost_usd"] = cost
+    if "cost_usd" in row and row["cost_usd"] is not None:
+        cost = row["cost_usd"]
+        if (type(cost) is int and 0 <= cost <= MAX_INT64) or (
+            type(cost) is float and math.isfinite(cost) and cost >= 0.0
+        ):
+            payload["cost_usd"] = cost
+        else:
+            return None, "spend:malformed"
     if row.get("spend_provenance") in SPEND_PROVENANCE:
         payload["spend_provenance"] = row["spend_provenance"]
     provenance = {
@@ -391,12 +441,14 @@ def _map_spend(
     )
 
 
-def _load_json_object(body: bytes) -> dict[str, Any] | None:
+def _load_json_object(body: bytes) -> dict[str, Any]:
     try:
-        value: object = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value: object = _loads_strict(body)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise OpenSwarmImportError("invalid sealed JSON object") from exc
-    return cast("dict[str, Any]", value) if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        raise OpenSwarmImportError("invalid sealed JSON object")
+    return cast("dict[str, Any]", value)
 
 
 def _drafts(export_dir: Path, report: OpenSwarmImportReport) -> list[_Draft]:
@@ -434,12 +486,17 @@ def _drafts(export_dir: Path, report: OpenSwarmImportReport) -> list[_Draft]:
         replay = _load_json_object(sealed["replay.json"]) if "replay.json" in sealed else None
         last_tick = drafts[-1].tick if drafts else 0
         last_ts = last_tick + open_t if open_t is not None else last_tick
+        if last_ts > MAX_INT64:
+            raise OpenSwarmImportError("timestamp overflow in final event")
         replay_status: dict[str, Any] = {}
         if replay is not None:
-            for key in ("match", "events", "inputs"):
-                value: object = replay.get(key)
-                if isinstance(value, bool | int):
-                    replay_status[key] = value
+            match_val: object = replay.get("match")
+            if type(match_val) is bool:
+                replay_status["match"] = match_val
+            for key in ("events", "inputs"):
+                count_val = _nonneg_int(replay, key)
+                if count_val is not None:
+                    replay_status[key] = count_val
         drafts.append(
             _Draft(
                 EventKind.RUN_LIFECYCLE,
@@ -465,6 +522,8 @@ def import_openswarm_export(
     SwarmLab allocates ``seq``; importing into a run that already has events is
     refused so source rows are never interleaved or duplicated.
     """
+    if type(run_id) is not str or not _RUN_ID_RE.fullmatch(run_id):
+        raise OpenSwarmImportError("invalid run_id")
     root = Path(export_dir)
     if store.latest_seq(run_id) != 0:
         raise OpenSwarmImportError("run already has events; refusing to re-import")

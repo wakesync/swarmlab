@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import math
 import os
 import random
@@ -25,6 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from swarmlab.contracts.hashing import canonical_json_bytes
+from swarmlab.rsi import _bounded
 
 _MAX_ROWS = 4096
 _MAX_LINE = 128 * 1024
@@ -152,7 +152,7 @@ class PolicyArchive:
         _check_path(path)
         fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
         try:
-            with os.fdopen(fd, "wb") as handle:
+            with _bounded.regular(fd, "wb") as handle:
                 handle.write(self._snapshot())
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -172,9 +172,11 @@ class PolicyArchive:
         _check_path(path)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         archive = cls()
-        with os.fdopen(fd, "rb") as handle:
+        with _bounded.regular(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("expected a regular policy archive file")
+            if os.fstat(fd).st_size > _MAX_BYTES + _MAX_LINE:
+                raise ValueError("policy archive exceeds size limit")
             data = handle.read(_MAX_BYTES + _MAX_LINE + 1)
         if len(data) > _MAX_BYTES + _MAX_LINE:
             raise ValueError("policy archive exceeds size limit")
@@ -186,7 +188,7 @@ class PolicyArchive:
             if len(line) > _MAX_LINE or not line.endswith(b"\n"):
                 raise ValueError("oversized or truncated policy archive row")
             try:
-                if not archive.add(json.loads(line.decode("utf-8"))):
+                if not archive.add(_bounded.loads(line)):
                     raise ValueError("duplicate row")
             except (ValueError, RecursionError, OverflowError) as exc:
                 raise ValueError(f"invalid policy archive line {len(archive._rows) + 2}") from exc

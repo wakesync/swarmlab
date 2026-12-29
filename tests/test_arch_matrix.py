@@ -391,7 +391,7 @@ def test_dispatch_reader_rebinding(binding: str) -> None:
         *(f"import {mod}" for mod in ("os", "socket", "time", "subprocess", "swarmlab.cluster")),
         *(
             f"alias = {name}"
-            for name in ("open", "input", "eval", "exec", "__import__", "breakpoint")
+            for name in ("open", "input", "eval", "exec", "__import__", "print", "breakpoint")
         ),
     ],
 )
