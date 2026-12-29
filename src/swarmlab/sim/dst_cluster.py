@@ -22,6 +22,15 @@ MAX_QUEUE = 32
 MAX_STEPS = 100_000
 DRAIN = 128
 HOSTS = tuple(quorum.OPERATORS)
+DEFERRED_LINK_INVARIANTS = frozenset(
+    {
+        "inv_one_unacknowledged_write",
+        "inv_issuer_history_linear",
+        "inv_anchor_in_journal",
+        "inv_acked_rows_stored",
+        "inv_retry_same_batch",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -284,8 +293,9 @@ class SimulatedCluster:
         j = self.job
         self._require(len(self.queue) <= MAX_QUEUE, "queue bound")
         self._require(self.epoch <= j.epoch <= outbox.MAX_EPOCH, "epoch regression")
-        for name, ok in outbox.job_invariants(j).items():
-            self._require(ok, name)
+        for name, ok in outbox.invariants(outbox.Protocol(job=j)).items():
+            if name not in DEFERRED_LINK_INVARIANTS:
+                self._require(ok, name)
         operators = {quorum.OPERATORS[h] for h in self.votes}
         self._require(not self.approved or len(operators) >= 2, "operator quorum")
         self._require(j.adm == "none" or self.approved, "admission without approval")

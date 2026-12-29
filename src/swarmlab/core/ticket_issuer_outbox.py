@@ -728,19 +728,7 @@ def _itf(value: object) -> object:
 
 def invariants(s: Protocol) -> dict[str, bool]:
     """The same named properties as the Quint module."""
-    x = s.link
-    return {
-        **job_invariants(s.job),
-        "inv_one_unacknowledged_write": x.restored or len(x.local) <= len(x.checkpoint) + 1,
-        "inv_issuer_history_linear": all(h == x.hw[: len(h)] for h in x.history)
-        and (not x.conflictSeen or x.forked),
-        "inv_anchor_in_journal": x.anchor == x.local[: len(x.anchor)],
-        "inv_acked_rows_stored": x.acked <= x.stored,
-        "inv_retry_same_batch": not x.reordered,
-    }
-
-
-def job_invariants(j: Job) -> dict[str, bool]:
+    j, x = s.job, s.link
     closed = j.grant in CLOSED_HOLDS
     return {
         "inv_one_ticket_per_nonce": j.given <= {j.wire},
@@ -760,4 +748,10 @@ def job_invariants(j: Job) -> dict[str, bool]:
         "inv_ack_has_issuer_record": (j.commitRow != "acked" or j.evidence == "commit")
         and (j.endRow != "acked" or closed),
         "inv_no_orphan_child": not j.alive or j.child in ("spawn_armed", "running"),
+        "inv_one_unacknowledged_write": x.restored or len(x.local) <= len(x.checkpoint) + 1,
+        "inv_issuer_history_linear": all(h == x.hw[: len(h)] for h in x.history)
+        and (not x.conflictSeen or x.forked),
+        "inv_anchor_in_journal": x.anchor == x.local[: len(x.anchor)],
+        "inv_acked_rows_stored": x.acked <= x.stored,
+        "inv_retry_same_batch": not x.reordered,
     }
