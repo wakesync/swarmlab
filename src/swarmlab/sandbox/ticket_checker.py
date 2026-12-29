@@ -34,6 +34,7 @@ from swarmlab.contracts.work_ticket import (
     is_pytest_target,
     is_repository_path,
 )
+from swarmlab.sandbox import _bounded as bounds
 
 from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
@@ -399,10 +400,13 @@ def _normalized(command: tuple[str, ...] | None) -> list[str] | None:
 
 
 def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
-    return subprocess.run(
+    return bounds.run(
         ("git", *args),
         cwd=cwd,
         input=data,
+        max_pipe_bytes=MAX_TREE_BYTES + bounds.MAX_ENTRIES * 128
+        if args[:2] == ("cat-file", "--batch")
+        else bounds.MAX_PIPE_BYTES,
         capture_output=True,
         check=True,
         timeout=60,
@@ -430,12 +434,14 @@ def _load_base(repo: Path, base_sha: str) -> tuple[_BaseFile, ...]:
         raise ValueError("base_sha is not a commit")
     entries: list[tuple[str, int, bytes]] = []
     total = 0
-    for entry in _git(repo, "ls-tree", "-rlz", base_sha).split(b"\0")[:-1]:
+    for entry in _git(repo, "ls-tree", "-rlz", base_sha).split(b"\0", bounds.MAX_ENTRIES + 1)[:-1]:
         header, name = entry.split(b"\t", 1)
         mode, kind, oid, size = header.split()
         path = os.fsdecode(name)
         if (
-            kind != b"blob"
+            len(entries) >= bounds.MAX_ENTRIES
+            or path.count("/") >= bounds.MAX_DEPTH
+            or kind != b"blob"
             or mode not in (b"100644", b"100755")
             or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))
         ):
@@ -479,8 +485,7 @@ def _materialize(root: Path, files: tuple[_BaseFile, ...], patch: str | None) ->
     for file in files:
         dest = root / file.path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(file.data)
-        dest.chmod(file.mode)
+        bounds.publish(dest, file.data, file.mode, root=root)
     if patch is not None:
         _git(root, "apply", "--whitespace=nowarn", "-", data=patch.encode())
 
@@ -686,9 +691,15 @@ def validate_request(request: TicketCheckRequest) -> tuple[CheckCommand, CheckCo
     """Parse both commands and refuse any input that is wrong without looking at base."""
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", request.base_sha):
         raise TicketCheckError("base_sha must be a full commit ID")
-    if not 1 <= request.command_timeout_seconds <= MAX_COMMAND_SECONDS:
+    if (
+        type(request.command_timeout_seconds) is not int
+        or not 1 <= request.command_timeout_seconds <= MAX_COMMAND_SECONDS
+    ):
         raise TicketCheckError("command timeout out of range")
-    if not request.command_timeout_seconds <= request.total_timeout_seconds <= MAX_TOTAL_SECONDS:
+    if (
+        type(request.total_timeout_seconds) is not int
+        or not request.command_timeout_seconds <= request.total_timeout_seconds <= MAX_TOTAL_SECONDS
+    ):
         raise TicketCheckError("total timeout out of range")
     check = parse_check_command(request.check)
     proof = None if request.proof is None else parse_check_command(request.proof)
@@ -1498,9 +1509,15 @@ def run_patch_check(
             raise TicketCheckError("repeats out of range")
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ticket.base_sha):
             raise TicketCheckError("base_sha must be a full commit ID")
-        if not 1 <= command_timeout_seconds <= MAX_COMMAND_SECONDS:
+        if (
+            type(command_timeout_seconds) is not int
+            or not 1 <= command_timeout_seconds <= MAX_COMMAND_SECONDS
+        ):
             raise TicketCheckError("command timeout out of range")
-        if not command_timeout_seconds <= total_timeout_seconds <= MAX_TOTAL_SECONDS:
+        if (
+            type(total_timeout_seconds) is not int
+            or not command_timeout_seconds <= total_timeout_seconds <= MAX_TOTAL_SECONDS
+        ):
             raise TicketCheckError("total timeout out of range")
         check = parse_check_command(ticket.check)
         proof = None if proof_argv is None else parse_check_command(proof_argv)
