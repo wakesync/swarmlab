@@ -584,3 +584,361 @@ def test_kmp_fixtures_are_diverse_and_match_str_find() -> None:
         gaps = [b - a for a, b in pairwise(expected)]
         overlapping |= any(gap < len(pattern) for gap in gaps)
     assert overlapping
+
+
+def test_worker_verify_cli_rejects_reps_above_upper_bound() -> None:
+    base_claim: dict[str, object] = {
+        "backend": "local_isolated",
+        "case": "products",
+        "baseline": "reference",
+        "proposed": "optimized",
+        "reps": 16,
+        "minimum_saving": 370,
+        "tolerance": 0,
+        "direction": "lower",
+        "invariant": "equal_results",
+    }
+
+    def run_raw(raw_json: str) -> subprocess.CompletedProcess[bytes]:
+        argv = (sys.executable, "-I", worker.__file__, "verify", raw_json)
+        return subprocess.run(argv, capture_output=True)
+
+    # Exact upper bound reps=16 succeeds cleanly.
+    ok = run_raw(json.dumps(base_claim))
+    assert ok.returncode == 0 and ok.stderr == b""
+    ok_payload = json.loads(ok.stdout)
+    assert ok_payload["verdict"] == "VERIFIED" and len(ok_payload["savings"]) == 16
+
+    # Direct CLI rejects reps=17 and huge reps fail-closed.
+    for bad_reps in (17, 100, 10**6):
+        bad = run_raw(json.dumps({**base_claim, "reps": bad_reps}))
+        assert bad.returncode != 0 and bad.stdout == b"" and bad.stderr, bad_reps
+
+
+def test_worker_verify_cli_enforces_strict_bounds_and_json() -> None:
+    claim: dict[str, object] = {
+        "backend": "local_isolated",
+        "case": "products",
+        "baseline": "reference",
+        "proposed": "optimized",
+        "reps": 2,
+        "minimum_saving": 370,
+        "tolerance": 0,
+        "direction": "lower",
+        "invariant": "equal_results",
+    }
+
+    def run_raw(raw_json: str) -> subprocess.CompletedProcess[bytes]:
+        argv = (sys.executable, "-I", worker.__file__, "verify", raw_json)
+        return subprocess.run(argv, capture_output=True)
+
+    fault_dicts: tuple[dict[str, object], ...] = (
+        {"reps": 17},
+        {"reps": -2},
+        {"reps": False},
+        {"minimum_saving": worker.MAX_SAVING + 1},
+        {"minimum_saving": True},
+        {"minimum_saving": float("inf")},
+        {"minimum_saving": float("-inf")},
+        {"tolerance": True},
+        {"tolerance": False},
+        {"tolerance": float("inf")},
+        {"case": "bogus"},
+        {"baseline": "bogus"},
+        {"proposed": "bogus"},
+        {"extra": 1},
+        {"doi": ""},
+        {"doi": "10.1000/bad\x00"},
+        {"doi": "10.1000/bad\x7f"},
+        {"doi": "x" * (worker.MAX_METADATA_LEN + 1)},
+        {"claim_id": 123},
+        # firecracker_spec must still validate every claim field fail-closed.
+        {"backend": "firecracker_spec", "case": "bogus"},
+        {"backend": "firecracker_spec", "direction": "sideways"},
+        {"backend": "firecracker_spec", "baseline": "foo", "proposed": "bar"},
+        {"backend": "firecracker_spec", "reps": 17},
+    )
+    for fault in fault_dicts:
+        bad = run_raw(json.dumps({**claim, **fault}))
+        assert bad.returncode != 0 and bad.stdout == b"" and bad.stderr, fault
+
+    # Missing case or direction under firecracker_spec must fail closed.
+    guest_claim = {**claim, "backend": "firecracker_spec"}
+    for dropped in ("case", "direction", "baseline", "proposed"):
+        partial = {k: v for k, v in guest_claim.items() if k != dropped}
+        bad = run_raw(json.dumps(partial))
+        assert bad.returncode != 0 and bad.stdout == b"" and bad.stderr, dropped
+
+    # Strict JSON parser rejects non-objects, duplicate keys, NaN/Inf, and oversized payloads.
+    raw_valid = json.dumps(claim)
+    dup_key = raw_valid[:-1] + ',"reps":2}'
+    nan_extra = raw_valid[:-1] + ',"doi":NaN}'
+    oversized = " " * (worker.MAX_CLAIM_JSON_BYTES + 1) + raw_valid
+    for raw in ("[]", "null", "42", '"text"', dup_key, nan_extra, oversized):
+        bad = run_raw(raw)
+        assert bad.returncode != 0 and bad.stdout == b"" and bad.stderr, raw[:64]
+
+
+@pytest.mark.parametrize(
+    "bad_seed",
+    [
+        "-1",
+        "16",
+        "17",
+        "1000000000",
+        "+0",
+        " 0",
+        "0 ",
+        "00",
+        "01",
+        "0_0",
+        "\u0661",
+        "abc",
+        "",
+    ],
+)
+def test_worker_run_cli_rejects_malformed_or_unbounded_seed(bad_seed: str) -> None:
+    argv = (sys.executable, "-I", worker.__file__, "run", "comparisons", "optimized", bad_seed)
+    run = subprocess.run(argv, capture_output=True)
+    assert run.returncode != 0 and run.stdout == b"" and run.stderr
+
+
+def test_worker_run_cli_accepts_max_seed_boundary() -> None:
+    argv = (
+        sys.executable,
+        "-I",
+        worker.__file__,
+        "run",
+        "products",
+        "optimized",
+        str(worker.MAX_SEED),
+    )
+    run = subprocess.run(argv, capture_output=True)
+    assert run.returncode == 0 and run.stderr == b""
+    payload = json.loads(run.stdout)
+    assert payload["seed"] == worker.MAX_SEED
+
+
+def test_worker_measure_and_fixtures_reject_bool_and_out_of_bounds_seeds() -> None:
+    for bad_seed in (-1, 16, 10**9, True, False):
+        with pytest.raises(ValueError, match="seed"):
+            worker.measure("products", "reference", bad_seed)
+        with pytest.raises(ValueError, match="seed"):
+            worker.search_fixtures(bad_seed)
+
+
+def test_worker_judge_enforces_explicit_bounds_and_rejects_bools() -> None:
+    valid_pair = [(10, [1]), (4, [1])]
+    # Oversized runs (> 2 * MAX_REPS) and incomplete runs.
+    with pytest.raises(ValueError, match="pairs"):
+        worker.judge([], "lower", 1, 0)
+    with pytest.raises(ValueError, match="pairs"):
+        worker.judge([(10, [1])], "lower", 1, 0)
+    with pytest.raises(ValueError, match="pairs"):
+        worker.judge(valid_pair * (worker.MAX_REPS + 1), "lower", 1, 0)
+
+    # Unknown direction raises ValueError, not KeyError.
+    with pytest.raises(ValueError, match="direction"):
+        worker.judge(valid_pair, "sideways", 1, 0)
+
+    # Bool, float, NaN, and out-of-range thresholds.
+    for bad_min in (0, -1, worker.MAX_SAVING + 1, True, False):
+        with pytest.raises(ValueError, match="minimum_saving"):
+            worker.judge(valid_pair, "lower", bad_min, 0)
+    with pytest.raises(ValueError, match="minimum_saving"):
+        worker.judge(valid_pair, "lower", cast("int", float("nan")), 0)
+    for bad_tol in (-1, 6, True, False):
+        with pytest.raises(ValueError, match="tolerance"):
+            worker.judge(valid_pair, "lower", 6, bad_tol)
+
+    # Bool or out-of-range costs and bool/oversized result items (True must never equal 1).
+    bad_run_cases: tuple[list[tuple[int, list[int]]], ...] = (
+        [(True, [1]), (4, [1])],
+        [(0, [1]), (4, [1])],
+        [(worker.MAX_COST + 1, [1]), (4, [1])],
+        [(10, [True]), (4, [1])],
+        [(10, []), (4, [])],
+        [(10, [0] * (worker.MAX_RESULT_LEN + 1)), (4, [0] * (worker.MAX_RESULT_LEN + 1))],
+        [(10, [worker.MAX_RESULT_ABS + 1]), (4, [worker.MAX_RESULT_ABS + 1])],
+        [(10, [-worker.MAX_RESULT_ABS - 1]), (4, [-worker.MAX_RESULT_ABS - 1])],
+    )
+    for bad_runs in bad_run_cases:
+        with pytest.raises(ValueError):
+            worker.judge(bad_runs, "lower", 1, 0)
+
+
+def test_worker_algorithm_bounds_and_cell_meter_fail_closed() -> None:
+    def mul(a: int, b: int) -> int:
+        return a * b
+
+    # Matrix bounds: empty, non-rectangular, odd order for Strassen, oversized, bool entry.
+    bad_matrix_cases: tuple[tuple[list[list[int]], list[list[int]]], ...] = (
+        ([], []),
+        ([[1, 2], [3]], [[1, 2], [3, 4]]),
+        ([[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[1, 2, 3], [4, 5, 6], [7, 8, 9]]),
+        ([[True]], [[1]]),
+    )
+    for bad_a, bad_b in bad_matrix_cases:
+        with pytest.raises(ValueError):
+            worker.strassen(bad_a, bad_b, mul)
+
+    oversized_matrix = [[0] * (worker.MAX_MATRIX_ORDER + 1)] * (worker.MAX_MATRIX_ORDER + 1)
+    with pytest.raises(ValueError, match="out of bounds"):
+        worker.classical(oversized_matrix, oversized_matrix, mul)
+    with pytest.raises(ValueError, match="incompatible"):
+        worker.classical([[1, 2]], [[1, 2]], mul)
+
+    # CellMeter bounds and underflow protection.
+    meter = worker.CellMeter()
+    for bad_r, bad_c in (
+        (0, 1),
+        (1, 0),
+        (-1, 2),
+        (True, 2),
+        (2, False),
+        (worker.MAX_LCS_LEN + 2, 1),
+    ):
+        with pytest.raises(ValueError):
+            meter.table(bad_r, bad_c)
+    with pytest.raises(ValueError, match="underflow"):
+        meter.free([0, 0])
+    meter.table(worker.MAX_LCS_LEN + 1, worker.MAX_LCS_LEN + 1)
+    with pytest.raises(ValueError, match="budget"):
+        meter.table(1, 1)
+
+    # LCS and KMP sequence length bounds.
+    too_long_lcs = "A" * (worker.MAX_LCS_LEN + 1)
+    for fn in (worker.lcs_table, worker.lcs_row, worker.hirschberg):
+        with pytest.raises(ValueError, match="out of bounds"):
+            fn(too_long_lcs, "A", worker.CellMeter())
+    with pytest.raises(ValueError, match="out of bounds"):
+        worker.is_subsequence("A", too_long_lcs)
+
+    with pytest.raises(ValueError, match="pattern"):
+        worker.kmp_next("", eq)
+    with pytest.raises(ValueError, match="pattern"):
+        worker.kmp_search("abc", "", eq)
+    with pytest.raises(ValueError, match="pattern"):
+        worker.naive_search("abc", "", eq)
+    with pytest.raises(ValueError, match="pattern"):
+        worker.kmp_search("abc", "a" * (worker.MAX_SEARCH_PATTERN_LEN + 1), eq)
+    with pytest.raises(ValueError, match="text"):
+        worker.kmp_search("a" * (worker.MAX_SEARCH_TEXT_LEN + 1), "a", eq)
+    with pytest.raises(ValueError, match="text"):
+        worker.naive_search("a" * (worker.MAX_SEARCH_TEXT_LEN + 1), "a", eq)
+
+
+def test_verifier_tigerstyle_bounds_and_fail_closed_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paper = PAPERS[0]
+    claim = paper.claims[0]
+    plan = compile_claim_to_pack_spec(paper, claim)
+
+    # Evidence upper bounds: seed <= MAX_SEED and result item magnitude <= MAX_RESULT_ABS.
+    with pytest.raises(ValidationError):
+        verifier.Evidence.model_validate(
+            {
+                "seed": worker.MAX_SEED + 1,
+                "arm": "reference",
+                "cost": 10,
+                "case": "products",
+                "result": (1,),
+            }
+        )
+    with pytest.raises(ValidationError):
+        verifier.Evidence.model_validate(
+            {
+                "seed": 0,
+                "arm": "reference",
+                "cost": 10,
+                "case": "products",
+                "result": (worker.MAX_RESULT_ABS + 1,),
+            }
+        )
+
+    # parse_evidence enforces stdout size and seed bounds directly.
+    good_raw = worker.artifact("products", "reference", 0)
+    with pytest.raises(ValueError, match="too large"):
+        verifier.parse_evidence(
+            good_raw + b" " * verifier.MAX_STDOUT_BYTES, plan.runs[0], "products", "reference", 0
+        )
+    for bad_seed in (-1, worker.MAX_SEED + 1, True):
+        with pytest.raises(ValueError, match="seed"):
+            verifier.parse_evidence(good_raw, plan.runs[0], "products", "reference", bad_seed)
+
+    # verify_paper must reject empty claims even when bypassed via model_copy.
+    with pytest.raises(ValidationError):
+        verify_paper(paper.model_copy(update={"claims": ()}))
+
+    # PaperSpec.registration fails closed with ValueError instead of StopIteration.
+    with pytest.raises(ValueError, match="unknown benchmark_id"):
+        paper.model_copy(update={"benchmark_id": "unknown"}).registration()
+
+    # verify_paper_claim rejects out-of-range and bool run timeouts without running workers.
+    for bad_timeout in (verifier.PACK_TIMEOUT_SECONDS + 1, True):
+        bad_run = plan.runs[0].model_copy(update={"timeout_seconds": bad_timeout})
+        bad_plan = plan.model_copy(update={"runs": (bad_run, *plan.runs[1:])})
+
+        def compile_bad_timeout(
+            *args: object, _plan: verifier.ExecutionPlan = bad_plan
+        ) -> verifier.ExecutionPlan:
+            return _plan
+
+        monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_bad_timeout)
+        (receipt,) = verify_paper(paper)
+        assert (receipt.verdict, receipt.error) == ("EXECUTION_ERROR", "invalid run timeout")
+        assert receipt.runs == ()
+
+    # verify_paper_claim rejects 1-element interpreter command without running workers.
+    short_cmd = plan.runs[0].model_copy(update={"command": ("python3",)})
+    short_plan = plan.model_copy(update={"runs": (short_cmd, *plan.runs[1:])})
+
+    def compile_short(*args: object) -> verifier.ExecutionPlan:
+        return short_plan
+
+    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_short)
+    (receipt,) = verify_paper(paper)
+    assert (receipt.verdict, receipt.error) == ("EXECUTION_ERROR", "unexpected interpreter")
+    assert receipt.runs == ()
+
+    # verify_paper_claim fails closed if firecracker_spec plan is missing guest manifest.
+    g_paper = guest_paper(tmp_path)
+    g_plan = compile_claim_to_pack_spec(g_paper, g_paper.claims[0]).model_copy(
+        update={"guest": None}
+    )
+
+    def compile_no_guest(*args: object) -> verifier.ExecutionPlan:
+        return g_plan
+
+    monkeypatch.setattr(verifier, "compile_claim_to_pack_spec", compile_no_guest)
+    (g_receipt,) = verify_paper(g_paper)
+    assert (g_receipt.verdict, g_receipt.error) == ("EXECUTION_ERROR", "missing guest plan")
+
+    # Model-level bounds on PaperClaim, ClaimCheckSpec, and ClaimVerificationReceipt.
+    with pytest.raises(ValidationError):
+        verifier.PaperClaim.model_validate(
+            {"claim_id": "too-many", "check": claim.check, "reps": worker.MAX_REPS + 1}
+        )
+    with pytest.raises(ValidationError):
+        verifier.PaperClaim.model_validate(
+            {"claim_id": "bool-reps", "check": claim.check, "reps": True}
+        )
+    with pytest.raises(ValidationError):
+        ClaimCheckSpec.model_validate(
+            {"metric": "products", "minimum_saving": worker.MAX_SAVING + 1}
+        )
+    with pytest.raises(ValidationError):
+        ClaimCheckSpec.model_validate(
+            {"metric": "products", "minimum_saving": 100, "tolerance": True}
+        )
+    with pytest.raises(ValidationError):
+        verifier.ClaimVerificationReceipt.model_validate(
+            g_receipt.model_copy(
+                update={"run_timeout_seconds": verifier.PACK_TIMEOUT_SECONDS + 1}
+            ).model_dump()
+        )
+    with pytest.raises(ValidationError):
+        verifier.ClaimVerificationReceipt.model_validate(
+            g_receipt.model_copy(update={"pack_sha256": "not-hex"}).model_dump()
+        )

@@ -17,7 +17,11 @@ def benchmark_papers() -> tuple[PaperSpec, ...]:
             claims=(
                 PaperClaim(
                     claim_id=entry.metric,
-                    check=ClaimCheckSpec(metric=entry.metric, minimum_saving=entry.minimum_saving),
+                    check=ClaimCheckSpec(
+                        metric=entry.metric,
+                        minimum_saving=entry.minimum_saving,
+                        direction=entry.direction,
+                    ),
                 ),
             ),
         )
