@@ -28,6 +28,7 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 from pydantic import ValidationError
 
 from swarmlab.contracts import BoardTask, ModelInfo, ProblemSpec, ToolStep
+from swarmlab.core.adapter_subreaper import resolve_supervisor_status
 from swarmlab.harness.scrub import scrub_text
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -492,9 +493,16 @@ def _parse_optional_steps(
 
 
 _SUBREAPER_SCRIPT = Path(__file__).with_name("_subreaper.py")
-_EXIT_RECORD = re.compile(r"X(-?[0-9]{1,4})")
 # The supervisor needs at most ~2s of TERM grace plus its bounded reap loop.
 _SUPERVISOR_STOP_SECONDS = 15.0
+
+
+def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    """Close any still-open subprocess stdio pipes without raising."""
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            with contextlib.suppress(OSError):
+                stream.close()
 
 
 def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
@@ -502,80 +510,50 @@ def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
 
     SIGTERM makes the supervisor signal the command's process group, SIGKILL any
     adopted orphans, and ``waitpid`` until nothing is left. SIGKILL on the
-    supervisor itself is only a last resort if it fails to finish in time.
+    supervisor itself is only a last resort. A second interrupt must not
+    orphan the command by killing the supervisor mid-drain.
     """
-    if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            proc.send_signal(signal.SIGTERM)
     try:
-        proc.communicate(timeout=_SUPERVISOR_STOP_SECONDS)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
+        # The command may have emitted invalid text or communicate may itself
+        # have been interrupted. No more output is needed on this path.
+        _close_proc_pipes(proc)
+        deadline = time.monotonic() + _SUPERVISOR_STOP_SECONDS
+        while proc.returncode is None:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                break
+            except KeyboardInterrupt:
+                if time.monotonic() < deadline:
+                    continue
+            except subprocess.TimeoutExpired:
+                pass
             proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=5.0)
+            proc.wait(timeout=5.0)
+            break
+    finally:
+        _close_proc_pipes(proc)
 
 
 def _read_spawn_status(fd: int) -> str:
-    """Read the supervisor status pipe to EOF. The caller owns and closes ``fd``."""
+    """A read error is not EOF: never accept a partial status record."""
     chunks: list[bytes] = []
-    with contextlib.suppress(OSError):
+    try:
         while chunk := os.read(fd, 256):
             chunks.append(chunk)
+    except OSError:
+        return ""
     return b"".join(chunks).decode("ascii", "replace")
 
 
-def _raise_for_supervisor_status(spawn_status: str) -> None:
-    """Turn a supervisor failure report into a ``ModelAdapterError``.
-
-    ``E<name> <errno>``: the command could not be spawned. ``R<errno>``: subreaping
-    could not be enabled on Linux, so the command was never spawned. ``C``: the
-    command ran, but some descendant was still alive when the reap deadline expired,
-    so the run is a failure regardless of the command's own exit status.
-    """
-    if spawn_status.startswith("E"):
-        name, _, errno_text = spawn_status[1:].partition(" ")
-        raise ModelAdapterError(
-            f"Failed to execute external command: {name[:64]} (errno {errno_text[:16]})"
-        )
-    if spawn_status.startswith("R"):
-        raise ModelAdapterError(
-            "Failed to execute external command: could not enable child subreaper "
-            f"(errno {spawn_status[1:17]})"
-        )
-    if spawn_status.startswith("C"):
-        raise ModelAdapterError(
-            "External command cleanup timed out: descendant processes were still alive"
-        )
-
-
 def _command_returncode(spawn_status: str, supervisor_returncode: int) -> int:
-    """Return the command's exit status from the supervisor's explicit ``X`` record.
-
-    The supervisor's own wait status cannot be trusted on its own: if the caller set
-    ``SIGCHLD`` to ``SIG_IGN``, the kernel auto-reaps the supervisor and CPython maps
-    the resulting ``ECHILD`` to ``returncode == 0``, which would mask non-zero exits,
-    signals, and supervisor crashes. So the ``X<returncode>`` record written after
-    successful cleanup is authoritative, and this fails closed when it is missing or
-    malformed, or when a real (non-zero) supervisor status contradicts it.
-    """
-    _raise_for_supervisor_status(spawn_status)
-    match = _EXIT_RECORD.fullmatch(spawn_status)
-    if match is None:
-        raise ModelAdapterError(
-            "External command supervisor exited without reporting an exit status "
-            f"(supervisor returncode {supervisor_returncode})"
-        )
-    reported = int(match.group(1))
-    # 0 is what an auto-reaped supervisor looks like; ``128 + N`` is its fallback
-    # when it could not re-raise the command's terminating signal N on itself.
-    consistent = {0, reported, 128 - reported} if reported < 0 else {0, reported}
-    if supervisor_returncode not in consistent:
-        raise ModelAdapterError(
-            f"External command supervisor status mismatch: reported {reported}, "
-            f"supervisor returncode {supervisor_returncode}"
-        )
-    return reported
+    """Use explicit child evidence even when SIGCHLD auto-reaped the supervisor."""
+    try:
+        return resolve_supervisor_status(spawn_status, supervisor_returncode)
+    except ValueError as exc:
+        raise ModelAdapterError(str(exc)) from None
 
 
 def _run_in_process_group(
@@ -610,7 +588,7 @@ def _run_in_process_group(
     if os.name != "posix":
         return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
 
-    status_read: int | None
+    proc: subprocess.Popen[str] | None = None
     status_read, status_write = os.pipe()
     try:
         try:
@@ -644,23 +622,24 @@ def _run_in_process_group(
         finally:
             os.close(status_write)
 
-        try:
-            stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            _stop_supervisor(proc)
-            raise ModelAdapterError(
-                f"External command timed out after {timeout_seconds}s"
-            ) from None
-        except BaseException:
-            _stop_supervisor(proc)
-            raise
-
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
         spawn_status = _read_spawn_status(status_read)
-        fd, status_read = status_read, None
-        os.close(fd)
+    except BaseException as exc:
+        if proc is not None:
+            _stop_supervisor(proc)
+            try:
+                child = resolve_supervisor_status(_read_spawn_status(status_read), proc.returncode)
+                detail = f"child returncode {child}"
+            except ValueError as failure:
+                detail = str(failure)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise ModelAdapterError(
+                    f"External command timed out after {timeout_seconds}s: {detail}"
+                ) from None
+            exc.add_note(detail)
+        raise
     finally:
-        if status_read is not None:
-            os.close(status_read)
+        os.close(status_read)
 
     returncode = _command_returncode(spawn_status, proc.returncode)
     return returncode, stdout_text, stderr_text
@@ -692,10 +671,13 @@ def _run_direct(
     try:
         stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except BaseException as exc:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=5.0)
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=5.0)
+        finally:
+            _close_proc_pipes(proc)
         if isinstance(exc, subprocess.TimeoutExpired):
             raise ModelAdapterError(
                 f"External command timed out after {timeout_seconds}s"
