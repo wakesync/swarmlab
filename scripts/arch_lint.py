@@ -35,6 +35,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.
     "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
+    "science": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
     "cluster": frozenset(
         {
             "swarmlab.core",
