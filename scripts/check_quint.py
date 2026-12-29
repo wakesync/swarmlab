@@ -25,8 +25,37 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
+COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 FIXED = {
+    COORD: (
+        (
+            "inv_unique_live_lease_per_slot",
+            "inv_stale_write_rejected",
+            "inv_no_duplicate_finding_in_window",
+            "inv_chain_and_budget_monotone",
+            "inv_restart_fences_prior_generation",
+        ),
+        (
+            "leaseAcquired",
+            "expiredReclaimed",
+            "peersShareSlot",
+            "exclusiveConflict",
+            "placementDisplaced",
+            "expiredWriteRejected",
+            "retiredWriteRejected",
+            "revokedWriteRejected",
+            "mismatchSkipped",
+            "burstLimited",
+            "duplicateSuppressed",
+            "repeatedAfterWindow",
+            "restartKeptPeer",
+            "restartRetiredAll",
+            "reopenRevoked",
+            "budgetRefused",
+            "capRefused",
+        ),
+    ),
     "relay_lineage": (
         (
             "inv_seed_trusted_promoted",
@@ -253,6 +282,21 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    *(
+        (COORD, f"{fault}Step", 35, inv)
+        for inv, faults in zip(
+            FIXED[COORD][0],
+            (
+                ("steal", "peer", "displace"),
+                ("revoked", "retired", "expired", "receipt"),
+                ("duplicate", "burst"),
+                ("overspend", "cap", "forget", "fork", "leak"),
+                ("survive", "wide", "keepTokens"),
+            ),
+            strict=True,
+        )
+        for fault in faults
+    ),
     ("relay_lineage", "buggySeedStep", 35, "inv_seed_trusted_promoted"),
     ("relay_lineage", "buggyDigestStep", 35, "inv_seed_digest_matches"),
     ("relay_lineage", "buggyProseStep", 35, "inv_handoff_no_prose"),
