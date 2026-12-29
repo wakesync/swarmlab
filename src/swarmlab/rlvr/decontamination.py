@@ -26,9 +26,7 @@ verifier text because removing it can also hide genuine copies.
 import ast
 import hashlib
 import json
-import os
 import re
-import stat
 import textwrap
 import tokenize
 import warnings
@@ -42,6 +40,12 @@ from typing import cast
 from swarmlab.contracts.models import ProblemSpec
 from swarmlab.harness.live_agent import build_live_system_prompt, openai_tool_schemas
 from swarmlab.harness.reference_bench import bench_guidance
+from swarmlab.rlvr._bounded import (
+    is_finite_number,
+    loads_strict_json,
+    read_bounded_bytes,
+    scandir_bounded_paths,
+)
 from swarmlab.rlvr.distill import canonical_problem_id
 
 # 476 mechanical edits: 89% recall, 83% renamed. False positives: 0/552
@@ -181,7 +185,7 @@ def _unique(pairs: list[tuple[str, object]]) -> Row:
 
 
 def _json(text: str) -> object:
-    value: object = json.loads(text, object_pairs_hook=_unique)
+    value: object = loads_strict_json(text, object_pairs_hook=_unique)
     # Also reject exponent overflow, lone surrogates and nonfinite metadata.
     json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
     return value
@@ -696,29 +700,33 @@ class _Budget:
 
 
 def _read(path: Path, budget: _Budget) -> str:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        mode = os.fstat(stream.fileno())
-        if not stat.S_ISREG(mode.st_mode) or mode.st_size > MAX_FILE:
-            raise ValueError("unsupported file")
-        raw = stream.read(MAX_FILE + 1)
-        if not raw or len(raw) > MAX_FILE:
-            raise ValueError("empty or oversized file")
-        budget.remaining -= len(raw)
-        if budget.remaining < 0:
-            raise ValueError("input budget exceeded")
-        return raw.decode()
+    try:
+        raw = read_bounded_bytes(path, max_bytes=MAX_FILE, refuse_ancestor_symlinks=False)
+    except ValueError as exc:
+        if "exceeds maximum read size" in str(exc):
+            raise ValueError("empty or oversized file") from None
+        raise ValueError("unsupported file") from None
+    if not raw or len(raw) > MAX_FILE:
+        raise ValueError("empty or oversized file")
+    budget.remaining -= len(raw)
+    if budget.remaining < 0:
+        raise ValueError("input budget exceeded")
+    return raw.decode()
 
 
 def _entries(path: Path) -> list[Path]:
-    result: list[Path] = []
-    for entry in path.iterdir():
-        if entry.is_symlink() or len(result) >= MAX_ITEMS:
-            raise ValueError("unsafe directory")
-        result.append(entry)
+    try:
+        result = scandir_bounded_paths(
+            path,
+            max_entries=MAX_ITEMS,
+            refuse_dir_symlinks=False,
+            refuse_entry_symlinks=True,
+        )
+    except ValueError:
+        raise ValueError("unsafe directory") from None
     if not result:
         raise ValueError("empty directory")
-    return sorted(result)
+    return result
 
 
 def _lock_inventory(meta: Row) -> dict[str, str]:
@@ -925,8 +933,8 @@ def _pair_count(train: Sequence[Item], held: Sequence[Item]) -> int:
 def matches(train: Sequence[Item], held: Sequence[Item], threshold: float) -> Iterator[Row]:
     """Exact index: every positive intersection shares at least one posting."""
     if (
-        isinstance(threshold, bool)
-        or not 0 < threshold <= 1
+        not is_finite_number(threshold)
+        or not 0 < float(threshold) <= 1
         or not train
         or not held
         or _pair_count(train, held) > MAX_PAIRS

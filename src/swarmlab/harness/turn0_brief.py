@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
 from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
+from swarmlab.harness._bounded import loads, profiler_rows
 from swarmlab.harness._secret_guard import (
     REDACTED,
     detect_credential,
@@ -318,7 +319,17 @@ def summarize_workspace_map(
 ) -> WorkspaceMap:
     """List regular files only. Omit oversized directories rather than sample readdir order."""
     _reject_links(workspace)
-    if not workspace.is_dir() or not 0 <= max_depth <= 32 or not 0 <= max_files <= 4096:
+    if (
+        type(max_depth) is not int
+        or any(
+            len(paths) > 1024 or sum(map(len, paths)) > 65536
+            for paths in (editable_paths, frozen_paths)
+        )
+        or type(max_files) is not int
+        or not workspace.is_dir()
+        or not 0 <= max_depth <= 32
+        or not 0 <= max_files <= 4096
+    ):
         raise ValueError("invalid workspace or walk limits")
 
     def guard(label: str, paths: Sequence[str]) -> str:
@@ -394,11 +405,12 @@ def summarize_workspace_map(
 
 
 @contextmanager
-def _operator_file(path: Path) -> Generator[BinaryIO]:
+def _operator_file(path: Path, limit: int = _MAX_BYTES) -> Generator[BinaryIO]:
     _reject_links(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise OSError
         with os.fdopen(fd, "rb", closefd=False) as stream:
             yield stream
@@ -421,7 +433,7 @@ def _object(value: object) -> Record:
 
 
 def _journal(path: Path, warnings: list[str]) -> Iterator[Record]:
-    with _operator_file(path) as stream:
+    with _operator_file(path, 1 << 30) as stream:
         size = stream.seek(0, os.SEEK_END)
         stream.seek(max(0, size - _MAX_BYTES - 1))
         data = stream.read(_MAX_BYTES + 1)
@@ -432,6 +444,9 @@ def _journal(path: Path, warnings: list[str]) -> Iterator[Record]:
     lines = data.removesuffix(b"\n").rsplit(b"\n", _ROWS)
     if limited or len(lines) > _ROWS:
         warnings.append("Journal: over limit; using recent complete lines only.")
+    if data and not data.endswith(b"\n"):
+        warnings.append("Journal: ignored unterminated final record.")
+        lines.pop()
     skipped = 0
     for line in lines[-_ROWS:]:
         if not line.strip():
@@ -439,7 +454,7 @@ def _journal(path: Path, warnings: list[str]) -> Iterator[Record]:
         try:
             if len(line) > _LINE:
                 raise ValueError
-            yield _object(json.loads(line.decode()))
+            yield _object(loads(line.decode()))
         except (ValueError, RecursionError):
             skipped += 1
     if skipped:
@@ -549,7 +564,7 @@ def _database(path: Path, warnings: list[str]) -> Iterator[Record]:
                         ):
                             if len(body.encode() if isinstance(body, str) else body) > _LINE:
                                 raise ValueError
-                            record = _object(json.loads(body)) | record
+                            record = _object(loads(body)) | record
                     yield record
                 except (ValueError, RecursionError):
                     skipped += 1
@@ -659,7 +674,11 @@ def extract_dead_ends(
 
     Exact ``sensitive_values`` are redacted before clipping, which could leave a fragment.
     """
-    secrets = tuple(sensitive_values)
+    if type(top_n) is not int or not 0 <= top_n <= _ROWS:
+        raise ValueError("invalid top_n")
+    secrets = tuple(islice(sensitive_values, 1025))
+    if len(secrets) > 1024 or sum(map(len, secrets)) > _MAX_BYTES:
+        raise ValueError("oversized secret set")
     budget = _Budget()
     infrastructure = 0
     counts: Counter[str] = Counter()
@@ -703,10 +722,12 @@ def extract_dead_ends(
 
 def summarize_hotspots(source: Sequence[Record] | str, *, top_k: int = 8) -> tuple[str, ...]:
     """Accept decoded JSON rows or text lines of the form '35.2% symbol [file]'."""
+    if type(top_k) is not int or not 0 <= top_k <= _ROWS or len(source) > _MAX_BYTES:
+        raise ValueError("invalid hotspot bounds")
     rows: list[tuple[float, str]] = []
     if isinstance(source, str):
         if source.lstrip().startswith(("[", "{")):
-            decoded: object = json.loads(source)
+            decoded: object = profiler_rows(source)
             if isinstance(decoded, dict):
                 decoded = cast(Record, decoded).get("hotspots")
             if not isinstance(decoded, list):
@@ -760,6 +781,12 @@ def _encode(markdown: str, as_json: bool) -> str:
 
 
 def build_turn0_brief(config: Turn0BriefConfig, *, json_budget: bool = False) -> Turn0Brief:
+    if (
+        type(config.max_chars) is not int
+        or not 1 <= config.max_chars <= _MAX_BYTES
+        or any(type(n) is not int or not 0 <= n <= _ROWS for n in (config.top_k, config.top_n))
+    ):
+        raise ValueError("invalid brief limits")
     tree = summarize_workspace_map(
         config.workspace,
         editable_paths=config.editable_paths,

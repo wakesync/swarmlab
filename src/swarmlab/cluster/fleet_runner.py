@@ -11,8 +11,8 @@ daemons (``robot-swarm-1..6`` at ``http://10.77.0.X:18910``):
   work daemon unless ``allow_same_node_witness`` is set for local debugging,
   in which case receipts are capped at ``LIMITED`` without security acceptance.
 - Enforces a cluster-wide hard USD cap (``max_budget_usd``) through a parent
-  :class:`~swarmlab.harness.live_agent.BudgetMeter`; every rollout additionally
-  has its own per-run cap.
+  meter shared by all processes and restarts of a run ID in the same ledger.
+  Unknown outcomes cost the full reservation. Each rollout also has its own cap.
 - Replays the ledger frontier from eligible attested receipts only
   (security-accepted, at or above ``evidence_floor``) after every verdict and
   hands the best metric plus a neutralized, untrusted hint to later workers.
@@ -81,6 +81,7 @@ from swarmlab.cluster.fleet_board import (
     board_node_id,
     board_slug,
 )
+from swarmlab.cluster.fleet_budget import FleetBudget, FleetBudgetError
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
     board_post_event,
@@ -132,6 +133,7 @@ from swarmlab.contracts.ledger_db import (
     SNAPSHOT_LOCK_TIMEOUT_REASON,
     STARTUP_LOCK_TIMEOUT_S,
     LedgerUnavailableError,
+    SnapshotLockTimeoutError,
     load_niche,
     lock_timeout,
     save_niche,
@@ -267,6 +269,9 @@ _FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
 )
 BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
 _STATUS_LOCK_TIMEOUT_S = 2.0
+_FINAL_BUDGET_TIMEOUT = "final budget snapshot unavailable"
+_FINAL_BUDGET_INVALID = "invalid final budget record"
+_SHARED_STATUS_ERROR = "shared_status_unavailable"
 _STATUS_RUNS_KEPT = 32
 _JAIL_ERROR = (
     "verified_oracle requires an independent healthy Witness reporting jailed_verify=true "
@@ -1656,7 +1661,13 @@ class FleetSummary:
                 "verify_wall_ms": round(self.witness_verify_wall_ms, 3),
                 "retries_429": self.witness_429_retries,
             }
-        if self.infrastructure_error and not self.promoted and not self.submitted:
+        # A failed shared mirror is a local publication diagnostic, not a
+        # reason to retry work already reported by the event and own snapshot.
+        if (
+            self.infrastructure_error not in (None, _SHARED_STATUS_ERROR)
+            and not self.promoted
+            and not self.submitted
+        ):
             out["infra_error"] = True
             out["infra_error_reason"] = self.infrastructure_error
         if self.slot_failures:
@@ -1869,7 +1880,6 @@ class FleetRunner:
             raise ValueError("witness_host conflicts with allow_same_host_witness")
         if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
-        self._budget = BudgetMeter(config.max_budget_usd)
         self._stop = threading.Event()
         self._launch_done = threading.Event()
         self._lock = threading.RLock()
@@ -1882,6 +1892,7 @@ class FleetRunner:
         # unique across restarts of the same run_id, with or without a board.
         self.generation = secrets.token_hex(4)
         self._phase = "running"
+        self._terminal_budget: dict[str, float | int] | None = None
         self._summary = FleetSummary()
         self._scout_completed = 0
         self._scouting = config.scout_episodes > 0
@@ -1955,6 +1966,15 @@ class FleetRunner:
             ensure_ledger(config.ledger_root, audit=True)
         for task in config.tasks:
             self._refresh_frontier(task.problem, timeout=STARTUP_LOCK_TIMEOUT_S)
+        self._budget = FleetBudget(
+            config.ledger_root,
+            config.run_id,
+            config.max_budget_usd,
+            board=config.board,
+            telemetry=config.telemetry_db,
+            status=config.status_path,
+            journals=config.journal_dir,
+        )
 
     def _init_niche_archive(self) -> None:
         config = self._config
@@ -2429,7 +2449,10 @@ class FleetRunner:
             frontier=tuple(frontier),
         )
 
-    def status(self) -> dict[str, object]:
+    def status(self, *, required: bool = True) -> dict[str, object]:
+        return self._status_with_budget(self._budget.status(required=required))
+
+    def _status_with_budget(self, budget: dict[str, float | int]) -> dict[str, object]:
         with self._lock:
             summary = self._summary.to_dict()
             pending = self._pending
@@ -2442,12 +2465,7 @@ class FleetRunner:
             "mode": "daemon" if self._config.daemon else "episodes",
             "episodes_target": None if self._config.daemon else self._config.episodes,
             "concurrency": self._config.concurrency,
-            "budget": {
-                "cap_usd": self._budget.cap_usd,
-                "spent_usd": round(self._budget.spent_usd, 8),
-                "remaining_usd": round(self._budget.remaining_usd, 8),
-                "held_calls": self._budget.held_calls,
-            },
+            "budget": budget,
             "summary": summary,
             "nodes": [
                 {
@@ -2512,20 +2530,43 @@ class FleetRunner:
         path = self._config.status_path
         if path is None:
             return
-        status = self.status()
-        status["best_scope"] = self._best_scope()
-        status["problem_digest"] = self._problem_digest()
-        # Siblings share ``path``, so each generation also keeps its own snapshot.
-        own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
+        # Keep the no-argument hook used by status observers. Only a
+        # terminal publication needs a mandatory read and ledger write.
+        final = self._phase == "stopped"
         try:
+            if final and self._terminal_budget is not None:
+                status = self._status_with_budget(self._terminal_budget)
+            else:
+                status = self.status(required=final)
+            status["best_scope"] = self._best_scope()
+            status["problem_digest"] = self._problem_digest()
+            # Siblings share ``path``, so each generation also keeps its own snapshot.
+            own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
             self._replace_status(own, status)
             _prune_status(own.parent)
-            # The ledger write lock only orders the shared snapshot. Nothing is written to it.
-            with transaction(self._config.ledger_root, write=True, timeout=_STATUS_LOCK_TIMEOUT_S):
+        except LedgerUnavailableError as exc:
+            if final:
+                self._final_read_failed(exc)
+            else:
+                logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+            return
+        # The generation snapshot is authoritative. Failure of this second,
+        # shared copy must not revise a confirmed outcome after publication.
+        try:
+            timeout = STARTUP_LOCK_TIMEOUT_S if final else _STATUS_LOCK_TIMEOUT_S
+            with transaction(self._config.ledger_root, write=True, timeout=timeout):
                 self._merge_best(path, status)
                 self._replace_status(path, status)
-        except LedgerUnavailableError as exc:
-            logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+        except OSError as exc:
+            if not final:
+                if not isinstance(exc, LedgerUnavailableError):
+                    raise
+                logging.getLogger(__name__).warning("Shared status snapshot skipped: %s", exc)
+                return
+            logging.getLogger(__name__).error("Shared status update failed for %s: %s", path, exc)
+            with self._lock:
+                if self._summary.infrastructure_error is None:
+                    self._summary.note_infrastructure(_SHARED_STATUS_ERROR)
 
     def _problem_digest(self) -> str | None:
         """SHA-256 hex digest of the active problem spec(s), or None if unavailable."""
@@ -2643,10 +2684,19 @@ class FleetRunner:
             self._summary.episodes_started = self._issued - len(self._returned)
             self._scout_done.notify_all()
 
-    def _budget_stop_check(self, outcome: LiveRunOutcome) -> None:
-        if self._budget.exhausted:
-            self.stop("cluster budget exhausted")
-        elif outcome.status == "budget_exhausted" and outcome.turns == 0:
+    def _budget_stop_check(self, outcome: LiveRunOutcome | None = None) -> None:
+        try:
+            reason = self._budget.stop_reason(starting=outcome is None, required=outcome is None)
+        except SnapshotLockTimeoutError as exc:
+            if outcome is None:
+                raise
+            logging.getLogger(__name__).warning("Budget stop check skipped: %s", exc)
+            return
+        if reason:
+            if reason == "cluster budget overrun":
+                logging.getLogger(__name__).error("Provider exceeded the fleet reservation ceiling")
+            self.stop(reason)
+        elif outcome and outcome.status == "budget_exhausted" and outcome.turns == 0:
             # Not even one call fit: either the cluster or the per-run cap is too small.
             self.stop("budget exhausted before first call")
 
@@ -3837,6 +3887,42 @@ class FleetRunner:
         logging.getLogger(__name__).error("Worker %s ended with %s", slot, error)
         self._emit("run.lifecycle", {"phase": "warning", "failed_slot": slot, "error_type": error})
 
+    def _final_read_failed(self, exc: LedgerUnavailableError | FleetBudgetError) -> None:
+        logging.getLogger(__name__).error("Final fleet snapshot failed: %s", exc)
+        with self._lock:
+            damaged = isinstance(exc, FleetBudgetError)
+            self._summary.note_infrastructure("invalid_budget_record" if damaged else exc.reason)
+            if self._summary.stop_reason not in (
+                _JAIL_ERROR,
+                "cluster budget overrun",
+                _FINAL_BUDGET_INVALID,
+            ):
+                self._summary.stop_reason = (
+                    _FINAL_BUDGET_INVALID if damaged else _FINAL_BUDGET_TIMEOUT
+                )
+
+    def _final_budget_check(self) -> None:
+        # The worker, replay and gateway drains are complete. Do not reopen
+        # admission or start another drain just to record the terminal reason.
+        try:
+            reason = self._budget.stop_reason(starting=False, required=True)
+        except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
+            self._final_read_failed(exc)
+            return
+        if reason:
+            self._apply_final_budget(reason)
+
+    def _apply_final_budget(self, reason: str) -> None:
+        with self._lock:
+            previous = self._summary.stop_reason
+            if not previous and self._summary.slot_failures:
+                previous = f"worker {self._summary.slot_failures[0]}"
+            if previous == _JAIL_ERROR or (previous and reason != "cluster budget overrun"):
+                return
+            self._summary.stop_reason = reason
+        if previous and previous != reason:
+            logging.getLogger(__name__).error("Final overrun replaces stop reason: %s", previous)
+
     def _end_reason(self) -> str:
         """Why a run ended that nobody stopped."""
         if self._summary.slot_failures:
@@ -3864,6 +3950,7 @@ class FleetRunner:
 
     def _run_fleet(self) -> FleetSummary:
         config = self._config
+        self._budget_stop_check()
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
         discovered = {(n.node_name or "").strip().lower() for n in self._pool.nodes}
         missing = sorted(set(config.witness_hosts) - discovered)
@@ -3968,18 +4055,32 @@ class FleetRunner:
                 try:
                     status_stop.set()
                     ticker.join(timeout=5)
+                    self._final_budget_check()
                     with self._lock:
                         self._phase = "stopped"
                         if self._drain_timer is not None:
                             self._drain_timer.cancel()
                         if not self._summary.stop_reason:
                             self._summary.stop_reason = self._end_reason()
+                    # Read before emitting the finished event so a timeout cannot
+                    # publish success. Reuse that read in the terminal write.
+                    if config.status_path is not None:
+                        try:
+                            self._terminal_budget = self._budget.status(required=True)
+                        except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
+                            self._final_read_failed(exc)
+                        else:
+                            # A peer may have settled between the two reads.
+                            if self._terminal_budget["overrun_usd"]:
+                                self._apply_final_budget("cluster budget overrun")
+                    with self._lock:
                         final = self._summary.to_dict()
                     self._emit(
                         "run.lifecycle",
                         {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
                     )
-                    self.write_status()
+                    if config.status_path is None or self._terminal_budget is not None:
+                        self.write_status()
                 except BaseException as cleanup_error:
                     if interrupted is None:
                         raise
@@ -4642,7 +4743,12 @@ class _StatusServer:
                 elif path == "/api/state":
                     self._json(200, owner.state_payload())
                 elif path == "/api/fleet":
-                    self._json(200, owner._runner.status())
+                    try:
+                        status = owner._runner.status(required=False)
+                    except SnapshotLockTimeoutError:
+                        self._json(503, {"error": "fleet budget busy; retry later"})
+                    else:
+                        self._json(200, status)
                 elif path == "/api/events":
                     self._events()
                 else:
@@ -4874,7 +4980,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--episodes", type=int, help="Run exactly N episodes, then exit.")
     mode.add_argument("--daemon", action="store_true", help="Run continuously until stopped.")
-    parser.add_argument("--max-budget-usd", type=float, required=True)
+    parser.add_argument(
+        "--max-budget-usd",
+        type=float,
+        required=True,
+        help="Lifetime cap for this run ID in --ledger, with or without a board. "
+        "On resume the new cap applies to the total already spent, including unresolved calls.",
+    )
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
     parser.add_argument("--max-turns", type=int, default=None, help="Default: 24.")
     parser.add_argument("--harness-profile", choices=("v1", "v2"), default="v1")
@@ -5045,7 +5157,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-id",
         default=None,
-        help="Run id (default: a fresh UTC timestamp). With --board-db, pass the same "
+        help="Run id (default: UTC timestamp plus random suffix). With --board-db, pass the same "
         "explicit id plus the same --board-key-env seed to resume a board run.",
     )
     parser.add_argument(
@@ -5568,9 +5680,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
     floor_name = cast(str | None, getattr(args, "evidence_floor", None))
     if floor_name is not None and floor_name not in EVIDENCE_FLOOR_CHOICES:
         raise ValueError(f"invalid --evidence-floor {floor_name!r}")
-    run_id = args.run_id or datetime.now(UTC).strftime(
-        "fleet-%Y%m%dt%H%M%Sz" if board is not None else "fleet-%Y%m%dT%H%M%SZ"
-    )
+    stamp = "fleet-%Y%m%dt%H%M%Sz" if board is not None else "fleet-%Y%m%dT%H%M%SZ"
+    run_id = args.run_id or f"{datetime.now(UTC).strftime(stamp)}-{secrets.token_hex(4)}"
     extra: dict[str, Any] = {
         key: getattr(args, key)
         for key in ("handoff", "min_delta", "noise_floor_ratio", "min_witness_replicates")
@@ -5804,7 +5915,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"error: {_JAIL_ERROR}\n")
         return code
     sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
-    return 0
+    # Drain normally and keep the summary, but do not report a provider
+    # ceiling violation as a successful completion to the caller.
+    return (
+        1
+        if summary.stop_reason
+        in ("cluster budget overrun", _FINAL_BUDGET_TIMEOUT, _FINAL_BUDGET_INVALID)
+        else 0
+    )
 
 
 if __name__ == "__main__":

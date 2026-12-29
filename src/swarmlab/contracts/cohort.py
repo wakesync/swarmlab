@@ -15,6 +15,7 @@ BoardScope = Literal["shared", "cohort_only", "isolated"]
 
 CohortSlug = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 _MAX_TOTAL_AGENTS = 2000
+_MAX_SEED = 2**63 - 1
 # Well within SQLite INTEGER, with exact microdollar round trips at the USD API.
 MAX_BUDGET_MICROS = 10**15
 
@@ -46,7 +47,7 @@ class CohortSpec(BaseModel):
     system_prompt_ref: str = Field(
         max_length=256, pattern=r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*(\.[A-Za-z0-9_-]+)?$"
     )
-    seed_offset: int = Field(default=0, strict=True, ge=0)
+    seed_offset: int = Field(default=0, strict=True, ge=0, le=_MAX_SEED)
 
     @field_validator("label", "model_id", "provider", "system_prompt_ref")
     @classmethod
@@ -63,9 +64,10 @@ class CohortRunPlan(BaseModel):
 
     run_id: CohortSlug
     arena_id: CohortSlug
-    cohorts: tuple[CohortSpec, ...] = Field(min_length=1)
+    # Every cohort has at least one agent, so more cohorts than agents cannot be valid.
+    cohorts: tuple[CohortSpec, ...] = Field(min_length=1, max_length=_MAX_TOTAL_AGENTS)
     total_agents: int = Field(strict=True, ge=1, le=_MAX_TOTAL_AGENTS)
-    shared_seed: int = Field(strict=True, ge=0)
+    shared_seed: int = Field(strict=True, ge=0, le=_MAX_SEED)
     max_budget_usd: float = Field(gt=0.0)
 
     @field_validator("max_budget_usd", mode="before")

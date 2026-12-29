@@ -18,6 +18,7 @@ from typing import Final, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from swarmlab.contracts._bounded import MAX_FILE_BYTES, require_len
 from swarmlab.contracts.harness_policy import loads_strict_json, read_regular_file
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
@@ -40,6 +41,15 @@ __all__ = [
 PACK_SPEC_KIND: Final[Literal["swarmlab.pack_spec.v1"]] = "swarmlab.pack_spec.v1"
 PACK_SPEC_HASH_DOMAIN: Final[str] = "swarmlab:pack_spec:v1"
 MAX_PACK_SPEC_BYTES: Final[int] = 256 * 1024
+_MAX_PATHS: Final[int] = 4096
+_MAX_ARGS: Final[int] = 4096
+# Linux refuses a single argument of 128 KiB or more, including its NUL.
+_MAX_ARG_BYTES: Final[int] = 128 * 1024 - 1
+_MAX_ARGV_BYTES: Final[int] = 1024 * 1024
+_MAX_KEYS: Final[int] = 1024
+_MAX_TAGS: Final[int] = 1024
+_MAX_LABEL_CHARS: Final[int] = 1024
+_MAX_FIELDS: Final[int] = 64
 
 type NetworkMode = Literal["none", "allowlist"]
 type ParseMode = Literal["json_stdout", "exit_code"]
@@ -85,6 +95,7 @@ def _validate_path_globs(value: object, label: str, *, allow_empty: bool) -> tup
     raw_items = cast("list[object] | tuple[object, ...]", value)
     if not allow_empty and not raw_items:
         raise ValueError(f"{label} must contain at least one path glob")
+    require_len(label, raw_items, _MAX_PATHS)
     seen: set[str] = set()
     normalized: list[str] = []
     for item in raw_items:
@@ -119,18 +130,29 @@ def _validate_argv(value: object) -> tuple[str, ...]:
     raw_items = cast("list[object] | tuple[object, ...]", value)
     if not raw_items:
         raise ValueError("verify.command must be non-empty")
+    require_len("verify.command", raw_items, _MAX_ARGS)
+    total = 0
     out: list[str] = []
     for index, item in enumerate(raw_items):
         if type(item) is not str:
             raise ValueError("verify.command entries must be strings")
         if not item:
             raise ValueError("verify.command entries must be non-empty")
+        if len(item) > _MAX_ARG_BYTES:
+            raise ValueError(f"verify.command entry exceeds {_MAX_ARG_BYTES} bytes")
         for char in item:
             code = ord(char)
             if code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
                 raise ValueError("verify.command contains a forbidden control character")
         if index == 0 and not item.strip():
             raise ValueError("verify.command executable must not be whitespace")
+        size = len(item.encode("utf-8"))
+        total += size
+        if size > _MAX_ARG_BYTES or total > _MAX_ARGV_BYTES:
+            raise ValueError(
+                f"verify.command exceeds {_MAX_ARG_BYTES} bytes per entry "
+                f"or {_MAX_ARGV_BYTES} bytes in total"
+            )
         out.append(item)
     return tuple(out)
 
@@ -139,11 +161,14 @@ def _validate_unique_keys(value: object, label: str) -> tuple[str, ...]:
     if not isinstance(value, list | tuple):
         raise ValueError(f"{label} must be a list or tuple of strings")
     raw_items = cast("list[object] | tuple[object, ...]", value)
+    require_len(label, raw_items, _MAX_KEYS)
     seen: set[str] = set()
     out: list[str] = []
     for item in raw_items:
         if type(item) is not str:
             raise ValueError(f"{label} entries must be strings")
+        if len(item) > _MAX_LABEL_CHARS:
+            raise ValueError(f"{label} entry exceeds {_MAX_LABEL_CHARS} characters")
         _validate_identifier(item, label)
         if item in seen:
             raise ValueError(f"duplicate entry in {label}: {item!r}")
@@ -156,11 +181,14 @@ def _validate_tags(value: object) -> tuple[str, ...]:
     if not isinstance(value, list | tuple):
         raise ValueError("tags must be a list or tuple of strings")
     raw_items = cast("list[object] | tuple[object, ...]", value)
+    require_len("tags", raw_items, _MAX_TAGS)
     seen: set[str] = set()
     out: list[str] = []
     for item in raw_items:
         if type(item) is not str:
             raise ValueError("tags entries must be strings")
+        if len(item) > _MAX_LABEL_CHARS:
+            raise ValueError(f"tag exceeds {_MAX_LABEL_CHARS} characters")
         _validate_text(item, "tag", allow_newlines=False)
         if item != item.strip():
             raise ValueError(f"tag must not have leading or trailing whitespace: {item!r}")
@@ -460,16 +488,32 @@ class DeclarativePackSpec(BaseModel):
 
 
 def parse_pack_spec(raw: str | Mapping[str, object]) -> DeclarativePackSpec:
-    """Strictly parse and validate a declarative pack spec from JSON text or a mapping."""
+    """Strictly parse and validate a declarative pack spec from JSON text or a mapping.
+
+    JSON text is limited to ``MAX_PACK_SPEC_BYTES``. Use :func:`load_pack_spec` with
+    ``max_bytes`` to accept a larger file.
+    """
+    return _parse(raw, MAX_PACK_SPEC_BYTES)
+
+
+def _parse(raw: str | Mapping[str, object], max_bytes: int) -> DeclarativePackSpec:
     raw_obj = cast(object, raw)
     parsed: object
     if isinstance(raw_obj, str):
+        if (
+            len(raw_obj) > max_bytes
+            or len(raw_obj.encode("utf-8", errors="surrogatepass")) > max_bytes
+        ):
+            raise PackSpecError(f"pack spec JSON exceeds {max_bytes} bytes")
         try:
-            parsed = loads_strict_json(raw_obj)
+            parsed = loads_strict_json(raw_obj, finite=True)
         except ValueError as exc:
             raise PackSpecError(f"malformed pack spec JSON: {exc}") from exc
     elif isinstance(raw_obj, Mapping):
-        parsed = dict(cast("Mapping[object, object]", raw_obj))
+        fields = cast("Mapping[object, object]", raw_obj)
+        if len(fields) > _MAX_FIELDS:
+            raise PackSpecError(f"pack spec exceeds {_MAX_FIELDS} fields")
+        parsed = dict(fields)
     else:
         raise PackSpecError("pack spec input must be a JSON string or mapping")
 
@@ -490,8 +534,8 @@ def load_pack_spec(
     max_bytes: int = MAX_PACK_SPEC_BYTES,
 ) -> DeclarativePackSpec:
     """Load and fail-closed validate a ``swarmlab.pack_spec.v1`` JSON file."""
-    if type(max_bytes) is not int or max_bytes < 1:
-        raise PackSpecError("max_bytes must be a positive integer")
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FILE_BYTES:
+        raise PackSpecError(f"max_bytes must be a positive integer up to {MAX_FILE_BYTES}")
     file_path = Path(path)
     try:
         raw = read_regular_file(file_path, max_bytes=max_bytes)
@@ -503,4 +547,4 @@ def load_pack_spec(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise PackSpecError(f"pack spec is not valid UTF-8: {file_path}") from exc
-    return parse_pack_spec(text)
+    return _parse(text, max_bytes)

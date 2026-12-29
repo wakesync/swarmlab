@@ -52,10 +52,18 @@ class Limits:
     max_queued: int = 100
     max_witness_attempts: int = 3
     running_lease_ttl_s: int = 120
+    # Checks in progress plus Witness calls that outlived theirs, for each service. Four times
+    # the default workers: 12 calls can hang before fewer than 4 checks run at once.
+    max_witness_checks: int = 16
+    # Accepted submissions of one bounty that have no receipt yet. Twice the default queue: a
+    # full queue still fits while as many results wait for an earlier commitment.
+    max_waiting_per_bounty: int = 200
 
     def __post_init__(self) -> None:
         if min(vars(self).values()) < 1:
             raise ValueError("limits must be >= 1")
+        if self.max_witness_checks < self.workers:
+            raise ValueError("max_witness_checks must be >= workers")
 
 
 class BountySpec(BaseModel):
