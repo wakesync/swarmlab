@@ -50,7 +50,14 @@ from swarmlab.adapters.yukon_commit_golf import (
     verify_yukon_commit_golf_pack,
 )
 from swarmlab.cluster import fleet_runner, worker_daemon
-from swarmlab.contracts import Attempt, LedgerStore, ProblemSpec, Verdict, VerificationReceipt
+from swarmlab.contracts import (
+    Attempt,
+    LedgerStore,
+    ProblemSpec,
+    Verdict,
+    VerificationReceipt,
+    sha256_text,
+)
 from swarmlab.harness.live_agent import VMShape, is_eligible_receipt
 from swarmlab.sandbox.firecracker import validate_kernel
 
@@ -466,6 +473,7 @@ def export_bundles(
     problem = build_problem(track_name)
     store = LedgerStore(ledger_root)
     attempts = {attempt.attempt_id: attempt for attempt in store.list_attempts(problem.problem_id)}
+    command = sha256_text(shlex.join(problem.verifier.command))
     skipped: dict[str, str] = {}
     found: dict[str, tuple[Attempt, VerificationReceipt, dict[str, object]]] = {}
     refused: set[str] = set()
@@ -481,6 +489,14 @@ def export_bundles(
             continue
         if attempt_id in refused:
             skipped[attempt_id] = "another replay rejected this attempt"
+            continue
+        # attempt_id is not signed. A proof belongs to the patch and command that it names.
+        patch_sha256 = sha256_text(attempt.patch_diff)
+        if any(
+            r.patch_sha256 not in (None, patch_sha256) or r.command_sha256 not in (None, command)
+            for r in receipts
+        ):
+            skipped[attempt_id] = "receipt is for another patch or verifier command"
             continue
         eligible = [receipt for receipt in receipts if is_eligible_receipt(receipt)]
         if not eligible:

@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -29,12 +30,14 @@ from swarmlab.contracts import (
     EvidenceLevel,
     LedgerStore,
     ModelInfo,
+    ProblemSpec,
     SandboxKind,
     Verdict,
     VerificationReceipt,
     compute_attempt_id,
     compute_receipt_id,
 )
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACKS = [track.track_name for track in list_tracks()]
@@ -378,6 +381,7 @@ def _record(
     replicate: int = 0,
     bits: int = 120,
     metric: float | None = None,
+    edit: Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt] | None = None,
 ) -> str:
     problem = runner.build_problem(track_name)
     file = path or f"{get_track(track_name).submission_dir}/README.md"
@@ -416,6 +420,8 @@ def _record(
         replayed_from_base_sha=problem.base_sha,
         verified_at=now,
     )
+    if edit is not None:
+        receipt = edit(receipt, problem, attempt)
     store.save_attempt(attempt)
     store.save_receipt(receipt.model_copy(update={"receipt_id": compute_receipt_id(receipt)}))
     return attempt.attempt_id
@@ -488,6 +494,61 @@ def test_export_rejects_replicates_that_disagree(tmp_path: Path) -> None:
     assert all("replicates disagree" in result["skipped"][name] for name in disagree)
     assert "security" in result["skipped"][weak]
     assert {path.name for path in (tmp_path / "bundles").iterdir()} == {agree, ignored}
+
+
+@pytest.mark.parametrize(
+    "level", [EvidenceLevel.LIMITED, EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+)
+def test_export_labels_only_proven_evidence(tmp_path: Path, level: EvidenceLevel) -> None:
+    store = LedgerStore(tmp_path / "ledger")
+    base = get_track("product")
+    cycles, size = base.baseline_prover_cycles // 2, base.baseline_proof_bytes
+
+    def sign(
+        r: VerificationReceipt, p: ProblemSpec, a: Attempt, **options: Any
+    ) -> VerificationReceipt:
+        high = r.model_copy(update={"evidence_level": level})
+        return sign_receipt(high, p, a, hostile=(REJECT_CMD,), **options)
+
+    def moved(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return sign(r, p, a.model_copy(update={"patch_diff": "another patch"}))
+
+    def weaker(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        verifier = p.verifier.model_copy(update={"command": ("true",)})
+        return sign(r, p.model_copy(update={"verifier": verifier}), a)
+
+    def add(label: str, edit: Callable[..., VerificationReceipt]) -> str:
+        return _record(store, "product", label, cycles, size, edit=edit)
+
+    good = add("good", sign)
+    unproven = {
+        add("legacy", lambda r, p, a: sign(r, p, a, legacy=True)),
+        add(
+            "tampered",
+            lambda r, p, a: seal(sign(r, p, a).model_copy(update={"signature_hex": "1" * 128})),
+        ),
+    }
+    plain = add("unsigned", lambda r, _p, _a: r.model_copy(update={"evidence_level": level}))
+    if level is not EvidenceLevel.LIMITED:
+        unproven.add(plain)
+        unproven.add(
+            add(
+                "relabelled",
+                lambda r, p, a: seal(
+                    sign_receipt(r, p, a, hostile=()).model_copy(update={"evidence_level": level})
+                ),
+            )
+        )
+    foreign = {add("moved", moved), add("weaker", weaker)}
+
+    result = runner.export_bundles(tmp_path / "ledger", tmp_path / "bundles", "product")
+    exported = {Path(item).name for item in result["exported"]}
+    assert exported == {good} | ({plain} - unproven)
+    assert set(result["skipped"]) == unproven | foreign
+    assert all("accepted Firecracker Witness" in result["skipped"][name] for name in unproven)
+    assert all("another patch" in result["skipped"][name] for name in foreign)
+    bundle = json.loads((tmp_path / "bundles" / good / "bundle.json").read_text())
+    assert bundle["evidence_level"] == level.name
 
 
 def test_export_only_needs_a_ledger(tmp_path: Path) -> None:
