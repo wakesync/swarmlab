@@ -198,6 +198,13 @@ amount or id. Differences up to 1 s are tolerated unless the table says otherwis
 |                                  | episode. Port turns continue |                                |
 |                                  | the numbering, up to the     |                                |
 |                                  | leg's stale_port_attempted.  |                                |
+|                                  | The first may skip one for   |                                |
+|                                  | a failed model call. A lost  |                                |
+|                                  | turn with no cost can thus   |                                |
+|                                  | go unnoticed. A failed port  |                                |
+|                                  | call can leave room for a    |                                |
+|                                  | session turn moved past      |                                |
+|                                  | session end.                 |                                |
 +----------------------------------+------------------------------+--------------------------------+
 | Event order across episodes      | The first recorded model     | Spend curve withheld           |
 |                                  | turn of a seeded episode     |                                |
@@ -208,11 +215,11 @@ amount or id. Differences up to 1 s are tolerated unless the table says otherwis
 |                                  | stale_port_succeeded, check  |                                |
 |                                  | the first of oracle start,   |                                |
 |                                  | screen or completion.        |                                |
-|                                  | A merge can apply but go     |                                |
-|                                  | unused: a turn before the    |                                |
-|                                  | original seed's verdict then |                                |
-|                                  | goes unnoticed. Session      |                                |
-|                                  | start is not compared.       |                                |
+|                                  | No turn of that episode is   |                                |
+|                                  | compared with any seed's     |                                |
+|                                  | verdict, even if the merge   |                                |
+|                                  | went unused. Session start   |                                |
+|                                  | is not compared.             |                                |
 +----------------------------------+------------------------------+--------------------------------+
 | Ledger publication order         | Each decision's score to     | Ledger refused                 |
 |                                  | beat. Swapping batches that  |                                |
@@ -1371,7 +1378,9 @@ def _note_order(out: _Telemetry, seq: int, data: Record) -> None:
         if previous == _STEPS["vm.session", "deleted"]:
             # A port is a separate conversation after deletion. Its allowance
             # is only known once this episode's completion arrives.
-            out.disorder |= last < 0 or number != last + 1
+            # A failed final model call advances the loop counter without a turn event.
+            limit = last + (2 if not out.late_turns[episode] else 1)
+            out.disorder |= last < 0 or number is None or not last < number <= limit
             out.late_turns[episode] += 1
             step = previous
     elif name == "vm.session" and phase == "deleted":

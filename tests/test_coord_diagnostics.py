@@ -3434,7 +3434,13 @@ def test_cli_is_deterministic_and_read_only(tmp_path: Path) -> None:
 
 
 def _salvage_study(
-    tmp_path: Path, ports: int, *, failed: bool = False, merges: int = 0, fallback: bool = False
+    tmp_path: Path,
+    ports: int,
+    *,
+    failed: bool = False,
+    merges: int = 0,
+    fallback: bool = False,
+    skipped: int = 0,
 ) -> list[RunInput]:
     """The last episode works across two promotions and may port after each one."""
     swarm_plan = Plan(
@@ -3480,14 +3486,27 @@ def _salvage_study(
                 )
                 emit(event, "vm.session", phase="deleted")
             if event.tick == 20 and event.payload["event"] == "llm.turn" and ports == 2:
-                emit(event, "llm.turn", turn=1, cost_usd=0.125, cost_source="pricing")
+                emit(event, "llm.turn", turn=1 + skipped, cost_usd=0.125, cost_source="pricing")
             if event.tick == 30 and event.payload["event"] == (
                 "leg.completed" if failed else "frontier.update"
             ):
                 if ports:
-                    emit(event, "llm.turn", turn=ports, cost_usd=0.125, cost_source="pricing")
+                    emit(
+                        event,
+                        "llm.turn",
+                        turn=ports + skipped,
+                        cost_usd=0.125,
+                        cost_source="pricing",
+                    )
                 if not failed:
                     emit(event, "oracle.started", attempt_id=leg.payload["attempt_id"])
+                    emit(
+                        event,
+                        "witness.screen",
+                        attempt_id=leg.payload["attempt_id"],
+                        patch_sha256=sha256_text(_sample_patch(value="4")),
+                        escalated=True,
+                    )
             payload = event.payload | counters if event == leg else event.payload
             store.append(
                 event.run_id, kind=event.kind, tick=event.tick, ts_ms=event.ts_ms, payload=payload
@@ -3496,16 +3515,39 @@ def _salvage_study(
 
 
 @pytest.mark.parametrize(
-    "case", ["failed-port", "rebase", "port", "two-ports", "merge-then-fallback", "unused-merge"]
+    "case",
+    [
+        "failed-port",
+        "rebase",
+        "port",
+        "two-ports",
+        "skip-one",
+        "two-ports-skip-one",
+        "merge-then-fallback",
+        "unused-merge",
+    ],
 )
 def test_salvage_spend_order(tmp_path: Path, case: str) -> None:
-    ports = {"failed-port": 1, "port": 1, "two-ports": 2, "merge-then-fallback": 1}.get(case, 0)
+    ports = {
+        "failed-port": 1,
+        "port": 1,
+        "two-ports": 2,
+        "skip-one": 1,
+        "two-ports-skip-one": 2,
+        "merge-then-fallback": 1,
+    }.get(case, 0)
     failed = case == "failed-port"
-    # An unused mechanical merge also counts. A misplaced turn before the original
-    # seed's verdict is indistinguishable from a legitimate change of seed here.
+    # A merge (even unused) or a successful port replaces the turn check:
+    # no turn of this episode is compared with any seed verdict. A failed
+    # call can also leave a spare allowance for a misplaced session turn.
     fallback = case in ("merge-then-fallback", "unused-merge")
     inputs = _salvage_study(
-        tmp_path, ports, failed=failed, merges=int(case == "rebase" or fallback), fallback=fallback
+        tmp_path,
+        ports,
+        failed=failed,
+        merges=int(case == "rebase" or fallback),
+        fallback=fallback,
+        skipped=int(case.endswith("skip-one")),
     )
     report = analyze(inputs)
     swarm = run_of(report, "swarm")
@@ -3526,6 +3568,13 @@ def test_salvage_spend_order(tmp_path: Path, case: str) -> None:
         "unnumbered",
         "repeat",
         "gap",
+        "skip-two",
+        "lower",
+        "no-session-turn",
+        "lost-completion",
+        "no-attempt-count",
+        "attempt-only",
+        "seed-after-screen",
         "after-start",
         "after-verdict",
         "before-session",
@@ -3540,13 +3589,23 @@ def test_salvage_spend_order(tmp_path: Path, case: str) -> None:
     ],
 )
 def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
-    rebase = case in ("seed-after-start", "no-salvage")
-    inputs = _salvage_study(tmp_path, 0 if rebase else 2, merges=int(case == "seed-after-start"))
+    early_check = case in ("seed-after-start", "seed-after-screen")
+    ports = 0 if early_check or case == "no-salvage" else 2
+    # An unseeded failed port isolates the completion check from seed order.
+    failed = case in ("lost-completion", "no-attempt-count")
+    inputs = _salvage_study(
+        tmp_path,
+        1 if failed else ports,
+        failed=failed,
+        merges=int(early_check),
+        skipped=2 if case == "skip-two" else 0,
+    )
     run = inputs[1].path
 
     def move(events: list[SwarmEvent]) -> list[SwarmEvent]:
-        if case == "seed-after-start":
-            start = events.pop(_find(events, 2, "oracle.started"))
+        if early_check:
+            name = "witness.screen" if case == "seed-after-screen" else "oracle.started"
+            start = events.pop(_find(events, 2, name))
             events.insert(_find(events, 1, "oracle.verdict"), start)
         elif case == "before-session":
             start = events.pop(_find(events, 2, "vm.session", "started"))
@@ -3557,15 +3616,29 @@ def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
             events.insert(_find(events, 2, target) + 1, turn)
         return events
 
-    def damage(event: SwarmEvent) -> dict[str, Any]:
+    def damage(event: SwarmEvent) -> dict[str, Any] | None:
         payload = event.payload.copy()
+        if str(payload.get("rollout_id")).endswith("-000002") and payload.get("turn") == 0:
+            if case == "lower":
+                payload["turn"] = 2
+            if case == "no-session-turn":
+                return None
+        if case == "no-session-turn" and payload.get("turn") in (1, 2):
+            # Keep the cost totals intact and start at zero after deletion.
+            payload.update(turn=payload["turn"] - 1, cost_usd=0.1875)
         if payload.get("turn") == 2:
             if case == "unnumbered":
                 del payload["turn"]
             elif case in ("repeat", "gap"):
                 payload["turn"] = 1 if case == "repeat" else 3
         if payload.get("stale_port_attempted"):
-            if case == "missing":
+            if case == "lost-completion":
+                return None
+            if case == "no-attempt-count":
+                del payload["stale_port_attempted"]
+            elif case == "attempt-only":
+                payload["stale_port_succeeded"] = 0
+            elif case == "missing":
                 del payload["stale_rebase_merged"]
             elif case in ("negative", "float", "bool"):
                 payload["stale_rebase_merged"] = {"negative": -1, "float": 0.0, "bool": False}[case]
@@ -3578,7 +3651,11 @@ def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
                 payload["stale_rebase_merged"] = 1
         return {"payload": payload}
 
-    if case in ("seed-after-start", "before-session", "after-start", "after-verdict"):
+    if early_check or case in ("before-session", "after-start", "after-verdict"):
+        if case == "seed-after-screen":
+            _rewrite_telemetry(
+                run, lambda e: None if e.payload["event"] == "oracle.started" else {}
+            )
         _move_events(move)(run)
     elif case != "no-salvage":
         _rewrite_telemetry(run, damage)
