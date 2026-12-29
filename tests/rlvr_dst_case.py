@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from email.message import Message
-from http.client import RemoteDisconnected
+from http.client import BadStatusLine, RemoteDisconnected
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
@@ -45,7 +45,7 @@ from test_live_agent_and_rlvr import workers as workers
 WRITE = {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}}
 READ = {"tool": "read_file", "args": {"path": "value.txt"}}
 FINISH = {"tool": "finish", "args": {"summary": "done"}}
-FAULTS = ("503", "429", "timeout", "drop")
+FAULTS = ("500", "502", "503", "429", "timeout", "drop", "garbled")
 
 
 class Clock:
@@ -80,10 +80,12 @@ def plan(rng: random.Random) -> list[Case]:
     rng.shuffle(cases)
     # Seed-zero regression: a 503 before DELETE does not revoke verified work.
     cases.remove(Case("close", "503"))
-    return [Case("close", "503"), *cases, Case("ok")]
+    return [Case("close", "503"), Case("read"), *cases, Case("write")]
 
 
 def fail(fault: str, req: Request) -> None:
+    if fault == "garbled":
+        raise BadStatusLine("HTTP/")
     if fault == "timeout":
         raise TimeoutError
     if fault == "drop":
@@ -165,6 +167,9 @@ class WorkerLog:
         patch.setattr(server._pool, "release", self.release)
         self.deleted: list[str] = []
         self.calls: list[str] = []
+        self.placement: list[tuple[int, str]] = []
+        self.fail_once: dict[str, int] = {}
+        self.failed_creates = 0
         self.gates: dict[str, Barrier] = {}
         route = live.FakeWorker.route
 
@@ -174,10 +179,18 @@ class WorkerLog:
             name = "delete" if method == "DELETE" else path.rsplit("/", 1)[1]
             if name != "health":
                 self.calls.append(name)
+                self.placement.append((workers.index(worker), name))
             if name == "delete":
                 self.deleted.append(path)
             if name in self.gates:
                 self.gates[name].hold()
+            if name in self.fail_once:
+                if name == "sessions":
+                    self.failed_creates += 1
+                if name == "delete":
+                    # The remote side completed the delete, but its reply failed.
+                    assert route(worker, method, path, body)[0] == 200
+                return self.fail_once.pop(name), {"error": "injected"}
             return route(worker, method, path, body)
 
         patch.setattr(live.FakeWorker, "route", observe)
@@ -188,9 +201,10 @@ class WorkerLog:
         assert all(n.inflight == n.witness_inflight == 0 for n in server._pool.nodes)
         created = sum(w.created for w in self.workers)
         assert len(self.deleted) == len(set(self.deleted)) == created
-        assert self.release.call_count == 2 * created
+        pairs = created + self.failed_creates
+        assert self.release.call_count == 2 * pairs
         assert (
-            sum(bool(call.kwargs.get("witness")) for call in self.release.call_args_list) == created
+            sum(bool(call.kwargs.get("witness")) for call in self.release.call_args_list) == pairs
         )
 
 
@@ -242,14 +256,16 @@ def campaign(
         wire = Wire(
             case,
             10 + 5 * index,
-            case.target == "close" or (case.target != "ok" and rng.choice([False, True])),
+            index == 0
+            or case.target == "write"
+            or (case.target != "read" and rng.choice([False, True])),
         )
         before = log.calls.count("verify")
         with pytest.MonkeyPatch.context() as patch:
             row = wire.rollout(server, patch)
         target = case.target
-        assert target == "ok" or target in wire.calls, (case, wire.calls)
-        valid = target in ("ok", "close")
+        assert target in ("read", "write") or target in wire.calls, (case, wire.calls)
+        valid = target in ("read", "write", "close")
         reward = (2.0 if wire.write else 0.0) if valid else None
         assert row.reward == reward and row.trainable == valid, (case, wire.calls, row.stop_reason)
         if not valid:
@@ -290,6 +306,83 @@ def campaign(
         rewards.append(reward)
         ids.append(expected_tokens(target, wire.tag))
     return trace + check_group(rows, rewards, ids)
+
+
+def contention(
+    server: RLVREnvServer, log: WorkerLog, clock: Clock, rng: random.Random
+) -> list[object]:
+    """Real lock deadlines decide busy replies; no sleep or guessed scheduling window."""
+    log.fail_once["sessions"] = 503
+    with pytest.raises(RLVREnvError) as create:
+        server.reset("toy")
+    assert create.value.status == 502 and log.failed_creates == 1
+    log.drained(server)
+    server._pool.refresh(force=True)
+    eid = cast(str, server.reset("toy")["env_id"])
+    log.fail_once["delete"] = 503
+    assert server.close(eid)["session_released"] is False
+    assert not server.reap_stale()
+    log.drained(server)
+    server._pool.refresh(force=True)
+
+    pairs = [("step", "score"), ("step", "close"), ("score", "reap"), ("failed", "reap")]
+    pairs.append((rng.choice(["step", "score"]), rng.choice(["close", "step"])))
+    rng.shuffle(pairs)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for held, other in pairs:
+            eid = cast(str, server.reset("toy")["env_id"])
+            if held == "score":
+                server.step(eid, WRITE)
+            if held == "failed":
+                log.fail_once["exec"] = 429
+            gate = Barrier()
+            log.gates = {"verify" if held == "score" else "exec": gate}
+            running = (
+                pool.submit(server.score, eid)
+                if held == "score"
+                else pool.submit(server.step, eid, WRITE)
+            )
+            try:
+                assert gate.entered.wait(10)
+                clock.now += server._ttl + rng.randint(1, 50)
+                snapshot = log.calls.copy()
+                if other != "reap":
+                    with pytest.raises(RLVREnvError) as busy:
+                        if other == "score":
+                            server.score(eid)
+                        elif other == "step":
+                            server.step(eid, READ)
+                        else:
+                            server.close(eid)
+                    assert busy.value.status == 409
+                assert not server.reap_stale() and log.calls == snapshot
+                if other == "close":
+                    with pytest.raises(RLVREnvError) as gone:
+                        server.score(eid)
+                    assert gone.value.status == 410
+            finally:
+                gate.release.set()
+            if held == "failed":
+                with pytest.raises(RLVREnvError) as failed:
+                    running.result(timeout=10)
+                assert failed.value.status == 502
+                assert not server._envs[eid].protocol.call
+            elif held == "score":
+                assert running.result(timeout=10)["reward"] == 2.0
+            else:
+                assert running.result(timeout=10)["done"] is False
+            if other == "score":
+                result = server.score(eid)
+                assert result["reward"] == 2.0 and server.score(eid) == result
+                assert log.calls[len(snapshot) :] == ["diff", "verify"]
+            if other != "close":
+                clock.now += server._ttl
+                assert not server.reap_stale() and set(server._envs) == {eid}
+                clock.now += 1
+            assert server.reap_stale() == [eid]
+            log.drained(server)
+            log.gates.clear()
+    return list(pairs)
 
 
 def race(server: RLVREnvServer, log: WorkerLog, clock: Clock, rng: random.Random) -> list[object]:
@@ -350,15 +443,25 @@ def race(server: RLVREnvServer, log: WorkerLog, clock: Clock, rng: random.Random
             assert verify.entered.wait(10)
             clock.now += rng.randint(1, 50)
             assert not server.reap_stale()
+            creating = Barrier()
+            log.gates["sessions"] = creating
+            pending = pool.submit(server.reset, "toy")
+            assert creating.entered.wait(10)
             stopping = pool.submit(server.stop)
             assert server._stop.wait(10)
             with pytest.raises(RLVREnvError) as closed:
                 server.step(a, READ)
             assert closed.value.status == 410
+            # Stop must visit the idle orphan even if its first close is busy.
+            stopping.result(timeout=10)
+            assert set(server._envs) == {a}
+            creating.release.set()
+            with pytest.raises(RLVREnvError) as stopped:
+                pending.result(timeout=10)
+            assert stopped.value.status == 503
             verify.release.set()
             score = scoring.result(timeout=10)
             assert score["env_id"] == a and score["reward"] == 2.0
-            stopping.result(timeout=10)
         finally:
             for gate in log.gates.values():
                 gate.release.set()
@@ -371,6 +474,8 @@ def race(server: RLVREnvServer, log: WorkerLog, clock: Clock, rng: random.Random
         "verify",
         "diff",
         "verify",
+        "sessions",
+        "delete",
         "delete",
         "delete",
     ]
@@ -388,14 +493,22 @@ def test_simulate(
     rng = random.Random(seed)
     clock = Clock()
     monkeypatch.setattr(env_server, "time", clock)
+    # Assign stable worker identities in the same order as the pool's URL tie-break.
+    workers.sort(key=lambda worker: worker.url)
+    for index, worker in enumerate(workers):
+        worker.node = f"loopback-{index + 1}"
     server = live._rlvr_server(tmp_path, problem, workers, live.PatchGuardGate())
+    # Probe on explicit boundaries, not according to host CPU load.
+    server._pool._ttl = 3600
     log = WorkerLog(server, workers, monkeypatch)
     # Start the real HTTP service but schedule reaping explicitly, not on a timer.
     server._pool.refresh(force=True)
     server._thread.start()
     try:
-        trace = campaign(server, log, clock, rng)
+        trace = contention(server, log, clock, rng)
+        trace.extend(campaign(server, log, clock, rng))
         trace.extend(race(server, log, clock, rng))
+        trace.append(log.placement)
     finally:
         if server._thread.is_alive():
             server.stop()

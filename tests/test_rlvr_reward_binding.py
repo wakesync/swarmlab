@@ -24,11 +24,15 @@ def test_score_must_identify_the_open_environment(env: Mock, binding: dict[str, 
     assert build_grpo_group([row]).advantages == (None,)
 
 
-def test_unknown_environment_only_accepts_anonymous_scores() -> None:
+def test_unknown_environment_cannot_supply_a_reward(env: Mock) -> None:
     score: dict[str, object] = {"reward": 1, "learning_reward": 1, "trainable": True}
-    assert trusted_reward(score, None) == 1
-    assert trusted_reward(score | {"env_id": None}, None) == 1
+    assert trusted_reward(score, None) is None
+    assert trusted_reward(score | {"env_id": None}, None) is None
     assert trusted_reward(score | {"env_id": "e"}, None) is None
+    env.reset.return_value = {"env_id": None, "system_prompt": "s", "observation": "o"}
+    env.score.return_value = score | {"env_id": None}
+    row = SpotGPUGRPOBridge(env, _turn).rollout("toy")
+    assert row.reward is None and not row.trainable
 
 
 def test_synthetic_error_cannot_supply_a_reward(env: Mock) -> None:
