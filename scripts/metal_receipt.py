@@ -73,7 +73,7 @@ REQUIRED_STAGES_BY_MODE: Final[dict[ReceiptMode, tuple[str, ...]]] = {
     "seq": SWARMLAB_GATE_STAGES,
 }
 
-DEFAULT_CI_SHARDS: Final[int] = 14
+DEFAULT_CI_SHARDS: Final[int] = 16
 DEFAULT_TEST_DURATION_S: Final[float] = 3.0
 
 # ---------------------------------------------------------------------------
