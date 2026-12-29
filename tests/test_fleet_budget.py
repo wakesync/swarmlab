@@ -1114,3 +1114,41 @@ def test_peer_overrun_during_final_status(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(runner._budget, "status", finish)
     assert runner.run().stop_reason == _OVERRUN
     assert json.loads((tmp_path / "status.json").read_bytes())["summary"]["stop_reason"] == _OVERRUN
+
+
+def test_board_resume_rejects_another_ledger(tmp_path: Path) -> None:
+    board = FleetBoardConfig(db_path=tmp_path / "board.db", keypair=keypair_from_seed(bytes(32)))
+    config = fleet_config(tmp_path, None, board=board)
+    first = FleetRunner(config)
+    first._board_start()
+    try:
+        assert first.budget.reserve(0.75)
+        first.budget.settle(0.75, 0.75)
+    finally:
+        first._board_stop()
+    with pytest.raises(FleetBudgetError, match="older run without a budget record or lost record"):
+        FleetRunner(replace(config, ledger_root=tmp_path / "second" / "ledger"))
+    assert not FleetRunner(config).budget.reserve(0.5)
+
+
+def test_fallback_sees_unconfirmed_overrun(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    meter = FleetRunner(fleet_config(tmp_path, None))._budget
+    assert meter.reserve(0.1)
+    settling = failed = False
+
+    def interrupt(when: str, sql: str) -> None:
+        nonlocal settling, failed
+        if sql != "COMMIT":
+            return
+        if when == "after" and not settling:
+            # The optimistic read has landed but has not checked its revision.
+            settling = True
+            meter.settle(0.1, 0.9)
+        elif when == "before" and settling and not failed:
+            failed = True
+            raise sqlite3.OperationalError("database is locked")
+
+    _hook(monkeypatch, interrupt)
+    status = meter.status(required=False)
+    assert failed and status["overrun_usd"] == 0.8 and status["spent_usd"] == 0.9
+    assert not meter.reserve(0.01)
