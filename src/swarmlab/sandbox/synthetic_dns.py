@@ -67,6 +67,29 @@ def synthetic(sandbox: str, name: str) -> IPv4Address:
     return IPv4Address("198.18.0.2") + int.from_bytes(digest, "big") % 131069
 
 
+class _LimitedServer(socketserver.ThreadingMixIn, socketserver.BaseServer):
+    """One thread per request, up to ``slots``. A request beyond that is dropped."""
+
+    allow_reuse_address = True
+    slots: threading.BoundedSemaphore
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class SyntheticDnsStub:
     def __init__(self, engine: SwarmlabAuthzEngine, limit: int = 100, window: float = 1):
         if limit < 1 or window <= 0:
@@ -122,8 +145,15 @@ class SyntheticDnsStub:
         return header + data[12:end] + answer + opt
 
     def servers(
-        self, host: str, port: int = 19104, *, tcp_limit: int = 64
+        self,
+        host: str,
+        port: int = 19104,
+        *,
+        tcp_limit: int = 64,
+        udp_limit: int = 64,
+        tcp_lifetime_s: float = 30,
     ) -> tuple[socketserver.UDPServer, socketserver.TCPServer]:
+        """Excess datagrams get no reply. Excess or expired connections are closed."""
         stub = self
 
         class UDP(socketserver.DatagramRequestHandler):
@@ -131,41 +161,35 @@ class SyntheticDnsStub:
                 self.wfile.write(stub.reply(self.rfile.read(), self.client_address[0]))
 
         class TCP(socketserver.StreamRequestHandler):
-            timeout = 3
+            def take(self, size: int, deadline: float) -> bytes | None:
+                # The socket timeout restarts with every byte, so it does not limit the connection.
+                data = b""
+                while len(data) < size:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                    self.connection.settimeout(min(3, left))
+                    block = self.connection.recv(size - len(data))
+                    if not block:
+                        return None
+                    data += block
+                return data
 
             def handle(self) -> None:
-                while len(prefix := self.rfile.read(2)) == 2:
-                    n = int.from_bytes(prefix, "big")
-                    data = self.rfile.read(n)
-                    if len(data) != n:
+                deadline = time.monotonic() + tcp_lifetime_s
+                while prefix := self.take(2, deadline):
+                    data = self.take(int.from_bytes(prefix, "big"), deadline)
+                    if data is None:
                         return
                     reply = stub.reply(data, self.client_address[0])
                     self.wfile.write(len(reply).to_bytes(2, "big") + reply)
 
-        class DatagramServer(socketserver.ThreadingUDPServer):
-            allow_reuse_address = True
+        class DatagramServer(_LimitedServer, socketserver.UDPServer):
             max_packet_size = 65535
+            slots = threading.BoundedSemaphore(udp_limit)
 
-        slots = threading.BoundedSemaphore(tcp_limit)
-
-        class StreamServer(socketserver.ThreadingTCPServer):
-            allow_reuse_address = True
-
-            def process_request(self, request: Any, client_address: tuple[str, int]) -> None:
-                if not slots.acquire(blocking=False):
-                    self.shutdown_request(request)
-                    return
-                try:
-                    super().process_request(request, client_address)
-                except Exception:
-                    slots.release()
-                    raise
-
-            def process_request_thread(self, request: Any, client_address: tuple[str, int]) -> None:
-                try:
-                    super().process_request_thread(request, client_address)
-                finally:
-                    slots.release()
+        class StreamServer(_LimitedServer, socketserver.TCPServer):
+            slots = threading.BoundedSemaphore(tcp_limit)
 
         tcp = StreamServer((host, port), TCP)
         try:

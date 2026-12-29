@@ -47,6 +47,7 @@ from swarmlab.mcp.models import (
 from swarmlab.mcp.prescreen import commit_hash, screen_patch
 from swarmlab.mcp.receipts import (
     KEY_FILE,
+    MAX_RECEIPT_BYTES,
     McpReceipt,
     load_or_create_key,
     log_improvement,
@@ -63,6 +64,7 @@ from swarmlab.mcp.witness import (
     WitnessBackend,
     sample_witness,
 )
+from swarmlab.mcp.witness import main as witness_main
 
 GOLOMB = SAMPLE_BOUNTIES[0]
 SIDON = SAMPLE_BOUNTIES[1]
@@ -581,6 +583,23 @@ def test_verify_receipt_command(
     path.write_text(json.dumps({**receipt, "contributor_id": "mallory"}))
     assert mcp_main(args) == 1
     assert capsys.readouterr().out.split() == ["valid", "INVALID", "INVALID"]
+    text = json.dumps(receipt)
+    for size, code in ((MAX_RECEIPT_BYTES, 0), (MAX_RECEIPT_BYTES + 1, 1)):
+        path.write_text(text.ljust(size))
+        assert mcp_main(args) == code
+
+
+@pytest.mark.parametrize("above", [False, True])
+def test_local_check_reads_a_bounded_patch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], above: bool
+) -> None:
+    path = tmp_path / "my.diff"
+    path.write_text("x" * (Limits().max_patch_bytes - 1 + above) + "\n")
+    args = ["--bounty", GOLOMB.bounty_id, "--patch"]
+    assert witness_main([*args, str(path)]) == 1
+    reason = json.loads(capsys.readouterr().out)["failure_reason"]
+    assert (reason == "oversized patch") is above
+    assert witness_main([*args, "/dev/zero"]) == 1  # Has no end
 
 
 def test_key_file_is_private_and_bound_to_the_database(tmp_path: Path, clock: Clock) -> None:

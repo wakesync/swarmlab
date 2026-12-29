@@ -13,6 +13,7 @@ import socketserver
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Generator
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -1349,3 +1350,34 @@ def test_capture_refuses_preexisting_jail_artifacts(quarantine: Path) -> None:
         assert planted.is_symlink()  # attacker-placed entries are not our files to follow
         assert [m for m, _, _ in state.calls] == ["PATCH"]
     assert list(quarantine.iterdir()) == []
+
+
+@pytest.mark.parametrize(("size", "ok"), [(4, True), (400, False)])
+def test_api_deadline_covers_a_slow_reply(size: int, ok: bool) -> None:
+    """Every byte arrives in time for the socket timeout."""
+    with tempfile.TemporaryDirectory(prefix="fx-", dir="/tmp") as tmp:
+        path = Path(tmp) / "api.sock"
+
+        class Slow(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                self.request.recv(65536)
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size)
+                with contextlib.suppress(OSError):
+                    for _ in range(size):
+                        self.wfile.write(b"x")
+                        time.sleep(0.02)
+
+        with _UnixHTTPServer(str(path), Slow) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            start = time.monotonic()
+            try:
+                if ok:
+                    forensics._api_call(path, "PATCH", "/vm", {}, 1.0)
+                else:
+                    with pytest.raises(TimeoutError, match="deadline"):
+                        forensics._api_call(path, "PATCH", "/vm", {}, 1.0)
+                    assert 0.9 <= time.monotonic() - start < 4
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)

@@ -22,7 +22,12 @@ from typing import Any
 import pytest
 
 from swarmlab.cluster import ed25519
-from swarmlab.sandbox.authz_pep import STEWARD, SandboxIdentityRegistry, SwarmlabAuthzEngine
+from swarmlab.sandbox.authz_pep import (
+    MAX_ADDRESSES,
+    STEWARD,
+    SandboxIdentityRegistry,
+    SwarmlabAuthzEngine,
+)
 from swarmlab.sandbox.envoy_config import generate
 from swarmlab.sandbox.network_pep import DEFAULT_BUNDLE, NetworkPepManager
 from swarmlab.sandbox.synthetic_dns import SyntheticDnsStub, question, synthetic
@@ -688,3 +693,73 @@ def test_jwt_headers() -> None:
         else:
             with pytest.raises(ValueError):
                 registry().bind(IP, "sb", 1, signed)
+
+
+def test_address_count_is_bounded(engine: SwarmlabAuthzEngine) -> None:
+    drawn = 0
+
+    def addresses(count: int) -> Iterator[str]:
+        nonlocal drawn
+        for _ in range(count):
+            drawn += 1
+            yield PUBLIC
+
+    for count, status in ((MAX_ADDRESSES, 200), (MAX_ADDRESSES + 1, 403), (10**9, 403)):
+        drawn = 0
+        engine.resolver = lambda name, count=count: addresses(count)
+        assert engine.authorize(IP, 19100, HOST)[0] == status
+        assert drawn == min(count, MAX_ADDRESSES + 1)
+
+
+def test_dns_udp_limit(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = SyntheticDnsStub(engine)
+    real, entered, gate = stub.reply, threading.Semaphore(0), threading.Event()
+
+    def held(data: bytes, ip: str) -> bytes:
+        entered.release()
+        assert gate.wait(5)
+        return real(data, ip)
+
+    monkeypatch.setattr(stub, "reply", held)
+    udp, tcp = stub.servers(IP, 0, udp_limit=2)
+    with udp, tcp, socket.socket(type=socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect(udp.server_address)
+        for ident in range(3):  # One datagram each, handled in order by this thread.
+            sock.send(ident.to_bytes(2, "big") + query()[2:])
+            udp.handle_request()
+        assert entered.acquire(timeout=3) and entered.acquire(timeout=3)
+        assert not entered.acquire(timeout=0.1)
+        gate.set()
+        assert {sock.recv(512)[:2] for _ in range(2)} == {b"\0\0", b"\0\1"}
+        for _ in range(50):  # A slot is released just after its reply.
+            sock.send(query())
+            udp.handle_request()
+            if entered.acquire(timeout=0.1):
+                break
+        assert sock.recv(512)[:2] == query()[:2]
+
+
+def test_dns_tcp_lifetime(engine: SwarmlabAuthzEngine) -> None:
+    udp, tcp = SyntheticDnsStub(engine).servers(IP, 0, tcp_lifetime_s=1)
+    with udp, tcp, socket.create_connection((IP, tcp.server_address[1]), 5) as sock:
+        tcp.handle_request()
+        start = time.monotonic()
+        frame = len(query()).to_bytes(2, "big") + query()
+        for part in (frame[:1], frame[1:9], frame[9:]):  # In parts, within the lifetime
+            sock.sendall(part)
+            time.sleep(0.02)
+        size = int.from_bytes(sock.recv(2, socket.MSG_WAITALL), "big")
+        assert sock.recv(size, socket.MSG_WAITALL).endswith(synthetic("sb", HOST).packed)
+        sock.sendall(b"\xff\xff")
+        closed = False
+        while not closed and time.monotonic() < start + 4:  # Each byte beats the read timeout.
+            try:
+                sock.sendall(b"x")
+                sock.settimeout(0.05)
+                closed = sock.recv(1) == b""
+            except TimeoutError:
+                continue
+            except OSError:
+                closed = True
+        assert closed and time.monotonic() - start >= 0.9

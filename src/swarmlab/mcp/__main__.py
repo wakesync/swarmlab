@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from swarmlab.mcp.receipts import load_receipt, verify_receipt
+from swarmlab.mcp.receipts import MAX_RECEIPT_BYTES, load_receipt, verify_receipt
 from swarmlab.mcp.server import McpHttpServer, serve_stdio
 from swarmlab.mcp.service import BountyService
 from swarmlab.mcp.witness import SAMPLE_BOUNTIES, sample_witness
@@ -30,7 +30,11 @@ def _default_state_dir() -> Path:
 
 def _verify_file(path: Path, public_key: str) -> int:
     try:
-        valid = verify_receipt(load_receipt(path.read_text(encoding="utf-8")), public_key)
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_RECEIPT_BYTES + 1)
+        valid = len(raw) <= MAX_RECEIPT_BYTES and verify_receipt(
+            load_receipt(raw.decode("utf-8")), public_key
+        )
     except (OSError, ValueError, RecursionError):
         valid = False
     sys.stdout.write(("valid" if valid else "INVALID") + "\n")

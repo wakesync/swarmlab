@@ -38,6 +38,7 @@ import os
 import re
 import socket
 import stat
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -118,18 +119,41 @@ def _api_call(
     api_sock: Path, method: str, path: str, payload: Mapping[str, object], timeout: float
 ) -> None:
     body = json.dumps(dict(payload), sort_keys=True, allow_nan=False)
+    expired = threading.Event()
     with contextlib.closing(_UnixAPI(api_sock, timeout)) as conn:
-        conn.request(
-            method,
-            path,
-            body,
-            {"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        response = conn.getresponse()
+        conn.connect()
+        sock = conn.sock
+
+        def cutoff() -> None:
+            expired.set()
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        # The socket timeout restarts with every byte. This one covers the whole call.
+        timer = threading.Timer(timeout, cutoff)
+        timer.daemon = True
+        timer.start()
         try:
-            response.read(_MAX_API_RESPONSE_BYTES)
+            conn.request(
+                method,
+                path,
+                body,
+                {"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            response = conn.getresponse()
+            try:
+                response.read(_MAX_API_RESPONSE_BYTES)
+            finally:
+                response.close()
+        except (OSError, http.client.HTTPException) as exc:
+            if expired.is_set():
+                raise TimeoutError("firecracker API deadline") from exc
+            raise
         finally:
-            response.close()
+            timer.cancel()
+            timer.join()
+        if expired.is_set():
+            raise TimeoutError("firecracker API deadline")
         if response.status not in (200, 204):
             raise ForensicCaptureError(f"firecracker {method} {path}: HTTP {response.status}")
 
