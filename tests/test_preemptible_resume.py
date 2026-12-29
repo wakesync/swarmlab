@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import multiprocessing
 import os
 import shutil
+import sqlite3
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -16,7 +19,7 @@ from typing import Any
 import pytest
 
 from swarmlab.cli import main
-from swarmlab.cluster import resume
+from swarmlab.cluster import recovery_bundle, resume
 from swarmlab.cluster.recovery_bundle import export_checkpoint, recover
 from swarmlab.cluster.resume import MAX_PAUSES_PER_ROUND, RoundJournal, RunConfig, Turn
 from swarmlab.cluster.workspace_replay import (
@@ -25,7 +28,9 @@ from swarmlab.cluster.workspace_replay import (
     materialize,
     workspace_digest,
 )
-from swarmlab.telemetry.checkpoint import RecoveryFiles, digest
+from swarmlab.contracts.hashing import canonical_json_bytes, canonical_sha256
+from swarmlab.telemetry.artifacts import canonical_gzip
+from swarmlab.telemetry.checkpoint import PRIVATE_MARKER, RecoveryFiles, digest
 from swarmlab.telemetry.flusher import flush_bundle, load_and_verify_bundle
 from swarmlab.telemetry.schema import EventKind, SwarmEvent, build_event, turn_key, turn_seed
 
@@ -42,10 +47,11 @@ def config() -> RunConfig:
     )
 
 
-def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
+def prepare(
+    j: RoundJournal, agent: str, cost: int = 3, scratch: Path | None = None
+) -> tuple[Turn, bytes]:
     s = j.summary()
     r = int(s["round_idx"])
-    j.reserve(r, agent, 3)
     seed = turn_seed(j.config.run_seed, agent, r)
     prompt = digest(f"{agent}:{r}:{s['board_seq_watermark']}:{s['frontier_sha256']}".encode())
     key = turn_key(j.config.run_id, agent, r, 0, prompt, seed)
@@ -55,8 +61,8 @@ def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
         assert (scratch / "work/answer").read_text() == f"{r - 1}\n"
     old = (
         "--- /dev/null\n+++ b/work/answer\n@@ -0,0 +1 @@\n"
-        if not r
-        else f"--- a/work/answer\n+++ b/work/answer\n@@ -1 +1 @@\n-{r - 1}\n"
+        if not tree
+        else f"--- a/work/answer\n+++ b/work/answer\n@@ -1 +1 @@\n-{tree['work/answer']}"
     )
     patch = (old + f"+{r}\n").encode()
     updated = apply_delta(tree, patch)
@@ -69,7 +75,7 @@ def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
         turn_seed=seed,
         response=response,
         response_sha256=digest(response.encode()),
-        gpu_sku="A",
+        gpu_sku=s["gpu_sku"],
         model_id="mock",
         provider="local",
         weights_rev8="abcd1234",
@@ -82,8 +88,14 @@ def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
         workspace_sha256=workspace_digest(updated),
         board_post_draft=f"{agent}:{r}",
         oracle_verdict=j.config.oracle.verdict(updated),
-        cost_micro=3,
+        cost_micro=cost,
     )
+    return t, patch
+
+
+def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
+    j.reserve(j.summary()["round_idx"], agent, 3)
+    t, patch = prepare(j, agent, scratch=scratch)
     j.stage(t, patch)
     j.stage(t, patch)
     return t
@@ -94,6 +106,28 @@ def drop(j: RoundJournal, bundle: Path) -> None:
     m = export_checkpoint(j, bundle)
     assert not j.replace("wrong", "B", m.manifest_sha256)
     assert j.replace("replacement", "A", m.manifest_sha256)
+
+
+def forge(bundle: Path, events: Sequence[SwarmEvent], summary_sha256: str) -> None:
+    """Point a bundle at another history, with every hash consistent."""
+    files = RecoveryFiles(bundle)
+    raw = b"".join(canonical_json_bytes(e) + b"\n" for e in events)
+    barrier = recovery_bundle._barrier(tuple(events))
+    chunk, snapshot = canonical_gzip(raw), canonical_gzip(canonical_json_bytes(barrier))
+    files.write(recovery_bundle._chunk(digest(chunk)), chunk)
+    files.write(recovery_bundle._snapshot_path(digest(snapshot)), snapshot)
+    fields = {
+        "format": "swarmlab.private-checkpoint.v1",
+        "run_id": events[0].run_id,
+        "chunks": [digest(chunk)],
+        "event_count": len(events),
+        "barrier_seq": barrier.seq,
+        "history_sha256": digest(raw),
+        "snapshot_sha256": digest(snapshot),
+        "summary_sha256": summary_sha256,
+    }
+    manifest = {**fields, "manifest_sha256": canonical_sha256(fields)}
+    files.write(Path("manifest.json"), canonical_json_bytes(manifest))
 
 
 def crash(root: Path, bundle: Path) -> None:
@@ -295,6 +329,148 @@ def test_private_history_and_public_boundary(tmp_path: Path) -> None:
         j.close()
 
 
+def test_export_refuses_an_open_transaction(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    bundle = tmp_path / "bundle"
+    try:
+        with j.transaction():
+            j.reserve(0, "agent-0", 3)
+            with pytest.raises(ValueError, match="requires a committed journal"):
+                export_checkpoint(j, bundle)
+        assert not bundle.exists()
+        first = export_checkpoint(j, bundle)
+        with pytest.raises(RuntimeError, match="rolled back"), j.transaction():
+            j.reserve(0, "agent-1", 3)
+            with pytest.raises(ValueError, match="requires a committed journal"):
+                export_checkpoint(j, bundle)
+            raise RuntimeError("rolled back")
+        assert recover(bundle)["reserved_micro"] == j.summary()["reserved_micro"] == 3
+        assert export_checkpoint(j, bundle) == first
+    finally:
+        j.close()
+
+
+@pytest.mark.parametrize("lost", [1, 2, 3])
+def test_export_refuses_a_gap_in_the_log(tmp_path: Path, lost: int) -> None:
+    """Lost rows: at the start, inside the published prefix, after it."""
+    root, bundle = tmp_path / "live", tmp_path / "bundle"
+    j = RoundJournal(root, config())
+    try:
+        j.reserve(0, "agent-0", 1)
+        first = export_checkpoint(j, bundle)
+        latest = (bundle / "manifest.json").read_bytes()
+        j.reserve(0, "agent-1", 1)
+        if lost == 3:
+            j.reserve(0, "agent-2", 1)
+        with contextlib.closing(sqlite3.connect(root / "journal.sqlite3")) as db, db:
+            db.execute("DELETE FROM events WHERE seq=?", (lost,))
+        if lost > 1:  # Without its first row a journal does not open again.
+            j.close()
+            j = RoundJournal(root)
+        before = sorted(p for p in bundle.rglob("*") if p.is_file())
+        for target in (bundle, tmp_path / "new"):
+            with pytest.raises(ValueError, match="requires consecutive events"):
+                export_checkpoint(j, target)
+        assert [p.name for p in (tmp_path / "new").iterdir()] == [PRIVATE_MARKER]
+        assert sorted(p for p in bundle.rglob("*") if p.is_file()) == before
+        assert (bundle / "manifest.json").read_bytes() == latest
+        assert recover(bundle)["manifest_sha256"] == first.manifest_sha256
+    finally:
+        j.close()
+
+
+def test_export_survives_death_at_every_write(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    finish(j, "agent-0")
+    j.close()
+
+    def export(bundle: Path, stop: int) -> None:
+        calls = 0
+
+        def dying(real: Any) -> Any:
+            def call(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == stop:
+                    os._exit(31)
+                return real(*args, **kwargs)
+
+            return call
+
+        for name in ("fsync", "link", "replace"):
+            setattr(os, name, dying(getattr(os, name)))
+        export_checkpoint(RoundJournal(tmp_path / "live"), bundle)
+        os._exit(0)
+
+    stop, code, leftovers = 0, 31, 0
+    while code == 31:
+        stop += 1
+        bundle = tmp_path / f"bundle-{stop}"
+        proc = multiprocessing.get_context("fork").Process(target=export, args=(bundle, stop))
+        proc.start()
+        proc.join(40)
+        code = proc.exitcode
+        before = {p.name for p in bundle.iterdir()}
+        leftovers += PRIVATE_MARKER not in before
+        reopened = RoundJournal(tmp_path / "live")
+        try:
+            assert export_checkpoint(reopened, bundle).event_count == 3
+        finally:
+            reopened.close()
+        assert before <= {p.name for p in bundle.iterdir()}
+        assert recover(bundle)["spent_micro"] == 3
+    assert code == 0 and leftovers == 2
+
+
+def test_only_own_leftovers_are_ignored(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    own = ".bundle-" + "0a" * 16
+
+    def directory(name: str) -> Path:
+        path = tmp_path / name
+        path.mkdir(mode=0o700)
+        return path
+
+    try:
+        for i, name in enumerate(
+            (own + "0", own[:-1], own.upper(), own + "\n", "x" + own, ".bundle-", "manifest.json")
+        ):
+            foreign = directory(f"foreign-{i}")
+            (foreign / own).write_bytes(b"partial")
+            (foreign / name).write_bytes(b"")
+            with pytest.raises(ValueError, match="refusing to mix"):
+                export_checkpoint(j, foreign)
+            assert {p.name for p in foreign.iterdir()} == {own, name}
+        linked, nested, piped = directory("linked"), directory("nested"), directory("piped")
+        (linked / own).symlink_to(tmp_path / "live" / "journal.sqlite3")
+        (nested / own).mkdir()
+        os.mkfifo(piped / own)
+        for path in (linked, nested, piped):
+            with pytest.raises(ValueError, match="refusing to mix"):
+                export_checkpoint(j, path)
+            assert [p.name for p in path.iterdir()] == [own]
+
+        # The public writer uses the same temporary name.
+        event = build_event(run_id="chaos", seq=1, tick=0, ts_ms=0, kind="run.lifecycle")
+        public = tmp_path / "public"
+        run = public / "runs" / "chaos"
+        flush_bundle([event], public, "chaos", detail_level="full")
+        (run / own).write_bytes(b"partial")
+        run.chmod(0o700)
+        with pytest.raises(ValueError, match="refusing to mix"):
+            export_checkpoint(j, run)
+        load_and_verify_bundle(public, "chaos")
+        shutil.rmtree(run)
+        run.mkdir(mode=0o700)
+        (run / own).write_bytes(b"partial")
+        export_checkpoint(j, run)
+        assert (run / own).read_bytes() == b"partial"
+        with pytest.raises(ValueError, match="private checkpoint directory"):
+            flush_bundle([event], public, "chaos", detail_level="full")
+    finally:
+        j.close()
+
+
 def test_invalid_stage_does_not_spend_or_mutate_state(tmp_path: Path) -> None:
     origin = RoundJournal(tmp_path / "origin", config())
     target = RoundJournal(tmp_path / "target", config())
@@ -347,6 +523,179 @@ def test_concurrent_reservations_cannot_overspend(tmp_path: Path) -> None:
         assert j.summary()["reserved_micro"] == 2 and j.summary()["spent_micro"] == 0
     finally:
         j.close()
+
+
+def test_refusals_keep_their_messages_and_the_log(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+
+    def refused(message: str, call: Callable[[], object]) -> None:
+        before = j.events(), j.summary()
+        with pytest.raises(ValueError, match=message):
+            call()
+        assert (j.events(), j.summary()) == before
+
+    def pause() -> None:
+        j.pause("old", "lost")
+
+    def replace(sku: str = "A") -> bool:
+        return j.replace("new", sku, digest(b"m"))
+
+    backend = "turn does not match active reservation or backend"
+    slot = "invalid terminal slot or cost"
+    try:
+        for call in (lambda: j.reserve(1, "agent-0", 1), lambda: j.reserve(0, "stranger", 1)):
+            refused("turn not pending", call)
+        refused("budget cap exceeded", lambda: j.reserve(0, "agent-0", 73))
+        refused("run not paused", replace)
+        refused("incomplete or paused round", j.seal)
+        j.reserve(0, "agent-0", 3)
+        j.reserve(0, "agent-0", 3)
+        assert j.summary()["reserved_micro"] == 3
+        refused("reservation mismatch", lambda: j.reserve(0, "agent-0", 2))
+        refused("budget cap exceeded", lambda: j.reserve(0, "agent-1", 70))
+        early, patch = prepare(j, "agent-0")
+        pause()
+        refused("run already paused", pause)
+        refused("turn not pending", lambda: j.reserve(0, "agent-1", 1))
+        refused("turn not pending", lambda: j.reserve(0, "agent-0", 3))
+        refused(backend, lambda: j.stage(*prepare(j, "agent-0")))
+        refused(slot, lambda: j.terminal(0, "agent-0", "refused"))
+        assert not replace("B") and j.summary()["paused"]
+        assert replace()
+        refused(backend, lambda: j.stage(early, patch))
+        t, patch = prepare(j, "agent-0")
+        refused(backend, lambda: j.stage(t.model_copy(update={"gpu_sku": "B"}), patch))
+        refused(backend, lambda: j.stage(*prepare(j, "agent-0", 4)))
+        refused(backend, lambda: j.stage(*prepare(j, "agent-1", 0)))
+        j.stage(t, patch)
+        refused("turn not pending", lambda: j.reserve(0, "agent-0", 3))
+        refused(slot, lambda: j.terminal(0, "agent-0", "refused"))
+        j.reserve(0, "agent-1", 3)
+        refused(slot, lambda: j.terminal(0, "agent-1", "refused", 4))
+        refused(slot, lambda: j.terminal(0, "agent-2", "refused", 1))
+        refused(slot, lambda: j.terminal(0, "stranger", "refused"))
+        j.terminal(0, "agent-1", "refused", 1)
+        assert j.summary()["reserved_micro"] == 0 and j.summary()["spent_micro"] == 4
+        refused(slot, lambda: j.terminal(0, "agent-1", "agent_failed", 1))
+        refused(slot, lambda: j.terminal(0, "agent-1", "refused", 0))
+        for agent in j.config.agents[2:]:
+            j.terminal(0, agent, "agent_failed")
+        pause()
+        j.stage(t, patch)
+        j.terminal(0, "agent-1", "refused", 1)
+        refused("incomplete or paused round", j.seal)
+        assert replace()
+        j.seal()
+        refused(slot, lambda: j.terminal(0, "agent-1", "refused", 1))
+        assert j.summary()["board_seq_watermark"] == 1 and j.summary()["losses"] == 2
+    finally:
+        j.close()
+
+
+def test_default_tier_takes_another_sku_and_stays_mixed(tmp_path: Path) -> None:
+    changes = {"reproducibility_tier": "execution_exact"}
+    j = RoundJournal(tmp_path / "live", config().model_copy(update=changes))
+    try:
+        j.pause("old", "lost")
+        assert j.replace("new", "B", digest(b"m"))
+        assert [e.payload.get("phase") for e in j.events()][-2:] == [
+            "sku_transition",
+            "resumed_checkpoint",
+        ]
+        for agent in j.config.agents:
+            j.terminal(0, agent, "refused")
+        j.seal()
+        live = j.summary()
+        assert live["tier"] == "execution_exact_mixed_sku" and live["gpu_sku"] == "B"
+        j.close()
+        j = RoundJournal(tmp_path / "live")
+        assert j.summary() == live
+    finally:
+        j.close()
+
+
+def test_turn_of_a_future_round_cannot_use_the_reservation(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        j.reserve(0, "agent-0", 3)
+        t, patch = prepare(j, "agent-0")
+        seed = turn_seed(j.config.run_seed, "agent-0", 1)
+        key = turn_key(j.config.run_id, "agent-0", 1, 0, t.prompt_sha256, seed)
+        future = t.model_copy(update={"round_idx": 1, "turn_seed": seed, "turn_key": key})
+        before = j.events(), j.summary()
+        with pytest.raises(ValueError, match="does not match active reservation"):
+            j.stage(future, patch)
+        assert (j.events(), j.summary()) == before and j.workspace("agent-0") == {}
+        j.stage(t, patch)
+        assert j.summary()["spent_micro"] == 3
+    finally:
+        j.close()
+
+
+@pytest.mark.parametrize("status", ["refused", "budget_exhausted", "agent_failed"])
+def test_repeated_terminal_adds_nothing(tmp_path: Path, status: resume.Terminal) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        j.reserve(0, "agent-0", 3)
+        j.terminal(0, "agent-0", status, 2)
+        before = j.events(), j.summary()
+        j.terminal(0, "agent-0", status, 2)
+        assert (j.events(), j.summary()) == before
+    finally:
+        j.close()
+
+
+def test_cut_of_only_a_zero_reservation_is_accepted(tmp_path: Path) -> None:
+    """A known limit: the summary digest does not show a reservation of zero."""
+    j = RoundJournal(tmp_path / "live", config())
+    bundle = tmp_path / "bundle"
+    try:
+        j.reserve(0, "agent-0", 0)
+        summary = export_checkpoint(j, bundle).summary_sha256
+        assert recover(bundle)["events_verified"] == 2
+        forge(bundle, j.events()[:1], summary)
+        cut = recover(bundle)
+        assert cut["events_verified"] == 1
+        assert {name: cut[name] for name in j.summary()} == j.summary()
+    finally:
+        j.close()
+
+
+def test_forged_history_with_valid_hashes_is_refused(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config().model_copy(update={"agents": ("agent-0",)}))
+    bundle = tmp_path / "bundle"
+    try:
+        finish(j, "agent-0")
+        j.pause("old", "lost")
+        assert j.replace("new", "B", digest(b"m"), allow_mixed_sku=True)
+        j.seal()
+        j.reserve(1, "agent-0", 2)
+        summary = export_checkpoint(j, bundle).summary_sha256
+        events = j.events()
+    finally:
+        j.close()
+
+    def history(*parts: Sequence[SwarmEvent]) -> list[SwarmEvent]:
+        chain = [e for part in parts for e in part]
+        skip = {"seq", "schema_version", "event_sha256"}
+        return [build_event(seq=i, **e.model_dump(exclude=skip)) for i, e in enumerate(chain, 1)]
+
+    forge(bundle, events, summary)
+    assert recover(bundle)["events_verified"] == len(events)
+    for i in range(1, len(events)):
+        wrong = [history(events[:i]), history(events[: i + 1], events[i:])]
+        if i + 1 < len(events):
+            wrong += [
+                history(events[:i], events[i + 1 :]),
+                history(events[:i], events[i + 1 : i + 2], events[i : i + 1], events[i + 2 :]),
+            ]
+        for forged in wrong:
+            forge(bundle, forged, summary)
+            with pytest.raises(ValueError):
+                recover(bundle)
+    forge(bundle, events, digest(b"other"))
+    with pytest.raises(ValueError, match="summary mismatch"):
+        recover(bundle)
 
 
 def test_terminal_round_has_no_fabricated_work(tmp_path: Path) -> None:

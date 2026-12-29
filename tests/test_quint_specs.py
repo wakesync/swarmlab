@@ -17,11 +17,16 @@ RLVR = "rlvr_session_lifecycle"
 ENV = "rlvr_env_protocol"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+RECOVERY = "durable_recovery"
+HANDOFF = "firecracker_thin_handoff"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 LIFECYCLES = (
+    "task_ownership",
+    "harness_turns",
     OUTBOX,
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -36,9 +41,12 @@ LIFECYCLES = (
     "multi_host_witness_quorum",
     "worker_witness_pool",
     HIBERNATION,
+    RECOVERY,
+    HANDOFF,
     ADAPTER_SUBREAPER,
     COORD,
     GROUNDING,
+    SRPS_RSI,
 )
 
 
@@ -82,6 +90,20 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample task_ownership inv_create step=overwrite seed=35 exit=1",
+        "PASS counterexample task_ownership inv_claim step=steal seed=35 exit=1",
+        "PASS counterexample task_ownership inv_complete step=foreign seed=35 exit=1",
+        "PASS counterexample task_ownership inv_dependency step=bypass seed=35 exit=1",
+        "PASS counterexample task_ownership inv_release step=reopen seed=35 exit=1",
+        "PASS counterexample task_ownership inv_refusal step=dirtyDenial seed=35 exit=1",
+        "PASS counterexample harness_turns inv_slots step=extra seed=35 exit=1",
+        "PASS counterexample harness_turns inv_quarantine step=forget seed=35 exit=1",
+        "PASS counterexample harness_turns inv_alias step=split seed=35 exit=1",
+        "PASS counterexample harness_turns inv_solved step=repeatSolved seed=35 exit=1",
+        "PASS counterexample harness_turns inv_promotion step=regress seed=35 exit=1",
+        "PASS counterexample harness_turns inv_parent step=move seed=35 exit=1",
+        "PASS counterexample harness_turns inv_cursor step=skipSecond seed=35 exit=1",
+        "PASS counterexample harness_turns inv_terminal step=lateRetry seed=35 exit=1",
         f"PASS counterexample {OUTBOX} inv_one_ticket_per_nonce step=buggyPublishStep seed=35 exit=1",
         f"PASS counterexample {OUTBOX} inv_published_never_reclaimed step=buggyReclaimStep seed=35 exit=1",
         f"PASS counterexample {OUTBOX} inv_nonce_redeemed_or_refused step=buggyHoldStep seed=35 exit=1",
@@ -186,6 +208,26 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_sealed_only step=eagerStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_barrier_atomic step=tornStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_tail_survives step=forgetStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_replay_equal step=staleStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_budget_cap step=overStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_cost_within step=dearStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_no_rewind step=rewindStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_bundle_exact step=trustStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_terminal_final step=rewriteStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_pause_bound step=endlessStep seed=35 exit=1",
+        f"PASS counterexample {RECOVERY} inv_tier step=pureStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_one_live_guest step=buggyShareStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyForceStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyDeleteStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_bound_snapshot_not_retired step=buggyRetireStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_policy_before_boot step=buggyPolicyStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggySkipStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggyForgetStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_no_live_id_reuse step=buggyReuseStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_clean_close_means_vmm_gone step=buggyCleanStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_double_close step=buggyDoubleCloseStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_pipes_closed_on_settle step=buggyPipeLeakStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyMaskExitStep seed=35 exit=1",
@@ -231,6 +273,21 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {GROUNDING} inv_receipt_bound step=buggyReceiptStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_training_authorized step=buggyAuditStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_training_has_signal step=buggySignalStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ticket_mode_valid step=buggyTicketModeStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_failed_research_no_publish step=buggyFailedPublishStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_publisher_witness_disjoint step=buggyKeyOverlapStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_publication_recomputation_bound step=buggyRecompStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_heldout_unleaked step=buggyHeldoutLeakStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_claims_supported step=buggyBadClaimStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_incomplete_never_valid step=buggyIncompleteValidStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_proposer_blinded step=buggyUnblindProposerStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_promotion_fail_closed step=buggyGateBypassStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ledger_monotonic_chain step=buggyLedgerReuseStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_ledger_monotonic_chain step=buggyLedgerTruncateStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_rollback_target_verified step=buggyUnverifiedRollbackStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_rollback_guard_anchored step=buggyUnanchoredRollbackStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_earlier_regression_sticky step=buggyStickyHoldStep seed=35 exit=1",
+        f"PASS counterexample {SRPS_RSI} inv_retired_artifacts_excluded step=buggyRetiredBaselineStep seed=35 exit=1",
     }
 
 

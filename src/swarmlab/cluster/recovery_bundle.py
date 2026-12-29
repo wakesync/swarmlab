@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -55,8 +56,17 @@ def _chunk(sha: str) -> Path:
     return Path("chunks") / (sha + ".ndjson.gz")
 
 
+def _leftover(parent: int, name: str) -> bool:
+    """A regular file under the exact temporary name of an interrupted write_atomic."""
+    return re.fullmatch(r"\.bundle-[0-9a-f]{32}", name) is not None and stat.S_ISREG(
+        os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+    )
+
+
 def export_checkpoint(journal: RoundJournal, root: Path) -> RecoveryManifest:
     """Snapshot WAL rows and immutable blobs consistently, even mid-round."""
+    if journal.in_transaction:
+        raise ValueError("checkpoint requires a committed journal")
     files = RecoveryFiles(root)
     directory = confined(files.anchor, files.relative)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -66,7 +76,8 @@ def export_checkpoint(journal: RoundJournal, root: Path) -> RecoveryManifest:
     with directory_fd(files.anchor, files.relative) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         entries = os.listdir(parent)
-        if entries and PRIVATE_MARKER not in entries:
+        # A crash before the marker leaves only its temporary file, which stays as it is.
+        if PRIVATE_MARKER not in entries and not all(_leftover(parent, e) for e in entries):
             raise ValueError("refusing to mix private and existing artifacts")
         files.write(Path(PRIVATE_MARKER), journal.config.run_id.encode(), immutable=True)
         previous = None
@@ -97,6 +108,8 @@ def _export(
         previous.run_id != journal.config.run_id or len(events) < previous.event_count
     ):
         raise ValueError("checkpoint would rewind published history")
+    if any(e.seq != position for position, e in enumerate(events, 1)):
+        raise ValueError("checkpoint requires consecutive events")
     history = hashlib.sha256()
     chunks: list[str] = []
     buf = bytearray()
@@ -110,12 +123,12 @@ def _export(
         chunks.append(sha)
         buf.clear()
 
-    for e in events:
+    for position, e in enumerate(events, 1):
         line = canonical_json_bytes(e) + b"\n"
         history.update(line)
         if (
             previous
-            and e.seq == previous.event_count
+            and position == previous.event_count
             and history.hexdigest() != previous.history_sha256
         ):
             raise ValueError("checkpoint would fork published history")

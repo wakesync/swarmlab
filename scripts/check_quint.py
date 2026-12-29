@@ -27,11 +27,31 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 IG = "inference_gateway_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+RECOVERY = "durable_recovery"
+HANDOFF = "firecracker_thin_handoff"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 FIXED = {
+    "task_ownership": (
+        ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
+        ("contention", "released", "direct", "waiting", "terminal"),
+    ),
+    "harness_turns": (
+        (
+            "inv_slots",
+            "inv_quarantine",
+            "inv_alias",
+            "inv_solved",
+            "inv_promotion",
+            "inv_parent",
+            "inv_cursor",
+            "inv_terminal",
+        ),
+        ("repaired", "capped", "pinned", "sharedTimeout", "skipped", "timedOut"),
+    ),
     OUTBOX: (
         (
             "inv_one_ticket_per_nonce",
@@ -329,6 +349,64 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    RECOVERY: (
+        (
+            "inv_sealed_only",
+            "inv_barrier_atomic",
+            "inv_tail_survives",
+            "inv_replay_equal",
+            "inv_budget_cap",
+            "inv_cost_within",
+            "inv_no_rewind",
+            "inv_bundle_exact",
+            "inv_terminal_final",
+            "inv_pause_bound",
+            "inv_tier",
+        ),
+        (
+            "twoRounds",
+            "crashedInSeal",
+            "crashedMidRound",
+            "restoredPaused",
+            "restoredTail",
+            "exportedAhead",
+            "forkRefused",
+            "rewindRefused",
+            "damagedRefused",
+            "cutRefused",
+            "mixedSealed",
+            "backToFirstSku",
+            "limitReached",
+            "capReached",
+            "zeroCeiling",
+            "terminalPaid",
+        ),
+    ),
+    HANDOFF: (
+        (
+            "inv_one_live_guest",
+            "inv_open_device_stays_mapped",
+            "inv_bound_snapshot_not_retired",
+            "inv_policy_before_boot",
+            "inv_active_snapshot_accounted",
+            "inv_no_live_id_reuse",
+            "inv_clean_close_means_vmm_gone",
+        ),
+        (
+            "bothAttached",
+            "partialLeftover",
+            "unboundQueued",
+            "boundAfterFailedAttempt",
+            "closedWithoutPolicy",
+            "cleanCloseQueued",
+            "queuedWhileAttached",
+            "openedAfterSessionEnd",
+            "refusedWhileAttached",
+            "reclaimedAfterUncertain",
+            "survivedRestart",
+            "freshIdBesideSurvivor",
+        ),
+    ),
     ADAPTER_SUBREAPER: (
         (
             "inv_no_double_close",
@@ -394,10 +472,58 @@ FIXED = {
             "failedAuditRefused",
         ),
     ),
+    SRPS_RSI: (
+        (
+            "inv_ticket_mode_valid",
+            "inv_failed_research_no_publish",
+            "inv_publisher_witness_disjoint",
+            "inv_publication_recomputation_bound",
+            "inv_heldout_unleaked",
+            "inv_claims_supported",
+            "inv_incomplete_never_valid",
+            "inv_proposer_blinded",
+            "inv_promotion_fail_closed",
+            "inv_ledger_monotonic_chain",
+            "inv_rollback_target_verified",
+            "inv_rollback_guard_anchored",
+            "inv_earlier_regression_sticky",
+            "inv_retired_artifacts_excluded",
+        ),
+        (
+            "pubVerifiedValid",
+            "pubEmpiricalIncomplete",
+            "pubKeyOverlapRefused",
+            "pubRecompRefused",
+            "pubHeldoutLeakRefused",
+            "pubClaimRefused",
+            "proposerBlindedRefusal",
+            "promotionRefused",
+            "promotionSucceeded",
+            "baselineAccepted",
+            "rollbackExecuted",
+            "stickyEarlierWarn",
+            "guardRefusedUnanchored",
+            "retiredArtifactPreserved",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("task_ownership", "overwrite", 35, "inv_create"),
+    ("task_ownership", "steal", 35, "inv_claim"),
+    ("task_ownership", "foreign", 35, "inv_complete"),
+    ("task_ownership", "bypass", 35, "inv_dependency"),
+    ("task_ownership", "reopen", 35, "inv_release"),
+    ("task_ownership", "dirtyDenial", 35, "inv_refusal"),
+    ("harness_turns", "extra", 35, "inv_slots"),
+    ("harness_turns", "forget", 35, "inv_quarantine"),
+    ("harness_turns", "split", 35, "inv_alias"),
+    ("harness_turns", "repeatSolved", 35, "inv_solved"),
+    ("harness_turns", "regress", 35, "inv_promotion"),
+    ("harness_turns", "move", 35, "inv_parent"),
+    ("harness_turns", "skipSecond", 35, "inv_cursor"),
+    ("harness_turns", "lateRetry", 35, "inv_terminal"),
     (OUTBOX, "buggyPublishStep", 35, "inv_one_ticket_per_nonce"),
     (OUTBOX, "buggyReclaimStep", 35, "inv_published_never_reclaimed"),
     (OUTBOX, "buggyHoldStep", 35, "inv_nonce_redeemed_or_refused"),
@@ -521,6 +647,35 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    *(
+        (RECOVERY, f"{fault}Step", 35, inv)
+        for fault, inv in zip(
+            (
+                "eager",
+                "torn",
+                "forget",
+                "stale",
+                "over",
+                "dear",
+                "rewind",
+                "trust",
+                "rewrite",
+                "endless",
+                "pure",
+            ),
+            FIXED[RECOVERY][0],
+            strict=True,
+        )
+    ),
+    (HANDOFF, "buggyShareStep", 35, "inv_one_live_guest"),
+    (HANDOFF, "buggyForceStep", 35, "inv_open_device_stays_mapped"),
+    (HANDOFF, "buggyDeleteStep", 35, "inv_open_device_stays_mapped"),
+    (HANDOFF, "buggyRetireStep", 35, "inv_bound_snapshot_not_retired"),
+    (HANDOFF, "buggyPolicyStep", 35, "inv_policy_before_boot"),
+    (HANDOFF, "buggySkipStep", 35, "inv_active_snapshot_accounted"),
+    (HANDOFF, "buggyForgetStep", 35, "inv_active_snapshot_accounted"),
+    (HANDOFF, "buggyReuseStep", 35, "inv_no_live_id_reuse"),
+    (HANDOFF, "buggyCleanStep", 35, "inv_clean_close_means_vmm_gone"),
     (ADAPTER_SUBREAPER, "buggyDoubleCloseStep", 35, "inv_no_double_close"),
     (ADAPTER_SUBREAPER, "buggyPipeLeakStep", 35, "inv_pipes_closed_on_settle"),
     (ADAPTER_SUBREAPER, "buggyMaskExitStep", 35, "inv_exit_status_preserved"),
@@ -549,6 +704,21 @@ CONTROLS = (
     (GROUNDING, "buggyReceiptStep", 35, "inv_receipt_bound"),
     (GROUNDING, "buggyAuditStep", 35, "inv_training_authorized"),
     (GROUNDING, "buggySignalStep", 35, "inv_training_has_signal"),
+    (SRPS_RSI, "buggyTicketModeStep", 35, "inv_ticket_mode_valid"),
+    (SRPS_RSI, "buggyFailedPublishStep", 35, "inv_failed_research_no_publish"),
+    (SRPS_RSI, "buggyKeyOverlapStep", 35, "inv_publisher_witness_disjoint"),
+    (SRPS_RSI, "buggyRecompStep", 35, "inv_publication_recomputation_bound"),
+    (SRPS_RSI, "buggyHeldoutLeakStep", 35, "inv_heldout_unleaked"),
+    (SRPS_RSI, "buggyBadClaimStep", 35, "inv_claims_supported"),
+    (SRPS_RSI, "buggyIncompleteValidStep", 35, "inv_incomplete_never_valid"),
+    (SRPS_RSI, "buggyUnblindProposerStep", 35, "inv_proposer_blinded"),
+    (SRPS_RSI, "buggyGateBypassStep", 35, "inv_promotion_fail_closed"),
+    (SRPS_RSI, "buggyLedgerReuseStep", 35, "inv_ledger_monotonic_chain"),
+    (SRPS_RSI, "buggyLedgerTruncateStep", 35, "inv_ledger_monotonic_chain"),
+    (SRPS_RSI, "buggyUnverifiedRollbackStep", 35, "inv_rollback_target_verified"),
+    (SRPS_RSI, "buggyUnanchoredRollbackStep", 35, "inv_rollback_guard_anchored"),
+    (SRPS_RSI, "buggyStickyHoldStep", 35, "inv_earlier_regression_sticky"),
+    (SRPS_RSI, "buggyRetiredBaselineStep", 35, "inv_retired_artifacts_excluded"),
 )
 
 

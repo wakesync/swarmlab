@@ -32,6 +32,12 @@ from swarmlab.contracts.ed25519 import verify
 from swarmlab.contracts.models import verify_receipt_signature
 from swarmlab.contracts.open_weight import open_identity
 from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.core.srps_harness_rsi import (
+    file_bound,
+    keys_disjoint,
+    verify_evidence_tier_ceiling,
+    verify_supported_claim_rules,
+)
 
 type Obj = dict[str, Any]
 SIGNATURE_DOMAIN = b"swarmlab.research_pub.v1\n"
@@ -232,10 +238,11 @@ def _sources(data: Obj) -> dict[str, Obj]:
     return sources
 
 
-def _receipts(data: Obj, keys: tuple[bytes, ...]) -> dict[str, bool]:
+def _receipts(data: Obj, keys: tuple[bytes, ...], publisher_key: bytes) -> dict[str, bool]:
+    pins = tuple(k.hex() for k in keys)
+    _require(keys_disjoint((publisher_key.hex(),), pins), "invalid_receipt")
     rows = _index(data.get(WITNESS, []), "receipt_id")
     _require(len(rows) <= 256, "receipt_limit")
-    pins = tuple(k.hex() for k in keys)
     seen: set[tuple[str, str | None]] = set()
     eligible: dict[str, bool] = {}
     for ident, row in rows.items():
@@ -300,18 +307,25 @@ def _graph(data: Obj, track: str, receipts: dict[str, bool]) -> None:
         _require(
             tier in TIERS and c["status"] in ("supported", "contested", "refuted", "provisional")
         )
-        ceiling = max(
-            (TIERS.index(sources[i]["evidence_tier"]) for i in (support or contra)),
-            default=TIERS.index("mechanistic"),
+        _require(
+            verify_evidence_tier_ceiling(
+                claimed_tier=tier,
+                source_tiers=[sources[i]["evidence_tier"] for i in (support or contra)],
+                ordered_tiers=TIERS,
+                default_tier="mechanistic",
+            ),
+            "tier_inflation",
         )
-        _require(TIERS.index(tier) <= ceiling, "tier_inflation")
-        if c["status"] == "supported":
-            _require(not support & failed, "failed_replication")
-            _require(support, "unsupported_claim")
-            _require(ack == contra, "unaddressed_contradiction")
-            if kind == "executable":
-                _require(refs, "missing_receipt")
-                _require(all(receipts[i] for i in refs), "insufficient_proof")
+        claim_err = verify_supported_claim_rules(
+            status=c["status"],
+            track_kind=kind,
+            has_support=bool(support),
+            has_failed_support=bool(support & failed),
+            unaddressed_contradictions=ack != contra,
+            has_receipts=bool(refs),
+            all_receipts_eligible=all(receipts[i] for i in refs),
+        )
+        _require(claim_err is None, claim_err or "unsupported_claim")
     _require(track != "hybrid" or seen_kinds == {"empirical", "executable"}, "invalid_track")
     for h in _index(data["dead_end_ledger.json"], "hypothesis_id").values():
         _fields(h, "hypothesis_id reason_killed", "source_ids receipt_ids")
@@ -354,8 +368,12 @@ def verify_publication(
                     missing.append(target)
                     continue
                 _require(
-                    len(raw) == spec["size_bytes"]
-                    and hashlib.sha256(raw).hexdigest() == spec["sha256"],
+                    file_bound(
+                        spec["sha256"],
+                        hashlib.sha256(raw).hexdigest(),
+                        spec["size_bytes"],
+                        len(raw),
+                    ),
                     "integrity_mismatch",
                 )
                 data[target] = _decode(raw, target == "report.md")
@@ -370,7 +388,7 @@ def verify_publication(
         target = "report.md"
         _text(data[target])
         target = WITNESS
-        receipts = _receipts(data, witness_keys)
+        receipts = _receipts(data, witness_keys, publisher_key)
         target = "evidence_graph"
         _graph(data, manifest["track_class"], receipts)
         result["verdict"] = "VERIFIED_PUBLICATION"
