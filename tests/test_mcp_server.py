@@ -627,10 +627,13 @@ def test_limited_witness_needs_no_signature(tmp_path: Path, clock: Clock) -> Non
 def test_waiting_receipt_is_checked_again_before_it_counts(
     tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, level: EvidenceLevel, edit: Edit
 ) -> None:
+    def accept(_r: VerificationReceipt, _a: Attempt, _b: BountySpec) -> None:
+        return None
+
     svc = make_service(tmp_path, clock, jailed(level, edit))
     with monkeypatch.context() as old:
         # A server without the check accepted this receipt and parked it.
-        old.setattr(svc, "_witness_problem", lambda *_: None)
+        old.setattr(svc, "_witness_problem", accept)
         commit(svc, claim(svc), ruler_patch(RULER_70))
         waiting = submit(svc, ruler_patch(RULER_55), "bob")
         assert state_of(svc, waiting) == "pending"
