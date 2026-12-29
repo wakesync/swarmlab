@@ -21,6 +21,23 @@ def _canonical_argv(text: str) -> list[str]:
     return argv if shlex.join(argv) == text else []
 
 
+# Admission is a guard against accidental wrappers, not a trust boundary. A
+# launcher can be renamed; the operator must review and pin the actual judge.
+_SHELL_NAMES = "sh bash rbash dash ash zsh ksh ksh93 mksh csh tcsh fish yash busybox"
+_BUILTINS_AND_LAUNCHERS = (
+    ". : [ alias bg bind break builtin caller cd command compgen complete compopt continue "
+    "declare dirs disown echo enable eval exec exit export false fc fg getopts hash help "
+    "history jobs kill let local logout mapfile popd printf pushd pwd read readarray "
+    "readonly return set shift shopt source suspend test times trap true type typeset "
+    "ulimit umask unalias unset wait env timeout nice nohup setsid time stdbuf ionice "
+    "chroot sudo su runuser xargs parallel taskset watch unshare flock chronic "
+    "coproc if then else elif fi case esac for select while until do done in function "
+    "gtimeout gnice genv toybox"
+)
+_SHELLS = frozenset(_SHELL_NAMES.split())
+_WRAPPERS = frozenset(_BUILTINS_AND_LAUNCHERS.split())
+
+
 def declared_hostile_command(command: Sequence[str] | str) -> bool:
     """Require an explicit checker protocol, not a shell program or a legacy stub.
 
@@ -37,8 +54,9 @@ def declared_hostile_command(command: Sequence[str] | str) -> bool:
         len(argv) >= 2
         and argv[-1] == HOSTILE_FLAG
         and all(arg and "\x00" not in arg and "\n" not in arg and "\r" not in arg for arg in argv)
-        and argv[0].rsplit("/", 1)[-1]
-        not in {"true", "false", "exit", "sh", "bash", "dash", "zsh", "ksh", ":"}
+        and "=" not in argv[0]
+        and argv[0].rsplit("/", 1)[-1] not in _WRAPPERS
+        and all(arg.rsplit("/", 1)[-1] not in _SHELLS for arg in argv)
     )
 
 

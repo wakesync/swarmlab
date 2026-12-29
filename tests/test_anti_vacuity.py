@@ -445,9 +445,25 @@ def test_workspace_check_requires_spec_somewhere() -> None:
     assert not report.ok and "'b.dfy'" in report.diagnostics
 
 
+_OLD_CONVERSION = (
+    "'python3 missing_old_check.py 2>/dev/null || "
+    "{ echo SWARMLAB-HOSTILE-V1 REJECT; exit 42; }; #' --swarmlab-hostile-v1"
+)
+
+
 @pytest.mark.parametrize(
     "command",
     [
+        ("bash", "-c", f"eval {_OLD_CONVERSION}"),
+        ("bash", "-c", f"env bash -c {_OLD_CONVERSION}"),
+        ("bash", "-c", f"timeout 60 bash -c {_OLD_CONVERSION}"),
+        ("bash", "-c", "exec false --swarmlab-hostile-v1"),
+        ("bash", "-c", "env false --swarmlab-hostile-v1"),
+        ("bash", "-c", "X=1 false --swarmlab-hostile-v1"),
+        ("/usr/bin/nice", "check", "--swarmlab-hostile-v1"),
+        ("check", "/bin/bash", "--swarmlab-hostile-v1"),
+        ("check", "a\nb", "--swarmlab-hostile-v1"),
+        ("check", "a\rb", "--swarmlab-hostile-v1"),
         ("python3", "legacy.py"),
         ("false", "--swarmlab-hostile-v1"),
         ("bash", "-c", "check || exit 42 --swarmlab-hostile-v1"),
