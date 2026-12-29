@@ -16,6 +16,17 @@ from typing import Any, BinaryIO, TypeGuard
 
 from swarmlab.contracts.secret_guard import refuse_symlinks_in_path
 
+
+def _temp_path(path: Path, *, directory: bool = False) -> Path:
+    # Resolve only the operator-selected prefix, never an artifact component.
+    configured = os.environ.get("TMPDIR")
+    if configured and os.path.isabs(configured):
+        root = Path(configured)
+        if path.is_relative_to(root) and (directory or path != root):
+            return root.resolve(strict=True) / path.relative_to(root)
+    return path
+
+
 DEFAULT_MAX_FILE_BYTES = 64 << 20  # 64 MiB
 DEFAULT_MAX_JSON_BYTES = 16 << 20  # 16 MiB
 DEFAULT_MAX_LINE_BYTES = 16 << 20  # 16 MiB
@@ -168,6 +179,7 @@ def open_bounded_regular_stream(
     if "\x00" in str(path):
         raise ValueError("invalid file path")
     if refuse_ancestor_symlinks:
+        path = _temp_path(path)
         refuse_symlinks_in_path(path)
     elif path.is_symlink():
         raise ValueError(f"refusing symlink path: {path.name}")
@@ -304,6 +316,7 @@ def scandir_bounded_paths(
     if "\x00" in str(directory):
         raise ValueError("invalid directory path")
     if refuse_dir_symlinks:
+        directory = _temp_path(directory, directory=True)
         refuse_symlinks_in_path(directory)
     elif directory.is_symlink():
         raise ValueError(f"refusing symlink directory: {directory.name}")
@@ -369,16 +382,19 @@ def write_file_atomic(
     data: bytes,
     *,
     mode: int = 0o644,
+    exact_mode: bool = False,
     refuse_ancestor_symlinks: bool = True,
 ) -> str:
     """Atomically write ``target`` with ``O_NOFOLLOW``, explicit permissions, fsync, and cleanup.
 
+    Mode is a creation ceiling unless exact_mode requests fixed publication permissions.
     On failure prior to ``os.replace``, only the temporary file is unlinked; any previously
     committed file at ``target`` is never deleted or modified.
     """
     if "\x00" in str(target) or not target.name or target.name in (".", ".."):
         raise ValueError("invalid output path")
     if refuse_ancestor_symlinks:
+        target = _temp_path(target)
         refuse_symlinks_in_path(target)
     elif target.is_symlink():
         raise ValueError(f"refusing symlink output path: {target.name}")
@@ -395,11 +411,19 @@ def write_file_atomic(
     tmp_name: str | None = None
     replaced = False
     try:
+        permissions = mode if exact_mode else None
+        if not exact_mode:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(target.name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    permissions = info.st_mode & 0o777
         fd = -1
         for _ in range(_ATOMIC_CREATE_ATTEMPTS):
             candidate = f".{target.name}.{secrets.token_hex(8)}.tmp"
             try:
-                fd = os.open(candidate, _CREATE_FLAGS, mode, dir_fd=dir_fd)
+                fd = os.open(
+                    candidate, _CREATE_FLAGS, mode if permissions is None else 0o600, dir_fd=dir_fd
+                )
                 tmp_name = candidate
                 break
             except FileExistsError:
@@ -407,7 +431,8 @@ def write_file_atomic(
         if fd < 0 or tmp_name is None:
             raise OSError(errno.EEXIST, "unable to allocate unique temporary file")
         try:
-            os.fchmod(fd, mode)
+            if permissions is not None:
+                os.fchmod(fd, permissions)
             stream = os.fdopen(fd, "wb")
         except BaseException:
             os.close(fd)

@@ -394,7 +394,7 @@ def test_write_file_atomic_enforces_0644_and_preserves_committed_on_failure(
     target = tmp_path / "artifact.json"
     old_umask = os.umask(0o077)
     try:
-        digest = _bounded.write_file_atomic(target, b'{"v": 1}\n')
+        digest = _bounded.write_file_atomic(target, b'{"v": 1}\n', exact_mode=True)
     finally:
         os.umask(old_umask)
 
@@ -414,7 +414,7 @@ def test_write_file_atomic_enforces_0644_and_preserves_committed_on_failure(
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_trace_harvester_and_corpus_bridge_atomic_writes_use_0644(tmp_path: Path) -> None:
+def test_trace_harvester_and_corpus_bridge_atomic_writes_respect_umask(tmp_path: Path) -> None:
     p1 = tmp_path / "harvest.jsonl"
     p2 = tmp_path / "corpus.jsonl"
     old_umask = os.umask(0o077)
@@ -423,8 +423,10 @@ def test_trace_harvester_and_corpus_bridge_atomic_writes_use_0644(tmp_path: Path
         corpus_bridge._atomic_write_bytes(p2, b'{"ok": true}\n')
     finally:
         os.umask(old_umask)
-    assert stat.S_IMODE(p1.stat().st_mode) == 0o644
-    assert stat.S_IMODE(p2.stat().st_mode) == 0o644
+    assert stat.S_IMODE(p1.stat().st_mode) == 0o600
+    assert stat.S_IMODE(p2.stat().st_mode) == 0o600
+    corpus_bridge._atomic_write_bytes(p2, b"new")
+    assert stat.S_IMODE(p2.stat().st_mode) == 0o600
 
 
 def test_distill_publish_is_atomic_and_cleans_up_on_place_failure(
@@ -1337,3 +1339,13 @@ def test_trace_harvester_sqlite_rejects_generated_columns_and_bounds_runs_bytes(
     with pytest.raises(ValueError, match="telemetry runs exceed maximum byte budget"):
         trace_harvester._load_telemetry(agg_runs_run, trace_harvester._MutableCounters())
     monkeypatch.undo()
+
+
+def test_atomic_trusts_only_temp_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(alias))
+    _bounded.write_file_atomic(alias / "data", b"new")
+    assert (tmp_path / "data").read_bytes() == b"new"
+    with pytest.raises(ValueError, match="symlink"):
+        _bounded.write_file_atomic(alias / "alias" / "data", b"bad")

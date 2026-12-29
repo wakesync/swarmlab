@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from swarmlab.harness import reasoning, referee_adapter, reference_bench, stale_patch, turn0_brief
-from swarmlab.harness._bounded import GUEST_IO, loads
+from swarmlab.harness._bounded import GUEST_IO, loads, publish
 from swarmlab.harness.freehand import ProgressNotebook
 from swarmlab.harness.live_agent import OpenAICompatibleLLMClient
 
@@ -99,6 +99,8 @@ with tempfile.TemporaryDirectory() as d:
     path=pathlib.Path(d)/"script"
     path.touch(0o755)
     path.chmod(0o755)
+    path.write_bytes(b'one\\r\\ntwo\\rthree')
+    assert read_file(path) == 'one\\ntwo\\nthree'
     write_file(path,"updated")
     assert path.stat().st_mode & 0o777 == 0o755
 p=bounded_run([sys.executable,"-c","import os,sys;os.close(0);print(42);sys.exit(7)"],input="x"*4000000,check=False,timeout=5)
@@ -210,3 +212,48 @@ def test_move_aside_oversized_checkout(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-IB", "-c", script], cwd=tmp_path, check=True, timeout=10)
     assert not checkout.exists()
     assert (tmp_path / "stale" / "checkout" / "16384").exists()
+
+
+def test_publish_private(tmp_path: Path) -> None:
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        old = os.umask(0o077)
+        try:
+            publish(fd, "private", b"old", durable=False)
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE((tmp_path / "private").stat().st_mode) == 0o600
+        publish(fd, "private", b"new")
+        assert stat.S_IMODE((tmp_path / "private").stat().st_mode) == 0o600
+    finally:
+        os.close(fd)
+
+
+def test_archive_temp_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(alias))
+    stale_patch.archive(alias, "HEAD", None, "patch")
+    assert len(list((tmp_path / "submitted-patches").iterdir())) == 1
+    with pytest.raises(OSError):
+        stale_patch.archive(alias / "alias", "HEAD", None, "patch")
+
+
+def test_cli_resolves_operator_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alias = tmp_path / "link"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+
+    def capture(
+        config: turn0_brief.Turn0BriefConfig, *, json_budget: bool
+    ) -> turn0_brief.Turn0Brief:
+        assert config.workspace == tmp_path
+        assert config.journal == tmp_path / "journal"
+        assert config.ledger_db == tmp_path / "ledger-db"
+        assert config.hotspots == tmp_path / "hotspots"
+        return turn0_brief.Turn0Brief("ok")
+
+    monkeypatch.setattr(turn0_brief, "build_turn0_brief", capture)
+    args = ["--workspace", str(alias)]
+    for option in ("journal", "ledger-db", "hotspots"):
+        args.extend(["--" + option, str(alias / option)])
+    assert turn0_brief.main(args) == 0

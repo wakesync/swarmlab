@@ -854,6 +854,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-chars", type=int, default=4800)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
+    try:
+        for key in ("workspace", "journal", "ledger_db", "hotspots"):
+            path = getattr(args, key)
+            if path is not None:
+                setattr(args, key, path.resolve())
+    except (ValueError, OSError, RuntimeError):
+        parser.error("invalid input path")
     config = Turn0BriefConfig(
         args.workspace,
         tuple(args.editable),

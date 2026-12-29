@@ -362,9 +362,15 @@ def _staged(out: Path, *, durable: bool) -> Generator[Path]:
     out = out.absolute()
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = out.parent / f".{secrets.token_hex(16)}.export"
-    stage.mkdir()
+    try:
+        permissions = out.lstat().st_mode & 0o777
+    except FileNotFoundError:
+        permissions = None
+    stage.mkdir(mode=0o700 if permissions is not None else 0o777)
     try:
         yield stage
+        if permissions is not None:
+            stage.chmod(permissions)
         if durable:
             for folder, _, _ in os.walk(stage):
                 sync_directory(Path(folder))
