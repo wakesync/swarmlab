@@ -552,6 +552,64 @@ def test_export_labels_only_proven_evidence(tmp_path: Path, level: EvidenceLevel
     assert bundle["evidence_level"] == level.name
 
 
+def test_only_eligible_replicates_can_refuse_an_export(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path / "ledger")
+    base = get_track("product")
+    cycles, size = base.baseline_prover_cycles // 2, base.baseline_proof_bytes
+    high = {"evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+
+    def sign(
+        r: VerificationReceipt, p: ProblemSpec, a: Attempt, **options: Any
+    ) -> VerificationReceipt:
+        return sign_receipt(r.model_copy(update=high), p, a, hostile=(REJECT_CMD,), **options)
+
+    def patch(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return sign(r, p, a.model_copy(update={"patch_diff": "another patch"}))
+
+    def command(
+        r: VerificationReceipt, p: ProblemSpec, a: Attempt, **options: Any
+    ) -> VerificationReceipt:
+        verifier = p.verifier.model_copy(update={"command": ("true",)})
+        return sign(r, p.model_copy(update={"verifier": verifier}), a, **options)
+
+    def legacy_command(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return command(r, p, a, legacy=True)
+
+    def unsigned_command(
+        r: VerificationReceipt, _p: ProblemSpec, _a: Attempt
+    ) -> VerificationReceipt:
+        return r.model_copy(update={"command_sha256": "0" * 64})
+
+    def pair(
+        label: str,
+        edit: Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt],
+        accepted: bool = True,
+    ) -> str:
+        first = _record(store, "product", label, cycles, size, edit=sign)
+        second = _record(
+            store, "product", label, cycles, size, replicate=1, accepted=accepted, edit=edit
+        )
+        assert first == second and len(store.list_receipts(attempt_id=first)) == 2
+        return first
+
+    exported = {
+        pair("unaccepted", unsigned_command, accepted=False),
+        pair("unproven", legacy_command),
+    }
+    refused = {
+        pair("patch", patch),
+        pair("command", command),
+        pair("unsigned", unsigned_command),
+    }
+    result = runner.export_bundles(tmp_path / "ledger", tmp_path / "bundles", "product")
+    assert {Path(item).name for item in result["exported"]} == exported
+    assert set(result["skipped"]) == refused
+    assert all("another patch" in result["skipped"][name] for name in refused)
+    for name in exported:
+        kept = json.loads((tmp_path / "bundles" / name / "receipt.json").read_text())
+        assert kept["stdout_sha256"] == "0" * 64  # The valid first replicate.
+
+
 def test_export_only_needs_a_ledger(tmp_path: Path) -> None:
     assert runner.main(["--export-only", "--out-dir", str(tmp_path)]) == 2
 

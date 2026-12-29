@@ -467,7 +467,8 @@ def export_bundles(
 
     Scalar tracks export patches below the baseline product. Pareto tracks export the
     non-dominated (cycles, bytes) points that the baseline does not dominate either.
-    Every eligible PASS receipt of an attempt must agree on the exact metrics.
+    Every eligible PASS receipt of an attempt must name its patch and verifier command, if it
+    names any, and agree on the exact metrics. Ineligible receipts are ignored.
     """
     track = get_track(track_name)
     problem = build_problem(track_name)
@@ -490,17 +491,17 @@ def export_bundles(
         if attempt_id in refused:
             skipped[attempt_id] = "another replay rejected this attempt"
             continue
+        eligible = [receipt for receipt in receipts if is_eligible_receipt(receipt)]
+        if not eligible:
+            skipped[attempt_id] = "receipt is not from an accepted Firecracker Witness"
+            continue
         # attempt_id is not signed. A proof belongs to the patch and command that it names.
         patch_sha256 = sha256_text(attempt.patch_diff)
         if any(
             r.patch_sha256 not in (None, patch_sha256) or r.command_sha256 not in (None, command)
-            for r in receipts
+            for r in eligible
         ):
             skipped[attempt_id] = "receipt is for another patch or verifier command"
-            continue
-        eligible = [receipt for receipt in receipts if is_eligible_receipt(receipt)]
-        if not eligible:
-            skipped[attempt_id] = "receipt is not from an accepted Firecracker Witness"
             continue
         if {attempt.base_sha, *(r.replayed_from_base_sha for r in eligible)} != {PINNED_BASE_SHA}:
             skipped[attempt_id] = "wrong base commit"
@@ -596,7 +597,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run-plan", action="store_true", help="Print the plan. No network, no writes."
     )
     mode.add_argument(
-        "--export-only", action="store_true", help="Export bundles from an existing ledger."
+        "--export-only",
+        action="store_true",
+        help="Export bundles from an existing ledger. No Witness keys are pinned here, so a signed "
+        "high evidence level shows that the proof is intact, not who signed it.",
     )
     parser.add_argument("--episodes", type=_positive, default=6)
     parser.add_argument("--concurrency", type=_positive, default=2)
