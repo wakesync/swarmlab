@@ -78,6 +78,8 @@ def test_replay(tmp_path: Path) -> None:
         ("repeatSolved", "solved"),
         ("regress", "promotion"),
         ("move", "parent"),
+        ("skipSecond", "cursor"),
+        ("lateRetry", "terminal"),
     ],
 )
 def test_fault(tmp_path: Path, fault: str, inv: str) -> None:

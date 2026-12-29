@@ -14,7 +14,13 @@ from swarmlab.contracts import (
     VerificationReceipt,
 )
 from swarmlab.harness import ModelProposal, ResearchLoop, ScriptedAdapter, TaskBoard, TaskBoardError
-from swarmlab.harness.arena import ArenaConfig, ArenaParticipant, ArenaRunner, BenchmarkTaskEntry
+from swarmlab.harness.arena import (
+    ArenaConfig,
+    ArenaParticipant,
+    ArenaRunner,
+    BenchmarkTaskEntry,
+    TaskBenchmarkResult,
+)
 from test_repair_loop import _dummy_problem, _make_receipt, _proposal, _RecordingAdapter
 
 
@@ -93,10 +99,11 @@ def test_arena_quarantines_by_identity() -> None:
         ArenaParticipant("b", ScriptedAdapter([proposal(2), proposal(3)])),
     ]
     try:
-        result = ArenaRunner(ArenaConfig(attempt_timeout_seconds=0.1)).run_task(
+        result = ArenaRunner(ArenaConfig(attempt_timeout_seconds=1.0)).run_task(
             BenchmarkTaskEntry(_dummy_problem(), verify), active
         )
         assert adapter.calls == 1
+        assert result.outcomes[0].timed_out_phase == "proposal"
         assert [o.attempt.contributor_id for o in result.outcomes] == ["a", "b", "b"]
     finally:
         adapter.resume.set()
@@ -138,10 +145,10 @@ def test_repair_after_late_verifier(tmp_path: Path) -> None:
         return verify(spec, attempt)
 
     try:
-        out = ResearchLoop(delayed, attempt_timeout_seconds=0.25, max_repair_turns=2).run_budget(
+        out = ResearchLoop(delayed, attempt_timeout_seconds=1.0, max_repair_turns=2).run_budget(
             problem, ScriptedAdapter([proposal(9), proposal(2)]), "a", 1, ledger=ledger
         )
-        assert entered.is_set()
+        assert entered.is_set() and not finished.is_set()
     finally:
         resume.set()
     assert finished.wait(5)
@@ -291,3 +298,133 @@ def test_first_pass_establishes_reference_without_delta() -> None:
     )
     assert [(v.promoted, v.marginal_delta) for v in out] == [(True, 0.0), (False, 0.0)]
     assert out[1].attempt.parent_attempt_id == out[0].attempt.attempt_id
+
+
+def _arena(
+    config: ArenaConfig, problem: ProblemSpec, **scores: tuple[float, ...]
+) -> tuple[dict[str, _RecordingAdapter], TaskBenchmarkResult]:
+    adapters = {
+        name: _RecordingAdapter(ScriptedAdapter([proposal(x) for x in values]))
+        for name, values in scores.items()
+    }
+    result = ArenaRunner(config).run_task(
+        BenchmarkTaskEntry(problem, verify),
+        [ArenaParticipant(name, adapter) for name, adapter in adapters.items()],
+    )
+    return adapters, result
+
+
+def test_grafting_disabled() -> None:
+    adapters, result = _arena(
+        ArenaConfig(enable_grafting=False), _dummy_problem(), a=(1, 3), b=(2, 4)
+    )
+    assert result.total_attempts == 2
+    assert [len(adapter.contexts) for adapter in adapters.values()] == [1, 1]
+
+
+def test_arena_baseline_is_first_reference() -> None:
+    problem = _dummy_problem().model_copy(update={"baseline_metric": 5.0})
+    _, result = _arena(ArenaConfig(), problem, a=(1, 3), b=(2, 4))
+    assert result.total_attempts == 4 and result.best_metric == 5.0
+    assert not result.frontier_improved and result.best_attempt_id is None
+    assert not any(turn.promoted for turn in result.outcomes)
+
+
+def test_graft_context_metric_and_last_round_only() -> None:
+    adapters, _ = _arena(
+        ArenaConfig(grafting_rounds=2), _dummy_problem(), a=(1, 3, 1), b=(2, 2.5, 1)
+    )
+    _, second, third = adapters["b"].contexts
+    assert "Current best metric: 2.0" in second.splitlines()
+    assert "Current best metric: 3.0" in third.splitlines()
+    summaries = [line for line in third.splitlines() if line.startswith("- contributor=")]
+    assert len(summaries) == 2
+    assert "metric=3 " in summaries[0] and "metric=2.5 " in summaries[1]
+
+
+def test_episode_reference_and_parent() -> None:
+    parent = "b" * 64
+    episode = ResearchLoop(verify).run_repair_episode(
+        _dummy_problem(), ScriptedAdapter([proposal(1)]), "a", 2.0, parent_attempt_id=parent
+    )
+    assert not episode.final.promoted
+    assert episode.final.attempt.parent_attempt_id == parent
+
+
+def test_budget_initial_best() -> None:
+    outcomes = ResearchLoop(verify).run_budget(
+        _dummy_problem(), ScriptedAdapter([proposal(1), proposal(3)]), "a", 2, initial_best=2.0
+    )
+    assert [turn.promoted for turn in outcomes] == [False, True]
+    assert outcomes[1].marginal_delta == 1.0
+
+
+def test_failed_receipt_with_metric_is_not_promoted() -> None:
+    def fail(problem: ProblemSpec, attempt: Attempt) -> VerificationReceipt:
+        return _make_receipt(
+            problem, attempt, verdict=Verdict.FAIL, metric_value=9.0, failure_reason="failed"
+        )
+
+    (outcome,) = ResearchLoop(fail).run_budget(
+        _dummy_problem(), ScriptedAdapter([proposal(1)]), "a", 1
+    )
+    assert outcome.receipt.metric_value == 9.0
+    assert not outcome.promoted and outcome.marginal_delta == 0.0
+
+
+def test_second_participant_solves_first_repeats() -> None:
+    def mixed(problem: ProblemSpec, attempt: Attempt) -> VerificationReceipt:
+        if attempt.contributor_id == "b":
+            return verify(problem, attempt)
+        return _make_receipt(problem, attempt, verdict=Verdict.FAIL, failure_reason="failed")
+
+    result = ArenaRunner(ArenaConfig(graft_unsolved_only=True, max_repair_turns=1)).run_task(
+        BenchmarkTaskEntry(_dummy_problem(), mixed),
+        [
+            ArenaParticipant(name, ScriptedAdapter([proposal(1), proposal(2)]))
+            for name in ("a", "b")
+        ],
+    )
+    assert [turn.attempt.contributor_id for turn in result.outcomes] == ["a", "b", "a"]
+
+
+def test_open_task_with_owner_cannot_be_claimed(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    board.create_task("t", "p", "t", "d")
+    path = board.tasks_dir / "t.yaml"
+    path.write_text(path.read_text().replace("claimed_by: null", "claimed_by: alice"))
+    assert board.load_task("t").claimed_by == "alice"
+    with pytest.raises(TaskBoardError, match="cannot be claimed"):
+        board.claim_task("t", "bob")
+    assert board.load_task("t").claimed_by == "alice"
+
+
+def test_budget_prompt_names_recorded_parent() -> None:
+    adapter = _RecordingAdapter(ScriptedAdapter([proposal(1), proposal(2)]))
+    first, second = ResearchLoop(verify).run_budget(_dummy_problem(), adapter, "a", 2)
+    assert second.attempt.parent_attempt_id == first.attempt.attempt_id
+    assert f"best_attempt_id={second.attempt.parent_attempt_id}" in adapter.contexts[1].splitlines()
+
+
+def test_existing_task_refused_before_new_title_is_validated(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    board.create_task("t", "p", "t", "d")
+    with pytest.raises(FileExistsError):
+        board.create_task("t", "p", "", "d")
+
+
+def test_blank_contributor_refused_before_lookup(tmp_path: Path) -> None:
+    with pytest.raises(TaskBoardError, match="non-empty"):
+        TaskBoard(tmp_path).claim_task("absent", " ")
+
+
+def test_unscheduled_adapter_refused() -> None:
+    from swarmlab.core.harness_turns import Schedule
+
+    scheduled = ScriptedAdapter([proposal(1)])
+    other = ScriptedAdapter([proposal(2)])
+    with pytest.raises(ValueError, match="not scheduled"):
+        ResearchLoop(verify).run_scheduled_episode(
+            Schedule((id(scheduled),), 1, 1), _dummy_problem(), other, "a", None, None, None, None
+        )
+    assert other.remaining == 1

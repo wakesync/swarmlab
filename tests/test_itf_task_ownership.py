@@ -207,6 +207,7 @@ def test_replay(tmp_path: Path) -> None:
         ("foreign", "complete"),
         ("bypass", "dependency"),
         ("reopen", "release"),
+        ("dirtyDenial", "refusal"),
     ],
 )
 def test_fault(tmp_path: Path, fault: str, inv: str) -> None:

@@ -30,7 +30,7 @@ module harness_turns {
     val sb = x.solvedB or (solved and x.i==1)
     val skipA = a or sa
     val skipB = b or sb
-    val wrap = x.i==1 or skipB
+    val wrap = x.i==1 or skipB or (bug=="skipSecond" and not(skipA))
     val exhausted = skipA and skipB
     val best = if (rank(e)>x.best or (bug=="regress" and e=="low")) rank(e) else x.best
     {mode:x.mode,roundNo:if (exhausted) 3 else if (wrap) x.roundNo+1 else x.roundNo,
@@ -39,6 +39,8 @@ module harness_turns {
   }
   pure def edge(x: State,e: str,bug: str): Edge = {
     if (x.mode=="") {event:e,ok:true,post:{...x,mode:e}}
+    else if (x.roundNo>2 and bug=="lateRetry" and retry(e) and x.used==0)
+      {event:e,ok:true,post:{...x,used:1}}
     else if (x.roundNo>2) {event:e,ok:false,post:x}
     else if (retry(e) and (x.used==0 or bug=="extra")) {event:e,ok:true,post:{...x,used:x.used+1}}
     else {event:e,ok:true,post:advance(x,e,bug)}
@@ -56,6 +58,8 @@ module harness_turns {
   action repeatSolved = protocol("repeatSolved")
   action regress = protocol("regress")
   action move = protocol("move")
+  action skipSecond = protocol("skipSecond")
+  action lateRetry = protocol("lateRetry")
   val turn = accepted and inputs.contains(op)
   val same = before.i==s.i and before.roundNo==s.roundNo
   val inv_slots = s.used>=0 and s.used<2 and s.roundNo<=3 and

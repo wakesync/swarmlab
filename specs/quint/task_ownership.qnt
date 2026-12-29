@@ -25,6 +25,8 @@ module task_ownership {
     else if (creates.contains(e) and (absent or bug=="overwrite"))
       {event:e,ok:true,post:{...x,status:e,owner:""}}
     else if (absent) deny
+    else if (bug=="dirtyDenial" and claims.contains(e) and not(ready) and x.status=="open")
+      {event:e,ok:false,post:{...x,owner:actor(e)}}
     else if (claims.contains(e) and ready and (x.status=="open" or (bug=="steal" and x.status=="claimed")))
       {event:e,ok:true,post:{...x,status:"claimed",owner:actor(e)}}
     else if (finishes.contains(e) and ready and (x.status=="open" or
@@ -46,6 +48,7 @@ module task_ownership {
   action foreign = protocol("foreign")
   action bypass = protocol("bypass")
   action reopen = protocol("reopen")
+  action dirtyDenial = protocol("dirtyDenial")
   val inv_create = (accepted and creates.contains(op)) implies
     (before.status=="missing" and s.status==op and s.owner=="")
   val inv_claim = (accepted and claims.contains(op)) implies
