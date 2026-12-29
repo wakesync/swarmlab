@@ -16,6 +16,7 @@ FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 LIFECYCLES = (
@@ -29,6 +30,7 @@ LIFECYCLES = (
     "live_gate_lifecycle",
     "worker_witness_pool",
     HIBERNATION,
+    ADAPTER_SUBREAPER,
     COORD,
     GROUNDING,
 )
@@ -142,6 +144,16 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_double_close step=buggyDoubleCloseStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_pipes_closed_on_settle step=buggyPipeLeakStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyMaskExitStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyStopMaskStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyLateStopRecordStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_drained_requires_empty_tree step=buggyEarlyDrainStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_stale_pgid_signal step=buggyStalePgidStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_cleanup_timeout_fails_closed step=buggyCleanupIgnoreStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_subreaper_gates_spawn step=buggySubreaperSpawnStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_boot_cancel_prevents_spawn step=buggyBootCancelSpawnStep seed=35 exit=1",
         f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=stealStep seed=35 exit=1",
         f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=peerStep seed=35 exit=1",
         f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=displaceStep seed=35 exit=1",
