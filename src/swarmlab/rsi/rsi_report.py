@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_telemetry_text
+from swarmlab.rsi import _bounded
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -533,13 +534,17 @@ def _has_symlink(path: Path) -> bool:
 
 def _read_file(path: Path, limit: int) -> tuple[bytes, bool]:
     """Return the bytes and whether the file changed while it was being read."""
+    if type(limit) is not int or not 0 < limit <= 64 << 20:
+        raise _BadInputError("invalid byte limit")
     if _has_symlink(path):
         raise _BadInputError("path contains a symlink, not read")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
+    with _bounded.regular(fd, "rb") as stream:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
             raise _BadInputError("not a regular file, not read")
+        if before.st_size > limit:
+            raise _BadInputError(f"larger than {limit} bytes, not read")
         data = stream.read(limit + 1)
         after = os.fstat(fd)
     if len(data) > limit:
@@ -554,7 +559,7 @@ def _load(path: Path, name: str, limit: int, issues: _Issues) -> tuple[Source, b
     except FileNotFoundError:
         issues.add(name, "file is missing")
         return Source(name, "missing"), None
-    except _BadInputError as exc:
+    except ValueError as exc:
         issues.add(name, str(exc))
         return Source(name, "unreadable"), None
     except OSError as exc:
@@ -983,7 +988,7 @@ def build_rsi_report(
 ) -> RsiReport:
     """Read whatever is usable and describe the rest under ``issues``.
 
-    Only a state directory that is absent, not a directory or reached through a symlink is
+    Only a state directory that is absent or not a directory is
     an error. ``generated_at`` must be an ISO 8601 time with an offset; it is never defaulted.
     """
     if generated_at is not None:
@@ -994,8 +999,7 @@ def build_rsi_report(
         if moment is None or moment.tzinfo is None:
             raise RsiReportError("generated_at must be an ISO 8601 time with a UTC offset")
         generated_at = moment.isoformat()
-    if _has_symlink(state_dir):
-        raise RsiReportError("state directory path contains a symlink")
+    state_dir = state_dir.resolve()
     if not state_dir.is_dir():
         raise RsiReportError("state directory does not exist or is not a directory")
 
@@ -1402,16 +1406,18 @@ def _write_atomic(path: Path, text: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with _bounded.regular(fd, "wb") as stream:
             stream.write(text.encode("utf-8"))
             stream.flush()
+            os.fchmod(fd, 0o644)
             os.fsync(stream.fileno())
-        temporary.chmod(0o644)
         if _has_symlink(path):
             raise RsiReportError("output path contains a symlink")
         os.replace(temporary, path)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+    _bounded.sync_directory(path.parent)
 
 
 def export_rsi_report(

@@ -149,6 +149,7 @@ from typing import Any, Never, cast
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.open_weight import is_closed_model
+from swarmlab.rsi import _bounded
 from swarmlab.rsi.controlled_ab import MAX_BYTES, Row, canonical, sign_test
 
 ARMS = ("arm_a_strong_solo", "arm_b_uncoordinated_parallel", "arm_c_coordinated_swarm")
@@ -327,11 +328,12 @@ def _directory(path: Path, *, create: bool = False) -> Generator[int]:
 
 
 def _read(fd: int, name: str, limit: int = MAX_BYTES) -> bytes | None:
+    _require(type(limit) is int and 0 <= limit <= MAX_BYTES * 4)
     try:
         leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return None
-    with os.fdopen(leaf, "rb") as stream:
+    with _bounded.regular(leaf, "rb") as stream:
         info = os.fstat(leaf)
         _require(stat.S_ISREG(info.st_mode) and info.st_size <= limit)
         data = stream.read(limit + 1)
@@ -396,6 +398,7 @@ def _sqlite(raw: bytes, run: str) -> Iterator[Row]:
 
 
 def _jsonl(raw: bytes) -> Iterator[Row]:
+    _require(not raw or raw.endswith(b"\n"))
     _require(raw.count(b"\n") <= MAX_ROWS)
     for i, line in enumerate(raw.split(b"\n"), 1):
         if not line and i == raw.count(b"\n") + 1:
@@ -1796,7 +1799,7 @@ def emit(out: Path, result: Row) -> None:
                     temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
                 )
                 try:
-                    with os.fdopen(leaf, "w", encoding="utf8") as stream:
+                    with _bounded.regular(leaf, "w", encoding="utf8") as stream:
                         stream.write(body + "\n")
                         stream.flush()
                         os.fsync(leaf)
