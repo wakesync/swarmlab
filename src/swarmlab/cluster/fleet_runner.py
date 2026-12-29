@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import copy
 import errno
 import itertools
 import json
@@ -696,8 +695,8 @@ class NodePool:
             raise ValueError("witness_host conflicts with allow_same_host_witness")
         self._cond = threading.Condition(self._lock)
         self._arrivals = itertools.count()
-        # Who waits for the dedicated lane right now, by arrival: (stopped, fits).
-        self._line: dict[int, tuple[Callable[[], bool], Callable[[NodeState], bool]]] = {}
+        # Who waits for the dedicated lane right now, by arrival: (stopped, candidates).
+        self._line: dict[int, tuple[Callable[[], bool], Callable[[], list[NodeState]]]] = {}
 
     @property
     def nodes(self) -> tuple[NodeState, ...]:
@@ -825,60 +824,40 @@ class NodePool:
                 if self._line.pop(place, None):
                     self._cond.notify_all()  # The next one may have waited only for this one.
 
-    def _turn(self, place: int) -> tuple[bool, NodeState | None]:
-        """Whether ``place`` could use a free host now, and the node that is its turn.
+    def _turn(self, place: int) -> NodeState | None:
+        """The free node that ``place`` may take now.
 
-        Earlier waiters claim first, each one slot of what is left. A claim avoids the host
-        that the earliest waiter with only one usable host needs.
+        It leaves a host alone while an earlier waiter could use a free node there: that one
+        takes its slot, leaves and wakes the rest. With a choice of hosts, it spares those
+        that are the only usable one for a later waiter, the earliest of these first.
         """
         with self._lock:
-            free = self._witness_free_locked()
-            if place not in self._line or not any(self._line[place][1](n) for n in free):
-                return False, None
-            usable: dict[int, set[str]] = {}
+            mine = self._line[place][1]()
             needed: dict[str, int] = {}
-            for other, (stopped, fits) in sorted(self._line.items()):
+            for other, (stopped, candidates) in sorted(self._line.items()):
+                if len({n.identity[0] for n in mine}) < (1 if other < place else 2):
+                    break  # Nothing is left, or nothing to choose from.
                 try:
-                    if other != place and stopped():
+                    if other == place or stopped():
                         continue
-                    fitting = [n for n in free if fits(n)]
+                    hosts = {n.identity[0] for n in candidates()}
                 except Exception:
                     continue  # It fails when it looks for itself. That must not end this one.
-                usable[other] = {n.url for n in fitting}
-                hosts = {n.identity[0] for n in fitting}
-                if len(hosts) == 1:
+                if other < place:
+                    mine = [n for n in mine if n.identity[0] not in hosts]
+                elif len(hosts) == 1:
                     needed.setdefault(hosts.pop(), other)
-            trial: NodePool | None = None
-            for other, urls in usable.items():
-                node = min(
-                    (n for n in free if n.url in urls),
-                    key=lambda n: (-needed.get(n.identity[0], sys.maxsize), self._witness_rank(n)),
-                    default=None,
-                )
-                if other == place:
-                    return True, node and next(n for n in self._nodes if n.url == node.url)
-                if node is not None:
-                    # Book it in a copy, so that the capacity rules stay in one place.
-                    trial = trial or self._trial_copy()
-                    twin = next(n for n in trial._nodes if n.url == node.url)
-                    twin.inflight += 1
-                    twin.bookings.append(twin.identity)
-                    free = trial._witness_free_locked()
-            return True, None
-
-    def _trial_copy(self) -> NodePool:
-        """Same state and lock, but bookings made in it are seen by nobody else."""
-        trial = copy.copy(self)
-        twins = {n.url: copy.copy(n) for n in self._nodes}
-        for twin in twins.values():
-            twin.bookings = list(twin.bookings)
-            twin.daemon_peers = tuple(twins[peer.url] for peer in twin.daemon_peers)
-        trial._nodes = list(twins.values())
-        return trial
+            return min(
+                mine,
+                key=lambda n: (-needed.get(n.identity[0], math.inf), self._witness_rank(n)),
+                default=None,
+            )
 
     def _held_back(self, place: int) -> bool:
-        could, node = self._turn(place)
-        return could and node is None
+        """Whether only earlier waiters keep ``place`` from a free host."""
+        with self._lock:
+            mine = self._line.get(place)  # None with external admission.
+            return mine is not None and bool(mine[1]()) and self._turn(place) is None
 
     def _wait(
         self,
@@ -887,38 +866,25 @@ class NodePool:
         stopped: Callable[[], bool] = lambda: False,
         *,
         witness_only: bool = False,
-        place: int | None = None,
-        fits: Callable[[NodeState], bool] = lambda node: True,
-        keep_place: bool = False,
     ) -> tuple[NodeState, ...]:
-        """Choose and reserve the entire request under one lock, or hold nothing.
-
-        With a ``place``, wait in line for a dedicated host that ``fits``. ``keep_place``
-        stays in line on return: the caller comes back at once, or calls ``_leave``.
-        """
+        """Choose and reserve the entire request under one lock, or hold nothing."""
         deadline = time.monotonic() + timeout_s
-        try:
-            while True:
-                self.schedule_health()
-                with self._lock:
-                    if stopped():
-                        return ()
-                    if place is not None:
-                        self._line[place] = stopped, fits
-                    best = choose()
-                    if best:
-                        for index, node in enumerate(best):
-                            node.inflight += 1
-                            if witness_only or index == 1:
-                                node.bookings.append(node.identity)
-                        return best
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return ()
-                    self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
-        finally:
-            if not keep_place:
-                self._leave(place)
+        while True:
+            self.schedule_health()
+            with self._lock:
+                if stopped():
+                    return ()
+                best = choose()
+                if best:
+                    for index, node in enumerate(best):
+                        node.inflight += 1
+                        if witness_only or index == 1:
+                            node.bookings.append(node.identity)
+                    return best
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ()
+                self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
 
     def _work_host(self, node: NodeState) -> bool:
         name = (node.node_name or "").strip().lower()
@@ -1202,33 +1168,6 @@ class NodePool:
             return None
         return nodes[0], nodes[1] if len(nodes) == 2 else None
 
-    def _witness_free_locked(self) -> list[NodeState]:
-        """Nodes with a free Witness slot now, whoever asks."""
-        dedicated = self.witness_host is not None
-        ready = set(self.witness_hosts) - self._busy_hosts_locked() if dedicated else set[str]()
-        return [
-            n
-            for n in self._nodes
-            if n.url not in self._checking
-            and self._witness_node_ready(n)
-            and all(booking == n.identity for booking in n.bookings)
-            and n.daemon_id is not None
-            and (not dedicated or n.identity[0] in ready)
-        ]
-
-    def _witness_fits(self, n: NodeState, work: NodeState, require_jailed: bool) -> bool:
-        """Whether ``n`` may verify for ``work``, free or not."""
-        return (
-            work.daemon_id is not None
-            and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
-            and n.daemon_id != work.daemon_id
-            and n.url != work.url
-            and (
-                self.witness_host is None
-                or (self._work_host(work) and not is_same_host(n.node_name, work.node_name))
-            )
-        )
-
     def _witness_candidates_locked(
         self,
         work: NodeState,
@@ -1236,11 +1175,30 @@ class NodePool:
         *,
         allow_same_host_witness: bool | None = None,
     ) -> list[NodeState]:
+        work_daemon = work.daemon_id
+        if work_daemon is None:
+            return []
         candidates = [
-            n for n in self._witness_free_locked() if self._witness_fits(n, work, require_jailed)
+            n
+            for n in self._nodes
+            if n.url not in self._checking
+            and self._witness_node_ready(n)
+            and all(booking == n.identity for booking in n.bookings)
+            and n.daemon_id is not None
+            and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
+            and n.daemon_id != work_daemon
+            and n.url != work.url
         ]
         if self.witness_host is not None:
-            return candidates
+            if not self._work_host(work):
+                return []
+            ready = set(self.witness_hosts) - self._busy_hosts_locked()
+            return [
+                n
+                for n in candidates
+                if (n.node_name or "").strip().lower() in ready
+                and not is_same_host(n.node_name, work.node_name)
+            ]
         distinct_hosts = [n for n in candidates if not is_same_host(n.node_name, work.node_name)]
         if distinct_hosts:
             return distinct_hosts
@@ -1279,21 +1237,16 @@ class NodePool:
         None (fail closed) when no independent daemon has capacity in time.
 
         A dedicated host goes to the earliest ``place`` that waits now and can use it.
-        A call without a place joins at the back.
+        A call without a place joins at the back. ``keep_place`` stays in line on return:
+        the caller comes back at once, or calls ``_leave``.
         """
         if self.witness_host is None or self.external_witness_admission:
             place = None
         elif place is None:
             place = self.arrive()
 
-        def fits(node: NodeState) -> bool:
-            return node.url not in excluded and self._witness_fits(node, work, require_jailed)
-
-        def choose() -> tuple[NodeState, ...]:
-            if place is not None:
-                node = self._turn(place)[1]
-                return (node,) if node is not None else ()
-            candidates = [
+        def candidates() -> list[NodeState]:
+            return [
                 n
                 for n in self._witness_candidates_locked(
                     work,
@@ -1302,17 +1255,22 @@ class NodePool:
                 )
                 if n.url not in excluded
             ]
-            return (min(candidates, key=self._witness_rank),) if candidates else ()
 
-        nodes = self._wait(
-            choose,
-            timeout_s,
-            stopped,
-            witness_only=True,
-            place=place,
-            fits=fits,
-            keep_place=keep_place,
-        )
+        def choose() -> tuple[NodeState, ...]:
+            if place is None:
+                best = min(candidates(), key=self._witness_rank, default=None)
+            else:
+                best = self._turn(place)
+            return () if best is None else (best,)
+
+        try:
+            if place is not None:
+                with self._lock:
+                    self._line[place] = stopped, candidates
+            nodes = self._wait(choose, timeout_s, stopped, witness_only=True)
+        finally:
+            if not keep_place:
+                self._leave(place)
         return nodes[0] if nodes else None
 
     def release(self, node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
