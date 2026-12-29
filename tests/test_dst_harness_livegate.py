@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 
@@ -634,3 +634,257 @@ def test_refusal_probe_mutant_caught(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(turns.Schedule, "__post_init__", noop_post_init)
     with pytest.raises(InvariantFailure, match=r"\) schedule_empty_adapters$"):
         Simulation(1).run(1)
+
+
+@pytest.mark.parametrize("locks", [(), ("gate",), ("ledger",)])
+def test_incomplete_locks(locks: tuple[str, ...]) -> None:
+    with pytest.raises(InvariantFailure, match="inv_lock_order"):
+        Simulation(1).admit_ledger(
+            "x",
+            preflight_decision="eligible",
+            patch_decision="clear",
+            signal_decision="",
+            locks=locks,
+        )
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_episode(monkeypatch: pytest.MonkeyPatch, admitted: bool) -> None:
+    def win(*args: object) -> tuple[float, str]:
+        return (7.0, "real-winner")
+
+    def admit(*args: object) -> bool:
+        return admitted
+
+    monkeypatch.setattr(Simulation, "turns_stage", win)
+    monkeypatch.setattr(Simulation, "live_gate_stage", admit)
+    sim = Simulation(1)
+    sim.run(1)
+    assert [(e.attempt_id, e.metric) for e in sim.archive.entries.values()] == (
+        [("real-winner", 7.0)] if admitted else []
+    )
+    assert sim.plan and sim.plan.total_allocated == int(admitted)
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_direct_cause(monkeypatch: pytest.MonkeyPatch, archive: bool) -> None:
+    sim = Simulation(17)
+
+    def broken(*args: object) -> None:
+        raise RuntimeError("best")
+
+    if archive:
+        monkeypatch.setattr(elites.NicheArchive, "global_best", broken)
+    else:
+        plan = portfolio.allocate_portfolio((), (), portfolio.PoolHeadroom(1, 1))
+
+        def ghost(*args: object, **kw: object) -> portfolio.AllocationPlan:
+            return replace(plan, slots_by_hill={"ghost": 1})
+
+        monkeypatch.setattr(portfolio, "allocate_portfolio", ghost)
+    with pytest.raises(InvariantFailure) as exc:
+        (_invoke_archive_insert if archive else _invoke_allocate_step)(sim)
+    assert isinstance(exc.value.__cause__, RuntimeError if archive else KeyError)
+    assert f"(seed=17, step=0, tick={sim.clock}, digest={sim.event_trace_digest})" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "byte",
+        "paused",
+        "draining",
+        "witness_only",
+        "active",
+        "zero",
+        "minimum",
+        "priority",
+        "cap",
+        "never",
+        "always",
+        "direction",
+        "invalid",
+        "nan",
+        "regression",
+        "duplicate_json",
+        "nan_json",
+    ],
+)
+def test_independent_oracles(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    if fault == "byte":
+        transition = live_gate.transition
+
+        def drop(s: live_gate.State, e: str) -> live_gate.State:
+            return s if e == "byte" else transition(s, e)
+
+        monkeypatch.setattr(live_gate, "transition", drop)
+    elif fault == "paused":
+        monkeypatch.setattr(portfolio.HillSpec, "is_paused", property(lambda _: False))
+    elif fault in ("draining", "witness_only"):
+        monkeypatch.setattr(
+            portfolio.WorkerCapability,
+            "is_rollout_eligible",
+            property(
+                lambda w: (
+                    w.healthy and not (w.draining if fault == "witness_only" else w.witness_only)
+                )
+            ),
+        )
+    elif fault == "active":
+        monkeypatch.setattr(
+            portfolio.HillSpec, "remaining_max_slots", property(lambda h: h.max_slots)
+        )
+    elif fault == "minimum":
+        monkeypatch.setattr(portfolio.HillSpec, "remaining_min_slots", property(lambda _: 0))
+    elif fault == "priority":
+        compare = portfolio._compare_hills
+
+        def invert(a: portfolio.HillSpec, b: portfolio.HillSpec) -> int:
+            return compare(b, a)
+
+        monkeypatch.setattr(portfolio, "_compare_hills", invert)
+    elif fault in ("zero", "cap"):
+        allocate = portfolio.allocate_portfolio
+
+        def corrupt(
+            hills: tuple[portfolio.HillSpec, ...],
+            workers: tuple[portfolio.WorkerCapability, ...],
+            headroom: portfolio.PoolHeadroom,
+            *,
+            placement_strategy: Literal["spread", "pack"] = "spread",
+        ) -> portfolio.AllocationPlan:
+            plan = allocate(hills, workers, headroom, placement_strategy=placement_strategy)
+            if fault == "cap":
+                return replace(plan, capped_by_inference=not plan.capped_by_inference)
+            return replace(
+                plan,
+                total_allocated=0,
+                slots_by_hill={h.hill_id: 0 for h in hills},
+                assignments={h.hill_id: {} for h in hills},
+            )
+
+        monkeypatch.setattr(portfolio, "allocate_portfolio", corrupt)
+    elif fault in ("never", "always"):
+        evaluate = referee.evaluate_gate1
+
+        def wrong(
+            config: referee.RefereeConfig,
+            *,
+            turn: int,
+            tool_calls: int,
+            bench_samples: tuple[referee.BenchSample, ...],
+            turns_without_edit: int,
+            baseline_metric: float | None = None,
+            bench_advisory: bool = False,
+            stall_min_samples: int = 1,
+        ) -> referee.Gate1Signal:
+            signal = evaluate(
+                config,
+                turn=turn,
+                tool_calls=tool_calls,
+                bench_samples=bench_samples,
+                turns_without_edit=turns_without_edit,
+                baseline_metric=baseline_metric,
+                bench_advisory=bench_advisory,
+                stall_min_samples=stall_min_samples,
+            )
+            if config.enabled and turn >= config.min_turns and tool_calls >= config.min_tool_calls:
+                return replace(signal, should_escalate=fault == "always")
+            return signal
+
+        monkeypatch.setattr(referee, "evaluate_gate1", wrong)
+    elif fault == "direction":
+        monkeypatch.setattr(referee, "_beats", referee._worsens)
+    elif fault in ("invalid", "nan"):
+        monkeypatch.setattr(
+            referee.BenchSample,
+            "usable",
+            property(lambda s: s.valid if fault == "nan" else s.current_metric == s.current_metric),
+        )
+    elif fault == "duplicate_json":
+        monkeypatch.setattr(elites, "_reject_duplicate_json_keys", dict)
+    elif fault == "nan_json":
+        monkeypatch.setattr(elites, "_reject_nonfinite_json_constant", float)
+    else:
+
+        def plateau(*args: object) -> referee.RefereeAction:
+            return referee.RefereeAction.STOP_PLATEAU
+
+        monkeypatch.setattr(referee, "gate1_stop_action", plateau)
+    reports: list[str] = []
+    for _ in range(2):
+        sim = Simulation(1)
+        with pytest.raises(InvariantFailure) as caught:
+            if fault in ("minimum", "priority"):
+                high = portfolio.HillSpec(
+                    "high", "p", "cpu", priority=10, min_slots=int(fault == "priority")
+                )
+                low = portfolio.HillSpec("low", "p", "cpu", min_slots=1)
+                sim.allocate_step(
+                    (high, low),
+                    (portfolio.WorkerCapability("w", "cpu", frozenset(), 1, 0),),
+                    portfolio.PoolHeadroom(1, 0),
+                )
+            elif fault == "regression":
+                sim.judge_step(
+                    referee.RefereeConfig(gate1_only=True),
+                    turn=10,
+                    tool_calls=12,
+                    samples=tuple(referee.BenchSample(t, 12.0) for t in range(3)),
+                    turns_without_edit=0,
+                    baseline_metric=10.0,
+                    bench_advisory=False,
+                    gate2=None,
+                )
+            else:
+                sim.run(64)
+        assert any(
+            x in str(caught.value)
+            for x in (
+                "inv_gate_signal",
+                "inv_portfolio_",
+                "inv_referee_",
+                "archive_bad_json",
+                "archive_nan_json",
+            )
+        )
+        reports.append(str(caught.value))
+    assert reports[0] == reports[1]
+
+
+@pytest.mark.parametrize("fault", ["never", "wrong", "below", "flag"])
+def test_archive_victim(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    sim = Simulation(4)
+    sim.archive = elites.NicheArchive(
+        direction="minimize", config=elites.NicheConfig(axis="path_scope", max_niches=3)
+    )
+
+    def item(name: str, value: float) -> elites.NicheEntry:
+        desc = elites.describe_unified_diff(
+            _SAMPLE_DIFF_A.replace("src/a.py", f"{name}/file.py"), axis="path_scope"
+        )
+        return elites.NicheEntry(name, desc.niche_key, value, None, desc)
+
+    for i, name in enumerate(("a", "b", "c")):
+        sim.archive_insert(item(name, float(i + 1)))
+    assert len(sim.archive.entries) == 3
+    insert = elites.NicheArchive.insert
+
+    def mutant(
+        before: elites.NicheArchive, entry: elites.NicheEntry, **kwargs: bool
+    ) -> tuple[elites.NicheArchive, elites.InsertResult]:
+        if fault == "never":
+            return before, elites.InsertResult(False, None, entry.niche_key, False, "archive_full")
+        if fault == "flag":
+            after, result = insert(before, entry)
+            return after, replace(result, is_global_best=not result.is_global_best)
+        victim = "b" if fault == "wrong" else "c"
+        entries = {k: v for k, v in before.entries.items() if v.attempt_id != victim}
+        entries[entry.niche_key] = entry
+        return replace(
+            before, entries=entries, seen_attempt_ids=before.seen_attempt_ids | {entry.attempt_id}
+        ), elites.InsertResult(True, victim, entry.niche_key, False, "evicted_worst_niche")
+
+    monkeypatch.setattr(elites.NicheArchive, "insert", mutant)
+    with pytest.raises(InvariantFailure, match=r"inv_archive_(eviction|global_flag)"):
+        sim.archive_insert(item("d", 4.0 if fault == "below" else 1.5))

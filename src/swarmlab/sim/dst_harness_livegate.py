@@ -12,9 +12,12 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
+from fractions import Fraction
+from itertools import combinations
 from typing import Literal, cast
 
 from swarmlab.core import harness_turns as turns
@@ -50,7 +53,7 @@ _GATE_VACUOUS: frozenset[str] = frozenset(
 )
 _GATE_ERRORS: frozenset[str] = frozenset({"length", "longPath", "invalidBase"})
 _GATE_READ_ERRORS: frozenset[str] = frozenset({"unreadable", "scan"})
-_LOCK_RANK: dict[str, int] = {"gate": 0, "ledger": 1}
+
 
 _NICHE_AXES: tuple[elites.NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
 _DIRECTIONS: tuple[elites.Direction, ...] = ("minimize", "maximize")
@@ -187,7 +190,7 @@ class Simulation:
         try:
             probe()
         except exc_type as exc:
-            if match and match not in str(exc):
+            if match and not re.search(match, str(exc)):
                 raise self._format_failure(f"{reason}: {exc}") from exc
         except InvariantFailure:
             raise
@@ -201,6 +204,21 @@ class Simulation:
     # ------------------------------------------------------------------
 
     def decide_task(
+        self,
+        task: ownership.Task,
+        op: ownership.Operation,
+        actor: str | None = None,
+        *,
+        dependencies: bool | None = None,
+        initial: str = "open",
+    ) -> ownership.Decision:
+        return self._call(
+            lambda: self._decide_task_impl(
+                task, op, actor, dependencies=dependencies, initial=initial
+            )
+        )
+
+    def _decide_task_impl(
         self,
         task: ownership.Task,
         op: ownership.Operation,
@@ -382,6 +400,9 @@ class Simulation:
     # ------------------------------------------------------------------
 
     def settle_turn(self, turn: turns.Turn) -> turns.Schedule:
+        return self._call(lambda: self._settle_turn_impl(turn))
+
+    def _settle_turn_impl(self, turn: turns.Turn) -> turns.Schedule:
         before = self.schedule
         after = self._call(lambda: before.settle(turn))
         self.schedule = after
@@ -568,6 +589,9 @@ class Simulation:
     # ------------------------------------------------------------------
 
     def step_gate(self, event: str, *, via_lifecycle: bool = False) -> live_gate.State:
+        return self._call(lambda: self._step_gate_impl(event, via_lifecycle=via_lifecycle))
+
+    def _step_gate_impl(self, event: str, *, via_lifecycle: bool = False) -> live_gate.State:
         before = self.gate_state
         allowed = self._call(lambda: event in live_gate.observations(before))
         if via_lifecycle:
@@ -594,6 +618,20 @@ class Simulation:
     def _check_gate_invariants(
         self, before: live_gate.State, event: str, allowed: bool, state: live_gate.State
     ) -> None:
+        if before.phase == "dispatch" or (before.phase == "start" and event == "dispatch"):
+            expected = before
+            if event == "dispatch" and before.phase == "start":
+                expected = live_gate.State("dispatch")
+            elif event == "eof":
+                expected = replace(before, phase="done", cause="eof")
+            elif event == "byte" and before.passed < 2:
+                expected = replace(
+                    before,
+                    passed=before.passed + 1,
+                    decision="grace" if before.passed == 0 else "force",
+                )
+            self.require(state == expected and allowed == (expected != before), "inv_gate_signal")
+            return
         if not allowed:
             self.require(state == before, "inv_gate_out_of_order")
             return
@@ -650,13 +688,6 @@ class Simulation:
                 self.require(
                     state.phase == "preflight" and state.decision == "", "inv_gate_preflight"
                 )
-            return
-
-        # Signal dispatch invariant.
-        if state.phase == "dispatch" or state.cause == "eof":
-            self.require(0 <= state.passed <= 2, "inv_gate_signal")
-            expected_sig = ("", "grace", "force")[state.passed]
-            self.require(state.decision == expected_sig, "inv_gate_signal")
             return
 
         # Patch inspection pipeline invariants.
@@ -759,8 +790,8 @@ class Simulation:
         signal_decision: str,
         locks: tuple[str, ...],
     ) -> bool:
-        ranks = [_LOCK_RANK[lock] for lock in locks]
-        ordered = ranks == sorted(ranks) and len(ranks) == len(set(ranks))
+        # Simulator-only lock ordering and single admission around live_gate, not a core reducer.
+        ordered = locks == ("gate", "ledger")
         self.event(
             "ledger.attempt",
             (publication_key, preflight_decision, patch_decision, signal_decision, locks, ordered),
@@ -778,7 +809,6 @@ class Simulation:
         before_seq = self.ledger_seq
         if publication_key in self.admitted_keys:
             self.event("ledger.duplicate", publication_key)
-            self.require(self.ledger_seq == before_seq, "inv_ledger_single_admission")
             return False
         self.admitted_keys.add(publication_key)
         self.ledger_seq += 1
@@ -881,6 +911,18 @@ class Simulation:
         *,
         allow_worse_than_baseline: bool = False,
     ) -> elites.InsertResult:
+        return self._call(
+            lambda: self._archive_insert_impl(
+                entry, allow_worse_than_baseline=allow_worse_than_baseline
+            )
+        )
+
+    def _archive_insert_impl(
+        self,
+        entry: elites.NicheEntry,
+        *,
+        allow_worse_than_baseline: bool = False,
+    ) -> elites.InsertResult:
         before = self.archive
         before_best = before.global_best()
         after, result = self._call(
@@ -916,6 +958,17 @@ class Simulation:
         self.require(len(after.entries) <= after.config.max_niches, "inv_archive_cap")
         self.require(before.seen_attempt_ids <= after.seen_attempt_ids, "inv_archive_seen")
 
+        def rank(item: elites.NicheEntry) -> tuple[float, int, str]:
+            return (
+                item.metric if before.direction == "minimize" else -item.metric,
+                item.step_added,
+                item.attempt_id,
+            )
+
+        ordered = sorted(before.entries.values(), key=rank)
+        self.require(before_best == (ordered[0] if ordered else None), "inv_archive_best_monotone")
+        if not result.accepted:
+            self.require(not result.is_global_best, "inv_archive_global_flag")
         if entry.attempt_id in before.seen_attempt_ids:
             self.require(
                 not result.accepted and result.reason == "duplicate_attempt" and after == before,
@@ -962,25 +1015,31 @@ class Simulation:
                 "inv_archive_cap",
             )
         else:
-            if result.accepted:
+            victim = ordered[-1] if len(ordered) > 1 else None
+            if victim and _expected_improves(
+                entry.metric, victim.metric, before.direction, before.config
+            ):
+                expected = dict(before.entries)
+                del expected[victim.niche_key]
+                expected[entry.niche_key] = entry
                 self.require(
-                    result.reason == "evicted_worst_niche"
-                    and result.replaced_attempt_id is not None
-                    and len(after.entries) == before.config.max_niches
-                    and after.entries[entry.niche_key] == entry,
+                    result.accepted
+                    and result.reason == "evicted_worst_niche"
+                    and result.replaced_attempt_id == victim.attempt_id
+                    and dict(after.entries) == expected,
                     "inv_archive_eviction",
                 )
-                if before_best is not None:
-                    self.require(
-                        result.replaced_attempt_id != before_best.attempt_id,
-                        "inv_archive_best_monotone",
-                    )
             else:
                 self.require(
-                    result.reason == "archive_full" and after == before,
+                    not result.accepted and result.reason == "archive_full" and after == before,
                     "inv_archive_eviction",
                 )
 
+        self.require(
+            result.is_global_best
+            == (result.accepted and min(after.entries.values(), key=rank) == entry),
+            "inv_archive_global_flag",
+        )
         after_best = after.global_best()
         if before_best is not None and after_best is not None:
             if before.direction == "minimize":
@@ -992,9 +1051,22 @@ class Simulation:
         return self._call(self._archive_stage_impl)
 
     def _archive_stage_impl(self) -> elites.NicheArchive:
-        self.refuse("archive_bool_cap", lambda: elites.NicheConfig(max_niches=True))
-        self.refuse("archive_bad_json", lambda: elites.NicheArchive.from_json('{"a":1,"a":2}'))
-        self.refuse("archive_nan_json", lambda: elites.NicheArchive.from_json('{"version":NaN}'))
+        self.refuse(
+            "archive_bool_cap", lambda: elites.NicheConfig(max_niches=True), match="max_niches"
+        )
+        valid = elites.NicheArchive().to_json()
+        duplicate = valid.replace("{", '{"baseline_metric":null,', 1)
+        nonfinite = valid.replace('"baseline_metric":null', '"baseline_metric":NaN')
+        self.refuse(
+            "archive_bad_json",
+            lambda: elites.NicheArchive.from_json(duplicate),
+            match="duplicate JSON object key",
+        )
+        self.refuse(
+            "archive_nan_json",
+            lambda: elites.NicheArchive.from_json(nonfinite),
+            match="non-finite JSON numeric constant",
+        )
 
         axis = self.rng.choice(_NICHE_AXES)
         direction = self.rng.choice(_DIRECTIONS)
@@ -1043,6 +1115,7 @@ class Simulation:
                 parent_attempt_id=None,
                 descriptor=descriptors[0],
             ),
+            match="metric",
         )
 
         # 1. Worse-than-baseline candidate (refused).
@@ -1173,6 +1246,18 @@ class Simulation:
         *,
         strategy: Literal["spread", "pack"] = "spread",
     ) -> portfolio.AllocationPlan:
+        return self._call(
+            lambda: self._allocate_step_impl(hills, workers, headroom, strategy=strategy)
+        )
+
+    def _allocate_step_impl(
+        self,
+        hills: tuple[portfolio.HillSpec, ...],
+        workers: tuple[portfolio.WorkerCapability, ...],
+        headroom: portfolio.PoolHeadroom,
+        *,
+        strategy: Literal["spread", "pack"] = "spread",
+    ) -> portfolio.AllocationPlan:
         self.hills = hills
         self.workers = workers
         self.headroom = headroom
@@ -1207,7 +1292,40 @@ class Simulation:
         hills_by_id = {h.hill_id: h for h in hills}
         workers_by_id = {w.worker_id: w for w in workers}
 
-        expected_paused = tuple(sorted(h.hill_id for h in hills if h.is_paused))
+        expected_paused = tuple(
+            sorted(
+                h.hill_id
+                for h in hills
+                if h.paused
+                or h.consecutive_stalls >= h.stall_pause_threshold
+                or 0 < h.infra_error_pause_threshold <= h.consecutive_infra_errors
+            )
+        )
+        free: dict[str, int] = {}
+        for w in workers:
+            if not w.healthy or w.draining or w.witness_only:
+                continue
+            room = w.max_slots - w.active_slots
+            hib = w.hibernation
+            if hib:
+                reserve = max(
+                    hib.wake_queue_depth,
+                    int(hib.hibernated_session_slots > 0 and hib.max_active_exec_slots > 1),
+                )
+                room = (
+                    0
+                    if hib.pressure_mode == "hard_freeze"
+                    else max(
+                        0,
+                        min(
+                            room,
+                            hib.admissible_new,
+                            hib.max_active_exec_slots - hib.active_exec_slots - reserve,
+                            hib.max_logical_sessions - hib.logical_sessions,
+                        ),
+                    )
+                )
+            free[w.worker_id] = room
         self.require(plan.paused_hills == expected_paused, "inv_portfolio_paused")
 
         total_from_hills = 0
@@ -1219,9 +1337,11 @@ class Simulation:
             hill = hills_by_id[hid]
             hill_assign = plan.assignments[hid]
             self.require(sum(hill_assign.values()) == count, "inv_portfolio_conservation")
-            if hill.is_paused:
+            if hid in expected_paused:
                 self.require(count == 0 and not hill_assign, "inv_portfolio_paused")
-            self.require(0 <= count <= hill.remaining_max_slots, "inv_portfolio_hill_cap")
+            self.require(
+                0 <= count <= max(0, hill.max_slots - hill.active_slots), "inv_portfolio_hill_cap"
+            )
             total_from_hills += count
             if hill.inference_tier == "frontier":
                 frontier_used += count
@@ -1233,7 +1353,7 @@ class Simulation:
                 worker = workers_by_id[wid]
                 self.require(
                     slots > 0
-                    and worker.is_rollout_eligible
+                    and wid in free
                     and worker.hardware == hill.required_hardware
                     and hill.required_tags <= worker.tags,
                     "inv_portfolio_capability",
@@ -1242,25 +1362,82 @@ class Simulation:
 
         self.require(total_from_hills == plan.total_allocated, "inv_portfolio_conservation")
         for wid, used in worker_assigned.items():
-            self.require(used <= workers_by_id[wid].free_slots, "inv_portfolio_worker_cap")
+            self.require(used <= free[wid], "inv_portfolio_worker_cap")
 
         self.require(
             frontier_used <= headroom.frontier_slots
             and oss_used <= headroom.oss_slots
-            and (frontier_used + oss_used + any_used) <= headroom.total_slots,
+            and (frontier_used + oss_used + any_used)
+            <= headroom.frontier_slots + headroom.oss_slots,
             "inv_portfolio_inference_2bucket",
         )
 
         expected_compute: dict[str, int] = {}
         for worker in workers:
-            if worker.is_rollout_eligible:
+            if worker.worker_id in free:
                 expected_compute[worker.hardware] = (
-                    expected_compute.get(worker.hardware, 0) + worker.free_slots
+                    expected_compute.get(worker.hardware, 0) + free[worker.worker_id]
                 )
         self.require(
             dict(plan.available_compute_by_hardware) == dict(sorted(expected_compute.items())),
             "inv_portfolio_compute_summary",
         )
+
+        # Hall bounds on the generated sets (at most three hills) account for
+        # possible worker reassignment without relying on core placement code.
+        active = sorted(
+            (h for h in hills if h.hill_id not in expected_paused),
+            key=lambda h: (
+                -Fraction(h.priority * (1 + h.recent_improvements), 1 + h.consecutive_stalls),
+                h.hill_id,
+            ),
+        )
+        self.require(set(plan.slots_by_hill) == set(hills_by_id), "inv_portfolio_conservation")
+        bounds = [
+            (
+                group,
+                sum(
+                    free[w.worker_id]
+                    for w in workers
+                    if w.worker_id in free
+                    and any(
+                        w.hardware == h.required_hardware and h.required_tags <= w.tags
+                        for h in group
+                    )
+                ),
+            )
+            for n in range(1, len(active) + 1)
+            for group in combinations(active, n)
+        ]
+
+        def room_for(hill: portfolio.HillSpec, counts: dict[str, int]) -> tuple[bool, bool]:
+            compute = all(
+                sum(counts[h.hill_id] for h in group) < cap
+                for group, cap in bounds
+                if hill in group
+            )
+            tier = hill.inference_tier
+            inference = sum(counts.values()) < headroom.frontier_slots + headroom.oss_slots and (
+                tier == "any"
+                or sum(counts[h.hill_id] for h in active if h.inference_tier == tier)
+                < (headroom.frontier_slots if tier == "frontier" else headroom.oss_slots)
+            )
+            return compute, inference
+
+        floor = dict.fromkeys(hills_by_id, 0)
+        for h in active:
+            while floor[h.hill_id] < h.min_slots - h.active_slots and all(room_for(h, floor)):
+                floor[h.hill_id] += 1
+            self.require(
+                plan.slots_by_hill[h.hill_id] >= floor[h.hill_id], "inv_portfolio_min_priority"
+            )
+        capped = False
+        for h in active:
+            if plan.slots_by_hill[h.hill_id] < h.max_slots - h.active_slots:
+                compute, inference = room_for(h, dict(plan.slots_by_hill))
+                self.require(not (compute and inference), "inv_portfolio_progress")
+                capped |= compute and not inference
+        self.require(plan.capped_by_inference == capped, "inv_portfolio_inference_cap")
 
     def portfolio_stage(self) -> portfolio.AllocationPlan:
         return self._call(self._portfolio_stage_impl)
@@ -1274,14 +1451,17 @@ class Simulation:
                 portfolio.PoolHeadroom(1, 1),
                 placement_strategy=cast(Literal["spread"], "x"),
             ),
+            match="placement_strategy",
         )
         self.refuse(
             "portfolio_min_gt_max",
             lambda: portfolio.HillSpec("h", "p", "gpu", min_slots=4, max_slots=2),
+            match="min_slots",
         )
         self.refuse(
             "portfolio_bad_pressure",
             lambda: portfolio.HibernationCapacity(1, 2, 0, 2, 0, 4, 0, 0, 2, pressure_mode="bad"),
+            match="pressure_mode",
         )
 
         pause_mode = self.rng.choice(("manual", "stall", "infra", "active"))
@@ -1327,6 +1507,7 @@ class Simulation:
         self.refuse(
             "portfolio_dup_hill",
             lambda: portfolio.allocate_portfolio((h_a, h_a), (), portfolio.PoolHeadroom(1, 1)),
+            match="duplicate hill_id",
         )
 
         hib_mode = self.rng.choice(_PRESSURE_MODES)
@@ -1352,8 +1533,6 @@ class Simulation:
             pressure_saturated=self.rng.choice((False, True)),
             hibernation=hib,
         ).with_tracked(2)
-        if hib_mode == "hard_freeze":
-            self.require(w1.free_slots == 0, "inv_portfolio_hard_freeze")
         w2 = portfolio.WorkerCapability(
             worker_id="w-gpu-2",
             hardware="gpu",
@@ -1375,6 +1554,7 @@ class Simulation:
         self.refuse(
             "portfolio_dup_worker",
             lambda: portfolio.allocate_portfolio(hills, (w1, w1), portfolio.PoolHeadroom(2, 2)),
+            match="duplicate worker_id",
         )
 
         headroom = portfolio.PoolHeadroom(
@@ -1397,7 +1577,7 @@ class Simulation:
         self.allocate_step(hills, workers, headroom, strategy="pack")
 
         # Pause -> resume verification when hill-b was paused.
-        if h_b.is_paused:
+        if pause_mode != "active":
             resumed_b = replace(h_b, paused=False, consecutive_stalls=0, consecutive_infra_errors=0)
             resumed_plan = self.allocate_step(
                 (h_a, resumed_b, h_c),
@@ -1410,6 +1590,31 @@ class Simulation:
         return spread_plan
 
     def judge_step(
+        self,
+        config: referee.RefereeConfig,
+        *,
+        turn: int,
+        tool_calls: int,
+        samples: tuple[referee.BenchSample, ...],
+        turns_without_edit: int,
+        baseline_metric: float | None,
+        bench_advisory: bool,
+        gate2: referee.Gate2Verdict | None,
+    ) -> referee.RefereeDecision:
+        return self._call(
+            lambda: self._judge_step_impl(
+                config,
+                turn=turn,
+                tool_calls=tool_calls,
+                samples=samples,
+                turns_without_edit=turns_without_edit,
+                baseline_metric=baseline_metric,
+                bench_advisory=bench_advisory,
+                gate2=gate2,
+            )
+        )
+
+    def _judge_step_impl(
         self,
         config: referee.RefereeConfig,
         *,
@@ -1480,11 +1685,94 @@ class Simulation:
         if not config.enabled or tool_calls < config.min_tool_calls or turn < config.min_turns:
             self.require(not gate1.should_escalate, "inv_referee_warmup")
 
-        # Advisory gate1_only safety.
-        if bench_advisory and config.gate1_only:
-            stop_act = self._call(lambda: referee.gate1_stop_action(config, gate1))
-            self.require(stop_act != referee.RefereeAction.STOP_REGRESSED, "inv_referee_advisory")
+        # Normalize to larger-is-better, independently of the core sample properties.
+        sign = -1 if config.minimize else 1
+        best = 1.0 if bench_advisory else baseline_metric
+        if best is not None and not math.isfinite(best):
+            best = None
+        raw = None
+        first = None
+        last = None
+        regressions = 0
+        for sample in sorted(samples, key=lambda x: x.turn):
+            value = sample.current_metric
+            if not sample.valid or not math.isfinite(value) or sample.turn > turn:
+                continue
+            pair = sample.baseline_metric
+            if pair is not None and not math.isfinite(pair):
+                pair = None
+            if bench_advisory:
+                if pair is None or pair <= 0:
+                    continue
+                value /= pair
+                if not math.isfinite(value):
+                    continue
+            if first is None:
+                first = sample.turn
+            if best is None:
+                best = pair
+            margin = abs(best) * config.noise_floor_ratio if best is not None else 0.0
+            if best is None or sign * value > sign * best + margin:
+                best = value
+                raw = sample.current_metric
+                last = sample.turn
+                regressions = 0
+            elif sign * value < sign * best - margin:
+                regressions += 1
+            else:
+                regressions = 0
+        can_stop = not (bench_advisory and config.gate1_only)
+        since = turns_without_edit
+        if last is not None:
+            since = turn - last if can_stop else min(since, turn - last)
+        elif can_stop and first is not None:
+            since = max(since, turn - first)
+        regressed = regressions >= config.max_consecutive_regressions
+        escalate = (
+            config.enabled
+            and tool_calls >= config.min_tool_calls
+            and turn >= config.min_turns
+            and ((can_stop and regressed) or since >= config.stall_window)
+        )
+        self.require(
+            (
+                gate1.best_metric,
+                gate1.best_relative,
+                gate1.consecutive_regressions,
+                gate1.turns_since_improvement,
+                gate1.bench_advisory,
+            )
+            == (
+                raw if bench_advisory else best,
+                best if bench_advisory and raw is not None else None,
+                regressions,
+                since,
+                bench_advisory,
+            ),
+            "inv_referee_sample_filter",
+        )
+        self.require(gate1.should_escalate == escalate, "inv_referee_escalation")
+        expected_action = (
+            referee.RefereeAction.STOP_REGRESSED
+            if regressed and not bench_advisory
+            else referee.RefereeAction.STOP_PLATEAU
+        )
+        if config.gate1_only:
+            self.require(
+                referee.gate1_stop_action(config, gate1) == expected_action,
+                "inv_referee_advisory" if bench_advisory else "inv_referee_regression",
+            )
 
+        confidence = 0
+        if escalate:
+            if config.gate1_only:
+                confidence = 100
+            elif gate2 is not None and gate2.raw_valid:
+                confidence = gate2.confidence
+        self.require(
+            decision.confidence == confidence and decision.gate1 == gate1,
+            "inv_referee_two_gate_failsafe",
+        )
         # Two-gate fail-safe invariant.
         if not config.enabled:
             self.require(
@@ -1493,7 +1781,7 @@ class Simulation:
                 and not decision.should_stop,
                 "inv_referee_two_gate_failsafe",
             )
-        elif not gate1.should_escalate:
+        elif not escalate:
             self.require(
                 decision.action == referee.RefereeAction.CONTINUE
                 and decision.gate == "gate1_pass"
@@ -1501,7 +1789,6 @@ class Simulation:
                 "inv_referee_two_gate_failsafe",
             )
         elif config.gate1_only:
-            expected_action = self._call(lambda: referee.gate1_stop_action(config, gate1))
             self.require(
                 decision.action == expected_action
                 and decision.gate == "gate1_stop"
@@ -1516,7 +1803,8 @@ class Simulation:
                 "inv_referee_two_gate_failsafe",
             )
         elif (
-            gate2.action in referee.STOP_ACTIONS and gate2.confidence >= config.confidence_threshold
+            gate2.action != referee.RefereeAction.CONTINUE
+            and gate2.confidence >= config.confidence_threshold
         ):
             self.require(
                 decision.action == gate2.action
@@ -1531,39 +1819,6 @@ class Simulation:
                 and not decision.should_stop,
                 "inv_referee_two_gate_failsafe",
             )
-
-        # Sample sanitization and order invariance.
-        clean_samples = tuple(
-            s
-            for s in samples
-            if s.usable and s.turn <= turn and (not bench_advisory or s.relative_metric is not None)
-        )
-        clean_g1 = self._call(
-            lambda: referee.evaluate_gate1(
-                config,
-                turn=turn,
-                tool_calls=tool_calls,
-                bench_samples=clean_samples,
-                turns_without_edit=turns_without_edit,
-                baseline_metric=baseline_metric,
-                bench_advisory=bench_advisory,
-            )
-        )
-        self.require(clean_g1 == gate1, "inv_referee_sample_filter")
-
-        if len({s.turn for s in samples}) == len(samples):
-            rev_g1 = self._call(
-                lambda: referee.evaluate_gate1(
-                    config,
-                    turn=turn,
-                    tool_calls=tool_calls,
-                    bench_samples=tuple(reversed(samples)),
-                    turns_without_edit=turns_without_edit,
-                    baseline_metric=baseline_metric,
-                    bench_advisory=bench_advisory,
-                )
-            )
-            self.require(rev_g1 == gate1, "inv_referee_order_invariance")
 
         # Confidence threshold monotonicity check on escalating two-gate episodes.
         if (
@@ -1599,35 +1854,37 @@ class Simulation:
                 "inv_referee_confidence_monotonicity",
             )
 
-        # Stall monotonicity: increasing turns_without_edit cannot clear an escalation.
-        if gate1.should_escalate:
-            more_stalled = self._call(
-                lambda: referee.evaluate_gate1(
-                    config,
-                    turn=turn,
-                    tool_calls=tool_calls,
-                    bench_samples=samples,
-                    turns_without_edit=turns_without_edit + 2,
-                    baseline_metric=baseline_metric,
-                    bench_advisory=bench_advisory,
-                )
-            )
-            self.require(more_stalled.should_escalate, "inv_referee_stall_monotonicity")
-
     def referee_stage(self) -> referee.RefereeDecision:
         return self._call(self._referee_stage_impl)
 
     def _referee_stage_impl(self) -> referee.RefereeDecision:
-        self.refuse("referee_zero_calls", lambda: referee.RefereeConfig(min_tool_calls=0))
-        self.refuse("referee_bad_conf", lambda: referee.RefereeConfig(confidence_threshold=101))
         self.refuse(
-            "referee_nan_noise", lambda: referee.RefereeConfig(noise_floor_ratio=float("nan"))
+            "referee_zero_calls",
+            lambda: referee.RefereeConfig(min_tool_calls=0),
+            match="min_tool_calls",
         )
-        self.refuse("referee_bool_turns", lambda: referee.RefereeConfig(min_turns=True))
-        self.refuse("referee_neg_sample", lambda: referee.BenchSample(turn=-1, current_metric=1.0))
+        self.refuse(
+            "referee_bad_conf",
+            lambda: referee.RefereeConfig(confidence_threshold=101),
+            match="confidence_threshold",
+        )
+        self.refuse(
+            "referee_nan_noise",
+            lambda: referee.RefereeConfig(noise_floor_ratio=float("nan")),
+            match="noise_floor_ratio",
+        )
+        self.refuse(
+            "referee_bool_turns", lambda: referee.RefereeConfig(min_turns=True), match="min_turns"
+        )
+        self.refuse(
+            "referee_neg_sample",
+            lambda: referee.BenchSample(turn=-1, current_metric=1.0),
+            match="turn",
+        )
         self.refuse(
             "referee_bad_verdict_conf",
             lambda: referee.Gate2Verdict(referee.RefereeAction.STOP_PLATEAU, 101, "over"),
+            match="confidence",
         )
 
         minimize = self.rng.choice((True, False))
@@ -1657,6 +1914,7 @@ class Simulation:
                 turns_without_edit=0,
                 stall_min_samples=0,
             ),
+            match="stall_min_samples",
         )
 
         turn = self.rng.choice((4, 10, 12))
@@ -1728,8 +1986,38 @@ class Simulation:
 
     def _step_once(self) -> None:
         owner = self.ownership_stage()
-        self.turns_stage(owner)
-        self.live_gate_stage()
+        metric, winner = self.turns_stage(owner)
+        admitted = self.live_gate_stage()
+        # Standalone edge probes, including improving, stalled and regressing traces.
         self.archive_stage()
         self.portfolio_stage()
         self.referee_stage()
+
+        # Start a fresh episode archive, isolated from synthetic edge cases.
+        self.archive = elites.NicheArchive(direction="maximize")
+        if admitted and winner and metric is not None:
+            descriptor = elites.describe_unified_diff(
+                _make_diff((_DIFF_PATHS[0],), 2), axis=self.archive.config.axis
+            )
+            self.archive_insert(
+                elites.NicheEntry(winner, descriptor.niche_key, metric, None, descriptor)
+            )
+        entries = tuple(self.archive.entries.values())
+        demand = tuple(
+            portfolio.HillSpec(e.attempt_id, "episode", "cpu", max_slots=1) for e in entries
+        )
+        worker = portfolio.WorkerCapability("episode", "cpu", frozenset(), 1, 0)
+        plan = self.allocate_step(demand, (worker,), portfolio.PoolHeadroom(int(admitted), 0))
+        samples = tuple(
+            referee.BenchSample(10, e.metric) for e in entries if plan.slots_by_hill[e.attempt_id]
+        )
+        self.judge_step(
+            referee.RefereeConfig(minimize=False),
+            turn=10,
+            tool_calls=12,
+            samples=samples,
+            turns_without_edit=0 if samples else 10,
+            baseline_metric=0.0,
+            bench_advisory=False,
+            gate2=None,
+        )
