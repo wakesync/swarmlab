@@ -11,6 +11,7 @@ from itertools import pairwise
 from operator import eq
 from pathlib import Path
 from random import Random
+from typing import cast
 
 import pytest
 from pydantic import ValidationError
@@ -520,11 +521,8 @@ def test_hirschberg_rebuilds_a_longest_subsequence_in_linear_space(n: int) -> No
 
 def live_cells() -> int:
     """Sum the integer lists that the collector can see, whoever still refers to them."""
-    return sum(
-        len(item)
-        for item in gc.get_objects()
-        if type(item) is list and all(type(cell) is int for cell in item)
-    )
+    lists = [cast("list[object]", item) for item in gc.get_objects() if type(item) is list]
+    return sum(len(item) for item in lists if all(type(cell) is int for cell in item))
 
 
 def test_reported_cells_match_the_rows_really_alive(monkeypatch: pytest.MonkeyPatch) -> None:
