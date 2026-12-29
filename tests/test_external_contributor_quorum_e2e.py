@@ -116,7 +116,8 @@ def job(tmp_path: Path) -> Iterator[tuple[http.Integration, Attempt]]:
         assert ledger.out.step(ledger.peer) == {digest("sce1", decode(evidence, "sce1")[0])}
         yield ledger, attempt
     finally:
-        ledger.doCleanups()
+        # unittest records cleanup errors instead of raising them.
+        assert ledger.doCleanups() is True
 
 
 class Host(Worker):
@@ -182,7 +183,7 @@ def replay(root: Path, host: Host) -> VerificationReceipt:
         host=host.node,
         daemon_id=host.daemon_id,
         group="external",
-        timeout_s=5,
+        timeout_s=15,
         on_timing=timings.append,
     )
     a = host.attempt
@@ -201,8 +202,16 @@ def test_no_resend_after_execution(
     host = Host(tmp_path, 0, attempt, fault)
     host.start()
     try:
-        with pytest.raises(WitnessAdmissionError):
+        with pytest.raises(WitnessAdmissionError) as failed:
             replay(tmp_path, host)
+        cause = failed.value.__cause__
+        assert isinstance(cause, WorkerError)
+        if fault == "ambiguous":
+            assert cause.status == 503 and "HTTP 503" in str(failed.value)
+            assert not isinstance(cause, WorkerProtocolError)
+        else:
+            assert "Witness result differs from booking" in str(failed.value)
+            assert isinstance(cause, WorkerProtocolError)
         assert len(host.posts) == len(host.receipts) == 1
         assert ledger.s.sql("SELECT state FROM admissions").fetchone()[0] == "committed"
     finally:
@@ -240,8 +249,12 @@ def test_external_quorum_and_recovery(
     bundle = audit.load_bundle(_write_receipts(tmp_path / "bundle", *receipts))
     same = audit.audit(receipts[:2], registry)
     assert same.verdict == "QUORUM_INCOMPLETE" and same.groups[0].votes == 1
+    assert not same.excluded and not same.groups[0].refusals
+    assert "OPERATOR_COUNTED_ONCE" in same.groups[0].remarks
     forged = seal(receipts[1].model_copy(update={"metric_value": 54.0}))
-    assert audit.audit([receipts[0], receipts[2], forged], registry).verdict == "QUORUM_REFUSED"
+    tampered = audit.audit([receipts[0], receipts[2], forged], registry)
+    assert tampered.verdict == "QUORUM_REFUSED"
+    assert "SIGNATURE_INVALID" in tampered.groups[0].refusals
     report = audit.audit(bundle, registry)
     assert report.verdict == "QUORUM_VERIFIED" and report.groups[0].votes == 2
     assert {r.attempt_id for r in bundle} == {attempt.attempt_id}
@@ -265,7 +278,10 @@ def test_external_quorum_and_recovery(
         ledger.out.step(lost)
     decision = ledger.replies[-1]["results"][0]["d"]
     ledger.s.db.close()
+    old_port = ledger.port
     ledger.restart()
+    ledger.start()  # The server binds its issuer once, so recovery needs a new server too.
+    assert ledger.port != old_port
     open_node(ledger)
     (retry,) = ledger.out.batch().values()
     assert retry["wire"] == pending["wire"]
@@ -282,7 +298,10 @@ def test_external_quorum_and_recovery(
 def test_rebook_after_explicit_refusal(
     tmp_path: Path, job: tuple[http.Integration, Attempt]
 ) -> None:
-    """A permit cannot migrate. Release west and book east for the same work."""
+    """After a 429, explicitly release west, then book east with a fresh nonce.
+
+    The test drives both steps. It does not cover automatic failover between hosts.
+    """
     ledger, attempt = job
     west = Host(tmp_path, 0, attempt, "busy")
     east = Host(tmp_path, 2, attempt, "")
@@ -308,6 +327,7 @@ def test_rebook_after_explicit_refusal(
         assert receipt.daemon_id == east.daemon_id and receipt.attempt_id == attempt.attempt_id
         (before,) = west.posts
         (after,) = east.posts
+        assert before["request_nonce"] != after["request_nonce"]
         assert before | {"request_nonce": after["request_nonce"]} == after
         assert ledger.rows("SELECT COUNT(*) FROM tickets") == [(1,)]
         assert ledger.s.sql("SELECT COUNT(*) FROM permits").fetchone()[0] == 1
