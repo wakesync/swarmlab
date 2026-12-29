@@ -248,11 +248,13 @@ def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
             path = mirror / name
             assert path.is_file() and not path.is_symlink()
             assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
-    # The upstream FILES manifest omits itself and the scripts and tests from #328.
+    # The upstream FILES manifest omits itself, the audit and bench scripts with their tests,
+    # and the archive from which the bench builds its base verifier.
     extras = (
         "FILES",
         "scripts/audit_fp2_models.py",
         "scripts/bench_fp2_verifier.py",
+        "scripts/fp2_base_verifier_src.tar.xz",
         "tests/test_audit_fp2_models.py",
         "tests/test_bench_fp2_verifier.py",
     )
@@ -266,6 +268,14 @@ def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
     spec.loader.exec_module(mod)
     mod.frozen(mirror, False)
     mod.frozen(mirror, True)
+    assert mod.base_verifier_sources(mirror)
+
+
+@pytest.mark.parametrize("pid", sorted(FP2_IDS))
+def test_no_pack_may_edit_the_base_verifier_archive(pid: str) -> None:
+    diff = patch("scripts/fp2_base_verifier_src.tar.xz")
+    guard = PatchGuardGate().inspect(build_fp2_problem(pid), diff)
+    assert guard.verdict == Verdict.REJECTED_HOSTILE
 
 
 @pytest.mark.parametrize("pid", sorted(FP2_IDS))

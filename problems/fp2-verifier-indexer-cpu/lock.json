@@ -1,8 +1,8 @@
 {
-  "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+  "base_sha": "ef6bf02e04211c8798eeaba4a01940eefcfde492",
   "kind": "swarmlab.fp2_lock.v2",
   "mirror_profile": "fp2-cpu-mirror",
-  "mirror_tree_sha256": "ad342d1ab431289c71b3103320c580d4e561f70c2d3f112cdf2d13485b309fc9",
+  "mirror_tree_sha256": "24aeeb516a249d8aff1dcf6b093c3597ca60b0566fc83a45d7f1e29bb983600b",
   "problem_id": "fp2-verifier-indexer-cpu",
-  "spec_sha256": "ce7870892e48fb28575258bc567981ceb4e6148d6b8bd078fac2ffd79f1e2731"
+  "spec_sha256": "208907ffe7530638eab1b291caa1b137f134f085791305d6d1467dffbd5bf972"
 }
