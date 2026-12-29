@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import multiprocessing
 import os
 import shutil
+import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -344,6 +346,35 @@ def test_export_refuses_an_open_transaction(tmp_path: Path) -> None:
             raise RuntimeError("rolled back")
         assert recover(bundle)["reserved_micro"] == j.summary()["reserved_micro"] == 3
         assert export_checkpoint(j, bundle) == first
+    finally:
+        j.close()
+
+
+@pytest.mark.parametrize("lost", [1, 2, 3])
+def test_export_refuses_a_gap_in_the_log(tmp_path: Path, lost: int) -> None:
+    """Lost rows: at the start, inside the published prefix, after it."""
+    root, bundle = tmp_path / "live", tmp_path / "bundle"
+    j = RoundJournal(root, config())
+    try:
+        j.reserve(0, "agent-0", 1)
+        first = export_checkpoint(j, bundle)
+        latest = (bundle / "manifest.json").read_bytes()
+        j.reserve(0, "agent-1", 1)
+        if lost == 3:
+            j.reserve(0, "agent-2", 1)
+        with contextlib.closing(sqlite3.connect(root / "journal.sqlite3")) as db, db:
+            db.execute("DELETE FROM events WHERE seq=?", (lost,))
+        if lost > 1:  # Without its first row a journal does not open again.
+            j.close()
+            j = RoundJournal(root)
+        before = sorted(p for p in bundle.rglob("*") if p.is_file())
+        for target in (bundle, tmp_path / "new"):
+            with pytest.raises(ValueError, match="requires consecutive events"):
+                export_checkpoint(j, target)
+        assert [p.name for p in (tmp_path / "new").iterdir()] == [PRIVATE_MARKER]
+        assert sorted(p for p in bundle.rglob("*") if p.is_file()) == before
+        assert (bundle / "manifest.json").read_bytes() == latest
+        assert recover(bundle)["manifest_sha256"] == first.manifest_sha256
     finally:
         j.close()
 

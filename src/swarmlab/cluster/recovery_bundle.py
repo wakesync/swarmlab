@@ -108,6 +108,8 @@ def _export(
         previous.run_id != journal.config.run_id or len(events) < previous.event_count
     ):
         raise ValueError("checkpoint would rewind published history")
+    if any(e.seq != position for position, e in enumerate(events, 1)):
+        raise ValueError("checkpoint requires consecutive events")
     history = hashlib.sha256()
     chunks: list[str] = []
     buf = bytearray()
@@ -121,12 +123,12 @@ def _export(
         chunks.append(sha)
         buf.clear()
 
-    for e in events:
+    for position, e in enumerate(events, 1):
         line = canonical_json_bytes(e) + b"\n"
         history.update(line)
         if (
             previous
-            and e.seq == previous.event_count
+            and position == previous.event_count
             and history.hexdigest() != previous.history_sha256
         ):
             raise ValueError("checkpoint would fork published history")
