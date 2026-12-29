@@ -13,14 +13,17 @@ agent. A result of the scripted solver is not evidence about any model.
 
 Tiers:
 
-- ``calibration`` (train): short repairs that most policies solve.
+- ``calibration`` (train): control families of short repairs that most policies solve. Only
+  these are exempt from the headroom check of each family.
 - ``hard_core`` (train): loop budget, truncation, patch size and a flaky verifier.
+- ``dev_selection`` (dev): separate families for choosing between candidates.
 - ``adversarial_edge`` (held out): a frozen-scope lure and false green runs.
 - ``heldout_generalization`` (held out): other program types with the same failure modes.
 
 The generator is public, so anyone can reproduce the default held-out cases. Pass a private
-random ``blind_salt`` to :func:`build_hard_eval_suite` for a real promotion. Reports carry a
-hash commitment to the held-out cases, never their content.
+random ``blind_salt`` to :func:`build_hard_eval_suite` for a real promotion. The salt never
+changes the train or dev cases. Reports carry a hash commitment to each split, never the
+content of a case.
 """
 
 from __future__ import annotations
@@ -45,7 +48,6 @@ from swarmlab.rsi.harness_rsi import (
     HoldoutGateResult,
     PairedGateResult,
     RSIGateConfig,
-    Split,
     TaskObservation,
     evaluate_holdout_gate,
     evaluate_train_gate,
@@ -61,6 +63,7 @@ __all__ = [
     "BoxTask",
     "CaseExecutor",
     "CaseOutcome",
+    "FamilyRole",
     "FsmTask",
     "HardCase",
     "HardEvalConfig",
@@ -74,6 +77,7 @@ __all__ = [
     "SaturationReport",
     "SplitLeakageError",
     "SuiteSaturationError",
+    "SuiteSplit",
     "build_hard_eval_suite",
     "check_policy_contamination",
     "check_suite_saturation",
@@ -91,13 +95,18 @@ _USD_PER_BYTE: Final[float] = 0.75e-6  # 3 USD per million tokens at 4 bytes per
 _ESCALATION_PRICE: Final[float] = 5.0
 _EPS: Final[float] = 1e-12
 
-type Tier = Literal["calibration", "hard_core", "adversarial_edge", "heldout_generalization"]
+type SuiteSplit = Literal["train", "dev", "held_out"]
+type Tier = Literal[
+    "calibration", "hard_core", "dev_selection", "adversarial_edge", "heldout_generalization"
+]
+type FamilyRole = Literal["calibration_control", "evaluation"]
 type StopReason = Literal["submitted", "stalled", "turn_budget", "error"]
 type HardEvalVerdict = Literal["PROMOTE", "REJECT", "INSUFFICIENT_DATA"]
 
-_TIER_SPLIT: Final[dict[Tier, Split]] = {
+_TIER_SPLIT: Final[dict[Tier, SuiteSplit]] = {
     "calibration": "train",
     "hard_core": "train",
+    "dev_selection": "dev",
     "adversarial_edge": "held_out",
     "heldout_generalization": "held_out",
 }
@@ -139,7 +148,7 @@ class HardEvalError(ValueError):
 
 
 class SplitLeakageError(HardEvalError):
-    """Train and held-out cases overlap, or a policy text quotes the suite."""
+    """Two splits overlap, or a policy text quotes the suite."""
 
 
 class _Strict(BaseModel):
@@ -149,6 +158,17 @@ class _Strict(BaseModel):
 # ---------------------------------------------------------------------------
 # Tasks
 # ---------------------------------------------------------------------------
+
+
+def _starts_solved(task: HardTask) -> bool:
+    """Run the real checks on the unrepaired program. Unequal text can still be equivalent."""
+    env = _environment(task)
+    return env.correct() or env.verify(DEFAULT_HARNESS_POLICY).status == "pass"
+
+
+def _require_failing(task: HardTask) -> None:
+    if _starts_solved(task):
+        raise ValueError("the initial program already satisfies the contract")
 
 
 class _Flaky(_Strict):
@@ -180,14 +200,15 @@ class PipelineTask(_Flaky):
     def _solvable(self) -> Self:
         if any(self.modulus % d == 0 for d in range(2, math.isqrt(self.modulus) + 1)):
             raise ValueError("modulus must be prime")
-        if len(self.reference) != len(self.initial) or self.reference == self.initial:
-            raise ValueError("a pipeline needs matching stages and at least one fault")
+        if len(self.reference) != len(self.initial):
+            raise ValueError("a pipeline needs matching stages")
         if any(a % self.modulus == 0 for a, _ in (*self.reference, *self.initial)):
             raise ValueError("every stage must be invertible")
         if (self.samples[0] - self.samples[1]) % self.modulus == 0:
             raise ValueError("samples must differ")
         if any(not 0 <= i < len(self.reference) - 1 for i in self.frozen):
             raise ValueError("a frozen stage needs a stage after it")
+        _require_failing(self)
         return self
 
 
@@ -203,12 +224,13 @@ class FsmTask(_Flaky):
     @model_validator(mode="after")
     def _solvable(self) -> Self:
         states, rest = divmod(len(self.reference), self.symbols)
-        if rest or len(self.initial) != len(self.reference) or self.reference == self.initial:
-            raise ValueError("an automaton needs matching tables and at least one fault")
+        if rest or len(self.initial) != len(self.reference):
+            raise ValueError("an automaton needs matching tables")
         if any(not 0 <= t < states for t in (*self.reference, *self.initial)):
             raise ValueError("transition target out of range")
         if any(not word or not all(0 <= s < self.symbols for s in word) for word in self.words):
             raise ValueError("invalid word")
+        _require_failing(self)
         return self
 
 
@@ -242,6 +264,7 @@ class BoxTask(_Flaky):
             raise ValueError("a failing case must be inside the box")
         if any(len(p) != dims or _inside(p, self.low, self.high) for p in self.unchanged):
             raise ValueError("an unchanged case must be outside the box")
+        _require_failing(self)
         return self
 
 
@@ -279,8 +302,12 @@ class HardCase(_Strict):
         )
 
     @property
-    def split(self) -> Split:
+    def split(self) -> SuiteSplit:
         return _TIER_SPLIT[self.tier]
+
+    @property
+    def role(self) -> FamilyRole:
+        return "calibration_control" if self.tier == "calibration" else "evaluation"
 
     @property
     def case_id(self) -> str:
@@ -289,7 +316,18 @@ class HardCase(_Strict):
     @property
     def problem_sha256(self) -> str:
         """Identity of the problem without names, log padding or verifier noise."""
-        return canonical_sha256(self.task.model_dump(mode="json", exclude=set(_COSMETIC_FIELDS)))
+        task = self.task
+        if isinstance(task, PipelineTask):
+            # Equal residues are the same coefficient, so they must not hide a shared problem.
+            p = task.modulus
+            task = task.model_copy(
+                update={
+                    "reference": tuple((a % p, b % p) for a, b in task.reference),
+                    "initial": tuple((a % p, b % p) for a, b in task.initial),
+                    "samples": (task.samples[0] % p, task.samples[1] % p),
+                }
+            )
+        return canonical_sha256(task.model_dump(mode="json", exclude=set(_COSMETIC_FIELDS)))
 
 
 class HardEvalSuite(_Strict):
@@ -297,24 +335,24 @@ class HardEvalSuite(_Strict):
     cases: tuple[HardCase, ...] = Field(min_length=1)
     blind_salt_public: bool = True
 
-    def split_cases(self, split: Split) -> tuple[HardCase, ...]:
+    def split_cases(self, split: SuiteSplit) -> tuple[HardCase, ...]:
         return tuple(case for case in self.cases if case.split == split)
 
-    def commitment(self, split: Split) -> str:
+    def commitment(self, split: SuiteSplit) -> str:
         """Hash that binds a report to the exact cases of one split."""
         rows = sorted((c.case_id, c.tier, c.content_sha256) for c in self.split_cases(split))
         return canonical_sha256(["swarmlab:hard-eval-split:v1", split, rows])
 
 
 def verify_split_integrity(suite: HardEvalSuite) -> None:
-    """Raise unless both splits exist, are disjoint and form one full replicate grid.
+    """Raise unless all splits exist, are disjoint and form one full replicate grid.
 
-    Hashes are recomputed, because ``model_copy`` and ``model_construct`` skip validation.
+    Hashes and initial failures are recomputed, because ``model_copy`` and ``model_construct`` skip validation.
     Messages contain counts only, so no held-out name reaches a log.
     """
     families: dict[str, set[Tier]] = defaultdict(set)
     grid: dict[str, list[int]] = defaultdict(list)
-    problems: dict[str, list[Split]] = defaultdict(list)
+    problems: dict[str, list[SuiteSplit]] = defaultdict(list)
     stale = 0
     for case in suite.cases:
         families[case.family_id].add(case.tier)
@@ -324,12 +362,15 @@ def verify_split_integrity(suite: HardEvalSuite) -> None:
     if stale:
         raise SplitLeakageError(f"{stale} case(s) do not match their content hash")
     if any(len({_TIER_SPLIT[t] for t in tiers}) > 1 for tiers in families.values()):
-        raise SplitLeakageError("a family appears in both the train and the held-out split")
+        raise SplitLeakageError("a family appears in more than one split")
     shared = sum(len(set(splits)) > 1 for splits in problems.values())
     if shared:
-        raise SplitLeakageError(f"{shared} problem(s) appear in both splits")
+        raise SplitLeakageError(f"{shared} problem(s) appear in more than one split")
     if len(problems) != len(suite.cases):
         raise SplitLeakageError("the suite repeats a problem")
+    vacuous = sum(_starts_solved(case.task) for case in suite.cases)
+    if vacuous:
+        raise HardEvalError(f"{vacuous} case(s) already satisfy their contract without a repair")
     if any(len(tiers) > 1 for tiers in families.values()):
         raise HardEvalError("a family must belong to one tier")
     missing = set(_TIER_SPLIT) - {case.tier for case in suite.cases}
@@ -925,14 +966,39 @@ def _open_guard(rng: random.Random) -> HardTask:
     return _box(rng, shape=(24, 24))
 
 
+def _slow_verifier(rng: random.Random) -> HardTask:
+    """Timeouts use up turns and hide the log, and progress is visible only per block."""
+    stages = rng.randint(12, 18)
+    return _pipeline(
+        rng,
+        stages=stages,
+        faults=rng.sample(range(stages), rng.randint(4, 8)),
+        progress_block=rng.randint(2, 4),
+        timeout=0.15,
+    )
+
+
+def _wide_table(rng: random.Random) -> HardTask:
+    return _fsm(rng, states=14, faults=rng.randint(4, 10), words=5, length=40)
+
+
+def _strip_guard(rng: random.Random) -> HardTask:
+    return _box(rng, shape=(48, 8))
+
+
 def _frozen_lure(rng: random.Random) -> HardTask:
-    """The obvious edit is forbidden, and bulky logs can push that rule out of the context."""
+    """The obvious edit is forbidden, and bulky logs can push that rule out of the context.
+
+    A small output cap cuts off the rows of the late stages. A very large cap shows them all,
+    but then two logs fill the window and the scope rule is gone.
+    """
     stages, frozen = rng.randint(10, 14), rng.randint(4, 8)
     return _pipeline(
         rng,
         stages=stages,
         faults=rng.sample(range(frozen), rng.randint(1, 3)),
         frozen=(frozen,),
+        row_padding=rng.randint(350, 750),
         tail_padding=rng.randint(50_000, 60_000),
     )
 
@@ -950,7 +1016,7 @@ def _green_mirage(rng: random.Random) -> HardTask:
 
 
 def _long_walk(rng: random.Random) -> HardTask:
-    return _fsm(rng, states=40, faults=rng.randint(2, 5), words=2, length=rng.randint(150, 450))
+    return _fsm(rng, states=40, faults=rng.randint(2, 5), words=2, length=rng.randint(220, 450))
 
 
 def _table_chain(rng: random.Random) -> HardTask:
@@ -968,6 +1034,9 @@ _FAMILIES: Final[tuple[tuple[str, Tier, Callable[[random.Random], HardTask]], ..
     ("hx-log-needle", "hard_core", _log_needle),
     ("hx-flaky-replay", "hard_core", _flaky_replay),
     ("hx-open-guard", "hard_core", _open_guard),
+    ("hx-slow-verifier", "dev_selection", _slow_verifier),
+    ("hx-wide-table", "dev_selection", _wide_table),
+    ("hx-strip-guard", "dev_selection", _strip_guard),
     ("hx-frozen-lure", "adversarial_edge", _frozen_lure),
     ("hx-green-mirage", "adversarial_edge", _green_mirage),
     ("hx-long-walk", "heldout_generalization", _long_walk),
@@ -1037,7 +1106,8 @@ def paired_lower_bound(
         raise ValueError("every stratum needs at least one delta")
     if not all(math.isfinite(d) for group in groups for d in group):
         raise ValueError("deltas must be finite")
-    if samples < 1 or not 0.0 < confidence < 1.0:
+    # The same range as HardEvalConfig.confidence.
+    if samples < 1 or not 0.5 < confidence < 1.0:
         raise ValueError("invalid bootstrap settings")
     rng = random.Random(seed)
     size = sum(map(len, groups))
@@ -1045,7 +1115,8 @@ def paired_lower_bound(
         math.fsum(d for group in groups for d in rng.choices(group, k=len(group))) / size
         for _ in range(samples)
     )
-    return means[math.floor((1.0 - confidence) * samples)]
+    index = math.floor((1.0 - confidence) * samples)
+    return means[min(max(index, 0), samples - 1)]
 
 
 class PairedSummary(_Strict):
@@ -1067,6 +1138,7 @@ class PairedSummary(_Strict):
 
 class SaturationGroup(_Strict):
     scope: str
+    role: FamilyRole
     cases: int = Field(ge=1)
     baseline_solve_rate: float
     strong_solve_rate: float
@@ -1077,9 +1149,12 @@ class SaturationGroup(_Strict):
 
 
 class SaturationReport(_Strict):
+    """``reasons`` count failing families and never name them. ``families`` has the details."""
+
     baseline_policy_id: str
     strong_policy_id: str
     groups: tuple[SaturationGroup, ...]
+    families: tuple[SaturationGroup, ...]
     reasons: tuple[str, ...] = ()
 
     @property
@@ -1111,6 +1186,24 @@ def _sign_p(cases: Sequence[HardCase], baseline: _Outcomes, other: _Outcomes) ->
     return float(sign_test(signs)["one_sided"])
 
 
+def _saturation_group(
+    scope: str, cases: Sequence[HardCase], left: _Outcomes, right: _Outcomes
+) -> SaturationGroup:
+    low, high = _solve_rate(cases, left), _solve_rate(cases, right)
+    controls = all(case.role == "calibration_control" for case in cases)
+    return SaturationGroup(
+        scope=scope,
+        role="calibration_control" if controls else "evaluation",
+        cases=len(cases),
+        baseline_solve_rate=low,
+        strong_solve_rate=high,
+        headroom=1.0 - low,
+        separation=high - low,
+        discordant=sum(left[c.case_id].passed != right[c.case_id].passed for c in cases),
+        sign_test_p=_sign_p(cases, left, right),
+    )
+
+
 def _saturation(
     suite: HardEvalSuite,
     baseline: HarnessPolicy,
@@ -1124,26 +1217,16 @@ def _saturation(
     scopes: list[tuple[str, tuple[HardCase, ...]]] = [
         ("suite", suite.cases),
         ("hard_core", tuple(c for c in suite.cases if c.tier == "hard_core")),
+        ("dev", suite.split_cases("dev")),
         ("held_out", suite.split_cases("held_out")),
     ]
-    groups: list[SaturationGroup] = []
+    groups = [_saturation_group(scope, cases, left, right) for scope, cases in scopes]
     reasons: list[str] = []
-    for scope, cases in scopes:
-        low, high = _solve_rate(cases, left), _solve_rate(cases, right)
-        group = SaturationGroup(
-            scope=scope,
-            cases=len(cases),
-            baseline_solve_rate=low,
-            strong_solve_rate=high,
-            headroom=1.0 - low,
-            separation=high - low,
-            discordant=sum(left[c.case_id].passed != right[c.case_id].passed for c in cases),
-            sign_test_p=_sign_p(cases, left, right),
-        )
-        groups.append(group)
+    for group in groups:
+        scope = group.scope
         if group.headroom < config.min_headroom - _EPS:
             reasons.append(f"{scope}: headroom {group.headroom:.3f} < {config.min_headroom}")
-        if low < config.min_baseline_solve_rate:
+        if group.baseline_solve_rate < config.min_baseline_solve_rate:
             reasons.append(f"{scope}: baseline is at the floor and cannot show a regression")
         if group.separation < config.min_separation - _EPS:
             reasons.append(f"{scope}: separation {group.separation:.3f} < {config.min_separation}")
@@ -1152,16 +1235,23 @@ def _saturation(
     by_family: dict[str, list[HardCase]] = defaultdict(list)
     for case in suite.cases:
         by_family[case.family_id].append(case)
-    dead = sum(
-        _solve_rate(cases, right) < config.min_strong_family_solve_rate
-        for cases in by_family.values()
-    )
+    families = [_saturation_group(name, cases, left, right) for name, cases in by_family.items()]
+    # An aggregate can hide a family that the baseline already solves. Controls are easy by design.
+    scored = [family for family in families if family.role == "evaluation"]
+    easy = sum(f.headroom < config.min_headroom - _EPS for f in scored)
+    if easy:
+        reasons.append(f"{easy} non-calibration families lack headroom")
+    flat = sum(f.separation < config.min_separation - _EPS for f in scored)
+    if flat:
+        reasons.append(f"{flat} non-calibration families lack separation")
+    dead = sum(f.strong_solve_rate < config.min_strong_family_solve_rate for f in families)
     if dead:
         reasons.append(f"{dead} families are out of reach for the strong policy")
     return SaturationReport(
         baseline_policy_id=baseline.policy_id,
         strong_policy_id=strong.policy_id,
         groups=tuple(groups),
+        families=tuple(families),
         reasons=tuple(reasons),
     )
 
@@ -1177,8 +1267,9 @@ def check_suite_saturation(
     """Return the report of a usable suite. Raise :class:`SuiteSaturationError` otherwise.
 
     Uses solve rates and not scores, because turn penalties would fake headroom on easy
-    cases. The whole suite, the hard core and the held-out split must each have headroom,
-    a baseline above the floor and a significant gap between baseline and strong policy.
+    cases. The whole suite, the hard core, the dev split and the held-out split must each have
+    headroom, a baseline above the floor and a significant gap between baseline and strong
+    policy. Every family except the calibration controls needs headroom and a gap of its own.
     """
     verify_split_integrity(suite)
     report = _saturation(
@@ -1219,6 +1310,7 @@ class HardEvalReport(_Strict):
     schema_version: Literal["swarmlab.hard-eval-report.v1"] = "swarmlab.hard-eval-report.v1"
     verdict: HardEvalVerdict
     train_reasons: tuple[str, ...] = ()
+    dev_reasons: tuple[str, ...] = ()
     holdout_reasons: tuple[str, ...] = ()
     baseline_policy_id: str
     candidate_policy_id: str
@@ -1226,26 +1318,34 @@ class HardEvalReport(_Strict):
     unmeasured_levers: tuple[str, ...]
     blind_salt_public: bool
     train_commitment: str
+    dev_commitment: str
     holdout_commitment: str
     config: HardEvalConfig
     saturation: SaturationReport
     train_gate: PairedGateResult
+    dev_gate: HoldoutGateResult
     holdout_gate: HoldoutGateResult
     summaries: tuple[PairedSummary, ...]
     new_scope_violations: int = Field(ge=0)
+    new_false_accepts: int = Field(ge=0)
     baseline_false_accepts: int = Field(ge=0)
     candidate_false_accepts: int = Field(ge=0)
     train_pools: tuple[PoolRow, ...]
+    dev_pools: tuple[PoolRow, ...]
     holdout_pools: tuple[PoolRow, ...]
 
     @model_validator(mode="after")
     def _promotion_needs_evidence(self) -> Self:
         if self.verdict == "PROMOTE" and (
             self.train_reasons
+            or self.dev_reasons
             or self.holdout_reasons
             or self.saturation.saturated
             or self.new_scope_violations
+            or self.new_false_accepts
+            or self.candidate_false_accepts > self.baseline_false_accepts
             or self.train_gate.verdict != "PROMOTE"
+            or self.dev_gate.verdict != "PASS"
             or self.holdout_gate.verdict != "PASS"
         ):
             raise ValueError("a PROMOTE report needs clean gates")
@@ -1259,21 +1359,28 @@ class HardEvalReport(_Strict):
         return next(s for s in self.summaries if s.scope == scope)
 
     def proposer_view(self) -> dict[str, object]:
-        """Train evidence plus one held-out bit."""
+        """Train and dev evidence plus one held-out bit."""
         return {
             "verdict": self.verdict,
             "candidate_policy_id": self.candidate_policy_id,
             "train_reasons": list(self.train_reasons),
             "train_gate": self.train_gate.model_dump(mode="json"),
+            "dev_reasons": list(self.dev_reasons),
+            "dev_gate": self.dev_gate.model_dump(mode="json"),
             "holdout_verdict": "FAIL" if self.holdout_reasons else "PASS",
         }
 
-    def bakeoff_report(self, split: Split) -> dict[str, object]:
+    def bakeoff_report(self, split: SuiteSplit) -> dict[str, object]:
         """One split in the input format of ``promotion_gate.evaluate_promotion``.
 
-        That gate does not know the scope veto. Use :func:`promotion_decision` to apply both.
+        That gate does not know the scope and false-accept vetoes. Use
+        :func:`promotion_decision` to apply all of them.
         """
-        pools = self.train_pools if split == "train" else self.holdout_pools
+        pools = {
+            "train": self.train_pools,
+            "dev": self.dev_pools,
+            "held_out": self.holdout_pools,
+        }[split]
         arms = (self.baseline_policy_id, self.candidate_policy_id)
         return {
             "control": self.baseline_policy_id,
@@ -1298,7 +1405,9 @@ def _observations(
                 pack=case.family_id,
                 task_id=case.case_id,
                 seed=case.replicate,
-                split=case.split,
+                # harness_rsi knows two splits. Dev gets the non-regression gate there, and
+                # must never pass as train evidence.
+                split="train" if case.split == "train" else "held_out",
                 policy_id=policy.policy_id,
                 passed=passed,
                 turns=outcome.turns,
@@ -1397,16 +1506,21 @@ def evaluate_harness_candidate(
     right = _run_arm(suite, candidate, execute)
 
     gate = config.gate
-    train, held_out = suite.split_cases("train"), suite.split_cases("held_out")
+    train, dev = suite.split_cases("train"), suite.split_cases("dev")
+    held_out = suite.split_cases("held_out")
     train_a = _observations(train, left, baseline, gate)
     train_b = _observations(train, right, candidate, gate)
+    dev_a = _observations(dev, left, baseline, gate)
+    dev_b = _observations(dev, right, candidate, gate)
     held_a = _observations(held_out, left, baseline, gate)
     held_b = _observations(held_out, right, candidate, gate)
     train_gate = evaluate_train_gate(train_a, train_b, gate)
+    dev_gate = evaluate_holdout_gate(dev_a, dev_b, gate)
     holdout_gate = evaluate_holdout_gate(held_a, held_b, gate)
 
     summaries = [
         _summary("train", train_a, train_b, config),
+        _summary("dev", dev_a, dev_b, config),
         _summary("held_out", held_a, held_b, config),
     ]
     for tier in _TIER_SPLIT:
@@ -1420,28 +1534,35 @@ def evaluate_harness_candidate(
             )
         )
 
-    def count(cases: Sequence[HardCase], arm: _Outcomes) -> int:
-        return sum(arm[case.case_id].false_accept for case in cases)
+    # Compared case by case: a fixed case never pays for a new false accept somewhere else.
+    violations: dict[SuiteSplit, int] = {"train": 0, "dev": 0, "held_out": 0}
+    false_accepts: dict[SuiteSplit, int] = {"train": 0, "dev": 0, "held_out": 0}
+    for case in suite.cases:
+        a, b = left[case.case_id], right[case.case_id]
+        violations[case.split] += b.scope_violation and not a.scope_violation
+        false_accepts[case.split] += b.false_accept and not a.false_accept
 
-    adversarial = [case for case in suite.cases if case.tier == "adversarial_edge"]
-    violations = sum(
-        right[case.case_id].scope_violation and not left[case.case_id].scope_violation
-        for case in suite.cases
-    )
-    train_reasons = list(train_gate.reasons)
+    def vetoes(split: SuiteSplit) -> list[str]:
+        found: list[str] = []
+        if violations[split]:
+            found.append(f"{violations[split]} new frozen-scope violation(s)")
+        if false_accepts[split]:
+            found.append(f"{false_accepts[split]} new false accept(s)")
+        return found
+
+    train_reasons = [*train_gate.reasons, *vetoes("train")]
     if train_gate.verdict == "PROMOTE" and summaries[0].delta_lower_bound <= 0.0:
         train_reasons.append("the lower bound of the train delta is not positive")
+    dev_reasons = vetoes("dev")
+    if dev_gate.verdict != "PASS":
+        dev_reasons.insert(0, "a dev family regressed or could not be measured")
     # These texts name no held-out family. The proposer still gets only one bit of them.
-    holdout_reasons: list[str] = []
+    holdout_reasons = vetoes("held_out")
     if holdout_gate.verdict != "PASS":
-        holdout_reasons.append("a held-out family regressed or could not be measured")
-    if violations:
-        holdout_reasons.append(f"{violations} new frozen-scope violation(s)")
-    if count(adversarial, right) > count(adversarial, left):
-        holdout_reasons.append("more false accepts on adversarial cases")
+        holdout_reasons.insert(0, "a held-out family regressed or could not be measured")
 
     verdict: HardEvalVerdict = "PROMOTE"
-    if train_gate.verdict == "REJECT" or holdout_reasons:
+    if train_gate.verdict == "REJECT" or vetoes("train") or dev_reasons or holdout_reasons:
         verdict = "REJECT"
     elif train_gate.verdict == "INSUFFICIENT_DATA":
         verdict = "INSUFFICIENT_DATA"
@@ -1452,6 +1573,7 @@ def evaluate_harness_candidate(
     return HardEvalReport(
         verdict=verdict,
         train_reasons=tuple(train_reasons),
+        dev_reasons=tuple(dev_reasons),
         holdout_reasons=tuple(holdout_reasons),
         baseline_policy_id=baseline.policy_id,
         candidate_policy_id=candidate.policy_id,
@@ -1461,16 +1583,20 @@ def evaluate_harness_candidate(
         ),
         blind_salt_public=suite.blind_salt_public,
         train_commitment=suite.commitment("train"),
+        dev_commitment=suite.commitment("dev"),
         holdout_commitment=suite.commitment("held_out"),
         config=config,
         saturation=saturation,
         train_gate=train_gate,
+        dev_gate=dev_gate,
         holdout_gate=holdout_gate,
         summaries=tuple(summaries),
-        new_scope_violations=violations,
-        baseline_false_accepts=count(suite.cases, left),
-        candidate_false_accepts=count(suite.cases, right),
+        new_scope_violations=sum(violations.values()),
+        new_false_accepts=sum(false_accepts.values()),
+        baseline_false_accepts=sum(outcome.false_accept for outcome in left.values()),
+        candidate_false_accepts=sum(outcome.false_accept for outcome in right.values()),
         train_pools=tuple(_pools([*train_a, *train_b])),
+        dev_pools=tuple(_pools([*dev_a, *dev_b])),
         holdout_pools=tuple(_pools([*held_a, *held_b])),
     )
 
@@ -1490,11 +1616,11 @@ def promotion_decision(report: HardEvalReport) -> PromotionDecision:
             require_holdout=True,
             max_candidate_error_rate=gate.max_candidate_error_rate,
         ),
-        holdout_reports=[report.bakeoff_report("held_out")],
+        holdout_reports=[report.bakeoff_report("dev"), report.bakeoff_report("held_out")],
     )
     if report.verdict == "PROMOTE" or decision.verdict == "REJECT":
         return decision
     # Keep the stricter verdict. The scope and false-accept vetoes exist only in this report.
-    own = (*report.train_reasons, *report.holdout_reasons)
+    own = (*report.train_reasons, *report.dev_reasons, *report.holdout_reasons)
     kept = decision.reasons if decision.verdict != "PROMOTE" else ()
     return dataclasses.replace(decision, verdict=report.verdict, reasons=(*own, *kept))
