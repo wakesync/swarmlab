@@ -24,6 +24,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+_MISSING = object()
+
 
 def load_metal() -> Any:
     path = Path(__file__).resolve().with_name("metal_receipt.py")
@@ -35,8 +37,17 @@ def load_metal() -> Any:
         raise ValueError("oversized receipt module")
     module = ModuleType(__name__ + "._metal_receipt")
     module.__file__ = str(path)
-    sys.modules[module.__name__] = module  # dataclasses resolves annotations here
-    exec(compile(source, str(path), "exec"), vars(module))
+    name = module.__name__
+    previous = sys.modules.get(name, _MISSING)
+    sys.modules[name] = module  # dataclasses resolves annotations here
+    try:
+        exec(compile(source, str(path), "exec"), vars(module))
+    except BaseException:
+        if previous is _MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = cast(Any, previous)
+        raise
     return module
 
 
@@ -379,25 +390,28 @@ def plan(sim: Simulation, p: Policy) -> Record:
         else:
             ready[name] = merged
     touched = set[str]().union(*files.values())
-    for tree in {base, *heads.values()}:
+    for tree in {base, *heads.values(), *ready.values()}:
         sim.check_attributes(tree, touched)
     pairs: list[Record] = []
     incompatible: set[tuple[str, str]] = set()
     for a, b in combinations(heads, 2):
         overlap = sorted(files[a] & files[b])
         left = merged_heads[a]
-        conflict = left is None or sim.merge(left, heads[b]) is None
+        conflict = left is None or merged_heads[b] is None or sim.merge(left, heads[b]) is None
         pairs.append(dict(left=a, right=b, overlap=overlap, conflict=conflict))
         if conflict or (overlap and p.require_disjoint_files):
             incompatible.add((a, b))
     batches: list[list[str]] = []
     tips: list[str] = []
+    allowed_tips: list[str] = []
     batch_paths: list[set[str]] = []
     cumulative: list[Record] = []
     for name, first in ready.items():
         for i, batch in enumerate(batches):
             if len(batch) >= p.max_batch_size or any((k, name) in incompatible for k in batch):
                 continue
+            before = batch_paths[i] | files[name]
+            sim.check_attributes(tips[i], before)
             tip = sim.merge(tips[i], heads[name])
             if tip is None:
                 cumulative.append(dict(prefix=batch.copy(), candidate=name))
@@ -405,13 +419,22 @@ def plan(sim: Simulation, p: Policy) -> Record:
             delta = changed(tips[i], tip)
             total = changed(base, tip)
             affected = delta | (total - batch_paths[i]) | files[name]
+            sim.check_attributes(tip, batch_paths[i] | affected)
             if (p.require_disjoint_files and batch_paths[i] & affected) or (
                 name not in p.allow_frozen_candidate and frozen_paths(affected)
             ):
                 continue
+            sim.check_attributes(tips[i], affected - before)
             if extra := affected - touched:
-                for tree in [base, heads[name], tips[i], tip]:
+                for tree in [base, heads[name]]:
                     sim.check_attributes(tree, extra)
+            # A later allowlisted rename must not carry earlier edits into frozen files.
+            # Compare against a parallel tip containing only allowlisted changes.
+            if p.freeze_glob and name in p.allow_frozen_candidate:
+                allowed = sim.merge(allowed_tips[i], heads[name])
+                if allowed is None or frozen_paths(changed(allowed, tip)):
+                    continue
+                allowed_tips[i] = allowed
             batch_paths[i].update(total | affected)
             tips[i] = tip
             batch.append(name)
@@ -419,6 +442,7 @@ def plan(sim: Simulation, p: Policy) -> Record:
         else:
             batches.append([name])
             tips.append(first)
+            allowed_tips.append(first if name in p.allow_frozen_candidate else base)
             batch_paths.append(files[name].copy())
     require(
         base == sim.resolve(p.base) and all(sim.resolve(refs[n]) == h for n, h in heads.items()),
@@ -492,7 +516,7 @@ def read_plan(path: Path) -> Record:
     return recorded
 
 
-def check_output(out: Path, common: Path) -> os.stat_result | None:
+def check_output(out: Path, common: Path) -> tuple[int, ...] | None:
     metal.refuse_symlinks(out)
     target = out.resolve()
     require(".git" not in target.parts and not target.is_relative_to(common), "protected output")
@@ -518,7 +542,14 @@ def check_output(out: Path, common: Path) -> os.stat_result | None:
     info = out.lstat()
     require(stat.S_ISREG(info.st_mode), "not regular")
     read_plan(out)
-    return info
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def enforce(args: argparse.Namespace, policy: Policy, digest: str) -> None:
@@ -532,6 +563,8 @@ def enforce(args: argparse.Namespace, policy: Policy, digest: str) -> None:
         expected["allow_frozen_candidate"] = []
     if args.receipts_dir is not None and args.receipt is None:
         expected["receipt"] = []
+    if args.receipt is not None and args.receipts_dir is None:
+        expected["receipts_dir"] = None
     pinned = Policy(**expected)
     pinned.validate()
     require(pinned == policy, "policy mismatch")

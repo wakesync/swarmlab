@@ -360,6 +360,10 @@ def test_pinned_policy(repo: Path) -> None:
     assert train.main([*args, *flags]) == 1
     run(repo, "ad")
     assert train.main([*args, *flags]) == 1
+    receipt = ["--receipt", "a=test"]
+    run(repo, "ad", *receipt, "--receipts-dir", "unexpected")
+    assert verify(repo) == 0
+    assert train.main([*args, *receipt]) == 1
 
 
 def test_advanced_pair(repo: Path) -> None:
@@ -433,3 +437,66 @@ def test_timeout_child(repo: Path) -> None:
             return
         time.sleep(0.01)
     pytest.fail("child still running")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_unread_plan(repo: Path, fail: bool) -> None:
+    out = repo.parent / "plan"
+    args = ["plan", "--repo", str(repo), "--base", "start", "--out", str(out), "--candidate"]
+    assert train.main([*args, "a=a"]) == 0
+    assert out.exists()
+    if fail:
+        assert train.main([*args, "b=missing"]) == 1
+        assert not out.exists()
+    else:
+        assert train.main([*args, "b=b"]) == 0
+        assert json.loads(out.read_bytes())["batches"] == [["b"]]
+
+
+def test_combined_attributes(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    git(repo, "checkout", "start")
+    (repo / "sub").mkdir()
+    git(repo, "mv", "f", "sub/f")
+    git(repo, "commit", "-qm", "nest")
+    branch(repo, "x", **{".gitattributes": "[attr]foo -merge\n"})
+    branch(repo, "y", **{"sub/.gitattributes": "f foo\n", "sub/f": "Y\n2\n3\n"})
+    branch(repo, "z", **{"sub/f": "1\n2\nZ\n"})
+    run(repo, "xyz", "--allow-overlapping-files", code=1)
+    assert "unsupported .gitattributes merge rule" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("move,edit", [("a", "b"), ("b", "a")])
+def test_frozen_batch_rename(repo: Path, move: str, edit: str) -> None:
+    git(repo, "checkout", "-B", move, "start")
+    git(repo, "mv", "f", "frozen")
+    git(repo, "commit", "-qm", "rename")
+    flags = ["--allow-overlapping-files", "--allow-frozen-candidate", move]
+    assert run(repo, move + edit, *flags)["batches"] == [["a", "b"]]
+    assert run(repo, move + edit, *flags, "--freeze-glob", "frozen")["batches"] == [["a"], ["b"]]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_failed_module_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    name = train.__name__ + "._metal_receipt"
+    monkeypatch.setattr(train, "__file__", str(tmp_path / "train.py"))
+    (tmp_path / "metal_receipt.py").write_text("raise SystemExit(1)")
+    monkeypatch.delitem(sys.modules, name)
+    if present:
+        modules: dict[str, Any] = sys.modules
+        modules[name] = None
+    with pytest.raises(SystemExit):
+        train.load_metal()
+    assert (name in sys.modules) == present
+    assert sys.modules.get(name) is None
+
+
+def test_symmetric_base_conflict(repo: Path) -> None:
+    git(repo, "checkout", "-qb", "z", "a")
+    git(repo, "revert", "--no-edit", "a")
+    git(repo, "branch", "-f", "b", "z")
+    for names in ("bc", "cz"):
+        report = run(repo, names, base="a")
+        assert report["held_conflicts"] == ["c"]
+        assert report["pairwise"][0]["conflict"]
