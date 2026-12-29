@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from swarmlab.cluster import (
+    BoardAuthError,
     BoardIntegrityError,
     BoardPost,
     BoardStore,
@@ -359,6 +360,55 @@ def test_failure_only_for_terminal_scientific_verdicts(tmp_path: Path) -> None:
         for verdict, tag in expected_tags.items():
             assert produced[verdict] == ("failure", tag), verdict
         assert set(FAILURE_VERDICTS) == set(expected_tags)
+    finally:
+        board.close()
+
+
+def test_receipt_posts_need_their_own_receipt_and_a_live_slot(tmp_path: Path) -> None:
+    """The coordinator never signs for another attempt, a stale slot or a repeat."""
+    problem = _problem_stub()
+    config = _board_config(tmp_path)
+    board = FleetBoard(config, "run-lineage", sanitize_untrusted_hint)
+    try:
+        ep = board.open_episode(
+            lease_id="l1", agent_id="a1", vm_id="v1", node_id="n1", slot_index=0
+        )
+        attempt, other = _attempt(problem, "mine"), _attempt(problem, "theirs")
+        assert attempt.attempt_id != other.attempt_id
+        empty = board.store.checkpoint()
+        foreign_problem = problem.model_copy(update={"problem_id": "another-problem"})
+        for source, attempt_id in (
+            (problem, other.attempt_id),
+            (foreign_problem, attempt.attempt_id),
+        ):
+            failed = _receipt(source, attempt_id, Verdict.FAIL)
+            passed = _receipt(source, attempt_id, Verdict.PASS)
+            assert board.post_failure(ep, attempt, failed) is None
+            assert board.post_frontier_improvement(ep, attempt, passed) is None
+        assert board.store.checkpoint() == empty and not ep.posts
+
+        failed = _receipt(problem, attempt.attempt_id, Verdict.FAIL)
+        passed = _receipt(problem, attempt.attempt_id, Verdict.PASS)
+        dead_end = board.post_failure(ep, attempt, failed)
+        milestone = board.post_frontier_improvement(ep, attempt, passed)
+        assert dead_end is not None and milestone is not None
+        assert (dead_end.cohort_id, dead_end.board_scope, dead_end.node_id) == (
+            config.cohort_id,
+            config.board_scope,
+            "n1",
+        )
+        head = board.store.checkpoint()
+        with pytest.raises(BoardValidationError, match="duplicate"):
+            board.post_failure(ep, attempt, failed)
+        with pytest.raises(BoardValidationError, match="duplicate"):
+            board.post_frontier_improvement(ep, attempt, passed)
+
+        board.close_episode(ep)
+        late = _receipt(problem, other.attempt_id, Verdict.FAIL)
+        with pytest.raises(BoardAuthError):
+            board.post_failure(ep, other, late)
+        assert board.post_finding(ep, other) is None
+        assert board.store.checkpoint() == head and ep.posts == [dead_end, milestone]
     finally:
         board.close()
 
