@@ -465,7 +465,7 @@ def test_contaminated_repository(repo: Path, tmp_path: Path, case: str) -> None:
 
 def test_fresh_export_and_detached_checkout(repo: Path, tmp_path: Path) -> None:
     sha = _git(repo, "rev-parse", "HEAD").strip()
-    assert sha == "00ddd59e0c298827a751722bfeaea22ff7781b5b"
+    assert sha == "7e11673e23dbcf7e436f4ab561ae45792a3f51c6"
     standalone.verify_standalone(repo, sha)
     tree = tmp_path / "detached"
     _git(tmp_path, "clone", "-q", repo.as_uri(), str(tree))
