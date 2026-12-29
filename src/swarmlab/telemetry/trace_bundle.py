@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import errno
-import gzip
 import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -26,30 +26,40 @@ from swarmlab.contracts import (
     canonical_sha256,
 )
 from swarmlab.contracts.atomic import atomic_place_new
+from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.preferences import preference_lines
+from swarmlab.telemetry.artifacts import decode_gzip
 from swarmlab.telemetry.flusher import (
     MAX_BUNDLE_BYTES,
+    MAX_DECOMPRESSED_CHUNK_BYTES,
     bundle_run_dir,
     flush_bundle,
     load_and_verify_bundle,
 )
+from swarmlab.telemetry.limits import bounded
 from swarmlab.telemetry.schema import DetailLevel, EventKind
 from swarmlab.telemetry.scrubber import TelemetryScrubError, scrub_value, summary_id
 from swarmlab.telemetry.store import TelemetryStore
 
 INDEX = "bundle_manifest.json"
+MAX_TRACE_FILES = 100_000
+MAX_TRACE_DEPTH = 8
+MAX_TRACE_TRAJECTORIES = 50_000
+MAX_CLEAN_DEPTH = 64
+MAX_DECOMPRESSED_TOTAL_BYTES = MAX_BUNDLE_BYTES
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 Scrub = Callable[[str], tuple[str, int]]
 Export = Callable[[LedgerStore, list[TrajectoryRecord], Path], dict[str, int]]
 
 
 class FileInfo(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     sha256: str
     bytes: int = Field(ge=0)
 
 
 class TraceManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     schema_version: Literal[1] = 1
     run_id: str
     detail_level: DetailLevel
@@ -69,54 +79,90 @@ def _info(data: bytes) -> FileInfo:
     return FileInfo(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
 
 
+def _require_safe_id(value: str, label: str) -> str:
+    if type(value) is not str or ".." in value or not _SAFE_ID_RE.fullmatch(value):
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _require_artifact(data: Mapping[str, bytes], name: str) -> bytes:
+    body = data.get(name)
+    if body is None:
+        raise ValueError(f"missing artifact: {name}")
+    return body
+
+
 def _snapshot(root: Path) -> dict[str, bytes]:
-    if root.is_symlink() or not root.is_dir():
+    if "\x00" in str(root) or root.is_symlink() or not root.is_dir():
         raise ValueError("invalid root")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        root_fd = os.open(root, dir_flags)
+    except OSError:
+        raise ValueError("invalid root") from None
     result: dict[str, bytes] = {}
     remaining = MAX_BUNDLE_BYTES
+    visited = 0
 
-    def walk(folder: Path, depth: int) -> None:
-        nonlocal remaining
-        if depth > 8:
-            raise ValueError("bundle too deep")
-        for entry in folder.iterdir():
-            if entry.is_symlink():
+    def walk(folder_fd: int, prefix: str, depth: int) -> None:
+        nonlocal remaining, visited
+        for name in os.listdir(folder_fd):
+            visited += 1
+            if visited > MAX_TRACE_FILES:
+                raise ValueError("bundle too large")
+            st = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+            rel = f"{prefix}/{name}" if prefix else name
+            if stat.S_ISLNK(st.st_mode):
                 raise ValueError("symlink")
-            if entry.is_dir():
-                walk(entry, depth + 1)
-            elif entry.is_file():
-                size = entry.stat().st_size
-                if size > remaining or len(result) >= 100000:
-                    raise ValueError("bundle too large")
-                fd = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if stat.S_ISDIR(st.st_mode):
+                if depth >= MAX_TRACE_DEPTH:
+                    raise ValueError("bundle too deep")
+                child_fd = os.open(name, dir_flags, dir_fd=folder_fd)
+                try:
+                    walk(child_fd, rel, depth + 1)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open(name, file_flags, dir_fd=folder_fd)
                 with os.fdopen(fd, "rb") as stream:
-                    body = stream.read(size + 1)
-                if len(body) != size:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("not a regular file")
+                    if info.st_size > remaining:
+                        raise ValueError("bundle too large")
+                    body = bounded(stream, remaining)
+                if len(body) != info.st_size:
                     raise ValueError("file changed")
-                remaining -= size
-                result[entry.relative_to(root).as_posix()] = body
+                remaining -= len(body)
+                result[rel] = body
             else:
                 raise ValueError("not a regular file")
 
-    walk(root, 0)
+    try:
+        walk(root_fd, "", 0)
+    finally:
+        os.close(root_fd)
     return result
 
 
 def _clean(value: Any, scrub: Scrub, secrets: Sequence[str]) -> Any:
-    def visit(x: Any) -> Any:
+    def visit(x: Any, depth: int) -> Any:
+        if depth > MAX_CLEAN_DEPTH:
+            raise ValueError("nested value depth exceeded")
         if type(x) is str:
             return scrub(x)[0]
         if type(x) is list:
-            return [visit(i) for i in cast(list[Any], x)]
+            return [visit(i, depth + 1) for i in cast(list[Any], x)]
         if type(x) is dict:
             items = cast(dict[str, Any], x)
-            out = {scrub(k)[0]: visit(v) for k, v in items.items()}
+            out = {scrub(k)[0]: visit(v, depth + 1) for k, v in items.items()}
             if len(out) != len(items):
                 raise ValueError("key collision")
             return out
         return x
 
-    return visit(scrub_value(value, secrets))
+    return visit(scrub_value(value, secrets), 0)
 
 
 class UnsupportedRename(ValueError):
@@ -133,7 +179,7 @@ class EmptySelection(ValueError):
 
 
 class SummaryNode(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     trajectory_id: str = Field(pattern="^[a-f0-9]{64}$")
     attempt_id: str = Field(pattern="^[a-f0-9]{64}$")
     problem_id: str = Field(pattern="^[a-f0-9]{64}$")
@@ -177,10 +223,16 @@ def _check_release(
         or (summary and not re.fullmatch("[a-f0-9]{64}", problem))
     ):
         raise ValueError("invalid scope")
-    lineage = json.loads(data["lineage.json"])
-    nodes: list[dict[str, Any]] = lineage["trajectories"]
-    if type(nodes) is not list or lineage != {"trajectories": nodes, "events": refs}:
+    lineage_obj = loads_strict_json(_require_artifact(data, "lineage.json").decode("utf-8"))
+    if not isinstance(lineage_obj, dict):
         raise ValueError("invalid lineage")
+    lineage = cast(dict[str, Any], lineage_obj)
+    nodes_obj = lineage.get("trajectories")
+    if type(nodes_obj) is not list or lineage != {"trajectories": nodes_obj, "events": refs}:
+        raise ValueError("invalid lineage")
+    nodes = cast(list[dict[str, Any]], nodes_obj)
+    if len(nodes) > MAX_TRACE_TRAJECTORIES:
+        raise ValueError("trajectory count budget exceeded")
     if not nodes and not allow_empty:
         raise EmptySelection
     if problem and any(n["problem_id"] != problem for n in nodes):
@@ -197,27 +249,28 @@ def _check_release(
         for node in nodes:
             SummaryNode.model_validate_json(canonical_json_bytes(node))
         summary_id("run_id", m.run_id, verify=True)
-        if data["README.md"] != _summary_card(counts).encode():
+        if _require_artifact(data, "README.md") != _summary_card(counts).encode():
             raise ValueError("invalid summary card")
     else:
         expected.update(f"datasets/{k}.jsonl" for k in ("rlvr", "sft", "dpo"))
-        rows = [
-            TrajectoryRecord.model_validate_json(line)
-            for line in data["datasets/rlvr.jsonl"].splitlines()
-        ]
+        rlvr_lines = _require_artifact(data, "datasets/rlvr.jsonl").splitlines()
+        sft_lines = _require_artifact(data, "datasets/sft.jsonl").splitlines()
+        if len(rlvr_lines) > MAX_TRACE_TRAJECTORIES or len(sft_lines) > MAX_TRACE_TRAJECTORIES:
+            raise ValueError("trajectory count budget exceeded")
+        rows = [TrajectoryRecord.model_validate_json(line) for line in rlvr_lines]
         improving = [r for r in rows if r.verdict == Verdict.PASS and r.reward_scalar > 1]
-        if improving != [
-            TrajectoryRecord.model_validate_json(line)
-            for line in data["datasets/sft.jsonl"].splitlines()
-        ]:
+        if improving != [TrajectoryRecord.model_validate_json(line) for line in sft_lines]:
             raise ValueError("SFT mismatch")
+        if len(rows) != len(nodes):
+            raise ValueError("trajectory mismatch")
         for row, node in zip(rows, nodes, strict=True):
             if node != _node(row, node["parent_attempt_id"], False):
                 raise ValueError("trajectory mismatch")
             if row.receipt_id:
+                _require_safe_id(row.receipt_id, "receipt_id")
                 path = f"receipts/{row.receipt_id}.json"
                 expected.add(path)
-                receipt = VerificationReceipt.model_validate_json(data[path])
+                receipt = VerificationReceipt.model_validate_json(_require_artifact(data, path))
                 if (
                     receipt.receipt_id,
                     receipt.attempt_id,
@@ -235,14 +288,17 @@ def _check_release(
                 ):
                     raise ValueError("receipt mismatch")
             if row.verdict == Verdict.PASS:
+                _require_safe_id(row.attempt_id, "attempt_id")
                 path = f"patches/{row.attempt_id}.diff"
                 expected.add(path)
-                if not row.receipt_id or data[path] != row.patch_diff.encode():
+                if not row.receipt_id or _require_artifact(data, path) != row.patch_diff.encode():
                     raise ValueError("patch mismatch")
         if m.directions.keys() != {r.problem_id for r in rows}:
             raise ValueError("direction scope mismatch")
         pairs = preference_lines(rows, m.directions)
-        if data["datasets/dpo.jsonl"] != b"".join(line.encode() + b"\n" for line in pairs):
+        if _require_artifact(data, "datasets/dpo.jsonl") != b"".join(
+            line.encode() + b"\n" for line in pairs
+        ):
             raise ValueError("DPO mismatch")
         counts.update(
             rlvr_rows=len(rows),
@@ -251,7 +307,7 @@ def _check_release(
             receipts=sum(k.startswith("receipts/") for k in expected),
             patches=sum(k.startswith("patches/") for k in expected),
         )
-        if data["README.md"] != _card(m.run_id, rows, counts).encode():
+        if _require_artifact(data, "README.md") != _card(m.run_id, rows, counts).encode():
             raise ValueError("invalid dataset card")
     if counts != m.counts:
         raise ValueError("counts mismatch")
@@ -273,8 +329,10 @@ def verify_trace(
     to authenticate directions. Summary releases declare an empty map.
     """
     data = _snapshot(root)
-    m = TraceManifest.model_validate_json(data[INDEX])
-    if m.digest() != m.manifest_sha256 or canonical_json_bytes(m) != data[INDEX]:
+    index_bytes = _require_artifact(data, INDEX)
+    loads_strict_json(index_bytes.decode("utf-8"))
+    m = TraceManifest.model_validate_json(index_bytes)
+    if m.digest() != m.manifest_sha256 or canonical_json_bytes(m) != index_bytes:
         raise ValueError("invalid manifest")
     if expected_directions is not None and m.directions != dict(expected_directions):
         raise ValueError("direction mismatch")
@@ -296,19 +354,25 @@ def verify_trace(
         ]
         for relative, body in dvr.artifacts.items():
             name = f"dvr/runs/{m.run_id}/{relative}"
-            if data[name] != body:
+            if _require_artifact(data, name) != body:
                 raise ValueError("DVR mismatch")
             expected.add(name)
     expected.update(_check_release(m, data, refs, allow_empty=allow_empty))
     if expected != data.keys():
         raise ValueError("unexpected artifacts")
+    decompressed_budget = MAX_DECOMPRESSED_TOTAL_BYTES
     for name, body in data.items():
-        text = (gzip.decompress(body) if name.endswith(".gz") else body).decode()
+        if name.endswith(".gz"):
+            raw = decode_gzip(body, min(MAX_DECOMPRESSED_CHUNK_BYTES, decompressed_budget))
+            decompressed_budget -= len(raw)
+            text = raw.decode("utf-8")
+        else:
+            text = body.decode("utf-8")
         if _clean(text, scrub, secrets) != text:
             raise TelemetryScrubError("sensitive text")
         if name.endswith((".json", ".jsonl", ".gz")):
             for line in text.splitlines() if name.endswith((".jsonl", ".ndjson.gz")) else [text]:
-                value = json.loads(line)
+                value = loads_strict_json(line)
                 if _clean(value, scrub, secrets) != value:
                     raise TelemetryScrubError("sensitive JSON")
     return m, data
@@ -378,8 +442,10 @@ def build_trace(
     allow_empty: bool = False,
     dvr_level: DetailLevel | None = None,
 ) -> TraceManifest:
-    if out.exists() or out.is_symlink() or not ledger.is_dir():
+    if out.exists() or out.is_symlink() or ledger.is_symlink() or not ledger.is_dir():
         raise ValueError("invalid directory")
+    if db is not None and db.is_symlink():
+        raise ValueError("symlinked database")
     bundle_run_dir(out.parent, run_id)
     if _clean(run_id, scrub, secrets) != run_id:
         raise TelemetryScrubError("sensitive run identifier")
@@ -392,6 +458,8 @@ def build_trace(
     store = LedgerStore(ledger)
     store.validate_lineage(problem)
     selected = store.list_trajectories(problem)
+    if len(selected) > MAX_TRACE_TRAJECTORIES:
+        raise ValueError("trajectory count budget exceeded")
     if not selected and not allow_empty:
         raise EmptySelection
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -443,6 +511,7 @@ def build_trace(
                 ) != (raw.attempt_id, raw.problem_id, raw.verdict, raw.metric_value, raw.base_sha):
                     raise ValueError("receipt mismatch")
                 if not summary:
+                    _require_safe_id(receipt.receipt_id, "receipt_id")
                     (root / "receipts" / f"{receipt.receipt_id}.json").write_bytes(
                         canonical_json_bytes(
                             _clean(receipt.model_dump(mode="json"), scrub, secrets)
@@ -458,6 +527,7 @@ def build_trace(
                     raise ValueError("patch mismatch")
                 patch = row.patch_diff
                 if not summary:
+                    _require_safe_id(attempt.attempt_id, "attempt_id")
                     (root / "patches" / f"{attempt.attempt_id}.diff").write_text(
                         patch, encoding="utf-8"
                     )
