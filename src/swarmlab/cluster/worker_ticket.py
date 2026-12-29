@@ -58,7 +58,7 @@ class Journal(Store):
         with super().tx(guard, event):
             # Under BEGIN IMMEDIATE, never stack cleanup on an unacknowledged commit.
             assert isinstance(self.supervisor, SupervisorClient)
-            if self.head() != self.supervisor.cp:
+            if not protocol.may_append(self.head(), self.supervisor.cp):
                 raise OSError("journal checkpoint pending")
             yield
 
@@ -381,8 +381,8 @@ class TicketEnforcer:
             sql = "UPDATE admissions SET state='closing' WHERE ticket_id=? AND owner_epoch=? AND state IN ('committed','running','closing')"
             cas(s.sql(sql, (tid, s.epoch)))
         end = item.get("stopped_bt_ms") or bt()
-        elapsed = 0 if reboot else max(0, end - start)
-        run = 0 if reboot else max(0, end - (item.get("started_bt_ms") or end))
+        elapsed = 0 if zero or reboot else max(0, end - start)
+        run = 0 if zero or reboot else max(0, end - (item.get("started_bt_ms") or end))
         used = dict(
             vcpus=0 if zero else r["vcpus"],
             mem_mib=0 if zero else r["mem_mib"],
@@ -408,7 +408,7 @@ class TicketEnforcer:
             profile=r["profile"],
             used=used,
             exit="operator_failure" if unknown else "launch_failed" if zero else fate,
-            measure="unknown" if unknown or reboot else "complete",
+            measure="unknown" if unknown or (reboot and not zero) else "complete",
         )
         if fate == "ok":
             u["result"] = sha(packed({"code": item["code"]}))
@@ -485,7 +485,7 @@ class TicketEnforcer:
         except Exception:
             # No CREATE has been dispatched. A lost E response is retried by
             # the outbox, never interpreted as authority to launch later.
-            if not self.out.retired and s.head() == self.sup.cp:
+            if not self.out.retired and protocol.may_append(s.head(), self.sup.cp):
                 self.finish(p, start, {"fate": "never_started"})
             raise
         permit = s.sql(

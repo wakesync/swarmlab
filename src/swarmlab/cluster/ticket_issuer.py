@@ -670,6 +670,7 @@ class TicketIssuer:
             decided_by=oid == saved,
             same_exec=kind != "receipt" or not e or x["exec"] == e["execution"],
             exec_taken=taken,
+            measured=kind != "receipt" or measured(x, strict(t["payload"])),
         )
         outcome, reason = protocol.judge(submission)
         if outcome == "replay":
@@ -678,8 +679,6 @@ class TicketIssuer:
             return "fork_quarantined", None
         if outcome == "held":
             return state, t["cid"]
-        if outcome == "settle" and not measured(x, strict(t["payload"])):
-            reason = "invalid_measurement"
         now = self.clock()
         d: Obj = dict(
             v=1, iss=ISS, kid=self.ack.kid, nonce=t["nonce"], ticket=tid, evidence=oid, ts=now

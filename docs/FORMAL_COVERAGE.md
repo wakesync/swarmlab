@@ -19,6 +19,22 @@ These are sampled safety checks, not proofs of liveness or of the deployed Pytho
 | `jobticket_lifecycle` / `core/jobticket` | Quint + Core + ITF | Two ticket keys, one writer and execution slot. Check commit before launch, capacity, restart fencing, receipt identity, settlement and deadlines. Durable storage and witness continuity are assumptions. Bidirectional concrete successor comparison against an independent relation exhausts the finite control quotient (not unbounded delivery counts or output history). Replay checks 100 seeded 41-state traces and rejects four guarded Quint counterexamples at their first bad edge. No runtime journal delegation. |
 | `adapter_subreaper_lifecycle` / `core/adapter_subreaper` | Quint + Core + ITF | One POSIX command, three status-pipe handles and two descendants. Parent timeout or cancellation can stop bootstrap or race an ongoing drain without rewriting the supervisor's observed exit. Exhaustive bidirectional comparison of 1,139 reachable states and enabled edges with Quint, 500 seeded traces and ten Quint faults. Production calls `should_signal_group` and `report_record` in the supervisor and `resolve_supervisor_status` in the adapter. The joint `transition` and `check_invariants` run only in tests. Actual descriptor operations, cancellation pipe lifetime, stream draining and parent exception handling are imperative and tested separately. Status classes abstract exact child codes. Only settlement after an empty tree and closed handles counts as drained. Python tests cover real pipes, signals and Linux adoption. Assumes reliable close and wait evidence; no proof of kernel behavior, eventual teardown, crash recovery or non-Linux adoption. |
 
+## Ticket issuer and outbox runtime boundary
+
+Production Python calls `exclusive_identity`, `grant_step`, `continuity`, `judge`,
+`quarantines`, `moves_to_conflict`, `in_window`, `key_accepts`, `writable`,
+`may_append`, `adoptable`, `resume`, `may_dispatch`, `missing_child_fate`,
+`anchor_step`, `reply_step`, `decision_step`, `supervise`, `may_create`,
+`may_spawn`, `needs_teardown` and `child_fate` directly.
+
+SQLite predicates, constraints and transactional updates mirror `publishable`,
+`reclaimable`, `query_due`, `may_hold`, `advance`, `decision_fits` and `restart_fate`.
+Ordered queue selection and rotation mirror `plan_batch` and `requeue`. These are
+model counterparts, not calls from production. The reference `Store.takeover`
+fences and checks continuity but has no supervisor inventory. It refuses committed,
+running or closing admissions and leaves admission closed. The protected worker
+reconciles those executions separately against supervisor inventory and dispatch markers.
+
 ## Next models in priority order
 
 Every row below is **Imperative / Unmodeled**. These are obligations to test, not guarantees. Paths are relative to `src/swarmlab`; adjacent modules share a row where they participate in one protocol.

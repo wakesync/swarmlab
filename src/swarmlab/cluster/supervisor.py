@@ -192,7 +192,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
             if op == "STATUS":
                 return dict(m, cp=cp)
             epoch = q["epoch"]
-            head = q["head"]
+            head: list[Any] = q["head"]
             require(type(q["anchor"]) is list and type(head) is list)
             verdict = protocol.supervise(
                 op,
@@ -221,7 +221,14 @@ class SupervisorServer(socketserver.UnixStreamServer):
                         request=request_digest(r),
                     )
                     require(digest("launch", launch) == q["launch_digest"])
-                    require(0 < q["commit_pos"][0] <= head[0] and not self.active)
+                    recorded = self.sql(
+                        "SELECT 1 FROM creates WHERE exec=? OR ticket_id=?", (x, r["ticket"])
+                    ).fetchone()
+                    require(
+                        protocol.may_create(
+                            bool(recorded), bool(self.active), q["commit_pos"][0], head[0]
+                        )
+                    )
                     deadline = q["deadline"]
                     self.sql(
                         "INSERT INTO creates VALUES(?,?,?,?,'intent_recorded',NULL,?,?,NULL,NULL,0,NULL)",

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/ticket_issuer_outbox.py, src/swarmlab/cluster/ticket_issuer.py, src/swarmlab/cluster/ticket_issuer_http.py, src/swarmlab/cluster/ticket_verify.py, src/swarmlab/cluster/redemption.py, src/swarmlab/cluster/evidence_outbox.py, src/swarmlab/cluster/worker_ticket.py, src/swarmlab/cluster/supervisor.py, tests/test_itf_ticket_issuer_outbox.py, tests/test_ticket_recovery_regressions.py
-// last_checked_digest: e8eb68b3bbc3909089de1fff2f6650a00241a4c6c23926a220e184fe53b2e361
+// last_checked_digest: 29eb5d8db205670cb394251251f08cf7cf07285d5a3812f1d3b66c46482a1935
 // Two lanes that share no state. Job: one nonce, two concurrent requests, one worker with
 // three epochs and one supervised child. Link: one worker journal of up to three rows, its
 // supervisor checkpoint, the issuer's history of it, one-row batches and one restore.

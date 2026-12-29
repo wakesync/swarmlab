@@ -1,7 +1,7 @@
 """Ticket issue, redemption, evidence delivery and supervised launch as pure decisions.
 
-The issuer ledger, worker journal, outbox, ticket worker and supervisor load rows, call
-one of these functions inside their own transaction or lock, then write what it returned.
+Production calls the Python guards directly, but SQLite predicates, constraints and
+ordered updates mirror other decisions (see docs/FORMAL_COVERAGE.md).
 ``Lifecycle`` composes the same functions into a finite protocol for comparison with
 ``specs/quint/ticket_issuer_outbox_lifecycle.qnt``. No I/O, clock or signature here.
 """

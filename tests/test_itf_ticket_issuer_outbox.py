@@ -345,7 +345,7 @@ def test_reachable_relation() -> None:
             link_posts,
             lambda x: core.Protocol(link=x),
         )
-        >= 7704
+        == 7704
     )
 
 
