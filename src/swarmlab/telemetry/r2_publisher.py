@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from swarmlab.telemetry._support_bounded import is_finite, is_utf8
 from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
@@ -44,6 +44,7 @@ __all__ = [
     "PublishResult",
     "R2Publisher",
     "S3Config",
+    "TimedTransport",
     "Transport",
     "UrllibTransport",
     "sign_v4",
@@ -55,7 +56,7 @@ _ALGORITHM = "AWS4-HMAC-SHA256"
 _UNRESERVED = "-_.~"
 
 MAX_TIMEOUT_SECONDS = 300
-MAX_PUBLISH_SECONDS = 6 * 3600  # Checked before each object. No manifest follows a miss.
+MAX_PUBLISH_SECONDS = 6 * 3600  # Also caps each request. No manifest follows a miss.
 MAX_OBJECTS = 100_000
 MAX_OBJECT_BYTES = 64 << 20
 MAX_PUBLISH_BYTES = 128 << 20
@@ -155,6 +156,25 @@ class Transport(Protocol):
     ) -> tuple[int, bytes]: ...
 
 
+@runtime_checkable
+class TimedTransport(Protocol):
+    """A transport that accepts a time budget for one request.
+
+    The publisher prefers ``send`` where it exists. A plain :class:`Transport` cannot be
+    interrupted, so for it the publish deadline is only checked before each request.
+    """
+
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        *,
+        timeout_seconds: float,
+    ) -> tuple[int, bytes]: ...
+
+
 class UrllibTransport:
     """Direct HTTPS PUT. No proxy discovery, redirects, retries or response bodies."""
 
@@ -166,9 +186,24 @@ class UrllibTransport:
     def __call__(
         self, method: str, url: str, headers: Mapping[str, str], body: bytes
     ) -> tuple[int, bytes]:
+        return self.send(method, url, headers, body, timeout_seconds=self._timeout)
+
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        *,
+        timeout_seconds: float,
+    ) -> tuple[int, bytes]:
+        """Send within ``timeout_seconds`` or the configured timeout, whichever is shorter."""
+        if not is_finite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("invalid request timeout")
+        timeout = min(self._timeout, timeout_seconds)
         loop = asyncio.new_event_loop()
         try:
-            return loop.run_until_complete(self._send(method, url, headers, body)), b""
+            return loop.run_until_complete(self._send(method, url, headers, body, timeout)), b""
         except Exception:
             raise PublishError("upload failed") from None
         finally:
@@ -176,18 +211,21 @@ class UrllibTransport:
             # this loop does not wait for DNS, and it cannot resume the upload.
             loop.close()
 
-    async def _send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
-        async with asyncio.timeout(self._timeout):
+    async def _send(
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout: float
+    ) -> int:
+        async with asyncio.timeout(timeout):
             _check_request(url, headers)
             if len(body) > MAX_OBJECT_BYTES:
                 raise ValueError("upload byte limit exceeded")
             parsed = urllib.parse.urlsplit(url)
             host = parsed.hostname
+            path = parsed.path or "/"  # As signed. An empty target is not valid HTTP.
             if (
                 parsed.scheme != "https"
                 or not host
                 or method != "PUT"
-                or not re.fullmatch(r"[!-~]*", parsed.path)
+                or not re.fullmatch(r"/[!-~]*", path)
             ):
                 raise ValueError("invalid upload request")
             records = await asyncio.get_running_loop().getaddrinfo(
@@ -209,12 +247,12 @@ class UrllibTransport:
                 443,
                 ssl=context,
                 server_hostname=host,
-                ssl_handshake_timeout=self._timeout,
+                ssl_handshake_timeout=timeout,
                 limit=MAX_RESPONSE_LINE_BYTES,
             )
             try:
                 lines = [
-                    f"PUT {parsed.path} HTTP/1.1",
+                    f"PUT {path} HTTP/1.1",
                     f"Content-Length: {len(body)}",
                     "Connection: close",
                 ]
@@ -349,7 +387,9 @@ class R2Publisher:
         self._transport: Transport = transport if transport is not None else UrllibTransport()
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
 
-    def _put(self, relative: str, body: bytes, extra_headers: Mapping[str, str]) -> str:
+    def _put(
+        self, relative: str, body: bytes, extra_headers: Mapping[str, str], deadline: float
+    ) -> str:
         config = self._config
         key = config.object_key(relative)
         path = "/" + _uri_encode(config.bucket, keep_slash=False) + "/"
@@ -375,7 +415,18 @@ class R2Publisher:
                 region=config.region,
                 amz_date=amz_date,
             )
-            status, _ = self._transport("PUT", url, headers, body)
+        except Exception:
+            raise PublishError("upload failed") from None
+        # Measured after hashing and signing, so the request gets only what is left.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PublishError("publish deadline exceeded")
+        transport = self._transport
+        try:
+            if isinstance(transport, TimedTransport):
+                status, _ = transport.send("PUT", url, headers, body, timeout_seconds=remaining)
+            else:
+                status, _ = transport("PUT", url, headers, body)
             if type(status) is not int or not 200 <= status < 300:
                 raise PublishError("upload rejected")
         except Exception:
@@ -446,8 +497,6 @@ class R2Publisher:
                 raise PublishError("invalid object key")
         deadline = time.monotonic() + MAX_PUBLISH_SECONDS
         for name in sorted(data, key=priority):
-            if time.monotonic() >= deadline:
-                raise PublishError("publish deadline exceeded")
             relative = f"{prefix}/{name}"
             if dry_run:
                 keys.append(self._config.object_key(relative))
@@ -458,6 +507,7 @@ class R2Publisher:
                     relative,
                     data[name],
                     {"cache-control": cache, "content-type": _content_type(name)},
+                    deadline,
                 )
             )
         return PublishResult(run_id, tuple(keys), digest, hashlib.sha256(data[index]).hexdigest())

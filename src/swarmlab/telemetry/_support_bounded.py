@@ -24,7 +24,7 @@ MAX_FILE_BYTES = 256 << 20
 MAX_INT64 = 2**63 - 1
 _READ_CHUNK_BYTES = 1 << 16
 
-_COMMON = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_COMMON = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
 WALK_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _COMMON
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK | _COMMON
 READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | _COMMON
@@ -121,13 +121,21 @@ def check_tree(value: object, *, depth: int, nodes: int, chars: int) -> None:
 # Paths
 
 
+def _temporary_roots() -> list[Path]:
+    """Configured temporary directories. ``gettempdir`` would write probe files to find one."""
+    if tempfile.tempdir is not None:
+        return [Path(os.fsdecode(tempfile.tempdir))]
+    configured = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    return [Path(name) for name in (*configured, "/tmp") if name]
+
+
 def split_trusted(path: Path) -> tuple[Path, Path]:
     """Return the trusted root and the remainder, which must be walked without symlinks."""
     absolute = path.absolute()
-    with suppress(OSError, RuntimeError):
-        lexical = Path(tempfile.gettempdir())
-        if absolute.is_relative_to(lexical):
-            return lexical.resolve(strict=True), absolute.relative_to(lexical)
+    for lexical in _temporary_roots():
+        if lexical.is_absolute() and absolute.is_relative_to(lexical):
+            with suppress(OSError, RuntimeError):
+                return lexical.resolve(strict=True), absolute.relative_to(lexical)
     root = Path(absolute.anchor)
     return root, absolute.relative_to(root)
 
@@ -145,29 +153,43 @@ def check_relative(relative: Path, *, leaf: bool = True) -> None:
 def open_directory(root: Path, relative: Path, *, create: bool = False) -> Generator[int]:
     """Yield a directory handle for ``dir_fd`` use. It may not be readable itself."""
     check_relative(relative, leaf=False)
-    if create:
+    # Open first: mkdir on an existing directory can fail on a read-only filesystem.
+    try:
+        fd = os.open(root, WALK_FLAGS)
+    except FileNotFoundError:
+        if not create:
+            raise
         root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(root, WALK_FLAGS)
+        fd = os.open(root, WALK_FLAGS)
     try:
         for part in relative.parts:
-            if create:
+            try:
+                child = os.open(part, WALK_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_fd=fd)
-            child = os.open(part, WALK_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
+                child = os.open(part, WALK_FLAGS, dir_fd=fd)
+            # Swap before closing, so a failed close cannot close one number twice.
+            previous, fd = fd, child
+            os.close(previous)
         yield fd
     finally:
         os.close(fd)
 
 
+def check_syncable(fd: int) -> None:
+    """Refuse a directory that cannot be synced before anything is written to it."""
+    os.close(os.open(".", _DIR_FLAGS, dir_fd=fd))
+
+
 def sync_directory(fd: int) -> None:
-    """Persist directory entries. An ``O_PATH`` handle cannot be synced, so reopen it."""
-    try:
-        readable = os.open(".", _DIR_FLAGS, dir_fd=fd)
-    except PermissionError:
-        os.sync()  # A search-only directory cannot be opened for fsync.
-        return
+    """Persist directory entries. An ``O_PATH`` handle cannot be synced, so reopen it.
+
+    An unreadable directory raises ``PermissionError``.
+    """
+    readable = os.open(".", _DIR_FLAGS, dir_fd=fd)
     try:
         os.fsync(readable)
     finally:
@@ -221,7 +243,10 @@ def write_new_at(parent: int, name: str, data: bytes, mode: int) -> None:
         try:
             view = memoryview(data)
             while view:
-                view = view[os.write(fd, view) :]
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("write made no progress")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -252,9 +277,15 @@ def publish_directory(
     place: Callable[[Path, Path], None],
 ) -> None:
     """Publish a new directory in one rename. ``place`` must refuse an existing target."""
+    # Before the path is made absolute, which would give "." a name.
+    if output.name in ("", ".", ".."):
+        raise ValueError("invalid output path")
+    if any(name in ("", ".", "..") or "/" in name or "\0" in name for name in files):
+        raise ValueError("invalid output file name")
     root, relative = split_trusted(output)
     check_relative(relative)
     with open_directory(root, relative.parent) as parent:
+        check_syncable(parent)
         # Only avoids needless staging. The exclusive rename is what prevents replacement.
         try:
             os.stat(relative.name, dir_fd=parent, follow_symlinks=False)

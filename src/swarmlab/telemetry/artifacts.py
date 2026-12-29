@@ -9,9 +9,11 @@ from pathlib import Path
 
 from ._support_bounded import (
     MAX_FILE_BYTES,
+    UnsafeFileError,
+    check_syncable,
     is_int,
     open_directory,
-    read_file,
+    read_at,
     sync_directory,
     write_new_at,
 )
@@ -33,11 +35,25 @@ def _check_size(data: bytes) -> None:
 
 
 def canonical_gzip(data: bytes) -> bytes:
+    """Compress within the limit that ``write_atomic`` and ``decode_gzip`` accept."""
     _check_size(data)
     compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
     payload = compressor.compress(data) + compressor.flush()
     trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
-    return _CANONICAL_GZIP_HEADER + payload + trailer
+    packed = _CANONICAL_GZIP_HEADER + payload + trailer
+    _check_size(packed)  # Incompressible input grows.
+    return packed
+
+
+def _check_same(parent: int, name: str, data: bytes) -> None:
+    try:
+        same = read_at(parent, name, len(data)) == data
+    except UnsafeFileError:  # Larger than ``data``, or not a regular file.
+        same = False
+    except OSError:
+        raise BundleVerificationError("missing or inaccessible artifact") from None
+    if not same:
+        raise BundleVerificationError("immutable artifact collision")
 
 
 def write_atomic(root: Path, relative: Path, data: bytes, *, immutable: bool = False) -> None:
@@ -46,6 +62,7 @@ def write_atomic(root: Path, relative: Path, data: bytes, *, immutable: bool = F
     _check_size(data)
     confined(root, relative)
     with open_directory(root, relative.parent, create=True) as parent:
+        check_syncable(parent)
         tmp = ".bundle-" + random_secrets.token_hex(16)
         write_new_at(parent, tmp, data, 0o600)
         try:
@@ -59,8 +76,7 @@ def write_atomic(root: Path, relative: Path, data: bytes, *, immutable: bool = F
                         follow_symlinks=False,
                     )
                 except FileExistsError:
-                    if read_file(root, relative, len(data)) != data:
-                        raise BundleVerificationError("immutable artifact collision") from None
+                    _check_same(parent, relative.name, data)
             else:
                 os.replace(tmp, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
             sync_directory(parent)

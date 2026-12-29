@@ -213,11 +213,16 @@ def _bounded_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
     return _normalize_extra_secrets(secrets)
 
 
-def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:
-    """Bounded form of the shared scrubber. Oversized text is refused, never passed through."""
+def _scrub_leaf(text: str, secrets: Sequence[str]) -> tuple[str, int]:
+    """Scrub one string with secrets that ``_bounded_secrets`` already checked."""
     if len(text) > MAX_SCRUB_CHARS:
         raise TelemetryScrubError("text exceeds the scrub limit")
-    return _scrub_text(text, _bounded_secrets(extra_secrets))
+    return _scrub_text(text, secrets)
+
+
+def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:
+    """Bounded form of the shared scrubber. Oversized text is refused, never passed through."""
+    return _scrub_leaf(text, _bounded_secrets(extra_secrets))
 
 
 def _check_value(value: object) -> None:
@@ -254,12 +259,14 @@ def event_leak_count(event: SwarmEvent, extra_secrets: Iterable[str] = ()) -> in
         *(value for name in _IDENTITY_FIELDS if (value := getattr(event, name)) is not None),
         *_iter_strings(event.payload),
     ]
-    return sum(find_leaks(text, secrets) for text in strings)
+    return sum(_scrub_leaf(text, secrets)[1] for text in strings)
 
 
 def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 0) -> Any:
     """Recursively scrub every string (including mapping keys) inside ``value``."""
     if _depth == 0:
+        # Once for the whole value, and also when it holds no string at all.
+        extra_secrets = _bounded_secrets(extra_secrets)
         _check_value(value)
     if _depth > _MAX_DEPTH:
         raise TelemetryScrubError("payload nesting exceeds the export depth limit")
@@ -270,7 +277,7 @@ def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 
     if isinstance(value, str):
         if not is_utf8(value):
             raise TelemetryScrubError("payload text is not valid Unicode")
-        return scrub_telemetry_text(value, extra_secrets)[0]
+        return _scrub_leaf(value, extra_secrets)[0]
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in cast("Mapping[object, object]", value).items():
@@ -278,7 +285,7 @@ def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 
                 raise TelemetryScrubError("payload mapping keys must be strings")
             if not is_utf8(key):
                 raise TelemetryScrubError("payload text is not valid Unicode")
-            scrubbed_key = scrub_telemetry_text(key, extra_secrets)[0]
+            scrubbed_key = _scrub_leaf(key, extra_secrets)[0]
             if scrubbed_key in out:
                 raise TelemetryScrubError("scrubbing collapsed two payload keys into one")
             if _CREDENTIAL_KEY.match(key) and item is not None and not isinstance(item, bool):

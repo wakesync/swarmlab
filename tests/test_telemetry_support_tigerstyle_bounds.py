@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import math
 import os
@@ -62,6 +64,21 @@ def search_only(tmp_path: Path) -> Iterator[Path]:
     outer.chmod(0o311)
     yield inner
     outer.chmod(0o755)
+
+
+@pytest.fixture
+def unreadable_leaf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A destination directory that can be written and searched, but not opened for fsync."""
+
+    def refuse() -> None:
+        raise AssertionError("host-wide sync")
+
+    monkeypatch.setattr(os, "sync", refuse)
+    leaf = tmp_path / "leaf"
+    leaf.mkdir()
+    leaf.chmod(0o311)
+    yield leaf
+    leaf.chmod(0o755)
 
 
 def nested(depth: int) -> Any:
@@ -212,6 +229,140 @@ def test_no_descriptor_leaks(tmp_path: Path) -> None:
     assert len(os.listdir("/proc/self/fd")) == before
 
 
+def test_trusted_root_never_probes_the_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("temporary directory probe")
+
+    (tmp_path / "file").write_bytes(b"data")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(locked))
+    for name in ("gettempdir", "_get_default_tempdir"):
+        monkeypatch.setattr(tempfile, name, refuse)
+    before = sorted(tmp_path.rglob("*"))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getcwd", refuse)
+        # An unwritable directory is still the configured root.
+        assert support.split_trusted(locked / "x") == (locked.resolve(), Path("x"))
+        outside = Path("/nonexistent/x")
+        assert support.split_trusted(outside) == (Path("/"), Path("nonexistent/x"))
+        root, relative = support.split_trusted(tmp_path / "file")
+        assert root != tmp_path
+        assert support.read_file(root, relative, 4) == b"data"
+    assert tempfile.tempdir is None
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_trusted_root_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    for chosen in ("TMPDIR", "TEMP", "TMP"):
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(chosen, str(link))
+        assert support.split_trusted(link / "x") == (real.resolve(), Path("x"))
+    # An explicit setting wins over the environment. A relative one is never trusted.
+    for explicit in (str(tmp_path / "other"), "link", "."):
+        monkeypatch.setattr(tempfile, "tempdir", explicit)
+        assert support.split_trusted(link / "x")[0] == Path("/")
+
+
+def test_existing_directories_are_not_created_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made: list[str] = []
+    mkdir = os.mkdir
+
+    def record(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name != "new":
+            raise PermissionError("read-only ancestor")
+        made.append(Path(path).name)
+        mkdir(path, *args, **kwargs)
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    monkeypatch.setattr(os, "mkdir", record)
+    with support.open_directory(tmp_path, Path("a/b"), create=True):
+        assert not made
+    with support.open_directory(tmp_path, Path("a/b/new"), create=True):
+        assert made == ["new"]
+    with support.open_directory(tmp_path / "new", Path(), create=True):
+        assert made == ["new", "new"]
+    for root, relative in ((tmp_path, Path("absent")), (tmp_path / "absent", Path())):
+        with pytest.raises(FileNotFoundError), support.open_directory(root, relative):
+            pass
+    assert made == ["new", "new"]
+
+
+def test_directory_creation_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mkdir = os.mkdir
+
+    def lose(path: Any, *args: Any, **kwargs: Any) -> None:
+        mkdir(path, *args, **kwargs)
+        raise FileExistsError("created by another process")
+
+    monkeypatch.setattr(os, "mkdir", lose)
+    with support.open_directory(tmp_path, Path("a/b"), create=True):
+        assert (tmp_path / "a" / "b").is_dir()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unreadable_destination_fails_closed(unreadable_leaf: Path) -> None:
+    def place(stage: Path, dest: Path) -> None:
+        raise AssertionError("published before the sync check")
+
+    with support.open_directory(unreadable_leaf, Path()) as fd, pytest.raises(PermissionError):
+        support.sync_directory(fd)
+    for immutable in (False, True):
+        with pytest.raises(PermissionError):
+            artifacts.write_atomic(unreadable_leaf, Path("a"), b"x", immutable=immutable)
+    with pytest.raises(PermissionError):
+        support.publish_directory(
+            unreadable_leaf / "out", {"a": b"x"}, prefix=".s-", mode=0o600, place=place
+        )
+    unreadable_leaf.chmod(0o755)
+    assert not list(unreadable_leaf.iterdir())
+
+
+def test_write_without_progress_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def stall(fd: int, data: Any) -> int:
+        return 0
+
+    with support.open_directory(tmp_path, Path()) as parent:
+        monkeypatch.setattr(os, "write", stall)
+        with pytest.raises(OSError, match="progress"):
+            support.write_new_at(parent, "new", b"x", 0o600)
+    assert not list(tmp_path.iterdir())
+
+
+def test_publish_directory_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def place(stage: Path, dest: Path) -> None:
+        raise AssertionError("published")
+
+    monkeypatch.chdir(tmp_path)
+    good = {"a": b""}
+    bad_outputs = [(Path(name), good) for name in ("", ".", "..", "a/..")]
+    bad_files = [(tmp_path / "out", {name: b""}) for name in ("", ".", "..", "a/b", "a\0b")]
+    for output, files in [*bad_outputs, *bad_files]:
+        with pytest.raises(ValueError, match="invalid output"):
+            support.publish_directory(output, files, prefix=".s-", mode=0o600, place=place)
+    assert not list(tmp_path.iterdir())
+
+
+def test_opens_never_acquire_a_terminal() -> None:
+    for flags in (support.WALK_FLAGS, support.READ_FLAGS, support.CREATE_FLAGS):
+        assert flags & os.O_NOCTTY and flags & os.O_NOFOLLOW
+
+
 # Every file-handling module, in the two awkward environments
 
 
@@ -294,10 +445,32 @@ def test_gzip_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     for limit in (4, -1, True, artifacts.MAX_ARTIFACT_BYTES + 1):
         with pytest.raises(BundleVerificationError):
             decode_gzip(packed, limit)
-    monkeypatch.setattr(artifacts, "MAX_ARTIFACT_BYTES", 5)
-    canonical_gzip(b"12345")
+    monkeypatch.setattr(artifacts, "MAX_ARTIFACT_BYTES", 100)
+    assert decode_gzip(canonical_gzip(b"a" * 100), 100) == b"a" * 100
     with pytest.raises(BundleVerificationError):
-        canonical_gzip(b"123456")
+        canonical_gzip(b"a" * 101)
+
+
+def test_gzip_output_is_always_accepted_downstream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = hashlib.shake_256(b"incompressible").digest(4096)
+    packed = canonical_gzip(raw)
+    assert len(packed) > len(raw)
+    # The exact encoded size passes every step.
+    monkeypatch.setattr(artifacts, "MAX_ARTIFACT_BYTES", len(packed))
+    assert canonical_gzip(raw) == packed
+    artifacts.write_atomic(tmp_path, Path("a"), packed)
+    assert decode_gzip((tmp_path / "a").read_bytes(), len(raw)) == raw
+    # One byte less fails in the producer, although the raw input still fits.
+    monkeypatch.setattr(artifacts, "MAX_ARTIFACT_BYTES", len(packed) - 1)
+    for call in (
+        lambda: canonical_gzip(raw),
+        lambda: artifacts.write_atomic(tmp_path, Path("b"), packed),
+        lambda: decode_gzip(packed, len(raw)),
+    ):
+        with pytest.raises(BundleVerificationError):
+            call()
 
 
 def test_write_atomic_boundary_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,7 +494,13 @@ def test_immutable_collision(tmp_path: Path) -> None:
         artifacts.write_atomic(tmp_path, Path("a"), b"one", immutable=True)
     with pytest.raises(BundleVerificationError, match="collision"):
         artifacts.write_atomic(tmp_path, Path("a"), b"two", immutable=True)
-    assert [p.name for p in tmp_path.iterdir()] == ["a"]
+    # An existing file that is larger, smaller or not regular is a collision as well.
+    (tmp_path / "dir").mkdir()
+    for name, data in (("a", b"on"), ("a", b""), ("a", b"one+"), ("dir", b"one")):
+        with pytest.raises(BundleVerificationError, match="immutable artifact collision"):
+            artifacts.write_atomic(tmp_path, Path(name), data, immutable=True)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a", "dir"]
+    assert (tmp_path / "a").read_bytes() == b"one"
 
 
 def test_patch_boundary(tmp_path: Path) -> None:
@@ -456,6 +635,25 @@ def test_extra_secret_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(TelemetryScrubError):
         scrub_telemetry_text("x", endless())
+
+
+def test_scrub_value_checks_secrets_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    stringless: list[Any] = [None, 1, [], {}, [1, {}]]
+    for value in stringless:
+        with pytest.raises(TelemetryScrubError):
+            scrub_value(value, ["short"])
+    calls: list[int] = []
+    bound = scrubber._bounded_secrets
+
+    def count(secrets: Any) -> tuple[str, ...]:
+        calls.append(1)
+        return bound(secrets)
+
+    monkeypatch.setattr(scrubber, "_bounded_secrets", count)
+    cleaned = scrub_value({"k": ["x donor-aa", {"j": "donor-aa"}]}, ["donor-aa"])
+    assert "donor-aa" not in json.dumps(cleaned) and len(calls) == 1
+    assert scrubber.event_leak_count(event(payload={"k": ["donor-aa"] * 3}), ["donor-aa"]) == 3
+    assert len(calls) == 2
 
 
 def test_scrub_value_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -708,6 +906,42 @@ def test_transport_refuses_before_connecting(monkeypatch: pytest.MonkeyPatch) ->
     assert len(seen) == len(cases)
 
 
+@pytest.mark.parametrize(("suffix", "target"), [("", "/"), ("/", "/"), ("/a%20b", "/a%20b")])
+def test_request_target_is_never_empty(
+    suffix: str, target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written: list[bytes] = []
+
+    class Stream:
+        def __init__(self) -> None:
+            self.transport = self
+            self.lines = iter([b"HTTP/1.1 200 OK\r\n", b"\r\n"])
+
+        def write(self, data: bytes) -> None:
+            written.append(data)
+
+        async def drain(self) -> None:
+            pass
+
+        async def readline(self) -> bytes:
+            return next(self.lines)
+
+        def abort(self) -> None:
+            pass
+
+    async def resolve(*args: Any, **kwargs: Any) -> Any:
+        return [(2, 1, 6, "", ("1.1.1.1", 443))]
+
+    async def connect(*args: Any, **kwargs: Any) -> Any:
+        stream = Stream()
+        return stream, stream
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    assert UrllibTransport(5)("PUT", config().endpoint + suffix, {}, b"") == (200, b"")
+    assert written[0].startswith(f"PUT {target} HTTP/1.1\r\n".encode())
+
+
 @pytest.mark.parametrize("name", ["MAX_OBJECTS", "MAX_OBJECT_BYTES", "MAX_PUBLISH_BYTES"])
 def test_oversized_bundle_uploads_nothing(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -740,3 +974,65 @@ def test_long_keys_and_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(PublishError, match="deadline"):
         R2Publisher(config(), transport=sent).publish_bundle(tmp_path, "run-1")
     assert len(sent.urls) == 1 and not sent.urls[0].endswith("manifest.json")
+
+
+def test_requests_get_the_remaining_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Timed(Recorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.budgets: list[float] = []
+
+        def send(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes,
+            *,
+            timeout_seconds: float,
+        ) -> tuple[int, bytes]:
+            self.budgets.append(timeout_seconds)
+            return self(method, url, headers, body)
+
+    flush_bundle([event()], tmp_path, "run-1")
+    count = sum(p.is_file() for p in tmp_path.rglob("*"))
+    limit = float(r2_publisher.MAX_PUBLISH_SECONDS)
+    # Every object starts a second after the last one, and the manifest just in time.
+    starts = [*(float(n) for n in range(1, count)), limit - 0.5]
+    now = iter([0.0, *starts])
+    sent = Timed()
+    with monkeypatch.context() as patch:
+        patch.setattr(r2_publisher.time, "monotonic", lambda: next(now))
+        R2Publisher(config(), transport=sent).publish_bundle(tmp_path, "run-1")
+    assert sent.budgets == [limit - start for start in starts]
+    assert sent.urls[-1].endswith("manifest.json")
+
+
+def test_transport_uses_the_shorter_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[float] = []
+
+    async def record(self: Any, *args: Any) -> int:
+        seen.append(args[-1])
+        return 200
+
+    monkeypatch.setattr(UrllibTransport, "_send", record)
+    send = UrllibTransport(60)
+    assert isinstance(send, r2_publisher.TimedTransport)
+    for budget in (0.5, 60.0, 61.0):
+        send.send("PUT", config().endpoint, {}, b"", timeout_seconds=budget)
+    send("PUT", config().endpoint, {}, b"")
+    assert seen == [0.5, 60, 60, 60]
+    for bad in (0, -1, math.nan, True):
+        with pytest.raises(ValueError, match="timeout"):
+            send.send("PUT", config().endpoint, {}, b"", timeout_seconds=bad)
+
+
+def test_short_budget_interrupts_a_stalled_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def stall(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", stall)
+    start = r2_publisher.time.monotonic()
+    with pytest.raises(PublishError, match=r"^upload failed$"):
+        UrllibTransport(60).send("PUT", config().endpoint, {}, b"", timeout_seconds=0.05)
+    assert r2_publisher.time.monotonic() - start < 10
