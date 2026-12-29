@@ -25,7 +25,47 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
+OUTBOX = "ticket_issuer_outbox_lifecycle"
 FIXED = {
+    OUTBOX: (
+        (
+            "inv_one_ticket_per_nonce",
+            "inv_published_never_reclaimed",
+            "inv_nonce_redeemed_or_refused",
+            "inv_launch_after_stored_commit",
+            "inv_at_most_one_launch",
+            "inv_no_child_after_finalize",
+            "inv_zero_report_is_true",
+            "inv_undispatched_not_ambiguous",
+            "inv_open_after_reconcile",
+            "inv_settled_by_own_receipt",
+            "inv_single_settlement",
+            "inv_ack_has_issuer_record",
+            "inv_no_orphan_child",
+            "inv_one_unacknowledged_write",
+            "inv_issuer_history_linear",
+            "inv_anchor_in_journal",
+            "inv_acked_rows_stored",
+            "inv_retry_same_batch",
+        ),
+        (
+            "racedSigners",
+            "lateSignerDiscarded",
+            "holdCancelled",
+            "unusedReleased",
+            "settled",
+            "crashedBeforeDispatch",
+            "staleCreatePending",
+            "foreignQuarantined",
+            "settledReplyLost",
+            "childLost",
+            "deadlineMissed",
+            "prefixAcked",
+            "replyLost",
+            "forkCaught",
+            "rollbackRetired",
+        ),
+    ),
     "relay_lineage": (
         (
             "inv_seed_trusted_promoted",
@@ -225,6 +265,24 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    (OUTBOX, "buggyPublishStep", 35, "inv_one_ticket_per_nonce"),
+    (OUTBOX, "buggyReclaimStep", 35, "inv_published_never_reclaimed"),
+    (OUTBOX, "buggyHoldStep", 35, "inv_nonce_redeemed_or_refused"),
+    (OUTBOX, "buggyDispatchStep", 35, "inv_launch_after_stored_commit"),
+    (OUTBOX, "buggyLaunchStep", 35, "inv_at_most_one_launch"),
+    (OUTBOX, "buggyFenceStep", 35, "inv_no_child_after_finalize"),
+    (OUTBOX, "buggyFateStep", 35, "inv_zero_report_is_true"),
+    (OUTBOX, "buggyClosingStep", 35, "inv_undispatched_not_ambiguous"),
+    (OUTBOX, "buggyAdoptStep", 35, "inv_open_after_reconcile"),
+    (OUTBOX, "buggyForeignStep", 35, "inv_settled_by_own_receipt"),
+    (OUTBOX, "buggySettleStep", 35, "inv_single_settlement"),
+    (OUTBOX, "buggyAckStep", 35, "inv_ack_has_issuer_record"),
+    (OUTBOX, "buggyOrphanStep", 35, "inv_no_orphan_child"),
+    (OUTBOX, "buggyAppendStep", 35, "inv_one_unacknowledged_write"),
+    (OUTBOX, "buggyForkStep", 35, "inv_issuer_history_linear"),
+    (OUTBOX, "buggyAnchorStep", 35, "inv_anchor_in_journal"),
+    (OUTBOX, "buggyHeldStep", 35, "inv_acked_rows_stored"),
+    (OUTBOX, "buggyRotateStep", 35, "inv_retry_same_batch"),
     ("relay_lineage", "buggySeedStep", 35, "inv_seed_trusted_promoted"),
     ("relay_lineage", "buggyDigestStep", 35, "inv_seed_digest_matches"),
     ("relay_lineage", "buggyProseStep", 35, "inv_handoff_no_prose"),

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/cluster/redemption.py, src/swarmlab/cluster/worker_ticket.py, src/swarmlab/cluster/ticket_issuer.py, src/swarmlab/core/jobticket.py, tests/test_itf_jobticket.py
-// last_checked_digest: 9dc4e1448aaa91b53e7be7079477d7b2ec3e80efe73f7cb20293983d6704bd65
+// last_checked_digest: 805bd72c7c33f1efaaa172df0e358db276350340f01c4150ff150b1e96f63830
 // JobTicket v2: one durable writer, two different nonces, one execution slot.
 // Sampled safety only. Trust durable storage and witness continuity (no rollback).
 // Defer multi-party issuer accounting, unused-grant expiry reconciliation and

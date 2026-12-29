@@ -13,6 +13,7 @@ from swarmlab.contracts.ticket import (
     ticket_id,
     ticket_signed_bytes,
 )
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .ed25519 import verify
 
@@ -52,7 +53,7 @@ PROFILES = {
 def window(p: dict[str, Any], now: int, early: int = 0):
     require(type(now) is int and type(early) is int and 0 <= early <= 30)
     require(p["iat"] <= p["nbf"] < p["exp"] <= p["iat"] + 900)
-    require(p["nbf"] - early <= now < p["exp"])
+    require(protocol.in_window(p["nbf"], p["exp"], now, early))
 
 
 def admit(
@@ -69,10 +70,13 @@ def admit(
     pin = registry.get((p["iss"], p["kid"]))
     if pin is None:
         raise ValueError("unknown issuer")
-    require(pin and pin.purpose == "ticket" and pin.status in ("active", "verify-only"))
+    require(
+        protocol.key_accepts(
+            pin.status, pin.purpose, pin.start, pin.cutoff, pin.verify_until, p["iat"], now
+        )
+    )
     require(len(pin.key) == 32 and verify(pin.key, ticket_signed_bytes(p), sig))
     window(p, now, early)
-    require(pin.start <= p["iat"] < pin.cutoff and now < pin.verify_until)
     require(p["iss"] == "steward-grants" and ticket_id(p) not in revoked)
     request_digest(request)
     require(p.get("sub") == owner == request["owner"] and request["ticket"] == ticket_id(p))

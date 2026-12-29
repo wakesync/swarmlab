@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from swarmlab.contracts.ticket import digest, request_digest, require
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .redemption import DOMAIN, packed, sha
 
@@ -164,7 +165,9 @@ class SupervisorServer(socketserver.UnixStreamServer):
             for row in self.sql("SELECT * FROM creates WHERE state='running'").fetchall():
                 child = self.sql("SELECT * FROM children WHERE exec=?", (row["exec"],)).fetchone()
                 require(child is not None)
-                if child["boot"] == self.host_boot and child["ticks"]:
+                if protocol.needs_teardown(
+                    row["state"], child["boot"] == self.host_boot, bool(child["ticks"])
+                ):
                     teardown(child["pid"], child["ticks"])
             self.sql(
                 "UPDATE creates SET state='gone',fate='ambiguous_maybe_ran' "
@@ -189,12 +192,21 @@ class SupervisorServer(socketserver.UnixStreamServer):
             if op == "STATUS":
                 return dict(m, cp=cp)
             epoch = q["epoch"]
-            require(m["ready"] and q["boot"] == m["sup_boot"])
-            require(epoch > m["fence"] if op == "FENCE" else epoch == m["fence"])
-            if q["anchor"][0] < cp[0]:
-                return dict(error="STALE_ANCHOR", cp=cp)
             head = q["head"]
-            require(q["anchor"] == cp and (head == cp or head[0] > cp[0]))
+            require(type(q["anchor"]) is list and type(head) is list)
+            verdict = protocol.supervise(
+                op,
+                m["ready"],
+                q["boot"] == m["sup_boot"],
+                epoch,
+                m["fence"],
+                tuple(q["anchor"]),
+                (cp[0], cp[1]),
+                tuple(head),
+            )
+            if verdict == "stale":
+                return dict(error="STALE_ANCHOR", cp=cp)
+            require(verdict == "apply")
             x = q.get("exec", "")
             with self.db:
                 if head != cp or epoch != m["fence"]:
@@ -248,7 +260,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
 
     def spawn(self, q: Data):
         x, kill = q["exec"], q["deadline"] - self.lead
-        if bt() >= kill:
+        if not protocol.may_spawn(bt(), kill):
             with self.db:
                 self.sql(
                     "UPDATE creates SET state='failed',fate='never_started' WHERE exec=?", (x,)
@@ -262,7 +274,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
 
         start = bt()
         try:
-            require(start < kill)
+            require(protocol.may_spawn(start, kill))
             p = subprocess.Popen(
                 launcher + self.argv,
                 stdin=subprocess.PIPE,
@@ -296,7 +308,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
                     data = None
             end = bt()
             over = max(0, end - q["deadline"])
-            fate = "timeout" if timeout or over else ("ok" if p.returncode == 0 else "job_error")
+            fate = protocol.child_fate(timeout, over, p.returncode)
             with self.lock, self.db:
                 self.sql(
                     "UPDATE creates SET state='exited',fate=?,stopped_bt_ms=?,overrun_ms=?,code=? WHERE exec=?",
