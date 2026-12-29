@@ -549,10 +549,13 @@ def test_witness_mutant_setup_failure_is_error_not_pass(jailed_env: Any) -> None
     def mutant_rejects(cmd: str) -> int:
         return 42 if "--swarmlab-hostile-v1" in cmd else 0
 
+    def mutant_record(cmd: str) -> str:
+        return "SWARMLAB-HOSTILE-V1 REJECT\n" if mutant_rejects(cmd) else ""
+
     d, spy, bare, sha = jailed_env(
         setup_fail_vm=1,
         verify_exit=mutant_rejects,
-        verify_stdout=lambda cmd: "SWARMLAB-HOSTILE-V1 REJECT\n" if mutant_rejects(cmd) else "",
+        verify_stdout=mutant_record,
     )
     problem = ProblemSpec(
         problem_id="toy-exit",

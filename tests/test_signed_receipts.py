@@ -169,9 +169,10 @@ def _exit(cmd: str) -> int:
 def _replay(
     env: Any, tamper: Tamper | None = None, **kwargs: Any
 ) -> tuple[ProblemSpec, Attempt, VerificationReceipt, live.WitnessTrace, str]:
-    daemon, _, bare, sha = env(
-        verify_exit=_exit, verify_stdout=lambda cmd: REJECT_LINE if _exit(cmd) else ""
-    )
+    def stdout(cmd: str) -> str:
+        return REJECT_LINE if _exit(cmd) else ""
+
+    daemon, _, bare, sha = env(verify_exit=_exit, verify_stdout=stdout)
     problem = _problem(str(bare), sha)
     attempt = _attempt(problem)
     client = live.RemoteWorkerClient(f"http://127.0.0.1:{daemon.port}", token=TEST_TOKEN)
@@ -998,7 +999,9 @@ def test_hostile_signer_requires_context_and_complete_record() -> None:
         dict(firecracker_rc=None),
         dict(stderr=None),
     ):
-        assert observe_verifier_output(**(facts | change)).outcome != "hostile_rejected_v1"
+        modified = facts.copy()
+        modified.update(change)
+        assert observe_verifier_output(**modified).outcome != "hostile_rejected_v1"
 
 
 def test_signed_hostile_history_needs_positive_proof() -> None:
