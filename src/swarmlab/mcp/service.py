@@ -418,9 +418,13 @@ class BountyService:
                 )
                 submission = self._reload(submission)
             if submission.state == "queued":
-                with self._schedule_lock:
-                    self._forget_failure(submission)
-                submission, deferral = self._run_witness_once(submission, caller_retries=True)
+                seen = submission
+                submission, deferral = self._run_witness_once(seen, caller_retries=True)
+                if deferral in ("no_place", "busy"):
+                    # The retry is accepted for later. After an error it is not: the mark stays,
+                    # and the caller has to ask again. A check that starts clears it itself.
+                    with self._schedule_lock:
+                        self._forget_failure(seen)
             return self._status(submission)
         finally:
             with self._workers_lock:

@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2750,6 +2750,106 @@ def test_deferred_retry_of_a_failed_attempt_can_start_later(
     finally:
         witness.close()
         svc.close()
+
+
+def test_busy_retry_of_a_failed_attempt_can_start_later(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline, Limits(workers=1))
+    patch = ruler_patch(RULER_70)
+    lease = claim(svc, "bob")
+    commit(svc, lease, patch, "bob")
+    failed_once(svc, reveal(svc, lease, patch, "bob"))
+    alice = submit(svc, ruler_patch(RULER_55))
+    row = svc.store.find(submission_id=str(alice["submission_id"]))
+    assert row is not None and svc.store.start(row, "remote", clock(), 1800)
+    bob = reveal(svc, lease, patch, "bob")
+    assert bob["status"] == "queued" and bob["submission_id"] not in svc._sync_failed
+    row = svc.store.find(submission_id=str(alice["submission_id"]))
+    assert row is not None
+    svc._finalize(row, "running", Verdict.ERROR, None, "remote ended")
+    svc._witness = sample_witness()
+    list_bounties(svc)
+    drain_pool(svc)
+    assert state_of(svc, bob) == "verified"
+    svc.close()
+
+
+def test_failed_claim_of_a_retry_leaves_it_to_the_caller(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = make_service(tmp_path, clock, offline, Limits(workers=1, retry_delay_ms=1))
+    patch = ruler_patch(RULER_70)
+    lease = claim(svc, "bob")
+    commit(svc, lease, patch, "bob")
+    bob = reveal(svc, lease, patch, "bob")
+    failed_once(svc, bob)
+
+    def locked(*args: object, **kwargs: object) -> ClaimResult:
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(svc.store, "claim_submission", locked)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            reveal(svc, lease, patch, "bob")
+    for _ in range(3):
+        svc.get_receipt(GetReceiptArgs(submission_id=str(bob["submission_id"])))
+        drain_pool(svc)
+    failed_once(svc, bob)
+    monkeypatch.setattr(svc, "_witness", sample_witness())
+    assert reveal(svc, lease, patch, "bob")["status"] == "verified"
+    svc.close()
+
+
+def test_refused_retry_keeps_a_failure_that_is_newer_than_its_read(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release, requeued = threading.Event(), threading.Event(), threading.Event()
+
+    def fail_when_released(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        entered.set()
+        assert release.wait(30)
+        raise RuntimeError("offline")
+
+    limits = Limits(workers=1, max_witness_checks=1, retry_delay_ms=1)
+    svc = make_service(tmp_path, clock, fail_when_released, limits)
+    reload, requeue, patch = svc._reload, svc.store.requeue, ruler_patch(RULER_70)
+    lease = claim(svc, "bob")
+    commit(svc, lease, patch, "bob")
+
+    def tell(submission: Submission) -> bool:
+        owned = requeue(submission)
+        requeued.set()
+        return owned
+
+    monkeypatch.setattr(svc.store, "requeue", tell)
+    with ThreadPoolExecutor(1) as pool:
+
+        def fail_before_the_reload(submission: Submission) -> Submission:
+            # The other call has the only place, so this one was refused. Now its check fails.
+            monkeypatch.setattr(svc, "_reload", reload)
+            release.set()
+            assert requeued.wait(30)
+            with svc._schedule_lock:  # The mark is written.
+                return reload(submission)
+
+        def other_call_starts(submission: Submission) -> Submission:
+            monkeypatch.setattr(svc, "_reload", reload)
+            row = reload(submission)  # Attempt 0.
+            others.append(pool.submit(reveal, svc, lease, patch, "bob"))
+            assert entered.wait(30)
+            monkeypatch.setattr(svc, "_reload", fail_before_the_reload)
+            return row
+
+        others: list[Future[Json]] = []
+        monkeypatch.setattr(svc, "_reload", other_call_starts)
+        try:
+            bob = reveal(svc, lease, patch, "bob")
+        finally:
+            release.set()
+        assert others[0].result(30)["status"] == "queued"
+    for _ in range(3):
+        drain_pool(svc)
+    failed_once(svc, bob)
+    svc.close()
 
 
 def test_single_dispatch_starts_only_that_submission(tmp_path: Path, clock: Clock) -> None:
