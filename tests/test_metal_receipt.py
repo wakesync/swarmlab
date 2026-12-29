@@ -1460,14 +1460,141 @@ def test_check_merge_train_neutralizes_custom_merge_drivers(tmp_path: Path) -> N
     _git(repo, "commit", "-am", "drv2")
 
     _git(repo, "checkout", "main")
-    # Also test .git/info/attributes vector alongside tracked .gitattributes.
-    (repo / ".git" / "info" / "attributes").write_text("shared.py merge=evil\n", encoding="utf-8")
 
+    # Tracked .gitattributes + repo merge.*.driver + merge.default=evil are neutralized.
     report = mr.check_merge_train(base_ref="main", branches=["drv-1", "drv-2"], repo_dir=repo)
     assert not marker.exists(), "custom merge driver must NEVER execute"
     assert report.all_clean is False
     assert report.serial_staging == ("drv-2",)
     assert "shared.py" in report.colliding_files
+
+    # .git/info/attributes setting a merge driver fails closed before merge-tree runs.
+    (repo / ".git" / "info" / "attributes").write_text("shared.py merge=evil\n", encoding="utf-8")
+    with pytest.raises(mr.MergeTrainError) as exc_info:
+        mr.check_merge_train(base_ref="main", branches=["drv-1", "drv-2"], repo_dir=repo)
+    assert exc_info.value.reason == "unsafe_git_attributes"
+    assert not marker.exists(), "custom merge driver must NEVER execute"
+
+
+def test_check_merge_train_rejects_info_attributes_merge_union(tmp_path: Path) -> None:
+    repo = _init_sample_repo(tmp_path)
+    (repo / "notes.txt").write_text("header\nshared-line\nfooter\n", encoding="utf-8")
+    _git(repo, "add", "notes.txt")
+    _git(repo, "commit", "-m", "add notes.txt")
+
+    _git(repo, "checkout", "-b", "txt-a", "main")
+    (repo / "notes.txt").write_text("header\nfrom-a\nfooter\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "txt-a")
+
+    _git(repo, "checkout", "-b", "txt-b", "main")
+    (repo / "notes.txt").write_text("header\nfrom-b\nfooter\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "txt-b")
+    _git(repo, "checkout", "main")
+
+    info_attrs = repo / ".git" / "info" / "attributes"
+
+    # Built-in merge=union in .git/info/attributes would silently mask the conflict;
+    # check-merge-train must fail closed instead of reporting all_clean: true.
+    info_attrs.write_text("*.txt merge=union\n", encoding="utf-8")
+    code, out = _run_cli(
+        "check-merge-train",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "txt-a,txt-b",
+    )
+    assert code == 1
+    assert out["ok"] is False
+    assert out["reason"] == "unsafe_git_attributes"
+
+    # Also reject merge, -merge, !merge, quoted patterns, and attribute macros.
+    for rule in (
+        "*.txt merge\n",
+        "*.txt -merge\n",
+        "*.txt !merge\n",
+        '"my notes.txt" text merge=union\n',
+        "[attr]myunion merge=union\n",
+        "[attr]merge -text\n",
+    ):
+        info_attrs.write_text(rule, encoding="utf-8")
+        with pytest.raises(mr.MergeTrainError) as exc_rule:
+            mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
+        assert exc_rule.value.reason == "unsafe_git_attributes", f"rule not rejected: {rule!r}"
+
+    # Symlinked .git/info/attributes must fail closed.
+    target = tmp_path / "external_attrs"
+    target.write_text("*.txt text\n", encoding="utf-8")
+    info_attrs.unlink()
+    info_attrs.symlink_to(target)
+    with pytest.raises(mr.MergeTrainError) as exc_sym:
+        mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
+    assert exc_sym.value.reason == "symlink_rejected"
+    info_attrs.unlink()
+
+    # Comments and harmless non-merge attributes (including a file literally named 'merge')
+    # are allowed and real conflicts are still detected.
+    info_attrs.write_text("# *.txt merge=union\n*.txt text eol=lf\nmerge text\n", encoding="utf-8")
+    report = mr.check_merge_train(base_ref="main", branches=["txt-a", "txt-b"], repo_dir=repo)
+    assert report.all_clean is False
+    assert report.serial_staging == ("txt-b",)
+    assert "notes.txt" in report.colliding_files
+
+
+def test_write_extreme_timestamps_return_structured_out_of_bounds(tmp_path: Path) -> None:
+    stages_json = json.dumps(_sample_stages())
+    cases: list[list[str]] = [
+        # Upper-bound overflow with explicit duration.
+        ["--started-at", "9999-12-31T23:59:59Z", "--duration-s", "10"],
+        # Upper-bound overflow on no-duration branch (started_dt + max_stage_dur).
+        ["--started-at", "9999-12-31T23:59:59Z"],
+        # Lower-bound overflow with explicit duration.
+        ["--finished-at", "0001-01-01T00:00:00Z", "--duration-s", "10"],
+        # Lower-bound overflow on no-duration branch (finished_dt - max_stage_dur).
+        ["--finished-at", "0001-01-01T00:00:00Z"],
+        # Extreme timezone offset overflowing UTC representation at upper and lower bounds.
+        ["--started-at", "9999-12-31T23:59:59-02:00", "--duration-s", "1"],
+        ["--finished-at", "0001-01-01T00:00:00+02:00", "--duration-s", "1"],
+    ]
+    for idx, extra_args in enumerate(cases):
+        out_path = tmp_path / f"receipt_{idx}.json"
+        code, payload = _run_cli(
+            "write",
+            "--output",
+            str(out_path),
+            "--head-sha",
+            HEAD_SHA,
+            "--base-sha",
+            BASE_SHA,
+            "--mode",
+            "full",
+            "--shards",
+            "14",
+            "--stages-json",
+            stages_json,
+            *extra_args,
+        )
+        assert code == 1, f"case {extra_args} expected exit 1, got {code}: {payload}"
+        assert payload["ok"] is False
+        assert payload["status"] == "rejected"
+        assert payload["reason"] == "out_of_bounds"
+        assert not out_path.exists()
+
+
+def test_verify_help_documents_fast_mode_omits_test() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-B", str(SCRIPT_PATH), "verify", "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    help_text = proc.stdout
+    assert "fast" in help_text
+    assert "test" in help_text
+    assert "--require-mode full" in help_text
 
 
 def test_check_merge_train_rejects_colon_in_repo_path(tmp_path: Path) -> None:

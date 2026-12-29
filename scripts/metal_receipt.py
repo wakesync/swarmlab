@@ -111,6 +111,7 @@ DEFAULT_GIT_TIMEOUT_S: Final[float] = 30.0
 MIN_GIT_TIMEOUT_S: Final[float] = 1.0
 MAX_GIT_TIMEOUT_S: Final[float] = 300.0
 MAX_GIT_OUTPUT_BYTES: Final[int] = 4 * 1024 * 1024
+MAX_GIT_ATTRIBUTES_BYTES: Final[int] = MAX_RECEIPT_BYTES
 
 # Git universal empty tree OID (SHA-1) used as --attr-source so tracked
 # .gitattributes entries cannot invoke custom merge drivers.
@@ -320,7 +321,40 @@ def _parse_iso8601_tz(value: object, field: str) -> tuple[str, datetime]:
         raise MetalReceiptError(
             "naive_timestamp", f"{field} must include an explicit timezone offset or 'Z'"
         )
+    try:
+        dt.astimezone(UTC)
+    except OverflowError as exc:
+        raise MetalReceiptError(
+            "out_of_bounds",
+            f"{field} timestamp {text!r} overflows representable UTC range",
+        ) from exc
     return text, dt
+
+
+def _compute_elapsed_seconds(started_dt: datetime, finished_dt: datetime) -> float:
+    """Compute non-negative elapsed seconds, converting datetime overflow to out_of_bounds."""
+    try:
+        if finished_dt < started_dt:
+            raise MetalReceiptError("invalid_timestamp_order", "finished_at must be >= started_at")
+        return (finished_dt - started_dt).total_seconds()
+    except OverflowError as exc:
+        raise MetalReceiptError(
+            "out_of_bounds",
+            f"timestamp arithmetic overflows representable date range: {exc}",
+        ) from exc
+
+
+def _shift_timestamp(dt: datetime, delta_s: float, field: str) -> datetime:
+    """Shift ``dt`` by ``delta_s`` seconds, converting OverflowError to out_of_bounds."""
+    try:
+        shifted = dt + timedelta(seconds=delta_s)
+        shifted.astimezone(UTC)
+        return shifted
+    except OverflowError as exc:
+        raise MetalReceiptError(
+            "out_of_bounds",
+            f"{field} timestamp arithmetic overflows representable date range: {exc}",
+        ) from exc
 
 
 def _require_mode(value: object, field: str = "mode") -> ReceiptMode:
@@ -823,9 +857,7 @@ def build_receipt(
     clean_host = _require_host(host, "host")
     clean_started, started_dt = _parse_iso8601_tz(started_at, "started_at")
     clean_finished, finished_dt = _parse_iso8601_tz(finished_at, "finished_at")
-    if finished_dt < started_dt:
-        raise MetalReceiptError("invalid_timestamp_order", "finished_at must be >= started_at")
-    span_s = (finished_dt - started_dt).total_seconds()
+    span_s = _compute_elapsed_seconds(started_dt, finished_dt)
     if span_s > MAX_DURATION_S:
         raise MetalReceiptError(
             "out_of_bounds",
@@ -930,9 +962,7 @@ def parse_and_validate_receipt(raw: bytes | str) -> MetalReceipt:
     host = _require_host(obj["host"], "host")
     started_at, started_dt = _parse_iso8601_tz(obj["started_at"], "started_at")
     finished_at, finished_dt = _parse_iso8601_tz(obj["finished_at"], "finished_at")
-    if finished_dt < started_dt:
-        raise MetalReceiptError("invalid_timestamp_order", "finished_at must be >= started_at")
-    span_s = (finished_dt - started_dt).total_seconds()
+    span_s = _compute_elapsed_seconds(started_dt, finished_dt)
     if span_s > MAX_DURATION_S:
         raise MetalReceiptError(
             "out_of_bounds", f"elapsed timestamp span exceeds {MAX_DURATION_S}s"
@@ -1679,6 +1709,102 @@ def _apply_merge_driver_neutralization(env: dict[str, str], driver_keys: Sequenc
         env[f"GIT_CONFIG_VALUE_{idx}"] = ""
 
 
+def _parse_gitattributes_tokens(line: str) -> tuple[str, list[str]]:
+    """Return ``(pattern, attr_tokens)`` for a single gitattributes line."""
+    stripped = line.lstrip(" \t\r")
+    if not stripped or stripped.startswith("#"):
+        return "", []
+    idx = 0
+    length = len(stripped)
+    if stripped[0] == '"':
+        idx = 1
+        closed = False
+        while idx < length:
+            ch = stripped[idx]
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == '"':
+                idx += 1
+                closed = True
+                break
+            idx += 1
+        if not closed:
+            # Malformed unclosed quote: inspect all tokens fail-closed.
+            return stripped, stripped.split()
+    else:
+        while idx < length and stripped[idx] not in (" ", "\t"):
+            if stripped[idx] == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            idx += 1
+    return stripped[:idx], stripped[idx:].split()
+
+
+def _is_merge_attr_token(token: str) -> bool:
+    """Return True if a gitattributes token sets, unsets, or resets the ``merge`` attribute."""
+    return token in ("merge", "-merge", "!merge") or token.startswith("merge=")
+
+
+def _check_info_attributes(
+    *,
+    repo_dir: Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> None:
+    """Fail closed if ``.git/info/attributes`` sets any ``merge`` attribute.
+
+    ``--attr-source=<empty tree>`` neutralizes tracked ``.gitattributes`` and
+    blanking ``merge.*.driver`` stops custom drivers, but Git still reads
+    ``.git/info/attributes`` where built-in drivers like ``merge=union`` can
+    silently mask real conflicts and produce false ``all_clean: true``.
+    """
+    proc = _run_git(
+        ["rev-parse", "--git-path", "info/attributes"],
+        repo_dir=repo_dir,
+        env=env,
+        timeout_s=timeout_s,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise MergeTrainError("git_error", f"unable to resolve info/attributes path: {detail}")
+    raw_attr_str = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not raw_attr_str:
+        raise MergeTrainError(
+            "git_error", "git rev-parse --git-path info/attributes returned empty path"
+        )
+    raw_attr_path = Path(raw_attr_str)
+    attr_path = raw_attr_path if raw_attr_path.is_absolute() else (repo_dir / raw_attr_path)
+
+    try:
+        raw_bytes = read_regular_file(attr_path, max_bytes=MAX_GIT_ATTRIBUTES_BYTES)
+    except MetalReceiptError as exc:
+        if exc.reason == "file_not_found":
+            return
+        raise MergeTrainError(exc.reason, exc.message) from exc
+
+    if b"\x00" in raw_bytes:
+        raise MergeTrainError(
+            "unsafe_git_attributes",
+            f"info/attributes contains NUL byte: {attr_path}",
+        )
+    text = raw_bytes.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="replace")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        pattern, tokens = _parse_gitattributes_tokens(line)
+        if pattern == "[attr]merge":
+            raise MergeTrainError(
+                "unsafe_git_attributes",
+                f"{attr_path}:{lineno} redefines 'merge' attribute macro; refusing fail-closed",
+            )
+        for token in tokens:
+            if _is_merge_attr_token(token):
+                raise MergeTrainError(
+                    "unsafe_git_attributes",
+                    f"{attr_path}:{lineno} sets merge attribute {token!r}, which can override "
+                    "conflict detection; remove merge attributes from info/attributes",
+                )
+
+
 def _resolve_commit_sha(
     ref: str,
     *,
@@ -1907,6 +2033,7 @@ def check_merge_train(
             repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
         )
         _apply_merge_driver_neutralization(eph_env, driver_keys)
+        _check_info_attributes(repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout)
 
         base_sha = _resolve_commit_sha(
             clean_base_ref, repo_dir=repo_dir, env=eph_env, timeout_s=clean_timeout
@@ -2133,22 +2260,28 @@ def _cmd_write(args: argparse.Namespace) -> int:
     if raw_started is not None and raw_finished is not None:
         started_at, started_dt = _parse_iso8601_tz(raw_started, "started_at")
         finished_at, finished_dt = _parse_iso8601_tz(raw_finished, "finished_at")
-        duration_s = (
-            duration_arg
-            if duration_arg is not None
-            else max(0.0, round((finished_dt - started_dt).total_seconds(), 6))
-        )
+        if duration_arg is not None:
+            duration_s = _require_finite_nonneg_float(duration_arg, "duration_s")
+        else:
+            duration_s = round(_compute_elapsed_seconds(started_dt, finished_dt), 6)
     elif raw_started is not None:
         started_at, started_dt = _parse_iso8601_tz(raw_started, "started_at")
         if duration_arg is not None:
             clean_dur = _require_finite_nonneg_float(duration_arg, "duration_s")
-            finished_dt = started_dt + timedelta(seconds=clean_dur)
+            finished_dt = _shift_timestamp(started_dt, clean_dur, "finished_at")
             finished_at = finished_dt.isoformat()
             duration_s = clean_dur
         else:
-            finished_dt = max(now_dt, started_dt + timedelta(seconds=max_stage_dur))
+            min_finished_dt = _shift_timestamp(started_dt, max_stage_dur, "finished_at")
+            try:
+                finished_dt = max(now_dt, min_finished_dt)
+            except OverflowError as exc:
+                raise MetalReceiptError(
+                    "out_of_bounds",
+                    f"finished_at timestamp comparison overflows representable date range: {exc}",
+                ) from exc
             finished_at = finished_dt.isoformat()
-            duration_s = round((finished_dt - started_dt).total_seconds(), 6)
+            duration_s = round(_compute_elapsed_seconds(started_dt, finished_dt), 6)
     elif raw_finished is not None:
         finished_at, finished_dt = _parse_iso8601_tz(raw_finished, "finished_at")
         clean_dur = (
@@ -2156,7 +2289,7 @@ def _cmd_write(args: argparse.Namespace) -> int:
             if duration_arg is not None
             else max_stage_dur
         )
-        started_dt = finished_dt - timedelta(seconds=clean_dur)
+        started_dt = _shift_timestamp(finished_dt, -clean_dur, "started_at")
         started_at = started_dt.isoformat()
         duration_s = clean_dur
     else:
@@ -2166,7 +2299,7 @@ def _cmd_write(args: argparse.Namespace) -> int:
             else max_stage_dur
         )
         finished_dt = now_dt
-        started_dt = finished_dt - timedelta(seconds=clean_dur)
+        started_dt = _shift_timestamp(finished_dt, -clean_dur, "started_at")
         started_at = started_dt.isoformat()
         finished_at = finished_dt.isoformat()
         duration_s = clean_dur
@@ -2240,7 +2373,14 @@ def build_parser() -> argparse.ArgumentParser:
         "verify",
         help=(
             "Strictly verify a bare-metal receipt JSON file (checks unkeyed integrity digest, "
-            "HEAD SHA, clean tree, duration consistency, and mode-required passing stages)."
+            "HEAD SHA, clean tree, duration consistency, and mode-required passing stages; "
+            "fast receipts omit test, so merge-gating callers should always pass "
+            "--require-mode full or seq)."
+        ),
+        description=(
+            "Strictly verify a swarmlab-metal-receipt/v1 JSON receipt. Note that 'fast' receipts "
+            "only require static stages and omit 'test'; merge-gating callers should always pass "
+            "--require-mode full (or seq) to enforce full gate coverage including 'test'."
         ),
     )
     p_verify.add_argument("--receipt", required=True, help="Path to receipt JSON file.")
@@ -2251,7 +2391,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-mode",
         choices=list(VALID_MODES),
         default=None,
-        help="Require exact verification mode (fast, full, or seq).",
+        help=(
+            "Require exact verification mode (fast, full, or seq). Note: 'fast' receipts omit "
+            "'test', so merge-gating callers should always pass --require-mode full (or seq)."
+        ),
     )
     p_verify.add_argument(
         "--require-stages",
