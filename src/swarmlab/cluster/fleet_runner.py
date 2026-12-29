@@ -140,7 +140,7 @@ from swarmlab.contracts.ledger_db import (
 from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.contracts.models import normalize_host_name
 from swarmlab.core import fleet_runner as lifecycle
-from swarmlab.core import relay
+from swarmlab.core import live_gate, relay
 from swarmlab.core.map_elites import (
     InsertResult,
     NicheArchive,
@@ -1154,11 +1154,10 @@ class NodePool:
                 )
                 if witnesses:
                     return work, min(witnesses, key=self._witness_rank)
-            if (
-                available
-                and not require_jailed
-                and allow_same_node_witness
-                and self.witness_host is None
+            if available and live_gate.fallback_allowed(
+                strict=require_jailed,
+                opted_in=allow_same_node_witness,
+                dedicated=self.witness_host is not None,
             ):
                 return (available[0],)
             return ()
@@ -1209,7 +1208,9 @@ class NodePool:
             if allow_same_host_witness is None
             else allow_same_host_witness
         )
-        if require_jailed or not same_host_ok:
+        if not live_gate.fallback_allowed(
+            strict=require_jailed, opted_in=same_host_ok, dedicated=False
+        ):
             return []
         return candidates
 
@@ -5709,13 +5710,15 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         if reader is None:
             return
         try:
-            received_signal = False
+            state = live_gate.State("dispatch")
             while data := os.read(reader, 256):
                 for signum in data:
                     if not signum:
                         return
-                    runner.stop(f"signal {signum}", cancel_replays=received_signal)
-                    received_signal = True
+                    # After two bytes the bounded window stutters at force.
+                    state = live_gate.transition(state, "byte")
+                    force = state.decision == "force"
+                    runner.stop(f"signal {signum}", cancel_replays=force)
         finally:
             os.close(reader)
 
