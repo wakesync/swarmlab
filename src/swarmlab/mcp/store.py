@@ -33,6 +33,7 @@ SCHEMA_VERSION = 2
 # Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, so a batch
 # stays near 24 MiB.
 PENDING_BATCH = 16
+_MAX_ROWID = 2**63 - 1
 _HOUR = 3600.0
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -572,15 +573,20 @@ class McpStore:
                 (sub.lease_id, sub.worker_id),
             )
 
-    def pending(self, after: int = 0) -> list[tuple[int, Submission, str]]:
-        """The next batch in commit order. ``after`` is the last position already seen."""
+    def last_commitment(self) -> int:
+        with self._tx() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM commitments").fetchone()
+            return int(row[0])
+
+    def pending(self, after: int = 0, until: int = _MAX_ROWID) -> list[tuple[int, Submission, str]]:
+        """The next batch in commit order, from positions above ``after`` up to ``until``."""
         with self._tx() as conn:
             # Choose the rows first, so that sorting does not read every waiting patch.
             rows = conn.execute(
                 _SUBMISSION_SQL + "s.lease_id IN (SELECT c.lease_id FROM commitments c"
                 " JOIN leases l USING (lease_id) WHERE l.state='pending' AND c.rowid > ?"
-                " ORDER BY c.rowid LIMIT ?) ORDER BY c.rowid",
-                (after, PENDING_BATCH),
+                " AND c.rowid <= ? ORDER BY c.rowid LIMIT ?) ORDER BY c.rowid",
+                (after, until, PENDING_BATCH),
             ).fetchall()
             return [(int(r["position"]), _submission(r), str(r["pending_json"])) for r in rows]
 
