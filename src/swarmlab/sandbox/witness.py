@@ -56,6 +56,10 @@ _SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
 }
 
 
+# SIGKILL, directly or as a shell or docker reports it. Usually the OOM killer.
+_KILLED = (-9, 137)
+
+
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -164,8 +168,13 @@ def _run_hostile_mutants(
             )
         if hostile.timed_out:
             return f"hostile mutant #{index} timed out (inconclusive, failing closed)"
+        # Backends turn a cut exit 0 into 1, so its code says nothing about the mutant.
+        if hostile.is_truncated:
+            return f"hostile mutant #{index} output was cut (inconclusive, failing closed)"
         if hostile.returncode == 0:
             return f"hostile mutant #{index} was accepted (exit 0)"
+        if hostile.returncode in _KILLED:
+            return f"hostile mutant #{index} was killed (inconclusive, failing closed)"
     return None
 
 
@@ -334,6 +343,7 @@ def verify_attempt(
                     and anti_vacuity.hostile_commands
                     and not output.timed_out
                     and not output.returncode
+                    and not output.is_truncated
                 ):
                     hostile_reason = _run_hostile_mutants(
                         root, anti_vacuity, spec.timeout_seconds, backend, output
@@ -345,9 +355,9 @@ def verify_attempt(
                 failure = "verifier timed out"
             elif problem.problem_id in FP2_IDS and output.returncode == 4:
                 raise _Vacuous("FP2 adversarial false accept")
-            elif output.returncode:
+            elif output.returncode or output.is_truncated:
                 verdict = Verdict.FAIL
-                failure = "verifier exited nonzero"
+                failure = "verifier exited nonzero" if output.returncode else "verifier output cut"
                 metric = 0.0 if spec.parse_mode == "exit_code" else None
             else:
                 if fp2_invalid_output(problem.problem_id, output.stdout, command=spec.command):
@@ -390,6 +400,8 @@ def verify_attempt(
         ) as exc:
             verdict = Verdict.ERROR
             failure = "replay error: " + type(exc).__name__
+            metric = None
+            metrics = {}
     sandbox_kind = output.sandbox_kind if output is not None else backend.sandbox_kind
     security_acceptance = bool(
         output
