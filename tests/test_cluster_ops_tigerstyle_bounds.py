@@ -784,18 +784,20 @@ def test_receipt_publication_ignores_neighbours_and_refuses_oversize(
         raise AssertionError("unbounded listing")
 
     (tmp_path / "other").touch()
-    monkeypatch.setattr(rm.os, "listdir", listdir)
     with monkeypatch.context() as patch:
+        patch.setattr(rm.os, "listdir", listdir)
         patch.setattr(rm, "MAX_RECEIPT_BYTES", 10)
         with pytest.raises(ValueError, match="size limit"):
             rm.publish(rm.Report(), tmp_path)
     assert [p.name for p in tmp_path.iterdir()] == ["other"]
     # A dangling symlink still occupies the name.
     (tmp_path / rm.RECEIPT_JSON).symlink_to(tmp_path / "absent")
-    with pytest.raises(rm.IncompleteReceiptError):
+    with monkeypatch.context() as patch:
+        patch.setattr(rm.os, "listdir", listdir)
+        with pytest.raises(rm.IncompleteReceiptError):
+            rm.publish(rm.Report(), tmp_path)
+        (tmp_path / rm.RECEIPT_JSON).unlink()
         rm.publish(rm.Report(), tmp_path)
-    (tmp_path / rm.RECEIPT_JSON).unlink()
-    rm.publish(rm.Report(), tmp_path)
     assert len(list(tmp_path.iterdir())) == 3
 
 
