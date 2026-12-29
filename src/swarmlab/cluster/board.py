@@ -32,6 +32,7 @@ from swarmlab.contracts.board import (
     BoardValidationError,
 )
 from swarmlab.contracts.cohort import BoardScope, CohortRole
+from swarmlab.contracts.models import Verdict
 from swarmlab.core import cluster_coordinator as core
 
 from .ed25519 import Ed25519KeyPair, generate_keypair, verify
@@ -46,6 +47,9 @@ DEFAULT_MIN_POST_INTERVAL_SECONDS = 15.0
 DEFAULT_DUPLICATE_WINDOW_SECONDS = 300.0
 _MAX_TAGS_PER_POST = 16
 _MAX_SQLITE_INT = (1 << 63) - 1
+
+
+_KNOWN_VERDICTS: frozenset[str] = frozenset(verdict.value for verdict in Verdict)
 
 
 def _require_evidence(evidence: object) -> None:
@@ -63,6 +67,8 @@ def _require_evidence(evidence: object) -> None:
     if (
         not isinstance(evidence, core.Evidence)
         or not (named(evidence.kind) and named(evidence.verdict))
+        or evidence.kind not in core.EVIDENCE_VERDICTS
+        or evidence.verdict not in _KNOWN_VERDICTS
         or not (identity(evidence.attempt) and identity(evidence.receipt))
     ):
         raise BoardValidationError("receipt note requires complete receipt evidence")

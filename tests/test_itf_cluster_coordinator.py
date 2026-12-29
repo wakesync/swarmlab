@@ -718,6 +718,8 @@ GOOD = core.Evidence("failure", ("t1", "p"), ("t1", "p"), "fail")
         replace(GOOD, attempt=cast(Any, ("t1",)), receipt=cast(Any, ("t1",))),
         replace(GOOD, verdict=cast(Any, None)),
         replace(GOOD, kind=cast(Any, [])),
+        replace(GOOD, kind="bogus"),
+        replace(GOOD, verdict="bogus"),
     ],
 )
 def test_receipt_note_without_evidence_never_reaches_the_board(

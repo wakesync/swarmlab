@@ -42,7 +42,7 @@ Status for every row: **Imperative / Unmodeled**. The four abstractions above do
 
 Schema and signature helpers (`cluster/config`, `ed25519`) are inputs to these protocols, not separate lifecycle models.
 
-`cluster/fleet_dvr` and `cluster/experiments` are not covered by the coordinator model and are not in its drift header. `fleet_dvr` is a stateless projection of events that were already accepted; it admits nothing and does not deduplicate telemetry events. `experiments` is an offline harness that uses `FleetBoard` as a client, so its writes pass the modeled checks, but its scoring and parent selection are plain Python tested in `tests/test_swarm_experiments.py`. `ClusterStateStore` in `cluster/coordinator` keeps the latest heartbeat per node and is also unmodeled.
+`cluster/fleet_dvr` and `cluster/experiments` are not covered by the coordinator model and are not in its drift header. `fleet_dvr` is a stateless projection of events that were already accepted; it admits nothing and does not deduplicate telemetry events. `experiments` is an offline harness that uses `FleetBoard` as a client, so its agent findings pass the modeled checks (its dead-end notes call `post_coordinator_note` directly, skipping token, evidence and duplicate checks), while its scoring and parent selection are plain Python tested in `tests/test_swarm_experiments.py`. `ClusterStateStore` in `cluster/coordinator` keeps the latest heartbeat per node and is also unmodeled.
 
 The signal-handler lint inspects the registered body and direct local or module helper calls. It does not follow arbitrary call chains or dynamic dispatch. Pipe cleanup is a conservative syntactic check, including the adapter's descriptor transfer and the fleet dispatcher's single-claim reader pattern.
 
