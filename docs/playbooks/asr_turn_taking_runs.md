@@ -158,6 +158,8 @@ uv run python -B scripts/run_coordination_ablation.py study.json --root "$ROOT" 
 uv run python -B scripts/run_coordination_ablation.py study.json --root "$ROOT" --live --total-budget 1280
 ```
 
+Set `witness_screen_timeout_s` at the top level of `study.json` to give every arm the same Witness screen timeout in seconds (integer from 1 to 86400, default 300, subject to the worker limit).
+
 The spec must be exactly what the spec maker writes. `--live` needs an HTTPS `repo_url` without credentials, query or fragment and exactly one `gate-mirror`, and refuses `repo-path`. It verifies the mirror before the study and again before every launch, so leave that checkout untouched. `PScNMR` and `PScNMP` need FP2 screening and are refused. In-repo specs are refused for `--live`.
 
 **The tool cannot check that the repository at `repo_url` equals the mirror.** Workers fetch from `repo_url`, so verify a fresh `git clone --mirror "$URL"` as above, immediately before the study.

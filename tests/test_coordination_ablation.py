@@ -126,6 +126,7 @@ def test_arms(study: Row, tmp_path: Path) -> None:
         assert cfg.niche_archive == ("M" in j.arm)
         assert cfg.stale_patch_policy == {"PScNMR": "rebase", "PScNMP": "port"}.get(j.arm, "reject")
         assert cfg.stale_patch_threshold == (0.05 if cfg.stale_patch_policy != "reject" else 0)
+        assert j.argv[j.argv.index("--witness-screen-timeout-s") + 1] == "300"
         assert cfg.witness_screen and cfg.witness_futility_stop and cfg.referee_hook_factory
         assert cfg.min_witness_replicates == 3 and cfg.episodes == 12 and cfg.max_budget_usd == 80
         assert (
@@ -163,6 +164,24 @@ def test_arms(study: Row, tmp_path: Path) -> None:
             a.plan(s.model_copy(update=dict(arms=("S", legacy))), tmp_path)
     with pytest.raises(ValueError):
         a.Study.model_validate(dict(study, scouts=0))
+
+
+@pytest.mark.parametrize("seconds", [1, 1200, 86400])
+def test_screen_timeout(study: Row, tmp_path: Path, seconds: int) -> None:
+    _, original, _ = a.plan(a.Study.model_validate(study), tmp_path)
+    custom = a.Study.model_validate(dict(study, witness_screen_timeout_s=seconds))
+    _, jobs, design = a.plan(custom, tmp_path)
+    assert design["study"]["witness_screen_timeout_s"] == seconds
+    for old, job in zip(original, jobs, strict=True):
+        assert old.run_id.split("-")[1] != job.run_id.split("-")[1]  # design digest prefix
+        cfg = config_from_args(build_parser().parse_args(job.argv[4:]))
+        assert cfg.witness_screen and cfg.witness_screen.timeout_seconds == seconds
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 86401, True, 300.0, "300", math.nan, math.inf])
+def test_invalid_screen_timeout(study: Row, seconds: object) -> None:
+    with pytest.raises(ValueError, match="witness_screen_timeout_s"):
+        a.Study.model_validate(dict(study, witness_screen_timeout_s=seconds))
 
 
 def test_asr(study: Row, tmp_path: Path) -> None:
