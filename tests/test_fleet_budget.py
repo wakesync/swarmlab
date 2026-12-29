@@ -238,7 +238,7 @@ def test_processes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing", "damaged", "foreign", "row", "amount", "identity", "nonascii"]
+    "fault", ["missing", "damaged", "foreign", "row", "amount", "identity", "nonascii", "nontext"]
 )
 def test_record_integrity(tmp_path: Path, fault: str) -> None:
     config = fleet_config(tmp_path, None)
@@ -253,6 +253,15 @@ def test_record_integrity(tmp_path: Path, fault: str) -> None:
         other = fleet_config(tmp_path / "other", None)
         FleetRunner(other)
         shutil.copyfile(_record(other.ledger_root), path)
+    elif fault == "nontext":
+        # STRICT rejects non-text digests on write. Simulate a rebuilt table
+        # whose digest column no longer enforces that constraint.
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("ALTER TABLE budget RENAME TO original")
+            db.execute("CREATE TABLE budget AS SELECT id, body, 42 AS digest FROM original")
+            assert db.execute("SELECT typeof(digest) FROM budget").fetchone() == ("integer",)
+        with pytest.raises(FleetBudgetError, match="budget"):
+            _ = meter.spent_usd
     elif fault == "nonascii":
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
             db.execute("UPDATE budget SET digest=?", ("\u00e9",))
@@ -1171,6 +1180,18 @@ def test_completed_read_at_deadline(
     clock.monotonic.return_value = 0.0
     monkeypatch.setattr(fleet_budget, "time", clock)
 
+    # Record blocking attempts instead of sleeping if the deadline guard regresses.
+    waits: list[float] = []
+    mutex = meter._mutex
+
+    def acquire(blocking: bool = True, timeout: float = -1.0) -> bool:
+        if not blocking:
+            return mutex.acquire(blocking=False)
+        waits.append(timeout)
+        return False
+
+    monkeypatch.setattr(meter, "_mutex", Mock(acquire=acquire, release=mutex.release))
+
     def expire(when: str, sql: str) -> None:
         if when == "after" and sql == "COMMIT":
             clock.monotonic.return_value = fleet_budget._READ_TIMEOUT_S + 1
@@ -1187,3 +1208,25 @@ def test_completed_read_at_deadline(
     else:
         assert meter.status(required=False)["spent_usd"] == 0.5
     assert clock.monotonic.return_value > fleet_budget._READ_TIMEOUT_S
+    assert waits == []
+
+
+def test_contended_read_waits_only_for_remaining_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meter = FleetRunner(fleet_config(tmp_path, None))._budget
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(fleet_budget, "time", clock)
+    busy = Mock()
+    busy.acquire.return_value = False
+
+    def contend(when: str, sql: str) -> None:
+        if when == "after" and sql == "COMMIT":
+            clock.monotonic.return_value = fleet_budget._READ_TIMEOUT_S - 0.25
+            monkeypatch.setattr(meter, "_mutex", busy)
+
+    _hook(monkeypatch, contend)
+    with pytest.raises(SnapshotLockTimeoutError, match="budget busy"):
+        meter.status(required=False)
+    busy.acquire.assert_called_with(timeout=0.25)
