@@ -5,6 +5,7 @@ use a trusted plan source, since plans are not signed policy attestations.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -20,13 +21,26 @@ from dataclasses import asdict, dataclass
 from fnmatch import fnmatchcase
 from itertools import combinations
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
-if __package__:
-    from . import metal_receipt as metal
-else:
-    import metal_receipt as metal
 
+def load_metal() -> Any:
+    path = Path(__file__).resolve().with_name("metal_receipt.py")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("invalid receipt module")
+        source = f.read((4 << 20) + 1)
+    if len(source) > 4 << 20:
+        raise ValueError("oversized receipt module")
+    module = ModuleType(__name__ + "._metal_receipt")
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module  # dataclasses resolves annotations here
+    exec(compile(source, str(path), "exec"), vars(module))
+    return module
+
+
+metal = load_metal()
 MAX_PLAN = 8 << 20
 MAX_FILES = 10000
 Record = dict[str, Any]
@@ -44,6 +58,7 @@ def git(
     entries: int = MAX_FILES,
     timeout: float = 30,
     alternate: str = "",
+    input_file: Any = subprocess.DEVNULL,
     conflict: bool = False,
 ) -> tuple[int, bytes]:
     env = dict(
@@ -86,7 +101,7 @@ def git(
             cwd=repo,
             env=env,
             start_new_session=True,
-            stdin=subprocess.DEVNULL,
+            stdin=input_file,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as proc,
@@ -144,6 +159,34 @@ def mapping(items: list[str]) -> dict[str, str]:
     return dict(sorted(result.items()))
 
 
+def normalize(pattern: str) -> str:
+    pattern = pattern.removeprefix("./")
+    if pattern.endswith("/"):
+        pattern += "**"
+    require(
+        pattern == pattern.strip()
+        and len(pattern) <= 4096
+        and "\\" not in pattern
+        and not {"", ".", ".."}.intersection(pattern.split("/")),
+        "invalid freeze glob",
+    )
+    return pattern
+
+
+def matches(path: str, pattern: str) -> bool:
+    # Reachable path offsets after consuming each pattern segment (also on 3.12).
+    parts = path.split("/")
+    offsets: set[int] = {0}
+    for token in pattern.split("/"):
+        if not offsets:
+            return False
+        if token == "**":
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {i + 1 for i in offsets if i < len(parts) and fnmatchcase(parts[i], token)}
+    return len(parts) in offsets
+
+
 @dataclass
 class Policy:
     base: str
@@ -161,17 +204,26 @@ class Policy:
                 type(group) is list
                 and len(group) <= 128
                 and all(
-                    type(s) is str and 0 < len(s.strip()) <= 4096 and "\0" not in s for s in group
+                    type(s) is str and 0 < len(s) <= 4096 and s == s.strip() and "\0" not in s
+                    for s in group
                 ),
                 "invalid policy list",
             )
-            group.sort()
+        self.candidate = sorted(self.candidate)
+        self.receipt = sorted(self.receipt)
+        self.allow_frozen_candidate = sorted(self.allow_frozen_candidate)
+        self.freeze_glob = sorted(map(normalize, self.freeze_glob))
         require(
             type(self.base) is str
             and type(self.require_disjoint_files) is bool
             and (
                 self.receipts_dir is None
-                or (type(self.receipts_dir) is str and bool(self.receipts_dir.strip()))
+                or (
+                    type(self.receipts_dir) is str
+                    and bool(self.receipts_dir.strip())
+                    and len(self.receipts_dir) <= 4096
+                    and "\0" not in self.receipts_dir
+                )
             ),
             "invalid policy",
         )
@@ -234,6 +286,31 @@ class Simulation:
     def run(self, *args: str) -> bytes:
         return git(self.tmp, *args, alternate=self.objects)[1]
 
+    def check_attributes(self, tree: str, paths: set[str]) -> None:
+        if not paths:
+            return
+        # Let Git read the committed attribute blobs and expand nested rules/macros.
+        with tempfile.TemporaryFile() as stream:
+            for path in sorted(paths):
+                stream.write(path.encode() + b"\0")
+            stream.seek(0)
+            raw = git(
+                self.tmp,
+                "check-attr",
+                "--source=" + tree,
+                "--stdin",
+                "-z",
+                "merge",
+                alternate=self.objects,
+                input_file=stream,
+                entries=3 * MAX_FILES,
+            )[1]
+        fields = raw.split(b"\0")
+        require(
+            len(fields) == 3 * len(paths) + 1 and all(v == b"unspecified" for v in fields[2::3]),
+            "unsupported .gitattributes merge rule",
+        )
+
     def merge(self, a: str, b: str) -> str | None:
         code, raw = git(
             self.tmp,
@@ -263,16 +340,27 @@ def plan(sim: Simulation, p: Policy) -> Record:
     blocked: list[str] = []
     ready: dict[str, str] = {}
     budget = metal.MAX_GIT_OUTPUT_BYTES
-    for name, head in heads.items():
-        ancestor = oid(sim.run("merge-base", "--all", base, head))
-        raw = sim.run("diff", "--no-renames", "--name-only", "-z", ancestor + ".." + head, "--")
+    merged_heads: dict[str, str | None] = {}
+
+    def changed(left: str, right: str) -> set[str]:
+        nonlocal budget
+        raw = sim.run("diff", "--no-renames", "--name-only", "-z", left + ".." + right, "--")
         budget -= len(raw)
         require(budget >= 0 and (not raw or raw.endswith(b"\0")), "invalid or excessive path data")
-        paths = set(raw.decode().split("\0")[:-1])
+        return set(raw.decode().split("\0")[:-1])
+
+    def frozen_paths(paths: set[str]) -> list[str]:
+        return sorted(path for path in paths if any(matches(path, g) for g in p.freeze_glob))
+
+    for name, head in heads.items():
+        ancestor = oid(sim.run("merge-base", "--all", base, head))
+        paths = changed(ancestor, head)
+        merged = merged_heads[name] = sim.merge(base, head)
+        if merged:
+            paths.update(changed(base, merged))
         files[name] = paths
-        hits = sorted(path for path in paths if any(fnmatchcase(path, g) for g in p.freeze_glob))
+        hits = frozen_paths(paths)
         status = receipt_status(p, name, head)
-        merged = sim.merge(base, head)
         candidates[name] = dict(
             ref=refs[name],
             head_sha=head,
@@ -290,16 +378,21 @@ def plan(sim: Simulation, p: Policy) -> Record:
             blocked.append(name)
         else:
             ready[name] = merged
+    touched = set[str]().union(*files.values())
+    for tree in {base, *heads.values()}:
+        sim.check_attributes(tree, touched)
     pairs: list[Record] = []
     incompatible: set[tuple[str, str]] = set()
     for a, b in combinations(heads, 2):
         overlap = sorted(files[a] & files[b])
-        conflict = sim.merge(heads[a], heads[b]) is None
+        left = merged_heads[a]
+        conflict = left is None or sim.merge(left, heads[b]) is None
         pairs.append(dict(left=a, right=b, overlap=overlap, conflict=conflict))
         if conflict or (overlap and p.require_disjoint_files):
             incompatible.add((a, b))
     batches: list[list[str]] = []
     tips: list[str] = []
+    batch_paths: list[set[str]] = []
     cumulative: list[Record] = []
     for name, first in ready.items():
         for i, batch in enumerate(batches):
@@ -309,12 +402,24 @@ def plan(sim: Simulation, p: Policy) -> Record:
             if tip is None:
                 cumulative.append(dict(prefix=batch.copy(), candidate=name))
                 continue
+            delta = changed(tips[i], tip)
+            total = changed(base, tip)
+            affected = delta | (total - batch_paths[i]) | files[name]
+            if (p.require_disjoint_files and batch_paths[i] & affected) or (
+                name not in p.allow_frozen_candidate and frozen_paths(affected)
+            ):
+                continue
+            if extra := affected - touched:
+                for tree in [base, heads[name], tips[i], tip]:
+                    sim.check_attributes(tree, extra)
+            batch_paths[i].update(total | affected)
             tips[i] = tip
             batch.append(name)
             break
         else:
             batches.append([name])
             tips.append(first)
+            batch_paths.append(files[name].copy())
     require(
         base == sim.resolve(p.base) and all(sim.resolve(refs[n]) == h for n, h in heads.items()),
         "refs moved",
@@ -322,6 +427,7 @@ def plan(sim: Simulation, p: Policy) -> Record:
     return dict(
         schema="swarm-merge-plan/v1",
         policy=asdict(p),
+        policy_digest=hashlib.sha256(encode(asdict(p))).hexdigest(),
         base_sha=base,
         candidates=candidates,
         pairwise=pairs,
@@ -353,6 +459,82 @@ def publish(path: Path, data: bytes) -> None:
             os.fsync(f.fileno())
         metal.refuse_symlinks(path)
         os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def common_dir(repo: Path) -> Path:
+    def query(flag: str) -> Path:
+        return Path(
+            git(repo, "rev-parse", "--path-format=absolute", flag)[1].decode().removesuffix("\n")
+        )
+
+    require(query("--show-toplevel") == repo.resolve(), "expected repository root")
+    common = query("--git-common-dir").resolve(strict=True)
+    require(common.is_dir(), "invalid git common directory")
+    return common
+
+
+def read_plan(path: Path) -> Record:
+    raw = metal.read_regular_file(path, max_bytes=MAX_PLAN)
+    recorded = cast(Record, metal.loads_strict_json(raw.decode(), max_bytes=MAX_PLAN))
+    require(
+        type(recorded) is dict
+        and recorded.get("schema") == "swarm-merge-plan/v1"
+        and isinstance(recorded.get("policy"), dict)
+        and isinstance(recorded.get("candidates"), dict)
+        and isinstance(recorded.get("batches"), list),
+        "not a merge plan",
+    )
+    return recorded
+
+
+def check_output(out: Path, common: Path) -> os.stat_result | None:
+    metal.refuse_symlinks(out)
+    target = out.resolve()
+    require(".git" not in target.parts and not target.is_relative_to(common), "protected output")
+    # Include outer worktrees even when a nested repository masks them.
+    for parent in target.parents:
+        if not parent.exists():
+            continue
+        if (parent / "HEAD").exists() and (parent / "objects").is_dir():
+            raise ValueError("protected Git directory")
+        if os.path.lexists(parent / ".git"):
+            require(not target.is_relative_to(common_dir(parent)), "protected output")
+            tracked = git(
+                parent,
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--",
+                str(target.relative_to(parent)),
+            )[1]
+            require(not tracked, "refusing tracked output")
+    if not out.exists():
+        return None
+    info = out.lstat()
+    require(stat.S_ISREG(info.st_mode), "not regular")
+    read_plan(out)
+    return info
+
+
+def enforce(args: argparse.Namespace, policy: Policy, digest: str) -> None:
+    if args.policy_digest is not None:
+        require(args.policy_digest == digest, "policy digest mismatch")
+    expected = asdict(policy)
+    for key in expected:
+        if (value := getattr(args, key, None)) is not None:
+            expected[key] = value
+    if args.freeze_glob is not None and args.allow_frozen_candidate is None:
+        expected["allow_frozen_candidate"] = []
+    if args.receipts_dir is not None and args.receipt is None:
+        expected["receipt"] = []
+    pinned = Policy(**expected)
+    pinned.validate()
+    require(pinned == policy, "policy mismatch")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,16 +544,25 @@ def main(argv: list[str] | None = None) -> int:
         sub = subs.add_parser(mode, allow_abbrev=False)
         sub.add_argument("--repo-dir", "--repo", type=Path, default=Path.cwd())
         sub.add_argument("--json", action="store_true")
-        if mode == "verify-plan":
+        verifying = mode == "verify-plan"
+        if verifying:
             sub.add_argument("--plan", type=Path, required=True)
-            continue
-        sub.add_argument("--base", required=True)
+            sub.add_argument("--policy-digest")
+        sub.add_argument("--base", required=not verifying)
         for flag in ("candidate", "receipt", "freeze-glob", "allow-frozen-candidate"):
-            sub.add_argument("--" + flag, action="append", default=[])
+            sub.add_argument("--" + flag, action="append", default=None if verifying else [])
         sub.add_argument("--receipts-dir")
-        sub.add_argument("--max-batch-size", type=int, default=6)
-        sub.add_argument(
-            "--require-disjoint-files", action=argparse.BooleanOptionalAction, default=True
+        sub.add_argument("--max-batch-size", type=int, default=None if verifying else 6)
+        group = sub.add_mutually_exclusive_group()
+        group.add_argument(
+            "--require-disjoint-files", action="store_true", default=None if verifying else True
+        )
+        group.add_argument(
+            "--allow-overlapping-files",
+            "--no-require-disjoint-files",
+            dest="require_disjoint_files",
+            action="store_false",
+            default=argparse.SUPPRESS,
         )
         if mode == "plan":
             sub.add_argument("--out", type=Path)
@@ -379,38 +570,25 @@ def main(argv: list[str] | None = None) -> int:
                 sub.add_argument("--fail-on-" + flag, action="store_true")
     args = parser.parse_args(argv)
     out: Path | None = getattr(args, "out", None)
-    stale = False
+    stale = None
+    common: Path | None = None
     try:
+        common = common_dir(args.repo_dir)
         if out:
-            metal.refuse_symlinks(out)
-            target = out.resolve()
-            root = args.repo_dir.resolve()
-            require(".git" not in target.parts, "protected output")
-            if target.is_relative_to(root):
-                tracked = git(
-                    root,
-                    "--literal-pathspecs",
-                    "ls-files",
-                    "-z",
-                    "--",
-                    str(target.relative_to(root)),
-                )[1]
-                require(not tracked, "refusing tracked output")
-            if out.exists():
-                require(stat.S_ISREG(out.lstat().st_mode), "not regular")
-                stale = True
-        recorded: Record | None = None
+            stale = check_output(out, common)
+        snapshot = None
         if args.command == "verify-plan":
-            raw = metal.read_regular_file(args.plan, max_bytes=MAX_PLAN)
-            recorded = cast(Record, metal.loads_strict_json(raw.decode(), max_bytes=MAX_PLAN))
+            recorded = read_plan(args.plan)
+            snapshot = encode(recorded)
             policy = Policy(**recorded["policy"])
         else:
             policy = Policy(**{key: vars(args)[key] for key in Policy.__annotations__})
         with tempfile.TemporaryDirectory() as tmp:
             report = plan(Simulation(args.repo_dir, Path(tmp)), policy)
         data = encode(report)
-        if recorded is not None:
-            require(data == encode(recorded), "stale or inconsistent plan")
+        if snapshot is not None:
+            enforce(args, policy, report["policy_digest"])
+            require(data == snapshot, "stale or inconsistent plan")
         if args.json or args.command == "plan":
             print(data.decode(), end="")
         else:
@@ -429,8 +607,9 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 return 1
             if out:
+                require(check_output(out, common) == stale, "output changed")
                 publish(out, data)
-                stale = False
+                stale = None
         return 0
     except (
         OSError,
@@ -443,11 +622,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
-        if stale and out:
+        if stale and out and common:
             try:
-                metal.refuse_symlinks(out)
-                out.unlink(missing_ok=True)
-            except (OSError, ValueError) as exc:
+                if check_output(out, common) == stale:
+                    out.unlink(missing_ok=True)
+            except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
                 print(f"could not remove stale plan: {exc}", file=sys.stderr)
 
 

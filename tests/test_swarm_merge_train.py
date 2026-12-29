@@ -2,6 +2,7 @@
 
 import errno
 import importlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -237,3 +238,198 @@ def test_receipt_boundaries(repo: Path, kind: str) -> None:
     report = run(repo, "ad", "--receipt", f"a={path}")
     assert set(report["held_unverified"]) == {"a", "d"}
     assert not report["batches"]
+
+
+def test_output_boundaries(repo: Path) -> None:
+    branch(repo, "docs", **{"README.md": "keep"})
+    sub = repo / "sub"
+    sub.mkdir()
+    other = repo.parent / "other"
+    git(repo, "worktree", "add", "--detach", str(other), "docs")
+    arbitrary = repo.parent / "note"
+    arbitrary.write_text("keep")
+    for root, target in [
+        (sub, repo / "README.md"),
+        (repo, other / "README.md"),
+        (repo, arbitrary),
+        (other, repo / ".git" / "HEAD"),
+    ]:
+        before = target.read_bytes()
+        for base in ("start", "bad..ref"):
+            assert (
+                train.main(
+                    [
+                        "plan",
+                        "--repo",
+                        str(root),
+                        "--base",
+                        base,
+                        "--candidate",
+                        "a=a",
+                        "--out",
+                        str(target),
+                    ]
+                )
+                == 1
+            )
+            assert target.read_bytes() == before
+    plan = run(repo, "a")
+    (other / "README.md").write_text(json.dumps(plan))
+    assert (
+        train.main(
+            [
+                "plan",
+                "--repo",
+                str(repo),
+                "--base",
+                "start",
+                "--candidate",
+                "d=d",
+                "--out",
+                str(other / "README.md"),
+            ]
+        )
+        == 1
+    )
+    assert json.loads((other / "README.md").read_text()) == plan
+
+
+def test_renamed_base(repo: Path) -> None:
+    git(repo, "checkout", "-qb", "moved", "start")
+    (repo / "frozen").mkdir()
+    git(repo, "mv", "f", "frozen/x.py")
+    git(repo, "commit", "-qm", "move")
+    git(repo, "checkout", "-qb", "x")
+    (repo / "frozen/x.py").write_text("1\n2\nX\n")
+    git(repo, "commit", "-qam", "edit")
+    report = run(repo, "ax", base="moved")
+    assert report["pairwise"][0]["overlap"] == ["frozen/x.py"]
+    assert report["batches"] == [["a"], ["x"]]
+    for pattern in ("./frozen/", "frozen/**/*.py", "**/x.py"):
+        assert run(repo, "a", "--freeze-glob", pattern, base="moved")["held_frozen"]["a"][
+            "paths"
+        ] == ["frozen/x.py"]
+    assert run(repo, "a", "--freeze-glob", "*.py", base="moved")["batches"] == [["a"]]
+
+
+def test_recursive_delete_rename(repo: Path) -> None:
+    git(repo, "checkout", "-qb", "r", "start")
+    (repo / "dir/x/y").mkdir(parents=True)
+    git(repo, "mv", "f", "dir/x/y/a.py")
+    git(repo, "commit", "-qm", "rename")
+    git(repo, "checkout", "-qb", "s")
+    git(repo, "rm", "dir/x/y/a.py")
+    git(repo, "commit", "-qm", "delete")
+    assert run(repo, "r", "--freeze-glob", "**/f", "--freeze-glob", "dir/**/*.py")["held_frozen"][
+        "r"
+    ]["paths"] == ["dir/x/y/a.py", "f"]
+    assert run(repo, "s", "--freeze-glob", "dir/", base="r")["held_frozen"]
+    for pattern in (" f", "f ", "../f", "a/../b", "a\\b", "/f", "x\0", "x" * 4097):
+        run(repo, "a", "--freeze-glob", pattern, code=1)
+    for path in ("x\0", "x" * 4097):
+        run(repo, "a", "--receipts-dir", path, code=1)
+    for ref in ("--help", "HEAD^", "a..b", "@{1}", "a:b"):
+        run(repo, "a", "--candidate", "z=" + ref, code=1)
+
+
+def test_pinned_policy(repo: Path) -> None:
+    path = repo.parent / "plan"
+    args = ["verify-plan", "--repo", str(repo), "--plan", str(path)]
+    flags = ["--freeze-glob", "f", "--freeze-glob", "d", "--allow-overlapping-files"]
+    report = run(repo, "ad", *flags)
+    assert train.main([*args, *flags, "--policy-digest", report["policy_digest"]]) == 0
+    for mismatch in (
+        ["--base", "d"],
+        ["--freeze-glob", "f"],
+        ["--allow-frozen-candidate", "a"],
+        ["--receipt", "a=test"],
+        ["--receipts-dir", "test"],
+        ["--max-batch-size", "2"],
+        ["--require-disjoint-files"],
+        ["--policy-digest", "bad"],
+    ):
+        assert train.main([*args, *mismatch]) == 1
+    report["policy"]["freeze_glob"].reverse()
+    path.write_text(json.dumps(report))
+    assert verify(repo) == 1
+    report["policy"]["freeze_glob"].reverse()
+    path.write_text(json.dumps(report).replace('"max_batch_size": 6', '"max_batch_size": 1e999'))
+    assert verify(repo) == 1
+    path.unlink()
+    run(repo, "ad", "--allow-frozen-candidate", "a", *flags)
+    assert train.main([*args, *flags]) == 1
+    run(repo, "ad")
+    assert train.main([*args, *flags]) == 1
+
+
+def test_advanced_pair(repo: Path) -> None:
+    git(repo, "checkout", "-qb", "advanced", "a")
+    git(repo, "revert", "--no-edit", "a")
+    assert run(repo, "ac", base="advanced")["batches"] == [["a", "c"]]
+
+
+def test_attrs(repo: Path) -> None:
+    for name, rule in [("x", "-merge"), ("y", "merge=custom"), ("z", "binary")]:
+        branch(repo, name, **{".gitattributes": f"f {rule}\n", "f": "1\n2\nX\n"})
+        run(repo, "a", base=name, code=1)
+        run(repo, name, base="a", code=1)
+    branch(repo, "u", **{".gitattributes": "*.jpg binary\n"})
+    assert run(repo, "a", base="u")["batches"]
+
+
+@pytest.mark.parametrize("kind", ["blob", "link", "mode"])
+def test_file_types(repo: Path, kind: str) -> None:
+    for name in ("x", "y"):
+        git(repo, "checkout", "-qb", name, "start")
+        if kind == "blob":
+            (repo / "blob").write_bytes(b"\0" + name.encode())
+        elif kind == "link":
+            (repo / "link").symlink_to(name)
+        else:
+            (repo / "mode").write_text("same")
+            if name == "x":
+                (repo / "mode").chmod(0o755)
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", name)
+    assert run(repo, "xy", "--allow-overlapping-files")["pairwise"][0]["conflict"]
+
+
+def test_source_only(repo: Path) -> None:
+    import py_compile
+    import shutil
+
+    script = Path(train.__file__)
+    source = repo.parent / "metal_receipt.py"
+    shutil.copy(script, repo.parent / script.name)
+    shutil.copy(script.with_name(source.name), source)
+    dummy = repo.parent / "dummy.py"
+    dummy.write_text('raise RuntimeError("unexpected cache")')
+    py_compile.compile(
+        str(dummy),
+        cfile=importlib.util.cache_from_source(str(source)),
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        doraise=True,
+    )
+    subprocess.run([sys.executable, "-B", str(repo.parent / script.name), "--help"], check=True)
+
+
+def test_timeout_child(repo: Path) -> None:
+    import time
+
+    with pytest.raises(TimeoutError):
+        train.git(
+            repo,
+            "-c",
+            "alias.waitchild=!sleep 60 & echo $! > child; exit 0",
+            "waitchild",
+            timeout=0.4,
+        )
+    status = Path("/proc") / (repo / "child").read_text().strip() / "stat"
+    for _ in range(100):
+        try:
+            if status.read_text().split()[2] == "Z":
+                return
+        except FileNotFoundError:
+            return
+        time.sleep(0.01)
+    pytest.fail("child still running")
