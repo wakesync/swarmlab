@@ -348,9 +348,11 @@ def test_newton_rare_advances_and_separable_platt() -> None:
 
 
 def test_live_frontier_and_excluded_pass_population(tmp_path: Path) -> None:
+    from witness_signing import REJECT_CMD, sign_receipt
+
     a, _ = _history(4)
     limited = _receipt(a[0], 10).model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
-    oracle = _receipt(a[1], 5)
+    oracle = sign_receipt(_receipt(a[1], 5), _PROBLEM, a[1], hostile=(REJECT_CMD,))
     exploratory = _receipt(a[2], 50).model_copy(
         update={"evidence_level": EvidenceLevel.EXPLORATORY}
     )
