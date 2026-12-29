@@ -733,7 +733,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         start = time.monotonic()
 
         auth_header = self.headers.get("Authorization", "")
-        slot_id = gateway.validate_guest_auth(auth_header)
+        slot_id, stamp = gateway.authenticate_attempt(auth_header)
         if slot_id is None:
             gateway.record_telemetry(
                 slot_id="unknown",
@@ -838,6 +838,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                         method,
                         start,
                         slot_id,
+                        stamp,
                         attempt_label,
                         session_key,
                         body,
@@ -854,6 +855,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         method: str,
         start: float,
         slot_id: str,
+        stamp: tuple[int, int],
         attempt_label: str,
         session_key: str,
         body: bytes,
@@ -863,12 +865,8 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
         requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
 
-        run_id = gateway.slot_run(slot_id)
-        reservation = gateway.reserve_slot_budget(
-            slot_id=slot_id,
-            body=body,
-            requested_deadline=requested_deadline,
-            requested_budget=requested_budget,
+        run_id, reservation = gateway.reserve_attempt(
+            slot_id, stamp, body, requested_deadline, requested_budget
         )
         remaining_seconds, reserved_tokens, prompt_est, budget_error, budget_epoch = reservation
         if budget_error is not None:
@@ -1022,6 +1020,8 @@ class InferenceGatewayServer:
         self._slot_runs: dict[str, str] = {}
         self._slot_tokens: dict[str, str] = {}
         self._slots: dict[str, _SlotBudgetState] = {}
+        # Credential and attempt revisions survive budget deletion, including ABA changes.
+        self._admission: dict[str, tuple[int, int]] = {}
         self._budget_epoch = 0
         self._events: deque[GatewayTelemetryEvent] = deque(maxlen=config.max_telemetry_events)
         self._active_requests = 0
@@ -1092,8 +1092,16 @@ class InferenceGatewayServer:
                 len(self._slot_tokens) >= self.config.max_tracked_slots
             ):
                 raise ValueError("max_tracked_slots limit reached")
+            if self._slot_tokens.get(slot_id) != secret_token:
+                credential, attempt = self._admission.get(slot_id, (0, 0))
+                self._admission[slot_id] = credential + 1, attempt
             self._slot_tokens[slot_id] = secret_token
         return secret_token
+
+    def _advance_attempt(self, slot_id: str) -> None:
+        if slot_id in self._admission:
+            credential, attempt = self._admission[slot_id]
+            self._admission[slot_id] = credential, attempt + 1
 
     def bind_slot_run(self, slot_id: str, run_id: str) -> None:
         """Host-only attribution for a leased slot on a shared gateway."""
@@ -1102,11 +1110,14 @@ class InferenceGatewayServer:
                 raise ValueError("invalid slot or run ID")
             if self.config.run_id is not None and self.config.run_id != run_id:
                 raise ValueError("gateway is pinned to a different run")
+            if self._slot_runs.get(slot_id) != run_id:
+                self._advance_attempt(slot_id)
             self._slot_runs[slot_id] = run_id
 
     def unbind_slot_run(self, slot_id: str) -> None:
         with self._lock:
-            self._slot_runs.pop(slot_id, None)
+            if self._slot_runs.pop(slot_id, None) is not None:
+                self._advance_attempt(slot_id)
 
     def slot_run(self, slot_id: str) -> str | None:
         with self._lock:
@@ -1122,11 +1133,14 @@ class InferenceGatewayServer:
         if not _SLOT_SUFFIX_RE.fullmatch(slot_id):
             raise ValueError(f"invalid slot_id: {slot_id!r}")
         with self._lock:
+            self._advance_attempt(slot_id)
             self._slots.pop(slot_id, None)
 
     def reset_all_slot_budgets(self) -> None:
         """Host-only: re-arm every slot's wall clock and token counters."""
         with self._lock:
+            for slot_id in self._admission:
+                self._advance_attempt(slot_id)
             self._slots.clear()
 
     def slot_token(self, slot_id: str) -> str:
@@ -1231,6 +1245,36 @@ class InferenceGatewayServer:
             if hmac.compare_digest(candidate_bytes, expected_token.encode("utf-8")):
                 matched_slot = slot_id
         return matched_slot
+
+    def authenticate_attempt(self, header: str) -> tuple[str | None, tuple[int, int]]:
+        """Capture the credential and host attempt with the authentication decision."""
+        with self._lock:
+            slot_id = self.validate_guest_auth(header)
+            return slot_id, self._admission[slot_id] if slot_id is not None else (0, 0)
+
+    def reserve_attempt(
+        self,
+        slot_id: str,
+        stamp: tuple[int, int],
+        body: bytes,
+        requested_deadline: float | None,
+        requested_budget: int | None,
+    ) -> tuple[str | None, tuple[float, int, int, str | None, int]]:
+        """Fence stale handlers before creating a budget or reading run attribution."""
+        with self._lock:
+            credential, attempt = self._admission[slot_id]
+            if credential != stamp[0]:
+                raise RoutingError(401, "invalid_guest_token")
+            if attempt != stamp[1]:
+                raise RoutingError(409, "stale_slot_attempt")
+            run_id = self.slot_run(slot_id)
+            reservation = self.reserve_slot_budget(
+                slot_id=slot_id,
+                body=body,
+                requested_deadline=requested_deadline,
+                requested_budget=requested_budget,
+            )
+            return run_id, reservation
 
     def reserve_slot_budget(
         self,

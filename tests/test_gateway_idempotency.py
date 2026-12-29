@@ -252,3 +252,38 @@ def test_slot_byte_and_pending_limits_are_isolated(monkeypatch: pytest.MonkeyPat
         assert hit is None  # Byte-pressure eviction, then tombstone TTL expiration.
     with router.claim(victim, "a") as hit:
         assert hit == ok
+
+
+@pytest.mark.parametrize("change", ["reset", "all", "bind", "unbind", "rotate"])
+def test_fence_before_reservation(change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = Backend()
+    entered, resume = threading.Event(), threading.Event()
+    with b.serve() as url, gateway(url) as g, ThreadPoolExecutor(1) as pool:
+        g.bind_slot_run("one", "old")
+        allowed = g.is_path_allowed
+
+        def pause(path: str) -> bool:
+            entered.set()
+            assert resume.wait(5)
+            return allowed(path)
+
+        monkeypatch.setattr(g, "is_path_allowed", pause)
+        pending = pool.submit(request, g)
+        assert entered.wait(3)
+        if change == "reset":
+            g.reset_slot_budget("one")
+        elif change == "all":
+            g.reset_all_slot_budgets()
+        elif change == "bind":
+            g.bind_slot_run("one", "new")
+        elif change == "unbind":
+            g.unbind_slot_run("one")
+        else:
+            g.issue_slot_token("one")
+        resume.set()
+        assert pending.result()[0] == (401 if change == "rotate" else 409)
+        assert not b.calls and not g._slots and not g.router._slots
+        g.reset_slot_budget("one")
+        g.bind_slot_run("one", "fresh")
+        assert request(g) == (200, OK)
+        assert b.calls == 1
