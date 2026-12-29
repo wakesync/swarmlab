@@ -1,0 +1,3493 @@
+#!/usr/bin/env python3
+"""Bare-metal deterministic shard executor, aggregator, and merge-readiness gate.
+
+SwarmLab Phase 2 CI tooling (P2-CI-02). Pure Python stdlib plus
+``scripts/metal_receipt.py`` with fail-closed validation, isolated per-shard
+temp directories, hard process-group timeouts, bounded output capture, and
+self-verified SHA receipts.
+
+Subcommands:
+  run         Plan and execute deterministic test shards with isolated TMPDIR,
+              re-verify clean HEAD after completion, and emit self-verified
+              per-shard or full-suite receipts.
+  aggregate   Combine per-shard receipts across bare-metal nodes for one exact
+              (head_sha, total_shards, plan_digest) into a unified verified
+              swarmlab-metal-receipt/v1 receipt.
+  gate-check  Run read-only git merge-train conflict pre-flight plus strict
+              receipt verification as one fail-closed merge-readiness gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fnmatch
+import hmac
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import FrameType
+from typing import Final, Literal, cast
+
+_SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import metal_receipt  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Schema constants and explicit TigerStyle bounds
+# ---------------------------------------------------------------------------
+
+SHARD_RECEIPT_SCHEMA_VERSION: Final[Literal["swarmlab-shard-receipt/v1"]] = (
+    "swarmlab-shard-receipt/v1"
+)
+SHARD_RECEIPT_DIGEST_DOMAIN: Final[str] = "swarmlab-shard-receipt/v1"
+AGGREGATE_TEST_DIGEST_DOMAIN: Final[str] = "swarmlab-shard-aggregate-test/v1"
+RUN_REPORT_SCHEMA_VERSION: Final[Literal["swarmlab-shard-run/v1"]] = "swarmlab-shard-run/v1"
+GATE_CHECK_SCHEMA_VERSION: Final[Literal["swarmlab-gate-check/v1"]] = "swarmlab-gate-check/v1"
+
+EXIT_OK: Final[int] = metal_receipt.EXIT_OK
+EXIT_FAIL: Final[int] = metal_receipt.EXIT_FAIL
+EXIT_USAGE: Final[int] = metal_receipt.EXIT_USAGE
+
+MIN_SHARDS: Final[int] = metal_receipt.MIN_SHARDS
+MAX_SHARDS: Final[int] = metal_receipt.MAX_SHARDS
+MIN_WORKERS: Final[int] = 1
+MAX_WORKERS: Final[int] = 64
+DEFAULT_WORKERS: Final[int] = 1
+
+MIN_SHARD_TIMEOUT_S: Final[float] = 0.05
+MAX_SHARD_TIMEOUT_S: Final[float] = metal_receipt.MAX_DURATION_S
+DEFAULT_SHARD_TIMEOUT_S: Final[float] = 600.0
+
+MIN_OUTPUT_BYTES: Final[int] = 64
+MAX_OUTPUT_BYTES_LIMIT: Final[int] = 16 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_BYTES: Final[int] = 1 * 1024 * 1024
+_PIPE_READ_CHUNK_BYTES: Final[int] = 65_536
+
+MAX_SHARD_RECEIPT_BYTES: Final[int] = metal_receipt.MAX_RECEIPT_BYTES
+MAX_STATIC_COMMANDS_BYTES: Final[int] = 256 * 1024
+MAX_EXCLUDE_PATTERNS: Final[int] = 256
+MAX_DESELECT_PATTERNS: Final[int] = 256
+MAX_PATTERN_LEN: Final[int] = 512
+MAX_COMMAND_TOKENS: Final[int] = 128
+MAX_COMMAND_TOKEN_LEN: Final[int] = 4096
+MAX_TMP_CLEANUP_ENTRIES: Final[int] = 50_000
+MAX_DIRTY_PREVIEW: Final[int] = 50
+
+MIN_MAX_AGE_S: Final[float] = 1.0
+MAX_MAX_AGE_S: Final[float] = 7.0 * 86_400.0
+DEFAULT_MAX_AGE_S: Final[float] = 86_400.0
+MAX_FUTURE_SKEW_S: Final[float] = 300.0
+
+KILL_GRACE_S: Final[float] = 0.25
+KILL_REAP_S: Final[float] = 0.50
+POST_EXIT_DRAIN_S: Final[float] = 0.20
+POLL_INTERVAL_S: Final[float] = 0.05
+TIMEOUT_EXIT_CODE: Final[int] = 124
+
+_SHA40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_STAGE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,63}$")
+_SHARD_STAGE_PREFIX: Final[str] = "shard-"
+_RESERVED_AGGREGATE_STAGE_NAMES: Final[frozenset[str]] = frozenset({"test"})
+
+_EXPECTED_SHARD_RECEIPT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema_version",
+        "head_sha",
+        "base_sha",
+        "tree_dirty",
+        "host",
+        "shard_index",
+        "total_shards",
+        "plan_digest",
+        "files",
+        "started_at",
+        "finished_at",
+        "duration_s",
+        "exit_code",
+        "timed_out",
+        "output_digest",
+        "stdout_truncated",
+        "stderr_truncated",
+        "verdict",
+        "receipt_digest",
+    }
+)
+_EXPECTED_STAGE_KEYS: Final[frozenset[str]] = frozenset({"exit_code", "duration_s", "digest"})
+
+_SAFE_GIT_GLOBAL_ARGS: Final[tuple[str, ...]] = (
+    "--no-optional-locks",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "merge.default=text",
+    "-c",
+    "merge.renormalize=false",
+)
+
+# Sanitized child environment policy aligned with scripts/gate.py.
+_ALLOWED_ENV_KEYS: Final[tuple[str, ...]] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "VIRTUAL_ENV",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+)
+_ALLOWED_ENV_PREFIXES: Final[tuple[str, ...]] = (
+    "LC_",
+    "UV_",
+    "PYTHON",
+    "PYTEST_",
+    "RUFF_",
+    "PYRIGHT_",
+    "NODE_",
+    "NPM_",
+    "PNPM_",
+    "PIP_",
+    "CONDA_",
+    "MYPY_",
+    "SWARMLAB_",
+    "XDG_",
+)
+_EXCLUDED_ENV_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "SWARMLAB_FLOWS_DIR",
+        "SWARMLAB_GATE_TIMEOUT_SECONDS",
+        "PYTEST_CURRENT_TEST",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_VERSION",
+    }
+)
+_SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(^|_)(API_?KEYS?|ACCESS_?KEYS?|PRIVATE_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?"
+    r"|PASSWD|CREDENTIALS?|AUTH|COOKIES?)(_|$)",
+    re.IGNORECASE,
+)
+
+# Canonical static gate commands aligned with scripts/gate.py.
+DEFAULT_STATIC_GATE_COMMANDS: Final[dict[str, tuple[tuple[str, ...], ...]]] = {
+    "lint": (
+        ("uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"),
+        ("uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"),
+    ),
+    "types": (("uv", "run", "--locked", "pyright"),),
+    "quint": (
+        ("python3", "-B", "scripts/check_spec_drift.py"),
+        (
+            "uv",
+            "run",
+            "--locked",
+            "pytest",
+            "-s",
+            "tests/test_quint_specs.py::test_lifecycle_simulations",
+        ),
+    ),
+    "arch": (("uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"),),
+    "docs": (("uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"),),
+    "locks": (("uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"),),
+}
+
+
+# ---------------------------------------------------------------------------
+# Typed errors and process cancellation state
+# ---------------------------------------------------------------------------
+
+
+class SwarmCIRunnerError(metal_receipt.MetalReceiptError):
+    """Fail-closed runner error carrying a stable machine-readable reason code."""
+
+
+class RunnerCancelled(BaseException):
+    """Raised when SIGINT/SIGTERM interrupts an active shard run."""
+
+
+_cancel_requested = False
+_active_procs: set[subprocess.Popen[bytes]] = set()
+_active_procs_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Strict primitive validators (exact type checks, TigerStyle bounds)
+# ---------------------------------------------------------------------------
+
+
+def _reject_control_chars(value: str, field: str) -> None:
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
+            raise SwarmCIRunnerError(
+                "control_character",
+                f"{field} contains forbidden control or surrogate character U+{code:04X}",
+            )
+
+
+def _require_str(value: object, field: str, *, min_len: int = 1, max_len: int) -> str:
+    if type(value) is not str:
+        raise SwarmCIRunnerError("invalid_type", f"{field} must be str, got {type(value).__name__}")
+    _reject_control_chars(value, field)
+    if len(value) < min_len or len(value) > max_len:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"{field} length {len(value)} outside [{min_len}, {max_len}]",
+        )
+    return value
+
+
+def _require_strict_bool(value: object, field: str) -> bool:
+    if type(value) is not bool:
+        raise SwarmCIRunnerError(
+            "invalid_bool",
+            f"{field} must be strict bool, got {type(value).__name__}",
+        )
+    return value
+
+
+def _require_strict_int(value: object, field: str, *, min_val: int, max_val: int) -> int:
+    if type(value) is not int:
+        raise SwarmCIRunnerError(
+            "invalid_int",
+            f"{field} must be exact int (not bool), got {type(value).__name__}",
+        )
+    if value < min_val or value > max_val:
+        val_repr = str(value) if value.bit_length() <= 256 else f"<int:{value.bit_length()}bits>"
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"{field} value {val_repr} outside [{min_val}, {max_val}]",
+        )
+    return value
+
+
+def _require_finite_float(
+    value: object, field: str, *, min_val: float = 0.0, max_val: float
+) -> float:
+    if type(value) not in (int, float):
+        raise SwarmCIRunnerError(
+            "invalid_number",
+            f"{field} must be finite number (not bool), got {type(value).__name__}",
+        )
+    try:
+        num = float(cast(int | float, value))
+    except OverflowError as exc:
+        raise SwarmCIRunnerError(
+            "out_of_bounds", f"{field} numeric value overflows finite float range"
+        ) from exc
+    if not math.isfinite(num):
+        raise SwarmCIRunnerError("non_finite_number", f"{field} must be finite, got {value!r}")
+    if num < min_val or num > max_val:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"{field} value {num} outside [{min_val}, {max_val}]",
+        )
+    return 0.0 if num == 0.0 else num
+
+
+def _require_sha40(value: object, field: str) -> str:
+    text = _require_str(value, field, min_len=40, max_len=40)
+    if _SHA40_RE.fullmatch(text) is None:
+        raise SwarmCIRunnerError(
+            "invalid_sha",
+            f"{field} must be 40 lowercase hex chars, got {text!r}",
+        )
+    return text
+
+
+def _require_sha256(value: object, field: str) -> str:
+    text = _require_str(value, field, min_len=64, max_len=64)
+    if _SHA256_RE.fullmatch(text) is None:
+        raise SwarmCIRunnerError(
+            "invalid_digest",
+            f"{field} must be 64 lowercase hex chars, got {text!r}",
+        )
+    return text
+
+
+def _require_host(value: object, field: str = "host") -> str:
+    host = _require_str(value, field, min_len=1, max_len=metal_receipt.MAX_HOST_LEN)
+    if host != host.strip():
+        raise SwarmCIRunnerError("invalid_host", f"{field} must not have leading/trailing spaces")
+    return host
+
+
+def _require_stage_name(value: object, field: str = "stage_name") -> str:
+    name = _require_str(value, field, min_len=1, max_len=metal_receipt.MAX_STAGE_NAME_LEN)
+    if _STAGE_NAME_RE.fullmatch(name) is None or ".." in name:
+        raise SwarmCIRunnerError(
+            "invalid_stage_name",
+            f"{field} must match {_STAGE_NAME_RE.pattern!r} without '..', got {name!r}",
+        )
+    return name
+
+
+def _require_verdict(value: object, field: str = "verdict") -> metal_receipt.ReceiptVerdict:
+    text = _require_str(value, field, min_len=1, max_len=16)
+    if text == "PASSED":
+        return "PASSED"
+    if text == "FAILED":
+        return "FAILED"
+    raise SwarmCIRunnerError(
+        "invalid_verdict",
+        f"{field} must be one of {metal_receipt.VALID_VERDICTS}, got {text!r}",
+    )
+
+
+def _require_full_mode(value: object, field: str = "mode") -> Literal["full", "seq"]:
+    text = _require_str(value, field, min_len=1, max_len=16)
+    if text == "full":
+        return "full"
+    if text == "seq":
+        return "seq"
+    raise SwarmCIRunnerError(
+        "invalid_mode",
+        f"{field} must be 'full' or 'seq' for full-suite receipts, got {text!r}",
+    )
+
+
+def _require_any_mode(value: object, field: str = "mode") -> metal_receipt.ReceiptMode:
+    text = _require_str(value, field, min_len=1, max_len=16)
+    if text == "fast":
+        return "fast"
+    if text == "full":
+        return "full"
+    if text == "seq":
+        return "seq"
+    raise SwarmCIRunnerError(
+        "invalid_mode",
+        f"{field} must be one of {metal_receipt.VALID_MODES}, got {text!r}",
+    )
+
+
+def _parse_iso8601_tz(value: object, field: str) -> tuple[str, datetime]:
+    text = _require_str(value, field, min_len=10, max_len=metal_receipt.MAX_TIMESTAMP_LEN)
+    if text != text.strip():
+        raise SwarmCIRunnerError(
+            "invalid_timestamp", f"{field} must not have leading/trailing whitespace"
+        )
+    if "T" not in text and "t" not in text:
+        raise SwarmCIRunnerError(
+            "invalid_timestamp", f"{field} must be a full ISO-8601 datetime with 'T' separator"
+        )
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise SwarmCIRunnerError(
+            "invalid_timestamp", f"{field} is not valid ISO-8601: {text!r}"
+        ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise SwarmCIRunnerError(
+            "naive_timestamp", f"{field} must include an explicit timezone offset or 'Z'"
+        )
+    try:
+        dt.astimezone(UTC)
+    except OverflowError as exc:
+        raise SwarmCIRunnerError(
+            "out_of_bounds", f"{field} timestamp {text!r} overflows UTC range"
+        ) from exc
+    return text, dt
+
+
+def _validate_test_path(value: object, field: str = "test_file") -> str:
+    text = _require_str(value, field, min_len=1, max_len=metal_receipt.MAX_PATH_LEN)
+    if text != text.strip() or "\\" in text:
+        raise SwarmCIRunnerError(
+            "invalid_test_path", f"{field} must be a clean POSIX relative path: {text!r}"
+        )
+    if text.startswith("/") or text.startswith("-"):
+        raise SwarmCIRunnerError(
+            "invalid_test_path", f"{field} must not start with '/' or '-': {text!r}"
+        )
+    parts = text.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SwarmCIRunnerError(
+            "invalid_test_path", f"{field} contains forbidden path segment: {text!r}"
+        )
+    return text
+
+
+def _validate_pattern(value: object, field: str) -> str:
+    text = _require_str(value, field, min_len=1, max_len=MAX_PATTERN_LEN)
+    if text != text.strip() or "\\" in text:
+        raise SwarmCIRunnerError(
+            "invalid_pattern", f"{field} must be a clean POSIX pattern: {text!r}"
+        )
+    if text.startswith("/") or ".." in text.split("/"):
+        raise SwarmCIRunnerError(
+            "invalid_pattern", f"{field} must be repo-relative without '..': {text!r}"
+        )
+    return text
+
+
+def _validate_git_ref(value: object, field: str) -> str:
+    text = _require_str(value, field, min_len=1, max_len=metal_receipt.MAX_REF_LEN)
+    if text != text.strip() or any(ch.isspace() for ch in text):
+        raise SwarmCIRunnerError("invalid_ref", f"{field} must not contain whitespace: {text!r}")
+    if text.startswith("-"):
+        raise SwarmCIRunnerError("invalid_ref", f"{field} must not start with '-': {text!r}")
+    return text
+
+
+def _validate_command_tokens(tokens: object, field: str = "command") -> tuple[str, ...]:
+    if not isinstance(tokens, (list, tuple)):
+        raise SwarmCIRunnerError(
+            "invalid_command", f"{field} must be a list of strings, got {type(tokens).__name__}"
+        )
+    seq = cast(Sequence[object], tokens)
+    if len(seq) < 1 or len(seq) > MAX_COMMAND_TOKENS:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"{field} token count {len(seq)} outside [1, {MAX_COMMAND_TOKENS}]",
+        )
+    validated: list[str] = []
+    for idx, tok in enumerate(seq):
+        if type(tok) is not str:
+            raise SwarmCIRunnerError(
+                "invalid_command",
+                f"{field}[{idx}] must be str, got {type(tok).__name__}",
+            )
+        if "\x00" in tok:
+            raise SwarmCIRunnerError("control_character", f"{field}[{idx}] contains NUL byte")
+        if len(tok) > MAX_COMMAND_TOKEN_LEN:
+            raise SwarmCIRunnerError(
+                "out_of_bounds",
+                f"{field}[{idx}] length {len(tok)} exceeds {MAX_COMMAND_TOKEN_LEN}",
+            )
+        if idx == 0 and not tok.strip():
+            raise SwarmCIRunnerError("invalid_command", f"{field}[0] executable must not be empty")
+        validated.append(tok)
+    return tuple(validated)
+
+
+def _split_csv_strict(raw: str, field: str) -> list[str]:
+    _reject_control_chars(raw, field)
+    if not raw:
+        raise SwarmCIRunnerError("invalid_argument", f"{field} must not be empty")
+    items = raw.split(",")
+    for item in items:
+        if not item or item != item.strip():
+            raise SwarmCIRunnerError(
+                "invalid_argument",
+                f"{field} contains empty or whitespace-padded item in {raw!r}",
+            )
+    return items
+
+
+def _check_timestamp_freshness(
+    finished_at: str,
+    *,
+    now_dt: datetime,
+    max_age_s: float,
+    label: str = "receipt",
+) -> None:
+    clean_max_age = _require_finite_float(
+        max_age_s, "max_age_s", min_val=MIN_MAX_AGE_S, max_val=MAX_MAX_AGE_S
+    )
+    _, finished_dt = _parse_iso8601_tz(finished_at, f"{label}.finished_at")
+    try:
+        age_s = (now_dt.astimezone(UTC) - finished_dt.astimezone(UTC)).total_seconds()
+    except OverflowError as exc:
+        raise SwarmCIRunnerError(
+            "out_of_bounds", f"{label} timestamp delta overflows representable range"
+        ) from exc
+    if age_s > clean_max_age:
+        raise SwarmCIRunnerError(
+            "receipt_expired",
+            f"{label} finished_at {finished_at} is {age_s:.1f}s old (max allowed {clean_max_age:.1f}s)",
+        )
+    if age_s < -MAX_FUTURE_SKEW_S:
+        raise SwarmCIRunnerError(
+            "receipt_future_timestamp",
+            f"{label} finished_at {finished_at} is {-age_s:.1f}s in the future "
+            f"(max skew {MAX_FUTURE_SKEW_S:.1f}s)",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Safe git inspection (read-only, hardened flags, explicit timeouts)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GitRepoState:
+    """Verified read-only snapshot of repository HEAD, base SHA, and cleanliness."""
+
+    head_sha: str
+    base_sha: str
+    tree_dirty: bool
+    dirty_entries: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "head_sha": self.head_sha,
+            "base_sha": self.base_sha,
+            "tree_dirty": self.tree_dirty,
+            "dirty_entries": list(self.dirty_entries),
+        }
+
+
+def _safe_git_env() -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LC_ALL": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    home = os.environ.get("HOME")
+    if home:
+        env["HOME"] = home
+    return env
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    repo_dir: Path,
+    timeout_s: float,
+) -> subprocess.CompletedProcess[bytes]:
+    clean_timeout = _require_finite_float(
+        timeout_s,
+        "git_timeout_s",
+        min_val=metal_receipt.MIN_GIT_TIMEOUT_S,
+        max_val=metal_receipt.MAX_GIT_TIMEOUT_S,
+    )
+    metal_receipt.refuse_symlinks(repo_dir)
+    try:
+        st = os.lstat(repo_dir)
+    except FileNotFoundError as exc:
+        raise SwarmCIRunnerError(
+            "invalid_repo_dir", f"repo directory does not exist: {repo_dir}"
+        ) from exc
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error", f"unable to inspect repo directory {repo_dir}: {exc.strerror or exc}"
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise SwarmCIRunnerError("invalid_repo_dir", f"repo path is not a directory: {repo_dir}")
+
+    try:
+        proc = subprocess.run(
+            ["git", *_SAFE_GIT_GLOBAL_ARGS, *args],
+            cwd=repo_dir,
+            env=_safe_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=clean_timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise SwarmCIRunnerError("git_not_found", "git executable not found in PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SwarmCIRunnerError(
+            "git_timeout", f"git {' '.join(args[:3])} timed out after {clean_timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error", f"unable to execute git {' '.join(args[:3])}: {exc.strerror or exc}"
+        ) from exc
+    if (
+        len(proc.stdout) > metal_receipt.MAX_GIT_OUTPUT_BYTES
+        or len(proc.stderr) > metal_receipt.MAX_GIT_OUTPUT_BYTES
+    ):
+        raise SwarmCIRunnerError(
+            "git_output_too_large",
+            f"git output exceeded maximum of {metal_receipt.MAX_GIT_OUTPUT_BYTES} bytes",
+        )
+    return proc
+
+
+def inspect_git_state(
+    repo_dir: Path,
+    *,
+    base_ref: str | None = None,
+    base_sha: str | None = None,
+    timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+) -> GitRepoState:
+    """Resolve HEAD SHA, base SHA, and working-tree cleanliness fail-closed."""
+    if base_ref is not None and base_sha is not None:
+        raise SwarmCIRunnerError("invalid_argument", "base_ref and base_sha are mutually exclusive")
+
+    inside = _run_git(
+        ["rev-parse", "--is-inside-work-tree"], repo_dir=repo_dir, timeout_s=timeout_s
+    )
+    if inside.returncode != 0 or inside.stdout.decode("utf-8", errors="replace").strip() != "true":
+        detail = inside.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError(
+            "not_a_git_repo", f"{repo_dir} is not a git worktree: {detail or 'rev-parse failed'}"
+        )
+
+    head_proc = _run_git(
+        ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+    if head_proc.returncode != 0:
+        detail = head_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError("unknown_head", f"unable to resolve HEAD commit: {detail}")
+    head_sha = _require_sha40(
+        head_proc.stdout.decode("utf-8", errors="replace").strip(), "head_sha"
+    )
+
+    if base_sha is not None:
+        resolved_base = _require_sha40(base_sha, "base_sha")
+    elif base_ref is not None:
+        clean_ref = _validate_git_ref(base_ref, "base_ref")
+        base_proc = _run_git(
+            ["rev-parse", "--verify", "--end-of-options", f"{clean_ref}^{{commit}}"],
+            repo_dir=repo_dir,
+            timeout_s=timeout_s,
+        )
+        if base_proc.returncode != 0:
+            detail = base_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise SwarmCIRunnerError(
+                "unknown_ref", f"unable to resolve base ref {clean_ref!r}: {detail}"
+            )
+        resolved_base = _require_sha40(
+            base_proc.stdout.decode("utf-8", errors="replace").strip(), "base_sha"
+        )
+    else:
+        resolved_base = head_sha
+
+    status_proc = _run_git(
+        ["status", "--porcelain=v1", "--untracked-files=normal", "-z"],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+    if status_proc.returncode != 0:
+        detail = status_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError("git_error", f"git status failed: {detail}")
+
+    dirty_items: list[str] = []
+    if status_proc.stdout:
+        tokens = status_proc.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if not tok:
+                continue
+            entry = tok.decode("utf-8", errors="replace")
+            # Rename/copy entries consume an extra NUL-separated path token.
+            if len(entry) >= 2 and ("R" in entry[:2] or "C" in entry[:2]):
+                idx += 1
+            if len(dirty_items) < MAX_DIRTY_PREVIEW:
+                dirty_items.append(entry)
+    tree_dirty = bool(status_proc.stdout)
+    return GitRepoState(
+        head_sha=head_sha,
+        base_sha=resolved_base,
+        tree_dirty=tree_dirty,
+        dirty_entries=tuple(dirty_items),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Safe temp root validation & bounded non-following cleanup
+# ---------------------------------------------------------------------------
+
+
+def validate_tmp_root(tmp_root: Path) -> Path:
+    """Validate that ``tmp_root`` is a real, writable, non-symlink directory."""
+    raw_str = str(tmp_root)
+    _require_str(raw_str, "tmp_root", min_len=1, max_len=metal_receipt.MAX_PATH_LEN)
+    metal_receipt.refuse_symlinks(tmp_root)
+    try:
+        st = os.lstat(tmp_root)
+    except FileNotFoundError as exc:
+        raise SwarmCIRunnerError(
+            "invalid_tmp_root", f"tmp_root does not exist: {tmp_root}"
+        ) from exc
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error", f"unable to inspect tmp_root {tmp_root}: {exc.strerror or exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise SwarmCIRunnerError("symlink_rejected", f"refusing symlink tmp_root: {tmp_root}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SwarmCIRunnerError("invalid_tmp_root", f"tmp_root is not a directory: {tmp_root}")
+
+    resolved = tmp_root.resolve()
+    if resolved == resolved.parent:
+        raise SwarmCIRunnerError("invalid_tmp_root", "refusing filesystem root as tmp_root")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp_root, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SwarmCIRunnerError(
+                "symlink_rejected", f"refusing symlink tmp_root: {tmp_root}"
+            ) from exc
+        raise SwarmCIRunnerError(
+            "invalid_tmp_root", f"unable to open tmp_root {tmp_root}: {exc.strerror or exc}"
+        ) from exc
+    try:
+        fmode = os.fstat(fd).st_mode
+        if not stat.S_ISDIR(fmode):
+            raise SwarmCIRunnerError("invalid_tmp_root", f"tmp_root is not a directory: {tmp_root}")
+    finally:
+        os.close(fd)
+
+    if not os.access(tmp_root, os.W_OK | os.X_OK):
+        raise SwarmCIRunnerError(
+            "tmp_root_not_writable", f"tmp_root is not writable/searchable: {tmp_root}"
+        )
+    return tmp_root
+
+
+def resolve_tmp_root(*, tmp_root: Path | None, use_dev_shm: bool) -> Path:
+    """Resolve and strictly validate the base directory for isolated shard temp dirs."""
+    if tmp_root is not None and use_dev_shm:
+        raise SwarmCIRunnerError(
+            "invalid_argument", "--tmp-root and --use-dev-shm are mutually exclusive"
+        )
+    if use_dev_shm:
+        return validate_tmp_root(Path("/dev/shm"))
+    if tmp_root is not None:
+        return validate_tmp_root(tmp_root)
+    return validate_tmp_root(Path(tempfile.gettempdir()))
+
+
+def _safe_cleanup_dir(path: Path, *, max_entries: int = MAX_TMP_CLEANUP_ENTRIES) -> int:
+    """Remove a runner-owned temp directory bottom-up without following symlinks."""
+    try:
+        root_st = os.lstat(path)
+    except FileNotFoundError:
+        return 0
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise SwarmCIRunnerError(
+            "unsafe_cleanup_target", f"refusing cleanup of non-directory or symlink: {path}"
+        )
+
+    removed = 0
+
+    def _walk_and_remove(dir_path: Path) -> None:
+        nonlocal removed
+        # Make real runner-owned directory writable/searchable if a test tightened perms.
+        with contextlib.suppress(OSError):
+            os.chmod(dir_path, 0o700)
+        with os.scandir(dir_path) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if removed >= max_entries:
+                raise SwarmCIRunnerError(
+                    "cleanup_bound_exceeded",
+                    f"temp directory {path} exceeded cleanup bound of {max_entries} entries",
+                )
+            entry_path = Path(entry.path)
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                os.unlink(entry_path)
+                removed += 1
+            else:
+                _walk_and_remove(entry_path)
+        os.rmdir(dir_path)
+        removed += 1
+
+    _walk_and_remove(path)
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Deterministic test discovery + explicit exclusions + LPT shard planning
+# ---------------------------------------------------------------------------
+
+
+def discover_and_plan_shards(
+    repo_dir: Path,
+    *,
+    tests_dir: Path = Path("tests"),
+    shards: int = 1,
+    durations_path: Path | None = None,
+    durations: Mapping[str, float] | None = None,
+    default_duration_s: float = metal_receipt.DEFAULT_TEST_DURATION_S,
+    exclude_patterns: Sequence[str] = (),
+) -> metal_receipt.ShardPlan:
+    """Discover tests fail-closed, apply explicit exclusions, and plan LPT shards."""
+    clean_shards = _require_strict_int(shards, "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
+    clean_default_dur = _require_finite_float(
+        default_duration_s,
+        "default_duration_s",
+        min_val=0.0,
+        max_val=metal_receipt.MAX_DURATION_S,
+    )
+    if durations_path is not None and durations is not None:
+        raise SwarmCIRunnerError(
+            "invalid_argument", "durations_path and inline durations are mutually exclusive"
+        )
+    if len(exclude_patterns) > MAX_EXCLUDE_PATTERNS:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"exclude pattern count {len(exclude_patterns)} exceeds {MAX_EXCLUDE_PATTERNS}",
+        )
+    clean_excludes = tuple(_validate_pattern(p, "exclude") for p in exclude_patterns)
+
+    metal_receipt.refuse_symlinks(repo_dir)
+    resolved_repo = repo_dir.resolve()
+    full_tests_dir = tests_dir if tests_dir.is_absolute() else repo_dir / tests_dir
+    metal_receipt.refuse_symlinks(full_tests_dir)
+    resolved_tests = full_tests_dir.resolve()
+    try:
+        tests_rel = resolved_tests.relative_to(resolved_repo)
+    except ValueError as exc:
+        raise SwarmCIRunnerError(
+            "unsafe_tests_dir",
+            f"tests_dir {full_tests_dir} escapes repo_dir {repo_dir}",
+        ) from exc
+
+    discovered = metal_receipt.discover_test_files(full_tests_dir)
+    repo_rel_pairs: list[tuple[str, str]] = []
+    for _display, rel in discovered:
+        repo_rel = rel if tests_rel == Path(".") else (tests_rel / rel).as_posix()
+        _validate_test_path(repo_rel, "discovered test file")
+        repo_rel_pairs.append((repo_rel, rel))
+
+    filtered: list[tuple[str, str]] = []
+    for repo_rel, rel in sorted(repo_rel_pairs, key=lambda pair: pair[0]):
+        if any(
+            pat in (repo_rel, rel)
+            or fnmatch.fnmatchcase(repo_rel, pat)
+            or fnmatch.fnmatchcase(rel, pat)
+            for pat in clean_excludes
+        ):
+            continue
+        filtered.append((repo_rel, rel))
+
+    if not filtered:
+        raise SwarmCIRunnerError(
+            "no_test_files",
+            f"no test files remaining under {full_tests_dir} after applying exclusions",
+        )
+
+    raw_durations: Mapping[str, float] | None = None
+    if durations_path is not None:
+        raw_durations = metal_receipt.load_durations_file(durations_path)
+    elif durations is not None:
+        if len(durations) > metal_receipt.MAX_TEST_FILES:
+            raise SwarmCIRunnerError(
+                "out_of_bounds",
+                f"durations map size {len(durations)} exceeds {metal_receipt.MAX_TEST_FILES}",
+            )
+        validated_inline: dict[str, float] = {}
+        for key, raw_val in durations.items():
+            clean_key = _validate_test_path(key, "durations key")
+            validated_inline[clean_key] = _require_finite_float(
+                raw_val,
+                f"durations[{clean_key!r}]",
+                min_val=0.0,
+                max_val=metal_receipt.MAX_DURATION_S,
+            )
+        raw_durations = validated_inline
+
+    resolved_durations: dict[str, float] = {}
+    unknown_keys: list[str] = []
+    if raw_durations is not None:
+        matched_keys: set[str] = set()
+        for repo_rel, rel in filtered:
+            has_full = repo_rel in raw_durations
+            has_rel = repo_rel != rel and rel in raw_durations
+            if has_full and has_rel and raw_durations[repo_rel] != raw_durations[rel]:
+                raise SwarmCIRunnerError(
+                    "conflicting_durations",
+                    f"conflicting duration values for {repo_rel!r} and {rel!r}",
+                )
+            if has_full:
+                resolved_durations[repo_rel] = raw_durations[repo_rel]
+                matched_keys.add(repo_rel)
+            elif has_rel:
+                resolved_durations[repo_rel] = raw_durations[rel]
+                matched_keys.add(rel)
+        unknown_keys = sorted(k for k in raw_durations if k not in matched_keys)
+
+    label = tests_rel.as_posix() if tests_rel != Path(".") else "."
+    return metal_receipt.plan_shards(
+        [repo_rel for repo_rel, _ in filtered],
+        shards=clean_shards,
+        durations=resolved_durations if raw_durations is not None else None,
+        default_duration_s=clean_default_dur,
+        tests_dir_label=label,
+        extra_unknown_duration_keys=unknown_keys,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Process-group lifecycle & bounded subprocess execution
+# ---------------------------------------------------------------------------
+
+
+def _kill_process_group(pid: int, sig: int) -> None:
+    if pid <= 0:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return
+            raise
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
+        raise
+
+
+def _is_process_group_alive(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[bytes],
+    *,
+    grace_s: float = KILL_GRACE_S,
+    reap_s: float = KILL_REAP_S,
+) -> None:
+    """Terminate a process group cleanly: SIGTERM -> grace wait -> SIGKILL -> reap."""
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _kill_process_group(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_s)
+
+    _kill_process_group(proc.pid, sigkill)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=reap_s)
+
+    if os.name != "nt":
+        wait_end = time.monotonic() + reap_s
+        while time.monotonic() < wait_end and _is_process_group_alive(proc.pid):
+            _kill_process_group(proc.pid, sigkill)
+            time.sleep(0.015)
+
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
+
+
+@contextlib.contextmanager
+def _cancel_on_signals() -> Generator[list[int]]:
+    """Convert SIGINT/SIGTERM into clean process-group shutdown on the main thread."""
+    global _cancel_requested
+    received: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+
+    def _on_signal(signum: int, _frame: FrameType | None) -> None:
+        global _cancel_requested
+        if not received:
+            received.append(signum)
+            _cancel_requested = True
+
+    _cancel_requested = False
+    previous = {
+        signum: signal.signal(signum, _on_signal) for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield received
+        if received:
+            raise RunnerCancelled(f"interrupted by signal {received[0]}")
+    finally:
+        with _active_procs_lock:
+            left = list(_active_procs)
+            _active_procs.clear()
+        for proc in left:
+            _terminate_process_group(proc)
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
+def _is_allowed_env_key(key: str) -> bool:
+    if key in _EXCLUDED_ENV_KEYS or _SENSITIVE_ENV_KEY_RE.search(key):
+        return False
+    if key in _ALLOWED_ENV_KEYS:
+        return True
+    return key.startswith(_ALLOWED_ENV_PREFIXES)
+
+
+def _build_shard_env(
+    *,
+    shard_tmpdir: Path,
+    shard_index: int | None = None,
+    total_shards: int | None = None,
+    plan_digest: str | None = None,
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct a sanitized, bytecode-free, temp-isolated subprocess environment."""
+    parent = os.environ if source_env is None else source_env
+    env = {key: value for key, value in sorted(parent.items()) if _is_allowed_env_key(key)}
+    tmp_str = str(shard_tmpdir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONHASHSEED"] = "0"
+    env["TMPDIR"] = tmp_str
+    env["TMP"] = tmp_str
+    env["TEMP"] = tmp_str
+    env["PYTEST_DEBUG_TEMPROOT"] = tmp_str
+    if shard_index is not None:
+        env["SWARMLAB_SHARD_INDEX"] = str(shard_index)
+    if total_shards is not None:
+        env["SWARMLAB_SHARD_TOTAL"] = str(total_shards)
+    if plan_digest is not None:
+        env["SWARMLAB_SHARD_PLAN_DIGEST"] = plan_digest
+    return env
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedCommandOutcome:
+    """Result of one bounded-output, process-group-isolated subprocess run."""
+
+    exit_code: int
+    timed_out: bool
+    started_at: str
+    finished_at: str
+    duration_s: float
+    stdout: str
+    stderr: str
+    stdout_bytes: int
+    stderr_bytes: int
+    stdout_truncated: bool
+    stderr_truncated: bool
+    output_digest: str
+
+
+def _normalize_exit_code(returncode: int | None) -> int:
+    if returncode is None:
+        return EXIT_FAIL
+    if returncode < metal_receipt.MIN_EXIT_CODE:
+        return metal_receipt.MIN_EXIT_CODE
+    if returncode > metal_receipt.MAX_EXIT_CODE:
+        return metal_receipt.MAX_EXIT_CODE
+    return returncode
+
+
+def _drain_fd_nonblocking(
+    fd: int,
+    buf: bytearray,
+    *,
+    max_output_bytes: int,
+    total_bytes: int,
+    truncated: bool,
+) -> tuple[bool, int, bool]:
+    """Read available bytes from non-blocking ``fd``; return (eof, total_bytes, truncated)."""
+    while True:
+        try:
+            chunk = os.read(fd, _PIPE_READ_CHUNK_BYTES)
+        except BlockingIOError:
+            return False, total_bytes, truncated
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False, total_bytes, truncated
+            return True, total_bytes, truncated
+        if not chunk:
+            return True, total_bytes, truncated
+        total_bytes += len(chunk)
+        remaining_cap = max_output_bytes - len(buf)
+        if remaining_cap > 0:
+            buf.extend(chunk[:remaining_cap])
+        if total_bytes > max_output_bytes:
+            truncated = True
+
+
+def run_command_bounded(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> BoundedCommandOutcome:
+    """Run ``command`` in its own process group with hard timeout and bounded output capture."""
+    clean_cmd = _validate_command_tokens(command, "command")
+    clean_timeout = _require_finite_float(
+        timeout_s,
+        "timeout_s",
+        min_val=MIN_SHARD_TIMEOUT_S,
+        max_val=MAX_SHARD_TIMEOUT_S,
+    )
+    clean_cap = _require_strict_int(
+        max_output_bytes,
+        "max_output_bytes",
+        min_val=MIN_OUTPUT_BYTES,
+        max_val=MAX_OUTPUT_BYTES_LIMIT,
+    )
+
+    started_dt = datetime.now(UTC)
+    t0 = time.monotonic()
+    deadline = t0 + clean_timeout
+
+    with _active_procs_lock:
+        if _cancel_requested:
+            raise RunnerCancelled("run cancelled before starting command")
+        try:
+            proc = subprocess.Popen(
+                list(clean_cmd),
+                cwd=cwd,
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+            )
+        except OSError as exc:
+            elapsed = round(max(0.0, time.monotonic() - t0), 6)
+            finished_dt = started_dt + timedelta(seconds=elapsed)
+            err_text = f"failed to spawn command {clean_cmd[0]!r}: {exc.strerror or exc}"
+            err_bytes = err_text.encode("utf-8")[:clean_cap]
+            return BoundedCommandOutcome(
+                exit_code=127,
+                timed_out=False,
+                started_at=started_dt.isoformat(),
+                finished_at=finished_dt.isoformat(),
+                duration_s=elapsed,
+                stdout="",
+                stderr=err_bytes.decode("utf-8", errors="replace"),
+                stdout_bytes=0,
+                stderr_bytes=len(err_bytes),
+                stdout_truncated=False,
+                stderr_truncated=False,
+                output_digest=metal_receipt.digest_stage_output(b"", err_bytes),
+            )
+        _active_procs.add(proc)
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_total = 0
+    stderr_total = 0
+    stdout_truncated = False
+    stderr_truncated = False
+    timed_out = False
+    post_exit_deadline: float | None = None
+
+    assert proc.stdout is not None and proc.stderr is not None
+    sel = selectors.DefaultSelector()
+    try:
+        for stream_name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            sel.register(pipe, selectors.EVENT_READ, data=stream_name)
+
+        while True:
+            if _cancel_requested:
+                _terminate_process_group(proc)
+                raise RunnerCancelled("run cancelled during command execution")
+
+            now_mono = time.monotonic()
+            if now_mono >= deadline:
+                timed_out = True
+                _terminate_process_group(proc)
+                # Final non-blocking drain of whatever buffered before SIGKILL closed pipes.
+                for key in list(sel.get_map().values()):
+                    stream_name = cast(str, key.data)
+                    if stream_name == "stdout":
+                        _, stdout_total, stdout_truncated = _drain_fd_nonblocking(
+                            key.fd,
+                            stdout_buf,
+                            max_output_bytes=clean_cap,
+                            total_bytes=stdout_total,
+                            truncated=stdout_truncated,
+                        )
+                    else:
+                        _, stderr_total, stderr_truncated = _drain_fd_nonblocking(
+                            key.fd,
+                            stderr_buf,
+                            max_output_bytes=clean_cap,
+                            total_bytes=stderr_total,
+                            truncated=stderr_truncated,
+                        )
+                break
+
+            proc_rc = proc.poll()
+            if proc_rc is not None and not sel.get_map():
+                break
+            if proc_rc is not None and post_exit_deadline is None:
+                post_exit_deadline = min(deadline, now_mono + POST_EXIT_DRAIN_S)
+            if post_exit_deadline is not None and now_mono >= post_exit_deadline:
+                # Leader exited, but a stray descendant is holding stdout/stderr open.
+                _terminate_process_group(proc)
+                break
+
+            active_deadline = deadline if post_exit_deadline is None else post_exit_deadline
+            wait_s = max(0.001, min(POLL_INTERVAL_S, active_deadline - now_mono))
+            if sel.get_map():
+                ready = sel.select(timeout=wait_s)
+                for key, _events in ready:
+                    stream_name = cast(str, key.data)
+                    if stream_name == "stdout":
+                        eof, stdout_total, stdout_truncated = _drain_fd_nonblocking(
+                            key.fd,
+                            stdout_buf,
+                            max_output_bytes=clean_cap,
+                            total_bytes=stdout_total,
+                            truncated=stdout_truncated,
+                        )
+                    else:
+                        eof, stderr_total, stderr_truncated = _drain_fd_nonblocking(
+                            key.fd,
+                            stderr_buf,
+                            max_output_bytes=clean_cap,
+                            total_bytes=stderr_total,
+                            truncated=stderr_truncated,
+                        )
+                    if eof:
+                        sel.unregister(key.fileobj)
+            else:
+                time.sleep(wait_s)
+
+        # Ensure no orphaned child processes survive in the shard's process group.
+        if _is_process_group_alive(proc.pid):
+            _terminate_process_group(proc)
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    finally:
+        sel.close()
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+        with _active_procs_lock:
+            _active_procs.discard(proc)
+
+    elapsed = round(max(0.0, time.monotonic() - t0), 6)
+    finished_dt = started_dt + timedelta(seconds=elapsed)
+    exit_code = TIMEOUT_EXIT_CODE if timed_out else _normalize_exit_code(proc.returncode)
+    out_bytes = bytes(stdout_buf)
+    err_bytes = bytes(stderr_buf)
+    return BoundedCommandOutcome(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        started_at=started_dt.isoformat(),
+        finished_at=finished_dt.isoformat(),
+        duration_s=elapsed,
+        stdout=out_bytes.decode("utf-8", errors="replace"),
+        stderr=err_bytes.decode("utf-8", errors="replace"),
+        stdout_bytes=stdout_total,
+        stderr_bytes=stderr_total,
+        stdout_truncated=stdout_truncated,
+        stderr_truncated=stderr_truncated,
+        output_digest=metal_receipt.digest_stage_output(out_bytes, err_bytes),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-shard receipt schema (swarmlab-shard-receipt/v1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ShardReceipt:
+    """Immutable, digest-sealed per-shard verification receipt for multi-node CI."""
+
+    schema_version: Literal["swarmlab-shard-receipt/v1"]
+    head_sha: str
+    base_sha: str
+    tree_dirty: bool
+    host: str
+    shard_index: int
+    total_shards: int
+    plan_digest: str
+    files: tuple[str, ...]
+    started_at: str
+    finished_at: str
+    duration_s: float
+    exit_code: int
+    timed_out: bool
+    output_digest: str
+    stdout_truncated: bool
+    stderr_truncated: bool
+    verdict: metal_receipt.ReceiptVerdict
+    receipt_digest: str
+
+    def body_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "head_sha": self.head_sha,
+            "base_sha": self.base_sha,
+            "tree_dirty": self.tree_dirty,
+            "host": self.host,
+            "shard_index": self.shard_index,
+            "total_shards": self.total_shards,
+            "plan_digest": self.plan_digest,
+            "files": list(self.files),
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_s": self.duration_s,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "output_digest": self.output_digest,
+            "stdout_truncated": self.stdout_truncated,
+            "stderr_truncated": self.stderr_truncated,
+            "verdict": self.verdict,
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        out = self.body_dict()
+        out["receipt_digest"] = self.receipt_digest
+        return out
+
+
+def compute_shard_receipt_digest(body: Mapping[str, object]) -> str:
+    expected_keys = _EXPECTED_SHARD_RECEIPT_KEYS - {"receipt_digest"}
+    actual_keys = frozenset(body.keys())
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        raise SwarmCIRunnerError(
+            "invalid_body_keys",
+            f"shard receipt body keys mismatch (missing={missing}, extra={extra})",
+        )
+    return metal_receipt.canonical_domain_sha256(SHARD_RECEIPT_DIGEST_DOMAIN, body)
+
+
+def build_shard_receipt(
+    *,
+    head_sha: str,
+    base_sha: str,
+    tree_dirty: bool,
+    host: str,
+    shard_index: int,
+    total_shards: int,
+    plan_digest: str,
+    files: Sequence[str],
+    started_at: str,
+    finished_at: str,
+    duration_s: float,
+    exit_code: int,
+    timed_out: bool,
+    output_digest: str,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    verdict: metal_receipt.ReceiptVerdict | None = None,
+) -> ShardReceipt:
+    """Strictly validate all fields and seal a swarmlab-shard-receipt/v1 record."""
+    clean_head = _require_sha40(head_sha, "head_sha")
+    clean_base = _require_sha40(base_sha, "base_sha")
+    clean_dirty = _require_strict_bool(tree_dirty, "tree_dirty")
+    clean_host = _require_host(host, "host")
+    clean_total = _require_strict_int(
+        total_shards, "total_shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS
+    )
+    clean_index = _require_strict_int(shard_index, "shard_index", min_val=1, max_val=clean_total)
+    clean_plan_digest = _require_sha256(plan_digest, "plan_digest")
+
+    if len(files) < 1 or len(files) > metal_receipt.MAX_TEST_FILES:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"shard files count {len(files)} outside [1, {metal_receipt.MAX_TEST_FILES}]",
+        )
+    validated_files = [_validate_test_path(f, "files item") for f in files]
+    if len(set(validated_files)) != len(validated_files):
+        raise SwarmCIRunnerError("duplicate_test_file", "shard files list contains duplicates")
+    sorted_files = tuple(sorted(validated_files))
+
+    clean_started, started_dt = _parse_iso8601_tz(started_at, "started_at")
+    clean_finished, finished_dt = _parse_iso8601_tz(finished_at, "finished_at")
+    try:
+        if finished_dt < started_dt:
+            raise SwarmCIRunnerError("invalid_timestamp_order", "finished_at must be >= started_at")
+        span_s = (finished_dt - started_dt).total_seconds()
+    except OverflowError as exc:
+        raise SwarmCIRunnerError(
+            "out_of_bounds", f"timestamp arithmetic overflows representable date range: {exc}"
+        ) from exc
+    if span_s > metal_receipt.MAX_DURATION_S:
+        raise SwarmCIRunnerError(
+            "out_of_bounds", f"elapsed span {span_s:.3f}s exceeds {metal_receipt.MAX_DURATION_S}s"
+        )
+    clean_duration = _require_finite_float(
+        duration_s, "duration_s", min_val=0.0, max_val=metal_receipt.MAX_DURATION_S
+    )
+    if abs(clean_duration - span_s) > metal_receipt.DURATION_SPAN_TOLERANCE_S:
+        raise SwarmCIRunnerError(
+            "duration_span_mismatch",
+            f"duration_s ({clean_duration:.3f}s) differs from (finished_at - started_at) "
+            f"({span_s:.3f}s) by more than {metal_receipt.DURATION_SPAN_TOLERANCE_S}s",
+        )
+
+    clean_exit = _require_strict_int(
+        exit_code,
+        "exit_code",
+        min_val=metal_receipt.MIN_EXIT_CODE,
+        max_val=metal_receipt.MAX_EXIT_CODE,
+    )
+    clean_timed_out = _require_strict_bool(timed_out, "timed_out")
+    clean_output_digest = _require_sha256(output_digest, "output_digest")
+    clean_out_trunc = _require_strict_bool(stdout_truncated, "stdout_truncated")
+    clean_err_trunc = _require_strict_bool(stderr_truncated, "stderr_truncated")
+
+    derived_verdict: metal_receipt.ReceiptVerdict = (
+        "FAILED" if (clean_dirty or clean_exit != 0 or clean_timed_out) else "PASSED"
+    )
+    if verdict is not None:
+        explicit_verdict = _require_verdict(verdict, "verdict")
+        if explicit_verdict != derived_verdict:
+            raise SwarmCIRunnerError(
+                "inconsistent_verdict",
+                f"verdict {explicit_verdict!r} contradicts shard receipt state "
+                f"(tree_dirty={clean_dirty}, exit_code={clean_exit}, timed_out={clean_timed_out})",
+            )
+        clean_verdict = explicit_verdict
+    else:
+        clean_verdict = derived_verdict
+
+    body: dict[str, object] = {
+        "schema_version": SHARD_RECEIPT_SCHEMA_VERSION,
+        "head_sha": clean_head,
+        "base_sha": clean_base,
+        "tree_dirty": clean_dirty,
+        "host": clean_host,
+        "shard_index": clean_index,
+        "total_shards": clean_total,
+        "plan_digest": clean_plan_digest,
+        "files": list(sorted_files),
+        "started_at": clean_started,
+        "finished_at": clean_finished,
+        "duration_s": clean_duration,
+        "exit_code": clean_exit,
+        "timed_out": clean_timed_out,
+        "output_digest": clean_output_digest,
+        "stdout_truncated": clean_out_trunc,
+        "stderr_truncated": clean_err_trunc,
+        "verdict": clean_verdict,
+    }
+    digest = compute_shard_receipt_digest(body)
+    return ShardReceipt(
+        schema_version=SHARD_RECEIPT_SCHEMA_VERSION,
+        head_sha=clean_head,
+        base_sha=clean_base,
+        tree_dirty=clean_dirty,
+        host=clean_host,
+        shard_index=clean_index,
+        total_shards=clean_total,
+        plan_digest=clean_plan_digest,
+        files=sorted_files,
+        started_at=clean_started,
+        finished_at=clean_finished,
+        duration_s=clean_duration,
+        exit_code=clean_exit,
+        timed_out=clean_timed_out,
+        output_digest=clean_output_digest,
+        stdout_truncated=clean_out_trunc,
+        stderr_truncated=clean_err_trunc,
+        verdict=clean_verdict,
+        receipt_digest=digest,
+    )
+
+
+def parse_and_validate_shard_receipt(raw: bytes | str) -> ShardReceipt:
+    """Strictly parse and digest-verify a swarmlab-shard-receipt/v1 payload."""
+    if isinstance(raw, bytes):
+        if len(raw) > MAX_SHARD_RECEIPT_BYTES:
+            raise SwarmCIRunnerError(
+                "payload_too_large",
+                f"shard receipt payload exceeds {MAX_SHARD_RECEIPT_BYTES} bytes",
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SwarmCIRunnerError(
+                "invalid_utf8", f"shard receipt is not valid UTF-8: {exc}"
+            ) from exc
+    else:
+        text = raw
+
+    parsed = metal_receipt.loads_strict_json(text, max_bytes=MAX_SHARD_RECEIPT_BYTES)
+    if not isinstance(parsed, dict):
+        raise SwarmCIRunnerError(
+            "invalid_receipt",
+            f"shard receipt root must be a JSON object, got {type(parsed).__name__}",
+        )
+    obj = cast(dict[str, object], parsed)
+    keys = set(obj.keys())
+    missing = sorted(_EXPECTED_SHARD_RECEIPT_KEYS - keys)
+    if missing:
+        raise SwarmCIRunnerError(
+            "missing_fields", f"shard receipt missing required fields: {missing}"
+        )
+    extra = sorted(keys - _EXPECTED_SHARD_RECEIPT_KEYS)
+    if extra:
+        raise SwarmCIRunnerError(
+            "unknown_fields", f"shard receipt has unknown extra fields: {extra}"
+        )
+
+    schema_version = _require_str(obj["schema_version"], "schema_version", min_len=1, max_len=64)
+    if schema_version != SHARD_RECEIPT_SCHEMA_VERSION:
+        raise SwarmCIRunnerError(
+            "unsupported_schema",
+            f"expected schema_version {SHARD_RECEIPT_SCHEMA_VERSION!r}, got {schema_version!r}",
+        )
+
+    raw_files = obj["files"]
+    if not isinstance(raw_files, list):
+        raise SwarmCIRunnerError(
+            "invalid_files", f"files must be a list, got {type(raw_files).__name__}"
+        )
+    file_items = cast(list[object], raw_files)
+    validated_files = [_validate_test_path(item, "files item") for item in file_items]
+    if validated_files != sorted(validated_files):
+        raise SwarmCIRunnerError(
+            "inconsistent_files", "shard receipt files must be sorted lexicographically"
+        )
+
+    receipt_digest = _require_sha256(obj["receipt_digest"], "receipt_digest")
+
+    receipt = build_shard_receipt(
+        head_sha=cast(str, obj["head_sha"]),
+        base_sha=cast(str, obj["base_sha"]),
+        tree_dirty=cast(bool, obj["tree_dirty"]),
+        host=cast(str, obj["host"]),
+        shard_index=cast(int, obj["shard_index"]),
+        total_shards=cast(int, obj["total_shards"]),
+        plan_digest=cast(str, obj["plan_digest"]),
+        files=validated_files,
+        started_at=cast(str, obj["started_at"]),
+        finished_at=cast(str, obj["finished_at"]),
+        duration_s=cast(float, obj["duration_s"]),
+        exit_code=cast(int, obj["exit_code"]),
+        timed_out=cast(bool, obj["timed_out"]),
+        output_digest=cast(str, obj["output_digest"]),
+        stdout_truncated=cast(bool, obj["stdout_truncated"]),
+        stderr_truncated=cast(bool, obj["stderr_truncated"]),
+        verdict=cast(metal_receipt.ReceiptVerdict, obj["verdict"]),
+    )
+    if not hmac.compare_digest(receipt_digest, receipt.receipt_digest):
+        raise SwarmCIRunnerError(
+            "digest_mismatch",
+            f"shard receipt_digest mismatch: expected {receipt.receipt_digest}, got {receipt_digest}",
+        )
+    return receipt
+
+
+def write_shard_receipt_atomic(path: Path, receipt: ShardReceipt) -> Path:
+    """Self-verify serialized shard receipt bytes and persist atomically."""
+    rendered = (
+        json.dumps(
+            receipt.to_dict(),
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    encoded = rendered.encode("utf-8")
+    parse_and_validate_shard_receipt(encoded)
+    metal_receipt.write_file_atomic(path, encoded, max_bytes=MAX_SHARD_RECEIPT_BYTES)
+    return path
+
+
+def verify_shard_receipt_file(
+    path: Path,
+    *,
+    expected_head_sha: str | None = None,
+    expected_total_shards: int | None = None,
+    expected_plan_digest: str | None = None,
+    require_passing: bool = True,
+    now_dt: datetime | None = None,
+    max_age_s: float | None = None,
+) -> ShardReceipt:
+    """Read and fail-closed validate a per-shard receipt file."""
+    raw = metal_receipt.read_regular_file(path, max_bytes=MAX_SHARD_RECEIPT_BYTES)
+    receipt = parse_and_validate_shard_receipt(raw)
+
+    if expected_head_sha is not None:
+        clean_sha = _require_sha40(expected_head_sha, "expected_head_sha")
+        if not hmac.compare_digest(receipt.head_sha, clean_sha):
+            raise SwarmCIRunnerError(
+                "head_sha_mismatch",
+                f"shard receipt head_sha {receipt.head_sha} != expected {clean_sha}",
+            )
+    if expected_total_shards is not None:
+        clean_total = _require_strict_int(
+            expected_total_shards, "expected_total_shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS
+        )
+        if receipt.total_shards != clean_total:
+            raise SwarmCIRunnerError(
+                "total_shards_mismatch",
+                f"shard receipt total_shards {receipt.total_shards} != expected {clean_total}",
+            )
+    if expected_plan_digest is not None:
+        clean_plan = _require_sha256(expected_plan_digest, "expected_plan_digest")
+        if not hmac.compare_digest(receipt.plan_digest, clean_plan):
+            raise SwarmCIRunnerError(
+                "plan_digest_mismatch",
+                f"shard receipt plan_digest {receipt.plan_digest} != expected {clean_plan}",
+            )
+    if require_passing:
+        if receipt.tree_dirty:
+            raise SwarmCIRunnerError("dirty_tree", "shard receipt reports tree_dirty=true")
+        if receipt.verdict != "PASSED" or receipt.exit_code != 0 or receipt.timed_out:
+            raise SwarmCIRunnerError(
+                "shard_failed",
+                f"shard {receipt.shard_index}/{receipt.total_shards} failed "
+                f"(verdict={receipt.verdict}, exit_code={receipt.exit_code}, "
+                f"timed_out={receipt.timed_out})",
+            )
+    if max_age_s is not None:
+        ref_now = datetime.now(UTC) if now_dt is None else now_dt
+        _check_timestamp_freshness(
+            receipt.finished_at,
+            now_dt=ref_now,
+            max_age_s=max_age_s,
+            label=f"shard {receipt.shard_index}/{receipt.total_shards}",
+        )
+    return receipt
+
+
+# ---------------------------------------------------------------------------
+# Static stage validation and loading helpers
+# ---------------------------------------------------------------------------
+
+
+def _validate_stage_result_map(
+    raw: object,
+    *,
+    require_all_static_passing: bool,
+) -> dict[str, metal_receipt.StageResult]:
+    if not isinstance(raw, Mapping):
+        raise SwarmCIRunnerError(
+            "invalid_stages", f"static stages must be an object, got {type(raw).__name__}"
+        )
+    mapping = cast(Mapping[object, object], raw)
+    if len(mapping) < metal_receipt.MIN_STAGES or len(mapping) > metal_receipt.MAX_STAGES:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"static stages count {len(mapping)} outside "
+            f"[{metal_receipt.MIN_STAGES}, {metal_receipt.MAX_STAGES}]",
+        )
+    out: dict[str, metal_receipt.StageResult] = {}
+    for raw_name, raw_entry in mapping.items():
+        name = _require_stage_name(raw_name, "static stage name")
+        if name in _RESERVED_AGGREGATE_STAGE_NAMES or name.startswith(_SHARD_STAGE_PREFIX):
+            raise SwarmCIRunnerError(
+                "conflicting_stage_name",
+                f"static stages must not contain reserved test/shard stage {name!r}",
+            )
+        if name in out:
+            raise SwarmCIRunnerError("duplicate_stage", f"duplicate stage name: {name!r}")
+        if isinstance(raw_entry, metal_receipt.StageResult):
+            item: Mapping[str, object] = raw_entry.to_dict()
+        elif isinstance(raw_entry, Mapping):
+            item = cast(Mapping[str, object], raw_entry)
+        else:
+            raise SwarmCIRunnerError(
+                "invalid_stage",
+                f"stages[{name!r}] must be an object, got {type(raw_entry).__name__}",
+            )
+        keys = set(item.keys())
+        missing = sorted(_EXPECTED_STAGE_KEYS - keys)
+        if missing:
+            raise SwarmCIRunnerError(
+                "missing_fields", f"stages[{name!r}] missing required fields: {missing}"
+            )
+        extra = sorted(keys - _EXPECTED_STAGE_KEYS)
+        if extra:
+            raise SwarmCIRunnerError(
+                "unknown_fields", f"stages[{name!r}] has unknown extra fields: {extra}"
+            )
+        entry = metal_receipt.StageResult(
+            exit_code=_require_strict_int(
+                item["exit_code"],
+                f"stages[{name!r}].exit_code",
+                min_val=metal_receipt.MIN_EXIT_CODE,
+                max_val=metal_receipt.MAX_EXIT_CODE,
+            ),
+            duration_s=_require_finite_float(
+                item["duration_s"],
+                f"stages[{name!r}].duration_s",
+                min_val=0.0,
+                max_val=metal_receipt.MAX_DURATION_S,
+            ),
+            digest=_require_sha256(item["digest"], f"stages[{name!r}].digest"),
+        )
+        if require_all_static_passing and entry.exit_code != 0:
+            raise SwarmCIRunnerError(
+                "failed_static_stage",
+                f"static stage {name!r} has non-zero exit_code {entry.exit_code}",
+            )
+        out[name] = entry
+
+    if require_all_static_passing:
+        missing_static = [s for s in metal_receipt.SWARMLAB_STATIC_STAGES if s not in out]
+        if missing_static:
+            raise SwarmCIRunnerError(
+                "missing_static_stages",
+                f"missing required static stages: {missing_static}",
+            )
+    return {name: out[name] for name in sorted(out)}
+
+
+def _load_static_stages_source(
+    *,
+    head_sha: str,
+    base_sha: str,
+    static_receipt_path: Path | None = None,
+    static_stages_file: Path | None = None,
+    static_stages_json: str | None = None,
+    static_stages: Mapping[str, metal_receipt.StageResult | Mapping[str, object]] | None = None,
+    now_dt: datetime | None = None,
+    max_age_s: float | None = None,
+) -> tuple[dict[str, metal_receipt.StageResult], datetime | None, datetime | None]:
+    """Load and fail-closed verify static stages from exactly one source."""
+    sources = sum(
+        x is not None
+        for x in (static_receipt_path, static_stages_file, static_stages_json, static_stages)
+    )
+    if sources == 0:
+        raise SwarmCIRunnerError(
+            "missing_static_stages",
+            "emitting a full swarmlab-metal-receipt/v1 requires verified static stages "
+            "(--static-receipt, --static-stages-file, --static-stages-json, or --run-static-gates)",
+        )
+    if sources > 1:
+        raise SwarmCIRunnerError(
+            "invalid_argument",
+            "provide only one static stages source",
+        )
+
+    if static_receipt_path is not None:
+        verified = metal_receipt.verify_receipt_file(
+            static_receipt_path,
+            expected_sha=head_sha,
+            require_mode="fast",
+        )
+        if not hmac.compare_digest(verified.base_sha, base_sha):
+            raise SwarmCIRunnerError(
+                "base_sha_mismatch",
+                f"static receipt base_sha {verified.base_sha} != shard base_sha {base_sha}",
+            )
+        if max_age_s is not None:
+            ref_now = datetime.now(UTC) if now_dt is None else now_dt
+            _check_timestamp_freshness(
+                verified.finished_at,
+                now_dt=ref_now,
+                max_age_s=max_age_s,
+                label="static_receipt",
+            )
+        validated = _validate_stage_result_map(verified.stages, require_all_static_passing=True)
+        _, s_dt = _parse_iso8601_tz(verified.started_at, "static_receipt.started_at")
+        _, f_dt = _parse_iso8601_tz(verified.finished_at, "static_receipt.finished_at")
+        return validated, s_dt, f_dt
+
+    if static_stages_file is not None:
+        raw_bytes = metal_receipt.read_regular_file(
+            static_stages_file, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
+        )
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SwarmCIRunnerError(
+                "invalid_utf8", f"static stages file is not valid UTF-8: {exc}"
+            ) from exc
+        parsed = metal_receipt.loads_strict_json(
+            raw_text, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
+        )
+        return _validate_stage_result_map(parsed, require_all_static_passing=True), None, None
+
+    if static_stages_json is not None:
+        parsed = metal_receipt.loads_strict_json(
+            static_stages_json, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
+        )
+        return _validate_stage_result_map(parsed, require_all_static_passing=True), None, None
+
+    assert static_stages is not None
+    return _validate_stage_result_map(static_stages, require_all_static_passing=True), None, None
+
+
+def _parse_static_commands_json(raw_json: str) -> dict[str, tuple[tuple[str, ...], ...]]:
+    parsed = metal_receipt.loads_strict_json(raw_json, max_bytes=MAX_STATIC_COMMANDS_BYTES)
+    if not isinstance(parsed, dict):
+        raise SwarmCIRunnerError("invalid_argument", "static_commands_json must be a JSON object")
+    obj = cast(dict[str, object], parsed)
+    if not obj or len(obj) > metal_receipt.MAX_STAGES:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"static_commands_json stage count {len(obj)} outside [1, {metal_receipt.MAX_STAGES}]",
+        )
+    out: dict[str, tuple[tuple[str, ...], ...]] = {}
+    for raw_name, raw_spec in obj.items():
+        name = _require_stage_name(raw_name, "static command stage")
+        if name in _RESERVED_AGGREGATE_STAGE_NAMES or name.startswith(_SHARD_STAGE_PREFIX):
+            raise SwarmCIRunnerError(
+                "conflicting_stage_name",
+                f"static command stage name must not be reserved {name!r}",
+            )
+        if isinstance(raw_spec, list):
+            spec_list = cast(list[object], raw_spec)
+            if spec_list and isinstance(spec_list[0], list):
+                if len(spec_list) > MAX_COMMAND_TOKENS:
+                    raise SwarmCIRunnerError(
+                        "out_of_bounds",
+                        f"static_commands[{name!r}] command count {len(spec_list)} exceeds "
+                        f"{MAX_COMMAND_TOKENS}",
+                    )
+                out[name] = tuple(
+                    _validate_command_tokens(cmd, f"static_commands[{name!r}][{i}]")
+                    for i, cmd in enumerate(spec_list)
+                )
+            else:
+                out[name] = (_validate_command_tokens(spec_list, f"static_commands[{name!r}]"),)
+        else:
+            raise SwarmCIRunnerError(
+                "invalid_command",
+                f"static_commands[{name!r}] must be a command array, got {type(raw_spec).__name__}",
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Shard execution engine (`run` subcommand)
+# ---------------------------------------------------------------------------
+
+
+def _shard_stage_name(index: int, total: int) -> str:
+    return f"{_SHARD_STAGE_PREFIX}{index:02d}-of-{total:02d}"
+
+
+def _shard_receipt_filename(index: int, total: int) -> str:
+    return f"shard-{index:02d}-of-{total:02d}.json"
+
+
+def _compute_unified_test_stage(
+    shard_receipts: Sequence[ShardReceipt],
+    *,
+    plan_digest: str,
+    total_shards: int,
+    wall_span_s: float,
+) -> metal_receipt.StageResult:
+    ordered = sorted(shard_receipts, key=lambda item: item.shard_index)
+    digest_payload: dict[str, object] = {
+        "plan_digest": plan_digest,
+        "total_shards": total_shards,
+        "shards": [
+            {
+                "index": s.shard_index,
+                "files": list(s.files),
+                "exit_code": s.exit_code,
+                "output_digest": s.output_digest,
+                "receipt_digest": s.receipt_digest,
+            }
+            for s in ordered
+        ],
+    }
+    test_digest = metal_receipt.canonical_domain_sha256(
+        AGGREGATE_TEST_DIGEST_DOMAIN, digest_payload
+    )
+    first_fail = next((s.exit_code for s in ordered if s.exit_code != 0), 0)
+    if first_fail == 0 and any(s.timed_out for s in ordered):
+        first_fail = TIMEOUT_EXIT_CODE
+    max_shard_dur = max((s.duration_s for s in ordered), default=0.0)
+    bounded_dur = round(min(max_shard_dur, wall_span_s), 6) if wall_span_s > 0.0 else 0.0
+    return metal_receipt.StageResult(
+        exit_code=first_fail,
+        duration_s=bounded_dur,
+        digest=test_digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ShardRunRecord:
+    """In-memory execution summary for one shard during `run`."""
+
+    shard_index: int
+    total_shards: int
+    files: tuple[str, ...]
+    command: tuple[str, ...]
+    outcome: BoundedCommandOutcome
+    receipt_path: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "shard_index": self.shard_index,
+            "total_shards": self.total_shards,
+            "spec": f"{self.shard_index}/{self.total_shards}",
+            "files": list(self.files),
+            "command": list(self.command),
+            "exit_code": self.outcome.exit_code,
+            "timed_out": self.outcome.timed_out,
+            "started_at": self.outcome.started_at,
+            "finished_at": self.outcome.finished_at,
+            "duration_s": self.outcome.duration_s,
+            "output_digest": self.outcome.output_digest,
+            "stdout_bytes": self.outcome.stdout_bytes,
+            "stderr_bytes": self.outcome.stderr_bytes,
+            "stdout_truncated": self.outcome.stdout_truncated,
+            "stderr_truncated": self.outcome.stderr_truncated,
+            "verdict": "PASSED"
+            if (self.outcome.exit_code == 0 and not self.outcome.timed_out)
+            else "FAILED",
+        }
+        if self.receipt_path is not None:
+            out["receipt_path"] = self.receipt_path
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ShardRunReport:
+    """Structured return object for `run_shards`."""
+
+    ok: bool
+    status: Literal["planned", "passed", "failed"]
+    head_sha: str
+    base_sha: str
+    tree_dirty: bool
+    host: str
+    plan: metal_receipt.ShardPlan
+    selected_shards: tuple[int, ...]
+    shard_results: tuple[ShardRunRecord, ...]
+    static_stages: dict[str, metal_receipt.StageResult]
+    receipt_emitted: bool
+    receipt_path: str | None
+    receipt_digest: str | None
+    shard_receipt_paths: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": RUN_REPORT_SCHEMA_VERSION,
+            "ok": self.ok,
+            "status": self.status,
+            "head_sha": self.head_sha,
+            "base_sha": self.base_sha,
+            "tree_dirty": self.tree_dirty,
+            "host": self.host,
+            "plan_digest": self.plan.plan_digest,
+            "total_shards": self.plan.total_shards,
+            "selected_shards": list(self.selected_shards),
+            "plan": self.plan.to_dict(),
+            "shard_results": [r.to_dict() for r in self.shard_results],
+            "static_stages": {k: v.to_dict() for k, v in sorted(self.static_stages.items())},
+            "receipt_emitted": self.receipt_emitted,
+            "receipt_path": self.receipt_path,
+            "receipt_digest": self.receipt_digest,
+            "shard_receipt_paths": list(self.shard_receipt_paths),
+        }
+
+
+def _default_pytest_command() -> tuple[str, ...]:
+    return (sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider")
+
+
+def _execute_static_gates(
+    *,
+    repo_dir: Path,
+    run_tmp_root: Path,
+    commands_by_stage: Mapping[str, Sequence[Sequence[str]]],
+    timeout_s: float,
+    max_output_bytes: int,
+) -> tuple[dict[str, metal_receipt.StageResult], datetime, datetime, bool]:
+    results: dict[str, metal_receipt.StageResult] = {}
+    earliest_dt: datetime | None = None
+    latest_dt: datetime | None = None
+    all_passed = True
+
+    for stage_name in sorted(commands_by_stage):
+        cmds = commands_by_stage[stage_name]
+        stage_tmp = run_tmp_root / f"static-{stage_name}"
+        stage_tmp.mkdir(mode=0o700, exist_ok=False)
+        env = _build_shard_env(shard_tmpdir=stage_tmp)
+
+        stage_start_dt = datetime.now(UTC)
+        stage_t0 = time.monotonic()
+        combined_out: list[str] = []
+        combined_err: list[str] = []
+        stage_rc = 0
+
+        for cmd in cmds:
+            remaining = timeout_s - (time.monotonic() - stage_t0)
+            if remaining <= MIN_SHARD_TIMEOUT_S:
+                stage_rc = TIMEOUT_EXIT_CODE
+                combined_err.append(f"stage {stage_name!r} exceeded timeout {timeout_s}s")
+                break
+            outcome = run_command_bounded(
+                cmd,
+                cwd=repo_dir,
+                env=env,
+                timeout_s=remaining,
+                max_output_bytes=max_output_bytes,
+            )
+            combined_out.append(outcome.stdout)
+            combined_err.append(outcome.stderr)
+            if outcome.timed_out:
+                stage_rc = TIMEOUT_EXIT_CODE
+                break
+            if outcome.exit_code != 0:
+                stage_rc = outcome.exit_code
+                break
+
+        stage_dur = round(max(0.0, time.monotonic() - stage_t0), 6)
+        stage_end_dt = stage_start_dt + timedelta(seconds=stage_dur)
+        if earliest_dt is None or stage_start_dt < earliest_dt:
+            earliest_dt = stage_start_dt
+        if latest_dt is None or stage_end_dt > latest_dt:
+            latest_dt = stage_end_dt
+        if stage_rc != 0:
+            all_passed = False
+
+        results[stage_name] = metal_receipt.StageResult(
+            exit_code=stage_rc,
+            duration_s=stage_dur,
+            digest=metal_receipt.digest_stage_output(
+                "\n".join(combined_out), "\n".join(combined_err)
+            ),
+        )
+
+    now_dt = datetime.now(UTC)
+    return results, earliest_dt or now_dt, latest_dt or now_dt, all_passed
+
+
+def run_shards(
+    *,
+    repo_dir: Path,
+    tests_dir: Path = Path("tests"),
+    shards: int = 1,
+    shard_index: int | None = None,
+    workers: int = DEFAULT_WORKERS,
+    durations_path: Path | None = None,
+    durations: Mapping[str, float] | None = None,
+    default_duration_s: float = metal_receipt.DEFAULT_TEST_DURATION_S,
+    exclude_patterns: Sequence[str] = (),
+    deselect_patterns: Sequence[str] = (),
+    timeout_s: float = DEFAULT_SHARD_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    tmp_root: Path | None = None,
+    use_dev_shm: bool = False,
+    base_ref: str | None = None,
+    base_sha: str | None = None,
+    host: str | None = None,
+    mode: Literal["full", "seq"] = "full",
+    command_prefix: Sequence[str] | None = None,
+    allow_dirty: bool = False,
+    plan_only: bool = False,
+    receipt_out: Path | None = None,
+    shard_receipt_out: Path | None = None,
+    shard_receipts_dir: Path | None = None,
+    static_receipt_path: Path | None = None,
+    static_stages_file: Path | None = None,
+    static_stages_json: str | None = None,
+    static_stages: Mapping[str, metal_receipt.StageResult | Mapping[str, object]] | None = None,
+    run_static_gates: bool = False,
+    static_commands_json: str | None = None,
+    git_timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+) -> ShardRunReport:
+    """Execute deterministic test shards and emit fail-closed self-verified receipts."""
+    clean_shards = _require_strict_int(shards, "shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS)
+    clean_workers = _require_strict_int(
+        workers, "workers", min_val=MIN_WORKERS, max_val=MAX_WORKERS
+    )
+    clean_timeout = _require_finite_float(
+        timeout_s, "timeout_s", min_val=MIN_SHARD_TIMEOUT_S, max_val=MAX_SHARD_TIMEOUT_S
+    )
+    clean_cap = _require_strict_int(
+        max_output_bytes,
+        "max_output_bytes",
+        min_val=MIN_OUTPUT_BYTES,
+        max_val=MAX_OUTPUT_BYTES_LIMIT,
+    )
+    clean_mode = _require_full_mode(mode, "mode")
+    clean_allow_dirty = _require_strict_bool(allow_dirty, "allow_dirty")
+    clean_plan_only = _require_strict_bool(plan_only, "plan_only")
+    clean_use_dev_shm = _require_strict_bool(use_dev_shm, "use_dev_shm")
+    clean_run_static = _require_strict_bool(run_static_gates, "run_static_gates")
+    clean_host = _require_host(socket.gethostname() if host is None else host, "host")
+
+    clean_shard_index: int | None = None
+    if shard_index is not None:
+        clean_shard_index = _require_strict_int(
+            shard_index, "shard_index", min_val=1, max_val=clean_shards
+        )
+        if clean_workers > 1:
+            raise SwarmCIRunnerError(
+                "invalid_argument", "--shard-index cannot be combined with --workers > 1"
+            )
+    if shard_receipt_out is not None and clean_shard_index is None:
+        raise SwarmCIRunnerError("invalid_argument", "--shard-receipt-out requires --shard-index")
+    if receipt_out is not None and clean_shard_index is not None:
+        raise SwarmCIRunnerError(
+            "invalid_argument",
+            "cannot emit a full-suite --receipt-out when running a single --shard-index; "
+            "use --shard-receipt-out and then 'aggregate'",
+        )
+
+    if len(deselect_patterns) > MAX_DESELECT_PATTERNS:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"deselect pattern count {len(deselect_patterns)} exceeds {MAX_DESELECT_PATTERNS}",
+        )
+    clean_deselect = tuple(_validate_pattern(p, "deselect") for p in deselect_patterns)
+
+    cmd_prefix = (
+        _default_pytest_command()
+        if command_prefix is None
+        else _validate_command_tokens(command_prefix, "command_prefix")
+    )
+
+    static_cmds: dict[str, tuple[tuple[str, ...], ...]] | None = None
+    if static_commands_json is not None:
+        if clean_run_static:
+            raise SwarmCIRunnerError(
+                "invalid_argument",
+                "--run-static-gates and --static-commands-json are mutually exclusive",
+            )
+        static_cmds = _parse_static_commands_json(static_commands_json)
+    elif clean_run_static:
+        static_cmds = dict(DEFAULT_STATIC_GATE_COMMANDS)
+
+    has_supplied_static = any(
+        x is not None
+        for x in (static_receipt_path, static_stages_file, static_stages_json, static_stages)
+    )
+    if static_cmds is not None and has_supplied_static:
+        raise SwarmCIRunnerError(
+            "invalid_argument",
+            "cannot combine running static gates with pre-supplied static stages/receipt",
+        )
+
+    # Validate explicit tmp_root even in plan_only mode so bad configs fail early.
+    validated_tmp_root: Path | None = None
+    if tmp_root is not None or clean_use_dev_shm or not clean_plan_only:
+        validated_tmp_root = resolve_tmp_root(tmp_root=tmp_root, use_dev_shm=clean_use_dev_shm)
+
+    pre_git = inspect_git_state(
+        repo_dir,
+        base_ref=base_ref,
+        base_sha=base_sha,
+        timeout_s=git_timeout_s,
+    )
+
+    wants_any_receipt = (
+        receipt_out is not None or shard_receipt_out is not None or shard_receipts_dir is not None
+    )
+    if not clean_plan_only:
+        if pre_git.tree_dirty and not clean_allow_dirty:
+            raise SwarmCIRunnerError(
+                "dirty_worktree",
+                f"refusing to run on dirty worktree ({len(pre_git.dirty_entries)} modified/untracked "
+                "entries); commit/stash changes or pass --allow-dirty for non-receipt debugging",
+            )
+        if pre_git.tree_dirty and clean_allow_dirty and wants_any_receipt:
+            raise SwarmCIRunnerError(
+                "dirty_worktree_receipt_refused",
+                "refusing to emit any verified receipt from a dirty worktree even with --allow-dirty",
+            )
+        if receipt_out is not None:
+            metal_receipt.refuse_symlinks(receipt_out)
+            if not has_supplied_static and static_cmds is None:
+                raise SwarmCIRunnerError(
+                    "missing_static_stages",
+                    "emitting a full swarmlab-metal-receipt/v1 via --receipt-out requires "
+                    "--static-receipt, --static-stages-file, --static-stages-json, "
+                    "--run-static-gates, or --static-commands-json",
+                )
+            if static_cmds is not None:
+                missing_cmds = [
+                    s for s in metal_receipt.SWARMLAB_STATIC_STAGES if s not in static_cmds
+                ]
+                if missing_cmds:
+                    raise SwarmCIRunnerError(
+                        "missing_static_stages",
+                        f"static commands missing required static stages: {missing_cmds}",
+                    )
+        if shard_receipt_out is not None:
+            metal_receipt.refuse_symlinks(shard_receipt_out)
+        if shard_receipts_dir is not None:
+            metal_receipt.refuse_symlinks(shard_receipts_dir)
+
+    # Pre-validate supplied static stages/receipt before running test shards.
+    loaded_static_stages: dict[str, metal_receipt.StageResult] = {}
+    static_start_dt: datetime | None = None
+    static_end_dt: datetime | None = None
+    if not clean_plan_only and has_supplied_static:
+        loaded_static_stages, static_start_dt, static_end_dt = _load_static_stages_source(
+            head_sha=pre_git.head_sha,
+            base_sha=pre_git.base_sha,
+            static_receipt_path=static_receipt_path,
+            static_stages_file=static_stages_file,
+            static_stages_json=static_stages_json,
+            static_stages=static_stages,
+        )
+
+    plan = discover_and_plan_shards(
+        repo_dir,
+        tests_dir=tests_dir,
+        shards=clean_shards,
+        durations_path=durations_path,
+        durations=durations,
+        default_duration_s=default_duration_s,
+        exclude_patterns=exclude_patterns,
+    )
+
+    if clean_shard_index is not None:
+        selected_assignments = (plan.shards[clean_shard_index - 1],)
+    else:
+        selected_assignments = plan.shards
+    selected_indices = tuple(a.index for a in selected_assignments)
+
+    if clean_plan_only:
+        return ShardRunReport(
+            ok=True,
+            status="planned",
+            head_sha=pre_git.head_sha,
+            base_sha=pre_git.base_sha,
+            tree_dirty=pre_git.tree_dirty,
+            host=clean_host,
+            plan=plan,
+            selected_shards=selected_indices,
+            shard_results=(),
+            static_stages={},
+            receipt_emitted=False,
+            receipt_path=None,
+            receipt_digest=None,
+            shard_receipt_paths=(),
+        )
+
+    assert validated_tmp_root is not None
+    run_tmp_dir = Path(tempfile.mkdtemp(prefix="swarmlab-ci-", dir=validated_tmp_root))
+    os.chmod(run_tmp_dir, 0o700)
+
+    records_by_idx: dict[int, ShardRunRecord] = {}
+    static_ok = True
+
+    try:
+        with _cancel_on_signals():
+            if static_cmds is not None:
+                (
+                    loaded_static_stages,
+                    static_start_dt,
+                    static_end_dt,
+                    static_ok,
+                ) = _execute_static_gates(
+                    repo_dir=repo_dir,
+                    run_tmp_root=run_tmp_dir,
+                    commands_by_stage=static_cmds,
+                    timeout_s=clean_timeout,
+                    max_output_bytes=clean_cap,
+                )
+
+            def _exec_one(assignment: metal_receipt.ShardAssignment) -> ShardRunRecord:
+                shard_tmp = run_tmp_dir / f"shard-{assignment.index:02d}-of-{assignment.total:02d}"
+                shard_tmp.mkdir(mode=0o700, exist_ok=False)
+                deselect_flags = tuple(f"--deselect={p}" for p in clean_deselect)
+                full_cmd = (*cmd_prefix, *deselect_flags, *assignment.files)
+                env = _build_shard_env(
+                    shard_tmpdir=shard_tmp,
+                    shard_index=assignment.index,
+                    total_shards=assignment.total,
+                    plan_digest=plan.plan_digest,
+                )
+                outcome = run_command_bounded(
+                    full_cmd,
+                    cwd=repo_dir,
+                    env=env,
+                    timeout_s=clean_timeout,
+                    max_output_bytes=clean_cap,
+                )
+                return ShardRunRecord(
+                    shard_index=assignment.index,
+                    total_shards=assignment.total,
+                    files=assignment.files,
+                    command=full_cmd,
+                    outcome=outcome,
+                )
+
+            effective_workers = min(clean_workers, len(selected_assignments))
+            if effective_workers == 1:
+                for assignment in selected_assignments:
+                    rec = _exec_one(assignment)
+                    records_by_idx[rec.shard_index] = rec
+            else:
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    futures = [pool.submit(_exec_one, a) for a in selected_assignments]
+                    for fut in futures:
+                        rec = fut.result()
+                        records_by_idx[rec.shard_index] = rec
+    finally:
+        _safe_cleanup_dir(run_tmp_dir)
+
+    ordered_records = tuple(records_by_idx[idx] for idx in sorted(records_by_idx))
+
+    # Re-check repo HEAD and cleanliness AFTER tests complete so concurrent
+    # branch mutation or test tree pollution cannot forge a receipt.
+    post_git = inspect_git_state(
+        repo_dir,
+        base_sha=pre_git.base_sha,
+        timeout_s=git_timeout_s,
+    )
+    if not hmac.compare_digest(post_git.head_sha, pre_git.head_sha):
+        raise SwarmCIRunnerError(
+            "head_sha_mutated",
+            f"repo HEAD mutated during run ({pre_git.head_sha} -> {post_git.head_sha}); "
+            "refusing to emit receipt",
+        )
+    if not pre_git.tree_dirty and post_git.tree_dirty:
+        raise SwarmCIRunnerError(
+            "worktree_mutated_during_run",
+            f"working tree became dirty during run ({len(post_git.dirty_entries)} entries); "
+            "refusing to emit receipt",
+        )
+
+    shards_ok = all(
+        rec.outcome.exit_code == 0 and not rec.outcome.timed_out for rec in ordered_records
+    )
+    all_ok = shards_ok and static_ok
+
+    # Build per-shard receipts in memory (used for --shard-receipt-out,
+    # --shard-receipts-dir, and full-suite test stage aggregation).
+    built_shard_receipts: list[ShardReceipt] = []
+    for rec in ordered_records:
+        built_shard_receipts.append(
+            build_shard_receipt(
+                head_sha=post_git.head_sha,
+                base_sha=post_git.base_sha,
+                tree_dirty=post_git.tree_dirty,
+                host=clean_host,
+                shard_index=rec.shard_index,
+                total_shards=rec.total_shards,
+                plan_digest=plan.plan_digest,
+                files=rec.files,
+                started_at=rec.outcome.started_at,
+                finished_at=rec.outcome.finished_at,
+                duration_s=rec.outcome.duration_s,
+                exit_code=rec.outcome.exit_code,
+                timed_out=rec.outcome.timed_out,
+                output_digest=rec.outcome.output_digest,
+                stdout_truncated=rec.outcome.stdout_truncated,
+                stderr_truncated=rec.outcome.stderr_truncated,
+            )
+        )
+
+    emitted_shard_paths: list[str] = []
+    updated_records: list[ShardRunRecord] = list(ordered_records)
+
+    if not post_git.tree_dirty and shard_receipt_out is not None:
+        assert len(built_shard_receipts) == 1
+        sr = built_shard_receipts[0]
+        written_path = write_shard_receipt_atomic(shard_receipt_out, sr)
+        verify_shard_receipt_file(
+            written_path,
+            expected_head_sha=post_git.head_sha,
+            expected_total_shards=plan.total_shards,
+            expected_plan_digest=plan.plan_digest,
+            require_passing=(sr.verdict == "PASSED"),
+        )
+        emitted_shard_paths.append(str(written_path))
+        rec0 = updated_records[0]
+        updated_records[0] = ShardRunRecord(
+            shard_index=rec0.shard_index,
+            total_shards=rec0.total_shards,
+            files=rec0.files,
+            command=rec0.command,
+            outcome=rec0.outcome,
+            receipt_path=str(written_path),
+        )
+
+    if not post_git.tree_dirty and shard_receipts_dir is not None:
+        metal_receipt.refuse_symlinks(shard_receipts_dir)
+        shard_receipts_dir.mkdir(parents=True, exist_ok=True)
+        metal_receipt.refuse_symlinks(shard_receipts_dir)
+        for i, sr in enumerate(built_shard_receipts):
+            dest = shard_receipts_dir / _shard_receipt_filename(sr.shard_index, sr.total_shards)
+            written_path = write_shard_receipt_atomic(dest, sr)
+            verify_shard_receipt_file(
+                written_path,
+                expected_head_sha=post_git.head_sha,
+                expected_total_shards=plan.total_shards,
+                expected_plan_digest=plan.plan_digest,
+                require_passing=(sr.verdict == "PASSED"),
+            )
+            emitted_shard_paths.append(str(written_path))
+            rec = updated_records[i]
+            updated_records[i] = ShardRunRecord(
+                shard_index=rec.shard_index,
+                total_shards=rec.total_shards,
+                files=rec.files,
+                command=rec.command,
+                outcome=rec.outcome,
+                receipt_path=str(written_path),
+            )
+
+    full_receipt_emitted = False
+    full_receipt_path_str: str | None = None
+    full_receipt_digest: str | None = None
+
+    if receipt_out is not None and all_ok and not post_git.tree_dirty:
+        # Verify all static stages are present and passing before sealing receipt.
+        validated_static = _validate_stage_result_map(
+            loaded_static_stages, require_all_static_passing=True
+        )
+        unified = _build_unified_metal_receipt(
+            head_sha=post_git.head_sha,
+            base_sha=post_git.base_sha,
+            mode=clean_mode,
+            host=clean_host,
+            plan_digest=plan.plan_digest,
+            total_shards=plan.total_shards,
+            shard_receipts=built_shard_receipts,
+            static_stages=validated_static,
+            static_start_dt=static_start_dt,
+            static_end_dt=static_end_dt,
+        )
+        written = metal_receipt.write_receipt_atomic(receipt_out, unified)
+        verified = metal_receipt.verify_receipt_file(
+            written,
+            expected_sha=post_git.head_sha,
+            require_mode=clean_mode,
+        )
+        full_receipt_emitted = True
+        full_receipt_path_str = str(written)
+        full_receipt_digest = verified.receipt_digest
+
+    return ShardRunReport(
+        ok=all_ok,
+        status="passed" if all_ok else "failed",
+        head_sha=post_git.head_sha,
+        base_sha=post_git.base_sha,
+        tree_dirty=post_git.tree_dirty,
+        host=clean_host,
+        plan=plan,
+        selected_shards=selected_indices,
+        shard_results=tuple(updated_records),
+        static_stages=loaded_static_stages,
+        receipt_emitted=full_receipt_emitted or bool(emitted_shard_paths),
+        receipt_path=full_receipt_path_str,
+        receipt_digest=full_receipt_digest,
+        shard_receipt_paths=tuple(emitted_shard_paths),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-node shard receipt aggregator (`aggregate` subcommand)
+# ---------------------------------------------------------------------------
+
+
+def _build_unified_metal_receipt(
+    *,
+    head_sha: str,
+    base_sha: str,
+    mode: Literal["full", "seq"],
+    host: str,
+    plan_digest: str,
+    total_shards: int,
+    shard_receipts: Sequence[ShardReceipt],
+    static_stages: Mapping[str, metal_receipt.StageResult],
+    static_start_dt: datetime | None,
+    static_end_dt: datetime | None,
+) -> metal_receipt.MetalReceipt:
+    """Assemble a duration-consistent, digest-sealed swarmlab-metal-receipt/v1."""
+    start_dts: list[datetime] = []
+    end_dts: list[datetime] = []
+    for sr in shard_receipts:
+        _, s_dt = _parse_iso8601_tz(sr.started_at, "shard.started_at")
+        _, f_dt = _parse_iso8601_tz(sr.finished_at, "shard.finished_at")
+        start_dts.append(s_dt.astimezone(UTC))
+        end_dts.append(f_dt.astimezone(UTC))
+    if static_start_dt is not None:
+        start_dts.append(static_start_dt.astimezone(UTC))
+    if static_end_dt is not None:
+        end_dts.append(static_end_dt.astimezone(UTC))
+
+    earliest_dt = min(start_dts)
+    latest_dt = max(end_dts)
+    span_s = (latest_dt - earliest_dt).total_seconds()
+
+    all_stages: dict[str, metal_receipt.StageResult] = dict(static_stages)
+    for sr in sorted(shard_receipts, key=lambda item: item.shard_index):
+        stage_name = _shard_stage_name(sr.shard_index, total_shards)
+        all_stages[stage_name] = metal_receipt.StageResult(
+            exit_code=sr.exit_code,
+            duration_s=sr.duration_s,
+            digest=sr.output_digest,
+        )
+
+    max_stage_dur = max((s.duration_s for s in all_stages.values()), default=0.0)
+    if span_s < max_stage_dur:
+        # When pre-supplied static stages lack timestamps and lasted longer than
+        # the shard wall span, anchor start so wall duration covers every stage.
+        earliest_dt = latest_dt - timedelta(seconds=max_stage_dur)
+        span_s = max_stage_dur
+
+    if span_s > metal_receipt.MAX_DURATION_S:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"aggregated wall span {span_s:.3f}s exceeds {metal_receipt.MAX_DURATION_S}s",
+        )
+
+    all_stages["test"] = _compute_unified_test_stage(
+        shard_receipts,
+        plan_digest=plan_digest,
+        total_shards=total_shards,
+        wall_span_s=span_s,
+    )
+
+    if len(all_stages) > metal_receipt.MAX_STAGES:
+        raise SwarmCIRunnerError(
+            "out_of_bounds",
+            f"aggregated stage count {len(all_stages)} exceeds {metal_receipt.MAX_STAGES}",
+        )
+
+    return metal_receipt.build_receipt(
+        head_sha=head_sha,
+        base_sha=base_sha,
+        tree_dirty=False,
+        mode=mode,
+        host=host,
+        started_at=earliest_dt.isoformat(),
+        finished_at=latest_dt.isoformat(),
+        duration_s=round(span_s, 6),
+        shards=total_shards,
+        stages=all_stages,
+    )
+
+
+def _discover_receipt_files_in_dir(receipts_dir: Path) -> list[Path]:
+    metal_receipt.refuse_symlinks(receipts_dir)
+    try:
+        st = os.lstat(receipts_dir)
+    except FileNotFoundError as exc:
+        raise SwarmCIRunnerError(
+            "invalid_receipts_dir", f"shard receipts dir does not exist: {receipts_dir}"
+        ) from exc
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error",
+            f"unable to inspect shard receipts dir {receipts_dir}: {exc.strerror or exc}",
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise SwarmCIRunnerError(
+            "invalid_receipts_dir", f"shard receipts path is not a directory: {receipts_dir}"
+        )
+    paths: list[Path] = []
+    for entry in sorted(os.scandir(receipts_dir), key=lambda e: e.name):
+        if not entry.name.endswith(".json"):
+            continue
+        p = Path(entry.path)
+        if entry.is_symlink():
+            raise SwarmCIRunnerError(
+                "symlink_rejected", f"refusing symlink shard receipt file: {p}"
+            )
+        paths.append(p)
+        if len(paths) > MAX_SHARDS:
+            raise SwarmCIRunnerError(
+                "too_many_receipts",
+                f"shard receipts directory contains more than {MAX_SHARDS} JSON files",
+            )
+    if not paths:
+        raise SwarmCIRunnerError(
+            "no_shard_receipts", f"no .json shard receipts found in {receipts_dir}"
+        )
+    return paths
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateReport:
+    """Result of fail-closed multi-node shard receipt aggregation."""
+
+    output_path: Path
+    receipt: metal_receipt.MetalReceipt
+    plan_digest: str
+    total_shards: int
+    shard_hosts: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ok": True,
+            "status": "aggregated_and_verified",
+            "output": str(self.output_path),
+            "schema_version": self.receipt.schema_version,
+            "head_sha": self.receipt.head_sha,
+            "base_sha": self.receipt.base_sha,
+            "mode": self.receipt.mode,
+            "shards": self.total_shards,
+            "plan_digest": self.plan_digest,
+            "shard_hosts": list(self.shard_hosts),
+            "stages": sorted(self.receipt.stages),
+            "verdict": self.receipt.verdict,
+            "receipt_digest": self.receipt.receipt_digest,
+        }
+
+
+def aggregate_shard_receipts(
+    shard_receipt_paths: Sequence[Path],
+    *,
+    output_path: Path,
+    expected_head_sha: str | None = None,
+    expected_shards: int | None = None,
+    expected_plan_digest: str | None = None,
+    static_receipt_path: Path | None = None,
+    static_stages_file: Path | None = None,
+    static_stages_json: str | None = None,
+    static_stages: Mapping[str, metal_receipt.StageResult | Mapping[str, object]] | None = None,
+    mode: Literal["full", "seq"] = "full",
+    host: str | None = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    now_dt: datetime | None = None,
+) -> AggregateReport:
+    """Aggregate per-shard receipts from bare-metal nodes into one verified full receipt."""
+    if not shard_receipt_paths:
+        raise SwarmCIRunnerError("no_shard_receipts", "at least one shard receipt is required")
+    if len(shard_receipt_paths) > MAX_SHARDS:
+        raise SwarmCIRunnerError(
+            "too_many_receipts",
+            f"provided {len(shard_receipt_paths)} shard receipts (max {MAX_SHARDS})",
+        )
+
+    clean_mode = _require_full_mode(mode, "mode")
+    clean_host = _require_host(socket.gethostname() if host is None else host, "host")
+    clean_max_age = _require_finite_float(
+        max_age_s, "max_age_s", min_val=MIN_MAX_AGE_S, max_val=MAX_MAX_AGE_S
+    )
+    ref_now = datetime.now(UTC) if now_dt is None else now_dt
+    clean_expected_sha = (
+        _require_sha40(expected_head_sha, "expected_head_sha")
+        if expected_head_sha is not None
+        else None
+    )
+    clean_expected_shards = (
+        _require_strict_int(
+            expected_shards, "expected_shards", min_val=MIN_SHARDS, max_val=MAX_SHARDS
+        )
+        if expected_shards is not None
+        else None
+    )
+    clean_expected_plan = (
+        _require_sha256(expected_plan_digest, "expected_plan_digest")
+        if expected_plan_digest is not None
+        else None
+    )
+
+    metal_receipt.refuse_symlinks(output_path)
+
+    parsed_by_index: dict[int, ShardReceipt] = {}
+    anchor_head_sha = clean_expected_sha
+    anchor_base_sha: str | None = None
+    anchor_total_shards = clean_expected_shards
+    anchor_plan_digest = clean_expected_plan
+
+    for path in shard_receipt_paths:
+        sr = verify_shard_receipt_file(
+            path,
+            expected_head_sha=anchor_head_sha,
+            expected_total_shards=anchor_total_shards,
+            expected_plan_digest=anchor_plan_digest,
+            require_passing=True,
+            now_dt=ref_now,
+            max_age_s=clean_max_age,
+        )
+        if anchor_head_sha is None:
+            anchor_head_sha = sr.head_sha
+        if anchor_base_sha is None:
+            anchor_base_sha = sr.base_sha
+        elif not hmac.compare_digest(sr.base_sha, anchor_base_sha):
+            raise SwarmCIRunnerError(
+                "base_sha_mismatch",
+                f"shard {sr.shard_index}/{sr.total_shards} base_sha {sr.base_sha} "
+                f"!= expected {anchor_base_sha}",
+            )
+        if anchor_total_shards is None:
+            anchor_total_shards = sr.total_shards
+        if anchor_plan_digest is None:
+            anchor_plan_digest = sr.plan_digest
+
+        if sr.shard_index in parsed_by_index:
+            raise SwarmCIRunnerError(
+                "duplicate_shard",
+                f"duplicate or conflicting receipt for shard {sr.shard_index}/{anchor_total_shards}",
+            )
+        parsed_by_index[sr.shard_index] = sr
+
+    assert anchor_head_sha is not None
+    assert anchor_base_sha is not None
+    assert anchor_total_shards is not None
+    assert anchor_plan_digest is not None
+
+    expected_indices = set(range(1, anchor_total_shards + 1))
+    missing = sorted(expected_indices - set(parsed_by_index.keys()))
+    if missing:
+        raise SwarmCIRunnerError(
+            "missing_shards",
+            f"missing shard receipts for indices {missing} of {anchor_total_shards}",
+        )
+
+    ordered_shards = tuple(parsed_by_index[idx] for idx in range(1, anchor_total_shards + 1))
+
+    # Verify strict partition disjointness across aggregated shards.
+    seen_files: set[str] = set()
+    for sr in ordered_shards:
+        for test_file in sr.files:
+            if test_file in seen_files:
+                raise SwarmCIRunnerError(
+                    "duplicate_test_file_across_shards",
+                    f"test file {test_file!r} appears in multiple shard receipts",
+                )
+            seen_files.add(test_file)
+
+    validated_static, static_start_dt, static_end_dt = _load_static_stages_source(
+        head_sha=anchor_head_sha,
+        base_sha=anchor_base_sha,
+        static_receipt_path=static_receipt_path,
+        static_stages_file=static_stages_file,
+        static_stages_json=static_stages_json,
+        static_stages=static_stages,
+        now_dt=ref_now,
+        max_age_s=clean_max_age,
+    )
+
+    unified = _build_unified_metal_receipt(
+        head_sha=anchor_head_sha,
+        base_sha=anchor_base_sha,
+        mode=clean_mode,
+        host=clean_host,
+        plan_digest=anchor_plan_digest,
+        total_shards=anchor_total_shards,
+        shard_receipts=ordered_shards,
+        static_stages=validated_static,
+        static_start_dt=static_start_dt,
+        static_end_dt=static_end_dt,
+    )
+    written = metal_receipt.write_receipt_atomic(output_path, unified)
+    verified = metal_receipt.verify_receipt_file(
+        written,
+        expected_sha=anchor_head_sha,
+        require_mode=clean_mode,
+    )
+    shard_hosts = tuple(sorted({sr.host for sr in ordered_shards}))
+    return AggregateReport(
+        output_path=written,
+        receipt=verified,
+        plan_digest=anchor_plan_digest,
+        total_shards=anchor_total_shards,
+        shard_hosts=shard_hosts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Combined fail-closed merge-readiness gate (`gate-check` subcommand)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GateCheckReport:
+    """Combined fail-closed result of merge-train pre-flight + receipt verification."""
+
+    ok: bool
+    status: Literal["ready", "rejected"]
+    reason: str | None
+    error: str | None
+    expected_sha: str | None
+    base_sha_matches: bool | None
+    merge_train: metal_receipt.MergeTrainReport
+    receipt: metal_receipt.MetalReceipt | None
+    receipt_error_reason: str | None
+    receipt_error_message: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        receipt_block: dict[str, object]
+        if self.receipt is not None:
+            receipt_block = {
+                "ok": self.receipt_error_reason is None,
+                "schema_version": self.receipt.schema_version,
+                "head_sha": self.receipt.head_sha,
+                "base_sha": self.receipt.base_sha,
+                "mode": self.receipt.mode,
+                "shards": self.receipt.shards,
+                "stages": sorted(self.receipt.stages),
+                "verdict": self.receipt.verdict,
+                "receipt_digest": self.receipt.receipt_digest,
+                "finished_at": self.receipt.finished_at,
+            }
+            if self.receipt_error_reason is not None:
+                receipt_block["reason"] = self.receipt_error_reason
+                receipt_block["error"] = self.receipt_error_message
+        else:
+            receipt_block = {
+                "ok": False,
+                "reason": self.receipt_error_reason,
+                "error": self.receipt_error_message,
+            }
+
+        out: dict[str, object] = {
+            "schema_version": GATE_CHECK_SCHEMA_VERSION,
+            "ok": self.ok,
+            "status": self.status,
+            "expected_sha": self.expected_sha,
+            "base_sha_matches": self.base_sha_matches,
+            "merge_train": self.merge_train.to_dict(),
+            "receipt": receipt_block,
+        }
+        if self.reason is not None:
+            out["reason"] = self.reason
+            out["error"] = self.error
+        return out
+
+
+def run_gate_check(
+    *,
+    repo_dir: Path,
+    base_ref: str,
+    branches: Sequence[str],
+    receipt_path: Path,
+    expected_sha: str | None = None,
+    target_branch: str | None = None,
+    require_mode: metal_receipt.ReceiptMode = "full",
+    require_stages: Sequence[str] | None = None,
+    require_base_match: bool = False,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    now_dt: datetime | None = None,
+    timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+) -> GateCheckReport:
+    """Run check_merge_train + verify_receipt_file together as one fail-closed gate."""
+    clean_mode = _require_any_mode(require_mode, "require_mode")
+    clean_require_base = _require_strict_bool(require_base_match, "require_base_match")
+    clean_max_age = _require_finite_float(
+        max_age_s, "max_age_s", min_val=MIN_MAX_AGE_S, max_val=MAX_MAX_AGE_S
+    )
+    clean_expected_sha = (
+        _require_sha40(expected_sha, "expected_sha") if expected_sha is not None else None
+    )
+    clean_target_branch = (
+        _validate_git_ref(target_branch, "target_branch") if target_branch is not None else None
+    )
+    ref_now = datetime.now(UTC) if now_dt is None else now_dt
+
+    merge_train = metal_receipt.check_merge_train(
+        base_ref=base_ref,
+        branches=branches,
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+
+    branch_shas = {check.branch: check.commit_sha for check in merge_train.branch_checks}
+    resolved_expected_sha: str | None = None
+    receipt_error_reason: str | None = None
+    receipt_error_message: str | None = None
+
+    if clean_target_branch is not None:
+        if clean_target_branch not in branch_shas:
+            raise SwarmCIRunnerError(
+                "unknown_target_branch",
+                f"target_branch {clean_target_branch!r} is not in checked branches {list(branches)}",
+            )
+        target_sha = branch_shas[clean_target_branch]
+        if clean_expected_sha is not None and not hmac.compare_digest(
+            clean_expected_sha, target_sha
+        ):
+            receipt_error_reason = "expected_sha_branch_mismatch"
+            receipt_error_message = (
+                f"expected_sha {clean_expected_sha} does not match target branch "
+                f"{clean_target_branch!r} commit {target_sha}"
+            )
+        resolved_expected_sha = target_sha
+    elif len(merge_train.branch_checks) == 1:
+        sole_check = merge_train.branch_checks[0]
+        if clean_expected_sha is not None and not hmac.compare_digest(
+            clean_expected_sha, sole_check.commit_sha
+        ):
+            receipt_error_reason = "expected_sha_branch_mismatch"
+            receipt_error_message = (
+                f"expected_sha {clean_expected_sha} does not match branch "
+                f"{sole_check.branch!r} commit {sole_check.commit_sha}"
+            )
+        resolved_expected_sha = sole_check.commit_sha
+    else:
+        if clean_expected_sha is None:
+            raise SwarmCIRunnerError(
+                "ambiguous_expected_sha",
+                "checking multiple branches requires --expected-sha or --target-branch",
+            )
+        resolved_expected_sha = clean_expected_sha
+
+    verified_receipt: metal_receipt.MetalReceipt | None = None
+    base_sha_matches: bool | None = None
+
+    if receipt_error_reason is None:
+        assert resolved_expected_sha is not None
+        try:
+            verified_receipt = metal_receipt.verify_receipt_file(
+                receipt_path,
+                expected_sha=resolved_expected_sha,
+                require_mode=clean_mode,
+                require_stages=require_stages,
+            )
+            base_sha_matches = hmac.compare_digest(verified_receipt.base_sha, merge_train.base_sha)
+            _check_timestamp_freshness(
+                verified_receipt.finished_at,
+                now_dt=ref_now,
+                max_age_s=clean_max_age,
+                label="receipt",
+            )
+            if clean_require_base and not base_sha_matches:
+                receipt_error_reason = "base_sha_mismatch"
+                receipt_error_message = (
+                    f"receipt base_sha {verified_receipt.base_sha} does not match "
+                    f"merge-train base_sha {merge_train.base_sha}"
+                )
+        except metal_receipt.MetalReceiptError as exc:
+            receipt_error_reason = exc.reason
+            receipt_error_message = exc.message
+
+    if not merge_train.all_clean:
+        return GateCheckReport(
+            ok=False,
+            status="rejected",
+            reason="merge_train_conflict",
+            error=(
+                f"merge train has conflicts in branches {list(merge_train.serial_staging)} "
+                f"(files={list(merge_train.colliding_files)})"
+            ),
+            expected_sha=resolved_expected_sha,
+            base_sha_matches=base_sha_matches,
+            merge_train=merge_train,
+            receipt=verified_receipt,
+            receipt_error_reason=receipt_error_reason,
+            receipt_error_message=receipt_error_message,
+        )
+
+    if receipt_error_reason is not None or verified_receipt is None:
+        return GateCheckReport(
+            ok=False,
+            status="rejected",
+            reason=receipt_error_reason or "receipt_invalid",
+            error=receipt_error_message or "receipt verification failed",
+            expected_sha=resolved_expected_sha,
+            base_sha_matches=base_sha_matches,
+            merge_train=merge_train,
+            receipt=verified_receipt,
+            receipt_error_reason=receipt_error_reason,
+            receipt_error_message=receipt_error_message,
+        )
+
+    return GateCheckReport(
+        ok=True,
+        status="ready",
+        reason=None,
+        error=None,
+        expected_sha=resolved_expected_sha,
+        base_sha_matches=base_sha_matches,
+        merge_train=merge_train,
+        receipt=verified_receipt,
+        receipt_error_reason=None,
+        receipt_error_message=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _print_json(payload: Mapping[str, object]) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False))
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    raw_command_json = cast(str | None, args.command_json)
+    command_prefix: tuple[str, ...] | None = None
+    if raw_command_json is not None:
+        parsed_cmd = metal_receipt.loads_strict_json(
+            raw_command_json, max_bytes=MAX_STATIC_COMMANDS_BYTES
+        )
+        command_prefix = _validate_command_tokens(parsed_cmd, "command-json")
+
+    excludes: list[str] = []
+    for raw_excl in cast(list[str], args.exclude or []):
+        excludes.extend(_split_csv_strict(raw_excl, "exclude"))
+
+    deselects = list(cast(list[str], args.deselect or []))
+
+    report = run_shards(
+        repo_dir=Path(cast(str, args.repo)),
+        tests_dir=Path(cast(str, args.tests_dir)),
+        shards=cast(int, args.shards),
+        shard_index=cast(int | None, args.shard_index),
+        workers=cast(int, args.workers),
+        durations_path=Path(cast(str, args.durations)) if args.durations is not None else None,
+        default_duration_s=cast(float, args.default_duration_s),
+        exclude_patterns=excludes,
+        deselect_patterns=deselects,
+        timeout_s=cast(float, args.timeout),
+        max_output_bytes=cast(int, args.max_output_bytes),
+        tmp_root=Path(cast(str, args.tmp_root)) if args.tmp_root is not None else None,
+        use_dev_shm=bool(args.use_dev_shm),
+        base_ref=cast(str | None, args.base_ref),
+        base_sha=cast(str | None, args.base_sha),
+        host=cast(str | None, args.host),
+        mode=cast(Literal["full", "seq"], args.mode),
+        command_prefix=command_prefix,
+        allow_dirty=bool(args.allow_dirty),
+        plan_only=bool(args.plan_only),
+        receipt_out=Path(cast(str, args.receipt_out)) if args.receipt_out is not None else None,
+        shard_receipt_out=(
+            Path(cast(str, args.shard_receipt_out)) if args.shard_receipt_out is not None else None
+        ),
+        shard_receipts_dir=(
+            Path(cast(str, args.shard_receipts_dir))
+            if args.shard_receipts_dir is not None
+            else None
+        ),
+        static_receipt_path=(
+            Path(cast(str, args.static_receipt)) if args.static_receipt is not None else None
+        ),
+        static_stages_file=(
+            Path(cast(str, args.static_stages_file))
+            if args.static_stages_file is not None
+            else None
+        ),
+        static_stages_json=cast(str | None, args.static_stages_json),
+        run_static_gates=bool(args.run_static_gates),
+        static_commands_json=cast(str | None, args.static_commands_json),
+        git_timeout_s=cast(float, args.git_timeout),
+    )
+    _print_json(report.to_dict())
+    return EXIT_OK if report.ok else EXIT_FAIL
+
+
+def _cmd_aggregate(args: argparse.Namespace) -> int:
+    raw_paths = cast(list[str] | None, args.shard_receipts)
+    raw_dir = cast(str | None, args.shard_receipts_dir)
+    if raw_paths and raw_dir is not None:
+        raise SwarmCIRunnerError(
+            "invalid_argument", "--shard-receipts and --shard-receipts-dir are mutually exclusive"
+        )
+    if raw_dir is not None:
+        paths = _discover_receipt_files_in_dir(Path(raw_dir))
+    elif raw_paths:
+        paths = [Path(p) for p in raw_paths]
+    else:
+        raise SwarmCIRunnerError(
+            "no_shard_receipts",
+            "provide either --shard-receipts or --shard-receipts-dir",
+        )
+
+    now_arg = cast(str | None, args.now)
+    now_dt = _parse_iso8601_tz(now_arg, "now")[1] if now_arg is not None else None
+
+    report = aggregate_shard_receipts(
+        paths,
+        output_path=Path(cast(str, args.output)),
+        expected_head_sha=cast(str | None, args.expected_sha),
+        expected_shards=cast(int | None, args.expected_shards),
+        expected_plan_digest=cast(str | None, args.expected_plan_digest),
+        static_receipt_path=(
+            Path(cast(str, args.static_receipt)) if args.static_receipt is not None else None
+        ),
+        static_stages_file=(
+            Path(cast(str, args.static_stages_file))
+            if args.static_stages_file is not None
+            else None
+        ),
+        static_stages_json=cast(str | None, args.static_stages_json),
+        mode=cast(Literal["full", "seq"], args.mode),
+        host=cast(str | None, args.host),
+        max_age_s=cast(float, args.max_age_s),
+        now_dt=now_dt,
+    )
+    _print_json(report.to_dict())
+    return EXIT_OK
+
+
+def _cmd_gate_check(args: argparse.Namespace) -> int:
+    branches = _split_csv_strict(cast(str, args.branches), "branches")
+    raw_stages = cast(str | None, args.require_stages)
+    require_stages = _split_csv_strict(raw_stages, "require-stages") if raw_stages else None
+    now_arg = cast(str | None, args.now)
+    now_dt = _parse_iso8601_tz(now_arg, "now")[1] if now_arg is not None else None
+
+    report = run_gate_check(
+        repo_dir=Path(cast(str, args.repo)),
+        base_ref=cast(str, args.base),
+        branches=branches,
+        receipt_path=Path(cast(str, args.receipt)),
+        expected_sha=cast(str | None, args.expected_sha),
+        target_branch=cast(str | None, args.target_branch),
+        require_mode=cast(metal_receipt.ReceiptMode, args.require_mode),
+        require_stages=require_stages,
+        require_base_match=bool(args.require_base_match),
+        max_age_s=cast(float, args.max_age_s),
+        now_dt=now_dt,
+        timeout_s=cast(float, args.timeout),
+    )
+    _print_json(report.to_dict())
+    return EXIT_OK if report.ok else EXIT_FAIL
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="swarm_ci_runner.py",
+        description=(
+            "SwarmLab bare-metal deterministic shard executor, multi-node receipt aggregator, "
+            "and combined fail-closed merge-readiness gate."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # -- run --
+    p_run = sub.add_parser(
+        "run",
+        help="Plan and execute deterministic test shards with isolated TMPDIR and verified receipts.",
+    )
+    p_run.add_argument("--repo", default=".", help="Path to git repository (default: .).")
+    p_run.add_argument(
+        "--tests-dir",
+        default="tests",
+        help="Tests directory relative to --repo or inside --repo (default: tests).",
+    )
+    p_run.add_argument(
+        "--shards",
+        type=int,
+        default=1,
+        help=f"Total LPT shards ({MIN_SHARDS}..{MAX_SHARDS}, default: 1).",
+    )
+    p_run.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="1-based shard index to execute alone (for multi-node bare-metal distribution).",
+    )
+    p_run.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=f"Bounded local parallel worker pool size ({MIN_WORKERS}..{MAX_WORKERS}, default: 1).",
+    )
+    p_run.add_argument("--durations", default=None, help="Optional JSON file of test durations.")
+    p_run.add_argument(
+        "--default-duration-s",
+        type=float,
+        default=metal_receipt.DEFAULT_TEST_DURATION_S,
+        help=f"Fallback test duration in seconds (default: {metal_receipt.DEFAULT_TEST_DURATION_S}).",
+    )
+    p_run.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="Test path or glob pattern to exclude (repeatable or comma-separated).",
+    )
+    p_run.add_argument(
+        "--deselect",
+        action="append",
+        default=None,
+        help="Explicit pytest --deselect target (repeatable).",
+    )
+    p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_SHARD_TIMEOUT_S,
+        help=f"Hard per-shard timeout in seconds ({MIN_SHARD_TIMEOUT_S}..{MAX_SHARD_TIMEOUT_S}).",
+    )
+    p_run.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        help=(
+            f"Max captured stdout/stderr bytes per stream per shard "
+            f"({MIN_OUTPUT_BYTES}..{MAX_OUTPUT_BYTES_LIMIT}, default: {DEFAULT_MAX_OUTPUT_BYTES})."
+        ),
+    )
+    p_run.add_argument(
+        "--tmp-root",
+        default=None,
+        help="Dedicated real non-symlink temp root (e.g., /dev/shm or local scratch dir).",
+    )
+    p_run.add_argument(
+        "--use-dev-shm",
+        action="store_true",
+        help="Use /dev/shm as temp root (fails closed if unavailable or symlinked).",
+    )
+    p_run.add_argument("--base-ref", default=None, help="Base git ref for receipt base_sha.")
+    p_run.add_argument("--base-sha", default=None, help="Explicit 40-hex base_sha.")
+    p_run.add_argument("--host", default=None, help="Host identifier override.")
+    p_run.add_argument(
+        "--mode",
+        choices=["full", "seq"],
+        default="full",
+        help="Receipt mode when emitting full swarmlab-metal-receipt/v1 (default: full).",
+    )
+    p_run.add_argument(
+        "--command-json",
+        default=None,
+        help="Optional JSON array overriding the default pytest command prefix.",
+    )
+    p_run.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow running shards on a dirty worktree (still refuses to emit verified receipts).",
+    )
+    p_run.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Dry-run: print deterministic LPT shard plan without executing tests.",
+    )
+    p_run.add_argument(
+        "--receipt-out",
+        default=None,
+        help="Output path for self-verified swarmlab-metal-receipt/v1 (full run only).",
+    )
+    p_run.add_argument(
+        "--shard-receipt-out",
+        default=None,
+        help="Output path for single swarmlab-shard-receipt/v1 (requires --shard-index).",
+    )
+    p_run.add_argument(
+        "--shard-receipts-dir",
+        default=None,
+        help="Directory to write one swarmlab-shard-receipt/v1 per executed shard.",
+    )
+    p_run.add_argument(
+        "--static-receipt",
+        default=None,
+        help="Path to verified fast swarmlab-metal-receipt/v1 supplying static stages.",
+    )
+    p_run.add_argument(
+        "--static-stages-file",
+        default=None,
+        help="Path to JSON file supplying verified static stage results.",
+    )
+    p_run.add_argument(
+        "--static-stages-json",
+        default=None,
+        help="Inline JSON object supplying verified static stage results.",
+    )
+    p_run.add_argument(
+        "--run-static-gates",
+        action="store_true",
+        help="Execute canonical SwarmLab static gates alongside test shards.",
+    )
+    p_run.add_argument(
+        "--static-commands-json",
+        default=None,
+        help="JSON object mapping static stage names to command token arrays to execute.",
+    )
+    p_run.add_argument(
+        "--git-timeout",
+        type=float,
+        default=metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+        help=f"Git command timeout in seconds (default: {metal_receipt.DEFAULT_GIT_TIMEOUT_S}).",
+    )
+
+    # -- aggregate --
+    p_agg = sub.add_parser(
+        "aggregate",
+        help="Aggregate multi-node shard receipts into one verified full-suite metal receipt.",
+    )
+    p_agg.add_argument(
+        "--shard-receipts",
+        nargs="+",
+        default=None,
+        help="Paths to per-shard swarmlab-shard-receipt/v1 JSON files.",
+    )
+    p_agg.add_argument(
+        "--shard-receipts-dir",
+        default=None,
+        help="Directory containing per-shard .json receipt files (non-recursive).",
+    )
+    p_agg.add_argument(
+        "--output",
+        required=True,
+        help="Destination path for unified verified swarmlab-metal-receipt/v1 JSON.",
+    )
+    p_agg.add_argument("--expected-sha", default=None, help="Expected 40-hex head_sha.")
+    p_agg.add_argument(
+        "--expected-shards",
+        type=int,
+        default=None,
+        help=f"Expected total_shards ({MIN_SHARDS}..{MAX_SHARDS}).",
+    )
+    p_agg.add_argument(
+        "--expected-plan-digest", default=None, help="Expected 64-hex shard plan_digest."
+    )
+    p_agg.add_argument(
+        "--static-receipt",
+        default=None,
+        help="Path to verified fast swarmlab-metal-receipt/v1 for same head_sha.",
+    )
+    p_agg.add_argument(
+        "--static-stages-file",
+        default=None,
+        help="Path to JSON file of passing static stage results.",
+    )
+    p_agg.add_argument(
+        "--static-stages-json",
+        default=None,
+        help="Inline JSON object of passing static stage results.",
+    )
+    p_agg.add_argument(
+        "--mode",
+        choices=["full", "seq"],
+        default="full",
+        help="Mode for unified swarmlab-metal-receipt/v1 receipt (default: full).",
+    )
+    p_agg.add_argument("--host", default=None, help="Host identifier override.")
+    p_agg.add_argument(
+        "--max-age-s",
+        type=float,
+        default=DEFAULT_MAX_AGE_S,
+        help=f"Maximum allowed receipt age in seconds (default: {DEFAULT_MAX_AGE_S}).",
+    )
+    p_agg.add_argument(
+        "--now",
+        default=None,
+        help="Optional ISO-8601 UTC timestamp for deterministic freshness checks.",
+    )
+
+    # -- gate-check --
+    p_gate = sub.add_parser(
+        "gate-check",
+        help="Fail-closed merge-readiness gate: check-merge-train + verify receipt together.",
+    )
+    p_gate.add_argument("--repo", default=".", help="Path to git repository (default: .).")
+    p_gate.add_argument("--base", required=True, help="Base git ref.")
+    p_gate.add_argument(
+        "--branches",
+        required=True,
+        help="Comma-separated candidate branch refs.",
+    )
+    p_gate.add_argument(
+        "--receipt", required=True, help="Path to swarmlab-metal-receipt/v1 JSON receipt."
+    )
+    p_gate.add_argument(
+        "--expected-sha", default=None, help="Optional explicit 40-hex expected HEAD SHA."
+    )
+    p_gate.add_argument(
+        "--target-branch",
+        default=None,
+        help="Branch in --branches that --receipt attests to (optional for single branch).",
+    )
+    p_gate.add_argument(
+        "--require-mode",
+        choices=list(metal_receipt.VALID_MODES),
+        default="full",
+        help="Required receipt mode (default: full).",
+    )
+    p_gate.add_argument(
+        "--require-stages",
+        default=None,
+        help="Comma-separated additional required passing stage names.",
+    )
+    p_gate.add_argument(
+        "--require-base-match",
+        action="store_true",
+        help="Also require receipt.base_sha == resolved merge-train base_sha.",
+    )
+    p_gate.add_argument(
+        "--max-age-s",
+        type=float,
+        default=DEFAULT_MAX_AGE_S,
+        help=f"Maximum allowed receipt age in seconds (default: {DEFAULT_MAX_AGE_S}).",
+    )
+    p_gate.add_argument(
+        "--now",
+        default=None,
+        help="Optional ISO-8601 UTC timestamp for deterministic freshness checks.",
+    )
+    p_gate.add_argument(
+        "--timeout",
+        type=float,
+        default=metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+        help=f"Per-git-command timeout in seconds (default: {metal_receipt.DEFAULT_GIT_TIMEOUT_S}).",
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cmd = cast(str, args.command)
+        if cmd == "run":
+            return _cmd_run(args)
+        if cmd == "aggregate":
+            return _cmd_aggregate(args)
+        if cmd == "gate-check":
+            return _cmd_gate_check(args)
+        raise SwarmCIRunnerError("unknown_command", f"unsupported command: {cmd!r}")
+    except metal_receipt.MetalReceiptError as exc:
+        _print_json(
+            {
+                "ok": False,
+                "status": "rejected",
+                "reason": exc.reason,
+                "error": exc.message,
+            }
+        )
+        return EXIT_FAIL
+    except RunnerCancelled as exc:
+        _print_json(
+            {
+                "ok": False,
+                "status": "cancelled",
+                "reason": "cancelled",
+                "error": str(exc),
+            }
+        )
+        return EXIT_FAIL
+    except OSError as exc:
+        _print_json(
+            {
+                "ok": False,
+                "status": "rejected",
+                "reason": "io_error",
+                "error": exc.strerror or str(exc),
+            }
+        )
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
