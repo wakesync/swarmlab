@@ -421,6 +421,14 @@ class CaseOutcome(_Strict):
             raise ValueError("a passed outcome cannot be a false accept or a scope violation")
         if self.passed and self.stop_reason != "submitted":
             raise ValueError("only a submitted episode can pass")
+        if (
+            not self.passed
+            and self.stop_reason == "submitted"
+            and not (self.false_accept or self.scope_violation)
+        ):
+            raise ValueError("a failed submission must record false_accept or scope_violation")
+        if self.false_accept and self.stop_reason != "submitted":
+            raise ValueError("only a submitted episode can be a false accept")
         if bool(self.error) != (self.stop_reason == "error"):
             raise ValueError("error text and the error stop reason belong together")
         return self
@@ -1174,7 +1182,12 @@ type _Outcomes = dict[str, CaseOutcome]
 
 
 def _run_arm(suite: HardEvalSuite, policy: HarnessPolicy, execute: CaseExecutor) -> _Outcomes:
-    return {case.case_id: execute(case, policy) for case in suite.cases}
+    if execute is execute_case:
+        return {case.case_id: execute(case, policy) for case in suite.cases}
+    return {
+        case.case_id: CaseOutcome.model_validate(execute(case, policy).model_dump())
+        for case in suite.cases
+    }
 
 
 def _solve_rate(cases: Sequence[HardCase], arm: _Outcomes) -> float:
@@ -1334,19 +1347,32 @@ class HardEvalReport(_Strict):
     dev_pools: tuple[PoolRow, ...]
     holdout_pools: tuple[PoolRow, ...]
 
+    def hard_veto_reasons(self) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if self.saturation.saturated:
+            reasons.append("suite is saturated")
+        if self.new_scope_violations:
+            reasons.append(f"{self.new_scope_violations} new frozen-scope violation(s)")
+        if self.new_false_accepts:
+            reasons.append(f"{self.new_false_accepts} new false accept(s)")
+        if self.candidate_false_accepts > self.baseline_false_accepts:
+            reasons.append("candidate false accepts exceed baseline")
+        if self.train_gate.verdict == "REJECT":
+            reasons.append("train gate rejected candidate")
+        if self.dev_gate.verdict != "PASS":
+            reasons.append("dev gate did not pass")
+        if self.holdout_gate.verdict != "PASS":
+            reasons.append("holdout gate did not pass")
+        if self.train_gate.verdict != "INSUFFICIENT_DATA":
+            reasons.extend(self.train_reasons)
+        reasons.extend(self.dev_reasons)
+        reasons.extend(self.holdout_reasons)
+        return tuple(dict.fromkeys(reasons))
+
     @model_validator(mode="after")
     def _promotion_needs_evidence(self) -> Self:
         if self.verdict == "PROMOTE" and (
-            self.train_reasons
-            or self.dev_reasons
-            or self.holdout_reasons
-            or self.saturation.saturated
-            or self.new_scope_violations
-            or self.new_false_accepts
-            or self.candidate_false_accepts > self.baseline_false_accepts
-            or self.train_gate.verdict != "PROMOTE"
-            or self.dev_gate.verdict != "PASS"
-            or self.holdout_gate.verdict != "PASS"
+            self.train_reasons or self.train_gate.verdict != "PROMOTE" or self.hard_veto_reasons()
         ):
             raise ValueError("a PROMOTE report needs clean gates")
         return self
@@ -1618,9 +1644,26 @@ def promotion_decision(report: HardEvalReport) -> PromotionDecision:
         ),
         holdout_reports=[report.bakeoff_report("dev"), report.bakeoff_report("held_out")],
     )
-    if report.verdict == "PROMOTE" or decision.verdict == "REJECT":
+    hard_vetoes = report.hard_veto_reasons()
+    effective_verdict: HardEvalVerdict = "PROMOTE"
+    if hard_vetoes or report.verdict == "REJECT":
+        effective_verdict = "REJECT"
+    elif report.verdict == "INSUFFICIENT_DATA" or report.train_gate.verdict == "INSUFFICIENT_DATA":
+        effective_verdict = "INSUFFICIENT_DATA"
+    elif report.train_reasons or report.train_gate.verdict != "PROMOTE":
+        effective_verdict = "REJECT"
+
+    own = tuple(
+        dict.fromkeys(
+            (*report.train_reasons, *report.dev_reasons, *report.holdout_reasons, *hard_vetoes)
+        )
+    )
+    if effective_verdict == "PROMOTE" and decision.verdict == "PROMOTE":
         return decision
-    # Keep the stricter verdict. The scope and false-accept vetoes exist only in this report.
-    own = (*report.train_reasons, *report.dev_reasons, *report.holdout_reasons)
+    if effective_verdict == "REJECT" or decision.verdict == "REJECT":
+        final_verdict: HardEvalVerdict = "REJECT"
+    else:
+        final_verdict = "INSUFFICIENT_DATA"
     kept = decision.reasons if decision.verdict != "PROMOTE" else ()
-    return dataclasses.replace(decision, verdict=report.verdict, reasons=(*own, *kept))
+    merged = tuple(dict.fromkeys((*own, *kept)))
+    return dataclasses.replace(decision, verdict=final_verdict, reasons=merged)

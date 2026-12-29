@@ -455,8 +455,8 @@ def _with_new_false_accepts(family: str, count: int, *, only_new: bool) -> HardE
         if policy == candidate and case.case_id in targets:
             return _outcome(False, stop_reason="submitted", false_accept=True)
         outcome = execute_case(case, policy)
-        if only_new:
-            return outcome.model_copy(update={"false_accept": False})
+        if only_new and outcome.false_accept:
+            return outcome.model_copy(update={"false_accept": False, "stop_reason": "stalled"})
         return outcome
 
     return evaluate_harness_candidate(_suite(), BASELINE, candidate, execute=execute)
@@ -500,6 +500,54 @@ def test_fixed_false_accepts_never_pay_for_a_new_one(family: str, field: str) ->
     }
     with pytest.raises(ValidationError, match="clean gates"):
         HardEvalReport.model_validate(forged)
+
+
+def test_failed_submission_must_record_false_accept_or_scope_violation() -> None:
+    with pytest.raises(ValidationError, match="false_accept or scope_violation"):
+        CaseOutcome(passed=False, turns=1, cost_usd=0.0, stop_reason="submitted")
+    with pytest.raises(ValidationError, match="only a submitted episode"):
+        CaseOutcome(passed=False, turns=1, cost_usd=0.0, stop_reason="stalled", false_accept=True)
+    # Scope-violating submissions are valid even without false_accept.
+    scoped = CaseOutcome(
+        passed=False, turns=1, cost_usd=0.0, stop_reason="submitted", scope_violation=True
+    )
+    assert scoped.scope_violation
+
+    # Even a custom executor bypassing validation via model_construct cannot slip through.
+    candidate = STRONG.model_copy(update={"temperature": 0.9})
+    unflagged = CaseOutcome.model_construct(
+        passed=False,
+        turns=1,
+        cost_usd=0.0,
+        stop_reason="submitted",
+        false_accept=False,
+        scope_violation=False,
+        error="",
+    )
+
+    def execute(case: HardCase, policy: HarnessPolicy) -> CaseOutcome:
+        if policy == candidate and case.case_id == "hx-wide-table.000":
+            return unflagged
+        return execute_case(case, policy)
+
+    with pytest.raises(ValidationError, match="false_accept or scope_violation"):
+        evaluate_harness_candidate(_suite(), BASELINE, candidate, execute=execute)
+
+
+@pytest.mark.parametrize("family", ["hx-wide-table", "hx-long-walk"])
+def test_promotion_decision_refuses_forged_promote_override(family: str) -> None:
+    report = _with_new_false_accepts(family, 1, only_new=False)
+    forged = report.model_copy(update={"verdict": "PROMOTE"})
+    decision = promotion_decision(forged)
+    assert decision.verdict == "REJECT"
+    assert any("new false accept(s)" in r for r in decision.reasons)
+
+    stripped = report.model_copy(
+        update={"verdict": "PROMOTE", "train_reasons": (), "dev_reasons": (), "holdout_reasons": ()}
+    )
+    decision_stripped = promotion_decision(stripped)
+    assert decision_stripped.verdict == "REJECT"
+    assert any("new false accept(s)" in r for r in decision_stripped.reasons)
 
 
 def test_dev_regression_is_rejected() -> None:
