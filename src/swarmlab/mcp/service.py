@@ -65,8 +65,9 @@ COMMIT_RULE = (
     "Use a fresh random nonce of 32 to 128 characters from A-Z a-z 0-9 _ -."
 )
 
-# Why a check did not start: no free Witness place, or all workers are busy.
-Deferral = Literal["no_place", "busy"]
+# Why a call ends without a result of its own: no free Witness place, all workers are busy, or
+# another call has moved the submission on, so its attempt count is not the one this call saw.
+Deferral = Literal["no_place", "busy", "stale"]
 
 
 class DepositLedger(Protocol):
@@ -182,16 +183,25 @@ class BountyService:
     def _schedule_locked(self, submission: Submission) -> None:
         if self._closed or submission.submission_id in self._scheduled:
             return
-        self._sync_failed.pop(submission.submission_id, None)
+        self._forget_failure(submission)
         self._pool.submit(self._process, submission)
         self._scheduled.add(submission.submission_id)
+
+    def _forget_failure(self, seen: Submission) -> None:
+        """Allow retries of the attempt the caller saw, not of a later synchronous failure.
+
+        Needs ``_schedule_lock``.
+        """
+        if self._sync_failed.get(seen.submission_id, 0) <= seen.witness_attempts:
+            self._sync_failed.pop(seen.submission_id, None)
 
     def _schedule(self, submission: Submission) -> None:
         # Retries must not multiply executor entries or bypass backoff.
         with self._schedule_lock:
             self._schedule_locked(submission)
 
-    def _dispatch_queued(self) -> None:
+    def _dispatch_queued(self, only: str | None = None) -> None:
+        """Schedule the queued submissions that may start now, or just the one with this ID."""
         exhausted: list[Submission] = []
         with self._schedule_lock:
             if self._closed:
@@ -211,7 +221,7 @@ class BountyService:
                 if queued_attempts.get(sid) != failed_attempts:
                     self._sync_failed.pop(sid, None)
             for sub in queued:
-                if sub.bounty_id not in self._bounties:
+                if sub.bounty_id not in self._bounties or only not in (None, sub.submission_id):
                     continue
                 if sub.submission_id in in_flight:
                     continue
@@ -255,7 +265,7 @@ class BountyService:
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
         with self._schedule_lock:
             for submission in pending:
-                self._sync_failed.pop(submission.submission_id, None)
+                self._forget_failure(submission)
         for submission in pending:
             # Not through the pool: its jobs also retry the checks that failed here.
             while self._run_witness_once(submission)[1] == "no_place" and self._place_free():
@@ -405,7 +415,8 @@ class BountyService:
                 )
                 submission = self._reload(submission)
             if submission.state == "queued":
-                submission, deferral = self._run_witness_once(submission)
+                seen = submission
+                submission, deferral = self._run_witness_once(seen)
                 with self._schedule_lock:
                     if (
                         deferral is None
@@ -417,7 +428,7 @@ class BountyService:
                             prev, submission.witness_attempts
                         )
                     elif deferral is not None or submission.state != "running":
-                        self._sync_failed.pop(submission.submission_id, None)
+                        self._forget_failure(seen)
             return self._status(submission)
         finally:
             with self._workers_lock:
@@ -427,7 +438,7 @@ class BountyService:
                 else:
                     self._in_flight_submissions[submission.submission_id] = remaining
             if deferral == "no_place" and self._place_free():
-                self._schedule(submission)
+                self._dispatch_queued(submission.submission_id)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
         self.expire()
@@ -504,10 +515,10 @@ class BountyService:
         finally:
             with self._schedule_lock:
                 self._scheduled.discard(submission.submission_id)
-        if deferral is None:
+        if deferral in (None, "stale"):
             self._dispatch_queued()
         elif deferral == "no_place" and self._place_free():
-            self._schedule(self._reload(submission))
+            self._dispatch_queued(submission.submission_id)
 
     def _retry(self, submission: Submission) -> Deferral | None:
         attempts = 0
@@ -529,7 +540,7 @@ class BountyService:
         return result
 
     def _run_witness_once(self, submission: Submission) -> tuple[Submission, Deferral | None]:
-        """Verify a queued submission, or return why its check did not start."""
+        """Verify a queued submission, or return why there is no result for this attempt."""
         worker = f"{os.getpid()}:{secrets.token_hex(16)}"
         if submission.bounty_id not in self._bounties:
             return self._reload(submission), None
@@ -562,7 +573,7 @@ class BountyService:
                     self._active_workers.discard(worker)
                     self._end_check(worker)
                     if outcome == "not_queued":
-                        return self._reload(submission), None
+                        return self._reload(submission), "stale"
                     # Wait only for a worker of this process in this database. If one has just
                     # finished, fewer are running than allowed: then try again.
                     running = self.store.running_workers()
@@ -572,8 +583,11 @@ class BountyService:
                         return self._reload(submission), "busy"
                     self._slot_cond.wait(timeout=0.05)
             with self._schedule_lock:
-                self._sync_failed.pop(submission.submission_id, None)
-            return self._run_registered(submission, spec, worker, ttl), None
+                self._forget_failure(submission)
+            after = self._run_registered(submission, spec, worker, ttl)
+            # A failure of this check adds one attempt. More are from checks that came later.
+            overtaken = after.witness_attempts > submission.witness_attempts + 1
+            return after, "stale" if overtaken else None
         finally:
             self._end_check(worker)
             with self._workers_lock:
