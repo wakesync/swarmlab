@@ -37,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -81,6 +81,7 @@ MIN_OUTPUT_BYTES: Final[int] = 64
 MAX_OUTPUT_BYTES_LIMIT: Final[int] = 16 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES: Final[int] = 1 * 1024 * 1024
 _PIPE_READ_CHUNK_BYTES: Final[int] = 65_536
+MAX_DRAIN_BYTES_PER_DISPATCH: Final[int] = 262_144
 
 MAX_SHARD_RECEIPT_BYTES: Final[int] = metal_receipt.MAX_RECEIPT_BYTES
 MAX_STATIC_COMMANDS_BYTES: Final[int] = 256 * 1024
@@ -97,7 +98,7 @@ MAX_MAX_AGE_S: Final[float] = 7.0 * 86_400.0
 DEFAULT_MAX_AGE_S: Final[float] = 86_400.0
 MAX_FUTURE_SKEW_S: Final[float] = 300.0
 
-KILL_GRACE_S: Final[float] = 0.25
+KILL_GRACE_S: Final[float] = 0.50
 KILL_REAP_S: Final[float] = 0.50
 POST_EXIT_DRAIN_S: Final[float] = 0.20
 POLL_INTERVAL_S: Final[float] = 0.05
@@ -180,7 +181,6 @@ _ALLOWED_ENV_PREFIXES: Final[tuple[str, ...]] = (
     "LC_",
     "UV_",
     "PYTHON",
-    "PYTEST_",
     "RUFF_",
     "PYRIGHT_",
     "NODE_",
@@ -196,6 +196,10 @@ _EXCLUDED_ENV_KEYS: Final[frozenset[str]] = frozenset(
     {
         "SWARMLAB_FLOWS_DIR",
         "SWARMLAB_GATE_TIMEOUT_SECONDS",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "PYTEST_DEBUG",
         "PYTEST_CURRENT_TEST",
         "PYTEST_XDIST_WORKER",
         "PYTEST_VERSION",
@@ -244,9 +248,215 @@ class RunnerCancelled(BaseException):
     """Raised when SIGINT/SIGTERM interrupts an active shard run."""
 
 
-_cancel_requested = False
-_active_procs: set[subprocess.Popen[bytes]] = set()
-_active_procs_lock = threading.Lock()
+class RunContext:
+    """Per-invocation cancellation flag and active-subprocess registry.
+
+    Avoids module-level mutable globals so concurrent or sequential in-process
+    invocations cannot leak cancellation state or kill each other's children.
+    """
+
+    __slots__ = ("_active_procs", "_cancel_event", "_lock")
+
+    def __init__(self) -> None:
+        self._cancel_event = threading.Event()
+        self._active_procs: set[subprocess.Popen[bytes]] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def register_or_cancel(
+        self, start_fn: Callable[[], subprocess.Popen[bytes]]
+    ) -> subprocess.Popen[bytes]:
+        with self._lock:
+            if self._cancel_event.is_set():
+                raise RunnerCancelled("run cancelled before starting command")
+            proc = start_fn()
+            self._active_procs.add(proc)
+            return proc
+
+    def unregister(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._active_procs.discard(proc)
+
+    def terminate_all_active(self) -> None:
+        with self._lock:
+            left = list(self._active_procs)
+            self._active_procs.clear()
+        for proc in left:
+            _terminate_process_group(proc)
+
+
+# Lightweight isolated Linux subreaper shim executed in a child process ONLY
+# (never mutating the parent runner process). Sets PR_SET_CHILD_SUBREAPER (36),
+# launches the target command in its own process group, forwards its exit code,
+# and on timeout/SIGTERM/exit kills both the child process group and any
+# re-parented descendants (including setsid() escapees) discovered under
+# /proc/<pid>/task/*/children in bounded sweeps.
+_SUBREAPER_SHIM_CODE: Final[str] = r"""
+import ctypes
+import glob
+import os
+import signal
+import subprocess
+import sys
+import time
+
+PR_SET_CHILD_SUBREAPER = 36
+MAX_TREE_NODES = 4096
+MAX_SWEEP_ITERS = 32
+GRACE_S = 0.05
+
+
+def _set_subreaper() -> None:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        libc.prctl.restype = ctypes.c_int
+        libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _direct_children(pid: int) -> list[int]:
+    out: list[int] = []
+    for path in glob.glob(f"/proc/{pid}/task/*/children"):
+        try:
+            with open(path, "r", encoding="ascii", errors="ignore") as fh:
+                tokens = fh.read().split()
+        except OSError:
+            continue
+        for tok in tokens:
+            if tok.isdigit():
+                out.append(int(tok))
+    return out
+
+
+def _all_descendants(root_pid: int) -> list[int]:
+    seen: set[int] = set()
+    queue: list[int] = [root_pid]
+    while queue and len(seen) < MAX_TREE_NODES:
+        cur = queue.pop(0)
+        for child_pid in _direct_children(cur):
+            if child_pid != root_pid and child_pid not in seen:
+                seen.add(child_pid)
+                if len(seen) >= MAX_TREE_NODES:
+                    break
+                queue.append(child_pid)
+    return list(seen)
+
+
+def _safe_kill_pid_and_pgid(pid: int, sig: int, self_pid: int, self_pgid: int) -> None:
+    if pid <= 1 or pid == self_pid:
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = -1
+    if pgid > 1 and pgid != self_pgid:
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _reap_all_nonblocking() -> bool:
+    for _ in range(MAX_TREE_NODES):
+        try:
+            wpid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        except OSError:
+            return True
+        if wpid == 0:
+            return False
+    return False
+
+
+def _kill_all_descendants(self_pid: int, self_pgid: int) -> None:
+    desc = _all_descendants(self_pid)
+    for pid in desc:
+        _safe_kill_pid_and_pgid(pid, signal.SIGTERM, self_pid, self_pgid)
+
+    grace_end = time.monotonic() + GRACE_S
+    while time.monotonic() < grace_end:
+        no_children = _reap_all_nonblocking()
+        if no_children and not _all_descendants(self_pid):
+            return
+        time.sleep(0.01)
+
+    for _ in range(MAX_SWEEP_ITERS):
+        desc = _all_descendants(self_pid)
+        for pid in desc:
+            _safe_kill_pid_and_pgid(pid, signal.SIGKILL, self_pid, self_pgid)
+        no_children = _reap_all_nonblocking()
+        if no_children and not _all_descendants(self_pid):
+            return
+        time.sleep(0.01)
+
+
+def _main() -> int:
+    if len(sys.argv) < 3 or sys.argv[1] != "--":
+        sys.stderr.write("internal subreaper shim usage error\n")
+        sys.stderr.flush()
+        return 127
+    target_cmd = sys.argv[2:]
+    self_pid = os.getpid()
+    self_pgid = os.getpgid(0)
+    _set_subreaper()
+
+    stop_sig = [0]
+
+    def _on_stop(signum: int, _frame: object) -> None:
+        if stop_sig[0] == 0:
+            stop_sig[0] = signum
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    try:
+        child = subprocess.Popen(target_cmd, start_new_session=True)
+    except OSError as exc:
+        sys.stderr.write(f"failed to spawn command {target_cmd[0]!r}: {exc.strerror or exc}\n")
+        sys.stderr.flush()
+        return 127
+
+    child_rc = None
+    try:
+        while True:
+            if stop_sig[0] != 0:
+                _kill_all_descendants(self_pid, self_pgid)
+                return min(255, 128 + stop_sig[0])
+            rc = child.poll()
+            if rc is not None:
+                child_rc = rc
+                break
+            time.sleep(0.01)
+    finally:
+        _kill_all_descendants(self_pid, self_pgid)
+
+    assert child_rc is not None
+    if child_rc < 0:
+        return min(255, 128 + (-child_rc))
+    return child_rc
+
+
+raise SystemExit(_main())
+""".strip()
 
 
 # ---------------------------------------------------------------------------
@@ -713,7 +923,35 @@ def inspect_git_state(
                 idx += 1
             if len(dirty_items) < MAX_DIRTY_PREVIEW:
                 dirty_items.append(entry)
-    tree_dirty = bool(status_proc.stdout)
+
+    # Also detect assume-unchanged (lowercase tag) and skip-worktree ('S') index flags
+    # which git status --porcelain suppresses by design.
+    ls_proc = _run_git(
+        ["ls-files", "-v", "-z"],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+    if ls_proc.returncode != 0:
+        detail = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError("git_error", f"git ls-files -v failed: {detail}")
+
+    has_hidden_index_flag = False
+    if ls_proc.stdout:
+        for raw_tok in ls_proc.stdout.split(b"\x00"):
+            if not raw_tok:
+                continue
+            entry = raw_tok.decode("utf-8", errors="replace")
+            if len(entry) < 2 or entry[1] != " ":
+                raise SwarmCIRunnerError(
+                    "git_error", f"unexpected git ls-files -v entry: {entry!r}"
+                )
+            tag = entry[0]
+            if tag.islower() or tag == "S":
+                has_hidden_index_flag = True
+                if len(dirty_items) < MAX_DIRTY_PREVIEW:
+                    dirty_items.append(f"index-flag:{entry}")
+
+    tree_dirty = bool(status_proc.stdout) or has_hidden_index_flag
     return GitRepoState(
         head_sha=head_sha,
         base_sha=resolved_base,
@@ -789,8 +1027,45 @@ def resolve_tmp_root(*, tmp_root: Path | None, use_dev_shm: bool) -> Path:
     return validate_tmp_root(Path(tempfile.gettempdir()))
 
 
-def _safe_cleanup_dir(path: Path, *, max_entries: int = MAX_TMP_CLEANUP_ENTRIES) -> int:
+def _unlink_stale_receipt_output(path: Path) -> None:
+    """Safely remove any pre-existing regular file at a receipt output path.
+
+    Refuses symlinks and non-regular files (directories, FIFOs, etc.) so a
+    failed or aborted rerun can never leave behind a stale passing receipt.
+    """
+    metal_receipt.refuse_symlinks(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error",
+            f"unable to inspect receipt output path {path}: {exc.strerror or exc}",
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise SwarmCIRunnerError(
+            "symlink_rejected", f"refusing symlink receipt output path: {path}"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise SwarmCIRunnerError(
+            "invalid_output_path",
+            f"receipt output path exists and is not a regular file: {path}",
+        )
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SwarmCIRunnerError(
+            "io_error",
+            f"unable to remove stale receipt output {path}: {exc.strerror or exc}",
+        ) from exc
+
+
+def _safe_cleanup_dir(path: Path, *, max_entries: int | None = None) -> int:
     """Remove a runner-owned temp directory bottom-up without following symlinks."""
+    effective_max = MAX_TMP_CLEANUP_ENTRIES if max_entries is None else max_entries
     try:
         root_st = os.lstat(path)
     except FileNotFoundError:
@@ -804,16 +1079,22 @@ def _safe_cleanup_dir(path: Path, *, max_entries: int = MAX_TMP_CLEANUP_ENTRIES)
 
     def _walk_and_remove(dir_path: Path) -> None:
         nonlocal removed
+        cur_st = os.lstat(dir_path)
+        if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISDIR(cur_st.st_mode):
+            raise SwarmCIRunnerError(
+                "unsafe_cleanup_target",
+                f"refusing cleanup of non-directory or symlink: {dir_path}",
+            )
         # Make real runner-owned directory writable/searchable if a test tightened perms.
         with contextlib.suppress(OSError):
             os.chmod(dir_path, 0o700)
         with os.scandir(dir_path) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
-            if removed >= max_entries:
+            if removed >= effective_max:
                 raise SwarmCIRunnerError(
                     "cleanup_bound_exceeded",
-                    f"temp directory {path} exceeded cleanup bound of {max_entries} entries",
+                    f"temp directory {path} exceeded cleanup bound of {effective_max} entries",
                 )
             entry_path = Path(entry.path)
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
@@ -1001,14 +1282,16 @@ def _terminate_process_group(
     """Terminate a process group cleanly: SIGTERM -> grace wait -> SIGKILL -> reap."""
     sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     _kill_process_group(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
+    try:
         proc.wait(timeout=grace_s)
-
-    _kill_process_group(proc.pid, sigkill)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=reap_s)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc.pid, sigkill)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=reap_s)
 
     if os.name != "nt":
+        if _is_process_group_alive(proc.pid):
+            _kill_process_group(proc.pid, sigkill)
         wait_end = time.monotonic() + reap_s
         while time.monotonic() < wait_end and _is_process_group_alive(proc.pid):
             _kill_process_group(proc.pid, sigkill)
@@ -1022,21 +1305,21 @@ def _terminate_process_group(
 
 
 @contextlib.contextmanager
-def _cancel_on_signals() -> Generator[list[int]]:
+def _cancel_on_signals(run_context: RunContext) -> Generator[list[int]]:
     """Convert SIGINT/SIGTERM into clean process-group shutdown on the main thread."""
-    global _cancel_requested
     received: list[int] = []
     if threading.current_thread() is not threading.main_thread():
-        yield received
+        try:
+            yield received
+        finally:
+            run_context.terminate_all_active()
         return
 
     def _on_signal(signum: int, _frame: FrameType | None) -> None:
-        global _cancel_requested
         if not received:
             received.append(signum)
-            _cancel_requested = True
+            run_context.request_cancel()
 
-    _cancel_requested = False
     previous = {
         signum: signal.signal(signum, _on_signal) for signum in (signal.SIGINT, signal.SIGTERM)
     }
@@ -1045,17 +1328,13 @@ def _cancel_on_signals() -> Generator[list[int]]:
         if received:
             raise RunnerCancelled(f"interrupted by signal {received[0]}")
     finally:
-        with _active_procs_lock:
-            left = list(_active_procs)
-            _active_procs.clear()
-        for proc in left:
-            _terminate_process_group(proc)
+        run_context.terminate_all_active()
         for signum, handler in previous.items():
             signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
 def _is_allowed_env_key(key: str) -> bool:
-    if key in _EXCLUDED_ENV_KEYS or _SENSITIVE_ENV_KEY_RE.search(key):
+    if key.startswith("PYTEST_") or key in _EXCLUDED_ENV_KEYS or _SENSITIVE_ENV_KEY_RE.search(key):
         return False
     if key in _ALLOWED_ENV_KEYS:
         return True
@@ -1124,11 +1403,22 @@ def _drain_fd_nonblocking(
     max_output_bytes: int,
     total_bytes: int,
     truncated: bool,
+    max_dispatch_bytes: int = MAX_DRAIN_BYTES_PER_DISPATCH,
+    deadline: float | None = None,
 ) -> tuple[bool, int, bool]:
-    """Read available bytes from non-blocking ``fd``; return (eof, total_bytes, truncated)."""
-    while True:
+    """Read a bounded slice of available bytes from non-blocking ``fd``.
+
+    Bounding each dispatch by both ``max_dispatch_bytes`` and ``deadline``
+    guarantees that sustained output on one stream cannot starve timeout
+    enforcement, cancellation, or the sibling pipe.
+    """
+    drained_this_call = 0
+    while drained_this_call < max_dispatch_bytes:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, total_bytes, truncated
+        read_size = min(_PIPE_READ_CHUNK_BYTES, max_dispatch_bytes - drained_this_call)
         try:
-            chunk = os.read(fd, _PIPE_READ_CHUNK_BYTES)
+            chunk = os.read(fd, read_size)
         except BlockingIOError:
             return False, total_bytes, truncated
         except OSError as exc:
@@ -1137,12 +1427,14 @@ def _drain_fd_nonblocking(
             return True, total_bytes, truncated
         if not chunk:
             return True, total_bytes, truncated
+        drained_this_call += len(chunk)
         total_bytes += len(chunk)
         remaining_cap = max_output_bytes - len(buf)
         if remaining_cap > 0:
             buf.extend(chunk[:remaining_cap])
         if total_bytes > max_output_bytes:
             truncated = True
+    return False, total_bytes, truncated
 
 
 def run_command_bounded(
@@ -1152,6 +1444,7 @@ def run_command_bounded(
     env: Mapping[str, str],
     timeout_s: float,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    run_context: RunContext | None = None,
 ) -> BoundedCommandOutcome:
     """Run ``command`` in its own process group with hard timeout and bounded output capture."""
     clean_cmd = _validate_command_tokens(command, "command")
@@ -1167,44 +1460,51 @@ def run_command_bounded(
         min_val=MIN_OUTPUT_BYTES,
         max_val=MAX_OUTPUT_BYTES_LIMIT,
     )
+    ctx = RunContext() if run_context is None else run_context
 
     started_dt = datetime.now(UTC)
     t0 = time.monotonic()
     deadline = t0 + clean_timeout
 
-    with _active_procs_lock:
-        if _cancel_requested:
-            raise RunnerCancelled("run cancelled before starting command")
-        try:
-            proc = subprocess.Popen(
-                list(clean_cmd),
-                cwd=cwd,
-                env=dict(env),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=(os.name != "nt"),
-            )
-        except OSError as exc:
-            elapsed = round(max(0.0, time.monotonic() - t0), 6)
-            finished_dt = started_dt + timedelta(seconds=elapsed)
-            err_text = f"failed to spawn command {clean_cmd[0]!r}: {exc.strerror or exc}"
-            err_bytes = err_text.encode("utf-8")[:clean_cap]
-            return BoundedCommandOutcome(
-                exit_code=127,
-                timed_out=False,
-                started_at=started_dt.isoformat(),
-                finished_at=finished_dt.isoformat(),
-                duration_s=elapsed,
-                stdout="",
-                stderr=err_bytes.decode("utf-8", errors="replace"),
-                stdout_bytes=0,
-                stderr_bytes=len(err_bytes),
-                stdout_truncated=False,
-                stderr_truncated=False,
-                output_digest=metal_receipt.digest_stage_output(b"", err_bytes),
-            )
-        _active_procs.add(proc)
+    spawn_cmd = (
+        [sys.executable, "-B", "-c", _SUBREAPER_SHIM_CODE, "--", *clean_cmd]
+        if sys.platform == "linux"
+        else list(clean_cmd)
+    )
+    child_env = dict(env)
+
+    def _start() -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            spawn_cmd,
+            cwd=cwd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
+        )
+
+    try:
+        proc = ctx.register_or_cancel(_start)
+    except OSError as exc:
+        elapsed = round(max(0.0, time.monotonic() - t0), 6)
+        finished_dt = started_dt + timedelta(seconds=elapsed)
+        err_text = f"failed to spawn command {clean_cmd[0]!r}: {exc.strerror or exc}"
+        err_bytes = err_text.encode("utf-8")[:clean_cap]
+        return BoundedCommandOutcome(
+            exit_code=127,
+            timed_out=False,
+            started_at=started_dt.isoformat(),
+            finished_at=finished_dt.isoformat(),
+            duration_s=elapsed,
+            stdout="",
+            stderr=err_bytes.decode("utf-8", errors="replace"),
+            stdout_bytes=0,
+            stderr_bytes=len(err_bytes),
+            stdout_truncated=False,
+            stderr_truncated=False,
+            output_digest=metal_receipt.digest_stage_output(b"", err_bytes),
+        )
 
     stdout_buf = bytearray()
     stderr_buf = bytearray()
@@ -1224,7 +1524,7 @@ def run_command_bounded(
             sel.register(pipe, selectors.EVENT_READ, data=stream_name)
 
         while True:
-            if _cancel_requested:
+            if ctx.cancel_requested:
                 _terminate_process_group(proc)
                 raise RunnerCancelled("run cancelled during command execution")
 
@@ -1232,7 +1532,8 @@ def run_command_bounded(
             if now_mono >= deadline:
                 timed_out = True
                 _terminate_process_group(proc)
-                # Final non-blocking drain of whatever buffered before SIGKILL closed pipes.
+                # Final bounded non-blocking drain of whatever buffered before pipes closed.
+                final_drain_deadline = time.monotonic() + POST_EXIT_DRAIN_S
                 for key in list(sel.get_map().values()):
                     stream_name = cast(str, key.data)
                     if stream_name == "stdout":
@@ -1242,6 +1543,7 @@ def run_command_bounded(
                             max_output_bytes=clean_cap,
                             total_bytes=stdout_total,
                             truncated=stdout_truncated,
+                            deadline=final_drain_deadline,
                         )
                     else:
                         _, stderr_total, stderr_truncated = _drain_fd_nonblocking(
@@ -1250,6 +1552,7 @@ def run_command_bounded(
                             max_output_bytes=clean_cap,
                             total_bytes=stderr_total,
                             truncated=stderr_truncated,
+                            deadline=final_drain_deadline,
                         )
                 break
 
@@ -1276,6 +1579,7 @@ def run_command_bounded(
                             max_output_bytes=clean_cap,
                             total_bytes=stdout_total,
                             truncated=stdout_truncated,
+                            deadline=active_deadline,
                         )
                     else:
                         eof, stderr_total, stderr_truncated = _drain_fd_nonblocking(
@@ -1284,6 +1588,7 @@ def run_command_bounded(
                             max_output_bytes=clean_cap,
                             total_bytes=stderr_total,
                             truncated=stderr_truncated,
+                            deadline=active_deadline,
                         )
                     if eof:
                         sel.unregister(key.fileobj)
@@ -1302,8 +1607,7 @@ def run_command_bounded(
             proc.stdout.close()
         with contextlib.suppress(OSError):
             proc.stderr.close()
-        with _active_procs_lock:
-            _active_procs.discard(proc)
+        ctx.unregister(proc)
 
     elapsed = round(max(0.0, time.monotonic() - t0), 6)
     finished_dt = started_dt + timedelta(seconds=elapsed)
@@ -1785,70 +2089,47 @@ def _load_static_stages_source(
     now_dt: datetime | None = None,
     max_age_s: float | None = None,
 ) -> tuple[dict[str, metal_receipt.StageResult], datetime | None, datetime | None]:
-    """Load and fail-closed verify static stages from exactly one source."""
-    sources = sum(
-        x is not None
-        for x in (static_receipt_path, static_stages_file, static_stages_json, static_stages)
-    )
-    if sources == 0:
+    """Load and fail-closed verify static stages from a SHA-bound fast receipt."""
+    if (
+        static_stages_file is not None
+        or static_stages_json is not None
+        or static_stages is not None
+    ):
+        raise SwarmCIRunnerError(
+            "unbound_static_stages_refused",
+            "unbound static stages (static_stages_file / static_stages_json / static_stages) "
+            "lack head_sha and freshness binding and cannot be used; supply a verified "
+            "--static-receipt or execute canonical --run-static-gates",
+        )
+    if static_receipt_path is None:
         raise SwarmCIRunnerError(
             "missing_static_stages",
             "emitting a full swarmlab-metal-receipt/v1 requires verified static stages "
-            "(--static-receipt, --static-stages-file, --static-stages-json, or --run-static-gates)",
+            "(--static-receipt or --run-static-gates)",
         )
-    if sources > 1:
+
+    verified = metal_receipt.verify_receipt_file(
+        static_receipt_path,
+        expected_sha=head_sha,
+        require_mode="fast",
+    )
+    if not hmac.compare_digest(verified.base_sha, base_sha):
         raise SwarmCIRunnerError(
-            "invalid_argument",
-            "provide only one static stages source",
+            "base_sha_mismatch",
+            f"static receipt base_sha {verified.base_sha} != shard base_sha {base_sha}",
         )
-
-    if static_receipt_path is not None:
-        verified = metal_receipt.verify_receipt_file(
-            static_receipt_path,
-            expected_sha=head_sha,
-            require_mode="fast",
+    if max_age_s is not None:
+        ref_now = datetime.now(UTC) if now_dt is None else now_dt
+        _check_timestamp_freshness(
+            verified.finished_at,
+            now_dt=ref_now,
+            max_age_s=max_age_s,
+            label="static_receipt",
         )
-        if not hmac.compare_digest(verified.base_sha, base_sha):
-            raise SwarmCIRunnerError(
-                "base_sha_mismatch",
-                f"static receipt base_sha {verified.base_sha} != shard base_sha {base_sha}",
-            )
-        if max_age_s is not None:
-            ref_now = datetime.now(UTC) if now_dt is None else now_dt
-            _check_timestamp_freshness(
-                verified.finished_at,
-                now_dt=ref_now,
-                max_age_s=max_age_s,
-                label="static_receipt",
-            )
-        validated = _validate_stage_result_map(verified.stages, require_all_static_passing=True)
-        _, s_dt = _parse_iso8601_tz(verified.started_at, "static_receipt.started_at")
-        _, f_dt = _parse_iso8601_tz(verified.finished_at, "static_receipt.finished_at")
-        return validated, s_dt, f_dt
-
-    if static_stages_file is not None:
-        raw_bytes = metal_receipt.read_regular_file(
-            static_stages_file, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
-        )
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise SwarmCIRunnerError(
-                "invalid_utf8", f"static stages file is not valid UTF-8: {exc}"
-            ) from exc
-        parsed = metal_receipt.loads_strict_json(
-            raw_text, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
-        )
-        return _validate_stage_result_map(parsed, require_all_static_passing=True), None, None
-
-    if static_stages_json is not None:
-        parsed = metal_receipt.loads_strict_json(
-            static_stages_json, max_bytes=metal_receipt.MAX_STAGES_JSON_BYTES
-        )
-        return _validate_stage_result_map(parsed, require_all_static_passing=True), None, None
-
-    assert static_stages is not None
-    return _validate_stage_result_map(static_stages, require_all_static_passing=True), None, None
+    validated = _validate_stage_result_map(verified.stages, require_all_static_passing=True)
+    _, s_dt = _parse_iso8601_tz(verified.started_at, "static_receipt.started_at")
+    _, f_dt = _parse_iso8601_tz(verified.finished_at, "static_receipt.finished_at")
+    return validated, s_dt, f_dt
 
 
 def _parse_static_commands_json(raw_json: str) -> dict[str, tuple[tuple[str, ...], ...]]:
@@ -1997,9 +2278,10 @@ class ShardRunReport:
     receipt_path: str | None
     receipt_digest: str | None
     shard_receipt_paths: tuple[str, ...]
+    cleanup_error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "schema_version": RUN_REPORT_SCHEMA_VERSION,
             "ok": self.ok,
             "status": self.status,
@@ -2018,6 +2300,9 @@ class ShardRunReport:
             "receipt_digest": self.receipt_digest,
             "shard_receipt_paths": list(self.shard_receipt_paths),
         }
+        if self.cleanup_error is not None:
+            out["cleanup_error"] = self.cleanup_error
+        return out
 
 
 def _default_pytest_command() -> tuple[str, ...]:
@@ -2031,6 +2316,7 @@ def _execute_static_gates(
     commands_by_stage: Mapping[str, Sequence[Sequence[str]]],
     timeout_s: float,
     max_output_bytes: int,
+    run_context: RunContext,
 ) -> tuple[dict[str, metal_receipt.StageResult], datetime, datetime, bool]:
     results: dict[str, metal_receipt.StageResult] = {}
     earliest_dt: datetime | None = None
@@ -2061,6 +2347,7 @@ def _execute_static_gates(
                 env=env,
                 timeout_s=remaining,
                 max_output_bytes=max_output_bytes,
+                run_context=run_context,
             )
             combined_out.append(outcome.stdout)
             combined_err.append(outcome.stderr)
@@ -2124,6 +2411,8 @@ def run_shards(
     static_stages: Mapping[str, metal_receipt.StageResult | Mapping[str, object]] | None = None,
     run_static_gates: bool = False,
     static_commands_json: str | None = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    now_dt: datetime | None = None,
     git_timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
 ) -> ShardRunReport:
     """Execute deterministic test shards and emit fail-closed self-verified receipts."""
@@ -2139,6 +2428,9 @@ def run_shards(
         "max_output_bytes",
         min_val=MIN_OUTPUT_BYTES,
         max_val=MAX_OUTPUT_BYTES_LIMIT,
+    )
+    clean_max_age = _require_finite_float(
+        max_age_s, "max_age_s", min_val=MIN_MAX_AGE_S, max_val=MAX_MAX_AGE_S
     )
     clean_mode = _require_full_mode(mode, "mode")
     clean_allow_dirty = _require_strict_bool(allow_dirty, "allow_dirty")
@@ -2172,6 +2464,91 @@ def run_shards(
         )
     clean_deselect = tuple(_validate_pattern(p, "deselect") for p in deselect_patterns)
 
+    if (
+        static_stages_file is not None
+        or static_stages_json is not None
+        or static_stages is not None
+    ):
+        raise SwarmCIRunnerError(
+            "unbound_static_stages_refused",
+            "unbound static stages (static_stages_file / static_stages_json / static_stages) "
+            "lack head_sha and freshness binding and cannot be used; supply a verified "
+            "--static-receipt or execute canonical --run-static-gates",
+        )
+
+    wants_any_receipt = (
+        receipt_out is not None or shard_receipt_out is not None or shard_receipts_dir is not None
+    )
+
+    # Validate receipt output paths and remove any stale prior passing receipts
+    # before running checks or shards so a failed/aborted rerun never leaves a
+    # stale passing receipt behind on disk.
+    if not clean_plan_only:
+        if receipt_out is not None:
+            _unlink_stale_receipt_output(receipt_out)
+        if shard_receipt_out is not None:
+            _unlink_stale_receipt_output(shard_receipt_out)
+        if shard_receipts_dir is not None:
+            metal_receipt.refuse_symlinks(shard_receipts_dir)
+            try:
+                dir_st = os.lstat(shard_receipts_dir)
+            except FileNotFoundError:
+                dir_st = None
+            except OSError as exc:
+                raise SwarmCIRunnerError(
+                    "io_error",
+                    f"unable to inspect shard_receipts_dir {shard_receipts_dir}: "
+                    f"{exc.strerror or exc}",
+                ) from exc
+            if dir_st is not None:
+                if stat.S_ISLNK(dir_st.st_mode):
+                    raise SwarmCIRunnerError(
+                        "symlink_rejected",
+                        f"refusing symlink shard_receipts_dir: {shard_receipts_dir}",
+                    )
+                if not stat.S_ISDIR(dir_st.st_mode):
+                    raise SwarmCIRunnerError(
+                        "invalid_output_path",
+                        f"shard_receipts_dir exists and is not a directory: {shard_receipts_dir}",
+                    )
+                target_indices = (
+                    (clean_shard_index,)
+                    if clean_shard_index is not None
+                    else tuple(range(1, clean_shards + 1))
+                )
+                for idx in target_indices:
+                    _unlink_stale_receipt_output(
+                        shard_receipts_dir / _shard_receipt_filename(idx, clean_shards)
+                    )
+
+    # Fail closed: never emit any verified full or shard receipt when tests are
+    # excluded/deselected or when custom pytest/static commands override defaults.
+    if not clean_plan_only and wants_any_receipt:
+        if exclude_patterns:
+            raise SwarmCIRunnerError(
+                "excluded_tests_receipt_refused",
+                "refusing to emit verified receipt when --exclude patterns are active; "
+                "omit receipt output flags for local filtered debug runs",
+            )
+        if clean_deselect:
+            raise SwarmCIRunnerError(
+                "deselected_tests_receipt_refused",
+                "refusing to emit verified receipt when --deselect patterns are active; "
+                "omit receipt output flags for local deselected debug runs",
+            )
+        if command_prefix is not None:
+            raise SwarmCIRunnerError(
+                "custom_command_receipt_refused",
+                "refusing to emit verified receipt with custom --command-json / command_prefix; "
+                "only the canonical pytest command may emit verified receipts",
+            )
+        if static_commands_json is not None:
+            raise SwarmCIRunnerError(
+                "custom_static_commands_receipt_refused",
+                "refusing to emit verified receipt with custom --static-commands-json; "
+                "use a verified --static-receipt or canonical --run-static-gates",
+            )
+
     cmd_prefix = (
         _default_pytest_command()
         if command_prefix is None
@@ -2189,14 +2566,11 @@ def run_shards(
     elif clean_run_static:
         static_cmds = dict(DEFAULT_STATIC_GATE_COMMANDS)
 
-    has_supplied_static = any(
-        x is not None
-        for x in (static_receipt_path, static_stages_file, static_stages_json, static_stages)
-    )
+    has_supplied_static = static_receipt_path is not None
     if static_cmds is not None and has_supplied_static:
         raise SwarmCIRunnerError(
             "invalid_argument",
-            "cannot combine running static gates with pre-supplied static stages/receipt",
+            "cannot combine running static gates with pre-supplied static receipt",
         )
 
     # Validate explicit tmp_root even in plan_only mode so bad configs fail early.
@@ -2211,9 +2585,6 @@ def run_shards(
         timeout_s=git_timeout_s,
     )
 
-    wants_any_receipt = (
-        receipt_out is not None or shard_receipt_out is not None or shard_receipts_dir is not None
-    )
     if not clean_plan_only:
         if pre_git.tree_dirty and not clean_allow_dirty:
             raise SwarmCIRunnerError(
@@ -2227,13 +2598,11 @@ def run_shards(
                 "refusing to emit any verified receipt from a dirty worktree even with --allow-dirty",
             )
         if receipt_out is not None:
-            metal_receipt.refuse_symlinks(receipt_out)
             if not has_supplied_static and static_cmds is None:
                 raise SwarmCIRunnerError(
                     "missing_static_stages",
                     "emitting a full swarmlab-metal-receipt/v1 via --receipt-out requires "
-                    "--static-receipt, --static-stages-file, --static-stages-json, "
-                    "--run-static-gates, or --static-commands-json",
+                    "--static-receipt or --run-static-gates",
                 )
             if static_cmds is not None:
                 missing_cmds = [
@@ -2244,12 +2613,8 @@ def run_shards(
                         "missing_static_stages",
                         f"static commands missing required static stages: {missing_cmds}",
                     )
-        if shard_receipt_out is not None:
-            metal_receipt.refuse_symlinks(shard_receipt_out)
-        if shard_receipts_dir is not None:
-            metal_receipt.refuse_symlinks(shard_receipts_dir)
 
-    # Pre-validate supplied static stages/receipt before running test shards.
+    # Pre-validate supplied static receipt before running test shards.
     loaded_static_stages: dict[str, metal_receipt.StageResult] = {}
     static_start_dt: datetime | None = None
     static_end_dt: datetime | None = None
@@ -2258,9 +2623,8 @@ def run_shards(
             head_sha=pre_git.head_sha,
             base_sha=pre_git.base_sha,
             static_receipt_path=static_receipt_path,
-            static_stages_file=static_stages_file,
-            static_stages_json=static_stages_json,
-            static_stages=static_stages,
+            now_dt=now_dt,
+            max_age_s=clean_max_age,
         )
 
     plan = discover_and_plan_shards(
@@ -2303,9 +2667,12 @@ def run_shards(
 
     records_by_idx: dict[int, ShardRunRecord] = {}
     static_ok = True
+    cleanup_error: str | None = None
+    run_context = RunContext()
+    active_exc: BaseException | None = None
 
     try:
-        with _cancel_on_signals():
+        with _cancel_on_signals(run_context):
             if static_cmds is not None:
                 (
                     loaded_static_stages,
@@ -2318,6 +2685,7 @@ def run_shards(
                     commands_by_stage=static_cmds,
                     timeout_s=clean_timeout,
                     max_output_bytes=clean_cap,
+                    run_context=run_context,
                 )
 
             def _exec_one(assignment: metal_receipt.ShardAssignment) -> ShardRunRecord:
@@ -2337,6 +2705,7 @@ def run_shards(
                     env=env,
                     timeout_s=clean_timeout,
                     max_output_bytes=clean_cap,
+                    run_context=run_context,
                 )
                 return ShardRunRecord(
                     shard_index=assignment.index,
@@ -2357,8 +2726,22 @@ def run_shards(
                     for fut in futures:
                         rec = fut.result()
                         records_by_idx[rec.shard_index] = rec
+    except BaseException as exc:
+        active_exc = exc
+        raise
     finally:
-        _safe_cleanup_dir(run_tmp_dir)
+        try:
+            _safe_cleanup_dir(run_tmp_dir)
+        except (SwarmCIRunnerError, OSError) as cleanup_exc:
+            formatted_cleanup = (
+                f"{cleanup_exc.reason}: {cleanup_exc.message}"
+                if isinstance(cleanup_exc, SwarmCIRunnerError)
+                else f"io_error: {cleanup_exc.strerror or cleanup_exc}"
+            )
+            if active_exc is not None:
+                active_exc.add_note(f"temp directory cleanup also failed: {formatted_cleanup}")
+            else:
+                cleanup_error = formatted_cleanup
 
     ordered_records = tuple(records_by_idx[idx] for idx in sorted(records_by_idx))
 
@@ -2385,7 +2768,7 @@ def run_shards(
     shards_ok = all(
         rec.outcome.exit_code == 0 and not rec.outcome.timed_out for rec in ordered_records
     )
-    all_ok = shards_ok and static_ok
+    all_ok = shards_ok and static_ok and cleanup_error is None
 
     # Build per-shard receipts in memory (used for --shard-receipt-out,
     # --shard-receipts-dir, and full-suite test stage aggregation).
@@ -2415,7 +2798,7 @@ def run_shards(
     emitted_shard_paths: list[str] = []
     updated_records: list[ShardRunRecord] = list(ordered_records)
 
-    if not post_git.tree_dirty and shard_receipt_out is not None:
+    if not post_git.tree_dirty and all_ok and shard_receipt_out is not None:
         assert len(built_shard_receipts) == 1
         sr = built_shard_receipts[0]
         written_path = write_shard_receipt_atomic(shard_receipt_out, sr)
@@ -2424,7 +2807,7 @@ def run_shards(
             expected_head_sha=post_git.head_sha,
             expected_total_shards=plan.total_shards,
             expected_plan_digest=plan.plan_digest,
-            require_passing=(sr.verdict == "PASSED"),
+            require_passing=True,
         )
         emitted_shard_paths.append(str(written_path))
         rec0 = updated_records[0]
@@ -2437,7 +2820,7 @@ def run_shards(
             receipt_path=str(written_path),
         )
 
-    if not post_git.tree_dirty and shard_receipts_dir is not None:
+    if not post_git.tree_dirty and all_ok and shard_receipts_dir is not None:
         metal_receipt.refuse_symlinks(shard_receipts_dir)
         shard_receipts_dir.mkdir(parents=True, exist_ok=True)
         metal_receipt.refuse_symlinks(shard_receipts_dir)
@@ -2449,7 +2832,7 @@ def run_shards(
                 expected_head_sha=post_git.head_sha,
                 expected_total_shards=plan.total_shards,
                 expected_plan_digest=plan.plan_digest,
-                require_passing=(sr.verdict == "PASSED"),
+                require_passing=True,
             )
             emitted_shard_paths.append(str(written_path))
             rec = updated_records[i]
@@ -2508,6 +2891,7 @@ def run_shards(
         receipt_path=full_receipt_path_str,
         receipt_digest=full_receipt_digest,
         shard_receipt_paths=tuple(emitted_shard_paths),
+        cleanup_error=cleanup_error,
     )
 
 
@@ -2666,6 +3050,11 @@ def aggregate_shard_receipts(
     shard_receipt_paths: Sequence[Path],
     *,
     output_path: Path,
+    repo_dir: Path = Path("."),
+    tests_dir: Path = Path("tests"),
+    durations_path: Path | None = None,
+    durations: Mapping[str, float] | None = None,
+    default_duration_s: float = metal_receipt.DEFAULT_TEST_DURATION_S,
     expected_head_sha: str | None = None,
     expected_shards: int | None = None,
     expected_plan_digest: str | None = None,
@@ -2677,14 +3066,31 @@ def aggregate_shard_receipts(
     host: str | None = None,
     max_age_s: float = DEFAULT_MAX_AGE_S,
     now_dt: datetime | None = None,
+    git_timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
 ) -> AggregateReport:
     """Aggregate per-shard receipts from bare-metal nodes into one verified full receipt."""
+    # Remove any pre-existing regular file at output_path first (after symlink/type checks)
+    # so a failed aggregation never leaves a stale passing receipt on disk.
+    _unlink_stale_receipt_output(output_path)
+
     if not shard_receipt_paths:
         raise SwarmCIRunnerError("no_shard_receipts", "at least one shard receipt is required")
     if len(shard_receipt_paths) > MAX_SHARDS:
         raise SwarmCIRunnerError(
             "too_many_receipts",
             f"provided {len(shard_receipt_paths)} shard receipts (max {MAX_SHARDS})",
+        )
+
+    if (
+        static_stages_file is not None
+        or static_stages_json is not None
+        or static_stages is not None
+    ):
+        raise SwarmCIRunnerError(
+            "unbound_static_stages_refused",
+            "unbound static stages (static_stages_file / static_stages_json / static_stages) "
+            "lack head_sha and freshness binding and cannot be used for aggregation; "
+            "supply a verified --static-receipt",
         )
 
     clean_mode = _require_full_mode(mode, "mode")
@@ -2711,7 +3117,20 @@ def aggregate_shard_receipts(
         else None
     )
 
-    metal_receipt.refuse_symlinks(output_path)
+    pre_repo = inspect_git_state(repo_dir, timeout_s=git_timeout_s)
+    if pre_repo.tree_dirty:
+        raise SwarmCIRunnerError(
+            "dirty_worktree",
+            f"refusing to aggregate against dirty repository checkout ({len(pre_repo.dirty_entries)} "
+            "modified/untracked/hidden entries)",
+        )
+    if clean_expected_sha is not None and not hmac.compare_digest(
+        pre_repo.head_sha, clean_expected_sha
+    ):
+        raise SwarmCIRunnerError(
+            "repo_head_mismatch",
+            f"repo HEAD {pre_repo.head_sha} != expected_head_sha {clean_expected_sha}",
+        )
 
     parsed_by_index: dict[int, ShardReceipt] = {}
     anchor_head_sha = clean_expected_sha
@@ -2756,6 +3175,12 @@ def aggregate_shard_receipts(
     assert anchor_total_shards is not None
     assert anchor_plan_digest is not None
 
+    if not hmac.compare_digest(pre_repo.head_sha, anchor_head_sha):
+        raise SwarmCIRunnerError(
+            "repo_head_mismatch",
+            f"repo HEAD {pre_repo.head_sha} != shard receipts head_sha {anchor_head_sha}",
+        )
+
     expected_indices = set(range(1, anchor_total_shards + 1))
     missing = sorted(expected_indices - set(parsed_by_index.keys()))
     if missing:
@@ -2777,13 +3202,48 @@ def aggregate_shard_receipts(
                 )
             seen_files.add(test_file)
 
+    # Authoritatively recompute deterministic test discovery + LPT shard plan from
+    # the clean repository checkout at anchor_head_sha so fabricated plan_digests,
+    # missing tests, extra tests, or nonexistent test filenames cannot slip in.
+    recomputed_plan = discover_and_plan_shards(
+        repo_dir,
+        tests_dir=tests_dir,
+        shards=anchor_total_shards,
+        durations_path=durations_path,
+        durations=durations,
+        default_duration_s=default_duration_s,
+        exclude_patterns=(),
+    )
+    post_repo = inspect_git_state(repo_dir, timeout_s=git_timeout_s)
+    if not hmac.compare_digest(post_repo.head_sha, pre_repo.head_sha):
+        raise SwarmCIRunnerError(
+            "head_sha_mutated",
+            f"repo HEAD mutated during aggregation ({pre_repo.head_sha} -> {post_repo.head_sha})",
+        )
+    if post_repo.tree_dirty:
+        raise SwarmCIRunnerError(
+            "worktree_mutated_during_run",
+            f"repo working tree became dirty during aggregation ({len(post_repo.dirty_entries)} entries)",
+        )
+    if not hmac.compare_digest(recomputed_plan.plan_digest, anchor_plan_digest):
+        raise SwarmCIRunnerError(
+            "plan_digest_mismatch",
+            f"shard receipts plan_digest {anchor_plan_digest} does not match recomputed "
+            f"repo plan_digest {recomputed_plan.plan_digest}",
+        )
+    for sr in ordered_shards:
+        expected_assignment = recomputed_plan.shards[sr.shard_index - 1]
+        if sr.files != expected_assignment.files:
+            raise SwarmCIRunnerError(
+                "shard_files_mismatch",
+                f"shard {sr.shard_index}/{anchor_total_shards} files {list(sr.files)} "
+                f"do not match recomputed plan files {list(expected_assignment.files)}",
+            )
+
     validated_static, static_start_dt, static_end_dt = _load_static_stages_source(
         head_sha=anchor_head_sha,
         base_sha=anchor_base_sha,
         static_receipt_path=static_receipt_path,
-        static_stages_file=static_stages_file,
-        static_stages_json=static_stages_json,
-        static_stages=static_stages,
         now_dt=ref_now,
         max_age_s=clean_max_age,
     )
@@ -2830,6 +3290,8 @@ class GateCheckReport:
     reason: str | None
     error: str | None
     expected_sha: str | None
+    target_branch: str | None
+    attestation_scope: Literal["single_branch", "target_branch_in_merge_train"]
     base_sha_matches: bool | None
     merge_train: metal_receipt.MergeTrainReport
     receipt: metal_receipt.MetalReceipt | None
@@ -2866,6 +3328,8 @@ class GateCheckReport:
             "ok": self.ok,
             "status": self.status,
             "expected_sha": self.expected_sha,
+            "target_branch": self.target_branch,
+            "attestation_scope": self.attestation_scope,
             "base_sha_matches": self.base_sha_matches,
             "merge_train": self.merge_train.to_dict(),
             "receipt": receipt_block,
@@ -2886,7 +3350,7 @@ def run_gate_check(
     target_branch: str | None = None,
     require_mode: metal_receipt.ReceiptMode = "full",
     require_stages: Sequence[str] | None = None,
-    require_base_match: bool = False,
+    require_base_match: bool = True,
     max_age_s: float = DEFAULT_MAX_AGE_S,
     now_dt: datetime | None = None,
     timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
@@ -2912,8 +3376,12 @@ def run_gate_check(
         timeout_s=timeout_s,
     )
 
+    attestation_scope: Literal["single_branch", "target_branch_in_merge_train"] = (
+        "single_branch" if len(merge_train.branch_checks) == 1 else "target_branch_in_merge_train"
+    )
     branch_shas = {check.branch: check.commit_sha for check in merge_train.branch_checks}
     resolved_expected_sha: str | None = None
+    attested_target_branch: str | None = None
     receipt_error_reason: str | None = None
     receipt_error_message: str | None = None
 
@@ -2923,6 +3391,7 @@ def run_gate_check(
                 "unknown_target_branch",
                 f"target_branch {clean_target_branch!r} is not in checked branches {list(branches)}",
             )
+        attested_target_branch = clean_target_branch
         target_sha = branch_shas[clean_target_branch]
         if clean_expected_sha is not None and not hmac.compare_digest(
             clean_expected_sha, target_sha
@@ -2935,6 +3404,7 @@ def run_gate_check(
         resolved_expected_sha = target_sha
     elif len(merge_train.branch_checks) == 1:
         sole_check = merge_train.branch_checks[0]
+        attested_target_branch = sole_check.branch
         if clean_expected_sha is not None and not hmac.compare_digest(
             clean_expected_sha, sole_check.commit_sha
         ):
@@ -2951,12 +3421,32 @@ def run_gate_check(
                 "checking multiple branches requires --expected-sha or --target-branch",
             )
         resolved_expected_sha = clean_expected_sha
+        matching_branches = [
+            check.branch
+            for check in merge_train.branch_checks
+            if hmac.compare_digest(check.commit_sha, clean_expected_sha)
+        ]
+        if not matching_branches:
+            receipt_error_reason = "expected_sha_not_in_train"
+            receipt_error_message = (
+                f"expected_sha {clean_expected_sha} does not match any branch in "
+                f"merge train {list(branch_shas.keys())}"
+            )
+        elif len(matching_branches) > 1:
+            receipt_error_reason = "ambiguous_target_branch"
+            receipt_error_message = (
+                f"expected_sha {clean_expected_sha} matches multiple branches "
+                f"{matching_branches}; specify --target-branch"
+            )
+        else:
+            attested_target_branch = matching_branches[0]
 
     verified_receipt: metal_receipt.MetalReceipt | None = None
     base_sha_matches: bool | None = None
 
     if receipt_error_reason is None:
         assert resolved_expected_sha is not None
+        assert attested_target_branch is not None
         try:
             verified_receipt = metal_receipt.verify_receipt_file(
                 receipt_path,
@@ -2964,6 +3454,14 @@ def run_gate_check(
                 require_mode=clean_mode,
                 require_stages=require_stages,
             )
+            if not hmac.compare_digest(
+                verified_receipt.head_sha, branch_shas[attested_target_branch]
+            ):
+                raise SwarmCIRunnerError(
+                    "expected_sha_not_in_train",
+                    f"receipt head_sha {verified_receipt.head_sha} does not match "
+                    f"attested target branch {attested_target_branch!r}",
+                )
             base_sha_matches = hmac.compare_digest(verified_receipt.base_sha, merge_train.base_sha)
             _check_timestamp_freshness(
                 verified_receipt.finished_at,
@@ -2991,6 +3489,8 @@ def run_gate_check(
                 f"(files={list(merge_train.colliding_files)})"
             ),
             expected_sha=resolved_expected_sha,
+            target_branch=attested_target_branch,
+            attestation_scope=attestation_scope,
             base_sha_matches=base_sha_matches,
             merge_train=merge_train,
             receipt=verified_receipt,
@@ -3005,6 +3505,8 @@ def run_gate_check(
             reason=receipt_error_reason or "receipt_invalid",
             error=receipt_error_message or "receipt verification failed",
             expected_sha=resolved_expected_sha,
+            target_branch=attested_target_branch,
+            attestation_scope=attestation_scope,
             base_sha_matches=base_sha_matches,
             merge_train=merge_train,
             receipt=verified_receipt,
@@ -3018,6 +3520,8 @@ def run_gate_check(
         reason=None,
         error=None,
         expected_sha=resolved_expected_sha,
+        target_branch=attested_target_branch,
+        attestation_scope=attestation_scope,
         base_sha_matches=base_sha_matches,
         merge_train=merge_train,
         receipt=verified_receipt,
@@ -3083,14 +3587,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         static_receipt_path=(
             Path(cast(str, args.static_receipt)) if args.static_receipt is not None else None
         ),
-        static_stages_file=(
-            Path(cast(str, args.static_stages_file))
-            if args.static_stages_file is not None
-            else None
-        ),
-        static_stages_json=cast(str | None, args.static_stages_json),
         run_static_gates=bool(args.run_static_gates),
         static_commands_json=cast(str | None, args.static_commands_json),
+        max_age_s=cast(float, args.max_age_s),
         git_timeout_s=cast(float, args.git_timeout),
     )
     _print_json(report.to_dict())
@@ -3114,28 +3613,21 @@ def _cmd_aggregate(args: argparse.Namespace) -> int:
             "provide either --shard-receipts or --shard-receipts-dir",
         )
 
-    now_arg = cast(str | None, args.now)
-    now_dt = _parse_iso8601_tz(now_arg, "now")[1] if now_arg is not None else None
-
     report = aggregate_shard_receipts(
         paths,
         output_path=Path(cast(str, args.output)),
+        repo_dir=Path(cast(str, args.repo_root)),
+        tests_dir=Path(cast(str, args.tests_dir)),
+        durations_path=Path(cast(str, args.durations)) if args.durations is not None else None,
+        default_duration_s=cast(float, args.default_duration_s),
         expected_head_sha=cast(str | None, args.expected_sha),
         expected_shards=cast(int | None, args.expected_shards),
         expected_plan_digest=cast(str | None, args.expected_plan_digest),
-        static_receipt_path=(
-            Path(cast(str, args.static_receipt)) if args.static_receipt is not None else None
-        ),
-        static_stages_file=(
-            Path(cast(str, args.static_stages_file))
-            if args.static_stages_file is not None
-            else None
-        ),
-        static_stages_json=cast(str | None, args.static_stages_json),
+        static_receipt_path=Path(cast(str, args.static_receipt)),
         mode=cast(Literal["full", "seq"], args.mode),
         host=cast(str | None, args.host),
         max_age_s=cast(float, args.max_age_s),
-        now_dt=now_dt,
+        git_timeout_s=cast(float, args.git_timeout),
     )
     _print_json(report.to_dict())
     return EXIT_OK
@@ -3145,8 +3637,6 @@ def _cmd_gate_check(args: argparse.Namespace) -> int:
     branches = _split_csv_strict(cast(str, args.branches), "branches")
     raw_stages = cast(str | None, args.require_stages)
     require_stages = _split_csv_strict(raw_stages, "require-stages") if raw_stages else None
-    now_arg = cast(str | None, args.now)
-    now_dt = _parse_iso8601_tz(now_arg, "now")[1] if now_arg is not None else None
 
     report = run_gate_check(
         repo_dir=Path(cast(str, args.repo)),
@@ -3159,7 +3649,6 @@ def _cmd_gate_check(args: argparse.Namespace) -> int:
         require_stages=require_stages,
         require_base_match=bool(args.require_base_match),
         max_age_s=cast(float, args.max_age_s),
-        now_dt=now_dt,
         timeout_s=cast(float, args.timeout),
     )
     _print_json(report.to_dict())
@@ -3294,16 +3783,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to verified fast swarmlab-metal-receipt/v1 supplying static stages.",
     )
     p_run.add_argument(
-        "--static-stages-file",
-        default=None,
-        help="Path to JSON file supplying verified static stage results.",
-    )
-    p_run.add_argument(
-        "--static-stages-json",
-        default=None,
-        help="Inline JSON object supplying verified static stage results.",
-    )
-    p_run.add_argument(
         "--run-static-gates",
         action="store_true",
         help="Execute canonical SwarmLab static gates alongside test shards.",
@@ -3311,7 +3790,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--static-commands-json",
         default=None,
-        help="JSON object mapping static stage names to command token arrays to execute.",
+        help=(
+            "JSON object mapping static stage names to command token arrays for non-receipt "
+            "local debugging (refused when emitting verified receipts)."
+        ),
+    )
+    p_run.add_argument(
+        "--max-age-s",
+        type=float,
+        default=DEFAULT_MAX_AGE_S,
+        help=f"Maximum allowed --static-receipt age in seconds (default: {DEFAULT_MAX_AGE_S}).",
     )
     p_run.add_argument(
         "--git-timeout",
@@ -3324,6 +3812,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg = sub.add_parser(
         "aggregate",
         help="Aggregate multi-node shard receipts into one verified full-suite metal receipt.",
+    )
+    p_agg.add_argument(
+        "--repo-root",
+        "--repo",
+        dest="repo_root",
+        default=".",
+        help=(
+            "Path to clean git repository checked out at the shard head_sha for "
+            "recomputing authoritative plan_digest and shard file lists (default: .)."
+        ),
+    )
+    p_agg.add_argument(
+        "--tests-dir",
+        default="tests",
+        help="Tests directory relative to --repo-root or inside --repo-root (default: tests).",
+    )
+    p_agg.add_argument(
+        "--durations",
+        default=None,
+        help="Optional JSON file of test durations used during shard planning.",
+    )
+    p_agg.add_argument(
+        "--default-duration-s",
+        type=float,
+        default=metal_receipt.DEFAULT_TEST_DURATION_S,
+        help=f"Fallback test duration in seconds (default: {metal_receipt.DEFAULT_TEST_DURATION_S}).",
     )
     p_agg.add_argument(
         "--shard-receipts",
@@ -3353,18 +3867,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_agg.add_argument(
         "--static-receipt",
-        default=None,
-        help="Path to verified fast swarmlab-metal-receipt/v1 for same head_sha.",
-    )
-    p_agg.add_argument(
-        "--static-stages-file",
-        default=None,
-        help="Path to JSON file of passing static stage results.",
-    )
-    p_agg.add_argument(
-        "--static-stages-json",
-        default=None,
-        help="Inline JSON object of passing static stage results.",
+        required=True,
+        help="Path to verified fast swarmlab-metal-receipt/v1 bound to the same head_sha.",
     )
     p_agg.add_argument(
         "--mode",
@@ -3380,9 +3884,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Maximum allowed receipt age in seconds (default: {DEFAULT_MAX_AGE_S}).",
     )
     p_agg.add_argument(
-        "--now",
-        default=None,
-        help="Optional ISO-8601 UTC timestamp for deterministic freshness checks.",
+        "--git-timeout",
+        type=float,
+        default=metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+        help=f"Git command timeout in seconds (default: {metal_receipt.DEFAULT_GIT_TIMEOUT_S}).",
     )
 
     # -- gate-check --
@@ -3421,19 +3926,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gate.add_argument(
         "--require-base-match",
-        action="store_true",
-        help="Also require receipt.base_sha == resolved merge-train base_sha.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Require receipt.base_sha == resolved merge-train base_sha "
+            "(default: enabled; pass --no-require-base-match to explicitly opt out)."
+        ),
     )
     p_gate.add_argument(
         "--max-age-s",
         type=float,
         default=DEFAULT_MAX_AGE_S,
         help=f"Maximum allowed receipt age in seconds (default: {DEFAULT_MAX_AGE_S}).",
-    )
-    p_gate.add_argument(
-        "--now",
-        default=None,
-        help="Optional ISO-8601 UTC timestamp for deterministic freshness checks.",
     )
     p_gate.add_argument(
         "--timeout",

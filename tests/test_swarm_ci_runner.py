@@ -259,7 +259,6 @@ def test_discovery_rejects_excluding_all_tests(tmp_path: Path) -> None:
 
 
 def test_parallel_shards_isolated_tmpdir_env_hygiene_and_safe_cleanup(tmp_path: Path) -> None:
-    repo, head_sha = _init_git_repo(tmp_path)
     custom_tmp_root = tmp_path / "custom_tmp_root"
     custom_tmp_root.mkdir()
     sentinel_outside = tmp_path / "do_not_delete.txt"
@@ -267,41 +266,57 @@ def test_parallel_shards_isolated_tmpdir_env_hygiene_and_safe_cleanup(tmp_path: 
     log_dir = tmp_path / "shard_logs"
     log_dir.mkdir()
 
-    # Helper checks isolated TMPDIR, stripped secrets, bytecode setting, and creates
-    # a symlink + read-only subdir inside TMPDIR to verify safe non-following cleanup.
-    probe_script = _write_helper_script(
-        tmp_path / "probe_shard.py",
-        f"""
-import json, os, sys
+    # Each real pytest test checks isolated TMPDIR, stripped secrets & PYTEST_* vars,
+    # bytecode setting, and creates a symlink + read-only subdir inside TMPDIR to
+    # verify safe non-following cleanup under the canonical default pytest runner.
+    probe_test_body = f"""
+import json, os
 from pathlib import Path
 
-tmpdir = Path(os.environ["TMPDIR"])
-assert tmpdir.is_dir(), f"TMPDIR missing: {{tmpdir}}"
-assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
-assert os.environ["TEMP"] == str(tmpdir)
-assert os.environ["TMP"] == str(tmpdir)
-assert "OPENAI_API_KEY" not in os.environ
-assert "SUPER_SECRET_TOKEN" not in os.environ
+def test_probe_isolation() -> None:
+    tmpdir = Path(os.environ["TMPDIR"])
+    assert tmpdir.is_dir(), f"TMPDIR missing: {{tmpdir}}"
+    assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert os.environ["TEMP"] == str(tmpdir)
+    assert os.environ["TMP"] == str(tmpdir)
+    assert "OPENAI_API_KEY" not in os.environ
+    assert "SUPER_SECRET_TOKEN" not in os.environ
+    assert "PYTEST_ADDOPTS" not in os.environ
+    assert "PYTEST_PLUGINS" not in os.environ
 
-# Create a symlink pointing outside TMPDIR and a read-only nested directory.
-(tmpdir / "escape_link").symlink_to({str(sentinel_outside)!r})
-ro_dir = tmpdir / "readonly_sub"
-ro_dir.mkdir()
-(ro_dir / "file.txt").write_text("temp", encoding="utf-8")
-os.chmod(ro_dir, 0o500)
+    # Create a symlink pointing outside TMPDIR and a read-only nested directory.
+    link_path = tmpdir / f"escape_link_{{Path(__file__).stem}}"
+    if not link_path.is_symlink():
+        link_path.symlink_to({str(sentinel_outside)!r})
+    ro_dir = tmpdir / f"readonly_sub_{{Path(__file__).stem}}"
+    ro_dir.mkdir(exist_ok=True)
+    (ro_dir / "file.txt").write_text("temp", encoding="utf-8")
+    os.chmod(ro_dir, 0o500)
 
-idx = os.environ["SWARMLAB_SHARD_INDEX"]
-payload = {{
-    "shard_index": int(idx),
-    "total_shards": int(os.environ["SWARMLAB_SHARD_TOTAL"]),
-    "plan_digest": os.environ["SWARMLAB_SHARD_PLAN_DIGEST"],
-    "tmpdir": str(tmpdir),
-    "files": sys.argv[1:],
-}}
-Path({str(log_dir)!r}, f"shard_{{idx}}.json").write_text(json.dumps(payload), encoding="utf-8")
-print(f"shard {{idx}} ran {{len(sys.argv[1:])}} files")
-""",
-    )
+    idx = os.environ["SWARMLAB_SHARD_INDEX"]
+    log_file = Path({str(log_dir)!r}) / f"shard_{{idx}}_{{Path(__file__).stem}}.json"
+    payload = {{
+        "shard_index": int(idx),
+        "total_shards": int(os.environ["SWARMLAB_SHARD_TOTAL"]),
+        "plan_digest": os.environ["SWARMLAB_SHARD_PLAN_DIGEST"],
+        "tmpdir": str(tmpdir),
+        "file": Path(__file__).name,
+    }}
+    log_file.write_text(json.dumps(payload), encoding="utf-8")
+"""
+    repo, _ = _init_git_repo(tmp_path)
+    for rel in (
+        "tests/test_alpha.py",
+        "tests/test_beta.py",
+        "tests/test_gamma.py",
+        "tests/test_delta.py",
+        "tests/sub/epsilon_test.py",
+        "tests/sub/test_zeta.py",
+    ):
+        (repo / rel).write_text(probe_test_body, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add isolation probe tests")
+    head_sha = _git(repo, "rev-parse", "HEAD")
 
     static_receipt = _write_fast_static_receipt(
         tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
@@ -311,6 +326,8 @@ print(f"shard {{idx}} ran {{len(sys.argv[1:])}} files")
     env = dict(os.environ)
     env["OPENAI_API_KEY"] = "test-secret-should-be-stripped"
     env["SUPER_SECRET_TOKEN"] = "another-secret-should-be-stripped"
+    env["PYTEST_ADDOPTS"] = "--collect-only"
+    env["PYTEST_PLUGINS"] = "nonexistent_plugin_should_be_stripped"
 
     code, out = _run_cli(
         "run",
@@ -322,8 +339,6 @@ print(f"shard {{idx}} ran {{len(sys.argv[1:])}} files")
         "2",
         "--tmp-root",
         str(custom_tmp_root),
-        "--command-json",
-        json.dumps([sys.executable, "-B", str(probe_script)]),
         "--static-receipt",
         str(static_receipt),
         "--receipt-out",
@@ -336,18 +351,20 @@ print(f"shard {{idx}} ran {{len(sys.argv[1:])}} files")
     assert out["receipt_emitted"] is True
     assert full_receipt_out.is_file()
 
-    # Verify each shard received a distinct TMPDIR under custom_tmp_root.
-    observed_tmpdirs: set[str] = set()
+    # Verify each shard received a distinct TMPDIR under custom_tmp_root and all 6 files ran.
+    observed_tmpdirs_by_shard: dict[int, set[str]] = {}
     observed_files: list[str] = []
-    for idx in range(1, 5):
-        data = json.loads((log_dir / f"shard_{idx}.json").read_text(encoding="utf-8"))
-        assert data["shard_index"] == idx
+    for log_path in sorted(log_dir.glob("*.json")):
+        data = json.loads(log_path.read_text(encoding="utf-8"))
+        idx = int(data["shard_index"])
         assert data["total_shards"] == 4
         assert data["plan_digest"] == out["plan_digest"]
         assert Path(data["tmpdir"]).is_relative_to(custom_tmp_root)
-        observed_tmpdirs.add(data["tmpdir"])
-        observed_files.extend(data["files"])
-    assert len(observed_tmpdirs) == 4
+        observed_tmpdirs_by_shard.setdefault(idx, set()).add(data["tmpdir"])
+        observed_files.append(data["file"])
+    assert set(observed_tmpdirs_by_shard.keys()) == {1, 2, 3, 4}
+    all_tmpdirs = {d for ds in observed_tmpdirs_by_shard.values() for d in ds}
+    assert len(all_tmpdirs) == 4
     assert len(observed_files) == 6
     assert len(set(observed_files)) == 6
 
@@ -364,15 +381,17 @@ print(f"shard {{idx}} ran {{len(sys.argv[1:])}} files")
         assert f"shard-0{idx}-of-04" in verified.stages
 
 
-def test_run_with_static_commands_json_emits_self_verified_full_receipt(tmp_path: Path) -> None:
-    repo, head_sha = _init_git_repo(tmp_path)
+def test_run_static_commands_json_debug_only_and_refused_for_verified_receipt(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _init_git_repo(tmp_path)
     cmd = _fast_pass_cmd(tmp_path)
     static_cmds = {
         stage: [sys.executable, "-B", "-c", f"print({stage!r})"]
         for stage in mr.SWARMLAB_STATIC_STAGES
     }
-    receipt_out = tmp_path / "full_from_cmds.json"
 
+    # Local debug run without --receipt-out succeeds.
     code, out = _run_cli(
         "run",
         "--repo",
@@ -385,13 +404,28 @@ def test_run_with_static_commands_json_emits_self_verified_full_receipt(tmp_path
         json.dumps(cmd),
         "--static-commands-json",
         json.dumps(static_cmds),
+    )
+    assert code == 0, out
+    assert out["ok"] is True
+    assert out["receipt_emitted"] is False
+
+    # Verified receipt emission with custom --static-commands-json is refused fail-closed.
+    receipt_out = tmp_path / "full_from_cmds.json"
+    code2, out2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "2",
+        "--static-commands-json",
+        json.dumps(static_cmds),
         "--receipt-out",
         str(receipt_out),
     )
-    assert code == 0, out
-    assert out["receipt_emitted"] is True
-    verified = mr.verify_receipt_file(receipt_out, expected_sha=head_sha, require_mode="full")
-    assert verified.verdict == "PASSED"
+    assert code2 == 1
+    assert out2["ok"] is False
+    assert out2["reason"] == "custom_static_commands_receipt_refused"
+    assert not receipt_out.exists()
 
 
 def test_use_dev_shm_when_available(tmp_path: Path) -> None:
@@ -484,12 +518,8 @@ def test_symlinked_tmp_root_refused(tmp_path: Path) -> None:
 
 
 def test_timeout_kills_hanging_parent_and_grandchild_process_group(tmp_path: Path) -> None:
-    repo, head_sha = _init_git_repo(tmp_path)
+    repo, _ = _init_git_repo(tmp_path)
     pids_file = tmp_path / "spawned_pids.json"
-    receipt_out = tmp_path / "should_not_exist.json"
-    static_receipt = _write_fast_static_receipt(
-        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
-    )
 
     # Parent ignores SIGTERM and spawns a grandchild that also ignores SIGTERM.
     hang_script = _write_helper_script(
@@ -527,13 +557,9 @@ time.sleep(60)
         "--shards",
         "1",
         "--timeout",
-        "0.4",
+        "0.5",
         "--command-json",
         json.dumps([sys.executable, "-B", str(hang_script)]),
-        "--static-receipt",
-        str(static_receipt),
-        "--receipt-out",
-        str(receipt_out),
     )
     elapsed = time.monotonic() - t0
 
@@ -542,7 +568,6 @@ time.sleep(60)
     assert out["ok"] is False
     assert out["status"] == "failed"
     assert out["receipt_emitted"] is False
-    assert not receipt_out.exists()
     shard_res = out["shard_results"][0]
     assert shard_res["timed_out"] is True
     assert shard_res["exit_code"] == 124
@@ -669,8 +694,6 @@ def test_dirty_worktree_refused_and_allow_dirty_still_refuses_receipt(tmp_path: 
         "--shards",
         "1",
         "--allow-dirty",
-        "--command-json",
-        json.dumps([sys.executable, "-B", str(mark_script)]),
         "--static-receipt",
         str(static_receipt),
         "--receipt-out",
@@ -692,8 +715,6 @@ def test_dirty_worktree_refused_and_allow_dirty_still_refuses_receipt(tmp_path: 
         "--shard-index",
         "1",
         "--allow-dirty",
-        "--command-json",
-        json.dumps([sys.executable, "-B", str(mark_script)]),
         "--shard-receipt-out",
         str(shard_out),
     )
@@ -720,20 +741,21 @@ def test_dirty_worktree_refused_and_allow_dirty_still_refuses_receipt(tmp_path: 
 
 
 def test_post_run_head_mutation_refuses_receipt(tmp_path: Path) -> None:
-    repo, head_sha = _init_git_repo(tmp_path)
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_mutate.py",))
+    (repo / "tests" / "test_mutate.py").write_text(
+        "import subprocess\n"
+        "def test_mutate_head() -> None:\n"
+        "    subprocess.run(['git', 'commit', '--allow-empty', '-m', 'concurrent'], check=True)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_mutate.py")
+    _git(repo, "commit", "-m", "add head mutation test")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
     static_receipt = _write_fast_static_receipt(
         tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
     )
     receipt_out = tmp_path / "mutated_head_receipt.json"
-
-    # Simulated concurrent branch mutation during test execution.
-    mutate_head_script = _write_helper_script(
-        tmp_path / "mutate_head.py",
-        """
-import subprocess
-subprocess.run(["git", "commit", "--allow-empty", "-m", "concurrent commit"], check=True)
-""",
-    )
 
     code, out = _run_cli(
         "run",
@@ -741,8 +763,6 @@ subprocess.run(["git", "commit", "--allow-empty", "-m", "concurrent commit"], ch
         str(repo),
         "--shards",
         "1",
-        "--command-json",
-        json.dumps([sys.executable, "-B", str(mutate_head_script)]),
         "--static-receipt",
         str(static_receipt),
         "--receipt-out",
@@ -755,12 +775,16 @@ subprocess.run(["git", "commit", "--allow-empty", "-m", "concurrent commit"], ch
 
 
 def test_post_run_worktree_pollution_refuses_receipt(tmp_path: Path) -> None:
-    repo, _ = _init_git_repo(tmp_path)
-    shard_out = tmp_path / "polluted_shard.json"
-    pollute_script = _write_helper_script(
-        tmp_path / "pollute.py",
-        "from pathlib import Path\nPath('leaked_artifact.txt').write_text('oops', encoding='utf-8')\n",
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_pollute.py",))
+    (repo / "tests" / "test_pollute.py").write_text(
+        "from pathlib import Path\n"
+        "def test_pollute() -> None:\n"
+        "    Path('leaked_artifact.txt').write_text('oops', encoding='utf-8')\n",
+        encoding="utf-8",
     )
+    _git(repo, "add", "tests/test_pollute.py")
+    _git(repo, "commit", "-m", "add pollution test")
+    shard_out = tmp_path / "polluted_shard.json"
 
     code, out = _run_cli(
         "run",
@@ -770,8 +794,6 @@ def test_post_run_worktree_pollution_refuses_receipt(tmp_path: Path) -> None:
         "1",
         "--shard-index",
         "1",
-        "--command-json",
-        json.dumps([sys.executable, "-B", str(pollute_script)]),
         "--shard-receipt-out",
         str(shard_out),
     )
@@ -790,8 +812,6 @@ def test_run_refuses_full_receipt_without_static_stages(tmp_path: Path) -> None:
         str(repo),
         "--shards",
         "1",
-        "--command-json",
-        json.dumps(_fast_pass_cmd(tmp_path)),
         "--receipt-out",
         str(receipt_out),
     )
@@ -814,7 +834,6 @@ def _emit_multi_node_shard_receipts(
 ) -> tuple[Path, list[Path], str]:
     out_dir = tmp_path / out_dir_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = _fast_pass_cmd(tmp_path)
     paths: list[Path] = []
     plan_digest = ""
     for idx in range(1, total_shards + 1):
@@ -829,8 +848,6 @@ def _emit_multi_node_shard_receipts(
             str(idx),
             "--host",
             f"node{idx}",
-            "--command-json",
-            json.dumps(cmd),
             "--shard-receipt-out",
             str(dest),
         )
@@ -852,6 +869,8 @@ def test_aggregate_multi_node_six_shards_happy_path_and_seq_mode(tmp_path: Path)
 
     code, out = _run_cli(
         "aggregate",
+        "--repo-root",
+        str(repo),
         "--shard-receipts-dir",
         str(shard_dir),
         "--static-receipt",
@@ -882,16 +901,16 @@ def test_aggregate_multi_node_six_shards_happy_path_and_seq_mode(tmp_path: Path)
     for idx in range(1, 7):
         assert f"shard-0{idx}-of-06" in verified.stages
 
-    # Also verify --static-stages-file + --mode seq + explicit --shard-receipts list.
-    static_stages_file = tmp_path / "static_stages.json"
-    static_stages_file.write_text(json.dumps(_sample_static_stages()), encoding="utf-8")
+    # Also verify --mode seq + explicit --shard-receipts list with verified --static-receipt.
     seq_out = tmp_path / "unified_seq.json"
     code2, out2 = _run_cli(
         "aggregate",
+        "--repo-root",
+        str(repo),
         "--shard-receipts",
         *(str(p) for p in shard_paths),
-        "--static-stages-file",
-        str(static_stages_file),
+        "--static-receipt",
+        str(static_receipt),
         "--mode",
         "seq",
         "--output",
@@ -915,6 +934,8 @@ def test_aggregate_fail_closed_attacks(tmp_path: Path) -> None:
         out_path = tmp_path / out_name
         code, payload = _run_cli(
             "aggregate",
+            "--repo-root",
+            str(repo),
             "--shard-receipts",
             *(str(p) for p in paths),
             "--static-receipt",
@@ -1112,15 +1133,32 @@ def test_aggregate_fail_closed_attacks(tmp_path: Path) -> None:
     c, o, p = _agg([shard_paths[0], dirty_path, shard_paths[2], shard_paths[3]], "dirty.json")
     assert c == 1 and o["reason"] == "dirty_tree" and not p.exists()
 
-    # 11. Expired shard receipt.
-    future_now = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
-    c, o, p = _agg(shard_paths, "expired.json", "--max-age-s", "3600", "--now", future_now)
-    assert c == 1 and o["reason"] == "receipt_expired" and not p.exists()
+    # 11. Expired shard receipt (checked via Python API now_dt and via CLI wall clock).
+    future_now_dt = datetime.now(UTC) + timedelta(hours=3)
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_exp:
+        runner.aggregate_shard_receipts(
+            shard_paths,
+            output_path=tmp_path / "expired.json",
+            repo_dir=repo,
+            static_receipt_path=static_receipt,
+            max_age_s=3600.0,
+            now_dt=future_now_dt,
+        )
+    assert exc_exp.value.reason == "receipt_expired"
+    assert not (tmp_path / "expired.json").exists()
 
     # 12. Future-dated shard receipt (beyond 300s clock skew tolerance).
-    past_now = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-    c, o, p = _agg(shard_paths, "future.json", "--now", past_now)
-    assert c == 1 and o["reason"] == "receipt_future_timestamp" and not p.exists()
+    past_now_dt = datetime.now(UTC) - timedelta(hours=1)
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_fut:
+        runner.aggregate_shard_receipts(
+            shard_paths,
+            output_path=tmp_path / "future.json",
+            repo_dir=repo,
+            static_receipt_path=static_receipt,
+            now_dt=past_now_dt,
+        )
+    assert exc_fut.value.reason == "receipt_future_timestamp"
+    assert not (tmp_path / "future.json").exists()
 
     # 13. Symlinked shard receipt file.
     symlink_shard = tmp_path / "symlink_s2.json"
@@ -1153,20 +1191,37 @@ def test_aggregate_fail_closed_attacks(tmp_path: Path) -> None:
     c, o, p = _agg([shard_paths[0], overlap_path, shard_paths[2], shard_paths[3]], "ovlp.json")
     assert c == 1 and o["reason"] == "duplicate_test_file_across_shards" and not p.exists()
 
-    # 15. Conflicting static stage name ("test") in --static-stages-json.
-    bad_static = _sample_static_stages()
-    bad_static["test"] = {
+    # 15. Conflicting static stage name ("test") embedded inside a fast --static-receipt.
+    bad_static_stages = _sample_static_stages()
+    bad_static_stages["test"] = {
         "exit_code": 0,
-        "duration_s": 1.0,
+        "duration_s": 0.5,
         "digest": mr.digest_stage_output("forged"),
     }
+    now_dt = datetime.now(UTC)
+    bad_static_rec = mr.build_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        mode="fast",
+        host="node0",
+        started_at=(now_dt - timedelta(seconds=2.0)).isoformat(),
+        finished_at=now_dt.isoformat(),
+        duration_s=2.0,
+        shards=1,
+        stages=bad_static_stages,
+    )
+    bad_static_receipt_path = tmp_path / "bad_static_receipt.json"
+    mr.write_receipt_atomic(bad_static_receipt_path, bad_static_rec)
     bad_static_out = tmp_path / "bad_static_out.json"
     c, o = _run_cli(
         "aggregate",
+        "--repo-root",
+        str(repo),
         "--shard-receipts",
         *(str(p) for p in shard_paths),
-        "--static-stages-json",
-        json.dumps(bad_static),
+        "--static-receipt",
+        str(bad_static_receipt_path),
         "--output",
         str(bad_static_out),
     )
@@ -1479,22 +1534,12 @@ def test_real_pytest_default_command_with_deselect_and_shards(tmp_path: Path) ->
         tmp_path,
         test_files=("tests/test_one.py", "tests/test_two.py"),
     )
-    (repo / "tests" / "test_one.py").write_text(
-        "def test_pass() -> None:\n"
-        "    assert 1 + 1 == 2\n\n"
-        "def test_deselected_boom() -> None:\n"
-        "    raise AssertionError('should be deselected')\n",
-        encoding="utf-8",
-    )
-    _git(repo, "add", "tests/test_one.py")
-    _git(repo, "commit", "-m", "add deselected test")
-    head_sha = _git(repo, "rev-parse", "HEAD")
-
     static_receipt = _write_fast_static_receipt(
         tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
     )
     receipt_out = tmp_path / "real_pytest_full.json"
 
+    # 1. Clean full suite with canonical default pytest emits a verified PASSED receipt.
     code, out = _run_cli(
         "run",
         "--repo",
@@ -1503,8 +1548,6 @@ def test_real_pytest_default_command_with_deselect_and_shards(tmp_path: Path) ->
         "2",
         "--workers",
         "2",
-        "--deselect",
-        "tests/test_one.py::test_deselected_boom",
         "--static-receipt",
         str(static_receipt),
         "--receipt-out",
@@ -1516,3 +1559,1051 @@ def test_real_pytest_default_command_with_deselect_and_shards(tmp_path: Path) ->
     verified = mr.verify_receipt_file(receipt_out, expected_sha=head_sha, require_mode="full")
     assert verified.verdict == "PASSED"
     assert verified.shards == 2
+
+    # 2. --deselect works for local non-receipt debugging, but refuses verified receipts.
+    (repo / "tests" / "test_one.py").write_text(
+        "def test_pass() -> None:\n"
+        "    assert 1 + 1 == 2\n\n"
+        "def test_deselected_boom() -> None:\n"
+        "    raise AssertionError('should be deselected')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_one.py")
+    _git(repo, "commit", "-m", "add deselected test")
+    head_sha2 = _git(repo, "rev-parse", "HEAD")
+    static_receipt2 = _write_fast_static_receipt(
+        tmp_path / "fast2.json", head_sha=head_sha2, base_sha=head_sha2
+    )
+
+    code_dbg, out_dbg = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "2",
+        "--workers",
+        "2",
+        "--deselect",
+        "tests/test_one.py::test_deselected_boom",
+    )
+    assert code_dbg == 0, out_dbg
+    assert out_dbg["ok"] is True
+    assert out_dbg["receipt_emitted"] is False
+
+    refused_out = tmp_path / "deselected_refused.json"
+    code_ref, out_ref = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "2",
+        "--deselect",
+        "tests/test_one.py::test_deselected_boom",
+        "--static-receipt",
+        str(static_receipt2),
+        "--receipt-out",
+        str(refused_out),
+    )
+    assert code_ref == 1
+    assert out_ref["reason"] == "deselected_tests_receipt_refused"
+    assert not refused_out.exists()
+
+
+# ---------------------------------------------------------------------------
+# Round 1 review regression tests (Astra & Opus findings #1-#10)
+# ---------------------------------------------------------------------------
+
+
+def test_gate_check_rejects_receipt_outside_multi_branch_merge_train(tmp_path: Path) -> None:
+    """[Opus P1 #1] Multi-branch gate-check must reject receipts outside listed branch_shas."""
+    repo, main_sha = _init_git_repo(tmp_path)
+
+    _git(repo, "checkout", "-b", "feat-a", "main")
+    (repo / "file_a.py").write_text("A = 1\n", encoding="utf-8")
+    _git(repo, "add", "file_a.py")
+    _git(repo, "commit", "-m", "feat-a")
+    feat_a_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feat-b", "main")
+    (repo / "file_b.py").write_text("B = 2\n", encoding="utf-8")
+    _git(repo, "add", "file_b.py")
+    _git(repo, "commit", "-m", "feat-b")
+
+    # An unrelated branch/commit NOT in --branches feat-a,feat-b.
+    _git(repo, "checkout", "-b", "feat-unrelated", "main")
+    (repo / "unrelated.py").write_text("U = 99\n", encoding="utf-8")
+    _git(repo, "add", "unrelated.py")
+    _git(repo, "commit", "-m", "unrelated commit")
+    unrelated_sha = _git(repo, "rev-parse", "HEAD")
+
+    # A second branch alias pointing to the exact same commit as feat-a.
+    _git(repo, "checkout", "-b", "feat-a-alias", "feat-a")
+    _git(repo, "checkout", "main")
+
+    unrelated_receipt = _write_full_receipt_for_commit(
+        tmp_path / "unrelated_full.json", head_sha=unrelated_sha, base_sha=main_sha
+    )
+    feat_a_receipt = _write_full_receipt_for_commit(
+        tmp_path / "feat_a_full.json", head_sha=feat_a_sha, base_sha=main_sha
+    )
+
+    # 1. Python API: feat-a,feat-b with receipt for unrelated commit + require_base_match=True.
+    report = runner.run_gate_check(
+        repo_dir=repo,
+        base_ref="main",
+        branches=["feat-a", "feat-b"],
+        receipt_path=unrelated_receipt,
+        expected_sha=unrelated_sha,
+        require_base_match=True,
+    )
+    assert report.ok is False
+    assert report.status == "rejected"
+    assert report.reason == "expected_sha_not_in_train"
+    assert report.target_branch is None
+    assert report.attestation_scope == "target_branch_in_merge_train"
+
+    # 2. CLI: same attack fails closed with exit 1 and explicit JSON fields.
+    code, out = _run_cli(
+        "gate-check",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "feat-a,feat-b",
+        "--expected-sha",
+        unrelated_sha,
+        "--receipt",
+        str(unrelated_receipt),
+        "--require-base-match",
+    )
+    assert code == 1
+    assert out["ok"] is False
+    assert out["reason"] == "expected_sha_not_in_train"
+    assert out["target_branch"] is None
+    assert out["attestation_scope"] == "target_branch_in_merge_train"
+
+    # 3. Multi-branch with --expected-sha matching feat-a unambiguously identifies target_branch.
+    code_ok, out_ok = _run_cli(
+        "gate-check",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "feat-a,feat-b",
+        "--expected-sha",
+        feat_a_sha,
+        "--receipt",
+        str(feat_a_receipt),
+    )
+    assert code_ok == 0, out_ok
+    assert out_ok["ok"] is True
+    assert out_ok["target_branch"] == "feat-a"
+    assert out_ok["attestation_scope"] == "target_branch_in_merge_train"
+
+    # 4. Two branches sharing the exact same SHA without --target-branch fail closed.
+    code_amb, out_amb = _run_cli(
+        "gate-check",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "feat-a,feat-a-alias",
+        "--expected-sha",
+        feat_a_sha,
+        "--receipt",
+        str(feat_a_receipt),
+    )
+    assert code_amb == 1
+    assert out_amb["ok"] is False
+    assert out_amb["reason"] == "ambiguous_target_branch"
+
+
+def test_verified_receipt_refuses_deselect_exclude_custom_cmd_and_strips_pytest_env(
+    tmp_path: Path,
+) -> None:
+    """[Opus P1 #2] Verified receipts must refuse --deselect, --exclude, custom cmds, and strip PYTEST_*."""
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_ok.py", "tests/test_boom.py"))
+    (repo / "tests" / "test_boom.py").write_text(
+        "def test_fail() -> None:\n    assert False, 'must run and fail'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_boom.py")
+    _git(repo, "commit", "-m", "add failing test")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+
+    # 1. _build_shard_env strips PYTEST_ADDOPTS, PYTEST_PLUGINS, and other inherited PYTEST_* vars.
+    sanitized = runner._build_shard_env(
+        shard_tmpdir=tmp_path,
+        source_env={
+            "PATH": "/usr/bin:/bin",
+            "PYTEST_ADDOPTS": "--collect-only -k nothing",
+            "PYTEST_PLUGINS": "evil_plugin",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_DEBUG": "1",
+            "PYTEST_CUSTOM_LEAK": "1",
+        },
+    )
+    assert "PYTEST_ADDOPTS" not in sanitized
+    assert "PYTEST_PLUGINS" not in sanitized
+    assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" not in sanitized
+    assert "PYTEST_DEBUG" not in sanitized
+    assert "PYTEST_CUSTOM_LEAK" not in sanitized
+    assert sanitized["PYTEST_DEBUG_TEMPROOT"] == str(tmp_path)
+
+    # 2. --deselect refused for both --receipt-out and --shard-receipt-out.
+    r_des = tmp_path / "deselect.json"
+    c, o = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--deselect",
+        "tests/test_boom.py::test_fail",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(r_des),
+    )
+    assert c == 1 and o["reason"] == "deselected_tests_receipt_refused" and not r_des.exists()
+
+    s_des = tmp_path / "deselect_shard.json"
+    c_sd, o_sd = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--deselect",
+        "tests/test_boom.py::test_fail",
+        "--shard-receipt-out",
+        str(s_des),
+    )
+    assert c_sd == 1 and o_sd["reason"] == "deselected_tests_receipt_refused" and not s_des.exists()
+
+    # 3. --exclude refused for both --receipt-out and --shard-receipt-out.
+    r_exc = tmp_path / "exclude.json"
+    c2, o2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--exclude",
+        "tests/test_boom.py",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(r_exc),
+    )
+    assert c2 == 1 and o2["reason"] == "excluded_tests_receipt_refused" and not r_exc.exists()
+
+    s_exc = tmp_path / "exclude_shard.json"
+    c2s, o2s = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--exclude",
+        "tests/test_boom.py",
+        "--shard-receipt-out",
+        str(s_exc),
+    )
+    assert c2s == 1 and o2s["reason"] == "excluded_tests_receipt_refused" and not s_exc.exists()
+
+    # 4. Custom command prefix (/bin/true) refused for verified receipt emission (CLI + API).
+    r_cmd = tmp_path / "custom_cmd.json"
+    c3, o3 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--command-json",
+        json.dumps(["/bin/true"]),
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(r_cmd),
+    )
+    assert c3 == 1 and o3["reason"] == "custom_command_receipt_refused" and not r_cmd.exists()
+
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_api_cmd:
+        runner.run_shards(
+            repo_dir=repo,
+            shards=1,
+            command_prefix=["/bin/true"],
+            static_receipt_path=static_receipt,
+            receipt_out=tmp_path / "api_custom_cmd.json",
+        )
+    assert exc_api_cmd.value.reason == "custom_command_receipt_refused"
+
+    # 5. Inherited PYTEST_ADDOPTS=--collect-only cannot hide the failing test or forge a receipt.
+    r_env = tmp_path / "collect_only_bypass.json"
+    poisoned_env = dict(os.environ)
+    poisoned_env["PYTEST_ADDOPTS"] = "--collect-only"
+    poisoned_env["PYTEST_PLUGINS"] = "nonexistent_evil_plugin"
+    c4, o4 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(r_env),
+        env=poisoned_env,
+    )
+    assert c4 == 1
+    assert o4["ok"] is False
+    assert o4["receipt_emitted"] is False
+    assert not r_env.exists()
+
+
+def test_aggregate_verifies_recomputed_repo_plan_and_rejects_fabricated_plan_or_files(
+    tmp_path: Path,
+) -> None:
+    """[Opus P2 #1] aggregate must recompute plan_digest and verify exact shard file lists against repo."""
+    repo, head_sha = _init_git_repo(tmp_path, test_files=("tests/test_a.py", "tests/test_b.py"))
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast.json", head_sha=head_sha, base_sha=head_sha
+    )
+    now_dt = datetime.now(UTC)
+    started_iso = (now_dt - timedelta(seconds=1.0)).isoformat()
+    finished_iso = now_dt.isoformat()
+
+    # 1. Fabricated plan_digest + nonexistent test file rejected.
+    fake_plan_digest = mr.canonical_domain_sha256("fake", {"files": ["tests/test_ghost.py"]})
+    fake_sr = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node1",
+        shard_index=1,
+        total_shards=1,
+        plan_digest=fake_plan_digest,
+        files=["tests/test_ghost.py"],
+        started_at=started_iso,
+        finished_at=finished_iso,
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("ok"),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    fake_sr_path = tmp_path / "fake_shard.json"
+    runner.write_shard_receipt_atomic(fake_sr_path, fake_sr)
+    out_fake = tmp_path / "out_fake.json"
+
+    c1, o1 = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(fake_sr_path),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(out_fake),
+    )
+    assert c1 == 1
+    assert o1["reason"] == "plan_digest_mismatch"
+    assert not out_fake.exists()
+
+    # 2. Authentic repo plan_digest, but altered/nonexistent shard file list rejected.
+    real_plan = runner.discover_and_plan_shards(repo, shards=2)
+    s1_real = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node1",
+        shard_index=1,
+        total_shards=2,
+        plan_digest=real_plan.plan_digest,
+        files=real_plan.shards[0].files,
+        started_at=started_iso,
+        finished_at=finished_iso,
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("ok"),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    s2_fake_files = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node2",
+        shard_index=2,
+        total_shards=2,
+        plan_digest=real_plan.plan_digest,
+        files=["tests/test_nonexistent_ghost.py"],
+        started_at=started_iso,
+        finished_at=finished_iso,
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("ok"),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    p1 = runner.write_shard_receipt_atomic(tmp_path / "s1_real.json", s1_real)
+    p2 = runner.write_shard_receipt_atomic(tmp_path / "s2_ghost.json", s2_fake_files)
+    out_ghost = tmp_path / "out_ghost.json"
+
+    c2, o2 = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(p1),
+        str(p2),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(out_ghost),
+    )
+    assert c2 == 1
+    assert o2["reason"] == "shard_files_mismatch"
+    assert not out_ghost.exists()
+
+    # 3. Valid shards rejected if repo HEAD does not match shard head_sha or repo is dirty.
+    s2_real = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node2",
+        shard_index=2,
+        total_shards=2,
+        plan_digest=real_plan.plan_digest,
+        files=real_plan.shards[1].files,
+        started_at=started_iso,
+        finished_at=finished_iso,
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("ok"),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    p2_real = runner.write_shard_receipt_atomic(tmp_path / "s2_real.json", s2_real)
+
+    (repo / "dirty_untracked.txt").write_text("dirty\n", encoding="utf-8")
+    out_dirty = tmp_path / "out_dirty.json"
+    c3, o3 = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(p1),
+        str(p2_real),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(out_dirty),
+    )
+    assert c3 == 1 and o3["reason"] == "dirty_worktree" and not out_dirty.exists()
+
+    # Commit the file so repo HEAD advances past shard head_sha.
+    _git(repo, "add", "dirty_untracked.txt")
+    _git(repo, "commit", "-m", "advance head")
+    out_head = tmp_path / "out_head.json"
+    c4, o4 = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(p1),
+        str(p2_real),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(out_head),
+    )
+    assert c4 == 1 and o4["reason"] == "repo_head_mismatch" and not out_head.exists()
+
+
+def test_unbound_static_stages_rejected_on_cli_and_api(tmp_path: Path) -> None:
+    """[Opus P2 #2] Unbound static stages JSON/file must be refused across run and aggregate."""
+    repo, head_sha = _init_git_repo(tmp_path, test_files=("tests/test_a.py",))
+    static_file = tmp_path / "unbound_static.json"
+    static_file.write_text(json.dumps(_sample_static_stages()), encoding="utf-8")
+    static_json = json.dumps(_sample_static_stages())
+
+    # 1. CLI run rejects removed --static-stages-json / --static-stages-file flags (exit 2).
+    for flag, val in (
+        ("--static-stages-json", static_json),
+        ("--static-stages-file", str(static_file)),
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(RUNNER_PATH),
+                "run",
+                "--repo",
+                str(repo),
+                flag,
+                val,
+                "--receipt-out",
+                str(tmp_path / "r.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, f"expected argparse rejection for {flag}"
+
+    # 2. CLI aggregate rejects removed --static-stages-json / --static-stages-file flags (exit 2).
+    for flag, val in (
+        ("--static-stages-json", static_json),
+        ("--static-stages-file", str(static_file)),
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(RUNNER_PATH),
+                "aggregate",
+                "--repo-root",
+                str(repo),
+                "--shard-receipts",
+                str(tmp_path / "dummy.json"),
+                flag,
+                val,
+                "--output",
+                str(tmp_path / "u.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, f"expected argparse rejection for {flag}"
+
+    # 3. Python APIs refuse unbound static stages fail-closed.
+    for kwargs in (
+        {"static_stages_json": static_json},
+        {"static_stages_file": static_file},
+        {"static_stages": _sample_static_stages()},
+    ):
+        with pytest.raises(runner.SwarmCIRunnerError) as exc_run:
+            runner.run_shards(
+                repo_dir=repo,
+                shards=1,
+                receipt_out=tmp_path / "api_r.json",
+                **kwargs,
+            )
+        assert exc_run.value.reason == "unbound_static_stages_refused"
+
+        with pytest.raises(runner.SwarmCIRunnerError) as exc_agg:
+            runner.aggregate_shard_receipts(
+                [tmp_path / "dummy.json"],
+                output_path=tmp_path / "api_u.json",
+                repo_dir=repo,
+                **kwargs,
+            )
+        assert exc_agg.value.reason == "unbound_static_stages_refused"
+
+    # 4. Expired --static-receipt is rejected by `run` as well.
+    stale_static = _write_fast_static_receipt(
+        tmp_path / "stale_fast.json",
+        head_sha=head_sha,
+        base_sha=head_sha,
+        finished_dt=datetime.now(UTC) - timedelta(hours=5),
+    )
+    stale_out = tmp_path / "stale_static_run.json"
+    c_exp, o_exp = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(stale_static),
+        "--max-age-s",
+        "60",
+        "--receipt-out",
+        str(stale_out),
+    )
+    assert c_exp == 1 and o_exp["reason"] == "receipt_expired" and not stale_out.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_CHILD_SUBREAPER containment test")
+def test_setsid_descendant_escapee_killed_on_exit_and_timeout(tmp_path: Path) -> None:
+    """[Opus P2 #3] Linux subreaper shim must kill setsid() descendants without mutating parent."""
+    import ctypes
+
+    PR_GET_CHILD_SUBREAPER = 37
+    libc = ctypes.CDLL(None, use_errno=True)
+    before_flag = ctypes.c_int(-1)
+    assert libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(before_flag), 0, 0, 0) == 0
+
+    def _assert_pid_dead(pid: int, label: str) -> None:
+        deadline = time.monotonic() + 1.5
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"{label} setsid() escapee pid {pid} survived cleanup"
+
+    # 1. Normal exit with a detached setsid() sleeper ignoring SIGTERM.
+    pid_exit_file = tmp_path / "setsid_exit.pid"
+    spawn_and_exit = _write_helper_script(
+        tmp_path / "spawn_setsid_exit.py",
+        f"""
+import os, subprocess, sys
+from pathlib import Path
+
+sleeper = subprocess.Popen(
+    [
+        sys.executable,
+        "-B",
+        "-c",
+        "import os, signal, time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_exit_file)!r}).write_text(str(sleeper.pid), encoding="utf-8")
+# Give child a moment to call os.setsid() before parent exits cleanly.
+import time
+time.sleep(0.15)
+""",
+    )
+    outcome_exit = runner.run_command_bounded(
+        [sys.executable, "-B", str(spawn_and_exit)],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout_s=10.0,
+    )
+    assert outcome_exit.exit_code == 0
+    assert outcome_exit.timed_out is False
+    escapee_exit_pid = int(pid_exit_file.read_text(encoding="utf-8").strip())
+    _assert_pid_dead(escapee_exit_pid, "exit-case")
+
+    # 2. Timeout with both parent and setsid() grandchild ignoring SIGTERM.
+    pid_to_file = tmp_path / "setsid_timeout.pid"
+    spawn_and_hang = _write_helper_script(
+        tmp_path / "spawn_setsid_timeout.py",
+        f"""
+import signal, subprocess, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sleeper = subprocess.Popen(
+    [
+        sys.executable,
+        "-B",
+        "-c",
+        "import os, signal, time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_to_file)!r}).write_text(str(sleeper.pid), encoding="utf-8")
+time.sleep(60)
+""",
+    )
+    t0 = time.monotonic()
+    outcome_to = runner.run_command_bounded(
+        [sys.executable, "-B", str(spawn_and_hang)],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout_s=0.45,
+    )
+    elapsed = time.monotonic() - t0
+    assert outcome_to.timed_out is True
+    assert outcome_to.exit_code == 124
+    assert elapsed < 4.0
+    escapee_to_pid = int(pid_to_file.read_text(encoding="utf-8").strip())
+    _assert_pid_dead(escapee_to_pid, "timeout-case")
+
+    # 3. Parent runner process subreaper flag must remain completely untouched.
+    after_flag = ctypes.c_int(-1)
+    assert libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(after_flag), 0, 0, 0) == 0
+    assert after_flag.value == before_flag.value
+
+
+def test_stale_passing_receipt_unlinked_on_failed_rerun(tmp_path: Path) -> None:
+    """[Opus P2 #4] Passing then failing on the same receipt output path must unlink the stale receipt."""
+    repo, head_sha1 = _init_git_repo(tmp_path, test_files=("tests/test_only.py",))
+    static1 = _write_fast_static_receipt(
+        tmp_path / "fast1.json", head_sha=head_sha1, base_sha=head_sha1
+    )
+    receipt_out = tmp_path / "shared_full_receipt.json"
+    shard_out = tmp_path / "shared_shard_receipt.json"
+
+    # 1. Passing `run` emits verified full receipt and shard receipt.
+    c1, o1 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static1),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c1 == 0 and o1["receipt_emitted"] is True and receipt_out.is_file()
+
+    cs1, os1 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--shard-receipt-out",
+        str(shard_out),
+    )
+    assert cs1 == 0 and os1["receipt_emitted"] is True and shard_out.is_file()
+
+    # 2. Passing `aggregate` emits verified unified receipt at agg_out.
+    agg_out = tmp_path / "shared_agg_receipt.json"
+    ca1, _ = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(shard_out),
+        "--static-receipt",
+        str(static1),
+        "--output",
+        str(agg_out),
+    )
+    assert ca1 == 0 and agg_out.is_file()
+
+    # 3. Commit a failing test; rerun `run` on same --receipt-out and --shard-receipt-out.
+    (repo / "tests" / "test_only.py").write_text(
+        "def test_broken() -> None:\n    assert False\n", encoding="utf-8"
+    )
+    _git(repo, "add", "tests/test_only.py")
+    _git(repo, "commit", "-m", "break test")
+    head_sha2 = _git(repo, "rev-parse", "HEAD")
+    static2 = _write_fast_static_receipt(
+        tmp_path / "fast2.json", head_sha=head_sha2, base_sha=head_sha2
+    )
+
+    c2, o2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static2),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert c2 == 1 and o2["ok"] is False and o2["receipt_emitted"] is False
+    assert not receipt_out.exists(), "stale passing --receipt-out survived failed rerun"
+
+    cs2, os2 = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--shard-receipt-out",
+        str(shard_out),
+    )
+    assert cs2 == 1 and os2["ok"] is False and os2["receipt_emitted"] is False
+    assert not shard_out.exists(), "stale passing --shard-receipt-out survived failed rerun"
+
+    # 4. Failing `aggregate` onto same --output must also unlink the prior passing receipt.
+    ca2, _ = _run_cli(
+        "aggregate",
+        "--repo-root",
+        str(repo),
+        "--shard-receipts",
+        str(tmp_path / "missing_shard.json"),
+        "--static-receipt",
+        str(static2),
+        "--output",
+        str(agg_out),
+    )
+    assert ca2 == 1
+    assert not agg_out.exists(), "stale passing aggregate --output survived failed rerun"
+
+
+def test_cleanliness_rejects_assume_unchanged_and_skip_worktree(tmp_path: Path) -> None:
+    """[Opus P2 #5] Cleanliness verification must detect assume-unchanged and skip-worktree files."""
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_a.py",))
+
+    # 1. Modify tracked README.md and mask it with --assume-unchanged.
+    (repo / "README.md").write_text("tampered content\n", encoding="utf-8")
+    _git(repo, "update-index", "--assume-unchanged", "README.md")
+    assert _git(repo, "status", "--porcelain") == ""
+
+    state_au = runner.inspect_git_state(repo)
+    assert state_au.tree_dirty is True
+    assert any("README.md" in item for item in state_au.dirty_entries)
+
+    c1, o1 = _run_cli("run", "--repo", str(repo), "--shards", "1")
+    assert c1 == 1 and o1["reason"] == "dirty_worktree"
+
+    # 2. Clear --assume-unchanged, restore file, then mask with --skip-worktree.
+    _git(repo, "update-index", "--no-assume-unchanged", "README.md")
+    _git(repo, "checkout", "--", "README.md")
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    _git(repo, "update-index", "--skip-worktree", "README.md")
+    (repo / "README.md").write_text("skip-worktree tampered\n", encoding="utf-8")
+    assert _git(repo, "status", "--porcelain") == ""
+
+    state_sw = runner.inspect_git_state(repo)
+    assert state_sw.tree_dirty is True
+    c2, o2 = _run_cli("run", "--repo", str(repo), "--shards", "1")
+    assert c2 == 1 and o2["reason"] == "dirty_worktree"
+
+
+def test_sustained_output_flood_does_not_starve_timeout(tmp_path: Path) -> None:
+    """[Astra P1 + Opus P2 #6] Bounded per-dispatch pipe drain must enforce timeout under sustained flood."""
+    flood_script = _write_helper_script(
+        tmp_path / "flood.py",
+        """
+import sys
+chunk = b"F" * 65536
+while True:
+    try:
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        break
+""",
+    )
+    t0 = time.monotonic()
+    outcome = runner.run_command_bounded(
+        [sys.executable, "-B", str(flood_script)],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout_s=0.35,
+        max_output_bytes=1024,
+    )
+    elapsed = time.monotonic() - t0
+    assert outcome.timed_out is True
+    assert outcome.exit_code == 124
+    assert elapsed < 3.5, f"sustained output starved timeout enforcement ({elapsed:.2f}s)"
+    assert outcome.stdout_truncated is True
+    assert len(outcome.stdout.encode("utf-8")) == 1024
+    assert outcome.stdout_bytes > 1024
+
+
+def test_run_context_isolates_cancellation_with_no_module_globals(tmp_path: Path) -> None:
+    """[Astra P2] Cancellation and active-process tracking must live in per-invocation RunContext."""
+    assert not hasattr(runner, "_cancel_requested")
+    assert not hasattr(runner, "_active_procs")
+    assert not hasattr(runner, "_active_procs_lock")
+
+    ctx1 = runner.RunContext()
+    ctx2 = runner.RunContext()
+    ctx1.request_cancel()
+
+    with pytest.raises(runner.RunnerCancelled):
+        runner.run_command_bounded(
+            [sys.executable, "-B", "-c", "print('should not run')"],
+            cwd=tmp_path,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+            timeout_s=5.0,
+            run_context=ctx1,
+        )
+
+    outcome2 = runner.run_command_bounded(
+        [sys.executable, "-B", "-c", "print('ctx2 ok')"],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout_s=5.0,
+        run_context=ctx2,
+    )
+    assert outcome2.exit_code == 0
+    assert "ctx2 ok" in outcome2.stdout
+
+
+def test_gate_check_defaults_to_require_base_match_and_rejects_cli_now_bypass(
+    tmp_path: Path,
+) -> None:
+    """[Opus P3] gate-check defaults require_base_match=True; CLI rejects --now clock bypass."""
+    repo, main_sha = _init_git_repo(tmp_path, test_files=("tests/test_a.py",))
+    _git(repo, "checkout", "-b", "feat-a", "main")
+    (repo / "a.py").write_text("A = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-m", "feat-a")
+    feat_a_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Advance main so receipt built against old main_sha has stale base_sha.
+    _git(repo, "checkout", "main")
+    (repo / "main2.txt").write_text("advance\n", encoding="utf-8")
+    _git(repo, "add", "main2.txt")
+    _git(repo, "commit", "-m", "advance main")
+
+    receipt = _write_full_receipt_for_commit(
+        tmp_path / "feat_a.json", head_sha=feat_a_sha, base_sha=main_sha
+    )
+
+    # 1. Default gate-check (omitting --require-base-match) rejects mismatched base_sha.
+    c_def, o_def = _run_cli(
+        "gate-check",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "feat-a",
+        "--receipt",
+        str(receipt),
+    )
+    assert c_def == 1
+    assert o_def["ok"] is False
+    assert o_def["reason"] == "base_sha_mismatch"
+    assert o_def["base_sha_matches"] is False
+
+    # 2. Explicit --no-require-base-match opts out cleanly.
+    c_opt, o_opt = _run_cli(
+        "gate-check",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--branches",
+        "feat-a",
+        "--receipt",
+        str(receipt),
+        "--no-require-base-match",
+    )
+    assert c_opt == 0, o_opt
+    assert o_opt["ok"] is True
+    assert o_opt["base_sha_matches"] is False
+
+    # 3. CLI rejects --now on both gate-check and aggregate (preventing freshness bypass).
+    proc_gate_now = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(RUNNER_PATH),
+            "gate-check",
+            "--repo",
+            str(repo),
+            "--base",
+            "main",
+            "--branches",
+            "feat-a",
+            "--receipt",
+            str(receipt),
+            "--now",
+            datetime.now(UTC).isoformat(),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_gate_now.returncode == 2
+
+    proc_agg_now = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(RUNNER_PATH),
+            "aggregate",
+            "--repo-root",
+            str(repo),
+            "--shard-receipts",
+            str(tmp_path / "dummy.json"),
+            "--static-receipt",
+            str(receipt),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--now",
+            datetime.now(UTC).isoformat(),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_agg_now.returncode == 2
+
+
+def test_temp_cleanup_cap_preserves_shard_diagnostics_and_active_exceptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Opus P3] Temp-dir cleanup cap errors must not discard shard diagnostics or active exceptions."""
+    repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_a.py",))
+    custom_tmp = tmp_path / "bounded_tmp"
+    custom_tmp.mkdir()
+
+    # Create 6 temp files inside TMPDIR and exit 1 with a distinct diagnostic on stderr.
+    spam_script = _write_helper_script(
+        tmp_path / "spam_tmp.py",
+        """
+import os, sys
+from pathlib import Path
+
+tmp = Path(os.environ["TMPDIR"])
+for i in range(6):
+    (tmp / f"f_{i}.txt").write_text("x", encoding="utf-8")
+sys.stderr.write("UNIQUE_SHARD_DIAGNOSTIC_ERROR\\n")
+sys.exit(1)
+""",
+    )
+    monkeypatch.setattr(runner, "MAX_TMP_CLEANUP_ENTRIES", 3)
+
+    report = runner.run_shards(
+        repo_dir=repo,
+        shards=1,
+        tmp_root=custom_tmp,
+        command_prefix=[sys.executable, "-B", str(spam_script)],
+    )
+    assert report.ok is False
+    assert report.status == "failed"
+    assert report.receipt_emitted is False
+    assert report.cleanup_error is not None
+    assert "cleanup_bound_exceeded" in report.cleanup_error
+    assert len(report.shard_results) == 1
+    assert report.shard_results[0].outcome.exit_code == 1
+    assert "UNIQUE_SHARD_DIAGNOSTIC_ERROR" in report.shard_results[0].outcome.stderr
+
+    # If the body raises an exception AND cleanup also fails, the original exception must win.
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("original_primary_error")
+
+    monkeypatch.setattr(runner, "run_command_bounded", _boom)
+
+    def _cleanup_boom(_path: Path, **_kwargs: object) -> int:
+        raise runner.SwarmCIRunnerError("cleanup_bound_exceeded", "simulated cleanup cap")
+
+    monkeypatch.setattr(runner, "_safe_cleanup_dir", _cleanup_boom)
+
+    with pytest.raises(RuntimeError, match="original_primary_error") as exc_info:
+        runner.run_shards(
+            repo_dir=repo,
+            shards=1,
+            tmp_root=custom_tmp,
+            command_prefix=[sys.executable, "-B", str(spam_script)],
+        )
+    assert any(
+        "cleanup_bound_exceeded" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
