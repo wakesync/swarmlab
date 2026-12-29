@@ -24,9 +24,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from swarmlab.rlvr import distill as d
+from swarmlab.rlvr._bounded import (
+    is_finite_number,
+    loads_strict_json,
+    read_bounded_bytes,
+)
 
 Row = dict[str, Any]
 FILES = dict(
@@ -44,6 +49,9 @@ MIN_FAMILIES = 16
 # 44 train tasks in the Gym packs, at the 64 rows per family that arm_matcher allows.
 MAX_ARM_ROWS = 44 * 64
 MAX_TOKEN_TOLERANCE = Fraction(1, 50)
+MAX_SIGN_FLIP_TASKS = 24
+MAX_RUST_MANIFEST_BYTES = 8 << 20
+MAX_SPLIT_BYTES = 64 << 20
 
 
 def canonical(value: object) -> str:
@@ -77,13 +85,21 @@ def _refuse_train_tasks(tasks: list[str]) -> None:
     rust_pack = "rust-perf-pack-v1"
     rust_tasks = {t for t in tasks if t.partition(":")[0] == rust_pack}
     if rust_tasks:
-        manifest = (h.PROBLEMS / rust_pack / "manifest.json").read_bytes()
+        manifest = read_bounded_bytes(
+            h.PROBLEMS / rust_pack / "manifest.json",
+            max_bytes=MAX_RUST_MANIFEST_BYTES,
+            refuse_ancestor_symlinks=False,
+        )
         pin = "282c13b3a3d3ae3d29a2e9df3652aeb04e190930b28a73041fb3e14c2bed9fad"
         if hashlib.sha256(manifest).hexdigest() != pin:
             raise ValueError("Rust Gym pack manifest drift")
+        parsed_manifest = loads_strict_json(manifest.decode("utf-8"))
+        if not isinstance(parsed_manifest, dict):
+            raise ValueError("Rust Gym pack manifest invalid")
+        manifest_obj = cast(Row, parsed_manifest)
         if rust_tasks - {
             f"{rust_pack}:{t['task_id']}"
-            for t in json.loads(manifest)["tasks"]
+            for t in manifest_obj["tasks"]
             if t["split"] == "held_out" and t["never_train"] is True
         }:
             raise ValueError("train or unknown Gym task in a held-out split")
@@ -167,7 +183,9 @@ def _check_families(arms: dict[str, list[Row]]) -> None:
 def _check_tokens(arms: dict[str, list[Row]], manifest: Row) -> int:
     """Require equal token totals, or totals within the tolerance that the manifest carries."""
     budget, tolerance = manifest["training_budget"], manifest.get("token_tolerance", 0)
-    if type(tolerance) not in (int, float) or not 0 <= tolerance <= 1:
+    if not is_finite_number(budget) or budget <= 0:
+        raise ValueError("invalid token budget")
+    if not is_finite_number(tolerance) or not 0 <= tolerance <= 1:
         raise ValueError("invalid token tolerance")
     # The decimal text, because the float 0.02 is a little more than 1/50.
     allowed = Fraction(str(tolerance))
@@ -179,7 +197,7 @@ def _check_tokens(arms: dict[str, list[Row]], manifest: Row) -> int:
     totals = [sum(arm) for arm in counts.values()]
     if max(totals) != budget or max(totals) - min(totals) > allowed * max(totals):
         raise ValueError("invalid token budget")
-    return budget
+    return int(budget)
 
 
 def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
@@ -196,8 +214,11 @@ def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
         source = path.parent / file
         rows = d.read_rows(source)
         blob = "".join(canonical(row) + "\n" for row in rows)
+        raw_split = read_bounded_bytes(
+            source, max_bytes=MAX_SPLIT_BYTES, refuse_ancestor_symlinks=True
+        )
         if (
-            source.read_bytes() != blob.encode()
+            raw_split != blob.encode()
             or splits[file] != dict(rows=len(rows), sha256=digest(blob))
             or bool(rows) == (arm == "A")
         ):
@@ -245,12 +266,18 @@ def preflight(path: Path, heldout_bundle: Path | None = None) -> Gym:
 
 
 def headroom(rate: float, scope: str = "base") -> None:
+    if not is_finite_number(rate):
+        raise ValueError(f"{scope} headroom stop: invalid rate")
     if not 0.05 <= rate <= 0.60:
         raise ValueError(f"{scope} headroom stop: {rate:.2%} outside 5% to 60%")
 
 
 def sign_flip(delta: list[int]) -> Fraction:
     """Inclusive one-sided tail, integer units of 1/96 to avoid rounding ties."""
+    if len(delta) > MAX_SIGN_FLIP_TASKS:
+        raise ValueError(f"sign_flip supports at most {MAX_SIGN_FLIP_TASKS} tasks")
+    if any(type(x) is not int for x in delta):
+        raise ValueError("sign_flip deltas must be integers")
     observed = sum(delta)
     hits = sum(sum(draw) >= observed for draw in product(*[(x, -x) for x in delta]))
     return Fraction(hits, 2 ** len(delta))
@@ -266,6 +293,8 @@ def grades(
         for t in gym.tasks
         for i in range(SAMPLES)
     }
+    if len(rows) > len(expected):
+        raise ValueError("invalid, duplicate or unbound grade")
     result: dict[tuple[str, int, str], int] = {}
     for r in rows:
         a, s, t, i = r["arm"], r["seed"], r["task_id"], r["sample"]

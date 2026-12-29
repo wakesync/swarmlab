@@ -21,7 +21,6 @@ Hashes detect changes, not authorship. Hidden tests are hashed but never put in 
 
 import errno
 import hashlib
-import json
 import os
 import secrets
 import stat
@@ -33,6 +32,7 @@ from typing import Any, Literal, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.rlvr._bounded import loads_strict_json, scandir_bounded_names
 from swarmlab.rlvr.distill import canonical_problem_id, validate_splits
 from swarmlab.rlvr.gym_eval import FILES, canonical, digest
 
@@ -163,7 +163,7 @@ def _unique(pairs: list[tuple[str, Any]]) -> Row:
 def _strict_object(data: bytes, role: str) -> Row:
     """Parse one JSON object. Refuse duplicate keys, NaN, infinities and lone surrogates."""
     try:
-        value: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+        value: object = loads_strict_json(data.decode("utf-8"), object_pairs_hook=_unique)
         canonical(value).encode("utf-8")
     except (ValueError, RecursionError):
         raise RefusedError(f"{role}: not strict JSON") from None
@@ -207,12 +207,11 @@ def _open_error(exc: OSError, role: str) -> HeldoutError:
 
 def _names(folder: int, role: str) -> list[str]:
     try:
-        names = sorted(os.listdir(folder))
+        return scandir_bounded_names(folder, max_entries=MAX_ENTRIES)
+    except ValueError:
+        raise RefusedError(f"{role}: too many entries") from None
     except OSError:
         raise AccessError(f"{role}: cannot be listed") from None
-    if len(names) > MAX_ENTRIES:
-        raise RefusedError(f"{role}: too many entries")
-    return names
 
 
 def _read(folder: int, name: str, role: str) -> bytes:
@@ -225,8 +224,11 @@ def _read(folder: int, name: str, role: str) -> bytes:
         raise _open_error(exc, role) from None
     try:
         # Checked before fdopen, which raises its own error for a directory.
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise RefusedError(f"{role}: symlink or special file")
+        if info.st_size > MAX_FILE_BYTES:
+            raise RefusedError(f"{role}: too large")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read(MAX_FILE_BYTES + 1)
     except OSError:
@@ -751,7 +753,8 @@ def _publish(files: dict[str, bytes], output: Path) -> None:
             base = handle if handle.is_dir() else full.parent
             atomic_place_new(base / staging, base / full.name)
             placed = True
-            os.fsync(parent)
+            with suppress(OSError):
+                os.fsync(parent)
         except FileExistsError:
             raise RefusedError("output: already exists") from None
         except OSError:
