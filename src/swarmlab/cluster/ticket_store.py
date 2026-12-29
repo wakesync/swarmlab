@@ -698,7 +698,7 @@ class TicketStore:
         Unlike :meth:`reconcile_model_cost`, this updates the ``cents`` ledger on an
         already-recorded ``(e.ticket.id, e.generation, key)`` model intent even after the
         lease has expired or the ticket has moved on. It NEVER transitions ticket state,
-        leases, locks, or counters — strict fencing on ``retry()`` and ``advance()``
+        leases, locks, or counters; strict fencing on ``retry()`` and ``advance()``
         stays completely intact. Never lowers an existing charge or inserts new rows.
         Returns True when both run-level and ticket-level cent caps still hold.
         """

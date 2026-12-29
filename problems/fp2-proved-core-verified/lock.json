@@ -1,8 +1,8 @@
 {
-  "base_sha": "ef6bf02e04211c8798eeaba4a01940eefcfde492",
+  "base_sha": "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf",
   "kind": "swarmlab.fp2_lock.v2",
   "mirror_profile": "fp2-formal-mirror",
-  "mirror_tree_sha256": "dae948102050aad70e114ccdfd37cdc6788f16de30e9f6d232a4fd7dfa1b5c33",
+  "mirror_tree_sha256": "19d8735e36e0f310b42d3ed2206b4745a5c00ea8fc8e62e2d81016f6d5b8f961",
   "problem_id": "fp2-proved-core-verified",
-  "spec_sha256": "91e6df76fab997b86b8740563701afdfcc5440578b8b699a1d3933bea97168fe"
+  "spec_sha256": "78de235b7bf1aa126d9071225860f0883a24560922e1f75ab988e9c7fed7e5d5"
 }

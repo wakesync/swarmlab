@@ -244,19 +244,19 @@ def fp2_extract_timing_samples(
     return timing, warmup
 
 
-BASE_SHA = "ef6bf02e04211c8798eeaba4a01940eefcfde492"
+BASE_SHA = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
 CPU = "fp2-cpu-mirror"
 FORMAL = "fp2-formal-mirror"
 TREES = {
-    CPU: "24aeeb516a249d8aff1dcf6b093c3597ca60b0566fc83a45d7f1e29bb983600b",
-    FORMAL: "dae948102050aad70e114ccdfd37cdc6788f16de30e9f6d232a4fd7dfa1b5c33",
+    CPU: "5d716d7a59e76651cfa4c9307e8718ecfee34b7706e7948c3ffa89cdb8d274a4",
+    FORMAL: "19d8735e36e0f310b42d3ed2206b4745a5c00ea8fc8e62e2d81016f6d5b8f961",
 }
 SPEC_PINS: dict[str, str] = {
-    "fp2-proved-fast-cpu": "85cbba329ea6e13f58f4cf41a7a9bf3a9abf941fe060b12df09e820fbd76c636",
-    "fp2-verifier-indexer-cpu": "208907ffe7530638eab1b291caa1b137f134f085791305d6d1467dffbd5bf972",
-    "fp2-proved-core-verified": "91e6df76fab997b86b8740563701afdfcc5440578b8b699a1d3933bea97168fe",
-    "fp2-planner-protocol-opt": "187ffe916a7c07602fb8e6d33ff9a682b3bd61b03d03b342d2c1412e3c32073e",
-    "fp2-gpu-prover-h100": "edaf1b61ee4af338d382d50777aa1edc8ab679e838a5c298b6cefb7cdd6286e8",
+    "fp2-proved-fast-cpu": "ba41caeceb2a6ebf32197dbb0820df2155215a168ad9c4e6278555667b8bd5ad",
+    "fp2-verifier-indexer-cpu": "6e6eefd4fd9c21b3b6afac5a3d1fe95d3864a5f97229ad7204a8dce992947bdb",
+    "fp2-proved-core-verified": "78de235b7bf1aa126d9071225860f0883a24560922e1f75ab988e9c7fed7e5d5",
+    "fp2-planner-protocol-opt": "a5129893d09505722d62e9932a29c64207c55fd6757b46f3ab1679bbcda258cc",
+    "fp2-gpu-prover-h100": "10ab76b8f3ef5360ebeae55bbec6ae429ebc7c72a7c47fd67ba348c0787c53b6",
 }
 
 
