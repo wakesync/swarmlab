@@ -517,28 +517,29 @@ def test_export_labels_only_proven_evidence(tmp_path: Path, level: EvidenceLevel
         verifier = p.verifier.model_copy(update={"command": ("true",)})
         return sign(r, p.model_copy(update={"verifier": verifier}), a)
 
-    def add(label: str, edit: Callable[..., VerificationReceipt]) -> str:
+    def legacy(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return sign(r, p, a, legacy=True)
+
+    def tampered(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return seal(sign(r, p, a).model_copy(update={"signature_hex": "1" * 128}))
+
+    def unsigned(r: VerificationReceipt, _p: ProblemSpec, _a: Attempt) -> VerificationReceipt:
+        return r.model_copy(update={"evidence_level": level})
+
+    def relabelled(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return seal(sign_receipt(r, p, a, hostile=()).model_copy(update={"evidence_level": level}))
+
+    def add(
+        label: str,
+        edit: Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt],
+    ) -> str:
         return _record(store, "product", label, cycles, size, edit=edit)
 
     good = add("good", sign)
-    unproven = {
-        add("legacy", lambda r, p, a: sign(r, p, a, legacy=True)),
-        add(
-            "tampered",
-            lambda r, p, a: seal(sign(r, p, a).model_copy(update={"signature_hex": "1" * 128})),
-        ),
-    }
-    plain = add("unsigned", lambda r, _p, _a: r.model_copy(update={"evidence_level": level}))
+    unproven = {add("legacy", legacy), add("tampered", tampered)}
+    plain = add("unsigned", unsigned)
     if level is not EvidenceLevel.LIMITED:
-        unproven.add(plain)
-        unproven.add(
-            add(
-                "relabelled",
-                lambda r, p, a: seal(
-                    sign_receipt(r, p, a, hostile=()).model_copy(update={"evidence_level": level})
-                ),
-            )
-        )
+        unproven |= {plain, add("relabelled", relabelled)}
     foreign = {add("moved", moved), add("weaker", weaker)}
 
     result = runner.export_bundles(tmp_path / "ledger", tmp_path / "bundles", "product")

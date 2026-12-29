@@ -578,10 +578,13 @@ def test_one_signed_run_cannot_fill_a_quorum(tmp_path: Path) -> None:
 def test_pool_sealed_before_the_check_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def trusting(_receipt: VerificationReceipt, *, trusted_pubkeys: object) -> bool:
+        return True
+
     s = spec()
     j, p = plan(s, tmp_path)[0], s.packs[0]
     with monkeypatch.context() as old:
-        old.setattr(bakeoff, "receipt_evidence_supported", lambda *_a, **_k: True)
+        old.setattr(bakeoff, "receipt_evidence_supported", trusting)
         assert artifact(j, p, 90, quorum=1, edit=level_to(EvidenceLevel.VERIFIED_ORACLE))
         assert ingest(j, p)["verified_gains"] == 1
     row = report(s, tmp_path)["pools"][0]

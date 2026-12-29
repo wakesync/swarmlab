@@ -199,9 +199,12 @@ def test_high_level_needs_current_pinned_proof(tmp_path: Path, level: EvidenceLe
     first, second = proven(1), proven(2)
     stable = _check(tmp_path, first, second)
     assert stable.exit_code == 0 and stable.groups[0].verified_rows == 2
-    unsigned = dict.fromkeys(
-        ("signature_hex", "signer_pubkey_hex", "hostile_set_sha256", "hostile_attestations")
-    )
+    unsigned: dict[str, object] = {
+        "signature_hex": None,
+        "signer_pubkey_hex": None,
+        "hostile_set_sha256": None,
+        "hostile_attestations": None,
+    }
     for bad in (
         seal(second.model_copy(update=unsigned)),
         proven(2, legacy=True),
