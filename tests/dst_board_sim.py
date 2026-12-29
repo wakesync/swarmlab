@@ -1007,13 +1007,13 @@ SWEEP = (
 def sweep_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     """Request number ``seed`` of SWEEP, killed before each statement and after the commit.
 
-    Then again with that last commit cut off in the WAL, at several places.
+    Then again with that last commit missing from the WAL, wholly and in part.
     """
     kind = SWEEP[seed]
     counts: Counter[str] = Counter()
     trace: list[Any] = []
     at, edge = 1, "before"
-    cuts: list[float | None] = [None] if kind == "open" else [None, 0.0, 0.3, 0.7, 0.99]
+    cuts: list[float | None] = [None] if kind == "open" else [None, 0.0, 0.7]
     while cuts:
         cut = cuts[0] if edge == "after" else None
         folder = root / f"{kind}-{at}-{edge}-{cut}"

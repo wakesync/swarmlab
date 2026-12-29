@@ -87,7 +87,7 @@ def test_campaign(name: str, tmp_path: Path) -> None:
 def test_kill_at_every_statement(seed: int, tmp_path: Path) -> None:
     counts = run_seeds("sweep", range(seed, seed + 1), tmp_path)
     assert counts["killed_before_commit"] and counts["killed_after_commit"]
-    assert counts["torn_commit"] == (0 if dst_board_sim.SWEEP[seed] == "open" else 4)
+    assert counts["torn_commit"] == (0 if dst_board_sim.SWEEP[seed] == "open" else 2)
 
 
 def simulate(

@@ -560,7 +560,6 @@ class Fleet:
         finally:
             if self.failures:
                 raise self.failures[0]
-        self.audit(final=True)
         indexes = [f.index for f in self.finished]
         require(len(set(indexes)) == len(indexes), "crash", f"an episode ran twice: {indexes}")
         if summary.stop_reason == "episodes complete":
@@ -568,7 +567,12 @@ class Fleet:
             require(summary.deferred == self.deferrals, "crash", "wrong number of deferrals")
         self.counts["deferred"] += self.deferrals
         self.counts[f"stop: {summary.stop_reason}"] += 1
-        self.trace("stopped", summary.stop_reason, round(self.runner.budget.spent_usd, 9))
+        self.trace("stopped", summary.stop_reason)
+
+    def settle(self) -> None:
+        """The final bill. Call it when every runner that shares the budget has ended."""
+        self.audit(final=True)
+        self.trace("spent", round(self.runner.budget.spent_usd, 9))
 
 
 # ---------------------------------------------------------------------------
@@ -680,6 +684,8 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
             thread.join(WAIT_S)
     if errors:
         raise errors[0]
+    for fleet in fleets:
+        fleet.settle()
     counts = sum((f.counts for f in fleets), Counter[str]())
     counts["takeover"] += len(fleets) - 1
     counts["fenced"] += len(first.fenced)
@@ -696,6 +702,7 @@ def _doomed(pipe: Any, seed: int, name: str, root: Path, size: Row, kill: Plan) 
     try:
         fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=pipe.send, **size)
         fleet.run()
+        fleet.settle()
     except Violation as exc:
         pipe.send(("violation", (exc.prop, exc.detail)))
     else:
@@ -746,6 +753,7 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     books = books if ONE_BUDGET_PER_RUN else Books()
     last = Fleet("last", root, random.Random(f"last:{seed}"), books=books, **size)
     last.run()
+    last.settle()
     states = query(root / "board.sqlite3", "SELECT * FROM slot_leases WHERE state = 'active'")
     require(not states, "lease", f"{len(states)} leases survived their process")
     decisions = check_evidence(root, finished + last.finished, deaths + 1)
