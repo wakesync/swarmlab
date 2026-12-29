@@ -270,6 +270,18 @@ def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
     mod.frozen(mirror, True)
     assert mod.base_verifier_sources(mirror)
 
+    # Differential fuzzing must stage a thin proof with its matching sidecars.
+    target = tmp_path / "case.thin"
+    target.write_bytes(b"original")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    for suffix in (".seal", ".thin.late"):
+        target.with_suffix(suffix).write_bytes(suffix.encode())
+    staged = mod.stage_mutation_file(scratch, target, b"changed")
+    assert staged.suffix == ".thin" and staged.read_bytes() == b"changed"
+    for suffix in (".seal", ".thin.late"):
+        assert staged.with_suffix(suffix).read_bytes() == suffix.encode()
+
 
 @pytest.mark.parametrize("pid", sorted(FP2_IDS))
 def test_no_pack_may_edit_the_base_verifier_archive(pid: str) -> None:

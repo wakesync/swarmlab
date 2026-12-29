@@ -96,7 +96,7 @@ class PublicProblem:
 
 _MIN = MetricDirection.MINIMIZE
 _MAX = MetricDirection.MAXIMIZE
-_FP2_BASE = "ef6bf02e04211c8798eeaba4a01940eefcfde492"
+_FP2_BASE = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
 _GOLF_BASE = "2cd59c35e476e9280d63cc929d7e83a7658b3592"
 _PRIZE_BASE = "99fd12caf99385d85932f4c3e3d5b7f77000be69"
 
