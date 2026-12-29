@@ -65,7 +65,7 @@ COMMIT_RULE = (
     "Use a fresh random nonce of 32 to 128 characters from A-Z a-z 0-9 _ -."
 )
 
-# Why a check did not start: no free Witness place, or all workers busy in other processes.
+# Why a check did not start: no free Witness place, or all workers are busy.
 Deferral = Literal["no_place", "busy"]
 
 
@@ -161,27 +161,19 @@ class BountyService:
             self._checking.add(worker)
             return True
 
-    def _leave(self, places: set[str], worker: str) -> bool:
-        """Whether the service was full and now has a free place."""
+    def _end_check(self, worker: str) -> None:
         with self._calls_lock:
-            was_full = self._full()
-            places.discard(worker)
-            return was_full and not self._full()
+            self._checking.discard(worker)
 
-    def _start_waiting(self) -> None:
-        """Start checks that were deferred for lack of a place, if there is one now.
+    def _place_free(self) -> bool:
+        """Whether to try again after a deferral for lack of a place.
 
-        Runs when a full service gets a free place, and again when a deferred submission can
-        be scheduled: a dispatch before that skips it.
+        A request that came while the submission still counted as scheduled or in flight
+        skipped it. So ask only after that mark is removed.
         """
         # _workers_lock hides the short-lived place of a job that finds all workers busy.
         with self._workers_lock, self._calls_lock:
-            if self._full():
-                return
-        try:
-            self._dispatch_queued(wait_for_worker=True)
-        except (sqlite3.Error, RuntimeError):  # RuntimeError: the interpreter is exiting.
-            logging.getLogger(__name__).warning("could not start waiting checks", exc_info=True)
+            return not self._closed and not self._full()
 
     @property
     def public_key_hex(self) -> str:
@@ -199,12 +191,12 @@ class BountyService:
         with self._schedule_lock:
             self._schedule_locked(submission)
 
-    def _dispatch_queued(self, *, wait_for_worker: bool = False) -> None:
+    def _dispatch_queued(self) -> None:
         exhausted: list[Submission] = []
         with self._schedule_lock:
             if self._closed:
                 return
-            if not wait_for_worker and self.store.running_count() >= self._limits.workers:
+            if self.store.running_count() >= self._limits.workers:
                 return
             # Snapshot queued rows and in-flight submissions under _schedule_lock
             # (strict lock order: _schedule_lock -> _workers_lock -> SQLite) so a
@@ -264,9 +256,10 @@ class BountyService:
         with self._schedule_lock:
             for submission in pending:
                 self._sync_failed.pop(submission.submission_id, None)
-        deferrals = [self._run_witness_once(submission)[1] for submission in pending]
-        if "no_place" in deferrals:
-            self._start_waiting()
+        for submission in pending:
+            # Not through the pool: its jobs also retry the checks that failed here.
+            while self._run_witness_once(submission)[1] == "no_place" and self._place_free():
+                pass
         self._settle()
         return len(pending)
 
@@ -433,8 +426,8 @@ class BountyService:
                     self._in_flight_submissions.pop(submission.submission_id, None)
                 else:
                     self._in_flight_submissions[submission.submission_id] = remaining
-            if deferral == "no_place":
-                self._start_waiting()
+            if deferral == "no_place" and self._place_free():
+                self._schedule(submission)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
         self.expire()
@@ -479,7 +472,7 @@ class BountyService:
         waiting: dict[str, object] = {}
         if full and submission.state == "queued":
             waiting["waiting_reason"] = (
-                "all Witness places are taken; checking starts after a call returns"
+                "all Witness places are taken; ask again to start the check once one is free"
             )
         return waiting | {
             "submission_id": submission.submission_id,
@@ -513,8 +506,8 @@ class BountyService:
                 self._scheduled.discard(submission.submission_id)
         if deferral is None:
             self._dispatch_queued()
-        elif deferral == "no_place":
-            self._start_waiting()
+        elif deferral == "no_place" and self._place_free():
+            self._schedule(self._reload(submission))
 
     def _retry(self, submission: Submission) -> Deferral | None:
         attempts = 0
@@ -567,18 +560,22 @@ class BountyService:
                     if outcome == "started":
                         break
                     self._active_workers.discard(worker)
-                    # Nobody was refused because of this place: _workers_lock was held.
-                    self._leave(self._checking, worker)
+                    self._end_check(worker)
                     if outcome == "not_queued":
                         return self._reload(submission), None
-                    if not self._active_workers:
+                    # Wait only for a worker of this process in this database. If one has just
+                    # finished, fewer are running than allowed: then try again.
+                    running = self.store.running_workers()
+                    if self._closed or (
+                        len(running) >= self._limits.workers and not running & self._active_workers
+                    ):
                         return self._reload(submission), "busy"
                     self._slot_cond.wait(timeout=0.05)
             with self._schedule_lock:
                 self._sync_failed.pop(submission.submission_id, None)
             return self._run_registered(submission, spec, worker, ttl), None
         finally:
-            freed = self._leave(self._checking, worker)
+            self._end_check(worker)
             with self._workers_lock:
                 self._active_workers.discard(worker)
                 remaining = self._in_flight_submissions.get(submission.submission_id, 1) - 1
@@ -587,8 +584,6 @@ class BountyService:
                 else:
                     self._in_flight_submissions[submission.submission_id] = remaining
                 self._slot_cond.notify_all()
-            if freed:
-                self._start_waiting()
 
     def _run_registered(
         self, submission: Submission, spec: BountySpec, worker: str, ttl: int
@@ -697,10 +692,9 @@ class BountyService:
                     target.set_exception(exc)
                 finally:
                     # Before the event: the next replicate uses the same worker ID.
-                    freed = self._leave(self._calls, worker)
+                    with self._calls_lock:
+                        self._calls.discard(worker)
                     finished.set()
-                    if freed:
-                        self._start_waiting()
 
             # The call cannot end before it is counted, and a failed start is not counted.
             with self._calls_lock:

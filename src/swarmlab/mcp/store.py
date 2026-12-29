@@ -467,6 +467,11 @@ class McpStore:
                 conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'running'").fetchone()[0]
             )
 
+    def running_workers(self) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT worker_id FROM leases WHERE state = 'running'").fetchall()
+        return {str(row[0]) for row in rows}
+
     def start(
         self,
         sub: Submission,

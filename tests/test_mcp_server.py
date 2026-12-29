@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2368,7 +2369,7 @@ def test_witness_places_are_bounded_and_come_back(
         witness.hang = False
         witness.fail = True
         witness.let_return(0)
-        drain_pool(svc)
+        assert svc.recover() == 1
         assert receipt_of(svc, carol)["candidate_metric"] == 70
         witness.fail = False
         witness.let_return(1)
@@ -2381,7 +2382,7 @@ def test_witness_places_are_bounded_and_come_back(
         svc.close()
 
 
-def test_returned_call_starts_queued_checks_without_a_request(
+def test_next_request_starts_checks_after_a_call_returned(
     tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     witness = HangingWitness(monkeypatch)
@@ -2392,6 +2393,9 @@ def test_returned_call_starts_queued_checks_without_a_request(
         assert bob["status"] == "queued" and len(witness.threads) == 1
         witness.hang = False
         witness.let_return(0)
+        drain_pool(svc)
+        assert state_of(svc, bob) == "queued"
+        list_bounties(svc)
         drain_pool(svc)
         assert state_of(svc, bob) == "verified"
     finally:
@@ -2442,19 +2446,26 @@ def test_capacity_is_read_while_no_job_looks_for_a_worker(
         return False
 
     monkeypatch.setattr(service, "_full", full)
-    service._start_waiting()
+    assert service._place_free()
     assert held == [True]
 
 
-@pytest.mark.parametrize("error", [sqlite3.OperationalError, RuntimeError])
-def test_failed_start_of_waiting_checks_does_not_hide_a_result(
-    service: BountyService, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+def test_deferred_job_is_scheduled_with_its_current_attempts(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken(*, wait_for_worker: bool) -> None:
-        raise error("cannot dispatch")
+    svc = make_service(tmp_path, clock, offline)
+    submit(svc, ruler_patch(RULER_55))
+    row = svc.store.queued()[0]
+    scheduled: list[Submission] = []
 
-    monkeypatch.setattr(service, "_dispatch_queued", broken)
-    service._start_waiting()
+    def deferred(submission: Submission) -> str:
+        return "no_place"
+
+    monkeypatch.setattr(svc, "_retry", deferred)
+    monkeypatch.setattr(svc, "_schedule", scheduled.append)
+    svc._process(replace(row, witness_attempts=0))  # As it was before a failed attempt.
+    assert row.witness_attempts == 1 and scheduled == [row]
+    svc.close()
 
 
 @pytest.mark.parametrize("path", ["background", "sync", "recover"])
@@ -2463,21 +2474,21 @@ def test_place_freed_during_a_deferral_is_not_lost(
 ) -> None:
     witness = HangingWitness(monkeypatch)
     svc = make_service(tmp_path, clock, witness, Limits(workers=1, max_witness_checks=1))
-    leave = svc._leave
+    end_check = svc._end_check
     armed = False
     seen: list[tuple[int, int]] = []
 
-    def free_the_place_first(places: set[str], worker: str) -> bool:
+    def free_the_place_first(worker: str) -> None:
         nonlocal armed
-        if armed and places is svc._checking:
+        if armed:
             # Bob was refused, but still counts as scheduled or in flight.
             armed = False
             witness.let_return(0)
             list_bounties(svc)
             seen.append((len(svc.store.queued()), len(witness.threads)))
-        return leave(places, worker)
+        end_check(worker)
 
-    monkeypatch.setattr(svc, "_leave", free_the_place_first)
+    monkeypatch.setattr(svc, "_end_check", free_the_place_first)
     try:
         submit(svc, ruler_patch(RULER_55))
         witness.hang = False
@@ -2497,7 +2508,7 @@ def test_place_freed_during_a_deferral_is_not_lost(
         svc.close()
 
 
-def test_end_of_a_check_starts_queued_checks(
+def test_next_request_starts_checks_after_a_check_ended(
     tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     witness = HangingWitness(monkeypatch)
@@ -2513,6 +2524,8 @@ def test_end_of_a_check_starts_queued_checks(
             assert bob["status"] == "queued" and "waiting_reason" in bob
             witness.let_return(0)
             assert alice.result(30)["status"] == "verified"
+        assert state_of(svc, bob) == "queued"
+        list_bounties(svc)
         drain_pool(svc)
         assert state_of(svc, bob) == "verified"
     finally:
@@ -2520,32 +2533,152 @@ def test_end_of_a_check_starts_queued_checks(
         svc.close()
 
 
-def test_free_place_waits_for_a_local_worker(
+class HeldWitness:
+    """Holds the first call until released. Real time, so no deadline passes."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        if not self.entered.is_set():
+            self.entered.set()
+            assert self.release.wait(60)
+        return sample_witness()(problem, attempt)
+
+
+def test_worker_that_ends_during_the_busy_check_is_not_missed(
     tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    witness = HangingWitness(monkeypatch)
-    svc = make_service(tmp_path, clock, witness, Limits(workers=1, max_witness_checks=2))
-    entered = threading.Event()
+    witness = HeldWitness()
+    svc = make_service(tmp_path, clock, witness, Limits(workers=1))
+    settled = threading.Event()
+    settle, running_workers = svc._settle, svc.store.running_workers
+
+    def settle_and_tell() -> None:
+        settle()
+        if witness.release.is_set():
+            settled.set()
+
+    def end_first() -> set[str]:
+        # Alice held the worker when Bob asked. Now she has a receipt, but is still active.
+        witness.release.set()
+        assert settled.wait(30)
+        return running_workers()
+
     try:
-        submit(svc, ruler_patch(RULER_55))
-        monkeypatch.setattr(witness, "pass_deadline", entered.set)
         with ThreadPoolExecutor(1) as pool:
-            carol = pool.submit(submit, svc, ruler_patch(RULER_55), "carol")
-            assert entered.wait(30)
-            witness.hang = False
-            bob = submit(svc, ruler_patch(RULER_70), "bob")
-            assert bob["status"] == "queued" and len(witness.threads) == 2
-            # The place is free now, but Carol's check still has the only worker.
-            witness.let_return(0)
-            assert svc._scheduled == {bob["submission_id"]}
-            assert state_of(svc, bob) == "queued"
-            witness.let_return(1)
-            assert carol.result(30)["status"] == "verified"
-        drain_pool(svc)
-        assert state_of(svc, bob) == "verified"
+            alice = pool.submit(submit, svc, ruler_patch(RULER_55), "alice")
+            assert witness.entered.wait(30)
+            monkeypatch.setattr(svc, "_settle", settle_and_tell)
+            monkeypatch.setattr(svc.store, "running_workers", end_first)
+            assert submit(svc, ruler_patch(RULER_70), "bob")["status"] == "verified"
+            assert alice.result(30)["status"] == "verified"
     finally:
-        witness.close()
+        witness.release.set()
         svc.close()
+
+
+def test_close_does_not_wait_for_a_worker_of_another_database(tmp_path: Path, clock: Clock) -> None:
+    witness = HeldWitness()
+    other = make_service(tmp_path / "other", clock, witness)
+    svc = make_service(tmp_path / "own", clock, offline, Limits(workers=1))
+    submit(svc, ruler_patch(RULER_55))
+    assert svc.store.start(svc.store.queued()[0], "remote", clock(), 1800)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            unrelated = pool.submit(submit, other, ruler_patch(RULER_55), "alice")
+            assert witness.entered.wait(30)
+            bob = submit_background(svc, ruler_patch(RULER_70), "bob")
+            try:
+                drain_pool(svc)  # Bob's job ends before anything is released.
+                pool.submit(svc.close).result(30)
+                assert not unrelated.done() and state_of(svc, bob) == "queued"
+            finally:
+                witness.release.set()
+            assert unrelated.result(30)["status"] == "verified"
+    finally:
+        witness.release.set()
+        svc.close()
+        other.close()
+
+
+def test_close_ends_the_wait_for_a_local_worker(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    witness = HeldWitness()
+    svc = make_service(tmp_path, clock, witness, Limits(workers=1))
+    waiting = threading.Event()
+    running_workers = svc.store.running_workers
+
+    def tell() -> set[str]:
+        waiting.set()
+        return running_workers()
+
+    monkeypatch.setattr(svc.store, "running_workers", tell)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            alice = pool.submit(submit, svc, ruler_patch(RULER_55), "alice")
+            assert witness.entered.wait(30)
+            bob = submit_background(svc, ruler_patch(RULER_70), "bob")
+            assert waiting.wait(30)
+            try:
+                pool.submit(svc.close).result(30)
+                assert not alice.done() and state_of(svc, bob) == "queued"
+            finally:
+                witness.release.set()
+            assert alice.result(30)["status"] == "verified"
+    finally:
+        witness.release.set()
+        svc.close()
+
+
+def test_recover_spends_one_attempt(tmp_path: Path, clock: Clock) -> None:
+    limits = Limits(workers=1, max_witness_checks=1)
+    first = make_service(tmp_path, clock, offline, limits)
+    submit(first, ruler_patch(RULER_55))
+    first.close()
+    svc = make_service(tmp_path, clock, offline, limits)
+    assert svc.recover() == 1
+    drain_pool(svc)
+    assert [row.witness_attempts for row in svc.store.queued()] == [2]
+    svc.close()
+
+
+def test_recover_retries_only_the_deferred_check(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make_service(tmp_path, clock, offline)
+    alice = submit(first, ruler_patch(RULER_55))
+    bob = submit(first, ruler_patch(RULER_70), "bob")
+    first.close()
+
+    def offline_for_alice(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        return (offline if attempt.contributor_id == "alice" else sample_witness())(
+            problem, attempt
+        )
+
+    limits = Limits(workers=1, max_witness_checks=1, retry_delay_ms=1)
+    svc = make_service(tmp_path, clock, offline_for_alice, limits)
+    end_check, ended = svc._end_check, list[str]()
+
+    def take_the_place_for_bob(worker: str) -> None:
+        end_check(worker)
+        ended.append(worker)
+        with svc._calls_lock:
+            if len(ended) == 1:  # Alice's check has failed. A leftover call fills the service.
+                svc._calls.add("leftover")
+            else:  # It returns after Bob was refused.
+                svc._calls.discard("leftover")
+
+    monkeypatch.setattr(svc, "_end_check", take_the_place_for_bob)
+    assert svc.recover() == 2
+    for _ in range(2):
+        drain_pool(svc)
+    assert len(ended) == 3 and state_of(svc, bob) == "verified"
+    assert [(r.submission_id, r.witness_attempts) for r in svc.store.queued()] == [
+        (alice["submission_id"], 2)
+    ]
+    svc.close()
 
 
 @pytest.mark.parametrize("reason", ["no_place", "busy"])
@@ -2646,6 +2779,7 @@ def test_close_starts_no_checks_behind_a_stuck_call(
             submit_background(svc, ruler_patch(RULER_55 + " " * i + "\n"), f"user{i}")
         assert entered.wait(30)
         svc.close()
+        assert not svc._place_free()  # Places are left, but recover() must not try again.
         assert len(witness.threads) == 1
         assert len(svc.store.queued()) == 2
         witness.let_return(0)  # Nor does a call that returns after close().
