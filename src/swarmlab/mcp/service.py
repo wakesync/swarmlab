@@ -131,6 +131,11 @@ class BountyService:
         # peer/reclaim advances the row.
         self._sync_failed: dict[str, int] = {}
         self._closed = False
+        # A thread cannot be killed, so a Witness call that ignores its deadline keeps its
+        # place until it returns. Both sets hold worker IDs. Nothing blocks under this lock.
+        self._checking: set[str] = set()
+        self._calls: set[str] = set()
+        self._calls_lock = threading.Lock()
         self._schedule_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self._limits.workers)
 
@@ -138,6 +143,20 @@ class BountyService:
         with self._schedule_lock:
             self._closed = True
         self._pool.shutdown(wait=True)
+
+    def _take_place(self, worker: str) -> bool:
+        with self._calls_lock:
+            if len(self._checking | self._calls) >= self._limits.max_witness_checks:
+                return False
+            # close() waits for the pool. Do not start checks that will probably hang too.
+            if self._closed and self._calls - self._checking:
+                return False
+            self._checking.add(worker)
+            return True
+
+    def _end_check(self, worker: str) -> None:
+        with self._calls_lock:
+            self._checking.discard(worker)
 
     @property
     def public_key_hex(self) -> str:
@@ -426,7 +445,14 @@ class BountyService:
 
     def _status(self, submission: Submission) -> dict[str, object]:
         receipt = submission.receipt
-        return {
+        with self._calls_lock:
+            full = len(self._checking | self._calls) >= self._limits.max_witness_checks
+        waiting: dict[str, object] = {}
+        if full and submission.state == "queued":
+            waiting["waiting_reason"] = (
+                "all Witness places are taken; checking starts after a call returns"
+            )
+        return waiting | {
             "submission_id": submission.submission_id,
             "status": submission.state,
             "receipt": None if receipt is None else receipt.model_dump(mode="json"),
@@ -500,6 +526,10 @@ class BountyService:
         try:
             while True:
                 with self._workers_lock:
+                    # Stay queued instead of failing: the submission is not at fault. Do not
+                    # wait here: a stuck call may never return.
+                    if not self._take_place(worker):
+                        return self._reload(submission), True
                     self._active_workers.add(worker)
                     outcome = self.store.claim_submission(
                         submission, worker, self._clock(), ttl, max_running=self._limits.workers
@@ -507,6 +537,7 @@ class BountyService:
                     if outcome == "started":
                         break
                     self._active_workers.discard(worker)
+                    self._end_check(worker)
                     if outcome == "not_queued":
                         return self._reload(submission), False
                     if not self._active_workers:
@@ -516,6 +547,7 @@ class BountyService:
                 self._sync_failed.pop(submission.submission_id, None)
             return self._run_registered(submission, spec, worker, ttl), False
         finally:
+            self._end_check(worker)
             with self._workers_lock:
                 self._active_workers.discard(worker)
                 remaining = self._in_flight_submissions.get(submission.submission_id, 1) - 1
@@ -578,7 +610,7 @@ class BountyService:
         thread = threading.Thread(target=beat, daemon=True)
         thread.start()
         try:
-            outcome = self._verify(submission, spec, deadline, fenced)
+            outcome = self._verify(submission, spec, worker, deadline, fenced)
         finally:
             stop.set()
             thread.join()
@@ -588,20 +620,25 @@ class BountyService:
         return outcome
 
     def _settle(self) -> None:
-        for sub, raw in self.store.pending():
-            bounty = self._bounties.get(sub.bounty_id)
-            if bounty is None:
-                continue
-            witnessed = VerificationReceipt.model_validate_json(raw)
-            if bounty.executes_code and not witnessed.security_acceptance:
-                self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
-            else:
-                self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
+        position = 0
+        # Always move on, so rows that stay pending cannot hide the ones behind them.
+        while batch := self.store.pending(position):
+            position = batch[-1][0]
+            for _, sub, raw in batch:
+                bounty = self._bounties.get(sub.bounty_id)
+                if bounty is None:
+                    continue
+                witnessed = VerificationReceipt.model_validate_json(raw)
+                if bounty.executes_code and not witnessed.security_acceptance:
+                    self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
+                else:
+                    self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
 
     def _verify(
         self,
         submission: Submission,
         bounty: BountySpec,
+        worker: str,
         deadline: float,
         fenced: threading.Event,
     ) -> Submission:
@@ -624,9 +661,15 @@ class BountyService:
                 except Exception as exc:
                     target.set_exception(exc)
                 finally:
+                    # Before the event: the next replicate uses the same worker ID.
+                    with self._calls_lock:
+                        self._calls.discard(worker)
                     finished.set()
 
-            threading.Thread(target=invoke, daemon=True).start()
+            # The call cannot end before it is counted, and a failed start is not counted.
+            with self._calls_lock:
+                threading.Thread(target=invoke, daemon=True).start()
+                self._calls.add(worker)
             while not done.is_set():
                 if fenced.is_set():
                     return self._reload(submission)

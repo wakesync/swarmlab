@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import math
@@ -14,6 +15,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1726,6 +1728,7 @@ def test_r2_p2_2_claim_submission_exception_cleans_active_workers(
         with BountyService._workers_lock:
             assert BountyService._active_workers == set()
             assert BountyService._in_flight_submissions == {}
+        assert svc._checking == set()
     finally:
         svc.close()
 
@@ -2272,3 +2275,303 @@ def test_r4_p2_concurrent_dispatch_preserves_sync_failed_without_auto_retry(
     assert row2 is not None and row2.state == "queued" and row2.witness_attempts == 2
     with svc2._schedule_lock:
         assert svc2._sync_failed == {sid2: 2}
+
+
+# --- P2-TIGER-05: bounds on hanging Witness calls and on pending submissions ----
+
+
+class HangingWitness:
+    """Calls hang until released, one event for each. Entering one passes the deadline."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        self.hang = True
+        self.threads: list[threading.Thread] = []
+        self.release: list[threading.Event] = []
+        self.fail = False
+        fake = SimpleNamespace(monotonic=lambda: self.now, sleep=time.sleep, time=time.time)
+        monkeypatch.setattr("swarmlab.mcp.service.time", fake)
+
+    def __call__(self, problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        self.threads.append(threading.current_thread())
+        if self.hang:
+            event = threading.Event()
+            self.release.append(event)
+            self.pass_deadline()
+            assert event.wait(30)
+            if self.fail:
+                raise RuntimeError("late failure")
+        return sample_witness()(problem, attempt)
+
+    def pass_deadline(self) -> None:
+        self.now += 2 * GOLOMB.verification_seconds
+
+    def let_return(self, index: int) -> None:
+        self.release[index].set()
+        self.threads[index].join(30)
+        assert not self.threads[index].is_alive()
+
+    def close(self) -> None:
+        for event in self.release:
+            event.set()
+
+
+def receipt_of(service: BountyService, result: Json) -> Json:
+    query = GetReceiptArgs(submission_id=str(result["submission_id"]))
+    return obj(service.get_receipt(query)["receipt"])
+
+
+def test_witness_places_are_bounded_and_come_back(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    witness = HangingWitness(monkeypatch)
+    svc = make_service(tmp_path, clock, witness, Limits(workers=1, max_witness_checks=2))
+    try:
+        idle = claim(svc, "idle")
+        stuck = [submit(svc, ruler_patch(RULER_55), who) for who in ("alice", "bob")]
+        for result in stuck:  # The second one is at the limit and still runs.
+            assert obj(result["receipt"])["failure_reason"] == "Witness deadline exceeded"
+
+        # One above the limit: it stays queued and no thread is started.
+        carol = submit(svc, ruler_patch(RULER_70), "carol")
+        assert carol["status"] == "queued" and "places are taken" in str(carol["waiting_reason"])
+        assert len(witness.threads) == 2
+        row = svc.store.queued()[0]
+        assert row.witness_attempts == 0 and svc.store.running_count() == 0
+
+        # Other requests and lease expiry go on.
+        clock.now += Limits().lease_seconds
+        assert len(list_bounties(svc)) == len(SAMPLE_BOUNTIES)
+        refused("lease_expired", lambda: commit(svc, idle, ruler_patch(RULER_70), "idle"))
+        assert svc.recover() == 1 and len(witness.threads) == 2
+
+        # A returned call gives its place back, also after an error, and publishes nothing.
+        witness.hang = False
+        witness.fail = True
+        witness.let_return(0)
+        assert svc.recover() == 1
+        assert receipt_of(svc, carol)["candidate_metric"] == 70
+        witness.fail = False
+        witness.let_return(1)
+        assert [receipt_of(svc, r) for r in stuck] == [obj(r["receipt"]) for r in stuck]
+        assert svc.store.current_best()[GOLOMB.bounty_id] == 70
+        assert svc._checking == svc._calls == set()
+        assert "waiting_reason" not in submit(svc, ruler_patch(RULER_55), "dave")
+    finally:
+        witness.close()
+        svc.close()
+
+
+def test_next_request_starts_checks_after_a_place_is_free(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    witness = HangingWitness(monkeypatch)
+    svc = make_service(tmp_path, clock, witness, Limits(workers=1, max_witness_checks=1))
+    try:
+        submit(svc, ruler_patch(RULER_55))
+        bob = submit(svc, ruler_patch(RULER_70), "bob")
+        assert bob["status"] == "queued" and len(witness.threads) == 1
+        witness.hang = False
+        witness.let_return(0)
+        list_bounties(svc)
+    finally:
+        witness.close()
+        svc.close()
+    assert receipt_of(svc, bob)["candidate_metric"] == 70
+
+
+def test_timed_replicates_share_one_place(tmp_path: Path) -> None:
+    spec = GOLOMB.model_copy(update={"timed": True})
+    limits = Limits(workers=1, max_witness_checks=1)
+    svc = BountyService(tmp_path, [spec], sample_witness(), principal=None, limits=limits)
+    for who in ("alice", "bob"):
+        assert submit(svc, ruler_patch(RULER_55), who)["status"] in ("verified", "rejected")
+    assert not svc.store.queued()
+    svc.close()
+
+
+def test_close_starts_no_checks_behind_a_stuck_call(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    witness = HangingWitness(monkeypatch)
+    entered = threading.Event()
+    pass_deadline = witness.pass_deadline
+
+    def first_waits() -> None:
+        if entered.is_set():
+            pass_deadline()
+        entered.set()
+
+    monkeypatch.setattr(witness, "pass_deadline", first_waits)
+    svc = make_service(tmp_path, clock, witness, Limits(workers=1, max_witness_checks=4))
+    shutdown = svc._pool.shutdown
+
+    def deadline_then_shutdown(wait: bool) -> None:
+        pass_deadline()  # close() has started, and the first call still hangs.
+        shutdown(wait=wait)
+
+    monkeypatch.setattr(svc._pool, "shutdown", deadline_then_shutdown)
+    try:
+        for i in range(3):
+            who, patch = f"user{i}", ruler_patch(RULER_55 + " " * i + "\n")
+            lease = claim(svc, who)
+            commit(svc, lease, patch, who)
+            args = SubmitPatchArgs(
+                lease_id=lease, contributor_id=who, patch_diff=patch, nonce=NONCE
+            )
+            svc.submit_patch(args, background=True)
+        assert entered.wait(30)
+        svc.close()
+        assert len(witness.threads) == 1
+        assert len(svc.store.queued()) == 2
+    finally:
+        witness.close()
+    restarted = make_service(tmp_path, clock)
+    assert restarted.recover() == 2 and not restarted.store.queued()
+    restarted.close()
+
+
+def test_waiting_for_a_worker_holds_no_witness_place(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        entered.set()
+        assert release.wait(30)
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path, clock, slow, Limits(workers=1, max_witness_checks=2))
+    claim_submission = svc.store.claim_submission
+    busy = 0
+
+    def count_busy(
+        sub: Submission, worker: str, now: float, ttl: int, *, max_running: int | None = None
+    ) -> ClaimResult:
+        nonlocal busy
+        outcome = claim_submission(sub, worker, now, ttl, max_running=max_running)
+        busy += outcome == "busy"
+        if busy == 3:
+            release.set()
+        return outcome
+
+    monkeypatch.setattr(svc.store, "claim_submission", count_busy)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(submit, svc, ruler_patch(RULER_55), "alice")
+            assert entered.wait(30)
+            second = pool.submit(submit, svc, ruler_patch(RULER_70), "bob")
+            try:
+                assert second.result(30)["status"] == "verified"
+            finally:
+                release.set()
+            assert first.result(30)["status"] == "verified"
+    finally:
+        svc.close()
+
+
+def test_witness_places_must_cover_the_workers() -> None:
+    assert Limits(workers=4, max_witness_checks=4).max_witness_checks == 4
+    with pytest.raises(ValueError, match="max_witness_checks must be >= workers"):
+        Limits(workers=5, max_witness_checks=4)
+
+
+def test_pending_submissions_are_bounded_per_bounty(tmp_path: Path, clock: Clock) -> None:
+    calls: list[str] = []
+
+    def counted(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        calls.append(attempt.contributor_id)
+        return sample_witness()(problem, attempt)
+
+    svc = make_service(tmp_path, clock, counted, Limits(max_waiting_per_bounty=2))
+    path = SIDON.problem.allowed_paths[0]
+    sidon = make_diff(path, SIDON.base_files[path], "1 2 7 11 24 27 35 42 54 56\n")
+    commit(svc, claim(svc, "erin", SIDON), sidon, "erin")
+    first, patch = claim(svc), ruler_patch(RULER_70)
+    commit(svc, first, patch)
+    waiting = [
+        submit(svc, ruler_patch(RULER_55 + " " * i + "\n"), who)
+        for i, who in enumerate(("bob", "carol"))
+    ]
+    assert [r["status"] for r in waiting] == ["pending", "pending"]
+
+    # One above the limit: refused before the Witness runs, and nothing is used up.
+    late_patch = ruler_patch(RULER_55 + "\n\n")
+    late = claim(svc, "dave")
+    commit(svc, late, late_patch, "dave")
+    for _ in range(2):
+        refused("pending_full", lambda: reveal(svc, late, late_patch, "dave"))
+    assert calls == ["bob", "carol"]
+    # Another bounty has its own limit.
+    assert submit(svc, sidon, "frank", SIDON)["status"] == "pending"
+
+    # The others wait for the earliest commitment, so the limit must not refuse it.
+    assert obj(reveal(svc, first, patch)["receipt"])["baseline_metric"] == 80
+    assert [receipt_of(svc, r)["baseline_metric"] for r in waiting] == [70, 55]
+    assert reveal(svc, late, late_patch, "dave")["status"] == "verified"
+    svc.close()
+
+
+def test_queued_and_running_submissions_count_as_waiting(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, offline, Limits(max_waiting_per_bounty=2))
+    commit(svc, claim(svc), ruler_patch(RULER_70))
+    for who in ("bob", "carol"):
+        assert submit(svc, ruler_patch(RULER_55), who)["status"] == "queued"
+    assert svc.store.start(svc.store.queued()[0], "remote", clock(), 1800)
+    refused("pending_full", lambda: submit(svc, ruler_patch(RULER_55), "dave"))
+    svc.close()
+
+
+def test_old_database_above_the_pending_limit_drains_in_batches(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = 16
+    old = make_service(tmp_path, clock)
+    monkeypatch.setattr(old, "_settle", lambda: None)  # Nothing can settle yet. Saves seconds.
+    path = SIDON.problem.allowed_paths[0]
+    sidon = [
+        make_diff(path, SIDON.base_files[path], "1 2 7 11 24 27 35 42 54 56" + " " * i + "\n")
+        for i in range(batch + 1)
+    ]
+    commit(old, claim(old, "erin", SIDON), sidon[0], "erin")
+    commit(old, claim(old), ruler_patch(RULER_70))
+    # More than one batch of a bounty that the next server does not know, in front.
+    retired = [submit(old, p, f"sidon{i}", SIDON) for i, p in enumerate(sidon)]
+    offered = [
+        submit(old, ruler_patch(RULER_55 + " " * i + "\n"), f"golomb{i}") for i in range(batch + 1)
+    ]
+    assert {r["status"] for r in retired + offered} == {"pending"}
+    old.close()
+
+    svc = BountyService(
+        tmp_path / "state",
+        [GOLOMB],
+        sample_witness(),
+        principal=None,
+        limits=Limits(max_waiting_per_bounty=2),
+        clock=clock,
+    )
+    sizes: list[int] = []
+    pending = svc.store.pending
+
+    def sized(*after: int) -> list[tuple[int, Submission, str]]:
+        rows = pending(*after)
+        sizes.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(svc.store, "pending", sized)
+    clock.now += 61  # Both unrevealed commitments expire.
+    svc.expire()
+    assert max(sizes) == batch
+    with contextlib.closing(sqlite3.connect(svc.store.path)) as conn:
+        order = conn.execute("SELECT submission_id FROM receipts ORDER BY rowid").fetchall()
+    assert [row[0] for row in order] == [r["submission_id"] for r in offered]
+    assert all(receipt_of(svc, r)["verdict"] == "pass" for r in offered)
+    left = [svc.store.find(submission_id=str(r["submission_id"])) for r in retired]
+    assert {row.state for row in left if row is not None} == {"pending"}
+    assert submit(svc, ruler_patch(RULER_70), "new")["status"] == "verified"
+    svc.close()
+    # The retired rows are kept and finish once their bounty is offered again.
+    again = make_service(tmp_path, clock)
+    assert all(receipt_of(again, r)["verdict"] == "pass" for r in retired)
+    again.close()

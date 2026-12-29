@@ -30,6 +30,9 @@ from swarmlab.mcp.receipts import McpReceipt, load_receipt
 ClaimResult = Literal["started", "busy", "not_queued"]
 
 SCHEMA_VERSION = 2
+# Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, so a batch
+# stays near 24 MiB.
+PENDING_BATCH = 16
 _HOUR = 3600.0
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -63,7 +66,8 @@ _WRITE_ACTIONS = frozenset(
 _SUBMISSION_SQL = (
     "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
     " l.pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
-    " l.bounty_id, l.contributor_id, l.state, c.commit_hash, r.receipt_json"
+    " l.bounty_id, l.contributor_id, l.state, c.commit_hash, c.rowid AS position,"
+    " r.receipt_json"
     " FROM submissions s JOIN leases l USING (lease_id)"
     " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id) WHERE "
 )
@@ -346,11 +350,39 @@ class McpStore:
             ).fetchone()
             if int(queued[0]) > limits.max_queued:
                 raise McpError("queue_full", "the Witness queue is full; send this call again")
+            # Any accepted submission can end up in 'pending', so count it from here on.
+            waiting = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE bounty_id = ?"
+                " AND state IN ('queued','running','pending')",
+                (submission.bounty_id,),
+            ).fetchone()
+            if int(waiting[0]) > limits.max_waiting_per_bounty and self._has_earlier(
+                conn, submission
+            ):
+                raise McpError(
+                    "pending_full",
+                    "too many submissions to this bounty wait for a receipt; send this call again",
+                )
             conn.execute(
                 "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
                 (attempt_json, submission.submission_id),
             )
             return True
+
+    @staticmethod
+    def _has_earlier(conn: sqlite3.Connection, submission: Submission) -> bool:
+        """Whether an earlier commitment to the same bounty is still open.
+
+        Without one, a submission never becomes 'pending', and the others may be waiting
+        for it. Refusing it would hold them up until its lease expires.
+        """
+        row = conn.execute(
+            "SELECT 1 FROM commitments c JOIN leases l USING (lease_id) WHERE l.bounty_id = ?"
+            " AND c.rowid < (SELECT rowid FROM commitments WHERE lease_id = ?)"
+            " AND l.state IN ('committed','revealed','queued','running','pending') LIMIT 1",
+            (submission.bounty_id, submission.lease_id),
+        ).fetchone()
+        return row is not None
 
     def claim_submission(
         self,
@@ -540,10 +572,17 @@ class McpStore:
                 (sub.lease_id, sub.worker_id),
             )
 
-    def pending(self) -> list[tuple[Submission, str]]:
+    def pending(self, after: int = 0) -> list[tuple[int, Submission, str]]:
+        """The next batch in commit order. ``after`` is the last position already seen."""
         with self._tx() as conn:
-            rows = conn.execute(_SUBMISSION_SQL + "l.state='pending' ORDER BY c.rowid").fetchall()
-            return [(_submission(r), str(r["pending_json"])) for r in rows]
+            # Choose the rows first, so that sorting does not read every waiting patch.
+            rows = conn.execute(
+                _SUBMISSION_SQL + "s.lease_id IN (SELECT c.lease_id FROM commitments c"
+                " JOIN leases l USING (lease_id) WHERE l.state='pending' AND c.rowid > ?"
+                " ORDER BY c.rowid LIMIT ?) ORDER BY c.rowid",
+                (after, PENDING_BATCH),
+            ).fetchall()
+            return [(int(r["position"]), _submission(r), str(r["pending_json"])) for r in rows]
 
     def note_witness_failure(self, sub: Submission) -> int:
         with self._tx() as conn:
