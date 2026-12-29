@@ -210,8 +210,13 @@ def campaign(
     counts["drops"] += 1
     check()
     assert len(decisions) == (0 if conflict else len(expected))
+    # A node takeover can advance the high-water mark even on a held conflict.
+    stale = ledger.call(http.NODE + "hw")["hw"] != ledger.out.anchor
     if not conflict:
+        assert stale
+    if stale:
         recover_anchor(set(expected.values()))
+        counts["conflict_stale_anchor" if conflict else "receipt_stale_anchor"] += 1
     actions = ["issuer", "node", "duplicate"] + ([] if conflict else ["partial"])
     rng.shuffle(actions)
     for action in actions:
@@ -280,7 +285,7 @@ def campaign(
 @pytest.mark.slow
 def test_dst_outbox_recovery_fuzz() -> None:
     counts: Counter[str] = Counter()
-    for seed in range(12):
+    for seed in (*range(12), 16):
         ledger = http.Integration()
         try:
             with ExitStack() as issuer, ExitStack() as node:
@@ -307,6 +312,8 @@ def test_dst_outbox_recovery_fuzz() -> None:
             "commit_duplicates",
             "settled_replays",
             "stale_anchor",
+            "conflict_stale_anchor",
+            "receipt_stale_anchor",
             "held",
             "settled",
         )
