@@ -6,16 +6,23 @@ import json
 import math
 import os
 import re
+import selectors
 import signal
+import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 PACK = Path(__file__).resolve().parents[3] / "problems" / "cpu-perf-regression-v1"
 Split = Literal["train", "held_out"]
+_MAX_FILE_BYTES = 1024 * 1024
+_MAX_SUBMISSION_BYTES = 1024 * 1024
+_MAX_REPORT_BYTES = 1024 * 1024
+_TASK_FILES = frozenset({".task", "test_public.py", "target.py"})
 
 
 @dataclass(frozen=True)
@@ -55,16 +62,67 @@ _FAILURES = (
 )
 
 
-def list_tasks(split: Split | None = "train") -> tuple[Task, ...]:
-    if split not in (None, "train", "held_out"):
-        raise ValueError("unknown split")
-    raw = (PACK / "manifest.json").read_bytes()
+def _read_regular(path: Path, limit: int = _MAX_FILE_BYTES) -> bytes:
+    """Read one regular file without following a final symlink, up to ``limit`` bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        if info.st_size > limit:
+            raise ValueError("oversize file")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversize file")
+    return data
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _reject_constant(_name: str) -> NoReturn:
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _strict_json(raw: str | bytes) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_pairs,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _manifest() -> dict[str, Any]:
+    raw = _read_regular(PACK / "manifest.json")
     if (
         hashlib.sha256(raw).hexdigest()
         != "7e3af31911c38a79cae6b54e86c877aea4156348dc8fd66c15833840a10abdce"
     ):
         raise ValueError("manifest drift")
-    manifest = json.loads(raw)
+    return _strict_json(raw)
+
+
+def list_tasks(split: Split | None = "train") -> tuple[Task, ...]:
+    if split not in (None, "train", "held_out"):
+        raise ValueError("unknown split")
+    manifest = _manifest()
     return tuple(Task(**row) for row in manifest["tasks"] if split is None or row["split"] == split)
 
 
@@ -73,13 +131,10 @@ def load_task(task_id: str) -> Task:
         if task.task_id == task_id:
             root = PACK / task_id
             for name, digest in task.sha256.items():
-                if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                if hashlib.sha256(_read_regular(root / name)).hexdigest() != digest:
                     raise ValueError("pack drift")
-            manifest = json.loads((PACK / "manifest.json").read_text())
-            if (
-                hashlib.sha256((PACK / "bench.py").read_bytes()).hexdigest()
-                != manifest["bench_sha256"]
-            ):
+            bench = _read_regular(PACK / "bench.py")
+            if hashlib.sha256(bench).hexdigest() != _manifest()["bench_sha256"]:
                 raise ValueError("bench drift")
             return task
     raise ValueError("unknown task")
@@ -89,10 +144,11 @@ def materialize_task(task_id: str, dest_dir: Path, *, allow_held_out: bool = Fal
     if load_task(task_id).never_train and allow_held_out is not True:
         raise ValueError("held out")
     dest_dir.mkdir(parents=True, exist_ok=True)
-    if any(dest_dir.iterdir()):
-        raise ValueError("expected empty destination")
+    with os.scandir(dest_dir) as entries:
+        if next(entries, None) is not None:
+            raise ValueError("expected empty destination")
     for name in ("target.py", "test_public.py"):
-        (dest_dir / name).write_bytes((PACK / task_id / name).read_bytes())
+        (dest_dir / name).write_bytes(_read_regular(PACK / task_id / name))
     (dest_dir / ".task").write_text(task_id)
     return dest_dir
 
@@ -143,34 +199,89 @@ def _source(text: str, base: str) -> str:
     return "".join(out + old[pos:])
 
 
+class _OutputLimit(subprocess.SubprocessError):
+    """The child wrote more than its output cap."""
+
+
+def _run_bounded(
+    command: list[str],
+    data: bytes,
+    timeout_s: float,
+    limit: int,
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    """Run a child in its own process group and return at most ``limit`` bytes of stdout.
+
+    The group is killed before its leader is reaped, so no process outlives the call and
+    the group id cannot have been reused.
+    """
+    deadline = time.monotonic() + timeout_s
+    out = bytearray()
+    pending = memoryview(data)
+    with (
+        subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        ) as proc,
+        selectors.DefaultSelector() as selector,
+    ):
+        try:
+            assert proc.stdin and proc.stdout
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout_s)
+                for key, _ in selector.select(remaining):
+                    if key.fileobj is proc.stdin:
+                        try:
+                            pending = pending[os.write(key.fd, pending[:65536]) :]
+                        except BrokenPipeError:
+                            pending = pending[:0]
+                        if not pending:
+                            selector.unregister(proc.stdin)
+                            proc.stdin.close()
+                        continue
+                    chunk = os.read(key.fd, min(65536, limit + 1 - len(out)))
+                    if not chunk:
+                        selector.unregister(proc.stdout)
+                    out += chunk
+                    if len(out) > limit:
+                        raise _OutputLimit("child output exceeds its limit")
+            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout_s)
+                time.sleep(0.001)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, command)
+    return bytes(out)
+
+
 def _run_worker(command: list[str], source: str, timeout_s: float) -> str:
     """Run the worker in its own process group and leave no process behind.
 
     A hanging submission would otherwise outlive the timeout, keep its CPU busy and
     slow down every later measurement on it, the baseline check included.
     """
-    with subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        start_new_session=True,
-    ) as proc:
-        try:
-            stdout, _ = proc.communicate(source, timeout=timeout_s)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-    if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, command)
-    return stdout
+    return _run_bounded(command, source.encode(), timeout_s, _MAX_REPORT_BYTES).decode()
 
 
 def _bench(root: Path, source: str, reps: int) -> Result:
     """Run the pinned worker once and check its whole report. Raises on a bad report."""
     command = [sys.executable, "-IBS", str(PACK / "bench.py"), str(root), str(reps)]
-    raw = json.loads(_run_worker(command, source, 30))
+    raw = _strict_json(_run_worker(command, source, 30))
     if not isinstance(raw, dict) or raw.keys() != Result.__dataclass_fields__.keys() - {
         "infra_error"
     }:
@@ -212,6 +323,17 @@ def _bench(root: Path, source: str, reps: int) -> Result:
     return Result(**data)
 
 
+def _has_only_task_files(task_dir: Path) -> bool:
+    """Stop at the first unexpected entry, so a flooded directory costs nothing."""
+    seen: set[str] = set()
+    with os.scandir(task_dir) as entries:
+        for entry in entries:
+            if entry.name not in _TASK_FILES or not entry.is_file(follow_symlinks=False):
+                return False
+            seen.add(entry.name)
+    return len(seen) == len(_TASK_FILES)
+
+
 def verify_candidate(
     task_dir: Path,
     candidate_code_or_patch: str,
@@ -224,19 +346,25 @@ def verify_candidate(
     try:
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
             raise _Rejected("empty submission")
+        # Every character is at least one byte, so this bounds the encoding as well.
+        if len(candidate_code_or_patch) > _MAX_SUBMISSION_BYTES:
+            raise _Rejected("oversize submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
-        if {p.name for p in task_dir.iterdir()} != {".task", "test_public.py", "target.py"} or any(
-            p.is_symlink() or not p.is_file() for p in task_dir.iterdir()
-        ):
+        if not _has_only_task_files(task_dir):
             raise _Rejected("unexpected files")
-        task = load_task((task_dir / ".task").read_text())
+        task = load_task(_read_regular(task_dir / ".task").decode())
         if expected_task_id is not None and expected_task_id != task.task_id:
             raise _Rejected("assignment mismatch")
         root = PACK / task.task_id
-        if (task_dir / "test_public.py").read_bytes() != (root / "test_public.py").read_bytes():
+        public = _read_regular(root / "test_public.py")
+        try:
+            drift = _read_regular(task_dir / "test_public.py", len(public)) != public
+        except ValueError:
+            drift = True
+        if drift:
             raise _Rejected("public drift")
-        base = (root / "target.py").read_text()
+        base = _read_regular(root / "target.py").decode()
         try:
             source = _source(candidate_code_or_patch, base)
             source.encode()

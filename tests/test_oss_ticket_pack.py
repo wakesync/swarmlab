@@ -331,7 +331,7 @@ def test_verifier_outage_is_not_a_wrong_answer(monkeypatch: pytest.MonkeyPatch):
         raise OSError("no processes left")
 
     with monkeypatch.context() as patched:
-        patched.setattr(pack.subprocess, "run", no_spawn)
+        patched.setattr(pack.subprocess, "Popen", no_spawn)
         for result in (
             pack.verify_visible_cases("query", base),
             pack.verify_ticket_patch("query", good),

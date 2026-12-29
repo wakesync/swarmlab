@@ -8,26 +8,25 @@ from collections import defaultdict
 from decimal import Decimal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import Field, field_validator
 
+from .eval_client import StrictRecord as _Score
 from .eval_suite import CohortEvalResult, EvalTaskOutcome, PairedABEvalResult
 
-
-class _Score(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
+_MAX_URL_CHARS = 2048
 
 
 class EvalMetrics(_Score):
-    task_count: int
-    pass_rate: float
-    refusal_rate: float
-    error_rate: float
-    anti_vacuity_fail_rate: float
-    p50_latency_ms: float | None
-    p95_latency_ms: float | None
-    total_prompt_tokens: int
-    total_completion_tokens: int
-    total_cost_usd: Decimal | None
+    task_count: int = Field(ge=1)
+    pass_rate: float = Field(ge=0, le=1)
+    refusal_rate: float = Field(ge=0, le=1)
+    error_rate: float = Field(ge=0, le=1)
+    anti_vacuity_fail_rate: float = Field(ge=0, le=1)
+    p50_latency_ms: float | None = Field(ge=0)
+    p95_latency_ms: float | None = Field(ge=0)
+    total_prompt_tokens: int = Field(ge=0)
+    total_completion_tokens: int = Field(ge=0)
+    total_cost_usd: Decimal | None = Field(ge=0)
 
 
 class CategoryMetrics(EvalMetrics):
@@ -40,18 +39,20 @@ class CohortScorecard(EvalMetrics):
 
 
 class PairedMetrics(_Score):
-    pass_rate_delta: float
-    refusal_rate_delta: float
-    both_passed: int
-    primary_only_passed: int
-    baseline_only_passed: int
-    neither_passed: int
-    mcnemar_p_value: float
+    pass_rate_delta: float = Field(ge=-1, le=1)
+    refusal_rate_delta: float = Field(ge=-1, le=1)
+    both_passed: int = Field(ge=0)
+    primary_only_passed: int = Field(ge=0)
+    baseline_only_passed: int = Field(ge=0)
+    neither_passed: int = Field(ge=0)
+    mcnemar_p_value: float = Field(ge=0, le=1)
 
 
 def _https_url(value: str | None) -> str | None:
     if value is None:
         return None
+    if len(value) > _MAX_URL_CHARS:
+        raise ValueError("oversize replay URL")
     url = urlsplit(value)
     if (
         not value.startswith("https://")
@@ -125,6 +126,8 @@ def _mcnemar(primary_only: int, baseline_only: int) -> float:
 def build_eval_scorecard(
     run: PairedABEvalResult, *, replay_url: str | None = None
 ) -> EvalScorecard:
+    # model_copy skips validation, so never score a record that was not checked again.
+    run = PairedABEvalResult.model_validate(run.model_dump(warnings=False))
     primary = _cohort(run.primary)
     baseline = _cohort(run.baseline) if run.baseline else None
     paired = None

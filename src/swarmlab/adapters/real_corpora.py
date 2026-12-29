@@ -19,23 +19,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import stat
-import subprocess
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, cast
 
 from swarmlab.contracts import MetricDirection, ProblemSpec, VerifierSpec
+from swarmlab.sandbox._oracle import execute
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
     check_workspace_anti_vacuity,
     strip_dafny_comments,
 )
+
+from .eval_client import strict_json_loads
 
 __all__ = [
     "DAFNYBENCH_FROZEN_PATHS",
@@ -58,6 +62,8 @@ DAFNYBENCH_FROZEN_PATHS: tuple[str, ...] = ("verifier/**",)
 DAFNYBENCH_REPO_URL = "https://github.com/sun-wendy/DafnyBench"
 _MAX_DATASET_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_BYTES = 1024 * 1024
+_MAX_GIT_OUTPUT_BYTES = 1024 * 1024
+_GIT_TIMEOUT_S = 60
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -90,26 +96,33 @@ def _check_rel_pattern(pattern: str, what: str) -> str:
 
 
 def _git(repo: Path, *args: str) -> str:
-    env = {
-        "PATH": os.defpath,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+    # execute() starts with a clean environment and kills the whole process tree.
+    command = (
+        "env",
+        "GIT_CONFIG_NOSYSTEM=1",
+        f"GIT_CONFIG_GLOBAL={os.devnull}",
+        "GIT_TERMINAL_PROMPT=0",
+        "git",
+        "-C",
+        str(repo.absolute()),
+        *args,
+    )
     try:
-        result = subprocess.run(
-            ("git", "-C", str(repo), *args),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-            env=env,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        result = execute(command, b"", _GIT_TIMEOUT_S, _MAX_GIT_OUTPUT_BYTES)
+    except (OSError, RuntimeError, ValueError) as exc:
         raise RealCorpusError(f"git {args[0]} failed: {type(exc).__name__}") from None
-    if result.returncode != 0:
-        raise RealCorpusError(f"git {args[0]} failed: {result.stderr.strip()[:200]}")
-    return result.stdout.strip()
+    if result.failure or result.returncode != 0:
+        detail = result.failure or result.stderr.decode("utf-8", errors="replace").strip()[:200]
+        raise RealCorpusError(f"git {args[0]} failed: {detail}")
+    try:
+        return result.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise RealCorpusError(f"git {args[0]} returned invalid UTF-8") from None
+
+
+def _check_positive_int(value: object, what: str) -> None:
+    if type(value) is not int or value < 1:
+        raise RealCorpusError(f"{what} must be an integer >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +159,11 @@ def load_git_repo_task(
     print one JSON object containing ``metric_key``; with ``"exit_code"`` exit
     0 means metric ``1.0``.
     """
+    _check_positive_int(timeout_seconds, "timeout_seconds")
+    if baseline_metric is not None and (
+        isinstance(baseline_metric, bool) or not math.isfinite(baseline_metric)
+    ):
+        raise RealCorpusError("baseline_metric must be a finite number")
     repo_text = str(repo).strip()
     if not repo_text:
         raise RealCorpusError("repo must be non-empty")
@@ -268,8 +286,13 @@ def _make_entry(
     verifier_command: tuple[str, ...] | None,
     timeout_seconds: int,
 ) -> DafnyBenchEntry:
-    if len(hints_removed.encode("utf-8")) > _MAX_SOURCE_BYTES:
-        raise RealCorpusError(f"task {raw_id!r} source exceeds {_MAX_SOURCE_BYTES} bytes")
+    for source in (hints_removed, ground_truth or ""):
+        try:
+            size = len(source.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise RealCorpusError(f"task {raw_id!r} source is not valid Unicode") from None
+        if size > _MAX_SOURCE_BYTES:
+            raise RealCorpusError(f"task {raw_id!r} source exceeds {_MAX_SOURCE_BYTES} bytes")
     base = PurePosixPath(file_name).name
     stem = base[:-4] if base.lower().endswith(".dfy") else base
     stem = re.sub(r"_no_hints$", "", stem)
@@ -368,17 +391,25 @@ def _read_regular_at(dir_fd: int, name: str, limit: int) -> bytes:
 
 
 def _read_text_at(dir_fd: int, name: str, limit: int = _MAX_SOURCE_BYTES) -> str:
-    return _read_regular_at(dir_fd, name, limit).decode("utf-8", errors="replace")
+    try:
+        return _read_regular_at(dir_fd, name, limit).decode("utf-8")
+    except UnicodeDecodeError:
+        raise RealCorpusError(f"dataset file {name!r} is not valid UTF-8") from None
 
 
 def _list_dfy(dir_fd: int) -> list[str]:
     names: list[str] = []
+    unsafe = 0
     with os.scandir(dir_fd) as entries:
-        for entry in entries:
-            if len(names) >= _MAX_DIRECTORY_FILES:
+        for count, entry in enumerate(entries, 1):
+            if count > _MAX_DIRECTORY_FILES:
                 raise RealCorpusError("dataset directory has too many files")
-            if entry.name.lower().endswith(".dfy") and _DFY_NAME_RE.fullmatch(entry.name):
+            if _DFY_NAME_RE.fullmatch(entry.name):
                 names.append(entry.name)
+            elif entry.name.lower().endswith(".dfy"):
+                unsafe += 1
+    if unsafe:
+        warnings.warn(f"Skipped {unsafe} Dafny file(s) with unsupported names", stacklevel=2)
     return sorted(names)
 
 
@@ -412,18 +443,24 @@ def _try_subdir(parent_fd: int, *parts: str) -> int | None:
             os.close(extra)
 
 
-def _iter_json_rows(path: Path) -> Iterator[dict[str, object]]:
+def _iter_json_rows(path: Path) -> Generator[dict[str, object]]:
     """Stream JSON array or JSONL rows with byte, line, row and nesting bounds."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise RealCorpusError(f"dataset file is not a readable regular file: {path.name}") from exc
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
+    try:
+        # fdopen() on a directory raises without closing the descriptor.
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RealCorpusError(f"dataset path is not a regular file: {path.name}")
         if st.st_size > _MAX_DATASET_BYTES:
             raise RealCorpusError(f"dataset file exceeds {_MAX_DATASET_BYTES} bytes: {path.name}")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         head = handle.read(_READ_CHUNK)
         if head.lstrip().startswith(b"["):
             yield from _iter_json_array(handle, head, path.name)
@@ -431,19 +468,22 @@ def _iter_json_rows(path: Path) -> Iterator[dict[str, object]]:
         yield from _iter_jsonl(handle, head, path.name)
 
 
+def _json_reason(exc: ValueError) -> str:
+    # Decoder errors carry dataset text; the strict loader's own messages do not.
+    return str(exc) if type(exc) is ValueError else type(exc).__name__
+
+
 def _decode_row(raw: bytes, where: str) -> dict[str, object]:
     try:
-        obj: object = json.loads(raw.decode("utf-8"))
-    except RecursionError:
-        raise RealCorpusError(f"{where}: JSON nesting too deep") from None
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RealCorpusError(f"invalid JSON at {where}: {type(exc).__name__}") from None
+        obj = strict_json_loads(raw, max_bytes=_MAX_JSONL_LINE_BYTES)
+    except ValueError as exc:
+        raise RealCorpusError(f"invalid JSON at {where}: {_json_reason(exc)}") from None
     if not isinstance(obj, dict):
         raise RealCorpusError(f"{where} is not an object")
     return cast(dict[str, object], obj)
 
 
-def _iter_json_array(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str, object]]:
+def _iter_json_array(handle: IO[bytes], head: bytes, name: str) -> Generator[dict[str, object]]:
     data = bytearray(head)
     while True:
         chunk = handle.read(_READ_CHUNK)
@@ -455,11 +495,9 @@ def _iter_json_array(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict
                 f"JSON array dataset exceeds {_MAX_JSON_ARRAY_BYTES} bytes; use JSONL: {name}"
             )
     try:
-        parsed: object = json.loads(bytes(data).decode("utf-8"))
-    except RecursionError:
-        raise RealCorpusError(f"{name}: JSON nesting too deep") from None
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RealCorpusError(f"invalid JSON in {name}: {type(exc).__name__}") from None
+        parsed = strict_json_loads(data, max_bytes=_MAX_JSON_ARRAY_BYTES)
+    except ValueError as exc:
+        raise RealCorpusError(f"invalid JSON in {name}: {_json_reason(exc)}") from None
     if not isinstance(parsed, list):
         raise RealCorpusError(f"expected a JSON array in {name}")
     rows = cast(list[object], parsed)
@@ -471,8 +509,9 @@ def _iter_json_array(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict
         yield cast(dict[str, object], row)
 
 
-def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str, object]]:
+def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Generator[dict[str, object]]:
     buffer = bytearray(head)
+    total = len(head)
     line_no = 0
     rows = 0
     eof = False
@@ -483,6 +522,10 @@ def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str,
                 raise RealCorpusError(f"{name} line {line_no + 1} exceeds the line size limit")
             chunk = handle.read(_READ_CHUNK)
             if chunk:
+                # The file can grow after fstat.
+                total += len(chunk)
+                if total > _MAX_DATASET_BYTES:
+                    raise RealCorpusError(f"{name} exceeds {_MAX_DATASET_BYTES} bytes")
                 buffer.extend(chunk)
             else:
                 eof = True
@@ -504,7 +547,7 @@ def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str,
             return
 
 
-def _iter_directory(root: Path) -> Iterator[tuple[str, str, str, str | None]]:
+def _iter_directory(root: Path) -> Generator[tuple[str, str, str, str | None]]:
     """Yield ``(raw_id, file_name, hints_removed, ground_truth)`` from a directory dataset.
 
     Every directory component and leaf file is opened with ``O_NOFOLLOW`` relative
@@ -517,12 +560,13 @@ def _iter_directory(root: Path) -> Iterator[tuple[str, str, str, str | None]]:
         hints_fd = _try_subdir(root_fd, "hints_removed")
         if hints_fd is None:
             hints_fd = _try_subdir(root_fd, "dataset", "hints_removed")
+        if hints_fd is not None:
+            fds.append(hints_fd)
         truth_fd = _try_subdir(root_fd, "ground_truth")
         if truth_fd is None:
             truth_fd = _try_subdir(root_fd, "dataset", "ground_truth")
-        for fd in (hints_fd, truth_fd):
-            if fd is not None:
-                fds.append(fd)
+        if truth_fd is not None:
+            fds.append(truth_fd)
         if hints_fd is None and truth_fd is None:
             for name in _list_dfy(root_fd):
                 yield name[:-4], name, _read_text_at(root_fd, name), None
@@ -573,8 +617,9 @@ def load_dafnybench_jsonl(
     line, row and byte bounds, and excessive nesting is an input error.
     """
     source = Path(path)
-    if limit is not None and limit < 1:
-        raise RealCorpusError("limit must be >= 1")
+    if limit is not None:
+        _check_positive_int(limit, "limit")
+    _check_positive_int(timeout_seconds, "timeout_seconds")
     skipped = 0
     entries: list[DafnyBenchEntry] = []
     seen: set[str] = set()
@@ -605,26 +650,27 @@ def load_dafnybench_jsonl(
     if source.is_symlink():
         raise RealCorpusError("DafnyBench path must not be a symlink")
     if source.is_dir():
-        for raw_id, file_name, hints, truth in _iter_directory(source):
-            if add(raw_id, file_name, hints, truth):
-                break
+        with closing(_iter_directory(source)) as files:
+            for raw_id, file_name, hints, truth in files:
+                if add(raw_id, file_name, hints, truth):
+                    break
     elif source.is_file():
-        for index, row in enumerate(_iter_json_rows(source)):
-            hints = _row_text(row, "hints_removed", "program", "input", "body")
-            truth = _row_text(row, "ground_truth", "solution", "output")
-            if hints is None:
-                # Falling back to ground truth would hand the agent a solved task.
-                reason = "only a ground truth" if truth is not None else "no Dafny program"
-                raise RealCorpusError(
-                    f"row {index} has {reason}; a hints_removed program is required"
-                )
-            program = hints
-            file_name = _row_text(row, "test_file", "file", "filename", "file_name")
-            raw_id = _row_text(row, "test_ID", "test_id", "id", "task_id") or str(index)
-            name = file_name or f"{raw_id}.dfy"
-            label = PurePosixPath(name).stem if file_name else raw_id
-            if add(f"{raw_id}-{label}" if file_name else raw_id, name, program, truth):
-                break
+        with closing(_iter_json_rows(source)) as rows:
+            for index, row in enumerate(rows):
+                hints = _row_text(row, "hints_removed", "program", "input", "body")
+                truth = _row_text(row, "ground_truth", "solution", "output")
+                if hints is None:
+                    # Falling back to ground truth would hand the agent a solved task.
+                    reason = "only a ground truth" if truth is not None else "no Dafny program"
+                    raise RealCorpusError(
+                        f"row {index} has {reason}; a hints_removed program is required"
+                    )
+                file_name = _row_text(row, "test_file", "file", "filename", "file_name")
+                raw_id = _row_text(row, "test_ID", "test_id", "id", "task_id") or str(index)
+                name = file_name or f"{raw_id}.dfy"
+                label = PurePosixPath(name).stem if file_name else raw_id
+                if add(f"{raw_id}-{label}" if file_name else raw_id, name, hints, truth):
+                    break
     else:
         raise RealCorpusError(f"DafnyBench path not found: {source.name}")
     if skipped:
@@ -678,8 +724,12 @@ def materialize_dafnybench_repo(entry: DafnyBenchEntry, dest_dir: Path) -> Dafny
     if dest_dir.is_symlink():
         raise RealCorpusError("destination must not be a symlink")
     repo = dest_dir.resolve()
-    if repo.exists() and (not repo.is_dir() or any(repo.iterdir())):
-        raise RealCorpusError("destination must be absent or an empty directory")
+    if repo.exists():
+        if not repo.is_dir():
+            raise RealCorpusError("destination must be absent or an empty directory")
+        with os.scandir(repo) as existing:
+            if next(existing, None) is not None:
+                raise RealCorpusError("destination must be absent or an empty directory")
     repo.mkdir(parents=True, exist_ok=True)
     target = repo.joinpath(*rel.parts)
     if not target.resolve().is_relative_to(repo):
