@@ -10,6 +10,7 @@ and no filesystem writes.
 
 from __future__ import annotations
 
+import fnmatch
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -67,6 +68,17 @@ def _validate_identifier(value: str, label: str) -> str:
     return value
 
 
+def _matches_git_segment(item: str) -> bool:
+    stripped = item.rstrip("/")
+    segments = stripped.split("/")
+    if len(segments) == 1 and fnmatch.fnmatchcase(".git", segments[0].lower()):
+        return True
+    return any(
+        segment not in ("*", "**") and fnmatch.fnmatchcase(".git", segment.lower())
+        for segment in segments
+    )
+
+
 def _validate_path_globs(value: object, label: str, *, allow_empty: bool) -> tuple[str, ...]:
     if not isinstance(value, list | tuple):
         raise ValueError(f"{label} must be a list or tuple of path globs")
@@ -91,7 +103,7 @@ def _validate_path_globs(value: object, label: str, *, allow_empty: bool) -> tup
             or item != item.strip()
         ):
             raise ValueError(f"invalid path glob in {label}: {item!r}")
-        if any(segment.lower() == ".git" for segment in item.rstrip("/").split("/")):
+        if _matches_git_segment(item):
             raise ValueError(f".git path glob rejected in {label}: {item!r}")
         key = item.rstrip("/").casefold()
         if key in seen:
@@ -244,7 +256,11 @@ class PackVerifySpec(BaseModel):
         return self
 
     def to_verifier_spec(self) -> VerifierSpec:
-        """Convert into the Layer-0 :class:`VerifierSpec` consumed by Witness and runners."""
+        """Project into the Layer-0 :class:`VerifierSpec` consumed by Witness and runners.
+
+        This is a lossy projection: ``required_schema_keys`` is omitted because
+        :class:`VerifierSpec` does not carry output-schema key requirements.
+        """
         return VerifierSpec(
             command=self.command,
             timeout_seconds=self.timeout_seconds,
@@ -271,7 +287,12 @@ class PackVerifySpec(BaseModel):
         raw_metric = payload[self.metric_key]
         if isinstance(raw_metric, bool) or not isinstance(raw_metric, int | float):
             raise PackSpecError(f"verifier metric {self.metric_key!r} must be a finite number")
-        metric = float(raw_metric)
+        try:
+            metric = float(raw_metric)
+        except OverflowError as exc:
+            raise PackSpecError(
+                f"verifier metric {self.metric_key!r} overflows finite float range"
+            ) from exc
         if not math.isfinite(metric):
             raise PackSpecError(f"verifier metric {self.metric_key!r} must be finite")
         return metric
@@ -329,7 +350,10 @@ class DeclarativePackSpec(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError("baseline_metric must be a finite number or null")
-        metric = float(value)
+        try:
+            metric = float(value)
+        except OverflowError as exc:
+            raise ValueError("baseline_metric overflows finite float range") from exc
         if not math.isfinite(metric):
             raise ValueError("baseline_metric must be finite")
         return metric
@@ -344,7 +368,18 @@ class DeclarativePackSpec(BaseModel):
         return canonical_sha256([PACK_SPEC_HASH_DOMAIN, self.model_dump(mode="json")])
 
     def to_problem_spec(self) -> ProblemSpec:
-        """Convert this declarative pack into a canonical SwarmLab :class:`ProblemSpec`."""
+        """Project this declarative pack onto a canonical SwarmLab :class:`ProblemSpec`.
+
+        This is a lossy projection:
+        - ``isolation`` and ``verify.required_schema_keys`` are omitted because
+          :class:`ProblemSpec` and :class:`VerifierSpec` do not carry them.
+        - When ``title`` or ``description`` is ``None``, default text is materialized
+          from ``problem_id``, ``verify.direction``, and ``verify.metric_key``.
+
+        Re-importing the projected :class:`ProblemSpec` with :meth:`from_problem_spec`
+        therefore reverts ``isolation`` and ``required_schema_keys`` to defaults and
+        preserves the materialized ``title`` and ``description``.
+        """
         title = self.title if self.title is not None else self.problem_id
         description = (
             self.description
@@ -372,34 +407,51 @@ class DeclarativePackSpec(BaseModel):
         required_schema_keys: Sequence[str] = (),
         isolation: PackIsolationSpec | None = None,
     ) -> DeclarativePackSpec:
-        """Build a :class:`DeclarativePackSpec` from an existing :class:`ProblemSpec`."""
+        """Build a :class:`DeclarativePackSpec` from a supported :class:`ProblemSpec`.
+
+        Supported :class:`ProblemSpec` subset (stricter than :class:`ProblemSpec` alone):
+        non-empty ``allowed_paths`` with valid non-overlapping globs (no ``.git`` or
+        traversal), lowercase hex ``base_sha`` (7 to 64 hex chars), ``title`` up to 256
+        chars without control characters or newlines, ``description`` up to 4096 chars
+        without control characters, ``repo_url`` up to 1024 chars without whitespace,
+        ``metric_key`` up to 128 chars without whitespace, finite ``baseline_metric``,
+        and unique printable ``tags``.
+
+        Raises :class:`PackSpecError` if ``problem`` falls outside the supported subset
+        or if ``required_schema_keys`` / ``isolation`` fail validation.
+        """
         if isinstance(required_schema_keys, str | bytes):
             raise PackSpecError(
                 "required_schema_keys must be a sequence of key names, not a string"
             )
-        return cls(
-            kind=PACK_SPEC_KIND,
-            problem_id=problem.problem_id,
-            title=problem.title,
-            description=problem.description,
-            repo_pin=PackRepoPin(
-                repo_url=problem.repo_url,
-                base_sha=problem.base_sha,
-                allowed_paths=problem.allowed_paths,
-                frozen_paths=problem.frozen_paths,
-            ),
-            verify=PackVerifySpec(
-                command=problem.verifier.command,
-                timeout_seconds=problem.verifier.timeout_seconds,
-                metric_key=problem.verifier.metric_key,
-                direction=problem.verifier.direction,
-                parse_mode=problem.verifier.parse_mode,
-                required_schema_keys=tuple(required_schema_keys),
-            ),
-            isolation=isolation if isolation is not None else PackIsolationSpec(),
-            baseline_metric=problem.baseline_metric,
-            tags=problem.tags,
-        )
+        try:
+            return cls(
+                kind=PACK_SPEC_KIND,
+                problem_id=problem.problem_id,
+                title=problem.title,
+                description=problem.description,
+                repo_pin=PackRepoPin(
+                    repo_url=problem.repo_url,
+                    base_sha=problem.base_sha,
+                    allowed_paths=problem.allowed_paths,
+                    frozen_paths=problem.frozen_paths,
+                ),
+                verify=PackVerifySpec(
+                    command=problem.verifier.command,
+                    timeout_seconds=problem.verifier.timeout_seconds,
+                    metric_key=problem.verifier.metric_key,
+                    direction=problem.verifier.direction,
+                    parse_mode=problem.verifier.parse_mode,
+                    required_schema_keys=tuple(required_schema_keys),
+                ),
+                isolation=isolation if isolation is not None else PackIsolationSpec(),
+                baseline_metric=problem.baseline_metric,
+                tags=problem.tags,
+            )
+        except ValidationError as exc:
+            raise PackSpecError(
+                f"problem spec cannot be converted to declarative pack spec: {exc}"
+            ) from exc
 
 
 def parse_pack_spec(raw: str | Mapping[str, object]) -> DeclarativePackSpec:

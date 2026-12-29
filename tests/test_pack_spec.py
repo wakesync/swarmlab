@@ -22,6 +22,7 @@ from swarmlab.contracts import (
     PackSpecError,
     PackVerifySpec,
     ProblemSpec,
+    VerifierSpec,
     load_pack_spec,
     parse_pack_spec,
 )
@@ -349,3 +350,193 @@ def test_existing_fp2_golf_and_asr_packs_round_trip_cleanly(tmp_path: Path) -> N
         diff = f"--- a/{sample_target}\n+++ b/{sample_target}\n@@ -1 +1 @@\n-old\n+new\n"
         guard = inspect_unified_diff(diff, problem.allowed_paths, problem.frozen_paths)
         assert guard.ok, f"PatchGuard rejected round-tripped {problem.problem_id}: {guard.reason}"
+
+
+def test_huge_integer_overflow_raises_pack_spec_error_not_overflow_error() -> None:
+    for huge in (10**400, -(10**400)):
+        payload = _sample_spec_dict()
+        payload["baseline_metric"] = huge
+        with pytest.raises(PackSpecError, match="overflows finite float range"):
+            parse_pack_spec(payload)
+
+        raw_json = json.dumps(_sample_spec_dict()).replace("0.75", str(huge))
+        with pytest.raises(PackSpecError, match="overflows finite float range"):
+            parse_pack_spec(raw_json)
+
+    verify = PackVerifySpec(
+        command=("python3", "-B", "verify.py"),
+        metric_key="score",
+        direction=MetricDirection.MAXIMIZE,
+    )
+    for huge in (10**400, -(10**400)):
+        with pytest.raises(PackSpecError, match="overflows finite float range"):
+            verify.validate_output_payload({"score": huge})
+
+
+def test_pack_to_problem_spec_lossy_projection_and_from_problem_spec_errors() -> None:
+    # Pack -> ProblemSpec -> Pack is explicitly lossy on isolation, required_schema_keys,
+    # and None title/description defaults, while preserving the shared execution contract.
+    pack = DeclarativePackSpec(
+        problem_id="lossy-projection-test",
+        title=None,
+        description=None,
+        repo_pin=PackRepoPin(
+            repo_url="https://github.com/example/lossy",
+            base_sha="b" * 40,
+            allowed_paths=("src/**",),
+            frozen_paths=("eval/**",),
+        ),
+        verify=PackVerifySpec(
+            command=("python3", "-B", "eval/run.py"),
+            timeout_seconds=120,
+            metric_key="loss",
+            direction=MetricDirection.MINIMIZE,
+            required_schema_keys=("schema_v", "loss"),
+        ),
+        isolation=PackIsolationSpec(
+            per_rep_tmp=False,
+            network_mode="allowlist",
+            vcpus=4,
+            mem_mib=8192,
+            work_mib=2048,
+        ),
+        baseline_metric=1.25,
+        tags=("projection",),
+    )
+
+    projected = pack.to_problem_spec()
+    assert projected.title == "lossy-projection-test"
+    assert projected.description == "minimize loss for lossy-projection-test"
+
+    reimported = DeclarativePackSpec.from_problem_spec(projected)
+    # Shared fields project faithfully.
+    assert reimported.problem_id == pack.problem_id
+    assert reimported.repo_pin == pack.repo_pin
+    assert reimported.verify.command == pack.verify.command
+    assert reimported.verify.timeout_seconds == pack.verify.timeout_seconds
+    assert reimported.verify.metric_key == pack.verify.metric_key
+    assert reimported.verify.direction == pack.verify.direction
+    assert reimported.verify.parse_mode == pack.verify.parse_mode
+    assert reimported.baseline_metric == pack.baseline_metric
+    assert reimported.tags == pack.tags
+    # Dropped / materialized fields revert to defaults or materialized strings.
+    assert reimported.isolation == PackIsolationSpec()
+    assert reimported.isolation != pack.isolation
+    assert reimported.verify.required_schema_keys == ()
+    assert reimported.title == "lossy-projection-test"
+    assert reimported.description == "minimize loss for lossy-projection-test"
+    # Re-projecting the reimported pack is idempotent on ProblemSpec.
+    assert reimported.to_problem_spec() == projected
+
+    # Unsupported ProblemSpec instances fail consistently with PackSpecError (never ValidationError).
+    base_verifier = VerifierSpec(
+        command=("python3", "-B", "verify.py"),
+        metric_key="score",
+        direction=MetricDirection.MAXIMIZE,
+    )
+    invalid_problems = [
+        # Empty allowed_paths.
+        ProblemSpec(
+            problem_id="empty-allowed",
+            title="Valid title",
+            description="Valid description",
+            repo_url="https://github.com/example/repo",
+            base_sha="a" * 40,
+            allowed_paths=(),
+            verifier=base_verifier,
+        ),
+        # Overlong title (>256 chars).
+        ProblemSpec(
+            problem_id="long-title",
+            title="t" * 300,
+            description="Valid description",
+            repo_url="https://github.com/example/repo",
+            base_sha="a" * 40,
+            allowed_paths=("src/**",),
+            verifier=base_verifier,
+        ),
+        # Overlong description (>4096 chars).
+        ProblemSpec(
+            problem_id="long-desc",
+            title="Valid title",
+            description="d" * 4200,
+            repo_url="https://github.com/example/repo",
+            base_sha="a" * 40,
+            allowed_paths=("src/**",),
+            verifier=base_verifier,
+        ),
+        # Non-hex base_sha.
+        ProblemSpec(
+            problem_id="non-hex-sha",
+            title="Valid title",
+            description="Valid description",
+            repo_url="https://github.com/example/repo",
+            base_sha="not-a-hex-sha",
+            allowed_paths=("src/**",),
+            verifier=base_verifier,
+        ),
+        # Non-finite baseline_metric.
+        ProblemSpec(
+            problem_id="inf-baseline",
+            title="Valid title",
+            description="Valid description",
+            repo_url="https://github.com/example/repo",
+            base_sha="a" * 40,
+            allowed_paths=("src/**",),
+            verifier=base_verifier,
+            baseline_metric=float("inf"),
+        ),
+        # .git glob pattern.
+        ProblemSpec(
+            problem_id="git-glob",
+            title="Valid title",
+            description="Valid description",
+            repo_url="https://github.com/example/repo",
+            base_sha="a" * 40,
+            allowed_paths=(".git*",),
+            verifier=base_verifier,
+        ),
+    ]
+    for bad_problem in invalid_problems:
+        with pytest.raises(PackSpecError, match="cannot be converted"):
+            DeclarativePackSpec.from_problem_spec(bad_problem)
+
+
+def test_git_glob_patterns_rejected_while_safe_globs_allowed() -> None:
+    rejected_globs = (
+        ".git",
+        ".git/config",
+        ".GIT/hooks",
+        ".git*",
+        ".git*/config",
+        ".gi?",
+        "[.]git",
+        ".g[i]t",
+        ".*",
+        "src/.git*",
+        "src/.gi?",
+        "src/[.]git",
+        "*",
+        "**",
+    )
+    for bad_glob in rejected_globs:
+        for field_name in ("allowed_paths", "frozen_paths"):
+            payload = _sample_spec_dict()
+            payload["repo_pin"][field_name] = [bad_glob]
+            with pytest.raises(PackSpecError, match=r"\.git path glob rejected"):
+                parse_pack_spec(payload)
+
+    # Legitimate directory wildcards and non-.git dotfiles remain accepted.
+    safe_payload = _sample_spec_dict()
+    safe_payload["repo_pin"]["allowed_paths"] = [
+        "src/**",
+        "*/lakefile.lean",
+        ".gitignore",
+    ]
+    safe_payload["repo_pin"]["frozen_paths"] = [
+        "eval/**",
+        ".github/workflows/ci.yml",
+    ]
+    parsed = parse_pack_spec(safe_payload)
+    assert parsed.repo_pin.allowed_paths == ("src/**", "*/lakefile.lean", ".gitignore")
+    assert parsed.repo_pin.frozen_paths == ("eval/**", ".github/workflows/ci.yml")

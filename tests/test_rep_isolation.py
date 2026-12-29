@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import tempfile
+import threading
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import swarmlab.sandbox.rep_isolation as rep_isolation_mod
 from swarmlab.sandbox import (
     ISOLATED_ENV_KEYS,
     RepIsolationError,
@@ -379,3 +384,429 @@ def test_isolated_rep_env_with_staged_mutated_artifact_end_to_end(tmp_path: Path
             assert staged.path.read_bytes() == f"ALTERED-{rep_idx}".encode()
             assert len(staged.sidecars) == 2
         assert list(base_dir.iterdir()) == []
+
+
+def test_isolated_rep_env_cleanup_refuses_symlink_swap_before_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    external = tmp_path / "external"
+    external.mkdir()
+    precious = external / "keep.txt"
+    precious.write_text("do not delete", encoding="utf-8")
+
+    base_dir = tmp_path / "swap-cleanup"
+    real_scandir = os.scandir
+    swapped = False
+    target_sub_holder: list[Path] = []
+
+    class _SwappingScandir:
+        def __init__(self, target: Any) -> None:
+            self._inner = real_scandir(target)
+
+        def __enter__(self) -> Iterator[os.DirEntry[str]]:
+            entries = list(self._inner.__enter__())
+            nonlocal swapped
+            if not swapped and target_sub_holder and any(e.name == "nested" for e in entries):
+                swapped = True
+                victim = target_sub_holder[0]
+                shutil.rmtree(victim)
+                victim.symlink_to(external)
+            return iter(entries)
+
+        def __exit__(self, *args: object) -> bool | None:
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(rep_isolation_mod.os, "scandir", _SwappingScandir)
+
+    with (
+        pytest.raises(RepIsolationError, match="symlink or non-directory"),
+        isolated_rep_env(base_dir, require_clean_base=False) as rep,
+    ):
+        nested = rep.tmp_dir / "nested"
+        nested.mkdir()
+        (nested / "inner.txt").write_text("inner", encoding="utf-8")
+        target_sub_holder.append(nested)
+
+    assert swapped is True
+    assert precious.exists()
+    assert precious.read_text(encoding="utf-8") == "do not delete"
+
+
+def test_isolated_rep_env_cleans_1500_nested_dirs_without_recursion_error(
+    tmp_path: Path,
+) -> None:
+    base_dir = tmp_path / "deep-reps"
+    depth = 1500
+    with isolated_rep_env(base_dir) as rep:
+        cur_fd = os.open(rep.tmp_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for level in range(depth):
+                os.mkdir("d", 0o700, dir_fd=cur_fd)
+                next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                if level == depth - 1:
+                    leaf_fd = os.open(
+                        "leaf.txt",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o400,
+                        dir_fd=next_fd,
+                    )
+                    try:
+                        os.write(leaf_fd, b"deep-leaf")
+                    finally:
+                        os.close(leaf_fd)
+                    os.fchmod(next_fd, 0o500)
+                os.close(cur_fd)
+                cur_fd = next_fd
+        finally:
+            os.close(cur_fd)
+
+    assert not rep.root.exists()
+    assert list(base_dir.iterdir()) == []
+
+
+def test_isolated_rep_env_rejects_overlapping_process_env_interleaved_and_threaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", "/tmp/orig-tmpdir")
+    orig_tempdir = tempfile.tempdir
+
+    # Non-LIFO / interleaved generator overlap in the same thread must fail closed.
+    base_a = tmp_path / "interleaved-a"
+    base_b = tmp_path / "interleaved-b"
+    cm_a = isolated_rep_env(base_a, apply_to_process_env=True)
+    rep_a = cm_a.__enter__()
+    try:
+        assert os.environ["TMPDIR"] == str(rep_a.tmp_dir)
+        cm_b = isolated_rep_env(base_b, apply_to_process_env=True)
+        with pytest.raises(RepIsolationError, match="overlapping"):
+            cm_b.__enter__()
+        # Active context A must remain intact and uncorrupted.
+        assert os.environ["TMPDIR"] == str(rep_a.tmp_dir)
+        assert not base_b.exists()
+    finally:
+        cm_a.__exit__(None, None, None)
+
+    assert os.environ["TMPDIR"] == "/tmp/orig-tmpdir"
+    assert tempfile.tempdir == orig_tempdir
+    assert list(base_a.iterdir()) == []
+
+    # Two-thread overlap must also fail closed on the second thread.
+    entered = threading.Event()
+    release = threading.Event()
+    worker_errors: list[BaseException] = []
+
+    def _holder() -> None:
+        try:
+            with isolated_rep_env(tmp_path / "thread-a", apply_to_process_env=True):
+                entered.set()
+                release.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover
+            worker_errors.append(exc)
+            entered.set()
+
+    thread = threading.Thread(target=_holder)
+    thread.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        with (
+            pytest.raises(RepIsolationError, match="overlapping"),
+            isolated_rep_env(tmp_path / "thread-b", apply_to_process_env=True),
+        ):
+            pass
+    finally:
+        release.set()
+        thread.join(timeout=5.0)
+
+    assert not worker_errors
+    assert os.environ["TMPDIR"] == "/tmp/orig-tmpdir"
+    assert tempfile.tempdir == orig_tempdir
+
+    # Lock is cleanly released after exit: a fresh process-env context succeeds.
+    with isolated_rep_env(tmp_path / "after-release", apply_to_process_env=True) as rep_c:
+        assert os.environ["TMPDIR"] == str(rep_c.tmp_dir)
+    assert os.environ["TMPDIR"] == "/tmp/orig-tmpdir"
+
+
+def test_isolated_rep_env_detects_moved_or_replaced_workspace_even_without_clean_base(
+    tmp_path: Path,
+) -> None:
+    # Renamed away inside context.
+    base_moved = tmp_path / "moved-base"
+    relocated = tmp_path / "relocated-rep"
+    with (
+        pytest.raises(RepIsolationError, match="missing or moved"),
+        isolated_rep_env(base_moved, require_clean_base=False) as rep,
+    ):
+        rep.root.rename(relocated)
+    assert relocated.is_dir()
+
+    # Renamed away and replaced by a new directory with a different inode.
+    base_replaced = tmp_path / "replaced-base"
+    relocated_2 = tmp_path / "relocated-rep-2"
+    impostor_path: list[Path] = []
+    with (
+        pytest.raises(RepIsolationError, match="identity changed"),
+        isolated_rep_env(base_replaced, require_clean_base=False) as rep,
+    ):
+        impostor_path.append(rep.root)
+        rep.root.rename(relocated_2)
+        rep.root.mkdir()
+        (rep.root / "impostor.txt").write_text("keep", encoding="utf-8")
+    assert (impostor_path[0] / "impostor.txt").read_text(encoding="utf-8") == "keep"
+
+    # Renamed away and replaced by a symlink to an external directory.
+    external = tmp_path / "external-target"
+    external.mkdir()
+    precious = external / "precious.txt"
+    precious.write_text("untouched", encoding="utf-8")
+    base_symlinked = tmp_path / "symlinked-base"
+    relocated_3 = tmp_path / "relocated-rep-3"
+    with (
+        pytest.raises(RepIsolationError, match="symlink"),
+        isolated_rep_env(base_symlinked, require_clean_base=False) as rep,
+    ):
+        rep.root.rename(relocated_3)
+        rep.root.symlink_to(external)
+    assert precious.read_text(encoding="utf-8") == "untouched"
+
+
+def test_isolated_rep_env_partial_env_apply_and_restore_failure_still_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", "/tmp/before-apply")
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    orig_tempdir = tempfile.tempdir
+    real_environ = os.environ
+
+    class _FailMidApplyEnv:
+        def __init__(self, fail_on_write: int) -> None:
+            self._writes = 0
+            self._fail_on_write = fail_on_write
+
+        def get(self, key: str, default: str | None = None) -> str | None:
+            return real_environ.get(key, default)
+
+        def __setitem__(self, key: str, value: str) -> None:
+            self._writes += 1
+            if self._writes == self._fail_on_write:
+                raise RuntimeError("injected mid-apply failure")
+            real_environ[key] = value
+
+        def pop(self, key: str, default: str | None = None) -> str | None:
+            return real_environ.pop(key, default)
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(real_environ)
+
+        def keys(self) -> Any:
+            return real_environ.keys()
+
+        def __getitem__(self, key: str) -> str:
+            return real_environ[key]
+
+    # Failure on 3rd key write during apply must restore keys 1-2, release lock, and clean workspace.
+    base_mid = tmp_path / "mid-apply"
+    monkeypatch.setattr(rep_isolation_mod.os, "environ", _FailMidApplyEnv(fail_on_write=3))
+    with (
+        pytest.raises(RuntimeError, match="injected mid-apply failure"),
+        isolated_rep_env(base_mid, apply_to_process_env=True),
+    ):
+        pass
+    monkeypatch.setattr(rep_isolation_mod.os, "environ", real_environ)
+    assert os.environ["TMPDIR"] == "/tmp/before-apply"
+    assert "XDG_STATE_HOME" not in os.environ
+    assert tempfile.tempdir == orig_tempdir
+    assert list(base_mid.iterdir()) == []
+
+    # Failure during env restoration must STILL run independent workspace cleanup and release lock.
+    base_restore = tmp_path / "restore-fail"
+    # 6 writes during apply + fail on 1st write during restore (7th write overall).
+    monkeypatch.setattr(rep_isolation_mod.os, "environ", _FailMidApplyEnv(fail_on_write=7))
+    created_root: list[Path] = []
+    with (
+        pytest.raises(RuntimeError, match="injected mid-apply failure"),
+        isolated_rep_env(base_restore, apply_to_process_env=True) as rep,
+    ):
+        created_root.append(rep.root)
+        (rep.tmp_dir / "work.bin").write_bytes(b"data")
+    monkeypatch.setattr(rep_isolation_mod.os, "environ", real_environ)
+    assert created_root and not created_root[0].exists()
+    assert list(base_restore.iterdir()) == []
+    assert tempfile.tempdir == orig_tempdir
+
+    # Lock must still be released after both failures.
+    with isolated_rep_env(tmp_path / "post-failure-ok", apply_to_process_env=True) as rep_ok:
+        assert rep_ok.root.is_dir()
+
+
+def test_isolated_rep_env_repr_redacts_env_secrets(tmp_path: Path) -> None:
+    secret_token = "sk-live-secret-token-do-not-leak"
+    with isolated_rep_env(
+        tmp_path / "repr-reps",
+        base_env={"PATH": "/usr/bin", "API_SECRET_KEY": secret_token},
+    ) as rep:
+        rendered = repr(rep)
+        assert secret_token not in rendered
+        assert "API_SECRET_KEY" not in rendered
+        assert rep.env["API_SECRET_KEY"] == secret_token
+
+
+def test_stage_mutated_artifact_rolls_back_on_keyboard_interrupt_and_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    target = corpus / "proof.thin"
+    target.write_bytes(b"orig")
+    (corpus / "proof.seal").write_bytes(b"seal")
+    (corpus / "proof.thin.late").write_bytes(b"late")
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # KeyboardInterrupt mid-write must unlink the partial file immediately.
+    real_fdopen = os.fdopen
+
+    def _interrupting_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        raw_handle = real_fdopen(fd, mode, *args, **kwargs)
+
+        class _PartialHandle:
+            def __enter__(self) -> _PartialHandle:
+                raw_handle.__enter__()
+                return self
+
+            def __exit__(self, *exc_args: Any) -> bool | None:
+                return raw_handle.__exit__(*exc_args)
+
+            def write(self, data: bytes) -> int:
+                raw_handle.write(data[:3])
+                raw_handle.flush()
+                raise KeyboardInterrupt("aborted mid-write")
+
+            def flush(self) -> None:
+                raw_handle.flush()
+
+        return _PartialHandle()
+
+    monkeypatch.setattr(rep_isolation_mod.os, "fdopen", _interrupting_fdopen)
+    with pytest.raises(KeyboardInterrupt, match="aborted mid-write"):
+        stage_mutated_artifact(scratch, target, b"MUTATED-PAYLOAD")
+    assert list(scratch.iterdir()) == []
+
+    # Multi-file rollback must continue unlinking remaining staged files even if one unlink fails.
+    monkeypatch.setattr(rep_isolation_mod.os, "fdopen", real_fdopen)
+    real_read_bytes = rep_isolation_mod._read_regular_bytes_fd
+    read_calls = 0
+
+    def _fail_second_sidecar(*args: Any, **kwargs: Any) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 2:
+            raise KeyboardInterrupt("abort on second sidecar")
+        return real_read_bytes(*args, **kwargs)
+
+    real_unlink = os.unlink
+
+    def _fail_seal_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if str(path) == "proof.seal":
+            raise OSError("simulated unlink error on proof.seal")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(rep_isolation_mod, "_read_regular_bytes_fd", _fail_second_sidecar)
+    monkeypatch.setattr(rep_isolation_mod.os, "unlink", _fail_seal_unlink)
+
+    with pytest.raises(KeyboardInterrupt, match="abort on second sidecar"):
+        stage_mutated_artifact(
+            scratch,
+            target,
+            b"MUTATED-PAYLOAD",
+            sidecar_suffixes=(".seal", ".thin.late"),
+            source_root=corpus,
+        )
+    # proof.thin MUST still be removed even though unlinking proof.seal failed.
+    assert not (scratch / "proof.thin").exists()
+    assert (scratch / "proof.seal").exists()
+
+
+def test_stage_mutated_artifact_resists_destination_dir_symlink_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    target = corpus / "proof.thin"
+    target.write_bytes(b"orig")
+    (corpus / "proof.seal").write_bytes(b"SEAL-BYTES")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_target = outside / "proof.thin"
+    outside_target.write_bytes(b"EXTERNAL-PRECIOUS")
+
+    # Case 1: swap scratch_dir for a symlink mid-staging; writes stay pinned to original scratch fd.
+    scratch_1 = tmp_path / "scratch-swap-write"
+    scratch_1.mkdir()
+    scratch_1_moved = tmp_path / "scratch-swap-write-moved"
+    real_read_bytes = rep_isolation_mod._read_regular_bytes_fd
+
+    def _swap_and_read(*args: Any, **kwargs: Any) -> bytes:
+        scratch_1.rename(scratch_1_moved)
+        scratch_1.symlink_to(outside)
+        return real_read_bytes(*args, **kwargs)
+
+    monkeypatch.setattr(rep_isolation_mod, "_read_regular_bytes_fd", _swap_and_read)
+    stage_mutated_artifact(
+        scratch_1,
+        target,
+        b"MUTATED-1",
+        sidecar_suffixes=(".seal",),
+        source_root=corpus,
+    )
+    assert outside_target.read_bytes() == b"EXTERNAL-PRECIOUS"
+    assert not (outside / "proof.seal").exists()
+    assert (scratch_1_moved / "proof.thin").read_bytes() == b"MUTATED-1"
+    assert (scratch_1_moved / "proof.seal").read_bytes() == b"SEAL-BYTES"
+
+    # Case 2: swap scratch_dir for a symlink then fail; rollback unlinks original scratch fd only.
+    scratch_2 = tmp_path / "scratch-swap-rollback"
+    scratch_2.mkdir()
+    scratch_2_moved = tmp_path / "scratch-swap-rollback-moved"
+
+    def _swap_and_fail(*args: Any, **kwargs: Any) -> bytes:
+        scratch_2.rename(scratch_2_moved)
+        scratch_2.symlink_to(outside)
+        raise RepIsolationError("forced failure after swap")
+
+    monkeypatch.setattr(rep_isolation_mod, "_read_regular_bytes_fd", _swap_and_fail)
+    with pytest.raises(RepIsolationError, match="forced failure after swap"):
+        stage_mutated_artifact(
+            scratch_2,
+            target,
+            b"MUTATED-2",
+            sidecar_suffixes=(".seal",),
+            source_root=corpus,
+        )
+    assert outside_target.read_bytes() == b"EXTERNAL-PRECIOUS"
+    assert list(scratch_2_moved.iterdir()) == []
+
+
+def test_stage_mutated_artifact_rejects_lone_surrogate_and_parent_traversal_anchors(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    target = corpus / "proof.thin"
+    target.write_bytes(b"orig")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    with pytest.raises(RepIsolationError, match="UTF-8"):
+        stage_mutated_artifact(scratch, target, "\ud800")
+    assert list(scratch.iterdir()) == []
+
+    with pytest.raises(RepIsolationError, match="parent traversal"):
+        stage_mutated_artifact(tmp_path / "sub" / ".." / "scratch", target, b"ok")
+
+    with pytest.raises(RepIsolationError, match="parent traversal"):
+        stage_mutated_artifact(
+            scratch, target, b"ok", source_root=tmp_path / "sub" / ".." / "corpus"
+        )
