@@ -1,8 +1,12 @@
 // covered_files: src/swarmlab/core/cluster_coordinator.py, src/swarmlab/cluster/coordinator.py, src/swarmlab/cluster/board.py, src/swarmlab/cluster/fleet_board.py
-// last_checked_digest: 301bff5e05af934e276795ea17aba4aa6d5ab3d911b3b990d7685380c50a3494
+// last_checked_digest: bcb3635552fe212a7689965f8e7d4df001521b7e794cab2554a743f03fda2ee9
 // One physical slot, runs a and b, run-scoped owners and one unscoped owner ("*").
 // Up to three lease generations, three slot tokens, three posts and ticks 0..5.
 // A lease covers [since, until). Every refusal keeps the state and records its reason.
+// "dead_end" and "mismatch" stand for one matching and one mismatched synthetic receipt.
+// Not modeled: attempt, winner and frontier-promotion lifecycle, verdict values, fleet_dvr,
+// experiments and heartbeat storage. FleetBoard receipt matching is checked by Core and
+// runtime tests, see tests/test_itf_cluster_coordinator.py.
 // epoch, reopened, charged, moved, last, outcome and before are history variables.
 module cluster_coordinator_lifecycle {
   type Run = { start: int, cap: int, spent: int, charged: int, count: int, epoch: int, reopened: int }

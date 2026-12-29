@@ -48,6 +48,26 @@ _MAX_TAGS_PER_POST = 16
 _MAX_SQLITE_INT = (1 << 63) - 1
 
 
+def _require_evidence(evidence: object) -> None:
+    """Raise unless ``evidence`` is a complete ``core.Evidence``, whatever the caller typed."""
+
+    def named(value: object) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def identity(value: object) -> bool:
+        if not isinstance(value, tuple):
+            return False
+        parts = cast(tuple[object, ...], value)
+        return len(parts) == 2 and all(named(part) for part in parts)
+
+    if (
+        not isinstance(evidence, core.Evidence)
+        or not (named(evidence.kind) and named(evidence.verdict))
+        or not (identity(evidence.attempt) and identity(evidence.receipt))
+    ):
+        raise BoardValidationError("receipt note requires complete receipt evidence")
+
+
 class SlotIdentity(BaseModel):
     """Server-bound agent identity associated with an ephemeral slot token."""
 
@@ -433,8 +453,10 @@ class BoardStore:
         return tuple(found)
 
     def _store_revocations(self, before: core.State, after: core.State) -> None:
+        # Indexed once: a reopen can revoke every token of the run under the write lock.
+        latest = {token.token_id: token for token in after.tokens}
         for token in before.tokens:
-            current = after.token(token.token_id)
+            current = latest.get(token.token_id)
             if current is not None and current.revoked and not token.revoked:
                 self._conn.execute(
                     "UPDATE slots SET revoked = 1 WHERE token_sha256 = ?", (token.token_id,)
@@ -817,8 +839,11 @@ class BoardStore:
 
         Refused when the receipt does not belong to the attempt, when the slot's lease
         or token is stale, or when the same body was posted within the duplicate window.
-        Cohort, scope and node come from the slot, never from the caller.
+        Cohort, scope and node come from the slot, never from the caller. Missing or
+        malformed evidence is refused before the database is touched: without it the
+        write would be admitted as an agent finding but signed as the coordinator.
         """
+        _require_evidence(evidence)
         valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
         valid_body, norm_digest = self._validate_body(body)
         with self._write_tx():

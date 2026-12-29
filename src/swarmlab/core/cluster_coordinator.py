@@ -4,6 +4,11 @@ The SQLite stores load the rows an operation can touch into a ``State``, call
 ``transition`` inside their write transaction and persist the difference. A
 refused event always returns the input state object unchanged. ``Lifecycle`` runs
 the same reducer on the finite domain of ``cluster_coordinator_lifecycle.qnt``.
+
+That finite domain has one matching and one mismatched synthetic failure receipt. The
+frontier kind, the full verdict table and problem identity in ``evidence_matches`` are
+covered by runtime tests, not by the Quint model. Attempt, winner and frontier-promotion
+lifecycles are not decided here.
 """
 
 from __future__ import annotations

@@ -6,6 +6,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -22,9 +23,13 @@ from swarmlab.cluster import (
     keypair_from_seed,
     verify_chain,
 )
-from swarmlab.contracts.board import BoardError
+from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig
+from swarmlab.contracts import Verdict
+from swarmlab.contracts.board import BoardAuthError, BoardError, BoardValidationError
 from swarmlab.core import cluster_coordinator as core
 from swarmlab.core.itf import replay_itf_trace
+from swarmlab.harness.live_agent import sanitize_untrusted_hint
+from test_fleet_dvr_board import _attempt, _problem_stub, _receipt
 
 SPEC = Path(__file__).resolve().parents[1] / "specs/quint/cluster_coordinator_lifecycle.qnt"
 KEY = keypair_from_seed(bytes(range(32)))
@@ -190,11 +195,23 @@ def test_every_short_schedule_keeps_the_invariants() -> None:
 
 
 class Stores:
-    """Real stores on one database: run-scoped owners, the unscoped owner and two boards."""
+    """Real stores on one database: run-scoped owners, the unscoped owner and two boards.
 
-    def __init__(self, path: Path) -> None:
+    With ``fleet`` every board write goes through ``FleetBoard``. Digest ``x`` is then a
+    dead end and ``y`` a frontier milestone, so both receipt paths follow the schedule.
+    """
+
+    def __init__(self, path: Path, *, fleet: bool = False) -> None:
         self.path = path
         self.now = 0
+        self.fleets = {run: self._fleet(run) for run in core.RUNS} if fleet else {}
+        self.digests: dict[str, str] = {}
+        problem = _problem_stub()
+        self.attempts = {key: _attempt(problem, key) for key in ("x", "y", "other")}
+        self.receipts = {
+            key: _receipt(problem, a.attempt_id, Verdict.PASS if key == "y" else Verdict.FAIL)
+            for key, a in self.attempts.items()
+        }
         self.coords = {owner: self._coord(owner) for owner in ("a", "b", "*")}
         self.boards = {run: self._board(run) for run in core.RUNS}
         self.tokens: list[str] = []
@@ -216,6 +233,32 @@ class Stores:
             min_post_interval_seconds=1,
             duplicate_window_seconds=1,
         )
+
+    def _fleet(self, run: str) -> FleetBoard:
+        """The real adapter; its own stores are swapped for the ones on the model clock."""
+        config = FleetBoardConfig(self.path, KEY, cohort_id="c", board_scope="shared")
+        fleet = FleetBoard(config, run, sanitize_untrusted_hint)
+        fleet.close()
+        return fleet
+
+    def _fleet_write(self, action: core.Action) -> bool:
+        who, key, token = action.who, action.key, self.tokens[action.id - 1]
+        fleet = self.fleets[who]
+        fleet._board = self.boards[who]
+        episode = BoardEpisode("", who, who, "n", "c", token, "n")
+        attempt = self.attempts[key]
+        if action.op == "finding":
+            post = fleet.post_finding(episode, attempt)
+        elif action.op == "mismatch":
+            post = fleet.post_failure(episode, attempt, self.receipts["other"])
+        elif key == "x":
+            post = fleet.post_failure(episode, attempt, self.receipts[key])
+        else:
+            post = fleet.post_frontier_improvement(episode, attempt, self.receipts[key])
+        if post is None:
+            return False
+        assert self.digests.setdefault(post.body, key) == key
+        return True
 
     def close(self) -> None:
         for store in (*self.boards.values(), *self.coords.values()):
@@ -282,6 +325,8 @@ class Stores:
                 self.tokens.append(token)
             case "revoke":
                 return self.boards[who].revoke_slot(self.tokens[action.id - 1])
+            case "finding" | "dead_end" | "mismatch" if self.fleets:
+                return self._fleet_write(action)
             case "finding":
                 self.boards[who].post_message(self.tokens[action.id - 1], action.key)
             case "dead_end" | "mismatch":
@@ -315,7 +360,12 @@ class Stores:
                 for r in conn.execute("SELECT * FROM slots ORDER BY rowid")
             ]
             posts = [
-                (r["run_id"], r["agent_id"], r["body"], r["event_ts"])
+                (
+                    r["run_id"],
+                    r["agent_id"],
+                    self.digests.get(r["body"], r["body"]),
+                    r["event_ts"],
+                )
                 for r in conn.execute("SELECT * FROM posts ORDER BY seq")
             ]
             counts = {
@@ -338,9 +388,9 @@ def expected_rows(z: Fields) -> Fields:
     )
 
 
-def drive(path: Path, worlds: list[core.World]) -> int:
+def drive(path: Path, worlds: list[core.World], *, fleet: bool = False) -> int:
     """Return how many leading worlds the stores reproduce, decision and rows alike."""
-    stores = Stores(path)
+    stores = Stores(path, fleet=fleet)
     try:
         for i, world in enumerate(worlds):
             accepted = i == 0 or stores.apply(world.last)
@@ -367,6 +417,7 @@ def test_traces_replay_through_the_reducer_and_the_stores(tmp_path: Path) -> Non
         replay_itf_trace(core.Lifecycle(), path.read_text(), visit=worlds.append)
         assert len(worlds) == 41
         assert drive(tmp_path / f"{i}.sqlite3", worlds) == 41, path
+        assert drive(tmp_path / f"{i}-fleet.sqlite3", worlds, fleet=True) == 41, path
         seen |= {(w.last.op, w.outcome) for w in worlds}
     assert {
         ("acquire", "ok"),
@@ -477,6 +528,7 @@ def post(token: int, digest: str, outcome: str, op: str = "finding", run: str = 
 def test_named_schedules(tmp_path: Path, steps: list[tuple[core.Action, str]]) -> None:
     worlds = script(*steps)
     assert drive(tmp_path / "named.sqlite3", worlds) == len(worlds)
+    assert drive(tmp_path / "fleet.sqlite3", worlds, fleet=True) == len(worlds)
 
 
 # ---------------------------------------------------------------------------
@@ -624,8 +676,9 @@ def test_dropped_guard(
     assert not invariants(fields(worlds[-1]))[target]
     # The stores follow the mutated core into the bad state, so they hold no second copy
     # of the guard. Only a unique index and the spend CHECK stop the last step themselves.
-    reproduced = drive(tmp_path / "fault.sqlite3", worlds)
-    assert reproduced == len(worlds) - int(sql_backstop)
+    for fleet in (False, True):
+        reproduced = drive(tmp_path / f"fault-{fleet}.sqlite3", worlds, fleet=fleet)
+        assert reproduced == len(worlds) - int(sql_backstop)
 
 
 @pytest.mark.parametrize("fault", ["forget", "fork", "leak"])
@@ -650,3 +703,165 @@ def test_board_chain_verifies_after_refusals(tmp_path: Path) -> None:
         assert verify_chain(posts, KEY.public_key_hex, board.checkpoint())
     finally:
         stores.close()
+
+
+GOOD = core.Evidence("failure", ("t1", "p"), ("t1", "p"), "fail")
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        None,
+        ("failure", ("t1", "p"), ("t1", "p"), "fail"),
+        replace(GOOD, attempt=cast(Any, None), receipt=cast(Any, None)),
+        replace(GOOD, attempt=("", "p"), receipt=("", "p")),
+        replace(GOOD, attempt=cast(Any, ("t1",)), receipt=cast(Any, ("t1",))),
+        replace(GOOD, verdict=cast(Any, None)),
+        replace(GOOD, kind=cast(Any, [])),
+    ],
+)
+def test_receipt_note_without_evidence_never_reaches_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: Any
+) -> None:
+    stores = Stores(tmp_path / "evidence.sqlite3")
+    try:
+        for action in (PLACE_A[0], LEASE_A[0], bind("a", 1)[0], A("finding", "a", 1, "x")):
+            assert stores.apply(action)
+        board = stores.boards["a"]
+        rows, head = stores.rows(), board.checkpoint()
+
+        def no_transaction(**_kwargs: Any) -> Any:
+            raise AssertionError("opened a transaction")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(board, "_write_tx", no_transaction)
+            for _ in range(2):
+                with pytest.raises(BoardError, match="receipt evidence"):
+                    board.post_receipt_note(
+                        stores.tokens[0],
+                        "same dead end",
+                        evidence=evidence,
+                        channel="dead-ends",
+                        tags=("failure",),
+                    )
+                assert stores.rows() == rows and board.checkpoint() == head
+        assert stores.apply(A("dead_end", "a", 1, "x"))
+        assert board.checkpoint().post_count == head.post_count + 1
+    finally:
+        stores.close()
+
+
+def test_reopen_revokes_without_scanning_the_token_tuple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write lock is held during a reopen, so persisting must not search per token."""
+    stores = Stores(tmp_path / "reopen.sqlite3")
+    try:
+        for action in (PLACE_A[0], LEASE_A[0], bind("a", 1)[0]):
+            assert stores.apply(action)
+
+        def scan(*_args: Any) -> Any:
+            raise AssertionError("linear token search")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core.State, "token", scan)
+            assert stores.apply(A("reopen", "a"))
+        assert stores.rows()["tokens"] == [("a", 1, True)]
+    finally:
+        stores.close()
+
+
+def test_fleet_board_production_wiring_matches_core(tmp_path: Path) -> None:
+    """FleetBoard with its own stores: every verdict, both kinds, foreign and stale receipts."""
+    problem = _problem_stub()
+    foreign = problem.model_copy(update={"problem_id": "another-problem"})
+    path, now = tmp_path / "fleet.sqlite3", [time.time()]
+    config = FleetBoardConfig(path, KEY, cohort_id="c", board_scope="shared")
+    fleet = FleetBoard(config, "a", sanitize_untrusted_hint)
+    fleet.store._clock = fleet._coord._clock = lambda: now[0]
+    limits = core.Limits(0, 300)
+    member = core.member("a")
+    lease = core.Lease("l1", member, 0, now[0], now[0] + config.lease_ttl_s)
+    state = core.State(now[0])
+    for event in (
+        core.Place("a", core.Shard("a", "n", "c", 0, config.max_slots_per_node, 0)),
+        core.Acquire("a", lease),
+        core.Bind("t", "l1", member),
+    ):
+        decision = core.transition(state, event)
+        assert decision.accepted
+        state = decision.state
+    signed = {
+        "failure": (Verdict.FAIL, Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS),
+        "frontier": (Verdict.PASS,),
+    }
+    accepted = [(kind, verdict) for kind, allowed in signed.items() for verdict in allowed]
+    receipts: dict[tuple[str, Verdict], Any] = {}
+    stored: list[tuple[str, str, float]] = []
+    try:
+        episode = fleet.open_episode(
+            lease_id="l1", agent_id="a", vm_id="a", node_id="n", slot_index=0
+        )
+        mine, other = _attempt(problem, "mine"), _attempt(problem, "other")
+
+        def check(kind: str, verdict: Verdict, receipt: Any, want: str) -> None:
+            nonlocal state
+            evidence = core.Evidence(
+                kind,
+                (mine.attempt_id, problem.problem_id),
+                (receipt.attempt_id, receipt.problem_id),
+                verdict.value,
+            )
+            event = core.Projection("a", "t", f"{kind}:{verdict.value}", evidence, limits)
+            decision = core.transition(replace(state, now=now[0]), event)
+            assert decision.outcome == want, (kind, verdict)
+            write = fleet.post_failure if kind == "failure" else fleet.post_frontier_improvement
+            before = fleet.store.checkpoint()
+            if want in ("stale", "duplicate"):
+                error = BoardAuthError if want == "stale" else BoardValidationError
+                with pytest.raises(error):
+                    write(episode, mine, receipt)
+            else:
+                post = write(episode, mine, receipt)
+                assert (post is not None) == decision.accepted
+                if post is not None:
+                    stored.append((core.COORDINATOR, post.body, now[0]))
+            state = decision.state
+            after = fleet.store.checkpoint()
+            assert after.post_count == state.board("a").count
+            assert (after == before) == (not decision.accepted)
+            conn = sqlite3.connect(path)
+            rows = conn.execute("SELECT agent_id, body, event_ts FROM posts ORDER BY seq")
+            assert rows.fetchall() == stored
+            conn.close()
+
+        for kind in signed:
+            for verdict in Verdict:
+                for source, attempt_id in (
+                    (problem, other.attempt_id),
+                    (foreign, mine.attempt_id),
+                    (problem, mine.attempt_id),
+                ):
+                    # A metric on every verdict, so only the evidence rule can refuse.
+                    receipt = _receipt(source, attempt_id, verdict).model_copy(
+                        update={"metric_value": 2.0}
+                    )
+                    own = source is problem and attempt_id == mine.attempt_id
+                    good = own and (kind, verdict) in accepted
+                    check(kind, verdict, receipt, "ok" if good else "receipt_mismatch")
+                    receipts[kind, verdict] = receipt
+        for kind, verdict in accepted:
+            check(kind, verdict, receipts[kind, verdict], "duplicate")
+        now[0] += limits.window + 1
+        for kind, verdict in accepted:
+            check(kind, verdict, receipts[kind, verdict], "ok")
+        posts = fleet.store.read_posts(episode.token, since_seq=0)
+        assert verify_chain(posts, KEY.public_key_hex, fleet.store.checkpoint())
+        now[0] += limits.window + 1
+        fleet.close_episode(episode)
+        for event in (core.Revoke("a", token_id="t"), core.Release("a", "l1")):
+            state = core.transition(state, event).state
+        for kind, verdict in accepted:
+            check(kind, verdict, receipts[kind, verdict], "stale")
+    finally:
+        fleet.close()
