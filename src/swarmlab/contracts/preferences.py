@@ -24,7 +24,8 @@ def preference_lines(
     grouped: dict[tuple[str, str, str], list[TrajectoryRecord]] = defaultdict(list)
     for rec in prepared:
         grouped[(rec.problem_id, rec.base_sha, rec.prompt_sha256)].append(rec)
-    pairs: list[tuple[tuple[str, str, str, int, float, str, str], dict[str, object]]] = []
+    pairs: list[tuple[tuple[str, str, str, int, float, str, str], str]] = []
+    total = 0
     for (problem_id, base_sha, group_prompt_sha256), group in sorted(grouped.items()):
         problem_direction = _resolve_direction(direction, problem_id)
         ordered = sorted(group, key=lambda rec: rec.trajectory_id)
@@ -76,6 +77,11 @@ def preference_lines(
                 ]
                 if turns:
                     pair_payload[f"{side}_reasoning"] = turns
+            # Charged before the pair is kept, so the limit also bounds memory.
+            line = json.dumps(pair_payload, sort_keys=True, allow_nan=False)
+            total += len(line)
+            if total > MAX_PREFERENCE_CHARS:
+                raise ValueError(f"preference output exceeds {MAX_PREFERENCE_CHARS} characters")
             sort_key = (
                 problem_id,
                 base_sha,
@@ -85,17 +91,9 @@ def preference_lines(
                 winner.trajectory_id,
                 loser.trajectory_id,
             )
-            pairs.append((sort_key, pair_payload))
+            pairs.append((sort_key, line))
     pairs.sort(key=lambda item: item[0])
-    lines: list[str] = []
-    total = 0
-    for _, payload in pairs:
-        line = json.dumps(payload, sort_keys=True, allow_nan=False)
-        total += len(line)
-        if total > MAX_PREFERENCE_CHARS:
-            raise ValueError(f"preference output exceeds {MAX_PREFERENCE_CHARS} characters")
-        lines.append(line)
-    return lines
+    return [line for _, line in pairs]
 
 
 def _resolve_direction(

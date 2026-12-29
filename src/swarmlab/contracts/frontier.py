@@ -171,7 +171,11 @@ def compute_marginal_delta(
         if not candidate > current_best:
             return 0.0
         delta = candidate - current_best
-    if not math.isfinite(delta):
+    try:
+        finite = math.isfinite(delta)
+    except OverflowError:  # Two integers can differ by more than a float can hold.
+        finite = False
+    if not finite:
         raise ValueError("marginal delta overflowed; metric magnitudes are out of range")
     return delta if delta > 0.0 else 0.0
 

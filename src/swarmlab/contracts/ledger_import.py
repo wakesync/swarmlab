@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Final
+from typing import Final, cast
 
 from pydantic import TypeAdapter
 
@@ -73,15 +73,26 @@ _MANIFEST = "import:"
 _OLDER_RUNNERS = "stop all older runners and see docs/LEDGER_TRANSACTIONS.md"
 
 
+def _has_directory(path: Path) -> bool:
+    """False if ``path`` is absent. Anything but a real directory is refused."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise LedgerIntegrityError(f"ledger path is not a directory: {path}")
+    return True
+
+
 def _old_files(root: Path) -> dict[str, Path]:
     """Every file the import covers, keyed by its path relative to the ledger.
 
     A symlink, FIFO or directory under a record name is refused, not skipped, so
-    evidence cannot silently go missing.
+    evidence cannot silently go missing. So is a record directory that is not one.
     """
     found: dict[str, Path] = {}
     for kind in (*DB_KINDS, RELAY_DIR):
-        if not (root / kind).is_dir():
+        if not _has_directory(root / kind):
             continue
         try:
             entries = scan(root / kind, MAX_ENTRIES)
@@ -209,7 +220,12 @@ def ensure_ledger(
 ) -> None:
     """Import the file ledger once. ``audit`` also compares the old files with the import."""
     # A NaN deadline never expires, so it would wait forever. NaN fails this comparison.
-    if isinstance(timeout, bool) or not 0 <= timeout <= MAX_TIMEOUT_S:
+    seconds = cast(object, timeout)
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, int | float)
+        or not 0 <= seconds <= MAX_TIMEOUT_S
+    ):
         raise ValueError(f"timeout must be a number of seconds in [0, {MAX_TIMEOUT_S}]")
     if (root / DB_NAME).exists():
         try:
@@ -311,12 +327,17 @@ def _write_new(out: Path, name: str, body: bytes, *, durable: bool = True) -> No
 
 
 def _check_table_sizes(db: sqlite3.Connection) -> None:
-    """Bound what an export loads, without reading any body."""
+    """Bound every row and the total an export loads, before loading any of them."""
     total = 0
     for table, column in (("records", "body"), ("batches", "receipt_ids"), ("niches", "body")):
-        count, size = db.execute(
-            f"SELECT count(*), coalesce(sum(length({column})), 0) FROM {table}"
+        # ``length`` counts characters of text, but never reads the content of a blob.
+        count, size, largest = db.execute(
+            "SELECT count(*), coalesce(sum(size), 0), coalesce(max(size), 0) FROM ("
+            f"SELECT CASE typeof({column}) WHEN 'blob' THEN length({column}) "
+            f"ELSE length(CAST({column} AS BLOB)) END AS size FROM {table})"
         ).fetchone()
+        if largest > MAX_RECORD_BYTES:
+            raise ValueError(f"a row in {table} exceeds {MAX_RECORD_BYTES} bytes")
         total += int(size)
         if count > MAX_ENTRIES or total > MAX_LEDGER_BYTES:
             raise ValueError(
@@ -424,21 +445,30 @@ def export_ledger(
             raise LedgerIntegrityError(f"unknown record kind {kind!r}")
         name = f"{kind}/{validate_record_id(str(record_id))}.json"
         files[name] = _blob(body, f"record {name}")
-    relay: dict[str, list[list[str]]] = {}
+    relay: dict[str, list[str]] = {}
+    relay_bytes: dict[str, int] = {}
     for problem_id, receipt_ids in batches:
         try:
             published = _RECEIPT_IDS.validate_json(receipt_ids, strict=True)
         except ValueError as exc:
             raise LedgerIntegrityError(f"corrupt batch of problem {problem_id!r}") from exc
-        relay.setdefault(validate_record_id(str(problem_id)), []).append(published)
-    for problem_id, published_batches in relay.items():
-        files[f"{RELAY_DIR}/{problem_id}.json"] = json.dumps(published_batches).encode()
+        name = f"{RELAY_DIR}/{validate_record_id(str(problem_id))}.json"
+        batch = json.dumps(published)  # ASCII, so characters are bytes.
+        # Two bytes for the separator, or for the outer brackets of the first batch.
+        relay_bytes[name] = relay_bytes.get(name, 0) + len(batch) + 2
+        if relay_bytes[name] > MAX_RECORD_BYTES:
+            raise ValueError(f"relay file {name} exceeds {MAX_RECORD_BYTES} bytes")
+        relay.setdefault(name, []).append(batch)
+    files.update((name, f"[{', '.join(parts)}]".encode()) for name, parts in relay.items())
+    # The importer applies this limit to the same files, relay separators included.
+    if sum(map(len, files.values())) > MAX_LEDGER_BYTES:
+        raise ValueError(f"exported ledger files exceed {MAX_LEDGER_BYTES} bytes")
     files.update((name, body) for name, body in niches.items() if name not in skipped)
     with _staged(out, durable=durable) as stage:
         for name, body in files.items():
             _write_new(stage, name, body, durable=durable)
         for kind in ARTIFACT_DIRS:
-            if (root / kind).is_dir():
+            if _has_directory(root / kind):
                 _share_tree(root / kind, stage / kind, durable=durable)
     return ExportResult(skipped, stopped)
 

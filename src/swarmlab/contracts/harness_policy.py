@@ -20,7 +20,12 @@ from typing import Final, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from swarmlab.contracts._bounded import MAX_FILE_BYTES, open_nofollow, regular_stream
+from swarmlab.contracts._bounded import (
+    MAX_FILE_BYTES,
+    open_nofollow,
+    regular_stream,
+    sync_directory,
+)
 from swarmlab.contracts.hashing import canonical_sha256
 
 __all__ = [
@@ -198,12 +203,7 @@ def read_regular_file(path: Path, *, max_bytes: int) -> bytes:
 
 def fsync_dir(directory: Path) -> None:
     """Make renames, creations and removals in ``directory`` durable."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(directory, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_directory(directory)
 
 
 def write_file_atomic(path: Path, data: bytes) -> None:

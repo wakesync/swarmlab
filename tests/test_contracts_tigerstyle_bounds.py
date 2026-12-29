@@ -24,6 +24,7 @@ from swarmlab.contracts import (
     ModelInfo,
     ProblemSpec,
     SandboxKind,
+    ToolStep,
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
@@ -51,7 +52,7 @@ from swarmlab.contracts.harness_policy import (
     save_harness_policy_atomic,
     write_file_atomic,
 )
-from swarmlab.contracts.ledger_db import DB_NAME, save_niche, transaction
+from swarmlab.contracts.ledger_db import DB_NAME, append_batch, save_niche, transaction
 from swarmlab.contracts.ledger_import import ensure_ledger, export_ledger, file_view
 from swarmlab.contracts.pack_spec import PackSpecError, load_pack_spec, parse_pack_spec
 from swarmlab.contracts.preferences import preference_lines
@@ -244,6 +245,40 @@ def test_scan_counts_every_entry_and_sorts(tmp_path: Path) -> None:
         _bounded.scan(tmp_path, 2)
 
 
+def test_scan_refuses_everything_but_a_real_directory(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    (real / "sub" / "file").touch()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    (tmp_path / "dangling").symlink_to(tmp_path / "absent")
+    (tmp_path / "file").touch()
+    os.mkfifo(tmp_path / "fifo")
+    before = _open_fds()
+    for name in ("link", "dangling", "file", "fifo"):
+        with pytest.raises(OSError):
+            _bounded.scan(tmp_path / name, 8)
+    # Only the last component is refused, and entries stay usable after the close.
+    (entry,) = _bounded.scan(tmp_path / "link" / "sub", 8)
+    assert entry.name == "file" and entry.is_file(follow_symlinks=False)
+    with pytest.raises(ValueError, match="exceeds 0 entries"):
+        _bounded.scan(real, 0)
+    assert _open_fds() == before
+
+
+@pytest.mark.parametrize("name", ["fdopen", "fchmod", "fsync"])
+def test_failed_write_new_removes_only_its_own_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    (tmp_path / "kept").write_bytes(b"old")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, name, _fail)
+        with pytest.raises(OSError, match="injected"):
+            _bounded.write_new(tmp_path / "data", b"new", durable=True)
+        with pytest.raises(FileExistsError):
+            _bounded.write_new(tmp_path / "kept", b"new", durable=True)
+    assert os.listdir(tmp_path) == ["kept"] and (tmp_path / "kept").read_bytes() == b"old"
+
+
 def test_write_new_is_exclusive_and_ignores_the_umask(tmp_path: Path) -> None:
     path, link = tmp_path / "data", tmp_path / "link"
     link.symlink_to(tmp_path / "target")
@@ -405,6 +440,17 @@ def test_marginal_delta_refuses_wrong_types() -> None:
             compute_marginal_delta(cast(Any, direction), best, cast(Any, candidate))
 
 
+def test_marginal_delta_refuses_an_integer_overflow() -> None:
+    big = 10**308
+    for direction, best, candidate in (
+        (MetricDirection.MINIMIZE, big, -big),
+        (MetricDirection.MAXIMIZE, -big, big),
+    ):
+        with pytest.raises(ValueError, match="marginal delta overflowed"):
+            compute_marginal_delta(direction, best, candidate)
+        assert compute_marginal_delta(direction, candidate, best) == 0.0
+
+
 def test_frontier_bounds_records_and_permutations(monkeypatch: pytest.MonkeyPatch) -> None:
     attempts = [_attempt("a"), _attempt("b")]
     receipts = [_receipt(attempts[0], 8.0, 1), _receipt(attempts[1], 6.0, 2)]
@@ -529,6 +575,37 @@ def test_preference_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
                 preference_lines(rows, MetricDirection.MINIMIZE)
 
 
+def test_preference_output_is_refused_before_every_pair_is_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [_trajectory(1, Verdict.PASS, 1.0)]
+    turn = ToolStep(
+        step_index=0,
+        tool_name="llm.turn",
+        input_summary="",
+        output_summary="",
+        reasoning_content="because",
+    )
+    rows += [
+        _trajectory(index, Verdict.FAIL, None).model_copy(update={"steps": (turn,)})
+        for index in range(2, 52)
+    ]
+    sizes = [len(line) for line in preference_lines(rows, MetricDirection.MINIMIZE)]
+    assert len(sizes) == 50
+    # Building a payload screens the loser's one turn, so this counts payloads built.
+    built: list[str] = []
+
+    def screen(text: str) -> bool:
+        built.append(text)
+        return False
+
+    monkeypatch.setattr(preferences, "has_credential_marker", screen)
+    monkeypatch.setattr(preferences, "MAX_PREFERENCE_CHARS", sum(sizes[:2]))
+    with pytest.raises(ValueError, match="preference output exceeds"):
+        preference_lines(rows, MetricDirection.MINIMIZE)
+    assert len(built) == 3
+
+
 def test_preferences_refuse_bad_directions_and_numbers() -> None:
     good, other = _trajectory(1, Verdict.PASS, 1e308), _trajectory(2, Verdict.PASS, -1e308)
     with pytest.raises(ValueError, match="direction"):
@@ -583,6 +660,42 @@ def test_import_refuses_a_record_that_is_not_a_file(
     assert not (root / DB_NAME).exists()
 
 
+def _file(path: Path) -> None:
+    path.write_bytes(b"x")
+
+
+def _link_to_directory(path: Path) -> None:
+    target = path.parent.parent / "outside"
+    target.mkdir()
+    (target / "secret.json").write_text("{}")
+    path.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("make", [_link_to_directory, _link, _file, os.mkfifo])
+@pytest.mark.parametrize("kind", ["problems", "attempts", "receipts", "relay"])
+def test_import_refuses_a_record_directory_that_is_not_one(
+    tmp_path: Path, kind: str, make: Callable[[Path], None]
+) -> None:
+    root = _file_ledger(tmp_path / "ledger")
+    if kind != "relay":
+        (root / kind).rename(tmp_path / "moved")
+    make(root / kind)
+    with pytest.raises(LedgerIntegrityError, match="not a directory"):
+        ledger_import._old_files(root)
+    with pytest.raises(LedgerIntegrityError, match="not a directory"):
+        ensure_ledger(root)
+    assert not (root / DB_NAME).exists()
+
+
+def test_import_accepts_absent_directories_and_a_symlinked_root(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    assert ledger_import._old_files(tmp_path / "empty") == {}
+    root = _file_ledger(tmp_path / "ledger")
+    (tmp_path / "alias").symlink_to(root, target_is_directory=True)
+    ensure_ledger(tmp_path / "alias", audit=True)
+    assert (root / DB_NAME).exists()
+
+
 @pytest.mark.parametrize("name", ["MAX_ENTRIES", "MAX_RECORD_BYTES", "MAX_LEDGER_BYTES"])
 def test_import_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     root = _file_ledger(tmp_path / "ledger")
@@ -608,7 +721,7 @@ def test_import_refuses_a_truncated_record_or_relay(tmp_path: Path) -> None:
         ensure_ledger(root)
 
 
-@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -1.0, True, 10**400])
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -1.0, True, 10**400, "5", None])
 def test_import_refuses_an_unbounded_wait(tmp_path: Path, timeout: Any) -> None:
     with pytest.raises(ValueError, match="timeout"):
         ensure_ledger(tmp_path, timeout=timeout)
@@ -622,6 +735,49 @@ def test_export_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: st
     with pytest.raises(ValueError, match="exceeds"):
         export_ledger(root, tmp_path / "out")
     assert os.listdir(tmp_path) == ["ledger"]
+
+
+@pytest.mark.parametrize("table", ["records", "batches", "niches"])
+@pytest.mark.parametrize("stored", ["zeroblob(8193)", "CAST(zeroblob(8193) AS TEXT)"])
+def test_export_refuses_an_oversized_row_before_it_loads_any(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, stored: str
+) -> None:
+    root = _db_ledger(tmp_path / "ledger")
+    monkeypatch.setattr(ledger_import, "MAX_RECORD_BYTES", 8192)
+    export_ledger(root, tmp_path / "fits")
+    column = "receipt_ids" if table == "batches" else "body"
+    with transaction(root, write=True) as db:
+        save_niche(db, "niche.json", b"{}")
+        # One row only, so the total stays far below the ledger limit.
+        db.execute(
+            f"UPDATE {table} SET {column}={stored} WHERE rowid=(SELECT min(rowid) FROM {table})"
+        )
+    with pytest.raises(ValueError, match=f"row in {table} exceeds 8192 bytes"):
+        export_ledger(root, tmp_path / "out")
+    assert sorted(os.listdir(tmp_path)) == ["fits", "ledger"]
+
+
+def test_export_refuses_a_relay_file_its_importer_would_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _db_ledger(tmp_path / "ledger")
+    attempt = _attempt("a")
+    receipt_id = _receipt(attempt, 8.0, 1).receipt_id
+    with transaction(root, write=True) as db:
+        for index in range(100):
+            append_batch(db, f"extra:{index}", "toy", attempt.attempt_id, [receipt_id])
+    export_ledger(root, tmp_path / "full")
+    relay = (tmp_path / "full" / "relay" / "toy.json").read_bytes()
+    batches = json.loads(relay)
+    assert len(batches) == 102 and relay == json.dumps(batches).encode()
+    # Every row fits, and so does the relay file at exactly the limit.
+    monkeypatch.setattr(ledger_import, "MAX_RECORD_BYTES", len(relay))
+    export_ledger(root, tmp_path / "exact")
+    ensure_ledger(tmp_path / "exact", audit=True)
+    monkeypatch.setattr(ledger_import, "MAX_RECORD_BYTES", len(relay) - 1)
+    with pytest.raises(ValueError, match=r"relay file relay/toy\.json exceeds"):
+        export_ledger(root, tmp_path / "out")
+    assert sorted(os.listdir(tmp_path)) == ["exact", "full", "ledger"]
 
 
 @pytest.mark.parametrize(
@@ -676,6 +832,21 @@ def test_export_refuses_special_artifacts(tmp_path: Path, make: Callable[[Path],
     with pytest.raises(ValueError, match="not a regular file"):
         export_ledger(root, tmp_path / "out")
     assert os.listdir(tmp_path) == ["ledger"]
+
+
+@pytest.mark.parametrize("make", [_link_to_directory, _link, _file, os.mkfifo])
+@pytest.mark.parametrize("kind", ["trajectories", "transcripts"])
+def test_export_refuses_an_artifact_directory_that_is_not_one(
+    tmp_path: Path, kind: str, make: Callable[[Path], None]
+) -> None:
+    root = _db_ledger(tmp_path / "ledger")
+    if kind == "trajectories":
+        (root / kind).rename(root / "moved")
+    make(root / kind)
+    before = sorted(os.listdir(tmp_path))
+    with pytest.raises(LedgerIntegrityError, match="not a directory"):
+        export_ledger(root, tmp_path / "out")
+    assert sorted(os.listdir(tmp_path)) == before
 
 
 def test_artifact_tree_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

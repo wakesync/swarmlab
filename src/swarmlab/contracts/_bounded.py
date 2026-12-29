@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Generator, Sized
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO, Final
 
@@ -62,18 +62,31 @@ def read_exact(path: Path, max_bytes: int) -> bytes:
 
 
 def scan(directory: Path, max_entries: int) -> list[os.DirEntry[str]]:
-    """Entries sorted by name. Every entry counts, also those the caller ignores."""
+    """Entries sorted by name. Every entry counts, also those the caller ignores.
+
+    A symlinked ``directory`` is refused. The descriptor is closed on return, so
+    callers may only use an entry's name and its type without following symlinks.
+    """
     found: list[os.DirEntry[str]] = []
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if len(found) >= max_entries:
-                raise ValueError(f"directory exceeds {max_entries} entries: {directory}")
-            found.append(entry)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if len(found) >= max_entries:
+                    raise ValueError(f"directory exceeds {max_entries} entries: {directory}")
+                # Some filesystems report no type. This caches it while ``fd`` is open.
+                entry.is_dir(follow_symlinks=False)
+                found.append(entry)
+    finally:
+        os.close(fd)
     return sorted(found, key=lambda entry: entry.name)
 
 
 def write_new(path: Path, data: bytes, *, durable: bool) -> None:
-    """Create ``path`` with mode 0644. An existing file or symlink is an error."""
+    """Create ``path`` with mode 0644. An existing file or symlink is an error.
+
+    A failed write removes the file it created.
+    """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(path, flags, 0o644)
     try:
@@ -82,6 +95,10 @@ def write_new(path: Path, data: bytes, *, durable: bool) -> None:
         os.fchmod(fd, 0o644)
         if durable:
             os.fsync(fd)
+    except BaseException:
+        with suppress(OSError):
+            path.unlink()
+        raise
     finally:
         os.close(fd)
 
