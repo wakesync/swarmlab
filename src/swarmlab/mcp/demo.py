@@ -54,17 +54,13 @@ def items(value: object) -> list[Json]:
 
 
 def make_diff(path: str, old: str, new: str) -> str:
-    if (
-        len(path) > 4096
-        or len(old) + len(new) > 1048576
-        or old.count("\n") + new.count("\n") > 131072
-    ):
+    if len(path) > 4096 or len(old) + len(new) > 1048576:
         raise DemoError("diff input too large")
-    return "".join(
-        difflib.unified_diff(
-            old.splitlines(keepends=True), new.splitlines(keepends=True), f"a/{path}", f"b/{path}"
-        )
-    )
+    old_lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    if len(old_lines) + len(new_lines) > 131072:
+        raise DemoError("diff input too large")
+    return "".join(difflib.unified_diff(old_lines, new_lines, f"a/{path}", f"b/{path}"))
 
 
 class StdioClient:
@@ -83,29 +79,35 @@ class StdioClient:
             env=env,
             start_new_session=True,
         )
+        self._process_lock = threading.Lock()
         self._watchdog = threading.Timer(TIMEOUT_SECONDS, self._kill)
         self._watchdog.daemon = True
         self._watchdog.start()
         self._next_id = 0
 
     def _kill(self) -> None:
-        with suppress(ProcessLookupError):
-            os.killpg(self.process.pid, signal.SIGKILL)
+        with self._process_lock, suppress(ProcessLookupError, PermissionError):
+            if self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGKILL)
 
     def __enter__(self) -> StdioClient:
         return self
 
     def __exit__(self, *exc: object) -> None:
         assert self.process.stdin is not None and self.process.stdout is not None
-        with suppress(BrokenPipeError):
-            self.process.stdin.close()
         try:
-            self.process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self._kill()
-            self.process.wait(timeout=5)
-        self._watchdog.cancel()
-        self.process.stdout.close()
+            with suppress(BrokenPipeError):
+                self.process.stdin.close()
+            try:
+                with self._process_lock:
+                    self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._kill()
+                with self._process_lock:
+                    self.process.wait(timeout=5)
+        finally:
+            self._watchdog.cancel()
+            self.process.stdout.close()
 
     def send_raw(self, line: bytes) -> None:
         assert self.process.stdin is not None

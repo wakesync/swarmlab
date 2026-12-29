@@ -45,28 +45,35 @@ def validate_tree(value: object) -> None:
 def parent_fd(path: Path) -> Generator[int]:
     if path.name in ("", ".", "..") or ".." in path.parts or len(path.parts) > 256:
         raise OSError("invalid path")
-    tmp = Path(tempfile.gettempdir())
-    root = tmp if path.parent.is_relative_to(tmp) else Path(path.anchor or ".")
-    flags = FLAGS | os.O_DIRECTORY | os.O_PATH
+    root = Path(path.anchor or ".")
+    if tempfile.tempdir and path.parent.is_relative_to(Path(os.fsdecode(tempfile.tempdir))):
+        root = Path(os.fsdecode(tempfile.tempdir))
+    flags = FLAGS | os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY)
     fd = os.open(root.resolve(strict=True), flags)
     try:
         for part in path.parent.relative_to(root).parts:
             child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
+            old, fd = fd, child
+            os.close(old)
         yield fd
     finally:
         os.close(fd)
 
 
 def read_file(path: Path, limit: int = MAX_BYTES) -> bytes:
-    with (
-        parent_fd(path) as parent,
-        os.fdopen(os.open(path.name, FLAGS | os.O_RDONLY, dir_fd=parent), "rb") as stream,
-    ):
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise OSError("regular file required")
-        data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("input too large")
-        return data
+    if type(limit) is not int or not 0 <= limit <= MAX_BYTES:
+        raise ValueError("invalid read limit")
+    with parent_fd(path) as parent:
+        fd = os.open(path.name, FLAGS | os.O_RDONLY, dir_fd=parent)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("regular file required")
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("input too large")
+            return data

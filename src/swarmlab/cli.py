@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import sqlite3
 import stat
@@ -18,7 +19,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
@@ -163,34 +164,62 @@ def _validate_tree(value: object) -> None:
 def _parent_fd(path: Path, *, create: bool = False) -> Generator[int]:
     if path.name in ("", ".", "..") or ".." in path.parts or len(path.parts) > 256:
         raise OSError("invalid path")
-    tmp = Path(tempfile.gettempdir())
-    root = tmp if path.parent.is_relative_to(tmp) else Path(path.anchor or ".")
-    flags = _FLAGS | os.O_DIRECTORY | os.O_PATH
+    root = Path(path.anchor or ".")
+    if tempfile.tempdir and path.parent.is_relative_to(Path(os.fsdecode(tempfile.tempdir))):
+        root = Path(os.fsdecode(tempfile.tempdir))
+    flags = _FLAGS | os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY)
     fd = os.open(root.resolve(strict=True), flags)
     try:
         for part in path.parent.relative_to(root).parts:
-            if create:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_fd=fd)
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
+                child = os.open(part, flags, dir_fd=fd)
+            old, fd = fd, child
+            os.close(old)
         yield fd
     finally:
         os.close(fd)
 
 
 def _read_file(path: Path, limit: int = _MAX_BYTES) -> bytes:
-    with (
-        _parent_fd(path) as parent,
-        os.fdopen(os.open(path.name, _FLAGS | os.O_RDONLY, dir_fd=parent), "rb") as stream,
-    ):
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise OSError("regular file required")
+    if type(limit) is not int or not 0 <= limit <= _MAX_BYTES:
+        raise ValueError("invalid read limit")
+    with _parent_fd(path) as parent:
+        fd = os.open(path.name, _FLAGS | os.O_RDONLY, dir_fd=parent)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("regular file required")
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("input too large")
+            return data
+
+
+def _read_input(path: Path, limit: int = _MAX_BYTES) -> bytes:
+    # Operator inputs follow normal filesystem semantics, including /dev/stdin.
+    with path.open("rb") as stream:
         data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("input too large")
-        return data
+    if len(data) > limit:
+        raise ValueError("input too large")
+    return data
+
+
+def _owned_text(fd: int, mode: str) -> IO[str]:
+    try:
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _write_file(path: Path, text: str) -> None:
@@ -198,17 +227,37 @@ def _write_file(path: Path, text: str) -> None:
     if len(data) > _MAX_BYTES:
         raise ValueError("output too large")
     with _parent_fd(path, create=True) as parent:
+        mode = None
         try:
-            if not stat.S_ISREG(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
+            existing = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode):
                 raise OSError("regular file required")
+            mode = existing.st_mode & 0o777
         except FileNotFoundError:
             pass
-        with tempfile.NamedTemporaryFile(
-            dir=f"/proc/self/fd/{parent}", delete_on_close=False
-        ) as stream:
-            stream.write(data)
-            stream.close()
-            os.replace(stream.name, path.name, dst_dir_fd=parent)
+        name = ".out-" + secrets.token_hex(16)
+        fd = os.open(
+            name,
+            _FLAGS | os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o666 if mode is None else 0o600,
+            dir_fd=parent,
+        )
+        try:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle as stream:
+                stream.write(data)
+                stream.flush()
+                if mode is not None:
+                    os.fchmod(fd, mode)
+            os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
+            raise
 
 
 def _print_json(payload: object) -> None:
@@ -228,7 +277,7 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def _load_json_object(path: Path | None, *, allow_stdin: bool = False) -> dict[str, object]:
     try:
         if path is not None:
-            raw_text = _read_file(path).decode()
+            raw_text = _read_input(path).decode()
         elif allow_stdin:
             raw_text = sys.stdin.read(_MAX_BYTES + 1)
             if len(raw_text.encode()) > _MAX_BYTES:
@@ -738,11 +787,11 @@ def _usd_cents(text: str) -> int:
 def _ticket_stop_file(run_dir: Path) -> Path | None:
     """The STOP path this run was bound to, or None for the default one."""
     binding = run_dir / "ticket-owner.json"
-    if not binding.exists():
-        return None
     try:
         raw: object = json.loads(_read_file(binding, 65536).decode())
         _validate_tree(raw)
+    except FileNotFoundError:
+        return None
     except RecursionError as exc:
         raise ValueError("invalid owner binding") from exc
     if (
@@ -760,6 +809,7 @@ def _cmd_ticket_inspect(args: argparse.Namespace) -> int:
     from swarmlab.cluster.ticket_store import TicketStore
     from swarmlab.cluster.ticket_swarm import report_for
 
+    args.run_dir = Path(os.path.realpath(args.run_dir))
     db = args.run_dir / "tickets.sqlite"
     if not db.is_file():
         raise ValueError("missing ticket store")
@@ -959,9 +1009,10 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
     prs = GhPullRequests(args.repository) if action == "run" else None
     reviewers = [Reviewer(clients[r]) for r in ("OPUS", "NEON", "ASTRA") if r in clients]
 
+    args.run_dir = Path(os.path.realpath(args.run_dir))
     with (
         _parent_fd(args.run_dir / "owner.lock", create=True) as parent,
-        os.fdopen(
+        _owned_text(
             os.open(
                 "owner.lock", _FLAGS | os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600, dir_fd=parent
             ),
@@ -996,7 +1047,7 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
         else:
             with (
                 _parent_fd(binding) as parent,
-                os.fdopen(
+                _owned_text(
                     os.open(
                         binding.name,
                         _FLAGS | os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -1135,7 +1186,7 @@ def _cmd_export_trajectories(args: argparse.Namespace) -> int:
 
 def _cmd_import_flashprove(args: argparse.Namespace) -> int:
     results_path = Path(args.results_yaml)
-    parsed = parse_flashprove_results_yaml(_read_file(results_path, MAX_RESULTS_BYTES).decode())
+    parsed = parse_flashprove_results_yaml(_read_input(results_path, MAX_RESULTS_BYTES).decode())
     baseline = extract_cpu_verifier_baseline(
         parsed,
         result_id=args.result_id,
@@ -1150,18 +1201,11 @@ def _cmd_import_flashprove(args: argparse.Namespace) -> int:
     lock_verified = False
     if args.lock:
         lock_path = Path(args.lock)
-        with (
-            _parent_fd(lock_path) as directory,
-            os.fdopen(
-                os.open(lock_path.name, _FLAGS | os.O_RDONLY, dir_fd=directory), "rb"
-            ) as lock,
-        ):
-            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                raise _CliError("regular problem lock required")
-            try:
-                verify_problem_lock(problem, Path(f"/proc/self/fd/{lock.fileno()}"))
-            except RecursionError as exc:
-                raise _CliError("problem lock too deep") from exc
+        try:
+            # The adapter reads at most MAX_LOCK_BYTES + 1, including streams.
+            verify_problem_lock(problem, lock_path)
+        except RecursionError as exc:
+            raise _CliError("problem lock too deep") from exc
         lock_verified = True
 
     if args.ledger:
@@ -1236,7 +1280,7 @@ def _cmd_step_propose(args: argparse.Namespace) -> int:
     else:
         if args.patch_file:
             try:
-                patch_diff = _read_file(Path(args.patch_file)).decode()
+                patch_diff = _read_input(Path(args.patch_file)).decode()
             except OSError as exc:
                 raise _CliError(f"cannot read --patch-file: {exc}") from exc
         elif args.patch is not None:

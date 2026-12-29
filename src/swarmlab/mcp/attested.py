@@ -55,17 +55,17 @@ def seal_attested_eval(draft: AttestedEval, runner_key: Ed25519KeyPair) -> Attes
 def attested_ok(record: AttestedEval, runner_keys: frozenset[str]) -> bool:
     try:
         AttestedEval.model_validate(record)
-    except ValueError:
-        return False
-    return (
-        record.runner_public_key_hex in runner_keys
-        and record.record_id == content_id(ATTESTED_DOMAIN, record, "record_id")
-        and signature_ok(
-            record.runner_public_key_hex,
-            signing_bytes(ATTESTED_DOMAIN, record, "signature_b64"),
-            record.signature_b64,
+        return (
+            record.runner_public_key_hex in runner_keys
+            and record.record_id == content_id(ATTESTED_DOMAIN, record, "record_id")
+            and signature_ok(
+                record.runner_public_key_hex,
+                signing_bytes(ATTESTED_DOMAIN, record, "signature_b64"),
+                record.signature_b64,
+            )
         )
-    )
+    except (ValueError, UnicodeError):
+        return False
 
 
 class AttestedEvalImporter:

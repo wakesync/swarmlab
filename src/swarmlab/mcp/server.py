@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Buffer, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, cast
@@ -125,6 +126,19 @@ def _no_constants(name: str) -> object:
     raise ValueError(f"{name} is not JSON")
 
 
+def _id_ok(value: object) -> bool:
+    if type(value) not in (str, int):
+        return False
+    try:
+        text = str(value)
+        if len(text) > 1024:
+            return False
+        text.encode()
+        return True
+    except ValueError:
+        return False
+
+
 class McpSession:
     """One client conversation. HTTP is stateless and so skips the initialize check."""
 
@@ -150,19 +164,22 @@ class McpSession:
                 object_pairs_hook=no_duplicates,
                 parse_constant=_no_constants,
             )
-            validate_tree(message)
         except (ValueError, RecursionError):
             return _error(None, PARSE_ERROR, "invalid JSON")
         if not isinstance(message, dict):
             return _error(None, INVALID_REQUEST, "expected one JSON-RPC object")
         request = cast(dict[str, object], message)
         request_id = request.get("id")
-        id_ok = (
-            isinstance(request_id, (str, int))
-            and not isinstance(request_id, bool)
-            and len(str(request_id)) <= 1024
-        )
+        id_ok = _id_ok(request_id)
         method = request.get("method")
+        try:
+            validate_tree(request)
+        except UnicodeEncodeError:
+            if method == "tools/call" and id_ok:
+                return _error(request_id, INVALID_PARAMS, "invalid tool arguments")
+            return _error(None, PARSE_ERROR, "invalid JSON")
+        except ValueError:
+            return _error(None, PARSE_ERROR, "invalid JSON")
         if (
             request.get("jsonrpc") != "2.0"
             or not isinstance(method, str)
@@ -263,7 +280,14 @@ def encode(reply: Reply) -> bytes:
             return data
     except (ValueError, TypeError, RecursionError):
         pass
-    return json.dumps(_error(None, INTERNAL_ERROR, "invalid or oversized response")).encode()
+    request_id = reply.get("id")
+    return json.dumps(
+        _error(
+            request_id if _id_ok(request_id) else None,
+            INTERNAL_ERROR,
+            "invalid or oversized response",
+        )
+    ).encode()
 
 
 def serve_stdio(service: BountyService, reader: BinaryIO, writer: BinaryIO) -> None:
@@ -274,12 +298,9 @@ def serve_stdio(service: BountyService, reader: BinaryIO, writer: BinaryIO) -> N
             if not line.endswith(b"\n"):
                 writer.write(encode(_error(None, INVALID_REQUEST, "message too large")) + b"\n")
                 writer.flush()
-                for _ in range(4):
-                    line = reader.readline(MAX_MESSAGE_BYTES)
-                    if not line or line.endswith(b"\n"):
+                while chunk := reader.readline(65536):
+                    if chunk.endswith(b"\n"):
                         break
-                else:
-                    return
                 continue
             reply: Reply | None = _error(None, INVALID_REQUEST, "message too large")
         elif not line.strip():
@@ -411,10 +432,15 @@ class _RequestReader(io.RawIOBase):
             raise _ReadDeadline
         if self.header is not None:
             self.header.extend(memoryview(b)[:size])
-            end = self.header.find(b"\r\n\r\n", max(0, len(self.header) - size - 3))
-            if (end + 4 if end >= 0 else len(self.header)) > 65536:
+            start = max(0, len(self.header) - size - 3)
+            ends = [
+                pos + len(marker)
+                for marker in (b"\r\n\r\n", b"\n\n")
+                if (pos := self.header.find(marker, start)) >= 0
+            ]
+            if min(ends, default=len(self.header)) > 65536:
                 raise _HeadersTooLarge
-            if end >= 0:
+            if ends:
                 self.header = None
         return size
 
@@ -430,21 +456,17 @@ class _HttpHandler(BaseHTTPRequestHandler):
             super().handle()
         except (_HeadersTooLarge, _ReadDeadline) as exc:
             self.close_connection = True
-            self.connection.settimeout(1.0)
-            status = (
-                b"431 Request Header Fields Too Large"
-                if isinstance(exc, _HeadersTooLarge)
-                else b"408 Request Timeout"
-            )
-            body = encode(_error(None, INVALID_REQUEST, "HTTP request rejected"))
-            self.wfile.write(
-                b"HTTP/1.1 "
-                + status
-                + b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
-                + str(len(body)).encode()
-                + b"\r\n\r\n"
-                + body
-            )
+            with suppress(OSError):
+                self.connection.settimeout(1.0)
+                self.send_error(431 if isinstance(exc, _HeadersTooLarge) else 408)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        # Parsing can fail before the stdlib sets a usable request version.
+        self.requestline = ""
+        self.close_connection = True
+        self.request_version = self.protocol_version
+        with suppress(OSError):
+            self._send(code)
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -485,7 +507,7 @@ class _HttpHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             refusal, identity = self._authenticate()
-            raw_length = self.headers.get("Content-Length", "")
+            raw_length = self.headers.get("Content-Length", "").strip(" \t")
             if (
                 "Transfer-Encoding" in self.headers
                 or not raw_length.isascii()
