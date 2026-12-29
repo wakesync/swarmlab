@@ -5,8 +5,11 @@ from __future__ import annotations
 import errno
 import importlib.util
 import json
+import marshal
 import os
+import py_compile
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -3897,3 +3900,396 @@ for _ in range(100):
     assert (count, in_entry) == (3, True)
     count, in_entry = runner._count_nul_entries_chunk(b"ma\x00", in_entry=in_entry, count=count)
     assert (count, in_entry) == (3, False)
+
+
+# ---------------------------------------------------------------------------
+# Round 4 blind review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_round4_poisoned_pycache_variants_cannot_forge_pass_or_receipt(
+    tmp_path: Path,
+) -> None:
+    """[Opus P1] Pre-existing poisoned __pycache__/*.pyc files must never forge a pass or receipt.
+
+    Covers all three bytecode bypass variants:
+    (a) unchecked-hash .pyc for a helper module,
+    (b) forged-timestamp .pyc for a helper module,
+    (c) poisoned pytest assertion-rewrite .pyc (*pytest*.pyc) for a test file,
+    plus static-gate isolation, attacker-supplied PYTHONPYCACHEPREFIX stripping,
+    and verifying normal clean repos with benign __pycache__/*.pyc still succeed.
+    """
+    assert "PYTHONPYCACHEPREFIX" in runner._EXCLUDED_ENV_KEYS
+
+    # 1. Unit check: _build_shard_env strips inherited PYTHONPYCACHEPREFIX and pins
+    #    it to a fresh, empty runner-owned directory inside shard_tmpdir.
+    shard_tmp = tmp_path / "shard_env_tmp"
+    shard_tmp.mkdir(mode=0o700)
+    attacker_prefix = tmp_path / "attacker_pycache"
+    attacker_prefix.mkdir()
+    sanitized = runner._build_shard_env(
+        shard_tmpdir=shard_tmp,
+        source_env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPYCACHEPREFIX": str(attacker_prefix),
+        },
+    )
+    expected_prefix = shard_tmp / "pycache"
+    assert sanitized["PYTHONPYCACHEPREFIX"] == str(expected_prefix)
+    assert expected_prefix.is_dir()
+    assert list(expected_prefix.iterdir()) == []
+
+    # 2. Build a repo with three failing committed tests + .gitignore ignoring __pycache__/.
+    repo, _ = _init_git_repo(tmp_path, name="poisoned_pyc_repo", test_files=("tests/test_hash.py",))
+    (repo / ".gitignore").write_text("__pycache__/\n*.py[cod]\n", encoding="utf-8")
+    (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+
+    # (a) Helper module with unchecked-hash poisoned .pyc
+    helper_hash = repo / "tests" / "helper_hash.py"
+    helper_hash.write_text("def ok() -> bool:\n    return True\n", encoding="utf-8")
+    pyc_hash = Path(importlib.util.cache_from_source(str(helper_hash)))
+    py_compile.compile(
+        str(helper_hash),
+        cfile=str(pyc_hash),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    helper_hash.write_text(
+        "def ok() -> bool:\n    return False  # committed failure\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_hash.py").write_text(
+        "from tests.helper_hash import ok\n\ndef test_hash_helper() -> None:\n    assert ok()\n",
+        encoding="utf-8",
+    )
+
+    # (b) Helper module with forged-timestamp poisoned .pyc (exact same size & mtime)
+    helper_ts = repo / "tests" / "helper_ts.py"
+    passing_ts = "def ok() -> bool:\n    return True \n"
+    failing_ts = "def ok() -> bool:\n    return False\n"
+    assert len(passing_ts) == len(failing_ts)
+    helper_ts.write_text(passing_ts, encoding="utf-8")
+    pyc_ts = Path(importlib.util.cache_from_source(str(helper_ts)))
+    py_compile.compile(
+        str(helper_ts),
+        cfile=str(pyc_ts),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
+    orig_ts_stat = os.stat(helper_ts)
+    helper_ts.write_text(failing_ts, encoding="utf-8")
+    os.utime(helper_ts, ns=(orig_ts_stat.st_atime_ns, orig_ts_stat.st_mtime_ns))
+    (repo / "tests" / "test_ts.py").write_text(
+        "from tests.helper_ts import ok\n\ndef test_timestamp_helper() -> None:\n    assert ok()\n",
+        encoding="utf-8",
+    )
+
+    # (c) Test file with poisoned pytest assertion-rewrite .pyc (*pytest*.pyc)
+    test_rewrite = repo / "tests" / "test_rewrite.py"
+    failing_rewrite = "def test_rewrite_assert() -> None:\n    assert False\n"
+    passing_rewrite = "def test_rewrite_assert() -> None:\n    assert True \n"
+    assert len(failing_rewrite) == len(passing_rewrite)
+    test_rewrite.write_text(failing_rewrite, encoding="utf-8")
+    st_rewrite = os.stat(test_rewrite)
+    co_pass = compile(passing_rewrite, str(test_rewrite), "exec", dont_inherit=True)
+    pytest_pyc_name = f"test_rewrite.{sys.implementation.cache_tag}-pytest-{pytest.__version__}.pyc"
+    pyc_rewrite = repo / "tests" / "__pycache__" / pytest_pyc_name
+    pyc_rewrite.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        importlib.util.MAGIC_NUMBER
+        + b"\x00\x00\x00\x00"
+        + struct.pack(
+            "<LL",
+            int(st_rewrite.st_mtime) & 0xFFFFFFFF,
+            st_rewrite.st_size & 0xFFFFFFFF,
+        )
+    )
+    pyc_rewrite.write_bytes(header + marshal.dumps(co_pass))
+
+    _git(
+        repo,
+        "add",
+        ".gitignore",
+        "tests/__init__.py",
+        "tests/helper_hash.py",
+        "tests/test_hash.py",
+        "tests/helper_ts.py",
+        "tests/test_ts.py",
+        "tests/test_rewrite.py",
+    )
+    _git(repo, "commit", "-m", "commit failing tests with planted pycache")
+    # Re-apply exact forged mtime on helper_ts and test_rewrite in case git touched anything.
+    os.utime(helper_ts, ns=(orig_ts_stat.st_atime_ns, orig_ts_stat.st_mtime_ns))
+    os.utime(test_rewrite, ns=(st_rewrite.st_atime_ns, st_rewrite.st_mtime_ns))
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Sanity: git status and inspect_git_state consider benign __pycache__/*.pyc clean.
+    assert _git(repo, "status", "--porcelain") == ""
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # Positive control: bare `python3 -P -B -m pytest` WITHOUT PYTHONPYCACHEPREFIX
+    # is genuinely fooled by all three poisoned .pyc files and exits 0!
+    bare_env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+    bare_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    bare_proc = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            "-B",
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "tests/test_hash.py",
+            "tests/test_ts.py",
+            "tests/test_rewrite.py",
+        ],
+        cwd=repo,
+        env=bare_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bare_proc.returncode == 0, (
+        f"positive control failed to reproduce .pyc bypass: "
+        f"rc={bare_proc.returncode} stdout={bare_proc.stdout!r} stderr={bare_proc.stderr!r}"
+    )
+
+    # 3. Under swarm_ci_runner, PYTHONPYCACHEPREFIX defeats ALL THREE variants:
+    #    the run FAILS (3 failed) and emits NO verified receipt.
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "static_pyc.json", head_sha=head_sha, base_sha=head_sha
+    )
+    receipt_out = tmp_path / "poisoned_receipt.json"
+    code, out = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(receipt_out),
+    )
+    assert code == 1, f"poisoned __pycache__ bypassed runner: {out}"
+    assert out["ok"] is False
+    assert out["receipt_emitted"] is False
+    assert not receipt_out.exists()
+    assert out["shard_results"][0]["exit_code"] != 0
+
+    # Also verify via Python API that all 3 tests actually failed AND static gates
+    # also isolate PYTHONPYCACHEPREFIX against poisoned in-tree __pycache__/*.pyc.
+    api_receipt = tmp_path / "poisoned_api_receipt.json"
+    outcome = runner.run_shards(
+        repo_dir=repo,
+        shards=1,
+        workers=1,
+        tmp_root=tmp_path,
+        static_receipt_path=static_receipt,
+        receipt_out=api_receipt,
+    )
+    assert outcome.ok is False
+    assert outcome.receipt_emitted is False
+    assert not api_receipt.exists()
+    assert "3 failed" in outcome.shard_results[0].outcome.stdout
+
+    static_tmp_root = tmp_path / "static_pyc_tmp"
+    static_tmp_root.mkdir(mode=0o700)
+    static_results, _st_start, _st_end, static_ok = runner._execute_static_gates(
+        repo_dir=repo,
+        run_tmp_root=static_tmp_root,
+        commands_by_stage={
+            "lint": (
+                (
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import sys; sys.path.insert(0, '.'); from tests.helper_hash import ok; assert ok()",
+                ),
+            ),
+        },
+        timeout_s=15.0,
+        max_output_bytes=runner.DEFAULT_MAX_OUTPUT_BYTES,
+        run_context=runner.RunContext(),
+    )
+    assert static_ok is False
+    assert static_results["lint"].exit_code != 0
+
+    # 4. Normal clean repo with benign __pycache__/*.pyc and passing tests still emits a verified receipt.
+    clean_repo, _ = _init_git_repo(
+        tmp_path, name="benign_pyc_repo", test_files=("tests/test_ok.py",)
+    )
+    (clean_repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(clean_repo, "add", ".gitignore")
+    _git(clean_repo, "commit", "-m", "ignore pycache")
+    clean_head = _git(clean_repo, "rev-parse", "HEAD")
+    benign_pyc = Path(importlib.util.cache_from_source(str(clean_repo / "tests" / "test_ok.py")))
+    py_compile.compile(
+        str(clean_repo / "tests" / "test_ok.py"), cfile=str(benign_pyc), doraise=True
+    )
+    assert runner.inspect_git_state(clean_repo).tree_dirty is False
+
+    clean_static = _write_fast_static_receipt(
+        tmp_path / "static_clean_pyc.json", head_sha=clean_head, base_sha=clean_head
+    )
+    clean_receipt = tmp_path / "benign_pyc_receipt.json"
+    c_ok, o_ok = _run_cli(
+        "run",
+        "--repo",
+        str(clean_repo),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(clean_static),
+        "--receipt-out",
+        str(clean_receipt),
+    )
+    assert c_ok == 0, o_ok
+    assert o_ok["ok"] is True
+    assert o_ok["receipt_emitted"] is True
+    assert clean_receipt.is_file()
+
+
+def test_round4_run_git_propagates_pipe_read_eio_reaps_child_and_leaks_zero_fds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P2] Non-retryable OSError (EIO) in _run_git fails closed as io_error, not EOF."""
+    repo, _ = _init_git_repo(tmp_path, name="eio_repo", test_files=("tests/test_ok.py",))
+    # Make the working tree genuinely dirty so treating EIO as EOF would be a false-clean bug.
+    (repo / "tests" / "test_ok.py").write_text(
+        "def test_ok() -> None:\n    assert False\n", encoding="utf-8"
+    )
+    (repo / "untracked_dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+    real_popen = runner.subprocess.Popen
+    real_os_read = runner.os.read
+    fd_dir = Path("/proc/self/fd")
+
+    def _open_fd_count() -> int | None:
+        if not fd_dir.is_dir():
+            return None
+        return len(list(fd_dir.iterdir()))
+
+    # 1. Inject EIO mid-stream into _run_git: must raise SwarmCIRunnerError("io_error"),
+    #    close both pipes, reap child, and leak zero FDs.
+    streamer = _write_helper_script(
+        tmp_path / "git_eio_streamer.py",
+        """
+import sys, time
+sys.stdout.buffer.write(b" M tests/test_ok.py\\x00")
+sys.stdout.buffer.flush()
+time.sleep(30)
+""",
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    stdout_fds: set[int] = set()
+
+    def _spawn_streamer(_cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen([sys.executable, "-B", str(streamer)], **kwargs)
+        assert p.stdout is not None
+        stdout_fds.add(p.stdout.fileno())
+        spawned.append(p)
+        return p
+
+    def _read_eio(fd: int, n: int) -> bytes:
+        if fd in stdout_fds:
+            raise OSError(errno.EIO, "synthetic pipe I/O error")
+        return real_os_read(fd, n)
+
+    fds_before = _open_fd_count()
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_streamer)
+    monkeypatch.setattr(runner.os, "read", _read_eio)
+
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_eio:
+        runner._run_git(["status", "--porcelain=v1", "-z"], repo_dir=repo, timeout_s=5.0)
+    assert exc_eio.value.reason == "io_error"
+    assert "failed reading git" in exc_eio.value.message
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "child process was not reaped after EIO"
+    assert spawned[0].stdout is not None and spawned[0].stdout.closed
+    assert spawned[0].stderr is not None and spawned[0].stderr.closed
+    fds_after = _open_fd_count()
+    if fds_before is not None and fds_after is not None:
+        assert fds_after == fds_before, f"FD leak detected: before={fds_before}, after={fds_after}"
+
+    # 2. End-to-end: inspect_git_state on the dirty repo must propagate io_error (never report clean).
+    monkeypatch.setattr(runner.subprocess, "Popen", real_popen)
+    status_stdout_fds: set[int] = set()
+
+    def _capture_git_status_popen(cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(cmd, **kwargs)
+        if "status" in cmd and p.stdout is not None:
+            status_stdout_fds.add(p.stdout.fileno())
+        return p
+
+    def _read_eio_on_status(fd: int, n: int) -> bytes:
+        if fd in status_stdout_fds:
+            raise OSError(errno.EIO, "mid-stream status EIO")
+        return real_os_read(fd, n)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _capture_git_status_popen)
+    monkeypatch.setattr(runner.os, "read", _read_eio_on_status)
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_inspect:
+        runner.inspect_git_state(repo)
+    assert exc_inspect.value.reason == "io_error"
+
+    # 3. Retryable errors (EAGAIN, EWOULDBLOCK, EINTR) must be retried and succeed with normal EOF.
+    monkeypatch.setattr(runner.subprocess, "Popen", real_popen)
+    retry_queue = [
+        OSError(errno.EAGAIN, "try again"),
+        OSError(errno.EWOULDBLOCK, "would block"),
+        OSError(errno.EINTR, "interrupted"),
+    ]
+    tracked_fds: set[int] = set()
+
+    def _capture_retry_popen(cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(cmd, **kwargs)
+        if p.stdout is not None:
+            tracked_fds.add(p.stdout.fileno())
+        return p
+
+    def _read_retry_then_real(fd: int, n: int) -> bytes:
+        if fd in tracked_fds and retry_queue:
+            raise retry_queue.pop(0)
+        return real_os_read(fd, n)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _capture_retry_popen)
+    monkeypatch.setattr(runner.os, "read", _read_retry_then_real)
+    fds_retry_before = _open_fd_count()
+    proc_ok = runner._run_git(
+        ["status", "--porcelain=v1", "--untracked-files=normal", "-z"],
+        repo_dir=repo,
+        timeout_s=5.0,
+    )
+    fds_retry_after = _open_fd_count()
+    assert proc_ok.returncode == 0
+    assert retry_queue == []
+    assert b"tests/test_ok.py" in proc_ok.stdout
+    assert b"untracked_dirty.txt" in proc_ok.stdout
+    if fds_retry_before is not None and fds_retry_after is not None:
+        assert fds_retry_after == fds_retry_before
+
+
+def test_round4_pytest9_toml_config_names_rejected(tmp_path: Path) -> None:
+    """[Opus P3] Future-proof pytest 9 config names (pytest.toml, .pytest.toml) are rejected."""
+    assert "pytest.toml" in runner._IGNORED_PYTHON_AFFECTING_NAMES
+    assert ".pytest.toml" in runner._IGNORED_PYTHON_AFFECTING_NAMES
+
+    repo, _ = _init_git_repo(tmp_path, name="pytest9_repo", test_files=("tests/test_ok.py",))
+    (repo / ".gitignore").write_text("pytest.toml\n.pytest.toml\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore pytest 9 toml configs")
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    for name in ("pytest.toml", ".pytest.toml"):
+        cfg = repo / name
+        cfg.write_text("[pytest]\naddopts = ['--collect-only']\n", encoding="utf-8")
+        try:
+            assert _git(repo, "status", "--porcelain") == ""
+            state = runner.inspect_git_state(repo)
+            assert state.tree_dirty is True
+            assert f"ignored_python_artifact:{name}" in state.dirty_entries
+        finally:
+            cfg.unlink()
+    assert runner.inspect_git_state(repo).tree_dirty is False

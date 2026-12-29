@@ -225,6 +225,7 @@ _EXCLUDED_ENV_KEYS: Final[frozenset[str]] = frozenset(
         "PYTHONDEVMODE",
         "PYTHONMALLOC",
         "PYTHONEXECUTABLE",
+        "PYTHONPYCACHEPREFIX",
     }
 )
 _SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
@@ -236,7 +237,8 @@ _SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
 # Minimal trusted ignored env/cache directories skipped when scanning gitignored
 # files for Python/pytest-affecting artifacts. build/, dist/, *.egg-info, and
 # *.dist-info are intentionally NOT exempted; only direct __pycache__/*.py[co]
-# bytecode files are exempt inside __pycache__.
+# bytecode files are exempt inside __pycache__ (safe because child Python/pytest
+# processes run with PYTHONPYCACHEPREFIX redirected to an empty runner-owned dir).
 MAX_IGNORED_SCAN_ENTRIES: Final[int] = 200_000
 _IGNORED_TRUSTED_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -257,6 +259,8 @@ _IGNORED_PYTHON_AFFECTING_NAMES: Final[frozenset[str]] = frozenset(
         "conftest.py",
         "pytest.ini",
         ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "pyproject.toml",
         "setup.cfg",
         "tox.ini",
@@ -1042,19 +1046,34 @@ def _run_git(
                 raise SwarmCIRunnerError(
                     "git_timeout", f"git {cmd_label} timed out after {clean_timeout}s"
                 )
-            events = sel.select(timeout=min(POLL_INTERVAL_S, remaining))
+            try:
+                events = sel.select(timeout=min(POLL_INTERVAL_S, remaining))
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                _abort_git_child()
+                raise SwarmCIRunnerError(
+                    "io_error",
+                    f"failed polling git {cmd_label} pipes: {exc.strerror or exc}",
+                ) from exc
             for key, _mask in events:
                 stream_name = cast(str, key.data)
                 target_buf = stdout_buf if stream_name == "stdout" else stderr_buf
                 read_size = min(_PIPE_READ_CHUNK_BYTES, (clean_max_bytes + 1) - len(target_buf))
                 try:
                     chunk = os.read(key.fd, max(1, read_size))
-                except BlockingIOError:
+                except (BlockingIOError, InterruptedError):
                     continue
                 except OSError as exc:
-                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                         continue
-                    chunk = b""
+                    _abort_git_child()
+                    raise SwarmCIRunnerError(
+                        "io_error",
+                        f"failed reading git {cmd_label} {stream_name}: {exc.strerror or exc}",
+                    ) from exc
 
                 if not chunk:
                     with contextlib.suppress(Exception):
@@ -1150,10 +1169,13 @@ def _classify_ignored_entry(repo_dir: Path, raw_entry: str) -> str | None:
     - Any ignored symlink outside minimal trusted env/cache directories,
     - Any ignored nested git repository (directory containing ``.git``),
     - Any ignored ``*.egg-info`` or ``*.dist-info`` directory or file,
-    - Any ignored pytest/Python config or import-hijack file (including ``.pytest.ini``),
+    - Any ignored pytest/Python config or import-hijack file (including ``.pytest.ini``,
+      ``pytest.toml``, and ``.pytest.toml``),
     - Any ignored standalone ``.py``, ``.pyc``, ``.pyo``, ``.pyd``, ``.so``, or
       ``.pth`` file outside ``__pycache__`` (only direct ``__pycache__/*.py[co]``
-      entries are exempt) and outside minimal trusted env/cache directories.
+      entries are exempt, and child execution redirects ``PYTHONPYCACHEPREFIX`` to
+      a fresh empty runner-owned directory so in-tree ``__pycache__/*.pyc`` files
+      are never read) and outside minimal trusted env/cache directories.
     """
     is_dir_entry = raw_entry.endswith("/")
     normalized = raw_entry.replace("\\", "/").strip("/")
@@ -1885,11 +1907,26 @@ def _build_shard_env(
     plan_digest: str | None = None,
     source_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Construct a sanitized, bytecode-free, temp-isolated subprocess environment."""
+    """Construct a sanitized, bytecode-isolated, temp-isolated subprocess environment.
+
+    Sets both ``PYTHONDONTWRITEBYTECODE=1`` (disables writing ``.pyc`` files) and
+    ``PYTHONPYCACHEPREFIX`` pointing to a fresh, empty runner-owned directory inside
+    ``shard_tmpdir`` so neither CPython's importer nor pytest's assertion rewriter
+    can read pre-existing in-tree ``__pycache__/*.pyc`` bytecode.
+    """
     parent = os.environ if source_env is None else source_env
     env = {key: value for key, value in sorted(parent.items()) if _is_allowed_env_key(key)}
     tmp_str = str(shard_tmpdir)
+    abs_tmp = Path(os.path.abspath(tmp_str))
+    pycache_dir = abs_tmp / "pycache"
+    if abs_tmp.is_dir():
+        if pycache_dir.is_symlink():
+            raise SwarmCIRunnerError(
+                "symlink_rejected", f"refusing symlink pycache directory: {pycache_dir}"
+            )
+        pycache_dir.mkdir(mode=0o700, exist_ok=True)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPYCACHEPREFIX"] = str(pycache_dir)
     env["PYTHONHASHSEED"] = "0"
     env["TMPDIR"] = tmp_str
     env["TMP"] = tmp_str
@@ -2017,6 +2054,7 @@ def run_command_bounded(
         else list(clean_cmd)
     )
     child_env = dict(env)
+    fallback_pycache: Path | None = None
 
     def _start() -> subprocess.Popen[bytes]:
         return subprocess.Popen(
@@ -2032,6 +2070,10 @@ def run_command_bounded(
     sel = selectors.DefaultSelector()
     sel_closed = False
     try:
+        if not child_env.get("PYTHONPYCACHEPREFIX"):
+            fallback_pycache = Path(tempfile.mkdtemp(prefix="swarmlab-pycache-"))
+            os.chmod(fallback_pycache, 0o700)
+            child_env["PYTHONPYCACHEPREFIX"] = str(fallback_pycache)
         try:
             proc = ctx.register_or_cancel(_start)
         except OSError as exc:
@@ -2163,6 +2205,9 @@ def run_command_bounded(
         if not sel_closed:
             sel.close()
             sel_closed = True
+        if fallback_pycache is not None:
+            with contextlib.suppress(SwarmCIRunnerError, OSError):
+                _safe_cleanup_dir(fallback_pycache)
 
     elapsed = round(max(0.0, time.monotonic() - t0), 6)
     finished_dt = started_dt + timedelta(seconds=elapsed)
@@ -2893,9 +2938,11 @@ def _default_pytest_command(
 
     Passes ``-P`` (``safe_path``) so the repository working directory is never
     prepended to ``sys.path[0]`` before ``-m pytest`` resolves, ``-B`` to avoid
-    writing bytecode, and ``-c <repo_dir>/pyproject.toml`` whenever the repo has
-    a regular, git-tracked ``pyproject.toml`` so ignored config files cannot
-    override pytest options.
+    writing bytecode (paired with an isolated empty ``PYTHONPYCACHEPREFIX`` from
+    ``_build_shard_env`` so pre-existing in-tree ``__pycache__/*.pyc`` and pytest
+    assertion-rewrite caches are never read), and ``-c <repo_dir>/pyproject.toml``
+    whenever the repo has a regular, git-tracked ``pyproject.toml`` so ignored
+    config files cannot override pytest options.
     """
     cmd: list[str] = [sys.executable, "-P", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     if repo_dir is not None:
