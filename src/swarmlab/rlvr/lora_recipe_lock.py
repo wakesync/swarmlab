@@ -167,8 +167,11 @@ def _read_at(folder: int, name: str, limit: int, label: str) -> bytes:
     except OSError:
         raise Refused(f"{label}: symlink or unreadable file") from None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise Refused(f"{label}: not a regular file")
+        if info.st_size > limit:
+            raise Refused(f"{label}: file too large")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read(limit + 1)
     except OSError:

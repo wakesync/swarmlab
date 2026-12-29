@@ -49,7 +49,7 @@ from swarmlab.telemetry.schema import SourceRuntime
 from swarmlab.telemetry.store import TelemetryStore
 from test_fleet_dvr_board import CHECK_PY, NoteChat, _git
 from test_live_agent_and_rlvr import WORKER_TOKEN, FakeWorker
-from witness_signing import WITNESS_KEY, seal, sign_receipt
+from witness_signing import REJECT, WITNESS_KEY, seal, sign_receipt
 
 NOW = datetime(2026, 1, 5, 12, tzinfo=UTC)
 START = int(NOW.timestamp() * 1000)
@@ -1010,7 +1010,7 @@ def test_reads_what_the_fleet_runner_writes(tmp_path: Path, workers: list[FakeWo
         ),
         baseline_metric=1.0,
     )
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     values = [4, -1, 9]
     root = tmp_path / "live"
     FleetRunner(

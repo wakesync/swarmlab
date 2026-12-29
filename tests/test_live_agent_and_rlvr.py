@@ -107,7 +107,15 @@ from swarmlab.harness.live_agent import (
 from swarmlab.rlvr import RLVREnvClient, RLVREnvError, RLVREnvServer, verifiers_rollout_adapter
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.sandbox.protocol import TRUNCATION_MARKER
-from witness_signing import WITNESS_KEY, sign_reply
+from witness_signing import (
+    ACCEPT,
+    REJECT,
+    REJECT_CMD,
+    WITNESS_KEY,
+    checker,
+    sign_receipt,
+    sign_reply,
+)
 
 
 def _close(actual: float, expected: float) -> bool:
@@ -1508,7 +1516,7 @@ def test_rlvr_env_anti_vacuity_rejections(
     assert audit["vacuous"] is True and audit["ok"] is False
     assert sum(len(w.verifies) for w in workers) == 0
 
-    hostile_gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("true",),)))
+    hostile_gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(ACCEPT,)))
     with _rlvr_server(tmp_path, problem, workers, hostile_gate) as server:
         client = RLVREnvClient(server.url, token=ENV_TOKEN)
 
@@ -2031,10 +2039,10 @@ def test_old_shape_verify_reply_never_earns_evidence(
 def test_hostile_replay_envelope_is_checked_too(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
 
     def tamper(body: dict[str, Any], envelope: dict[str, Any]) -> None:
-        if body.get("verify_cmd") == "false":
+        if body.get("verify_cmd") == REJECT_CMD:
             envelope["patch_sha256"] = "1" * 64
 
     workers[1].on_verify = tamper
@@ -2048,7 +2056,8 @@ GUEST_AGENT = run_path(
     str(Path(__file__).resolve().parents[1] / "scripts/ticket_rootfs/swarm_vsock_agent.py")
 )
 # More than the 640 KiB the guest agent keeps of each stream.
-FLOOD = "head -c 700000 /dev/zero | tr '\\0' x"
+FLOOD = "import sys; sys.stdout.write('x'*700000)"
+FLOOD_ERR = FLOOD.replace("stdout", "stderr")
 CUT = "anti-vacuity: hostile mutant #{} output was cut (failing closed)"
 
 
@@ -2066,15 +2075,17 @@ def test_guest_truncation_marker_has_one_text() -> None:
 @pytest.mark.parametrize(
     ("command", "reason"),
     [
-        pytest.param(FLOOD, CUT.format(0), id="accepted-cut-stdout"),
-        pytest.param(f"({FLOOD}) >&2", CUT.format(0), id="accepted-cut-stderr"),
-        pytest.param(f"{FLOOD}; ({FLOOD}) >&2", CUT.format(0), id="accepted-cut-both"),
-        pytest.param(f"{FLOOD}; exit 3", CUT.format(0), id="rejected-cut-stdout"),
-        pytest.param(f"({FLOOD}) >&2; exit 3", CUT.format(0), id="rejected-cut-stderr"),
+        pytest.param(checker(FLOOD), CUT.format(0), id="accepted-cut-stdout"),
+        pytest.param(checker(FLOOD_ERR), CUT.format(0), id="accepted-cut-stderr"),
+        pytest.param(checker(f"{FLOOD}; {FLOOD_ERR}"), CUT.format(0), id="accepted-cut-both"),
+        pytest.param(checker(f"{FLOOD}; sys.exit(3)"), CUT.format(0), id="rejected-cut-stdout"),
+        pytest.param(checker(f"{FLOOD_ERR}; sys.exit(3)"), CUT.format(0), id="rejected-cut-stderr"),
+        pytest.param(checker(f"{FLOOD}; sys.exit(42)"), CUT.format(0), id="proof-cut-stdout"),
+        pytest.param(checker(f"{FLOOD_ERR}; {REJECT[-2]}"), CUT.format(0), id="proof-cut-stderr"),
         pytest.param(
-            "true", "anti-vacuity: hostile mutant #0 was accepted (exit 0)", id="accepted-short"
+            ACCEPT, "anti-vacuity: hostile mutant #0 was accepted (exit 0)", id="accepted-short"
         ),
-        pytest.param("exit 3", None, id="rejected-short"),
+        pytest.param(REJECT, None, id="rejected-short"),
     ],
 )
 def test_hostile_replay_with_cut_output_fails_closed(
@@ -2082,18 +2093,18 @@ def test_hostile_replay_with_cut_output_fails_closed(
     problem: ProblemSpec,
     workers: list[FakeWorker],
     monkeypatch: pytest.MonkeyPatch,
-    command: str,
+    command: tuple[str, ...],
     reason: str | None,
 ) -> None:
     monkeypatch.setattr(workers[1], "_bash", _guest_bash)
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("bash", "-c", command),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(command,)))
     receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
     assert receipt is not None and receipt.failure_reason == reason
     if reason is None:
         assert receipt.verdict is Verdict.PASS
-        assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+        assert receipt.evidence_level is EvidenceLevel.LIMITED
     else:
-        assert receipt.verdict is Verdict.REJECTED_VACUOUS
+        assert receipt.verdict is (Verdict.REJECTED_VACUOUS if command == ACCEPT else Verdict.ERROR)
         assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
         assert receipt.metric_value is None and receipt.metrics == {}
 
@@ -2108,12 +2119,12 @@ def test_signed_second_hostile_replay_with_cut_output_is_not_attested(
 ) -> None:
     monkeypatch.setattr(workers[1], "_bash", _guest_bash)
     workers[1].signed = True
-    second = ("bash", "-c", FLOOD) if cut else ("bash", "-c", "exit 3")
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",), second)))
+    second = checker(FLOOD) if cut else REJECT
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT, second)))
     receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
     assert receipt is not None and len(workers[1].verifies) == 3
     if cut:
-        assert receipt.verdict is Verdict.REJECTED_VACUOUS
+        assert receipt.verdict is Verdict.ERROR
         assert receipt.failure_reason == CUT.format(1)
         assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
         assert receipt.metric_value is None and receipt.metrics == {}
@@ -2127,9 +2138,9 @@ def test_signed_second_hostile_replay_with_cut_output_is_not_attested(
 
 @pytest.mark.parametrize(
     ("code", "timed_out", "reason"),
-    [(124, True, "timed out (failing closed)"), (0, False, "was accepted (exit 0)")],
+    [(124, True, "timed out (failing closed)"), (0, False, "output was cut (failing closed)")],
 )
-def test_cut_output_keeps_the_older_hostile_reasons(
+def test_cut_output_is_inconclusive_even_on_zero(
     tmp_path: Path,
     problem: ProblemSpec,
     workers: list[FakeWorker],
@@ -2138,15 +2149,15 @@ def test_cut_output_keeps_the_older_hostile_reasons(
     reason: str,
 ) -> None:
     def cut(body: dict[str, Any], envelope: dict[str, Any]) -> None:
-        if body["verify_cmd"] == "false":
+        if body["verify_cmd"] == REJECT_CMD:
             envelope["runner_receipt"].update(
                 exit_code=code, timed_out=timed_out, stderr=f"\n{TRUNCATION_MARKER}\n"
             )
 
     workers[1].on_verify = cut
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
-    assert receipt is not None and receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt is not None and receipt.verdict is Verdict.ERROR
     assert receipt.failure_reason == f"anti-vacuity: hostile mutant #0 {reason}"
 
 
@@ -2156,25 +2167,26 @@ def test_remote_acceptance_requires_explicit_true(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], value: object, hostile: bool
 ) -> None:
     def change(body: dict[str, Any], envelope: dict[str, Any]) -> None:
-        if (body["verify_cmd"] == "false") == hostile:
+        if (body["verify_cmd"] == REJECT_CMD) == hostile:
             if value is None:
                 del envelope["security_acceptance"]
             else:
                 envelope["security_acceptance"] = value
 
     workers[1].on_verify = change
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
-    assert receipt is not None and receipt.verdict is Verdict.PASS
+    assert receipt is not None and receipt.verdict is (Verdict.ERROR if hostile else Verdict.PASS)
     assert receipt.security_acceptance is False
-    assert receipt.evidence_level is EvidenceLevel.LIMITED
+    assert receipt.evidence_level is (EvidenceLevel.UNTESTED if hostile else EvidenceLevel.LIMITED)
 
 
 def test_verified_receipt_persists_daemon_environment_digest(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
     workers[1].environment_digest = "a" * 64
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    workers[1].signed = True
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     outcome = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run()
     receipt = outcome.receipt
     assert receipt is not None and receipt.verdict is Verdict.PASS
@@ -2204,7 +2216,7 @@ def test_witness_identity_same_daemon_fails_closed(
 def test_same_node_override_is_capped_at_limited(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     outcome = _live(
         problem, tmp_path, workers[0], workers[0], gate=gate, allow_same_node_witness=True
     ).run()
@@ -2739,7 +2751,11 @@ def _seed_receipt(
         replayed_from_base_sha=problem.base_sha,
         verified_at=datetime.now(UTC),
     )
-    receipt = draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+    receipt = (
+        sign_receipt(draft, problem, attempt)
+        if trusted
+        else draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+    )
     store = LedgerStore(ledger)
     store.save_problem(problem)
     store.save_attempt(attempt)
@@ -2790,7 +2806,7 @@ def test_lower_trust_receipts_never_set_hints_or_reward(
     assert "SYSTEM:" not in prompt and "[REDACTED:prompt_label]" in prompt
 
     # A verified 6 beats the trusted 4 (reward reference), not the untrusted 50.
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     outcome = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run()
     assert outcome.promoted and outcome.marginal_delta == 2.0
     assert outcome.trajectory is not None and outcome.trajectory.reward_scalar == 1.5
@@ -3652,7 +3668,7 @@ def _verdict_receipt(
         problem_id=problem.problem_id,
         verdict=verdict,
         metric_value=metric,
-        evidence_level=EvidenceLevel.VERIFIED_ORACLE if trusted else EvidenceLevel.LIMITED,
+        evidence_level=EvidenceLevel.LIMITED,
         sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
         security_acceptance=trusted,
         stdout_sha256="0" * 64,
@@ -3740,8 +3756,8 @@ def test_gate_tree_preflight(problem: ProblemSpec, mode: str) -> None:
     _git(repo, "commit", "-qm", "unsupported entry")
     pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
     plain = pinned.model_copy(update={"allowed_paths": ("value.txt",)})
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
-    assert gate.hostile_commands == ("false",)
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
+    assert gate.hostile_commands == (REJECT_CMD,)
     with pytest.raises(ValueError, match=mode):
         gate.preflight(plain)
     _git(repo, "rm", "--cached", "spec.dfy")
@@ -4036,7 +4052,7 @@ def test_async_witness_releases_slot_and_drains(
                 FleetTask(
                     problem,
                     RepoSource.from_problem(problem),
-                    gate=PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),))),
+                    gate=PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,))),
                 ),
             ),
             worker_urls=tuple(w.url for w in workers),
@@ -4192,7 +4208,7 @@ def test_replay_shutdown_during_primary(
         release.wait(5)
 
     workers[1].on_verify = block
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     config = FleetConfig(
         tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate=gate),),
         worker_urls=tuple(w.url for w in workers),
@@ -5073,7 +5089,7 @@ def test_transport_retry_budget(
     bad, peer = sorted(workers[1:], key=lambda w: w.url)
     bad.jailed_verify = peer.jailed_verify = True
     bad.signed = peer.signed = True
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     runner = FleetRunner(
         FleetConfig(
             tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate),),
@@ -6011,3 +6027,171 @@ def test_delete_session_allows_for_cgroup_drain() -> None:
         client.delete_session("a" * 32)
     assert request.call_args.args[0].get_method() == "DELETE"
     assert request.call_args.kwargs["timeout"] == 90.0
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_hostile_crashes_never_score(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    signed: bool,
+) -> None:
+    from witness_signing import CHECKER_FAILURES, broken_checker
+
+    monkeypatch.setattr(workers[1], "_bash", _guest_bash)
+    workers[1].signed = signed
+    for i, script in enumerate(CHECKER_FAILURES):
+        gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(broken_checker(script),)))
+        outcome = _live(problem, tmp_path / str(i), workers[0], workers[1], gate=gate).run()
+        r = outcome.receipt
+        assert r is not None and r.verdict is Verdict.ERROR, (script, r)
+        assert "hostile mutant #0 inconclusive" in (r.failure_reason or "")
+        assert (
+            r.metric_value is None and not r.metrics and r.evidence_level is EvidenceLevel.UNTESTED
+        )
+        assert not r.hostile_attestations and not r.signature_hex and not outcome.promoted
+        assert learning_reward(problem, r) is None
+        assert len(workers[1].verifies) == 2 * (i + 1)
+
+
+@pytest.mark.parametrize("fault", ["mixed", "reused-run", "accepted", "crash"])
+def test_hostile_suite_cannot_downgrade_bad_proof(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], fault: str
+) -> None:
+    worker = workers[1]
+    worker.signed = True
+    first: list[str] = []
+
+    def tamper(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        if not body.get("hostile_parent_nonce"):
+            return
+        if not first:
+            first.append(envelope["runner_receipt"]["run_id"])
+        elif fault == "reused-run":
+            envelope["runner_receipt"]["run_id"] = first[0]
+            sign_reply(body, envelope)
+        elif fault == "mixed":
+            for key in (
+                "signature_hex",
+                "signer_pubkey_hex",
+                "envelope_signature_hex",
+                "request_nonce",
+            ):
+                envelope.pop(key)
+
+    worker.on_verify = tamper
+    second = {"accepted": ACCEPT, "crash": checker("raise SystemExit(1)")}.get(fault, REJECT)
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT, second, REJECT)))
+    result = _live(problem, tmp_path, workers[0], worker, gate=gate).run()
+    r = result.receipt
+    assert r is not None and r.verdict is (
+        Verdict.REJECTED_VACUOUS if fault == "accepted" else Verdict.ERROR
+    )
+    assert r.metric_value is None and not r.metrics and r.evidence_level is EvidenceLevel.UNTESTED
+    assert r.signature_hex is None and r.hostile_attestations is None and not result.promoted
+    assert len(worker.verifies) == (4 if fault == "reused-run" else 3)
+    if fault == "reused-run":
+        assert r.failure_reason == "invalid signed hostile proof"
+
+
+def test_inconclusive_replicate_blocks_candidate(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.core.relay import Policy
+
+    witness = workers[1]
+    witness.signed = True
+    execute = witness._bash
+    replays = 0
+
+    def evaluate(cwd: Path, cmd: str, timeout: int) -> tuple[int, str, str, bool]:
+        nonlocal replays
+        if cmd == REJECT_CMD:
+            replays += 1
+            if replays == 2:
+                return 1, "", "missing dependency", False
+        return execute(cwd, cmd, timeout)
+
+    monkeypatch.setattr(witness, "_bash", evaluate)
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
+    outcome = _live(
+        problem, tmp_path, workers[0], witness, gate=gate, policy=Policy(quorum=2)
+    ).run()
+    assert outcome.replicates == replays == 2 and len(witness.verifies) == 4
+    assert outcome.receipt and outcome.receipt.verdict is Verdict.ERROR
+    assert outcome.candidate is None and not outcome.promoted
+    assert learning_reward(problem, outcome.receipt) is None
+
+
+def test_inconclusive_checker_stops_fleet(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(checker("import no_such_module"),)))
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate=gate),),
+        worker_urls=tuple(w.url for w in workers),
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=3,
+        llm_factory=lambda i: ScriptedChat(i + 3),
+    )
+    assert config.max_consecutive_errors == 20
+    summary = FleetRunner(dataclasses.replace(config, max_consecutive_errors=1)).run()
+    assert summary.errors == 1 and summary.passed == summary.rejected == 0
+    assert summary.stop_reason == "too many consecutive errors"
+    assert len(workers[1].verifies) == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("mixed", "inconsistent signing"),
+        ("timeout", "timed out"),
+        ("weak-accept", "without the primary run's security acceptance"),
+        ("bad-capped", "invalid signed hostile proof"),
+        ("stronger", "differ in security acceptance"),
+    ],
+)
+def test_hostile_proof_preconditions(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], case: str, reason: str
+) -> None:
+    capped = case == "bad-capped"
+    worker = workers[0] if capped else workers[1]
+    worker.signed = case in ("stronger", "bad-capped")
+    primary_runs: list[str] = []
+
+    def alter(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        run = envelope["runner_receipt"]
+        if not body.get("hostile_parent_nonce"):
+            primary_runs.append(run["run_id"])
+            if case == "stronger":
+                envelope["security_acceptance"] = False
+                sign_reply(body, envelope)
+            return
+        if case == "mixed":
+            # Unsigned primary followed by a valid signed mutant.
+            sign_reply(body, envelope)
+        elif case == "timeout":
+            run["timed_out"] = True
+        elif case == "weak-accept":
+            envelope["security_acceptance"] = False
+        elif capped:
+            run["run_id"] = primary_runs[0]
+            sign_reply(body, envelope)
+
+    worker.on_verify = alter
+    gate = PatchGuardGate(
+        AntiVacuityConfig(hostile_commands=(ACCEPT if case == "weak-accept" else REJECT,))
+    )
+    result = _live(
+        problem, tmp_path, workers[0], worker, gate=gate, allow_same_node_witness=capped
+    ).run()
+    receipt = result.receipt
+    assert receipt and receipt.verdict is Verdict.ERROR
+    assert reason in (receipt.failure_reason or "")
+    assert receipt.evidence_level is EvidenceLevel.UNTESTED and not result.promoted
+    assert receipt.signature_hex is None and receipt.hostile_attestations is None
+    assert not receipt.metrics and receipt.metric_value is None

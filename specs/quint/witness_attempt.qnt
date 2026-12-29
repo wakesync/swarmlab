@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/sandbox_witness.py, src/swarmlab/sandbox/witness.py
-// last_checked_digest: 82fe30ce3a06a509213e4af62d0589311c27b30de49df268c92feefb8462a138
+// last_checked_digest: 75488082f03d0513e04270cbc92b82de4dceb9fb08aba3456f2b91c75d6343ea
 // One in-process verify_attempt. Git, scanners, hashing and the verifier are observations.
 // Token "a" is the patch of the attempt, "b" any other bytes. Up to two hostile mutants.
 module witness_attempt {
@@ -11,6 +11,7 @@ module witness_attempt {
     strong: false, primary: "", mutant: "", refused: false, cause: "", verdict: "", evidence: "untested" }
   action init = s' = empty
   pure val runs = Set("zero", "nonzero", "cut", "killed", "timeout")
+  pure val mutantRuns = Set("proven", "accepted", "inconclusive", "cut", "killed", "timeout")
   pure def plain(ops: Set[str]): Set[Event] = ops.map(o => { op: o, v: "" })
   pure def ran(ops: Set[str]): Set[Event] =
     ops.map(o => Set({ op: o, v: "strong" }, { op: o, v: "weak" })).flatten()
@@ -18,7 +19,7 @@ module witness_attempt {
   pure val events = Set("0", "1", "2").map(n => { op: "begin", v: n })
     .union(Set("a", "b").map(p => { op: "ok", v: p }))
     .union(plain(Set("ok", "scan", "hostile", "policy", "raised")))
-    .union(ran(runs.union(Set("falseAccept"))))
+    .union(ran(runs.union(Set("falseAccept")).union(mutantRuns)))
   pure def expected(x: Attempt): Set[Event] =
     if (x.phase == "start") events.filter(e => e.op == "begin")
     else if (x.phase == "static") plain(Set("ok", "scan", "hostile", "policy"))
@@ -26,7 +27,7 @@ module witness_attempt {
     else if (x.phase == "apply") plain(Set("scan", "hostile", "policy", "raised"))
       .union(Set("a", "b").map(p => { op: "ok", v: p }))
     else if (x.phase == "primary") ran(runs.union(Set("falseAccept"))).union(plain(Set("raised")))
-    else if (x.phase == "mutant") ran(runs).union(plain(Set("raised")))
+    else if (x.phase == "mutant") ran(mutantRuns).union(plain(Set("raised")))
     else if (x.phase == "judge")
       plain(if (x.primary == "zero") Set("ok", "policy", "raised") else Set("ok", "raised"))
     else Set()
@@ -34,19 +35,23 @@ module witness_attempt {
     { ...x, phase: "done", cause: why, verdict: verdict }
   pure def challenge(x: Attempt, e: Event, bug: str): Attempt = {
     val seen = if (x.strong and e.v == "weak") "weaker" else e.op
-    val holds = seen == "nonzero" or (seen == "cut" and bug == "countCut")
+    val holds = seen == "proven" or (seen == "cut" and bug == "countCut")
+      or (seen == "inconclusive" and bug == "countInconclusive")
     val held = if (holds) x.held + 1 else x.held
     { ...x, mutant: seen, refused: not(holds), held: held,
       phase: if (holds and held < x.mutants) "mutant" else "judge" }
   }
   pure def judge(x: Attempt, bug: str): Attempt = {
     val refused = x.refused and bug != "ignoreRefusal"
-    val verdict = if (x.primary == "zero") (if (refused) "rejected_vacuous" else "pass")
+    val refusal = if (x.mutant == "accepted" or bug == "blameCheckerFailure")
+      "rejected_vacuous" else "error"
+    val verdict = if (x.primary == "zero") (if (refused) refusal else "pass")
       else if (x.primary == "timeout") "timeout"
       else if (x.primary == "falseAccept") "rejected_vacuous" else "fail"
-    val challenged = x.held == x.mutants and (x.mutants > 0 or bug == "unchallenged")
+    val inflated = (x.mutants == 0 and bug == "unchallenged")
+      or (x.held > 0 and x.held == x.mutants and bug == "unsignedOracle")
     { ...x, phase: "done", passed: x.passed + 16, cause: "ok", verdict: verdict,
-      evidence: if (verdict != "pass") "untested" else if (x.strong and challenged) "oracle" else "limited" }
+      evidence: if (verdict != "pass") "untested" else if (x.strong and inflated) "oracle" else "limited" }
   }
   pure def perform(x: Attempt, e: Event, bug: str): Attempt =
     if (e.op == "begin") { ...x, phase: "static",
@@ -73,7 +78,7 @@ module witness_attempt {
   pure def success(x: Attempt): Event =
     if (x.phase == "apply") { op: "ok", v: x.patch }
     else if (x.phase == "primary") { op: "zero", v: "strong" }
-    else if (x.phase == "mutant") { op: "nonzero", v: "strong" }
+    else if (x.phase == "mutant") { op: "proven", v: "strong" }
     else { op: "ok", v: "" }
   action protocol(bug: str): bool = {
     nondet e = events.oneOf()
@@ -103,24 +108,26 @@ module witness_attempt {
     s.cause == "ok" implies and {
       (s.verdict == "timeout") == (s.primary == "timeout"),
       (s.verdict == "fail") == Set("nonzero", "cut", "killed").contains(s.primary),
-      s.primary == "falseAccept" implies s.verdict == "rejected_vacuous"
+      s.primary == "falseAccept" implies s.verdict == "rejected_vacuous",
+      (s.primary == "zero" and s.verdict != "pass") implies
+        (s.refused and s.verdict == (if (s.mutant == "accepted") "rejected_vacuous" else "error"))
     }
   }
   // Whatever ran, ran on the patch that the receipt names.
   val inv_patch_bound = (s.primary != "" or s.phase == "primary") implies s.applied == s.patch
   val inv_pass_complete = s.verdict == "pass" implies
     (s.primary == "zero" and not(s.refused) and s.held == s.mutants)
-  val inv_mutant_conclusive = s.refused == not(Set("", "nonzero").contains(s.mutant))
-  val inv_evidence = s.evidence == (if (s.verdict != "pass") "untested"
-    else if (s.strong and s.mutants > 0 and s.held == s.mutants) "oracle" else "limited")
+  val inv_mutant_conclusive = s.refused == not(Set("", "proven").contains(s.mutant))
+  val inv_evidence = s.evidence == (if (s.verdict == "pass") "limited" else "untested")
 
-  val oraclePass = s.evidence == "oracle" and s.held == 2
+  val strongProvenLimited = s.strong and s.held == 2 and s.verdict == "pass" and s.evidence == "limited"
   val unchallengedPass = s.verdict == "pass" and s.strong and s.mutants == 0
   val weakPass = s.verdict == "pass" and not(s.strong) and s.held > 0
-  val mutantAccepted = s.verdict == "rejected_vacuous" and s.mutant == "zero"
-  val mutantCut = s.verdict == "rejected_vacuous" and s.mutant == "cut"
-  val mutantWeaker = s.verdict == "rejected_vacuous" and s.mutant == "weaker"
-  val mutantRaised = s.verdict == "error" and s.passed == 15
+  val mutantAccepted = s.cause == "ok" and s.verdict == "rejected_vacuous" and s.mutant == "accepted"
+  val mutantCut = s.cause == "ok" and s.verdict == "error" and s.mutant == "cut"
+  val mutantWeaker = s.cause == "ok" and s.verdict == "error" and s.mutant == "weaker"
+  val mutantInconclusive = s.cause == "ok" and s.verdict == "error" and s.held == 1 and s.mutant == "inconclusive"
+  val mutantRaised = s.cause == "raised" and s.verdict == "error" and s.passed == 15 and not(s.refused) and s.held < s.mutants and s.primary == "zero"
   val primaryCut = s.verdict == "fail" and s.primary == "cut"
   val timedOut = s.verdict == "timeout"
   val falseAccept = s.cause == "ok" and s.primary == "falseAccept"
@@ -136,4 +143,7 @@ module witness_attempt {
   action ignoreRefusal = protocol("ignoreRefusal")
   action countCut = protocol("countCut")
   action unchallenged = protocol("unchallenged")
+  action countInconclusive = protocol("countInconclusive")
+  action blameCheckerFailure = protocol("blameCheckerFailure")
+  action unsignedOracle = protocol("unsignedOracle")
 }

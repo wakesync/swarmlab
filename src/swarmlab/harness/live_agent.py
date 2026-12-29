@@ -32,7 +32,7 @@ report explicit boolean backend acceptance, or evidence is capped at LIMITED.
 came from the worker ``/v1/verify`` endpoint and its attestation fields report
 ``network_mode == "none"``, ``rootfs_read_only`` and ``guest_uid == 1000``.
 Any mismatch fails closed as ``Verdict.ERROR``. ``VERIFIED_ORACLE`` additionally
-requires at least one Surface C hostile command, matching the local Witness.
+requires signed positive rejection of every command in a nonempty Surface C suite.
 """
 
 from __future__ import annotations
@@ -129,13 +129,18 @@ from swarmlab.contracts.models import (
     HostileAttestation,
     hostile_set_digest,
     pubkey_is_trusted,
+    receipt_evidence_supported,
     verify_ed25519_signature,
     verify_receipt_signature,
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
 )
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
-from swarmlab.contracts.witness_output import observe_verifier_output, parse_stdout_metrics
+from swarmlab.contracts.witness_output import (
+    hostile_observation,
+    observe_verifier_output,
+    parse_stdout_metrics,
+)
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness import stale_patch
@@ -1262,6 +1267,9 @@ def check_verify_envelope(
                 metric_key=call.metric_key,
                 parse_mode=call.parse_mode,
                 hostile=call.hostile_parent_nonce is not None,
+                stderr=result.stderr,
+                firecracker_rc=result.runner.firecracker_rc,
+                hostile_set_sha256=call.hostile_set_sha256,
             )
             rcpt_payload = witness_receipt_signing_payload(
                 daemon_id=result.daemon_id,
@@ -4219,6 +4227,7 @@ def verify_with_remote_witness(
     setup_rejected = False
     hostile_set = hostile_set_digest([sha256_utf8(c) for c in hostile]) if hostile else None
     attestations: list[HostileAttestation] = []
+    acceptance_mismatch = False
     local_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
 
     def attest(
@@ -4430,16 +4439,37 @@ def verify_with_remote_witness(
                     if mutant_error is not None:
                         attestation_error = f"hostile mutant #{hostile_runs - 1}: {mutant_error}"
                         raise _WitnessRejected(attestation_error)
-                    if mutant.timed_out:
-                        vacuous = f"hostile mutant #{hostile_runs - 1} timed out (failing closed)"
-                    elif mutant.exit_code == 0:
-                        vacuous = f"hostile mutant #{hostile_runs - 1} was accepted (exit 0)"
-                    elif _GUEST_TRUNCATION_MARKER in mutant.stderr:
-                        # The exit code may hide an acceptance, so this is no rejection.
-                        vacuous = (
-                            f"hostile mutant #{hostile_runs - 1} output was cut (failing closed)"
+                    index = hostile_runs - 1
+                    if (primary.signature_hex is None) != (mutant.signature_hex is None):
+                        raise _WitnessRejected(f"hostile mutant #{index}: inconsistent signing")
+                    cut = _GUEST_TRUNCATION_MARKER in mutant.stderr
+                    observation = hostile_observation(
+                        command,
+                        mutant.stdout,
+                        stderr=mutant.stderr,
+                        exit_code=mutant.exit_code,
+                        timed_out=mutant.timed_out,
+                        truncated=cut,
+                        clean=mutant.runner.firecracker_rc == 0,
+                    )
+                    if primary.security_acceptance and not mutant.security_acceptance:
+                        detail = "ran without the primary run's security acceptance"
+                    elif observation == "proven":
+                        acceptance_mismatch |= (
+                            primary.security_acceptance != mutant.security_acceptance
                         )
-                    if vacuous is not None:
+                        detail = None
+                    elif observation == "accepted":
+                        vacuous = f"hostile mutant #{index} was accepted (exit 0)"
+                        break
+                    elif mutant.timed_out:
+                        detail = "timed out"
+                    elif cut:
+                        detail = "output was cut"
+                    else:
+                        detail = f"inconclusive (exit {mutant.exit_code})"
+                    if detail is not None:
+                        failure = f"anti-vacuity: hostile mutant #{index} {detail} (failing closed)"
                         break
                     if mutant.signature_hex is not None and mutant.request_nonce is not None:
                         attestations.append(
@@ -4452,7 +4482,10 @@ def verify_with_remote_witness(
                                 signature_hex=mutant.signature_hex,
                             )
                         )
-                if vacuous is not None:
+                if failure is not None:
+                    verdict = Verdict.ERROR
+                    metric, metrics = None, {}
+                elif vacuous is not None:
                     verdict = Verdict.REJECTED_VACUOUS
                     failure = "anti-vacuity: " + vacuous
                     metric, metrics = None, {}
@@ -4495,7 +4528,9 @@ def verify_with_remote_witness(
         and not same_host_fallback
     )
     evidence = max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance)
-    if evidence is EvidenceLevel.VERIFIED_ORACLE and not hostile:
+    if evidence is EvidenceLevel.VERIFIED_ORACLE and (
+        not hostile or primary is None or primary.signature_hex is None
+    ):
         evidence = EvidenceLevel.LIMITED
     failure_text = _scrubbed(failure, 4096) if failure else None
     if primary is None:
@@ -4558,6 +4593,29 @@ def verify_with_remote_witness(
         ),
     )
     if signed and not verify_receipt_signature(draft):
+        # A deliberate same-host cap changes the signed acceptance bit. Check the
+        # original proof before stripping it; never downgrade a broken hostile PASS.
+        if hostile and verdict is Verdict.PASS and primary is not None:
+            original = draft.model_copy(update={"security_acceptance": primary.security_acceptance})
+            if not (
+                (same_host_fallback or allow_same_node_witness)
+                and verify_receipt_signature(original)
+            ):
+                draft = draft.model_copy(
+                    update={
+                        "verdict": Verdict.ERROR,
+                        "evidence_level": EvidenceLevel.UNTESTED,
+                        "metric_value": None,
+                        "metrics": {},
+                        "timing_samples_s": None,
+                        "warmup_samples_s": None,
+                        "failure_reason": (
+                            "signed primary and hostile replay differ in security acceptance"
+                            if acceptance_mismatch
+                            else "invalid signed hostile proof"
+                        ),
+                    }
+                )
         # The coordinator reached a different conclusion than the Witness signed, for
         # example a same-host cap or an accepted mutant. Never attach that signature.
         draft = draft.model_copy(
@@ -4620,13 +4678,7 @@ def is_eligible_receipt(
         and receipt.evidence_level >= floor
     ):
         return False
-    must_verify = (
-        require_signed
-        or trusted_witness_pubkeys is not None
-        or receipt.signature_hex is not None
-        or receipt.signer_pubkey_hex is not None
-    )
-    return not must_verify or verify_receipt_signature(
+    return receipt_evidence_supported(
         receipt,
         trusted_pubkeys=trusted_witness_pubkeys,
         require_signed=require_signed,

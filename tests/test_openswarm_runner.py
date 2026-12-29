@@ -290,13 +290,14 @@ def test_attested_microvm_happy_path_and_command_flags(
     backend = OpenSwarmBackend(jailed_runner=runner)
 
     assert backend.is_available()
-    # VERIFIED_ORACLE needs a Surface C hostile mutant on top of the jail; the
-    # mutant command must be rejected (non-zero exit) inside the same microVM.
-    hostile = AntiVacuityConfig(hostile_commands=((sys.executable, "-c", "raise SystemExit(1)"),))
+    from witness_signing import REJECT
+
+    # Both runs must succeed under the protocol, but this path signs no proof.
+    hostile = AntiVacuityConfig(hostile_commands=(REJECT,))
     receipt = verify_attempt(problem, attempt, repo, backend, anti_vacuity=hostile)
     assert receipt.verdict == Verdict.PASS
     assert receipt.metric_value == 7.0
-    assert receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.evidence_level == EvidenceLevel.LIMITED
     assert receipt.sandbox_kind == SandboxKind.OPENSWARM_FIRECRACKER
     assert receipt.security_acceptance is True
     assert receipt.allow_unsandboxed_reason is None

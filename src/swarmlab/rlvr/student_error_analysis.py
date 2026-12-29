@@ -14,8 +14,8 @@ counted as ``other``; anything else is refused. ``unlabelled`` is reserved for m
 modes. All other fields are refused, so task and answer bodies cannot reach a report.
 """
 
+import contextlib
 import json
-import os
 import re
 import stat
 from collections import Counter, defaultdict
@@ -29,8 +29,15 @@ from typing import cast
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.rlvr import distill as d
 from swarmlab.rlvr import gym_eval as g
+from swarmlab.rlvr._bounded import (
+    fsync_dir_nofollow,
+    loads_strict_json,
+    open_bounded_regular_stream,
+    write_new_file_nofollow,
+)
 
 MAX_LINE = 2048
+MAX_PREDICTIONS_BYTES = 32 << 20
 SAMPLES = 32
 ARMS = "ABCD"
 EXCLUDED = ("infra_error", "timeout")
@@ -116,7 +123,7 @@ def _parse(line: bytes) -> tuple[Row, g.Row]:
     try:
         if len(line) > MAX_LINE:
             raise ValueError
-        raw: object = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
+        raw: object = loads_strict_json(line.decode("utf-8"), object_pairs_hook=_unique)
         if not isinstance(raw, dict):
             raise ValueError
         row = cast(g.Row, raw)
@@ -158,10 +165,19 @@ def _read(path: Path, gym: g.Gym) -> tuple[Cells, list[g.Row]]:
     }
     cells: Cells = {}
     raws: list[g.Row] = []
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(_safe(path), flags), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise Refusal("expected regular file")
+    checked = _safe(path)
+    try:
+        stream = open_bounded_regular_stream(
+            checked,
+            max_bytes=MAX_PREDICTIONS_BYTES,
+            refuse_ancestor_symlinks=False,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "exceeds maximum" in msg:
+            raise Refusal("input file too large") from None
+        raise Refusal("expected regular file") from None
+    with stream:
         while line := stream.readline(MAX_LINE + 1):
             number = len(cells) + 1
             try:
@@ -485,8 +501,14 @@ def publish(report: Report, output: Path) -> None:
     _safe(output)
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)
-        (stage / "report.json").write_text(
-            json.dumps(asdict(report), sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+        write_new_file_nofollow(
+            stage,
+            "report.json",
+            (json.dumps(asdict(report), sort_keys=True, allow_nan=False) + "\n").encode("utf-8"),
+            mode=0o644,
         )
-        (stage / "report.md").write_text(markdown(report), encoding="utf-8")
+        write_new_file_nofollow(stage, "report.md", markdown(report).encode("utf-8"), mode=0o644)
+        fsync_dir_nofollow(stage)
         atomic_place_new(stage, output)
+        with contextlib.suppress(OSError):
+            fsync_dir_nofollow(output.parent)

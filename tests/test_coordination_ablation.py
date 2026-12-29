@@ -102,8 +102,8 @@ def study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Row:
             "llm-url": ["https://router.example"],
             "price": ["m=1,2"],
             "hostile-cmd": [
-                "python3 check.py --mutant zero",
-                "python3 check.py --mutant 'bad proof'",
+                "python3 check.py --mutant zero --swarmlab-hostile-v1",
+                "python3 check.py --mutant 'bad proof' --swarmlab-hostile-v1",
             ],
             "witness-pubkey": [WITNESS_KEY.public_key_hex],
         },
@@ -942,7 +942,15 @@ def test_exportability_gate(study: Row, tmp_path: Path, capsys: pytest.CaptureFi
             a.main(live)
         assert a.main([*cmd, "--report", "--router-events", str(root / "router.jsonl")]) == 0
         assert not json.loads(capsys.readouterr().out)["srps_exportable"]
-    for stub in (" ", "false", "exit 1", "exit 0"):
+    for stub in (
+        " ",
+        "false",
+        "exit 1",
+        "exit 0",
+        "python3 old.py",
+        "false --swarmlab-hostile-v1",
+        "check; exit 42 --swarmlab-hostile-v1",
+    ):
         study["fleet"]["hostile-cmd"] = [stub]
         with pytest.raises(ValueError, match="stub"):
             a.plan(a.Study.model_validate(study), root)
@@ -1877,8 +1885,8 @@ class SigningWitness(StubWorker):
             runner_receipt=dict(
                 run_id=uuid.uuid4().hex,
                 node=self.node,
-                exit_code=int(hostile),
-                stdout="" if hostile else json.dumps(data) + "\n",
+                exit_code=42 if hostile else 0,
+                stdout="SWARMLAB-HOSTILE-V1 REJECT\n" if hostile else json.dumps(data) + "\n",
                 stderr="",
                 vm_wall_ms=5.0,
                 total_ms=6.0,

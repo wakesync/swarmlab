@@ -34,12 +34,11 @@ be left out, and so may hardware or concurrency, which withholds only the latenc
 are refused. Errors name the input and a fixed reason, never its content or path.
 """
 
+import contextlib
 import hashlib
 import json
 import math
-import os
 import re
-import stat
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
@@ -51,6 +50,13 @@ from typing import cast
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.harness._secret_guard import detect_credential
 from swarmlab.rlvr import gym_eval as g
+from swarmlab.rlvr._bounded import (
+    fsync_dir_nofollow,
+    is_finite_number,
+    loads_strict_json,
+    read_bounded_bytes,
+    write_new_file_nofollow,
+)
 from swarmlab.rlvr.distill import canonical_problem_id
 
 SCHEMA = "swarmlab-gym-eval-card/v1"
@@ -153,16 +159,11 @@ def _unique(items: list[tuple[str, object]]) -> Object:
     return result
 
 
-def _no_constant(_: str) -> object:
-    raise ValueError("NaN or infinity")
-
-
 def _decode(data: bytes) -> object:
     try:
-        return json.loads(
+        return loads_strict_json(
             data.decode("utf-8"),
             object_pairs_hook=_unique,
-            parse_constant=_no_constant,
         )
     except RecursionError:
         raise ValueError("nested too deeply") from None
@@ -200,9 +201,9 @@ def _integer(value: object, low: int = 0, high: int = MAX_MEASURE) -> int:
 def _measure(name: str, value: object) -> float:
     if name.endswith("_tokens"):
         return _integer(value)
-    if type(value) not in (int, float) or not 0 <= cast(float, value) <= MAX_MEASURE:
+    if not is_finite_number(value) or not 0 <= float(value) <= MAX_MEASURE:
         raise ValueError("invalid measurement")
-    return cast(float, value)
+    return float(value)
 
 
 def _refuse_symlinks(role: str, path: Path) -> None:
@@ -213,18 +214,18 @@ def _refuse_symlinks(role: str, path: Path) -> None:
 
 def _load(role: str, path: Path, limit: int) -> bytes:
     """Return the bytes of a bounded regular file."""
+    _refuse_symlinks(role, path)
     try:
-        _refuse_symlinks(role, path)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise EvalCardError(role, "not a regular file")
-            data = stream.read(limit + 1)
+        return read_bounded_bytes(path, max_bytes=limit, refuse_ancestor_symlinks=False)
+    except ValueError as exc:
+        msg = str(exc)
+        if "symlink" in msg:
+            raise EvalCardError(role, "symlink refused") from None
+        if "exceeds maximum" in msg:
+            raise EvalCardError(role, "size limit exceeded") from None
+        raise EvalCardError(role, "not a regular file") from None
     except OSError:
         raise EvalCardError(role, "missing or unreadable") from None
-    if len(data) > limit:
-        raise EvalCardError(role, "size limit exceeded")
-    return data
 
 
 @dataclass(frozen=True)
@@ -877,13 +878,17 @@ def publish(card: Card, output: Path) -> None:
     """Place ``card.json`` and ``card.md`` together in a new directory."""
     try:
         _refuse_symlinks("output", output)
-        with TemporaryDirectory(dir=output.absolute().parent) as tmp:
+        parent = output.absolute().parent
+        with TemporaryDirectory(dir=parent) as tmp:
             stage = Path(tmp) / "card"
             stage.mkdir()
             text = json.dumps(asdict(card), sort_keys=True, indent=2, allow_nan=False) + "\n"
-            (stage / "card.json").write_text(text, encoding="utf-8")
-            (stage / "card.md").write_text(markdown(card), encoding="utf-8")
+            write_new_file_nofollow(stage, "card.json", text.encode("utf-8"), mode=0o644)
+            write_new_file_nofollow(stage, "card.md", markdown(card).encode("utf-8"), mode=0o644)
+            fsync_dir_nofollow(stage)
             atomic_place_new(stage, output)
+            with contextlib.suppress(OSError):
+                fsync_dir_nofollow(parent)
     except FileExistsError:
         raise EvalCardError("output", "already exists") from None
     except OSError:

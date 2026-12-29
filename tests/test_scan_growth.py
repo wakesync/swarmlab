@@ -33,7 +33,8 @@ def test_shared_items(prefix: str, unit: str, suffix: str, n: int) -> None:
         assert rust_tests_preserved(source, source)
         return time.process_time() - start
 
-    small, large = cpu(n // 4), cpu(n)
+    small = median(cpu(n // 4) for _ in range(3))
+    large = median(cpu(n) for _ in range(3))
     assert large < 9 * small + 0.02
 
 

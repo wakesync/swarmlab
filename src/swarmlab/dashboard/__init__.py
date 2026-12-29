@@ -1,6 +1,7 @@
 """Cluster visualization dashboard: stdlib HTTP server, demo simulator, and static console."""
 
 from swarmlab.dashboard.demo import ClusterSimulator
+from swarmlab.dashboard.loss_curve import LossCurveCodec, LossCurveError
 from swarmlab.dashboard.server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -28,6 +29,8 @@ __all__ = [
     "ClusterSimulator",
     "DashboardServer",
     "DemoSource",
+    "LossCurveCodec",
+    "LossCurveError",
     "ProxySource",
     "StaticExportError",
     "StaticExportLeakError",
