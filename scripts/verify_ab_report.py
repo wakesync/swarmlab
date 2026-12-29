@@ -1,4 +1,10 @@
 """Audit one or more closed Phase 1 blocks. Each directory supplies all three arms.
+All scores are unverified telemetry, whatever evidence level they state: no receipts
+are read. The verdict is INCONCLUSIVE or REFUSED, never a verified win or tie.
+telemetry_outcome says UNVERIFIED_WIN or UNVERIFIED_TIE if the unsigned records agree
+and the tests pass. A win or TIE below means only that outcome. A leg without a recorded
+evidence level or acceptance has no score.
+Exit 0: the audit is complete, which says nothing about verification. Exit 2: refused.
 A win or TIE needs both served_model and provider_model to name one identical
 model on every llm.turn (including escalation) and turns for every paid leg.
 Turn numbers, if present, start at 0. Requested names and summaries do not
