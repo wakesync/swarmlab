@@ -8,8 +8,9 @@ agents never share one slot's wall clock or token budget. This module provides:
   ``X-SwarmLab-Turn-Key`` for one ``(run_id, runner nonce, episode_id, turn)``.
   The nonce is random per pool, so two runners that reuse a ``run_id`` never
   share keys. Within one runner a retried turn sends the same key, so the
-  gateway can replay a cached reply, or answer ``425`` while the original is
-  still in flight. If the original failed, the retry can call upstream again.
+  gateway can replay a cached reply, or refuse the retry while it holds the
+  pending claim or an eviction fingerprint. Otherwise the retry can call
+  upstream again.
 - :class:`GatewaySlotPool`: host-side lease bookkeeping. ``acquire`` gives one
   episode exclusive use of one gateway slot (across every pool in the process
   that shares the authority) and re-arms its deadline and token
@@ -606,20 +607,19 @@ class GatewayChatClient:
     """ChatClient bound to one gateway slot lease with deterministic per-turn keys.
 
     An ambiguous transport failure (timeout, dropped connection, 5xx) is retried
-    up to ``retries`` times with the *same* turn key. The gateway makes no second
-    upstream call while the original is in flight, while its completed reply is
-    cached, or while the fingerprint of an evicted or oversized reply is kept.
-    Otherwise a retry can call upstream again, and the provider may charge for
-    both calls: for example after an upstream error or timeout, an incomplete
-    reply, a backend preemption or a gateway restart. Convergence is not
-    guaranteed either: a retry that finds the original still in flight gets
-    ``425`` and ends the episode.
+    up to ``retries`` times with the *same* turn key. On one gateway instance, a
+    retry with the same slot ID, token and key makes no second upstream call
+    while the gateway holds the pending claim, the cached reply or the eviction
+    fingerprint. Otherwise it can call upstream again, and the provider may
+    charge for both calls: for example after an upstream error, a gateway timeout
+    (the provider may still be processing the first call), an incomplete reply, a
+    response above the upstream body limit, a backend preemption or a restart.
     Definite rejections (``billing="not_billed"``) are not retried, and neither
     is the gateway's ``504 attempt_deadline_exceeded`` (refused before any
     upstream call, so a retry can only fail again). The retry
-    waits ``retry_backoff_s`` first so a still-running original can finish and be
-    replayed (a duplicate that arrives while it is in flight gets ``425``, which
-    surfaces as a definite rejection, never a second upstream call). Each attempt
+    waits ``retry_backoff_s`` first to give a pending original time to finish. If
+    the gateway still finds only the pending claim, it answers ``425``, a definite
+    rejection that ends the episode. Each attempt
     reserves its own budget upper bound and an ambiguous attempt keeps its
     reservation held, so retries can only over-count spend, never under-count.
 
