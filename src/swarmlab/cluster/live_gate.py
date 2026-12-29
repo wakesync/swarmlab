@@ -31,6 +31,7 @@ from pathlib import Path
 
 from swarmlab.contracts import ProblemSpec, Verdict
 from swarmlab.contracts.fp2 import FP2_CORE, FP2_FAST, FP2_IDS, FP2_INDEX
+from swarmlab.core import live_gate as core
 from swarmlab.harness.live_agent import GateDecision
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
@@ -243,6 +244,21 @@ def _patched_index_files(
         return files
 
 
+def _policy(policy: AntiVacuityConfig | None) -> str:
+    if policy is None:
+        return "none"
+    if policy.required_ensures:
+        return "ensures"
+    return "baseOnly" if policy.forbid_dafny_cheats else "static"
+
+
+_VERDICTS = {
+    "hostile": Verdict.REJECTED_HOSTILE,
+    "vacuous": Verdict.REJECTED_VACUOUS,
+    "error": Verdict.ERROR,
+}
+
+
 @dataclass(frozen=True)
 class PatchGuardGate:
     """Static patch guard plus optional anti-vacuity policy for one problem family."""
@@ -258,27 +274,29 @@ class PatchGuardGate:
         reserving rollout capacity. The env server may cache this availability
         check, never the patch-specific decision from inspect().
         """
-        policy = self.anti_vacuity
-        needs_fp2_mirror = problem.problem_id in FP2_RUST_MIRROR_IDS
-        if policy is None and not needs_fp2_mirror and not require_pin:
-            return
-        declared_dafny = any(
-            p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
+        mode = core.preflight_mode(
+            _policy(self.anti_vacuity),
+            rust=problem.problem_id in FP2_RUST_MIRROR_IDS,
+            force_pin=require_pin,
+            declared=any(
+                p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
+            ),
         )
+        if mode == "skip":
+            return
         try:
             _patched_index_files(
                 self.mirror or Path(problem.repo_url),
                 problem.base_sha,
                 None,
                 preflight=True,
-                skip_if_no_dafny=policy is None
-                or (not policy.required_ensures and not declared_dafny),
-                pin_only=policy is None
-                or (not policy.required_ensures and not policy.forbid_dafny_cheats),
+                skip_if_no_dafny=mode in ("pin", "optionalTree"),
+                pin_only=mode in ("pin", "declaredPin"),
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise TransientPreflightError("gate preflight temporarily unavailable") from exc
-        except ValueError as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            event = "io" if isinstance(exc, (OSError, subprocess.SubprocessError)) else "invalid"
+            if core.transition(core.State("preflight", policy=mode), event).decision == "retry":
+                raise TransientPreflightError("gate preflight temporarily unavailable") from exc
             raise ValueError(
                 f"gate preflight: {exc}; supply --gate-mirror, --repo-path, or a local repo_url "
                 f"containing {problem.base_sha}; Dafny reconstruction requires regular files only"
@@ -294,7 +312,9 @@ class PatchGuardGate:
         try:
             return bounded(self._inspect, problem, patch_diff)
         except ScanError as exc:
-            return GateDecision(ok=False, verdict=Verdict.ERROR, reason=str(exc))
+            return GateDecision(
+                ok=False, verdict=_VERDICTS[core.rejection("scan")], reason=str(exc)
+            )
 
     def _inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
         guard = inspect_unified_diff(
@@ -304,127 +324,115 @@ class PatchGuardGate:
             self.max_patch_bytes,
             verifier_targets=verifier_command_targets(problem),
         )
-        if guard.reason == PATH_TOO_LONG and problem.problem_id in FP2_RUST_MIRROR_IDS:
-            return GateDecision(
-                ok=False, verdict=Verdict.ERROR, reason="FP2 gate: " + PATH_TOO_LONG
-            )
-        if not guard.ok:
+        paths = guard.touched_paths
+        policy = self.anti_vacuity
+        kind = _policy(policy)
+        if kind == "ensures" or (
+            kind == "baseOnly" and any(p.lower().endswith(".dfy") for p in paths)
+        ):
+            kind = "workspace"
+        rust = problem.problem_id in FP2_RUST_MIRROR_IDS
+        state = core.inspection(
+            fp2=problem.problem_id in FP2_IDS,
+            rust=rust,
+            touches_rust=rust and any(p.endswith(".rs") for p in paths),
+            policy=kind,
+        )
+
+        def incomplete() -> GateDecision:
             return GateDecision(
                 ok=False,
-                verdict=Verdict.REJECTED_HOSTILE,
-                reason="patch guard: " + (guard.reason or "rejected"),
-                touched_paths=guard.touched_paths,
+                verdict=Verdict.ERROR,
+                reason="incomplete patch inspection",
+                touched_paths=paths,
             )
-        if problem.problem_id in FP2_IDS:
+
+        def reject(event: str, reason: str, touched: tuple[str, ...] = paths) -> GateDecision:
+            result = core.transition(state, event)
+            if result.decision not in _VERDICTS:
+                return incomplete()
+            return GateDecision(
+                ok=False, verdict=_VERDICTS[result.decision], reason=reason, touched_paths=touched
+            )
+
+        if guard.reason == PATH_TOO_LONG and rust:
+            return reject("length", "FP2 gate: " + PATH_TOO_LONG, ())
+        if not guard.ok:
+            return reject("guardRejected", "patch guard: " + (guard.reason or "rejected"))
+        state = core.transition(state, "ok")
+        if state.phase == "inline":
             if inline_tests_changed(problem.problem_id, patch_diff):
-                return GateDecision(
-                    ok=False,
-                    verdict=Verdict.REJECTED_HOSTILE,
-                    reason="protected inline tests",
-                    touched_paths=guard.touched_paths,
+                return reject("changed", "protected inline tests")
+            state = core.transition(state, "ok")
+        if state.phase == "builtin":
+            builtin = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=problem.problem_id)
+            report = check_static_anti_vacuity(patch_diff, builtin)
+            if not report.ok:
+                return reject("fpViolation", scrub_credentials(report.diagnostics))
+            state = core.transition(state, "ok")
+        if state.phase == "rust":
+            try:
+                _patched_index_files(
+                    self.mirror or Path(problem.repo_url),
+                    problem.base_sha,
+                    patch_diff,
+                    protected=paths,
+                    rust_problem=problem.problem_id,
                 )
-            policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=problem.problem_id)
+            except _PatchApplyViolation:
+                return reject("apply", "FP2 gate: patch does not apply to pinned base")
+            except _RustPolicyViolation:
+                return reject("rustViolation", "FP2 Rust policy violation in post-patch source")
+            except _ProtectedTestViolation:
+                return reject("protected", "cannot preserve pinned inline tests")
+            except _PathTooLong as exc:
+                return reject("longPath", f"FP2 gate: {exc}")
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                return reject(
+                    "unreadable",
+                    f"FP2 gate: could not reconstruct pinned workspace ({type(exc).__name__}); check --gate-mirror",
+                )
+            state = core.transition(state, "ok")
+        if state.phase == "configured":
+            assert policy is not None
             report = check_static_anti_vacuity(patch_diff, policy)
             if not report.ok:
-                return GateDecision(
-                    ok=False,
-                    verdict=Verdict.REJECTED_VACUOUS,
-                    reason=scrub_credentials(report.diagnostics),
-                    touched_paths=guard.touched_paths,
+                return reject(
+                    "staticViolation", "anti-vacuity: " + scrub_credentials(report.diagnostics)
                 )
-            if problem.problem_id in FP2_RUST_MIRROR_IDS and any(
-                p.endswith(".rs") for p in guard.touched_paths
-            ):
-                try:
-                    _patched_index_files(
-                        self.mirror or Path(problem.repo_url),
-                        problem.base_sha,
-                        patch_diff,
-                        protected=guard.touched_paths,
-                        rust_problem=problem.problem_id,
-                    )
-                except _PatchApplyViolation:
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_HOSTILE,
-                        reason="FP2 gate: patch does not apply to pinned base",
-                        touched_paths=guard.touched_paths,
-                    )
-                except _RustPolicyViolation:
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_VACUOUS,
-                        reason="FP2 Rust policy violation in post-patch source",
-                        touched_paths=guard.touched_paths,
-                    )
-                except _ProtectedTestViolation:
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_HOSTILE,
-                        reason="cannot preserve pinned inline tests",
-                        touched_paths=guard.touched_paths,
-                    )
-                except _PathTooLong as exc:
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.ERROR,
-                        reason=f"FP2 gate: {exc}",
-                        touched_paths=guard.touched_paths,
-                    )
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.ERROR,
-                        reason=f"FP2 gate: could not reconstruct pinned workspace ({type(exc).__name__}); "
-                        "check --gate-mirror",
-                        touched_paths=guard.touched_paths,
-                    )
-        if self.anti_vacuity is not None:
-            report = check_static_anti_vacuity(patch_diff, self.anti_vacuity)
-            if report.ok and (
-                self.anti_vacuity.required_ensures or self.anti_vacuity.forbid_dafny_cheats
-            ):
-                repo = self.mirror or Path(problem.repo_url)
-                touches_dafny = any(path.lower().endswith(".dfy") for path in guard.touched_paths)
-                try:
-                    # Frozen sources can also invalidate the pinned workspace.
-                    base = _patched_index_files(
-                        repo,
-                        problem.base_sha,
-                        None,
-                        skip_if_no_dafny=not self.anti_vacuity.required_ensures
-                        and not touches_dafny,
-                    )
-                    if not check_workspace_anti_vacuity(base, self.anti_vacuity).ok:
-                        return GateDecision(
-                            ok=False,
-                            verdict=Verdict.ERROR,
-                            reason="anti-vacuity: invalid pinned base workspace",
-                            touched_paths=guard.touched_paths,
-                        )
-                    if touches_dafny or self.anti_vacuity.required_ensures:
-                        files = _patched_index_files(repo, problem.base_sha, patch_diff)
-                        report = check_workspace_anti_vacuity(files, self.anti_vacuity)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.ERROR,
-                        reason="anti-vacuity: could not reconstruct pinned workspace",
-                        touched_paths=guard.touched_paths,
-                    )
+            state = core.transition(state, "ok")
+        if state.phase == "base":
+            assert policy is not None
+            repo = self.mirror or Path(problem.repo_url)
+            try:
+                base = _patched_index_files(
+                    repo, problem.base_sha, None, skip_if_no_dafny=kind == "baseOnly"
+                )
+                if not check_workspace_anti_vacuity(base, policy).ok:
+                    return reject("invalidBase", "anti-vacuity: invalid pinned base workspace")
+                state = core.transition(state, "ok")
+                if state.phase == "primary":
+                    return GateDecision(ok=True, touched_paths=paths)
+                if state.phase != "patched":
+                    return incomplete()
+                files = _patched_index_files(repo, problem.base_sha, patch_diff)
+                report = check_workspace_anti_vacuity(files, policy)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return reject("unreadable", "anti-vacuity: could not reconstruct pinned workspace")
             if not report.ok:
-                return GateDecision(
-                    ok=False,
-                    verdict=Verdict.REJECTED_VACUOUS,
-                    reason="anti-vacuity: " + scrub_credentials(report.diagnostics),
-                    touched_paths=guard.touched_paths,
-                )
-        return GateDecision(ok=True, touched_paths=guard.touched_paths)
+                return reject("weakPatch", "anti-vacuity: " + scrub_credentials(report.diagnostics))
+            state = core.transition(state, "ok")
+        if state.phase != "primary":
+            return incomplete()
+        return GateDecision(ok=True, touched_paths=paths)
 
     def check_verifier_output(self, stdout: str) -> str | None:
         if self.anti_vacuity is None or not self.anti_vacuity.expected_targets:
-            return None
-        ok, reasons = evaluate_expected_targets(
-            self.anti_vacuity.expected_targets, parse_target_verdicts(stdout)
-        )
-        return None if ok else "; ".join(reasons)
+            event, reasons = "absent", ()
+        else:
+            ok, reasons = evaluate_expected_targets(
+                self.anti_vacuity.expected_targets, parse_target_verdicts(stdout)
+            )
+            event = "matched" if ok else "missing"
+        result = core.transition(core.State("output"), event)
+        return None if result.decision == "clear" else "; ".join(reasons)

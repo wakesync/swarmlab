@@ -61,6 +61,7 @@ from typing import Literal
 
 from swarmlab.contracts import Attempt, Verdict, VerificationReceipt
 from swarmlab.contracts.cohort import BoardScope, CohortRole
+from swarmlab.core import cluster_coordinator as core
 
 from .board import (
     DEFAULT_MAX_BODY_CHARS,
@@ -92,7 +93,7 @@ __all__ = [
     "summarize_diff_hunks",
 ]
 
-FAILURE_VERDICTS = frozenset({Verdict.FAIL, Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS})
+FAILURE_VERDICTS = frozenset(map(Verdict, core.EVIDENCE_VERDICTS["failure"]))
 FINDINGS_CHANNEL = "findings"
 FAILURES_CHANNEL = "dead-ends"
 MILESTONES_CHANNEL = "milestones"
@@ -209,6 +210,15 @@ class BoardEpisode:
     token: str = field(repr=False)
     board_node_id: str = ""
     posts: list[BoardPost] = field(default_factory=list[BoardPost])
+
+
+def _evidence(kind: str, attempt: Attempt, receipt: VerificationReceipt) -> core.Evidence:
+    return core.Evidence(
+        kind=kind,
+        attempt=(attempt.attempt_id, attempt.problem_id),
+        receipt=(receipt.attempt_id, receipt.problem_id),
+        verdict=receipt.verdict.value,
+    )
 
 
 def _escape_structure(text: str) -> str:
@@ -641,8 +651,14 @@ class FleetBoard:
     def post_failure(
         self, episode: BoardEpisode, attempt: Attempt, receipt: VerificationReceipt
     ) -> BoardPost | None:
-        """Coordinator-signed, receipt-backed dead end; ``None`` for non-terminal verdicts."""
-        if receipt.verdict not in FAILURE_VERDICTS:
+        """Coordinator-signed, receipt-backed dead end.
+
+        ``None`` for non-terminal verdicts and for a receipt of another attempt or problem.
+        Raises :class:`BoardError` when the episode's slot is stale or the same dead end
+        was already posted within the duplicate window.
+        """
+        evidence = _evidence("failure", attempt, receipt)
+        if not core.evidence_matches(evidence):
             return None
         signature = build_failure_signature(attempt, receipt, self._sanitize)
         reason = self._sanitize(" ".join((receipt.failure_reason or "").split()), _REASON_CHARS)
@@ -664,13 +680,12 @@ class FleetBoard:
                 quoted = hypothesis.replace('"', "'")
                 body += f' untrusted_agent_hypothesis="{quoted}"'
         body = _clamp_board_body(body)
-        post = self._board.post_coordinator_note(
+        post = self._board.post_receipt_note(
+            episode.token,
             body,
+            evidence=evidence,
             channel=FAILURES_CHANNEL,
             tags=("failure", receipt.verdict.value.replace("_", "-")),
-            cohort_id=self._config.cohort_id,
-            board_scope=self._config.board_scope,
-            node_id=episode.board_node_id or board_node_id(episode.node_id),
         )
         episode.posts.append(post)
         return post
@@ -691,9 +706,11 @@ class FleetBoard:
         ``prev_best_metric``, and deterministic touched file paths. Includes a tightly
         bounded sanitized diff summary and quoted untrusted hypothesis ONLY when
         ``include_diff_summary=True`` and the board scope is not ``isolated``.
+        Mismatched receipts, stale slots and repeats are handled as in :meth:`post_failure`.
         """
+        evidence = _evidence("frontier", attempt, receipt)
         if (
-            receipt.verdict is not Verdict.PASS
+            not core.evidence_matches(evidence)
             or receipt.metric_value is None
             or not math.isfinite(receipt.metric_value)
         ):
@@ -741,13 +758,12 @@ class FleetBoard:
                         body += f' {label}="{value[:available]}"'
         if truncated:
             body += " ..."
-        post = self._board.post_coordinator_note(
+        post = self._board.post_receipt_note(
+            episode.token,
             body,
+            evidence=evidence,
             channel=MILESTONES_CHANNEL,
             tags=("milestone", "frontier"),
-            cohort_id=self._config.cohort_id,
-            board_scope=self._config.board_scope,
-            node_id=episode.board_node_id or board_node_id(episode.node_id),
         )
         episode.posts.append(post)
         return post

@@ -29,6 +29,7 @@ from swarmlab.contracts.ticket import (
     strict,
     ticket_id,
 )
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .ed25519 import verify
 from .redemption import Signer, cas, sha
@@ -37,7 +38,7 @@ from .ticket_verify import PROFILES, Policy, window
 Obj = dict[str, Any]
 ISS = "steward-grants"
 PROFILE = "fp-verify-v1"
-STOP = ("retired", "quarantined_fork")
+STOP = protocol.STOPPED_PINS
 SCHEMA_VERSION = 1
 _REQUIRED_COLUMNS = {
     "issuer_keys": "kid purpose pub",
@@ -354,13 +355,18 @@ class TicketIssuer:
             prior = db.execute(
                 "SELECT * FROM tickets WHERE owner=? AND request_key=?", (owner, key)
             ).fetchone()
-            if prior and prior["spec"] != fingerprint:
+            step = protocol.grant_step(
+                prior["state"] if prior else None,
+                bool(prior and prior["wire"]),
+                not prior or prior["spec"] == fingerprint,
+            )
+            if step == "changed":
                 raise ChangedSpec
             require(ent and pin["status"] == "active" and terms["profile"] == PROFILE)
             if prior:
-                if prior["wire"]:
+                if step == "replay":
                     return prior["wire"]
-                require(prior["state"] == "open")
+                require(step == "sign")
                 require(prior["manifest"] == ent["manifest"] and prior["version"] == ent["version"])
                 require(all(terms["limits"][k] <= strict(ent["limits_blob"])[k] for k in LIMITS))
                 raw = prior["payload"]
@@ -474,29 +480,29 @@ class TicketIssuer:
         hw = self._history(db, aud, pin["lsn"])
         reply: Obj = dict(hw=hw, results=[], queries=[])
         known = self._history(db, aud, head["lsn"])
-        fork = known is not None and known != head
-        if not hw:
-            fork = anchor is not None
-        elif anchor is not None:
-            hist = self._history(db, aud, anchor["lsn"])
-            fork = bool(
-                fork
-                or not hist
-                or hist["chain"] != anchor["chain"]
-                or anchor["lsn"] > hw["lsn"]
-                or head["lsn"] < anchor["lsn"]
-                or head["epoch"] < hist["epoch"]
-            )
-        if status in STOP or fork:
+
+        def position_of(row: Obj) -> protocol.Head:
+            return row["lsn"], row["chain"], row["epoch"]
+
+        hist = self._history(db, aud, anchor["lsn"]) if anchor and hw else None
+        verdict = protocol.continuity(
+            status,
+            position_of(hw) if hw else None,
+            position_of(known) if known else None,
+            (anchor["lsn"], anchor["chain"]) if anchor else None,
+            position_of(hist) if hist else None,
+            position_of(head),
+        )
+        if verdict in ("stopped", "fork"):
             if status not in STOP:
                 if not write:
                     return None
                 status = "quarantined_fork"
                 db.execute("UPDATE pins SET status=? WHERE aud=?", (status, aud))
             return reply | dict(continuity="fork_quarantined", error="pin_" + status)
-        if hw and (anchor is None or anchor["lsn"] < hw["lsn"]):
+        if verdict == "stale":
             return reply | dict(continuity="stale_anchor")
-        if head != hw:
+        if verdict == "advance":
             if not write:
                 return None
             cas(
@@ -636,37 +642,43 @@ class TicketIssuer:
 
         tid = t["tid"]
         state = t["state"]
-        stopped = pin["status"] in STOP
         e = db.execute("SELECT * FROM evidence WHERE tid=?", (tid,)).fetchone()
-        terminal = state in ("released", "settled")
-        if terminal:
-            saved = db.execute("SELECT oid FROM settlements WHERE tid=?", (tid,)).fetchone()[0]
-            if oid in (saved, e["oid"]):
-                return self._status(db, t), None
-        if stopped:
-            return "fork_quarantined", None
-        reason = None
-        if terminal or (e and tag != "sur1" and oid != e["oid"]):
-            reason = "contradictory_evidence"
-        elif tag == "sur1" and e and x["exec"] != e["execution"]:
-            reason = "wrong_exec"
-        elif (
-            tag == "sce1"
+        terminal = state in protocol.CLOSED_HOLDS
+        saved = (
+            db.execute("SELECT oid FROM settlements WHERE tid=?", (tid,)).fetchone()[0]
+            if terminal
+            else None
+        )
+        kind = {"sur1": "receipt", "sce1": "commit"}.get(tag, "nonredemption")
+        taken = (
+            kind == "commit"
             and not e
-            and db.execute(
-                "SELECT 1 FROM evidence JOIN tickets USING(tid) WHERE aud=? AND execution=?",
-                (t["aud"], x["exec"]),
-            ).fetchone()
-        ):
-            reason = "contradictory_evidence"
-        elif state == "conflict_held":
+            and pin["status"] not in STOP
+            and bool(
+                db.execute(
+                    "SELECT 1 FROM evidence JOIN tickets USING(tid) WHERE aud=? AND execution=?",
+                    (t["aud"], x["exec"]),
+                ).fetchone()
+            )
+        )
+        submission = protocol.Submission(
+            kind,
+            state,
+            pin["status"],
+            evidenced=bool(e),
+            same_evidence=bool(e and oid == e["oid"]),
+            decided_by=oid == saved,
+            same_exec=kind != "receipt" or not e or x["exec"] == e["execution"],
+            exec_taken=taken,
+            measured=kind != "receipt" or measured(x, strict(t["payload"])),
+        )
+        outcome, reason = protocol.judge(submission)
+        if outcome == "replay":
+            return self._status(db, t), None
+        if outcome == "stopped":
+            return "fork_quarantined", None
+        if outcome == "held":
             return state, t["cid"]
-        elif pin["status"] != "active":
-            reason = "pin_quarantined"
-        elif tag == "sur1" and not e:
-            reason = "missing_commit"
-        elif tag == "sur1" and not measured(x, strict(t["payload"])):
-            reason = "invalid_measurement"
         now = self.clock()
         d: Obj = dict(
             v=1, iss=ISS, kid=self.ack.kid, nonce=t["nonce"], ticket=tid, evidence=oid, ts=now
@@ -678,13 +690,13 @@ class TicketIssuer:
                 (cid, tid, oid, reason, wire),
                 ("SELECT 1 FROM conflicts WHERE cid=?", cid),
             )
-            if reason in ("contradictory_evidence", "wrong_exec") and pin["status"] == "active":
+            if protocol.quarantines(reason, pin["status"]):
                 dml("UPDATE pins SET status='quarantined_conflict' WHERE aud=?", (t["aud"],))
             if terminal:
                 return state + "_with_conflict", None
             if state == "conflict_held":
                 return state, t["cid"]
-            if reason != "missing_commit":
+            if protocol.moves_to_conflict(state, reason):
                 dml(
                     "UPDATE tickets SET state='conflict_held',cid=?,reason=? WHERE tid=? AND state='open'",
                     (cid, reason, tid),

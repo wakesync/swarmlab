@@ -137,6 +137,8 @@ class DataOnlyWitness:
         if (
             problem not in (bounty.problem, bounty.verification_problem)
             or attempt.base_sha != problem.base_sha
+            or attempt.problem_id != problem.problem_id
+            or compute_attempt_id(attempt) != attempt.attempt_id
         ):
             verdict, failure = Verdict.ERROR, "attempt does not match the pinned bounty"
         elif not guard.ok:
