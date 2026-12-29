@@ -1,4 +1,10 @@
-"""Single-threaded DST. Each ticket owns a fresh worker and durable issuer row."""
+"""Single-threaded DST. One active ticket per pin, fresh worker and issuer row.
+
+Witness decisions precede issuance. Unknown attempts defer to a fresh booking;
+explicit rejection aborts the ticket. Job recovery and pin quarantine feed a
+linear fleet publication tail. Multi-ticket contention and link_step journal
+replication are deferred; only job invariants are checked for the outbox.
+"""
 
 import argparse
 import hashlib
@@ -49,6 +55,7 @@ class Packet:
 
 class SimulatedCluster:
     def __init__(self, seed: int, faults: Faults = Faults()):
+        self.steps: int | None = None
         self.seed = seed
         self.rng = random.Random(seed)
         self.faults = faults
@@ -67,6 +74,7 @@ class SimulatedCluster:
         self.runner = fleet.Lifecycle().initial()
         self.votes: set[str] = set()
         self.approved = False
+        self.dissent = False
         self.epoch = self.job.epoch
         self._event("ticket")
 
@@ -86,6 +94,7 @@ class SimulatedCluster:
         if op == "drop":
             self._event("signer_lost", arg)
         self.job = outbox.job_step(old, (op, arg))
+        self.epoch = max(self.epoch, self.job.epoch)
         self._event(op if old != self.job else "replay", (op, arg))
         if old.launches < self.job.launches:
             self.pool = self.pool.activate(1)
@@ -93,11 +102,15 @@ class SimulatedCluster:
             if self.job.adm == "held":
                 self.pool = self.pool.reserve(1, 1)
             elif self.job.adm in ("released", "finalized"):
-                self.pool = self.pool.release(1, clean=True)
+                self.pool = self.pool.release(1, clean=self.job.report != outbox.AMBIGUOUS)
+                if self.pool.quarantine:
+                    self._event("quarantine")
         if old.grant != self.job.grant and self.job.grant == "conflict_held":
             self._event("conflict")
         if old.settles < self.job.settles:
-            self._event("settlement", self.job.grant)
+            self._event(
+                "nonredemption" if self.job.grant == "released" else "settlement", self.job.grant
+            )
 
     def _fleet(self, op: str) -> None:
         self.runner = fleet.Lifecycle().step(self.runner, op)
@@ -147,19 +160,28 @@ class SimulatedCluster:
             self._event("issuer_unavailable")
 
     def _vote(self, host: str) -> None:
+        if self.approved or self.dissent or host in self.votes:
+            return
+        state = quorum.State(
+            votes=frozenset(self.votes), count=len({quorum.OPERATORS[h] for h in self.votes})
+        )
+        state = quorum.transition(quorum.transition(state, host), "execute")
         if self._hit(self.faults.timeout):
             self._event("timeout")
+            unknown = quorum.transition(state, "unknown")
+            self._require(quorum.transition(unknown, "retry") == unknown, "unsafe retry")
             return
-        if self._hit(self.faults.refuse):
+        self.dissent = self._hit(self.faults.refuse)
+        result = quorum.transition(state, "reject" if self.dissent else "pass")
+        self.votes = set(result.votes)
+        self.approved = result.phase == "approved"
+        if self.dissent:
+            self._require(result.phase == "rejected", "ignored dissent")
             self._event("refuse")
-            return
-        self.votes.add(host)
-        result = quorum.tally((quorum.OPERATORS[h] for h in sorted(self.votes)), 2, False)
-        if result.approved and not self.approved:
+        elif self.approved:
             self._event("approve")
-        elif len(self.votes) > result.count and not result.approved:
+        elif len(self.votes) > result.count:
             self._event("shared_operator")
-        self.approved = result.approved
 
     def _faults(self) -> None:
         f = self.faults
@@ -180,7 +202,12 @@ class SimulatedCluster:
 
     def _progress(self) -> None:
         j = self.job
-        if j.mode == "down":
+        if self.pool.quarantine:
+            self.pool = self.pool.sweep(1, empty=not j.alive)
+            self._event("sweep")
+        elif j.mode == "open" and (self.dissent or self._released):
+            return
+        elif j.mode == "down":
             if self.draining or self._hit(self.faults.restart):
                 self._job("supervisor" if j.child == "intent_recorded" else "restart")
         elif j.mode == "recover":
@@ -194,13 +221,13 @@ class SimulatedCluster:
             )
         elif j.epoch < outbox.MAX_EPOCH and self._hit(self.faults.crash):
             self._job("supervisor" if j.child in ("intent_recorded", "spawn_armed") else "crash")
-        elif not j.wire:
-            if not self.issuer_down:
-                self._job("publish" if j.signers else "request", 1)
         elif not self.approved:
             for i, h in enumerate(HOSTS):
                 if h not in self.votes:
                     self._offer("vote", i)
+        elif not j.wire:
+            if not self.issuer_down:
+                self._job("publish" if j.signers else "request", 1)
         elif j.adm == "none":
             self._job("hold")
         elif j.adm == "held":
@@ -257,23 +284,36 @@ class SimulatedCluster:
         j = self.job
         self._require(len(self.queue) <= MAX_QUEUE, "queue bound")
         self._require(self.epoch <= j.epoch <= outbox.MAX_EPOCH, "epoch regression")
-        self.epoch = j.epoch
-        for name, ok in outbox.invariants(outbox.Protocol(job=j)).items():
+        for name, ok in outbox.job_invariants(j).items():
             self._require(ok, name)
         operators = {quorum.OPERATORS[h] for h in self.votes}
         self._require(not self.approved or len(operators) >= 2, "operator quorum")
         self._require(j.adm == "none" or self.approved, "admission without approval")
+        self._require(
+            not self.dissent
+            or (
+                not self.approved and j.adm == "none" and not j.settles and not self.runner.visible
+            ),
+            "dissent admitted",
+        )
         occupied = j.adm in ("held", *outbox.EXECUTING)
         self._require(
             self.pool.busy == (frozenset({1}) if occupied else frozenset[int]()), "slot ownership"
         )
         self._require(self.runner.receipts <= 1 and j.settles <= 1, "duplicate settlement")
-        self._require(not self.runner.visible or j.endRow == "acked", "early publication")
+        if j.grant == "released":
+            self._require(
+                not self.runner.visible and not self.runner.receipts, "released publication"
+            )
         if j.grant == "conflict_held":
             self._require(
                 not j.settles and not self.runner.visible and not self.pool.busy and not j.alive,
                 "unsafe conflict",
             )
+        self._require(
+            not self.runner.visible or (j.grant == "settled" and j.endRow == "acked"),
+            "early publication",
+        )
         if self.runner.phase == "stopped":
             self._require(
                 not self.runner.held
@@ -285,13 +325,23 @@ class SimulatedCluster:
 
     def _failure(self, reason: object) -> AssertionError:
         return AssertionError(
-            f"(seed={self.seed}, step={self.now_ms}, event_trace_digest={self.event_trace_digest}) {reason}"
+            f"(seed={self.seed}, step={self.now_ms}, event_trace_digest={self.event_trace_digest}, steps={self.steps}, faults={self.faults}) {reason}"
         )
+
+    @property
+    def _released(self) -> bool:
+        return self.job.grant == "released" and self.job.endRow == "acked"
 
     @property
     def complete(self) -> bool:
         return (
-            (self.runner.phase == "stopped" or self.job.grant == "conflict_held")
+            (
+                self.dissent
+                or self._released
+                or self.runner.phase == "stopped"
+                or self.job.grant == "conflict_held"
+            )
+            and not self.pool.quarantine
             and not self.queue
             and self.job.mode == "open"
             and not self.issuer_down
@@ -315,8 +365,9 @@ class SimulatedCluster:
             raise self._failure(error) from error
 
     def run(self, steps: int) -> None:
-        if not 0 <= steps <= MAX_STEPS - self.now_ms or self.draining:
+        if type(steps) is not int or not 0 <= steps <= MAX_STEPS - self.now_ms or self.draining:
             raise ValueError("invalid step budget")
+        self.steps = steps
         for _ in range(steps):
             self.step()
         self.draining = True
