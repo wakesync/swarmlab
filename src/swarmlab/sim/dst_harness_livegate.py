@@ -123,6 +123,90 @@ def _expected_gate_masks(family: str, policy: str) -> tuple[int, int]:
     return prefix, prefix + suffix
 
 
+_EXPECTED_MODES = {
+    "optional": "skip",
+    "forced": "pin",
+    "rustPin": "pin",
+    "staticPin": "declaredPin",
+    "cheats": "optionalTree",
+    "declared": "tree",
+    "required": "tree",
+}
+# Ordered stage bits select the next required check independently of core routing.
+_STAGE_FAILURES = {
+    "guard": ("guardRejected",),
+    "inline": ("changed",),
+    "builtin": ("fpViolation",),
+    "rust": ("apply", "protected", "rustViolation", "longPath", "unreadable"),
+    "configured": ("staticViolation",),
+    "base": ("invalidBase", "unreadable"),
+    "patched": ("weakPatch", "unreadable"),
+}
+_FINAL_DECISIONS = {
+    "primary": {"failed": "blocked"},
+    "output": {"absent": "clear", "matched": "clear", "missing": "vacuous"},
+    "preflight": {"ready": "eligible", "io": "retry", "invalid": "blocked"},
+}
+
+
+def _gate_edges(before: live_gate.State) -> dict[str, live_gate.State]:
+    """Keys are the complete allowed observations; missing edges preserve state."""
+    phase = before.phase
+    if phase == "start":
+        edges = {family: live_gate.State("profile", family) for family in _GATE_FAMILIES}
+        edges["dispatch"] = live_gate.State("dispatch")
+        for option in _GATE_OPTIONS:
+            decision = "allow" if option in ("node", "host") else "deny"
+            edges[option] = live_gate.State("done", option, decision=decision)
+        for name, mode in _EXPECTED_MODES.items():
+            edges[name] = (
+                live_gate.State("done", name, mode, decision="eligible")
+                if mode == "skip"
+                else live_gate.State("preflight", name, mode)
+            )
+        return edges
+    if phase == "profile":
+        return {
+            policy: live_gate.State("guard", before.family, policy) for policy in _GATE_POLICIES
+        }
+    if phase == "dispatch":
+        edges = {"eof": replace(before, phase="done", cause="eof")}
+        if before.passed < 2:
+            edges["byte"] = replace(
+                before, passed=before.passed + 1, decision=("grace", "force")[before.passed]
+            )
+        return edges
+    edges = {
+        event: replace(before, phase="done", cause=event, decision=decision)
+        for event, decision in _FINAL_DECISIONS.get(phase, {}).items()
+    }
+    if phase == "primary":
+        edges["usable"] = replace(
+            before, phase="output", cause="usable", passed=before.passed | 128
+        )
+    if phase in _STAGE_FAILURES:
+        _, mask = _expected_gate_masks(before.family, before.policy)
+        stages = tuple(_STAGE_FAILURES)
+        index = stages.index(phase)
+        following = next(
+            (stage for i, stage in enumerate(stages) if i > index and mask & (1 << i)), "primary"
+        )
+        edges["ok"] = replace(before, phase=following, passed=before.passed | (1 << index))
+        failures = ("scan", *_STAGE_FAILURES[phase])
+        if phase == "guard" and before.family in ("rustPlain", "rustPatch"):
+            failures += ("length",)
+        for event in failures:
+            decision = (
+                "hostile"
+                if event in _GATE_HOSTILE
+                else "vacuous"
+                if event in _GATE_VACUOUS
+                else "error"
+            )
+            edges[event] = replace(before, phase="done", cause=event, decision=decision)
+    return edges
+
+
 class Simulation:
     """Single-threaded deterministic simulator for harness, live gate, archive, portfolio, and referee."""
 
@@ -593,7 +677,8 @@ class Simulation:
 
     def _step_gate_impl(self, event: str, *, via_lifecycle: bool = False) -> live_gate.State:
         before = self.gate_state
-        allowed = self._call(lambda: event in live_gate.observations(before))
+        observations = self._call(lambda: live_gate.observations(before))
+        allowed = event in observations
         if via_lifecycle:
             after = self._call(lambda: live_gate.Lifecycle().step(before, event))
         else:
@@ -612,29 +697,32 @@ class Simulation:
                 allowed,
             ),
         )
-        self._check_gate_invariants(before, event, allowed, after)
+        self._check_gate_invariants(before, event, observations, after)
         return after
 
     def _check_gate_invariants(
-        self, before: live_gate.State, event: str, allowed: bool, state: live_gate.State
+        self,
+        before: live_gate.State,
+        event: str,
+        observations: tuple[str, ...],
+        state: live_gate.State,
     ) -> None:
-        if before.phase == "dispatch" or (before.phase == "start" and event == "dispatch"):
-            expected = before
-            if event == "dispatch" and before.phase == "start":
-                expected = live_gate.State("dispatch")
-            elif event == "eof":
-                expected = replace(before, phase="done", cause="eof")
-            elif event == "byte" and before.passed < 2:
-                expected = replace(
-                    before,
-                    passed=before.passed + 1,
-                    decision="grace" if before.passed == 0 else "force",
-                )
-            self.require(state == expected and allowed == (expected != before), "inv_gate_signal")
-            return
-        if not allowed:
+        edges = _gate_edges(before)
+        self.require(set(observations) == edges.keys(), "inv_gate_allowed")
+        if event not in edges:
             self.require(state == before, "inv_gate_out_of_order")
             return
+        if before.phase == "dispatch" or event == "dispatch":
+            self.require(state == edges[event], "inv_gate_signal")
+            return
+        tag = "inv_gate_order"
+        if event in _GATE_OPTIONS:
+            tag = "inv_gate_jail"
+        elif event in _EXPECTED_MODES or before.phase == "preflight":
+            tag = "inv_gate_preflight"
+        elif event in _GATE_READ_ERRORS:
+            tag = "inv_gate_read"
+        self.require(state == edges[event], tag)
 
         # Jail precedence invariant.
         if state.family in _GATE_OPTIONS:
@@ -662,15 +750,7 @@ class Simulation:
                     pol, rust=is_rust, force_pin=force_pin, declared=declared
                 )
             )
-            expected_mode = {
-                "optional": "skip",
-                "forced": "pin",
-                "rustPin": "pin",
-                "staticPin": "declaredPin",
-                "cheats": "optionalTree",
-                "declared": "tree",
-                "required": "tree",
-            }[state.family]
+            expected_mode = _EXPECTED_MODES[state.family]
             self.require(
                 mode == expected_mode and state.policy == expected_mode, "inv_gate_preflight"
             )
@@ -967,7 +1047,9 @@ class Simulation:
 
         ordered = sorted(before.entries.values(), key=rank)
         self.require(before_best == (ordered[0] if ordered else None), "inv_archive_best_monotone")
-        if not result.accepted:
+        if result.accepted:
+            self.require(result.niche_key == entry.niche_key, "inv_archive_key")
+        else:
             self.require(not result.is_global_best, "inv_archive_global_flag")
         if entry.attempt_id in before.seen_attempt_ids:
             self.require(
@@ -987,6 +1069,17 @@ class Simulation:
             )
             return
 
+        def expected_archive(victim: elites.NicheEntry | None = None) -> elites.NicheArchive:
+            entries = dict(before.entries)
+            if victim is not None:
+                del entries[victim.niche_key]
+            entries[entry.niche_key] = entry
+            return replace(
+                before,
+                entries=entries,
+                seen_attempt_ids=before.seen_attempt_ids | {entry.attempt_id},
+            )
+
         existing = before.entries.get(entry.niche_key)
         if existing is not None:
             improves = _expected_improves(
@@ -1004,14 +1097,15 @@ class Simulation:
                     result.accepted
                     and result.reason == "replaced_incumbent"
                     and result.replaced_attempt_id == existing.attempt_id
-                    and after.entries[entry.niche_key] == entry,
+                    and after == expected_archive(),
                     "inv_archive_threshold",
                 )
         elif len(before.entries) < before.config.max_niches:
             self.require(
                 result.accepted
                 and result.reason == "new_niche"
-                and after.entries[entry.niche_key] == entry,
+                and result.replaced_attempt_id is None
+                and after == expected_archive(),
                 "inv_archive_cap",
             )
         else:
@@ -1019,14 +1113,11 @@ class Simulation:
             if victim and _expected_improves(
                 entry.metric, victim.metric, before.direction, before.config
             ):
-                expected = dict(before.entries)
-                del expected[victim.niche_key]
-                expected[entry.niche_key] = entry
                 self.require(
                     result.accepted
                     and result.reason == "evicted_worst_niche"
                     and result.replaced_attempt_id == victim.attempt_id
-                    and dict(after.entries) == expected,
+                    and after == expected_archive(victim),
                     "inv_archive_eviction",
                 )
             else:

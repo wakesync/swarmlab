@@ -689,28 +689,28 @@ def test_direct_cause(monkeypatch: pytest.MonkeyPatch, archive: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault",
+    "fault,tag",
     [
-        "byte",
-        "paused",
-        "draining",
-        "witness_only",
-        "active",
-        "zero",
-        "minimum",
-        "priority",
-        "cap",
-        "never",
-        "always",
-        "direction",
-        "invalid",
-        "nan",
-        "regression",
-        "duplicate_json",
-        "nan_json",
+        ("byte", "inv_gate_signal"),
+        ("paused", "inv_portfolio_paused"),
+        ("draining", "inv_portfolio_capability"),
+        ("witness_only", "inv_portfolio_capability"),
+        ("active", "inv_portfolio_hill_cap"),
+        ("zero", "inv_portfolio_progress"),
+        ("minimum", "inv_portfolio_min_priority"),
+        ("priority", "inv_portfolio_min_priority"),
+        ("cap", "inv_portfolio_inference_cap"),
+        ("never", "inv_referee_escalation"),
+        ("always", "inv_referee_escalation"),
+        ("direction", "inv_referee_sample_filter"),
+        ("invalid", "inv_referee_sample_filter"),
+        ("nan", "inv_referee_sample_filter"),
+        ("regression", "inv_referee_regression"),
+        ("duplicate_json", "archive_bad_json"),
+        ("nan_json", "archive_nan_json"),
     ],
 )
-def test_independent_oracles(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+def test_independent_oracles(monkeypatch: pytest.MonkeyPatch, fault: str, tag: str) -> None:
     if fault == "byte":
         transition = live_gate.transition
 
@@ -838,16 +838,7 @@ def test_independent_oracles(monkeypatch: pytest.MonkeyPatch, fault: str) -> Non
                 )
             else:
                 sim.run(64)
-        assert any(
-            x in str(caught.value)
-            for x in (
-                "inv_gate_signal",
-                "inv_portfolio_",
-                "inv_referee_",
-                "archive_bad_json",
-                "archive_nan_json",
-            )
-        )
+        assert str(caught.value).partition(") ")[2].partition(":")[0] == tag
         reports.append(str(caught.value))
     assert reports[0] == reports[1]
 
@@ -888,3 +879,114 @@ def test_archive_victim(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     monkeypatch.setattr(elites.NicheArchive, "insert", mutant)
     with pytest.raises(InvariantFailure, match=r"inv_archive_(eviction|global_flag)"):
         sim.archive_insert(item("d", 4.0 if fault == "below" else 1.5))
+
+
+@pytest.mark.parametrize(
+    "phase,event",
+    [
+        ("guard", "guardRejected"),
+        ("guard", "length"),
+        ("inline", "changed"),
+        ("builtin", "fpViolation"),
+        ("rust", "apply"),
+        ("rust", "protected"),
+        ("rust", "rustViolation"),
+        ("rust", "longPath"),
+        ("rust", "unreadable"),
+        ("configured", "staticViolation"),
+        ("base", "invalidBase"),
+        ("base", "unreadable"),
+        ("patched", "weakPatch"),
+        ("patched", "unreadable"),
+        *(
+            (stage, "scan")
+            for stage in ("guard", "inline", "builtin", "rust", "configured", "base", "patched")
+        ),
+        ("primary", "failed"),
+        ("output", "missing"),
+        ("preflight", "invalid"),
+        ("preflight", "io"),
+    ],
+)
+@pytest.mark.parametrize("drop", [False, True])
+def test_gate_rejection_mutants(
+    monkeypatch: pytest.MonkeyPatch, phase: str, event: str, drop: bool
+) -> None:
+    sim = Simulation(1)
+    if phase == "preflight":
+        sim.step_gate("required")
+    else:
+        sim.step_gate("rustPatch")
+        sim.step_gate("workspace")
+        for _ in range(8):
+            if sim.gate_state.phase == phase:
+                break
+            sim.step_gate("usable" if sim.gate_state.phase == "primary" else "ok")
+    assert sim.gate_state.phase == phase
+    transition = live_gate.transition
+    success = {"primary": "usable", "output": "matched", "preflight": "ready"}.get(phase, "ok")
+
+    def mutant(state: live_gate.State, observation: str) -> live_gate.State:
+        assert observation == event
+        return state if drop else transition(state, success)
+
+    monkeypatch.setattr(live_gate, "transition", mutant)
+    with pytest.raises(InvariantFailure, match=r"inv_gate_(order|read|preflight)$"):
+        sim.step_gate(event)
+
+
+def test_gate_missing_observation(monkeypatch: pytest.MonkeyPatch) -> None:
+    sim = Simulation(1)
+    sim.step_gate("required")
+
+    def incomplete(_: live_gate.State) -> tuple[str, ...]:
+        return ("ready", "io")
+
+    monkeypatch.setattr(live_gate, "observations", incomplete)
+    with pytest.raises(InvariantFailure, match=r"inv_gate_allowed$"):
+        sim.step_gate("invalid")
+
+
+@pytest.mark.parametrize("fault", ["delete_new", "delete_replace", "baseline", "bogus_id"])
+def test_archive_accepted_mutants(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    sim = Simulation(4)
+    sim.archive = elites.NicheArchive(
+        direction="minimize",
+        baseline_metric=10.0,
+        config=elites.NicheConfig(axis="path_scope", max_niches=4),
+    )
+
+    def item(name: str, metric: float) -> elites.NicheEntry:
+        desc = elites.describe_unified_diff(
+            _SAMPLE_DIFF_A.replace("src/a.py", f"{name}/file.py"), axis="path_scope"
+        )
+        return elites.NicheEntry(name, desc.niche_key, metric, None, desc)
+
+    unrelated = item("b", 3.0)
+    target = item("c", 4.0)
+    for entry in (item("a", 1.0), unrelated, target):
+        sim.archive_insert(entry)
+    insert = elites.NicheArchive.insert
+
+    def mutant(
+        before: elites.NicheArchive, entry: elites.NicheEntry, **kwargs: bool
+    ) -> tuple[elites.NicheArchive, elites.InsertResult]:
+        after, result = insert(before, entry)
+        assert result.reason == ("replaced_incumbent" if fault == "delete_replace" else "new_niche")
+        if fault == "baseline":
+            return replace(after, baseline_metric=None), result
+        if fault == "bogus_id":
+            return after, replace(result, replaced_attempt_id="bogus")
+        entries = dict(after.entries)
+        del entries[unrelated.niche_key]
+        return replace(after, entries=entries), result
+
+    monkeypatch.setattr(elites.NicheArchive, "insert", mutant)
+    candidate = (
+        replace(target, attempt_id="improved", metric=2.0)
+        if fault == "delete_replace"
+        else item("d", 2.0)
+    )
+    tag = "inv_archive_threshold" if fault == "delete_replace" else "inv_archive_cap"
+    with pytest.raises(InvariantFailure, match=tag + "$"):
+        sim.archive_insert(candidate)
