@@ -172,7 +172,12 @@ def _validate_tags(value: object) -> tuple[str, ...]:
 
 
 class PackRepoPin(BaseModel):
-    """Pinned upstream repository commit and PatchGuard path scope."""
+    """Pinned upstream repository commit and PatchGuard path scope.
+
+    Pure wildcard segments such as ``*/config`` or ``**/*`` remain allowed in
+    declarative globs because ``PatchGuard`` enforces literal ``.git`` component
+    rejection when evaluating candidate patches.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 

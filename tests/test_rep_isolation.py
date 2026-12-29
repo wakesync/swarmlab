@@ -742,7 +742,8 @@ def test_stage_mutated_artifact_resists_destination_dir_symlink_swap(
     outside_target = outside / "proof.thin"
     outside_target.write_bytes(b"EXTERNAL-PRECIOUS")
 
-    # Case 1: swap scratch_dir for a symlink mid-staging; writes stay pinned to original scratch fd.
+    # Case 1: swap scratch_dir for a symlink mid-staging; must fail closed, roll back
+    # staged files via original scratch_fd, and leave swapped target untouched.
     scratch_1 = tmp_path / "scratch-swap-write"
     scratch_1.mkdir()
     scratch_1_moved = tmp_path / "scratch-swap-write-moved"
@@ -754,17 +755,17 @@ def test_stage_mutated_artifact_resists_destination_dir_symlink_swap(
         return real_read_bytes(*args, **kwargs)
 
     monkeypatch.setattr(rep_isolation_mod, "_read_regular_bytes_fd", _swap_and_read)
-    stage_mutated_artifact(
-        scratch_1,
-        target,
-        b"MUTATED-1",
-        sidecar_suffixes=(".seal",),
-        source_root=corpus,
-    )
+    with pytest.raises(RepIsolationError, match="symlink scratch_dir"):
+        stage_mutated_artifact(
+            scratch_1,
+            target,
+            b"MUTATED-1",
+            sidecar_suffixes=(".seal",),
+            source_root=corpus,
+        )
     assert outside_target.read_bytes() == b"EXTERNAL-PRECIOUS"
     assert not (outside / "proof.seal").exists()
-    assert (scratch_1_moved / "proof.thin").read_bytes() == b"MUTATED-1"
-    assert (scratch_1_moved / "proof.seal").read_bytes() == b"SEAL-BYTES"
+    assert list(scratch_1_moved.iterdir()) == []
 
     # Case 2: swap scratch_dir for a symlink then fail; rollback unlinks original scratch fd only.
     scratch_2 = tmp_path / "scratch-swap-rollback"
@@ -788,6 +789,29 @@ def test_stage_mutated_artifact_resists_destination_dir_symlink_swap(
     assert outside_target.read_bytes() == b"EXTERNAL-PRECIOUS"
     assert list(scratch_2_moved.iterdir()) == []
 
+    # Case 3: swap scratch_dir for a new real directory mid-staging; must fail closed and
+    # leave zero files in both the original and replacement directories.
+    scratch_3 = tmp_path / "scratch-swap-realdir"
+    scratch_3.mkdir()
+    scratch_3_moved = tmp_path / "scratch-swap-realdir-moved"
+
+    def _swap_realdir_and_read(*args: Any, **kwargs: Any) -> bytes:
+        scratch_3.rename(scratch_3_moved)
+        scratch_3.mkdir()
+        return real_read_bytes(*args, **kwargs)
+
+    monkeypatch.setattr(rep_isolation_mod, "_read_regular_bytes_fd", _swap_realdir_and_read)
+    with pytest.raises(RepIsolationError, match="swapped or replaced"):
+        stage_mutated_artifact(
+            scratch_3,
+            target,
+            b"MUTATED-3",
+            sidecar_suffixes=(".seal",),
+            source_root=corpus,
+        )
+    assert list(scratch_3_moved.iterdir()) == []
+    assert list(scratch_3.iterdir()) == []
+
 
 def test_stage_mutated_artifact_rejects_lone_surrogate_and_parent_traversal_anchors(
     tmp_path: Path,
@@ -810,3 +834,136 @@ def test_stage_mutated_artifact_rejects_lone_surrogate_and_parent_traversal_anch
         stage_mutated_artifact(
             scratch, target, b"ok", source_root=tmp_path / "sub" / ".." / "corpus"
         )
+
+
+def test_isolated_rep_env_pins_root_fd_and_rejects_delete_and_recreate(tmp_path: Path) -> None:
+    base_dir = tmp_path / "delete-recreate-base"
+    captured_root: list[Path] = []
+    captured_dev_ino: list[tuple[int, int]] = []
+
+    def _open_fd_inodes() -> set[tuple[int, int]]:
+        inodes: set[tuple[int, int]] = set()
+        for entry in os.listdir("/proc/self/fd"):
+            try:
+                st = os.fstat(int(entry))
+            except OSError:
+                continue
+            inodes.add((st.st_dev, st.st_ino))
+        return inodes
+
+    with (
+        pytest.raises(RepIsolationError, match="deleted before cleanup"),
+        isolated_rep_env(base_dir, require_clean_base=False) as rep,
+    ):
+        root_st = rep.root.stat()
+        root_dev_ino = (root_st.st_dev, root_st.st_ino)
+        captured_root.append(rep.root)
+        captured_dev_ino.append(root_dev_ino)
+        # The pinned root_fd must remain open for the entire context body.
+        assert root_dev_ino in _open_fd_inodes()
+
+        shutil.rmtree(rep.root)
+        rep.root.mkdir()
+        (rep.root / "foreign").write_text("keep", encoding="utf-8")
+
+    # Foreign directory recreated at the same path must not be deleted.
+    assert (captured_root[0] / "foreign").read_text(encoding="utf-8") == "keep"
+    # Pinned root_fd must be closed on exit without leaking descriptors.
+    assert captured_dev_ino[0] not in _open_fd_inodes()
+
+
+def test_isolated_rep_env_cleans_up_unreadable_child_and_root_modes(tmp_path: Path) -> None:
+    # Child directories at modes 0000, 0100, and 0300 containing files must clean up cleanly.
+    base_children = tmp_path / "unreadable-children"
+    with isolated_rep_env(base_children) as rep:
+        for mode in (0o000, 0o100, 0o300):
+            locked_dir = rep.tmp_dir / f"locked-{mode:04o}"
+            locked_dir.mkdir()
+            nested = locked_dir / "nested"
+            nested.mkdir()
+            (nested / "payload.bin").write_bytes(b"secret")
+            nested.chmod(mode)
+            locked_dir.chmod(mode)
+    assert list(base_children.iterdir()) == []
+
+    # rep.root itself at mode 0000 (with an unreadable child inside) must also clean up cleanly.
+    base_root = tmp_path / "unreadable-root"
+    with isolated_rep_env(base_root) as rep:
+        inner = rep.tmp_dir / "inner-0000"
+        inner.mkdir()
+        (inner / "data.txt").write_text("cleanup-me", encoding="utf-8")
+        inner.chmod(0o000)
+        rep.root.chmod(0o000)
+    assert list(base_root.iterdir()) == []
+
+
+def test_isolated_rep_env_early_setup_open_failure_cleans_rep_dir_and_releases_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_dir = tmp_path / "early-fail-base"
+
+    def _fail_open_child(*_args: Any, **_kwargs: Any) -> int:
+        raise RepIsolationError("injected initial root open failure")
+
+    monkeypatch.setattr(rep_isolation_mod, "_open_child_dir_fd", _fail_open_child)
+    with (
+        pytest.raises(RepIsolationError, match="injected initial root open failure"),
+        isolated_rep_env(base_dir, apply_to_process_env=True),
+    ):
+        pass
+
+    # Zero rep-* directories may remain in base_dir.
+    assert list(base_dir.iterdir()) == []
+
+    # Restore helper and verify the process env lock was released cleanly.
+    monkeypatch.undo()
+    with isolated_rep_env(base_dir, apply_to_process_env=True) as rep:
+        assert rep.root.is_dir()
+    assert list(base_dir.iterdir()) == []
+
+
+def test_rep_isolation_wraps_nul_bytes_and_lone_surrogates_in_paths(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    target = corpus / "proof.thin"
+    target.write_bytes(b"orig")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    for bad_path in (f"{tmp_path}/bad\x00dir", f"{tmp_path}/bad-\ud800", f"{tmp_path}/bad-\udcff"):
+        with pytest.raises(RepIsolationError), isolated_rep_env(bad_path):
+            pass
+        with pytest.raises(RepIsolationError):
+            stage_mutated_artifact(bad_path, target, b"ok")
+        with pytest.raises(RepIsolationError):
+            stage_mutated_artifact(scratch, bad_path, b"ok")
+        with pytest.raises(RepIsolationError):
+            stage_mutated_artifact(scratch, target, b"ok", source_root=bad_path)
+
+    assert list(scratch.iterdir()) == []
+
+
+def test_stage_mutated_artifact_closes_fd_and_unlinks_when_fdopen_raises_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    target = corpus / "proof.thin"
+    target.write_bytes(b"orig")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    captured_fds: list[int] = []
+
+    def _interrupt_fdopen(fd: int, *_args: Any, **_kwargs: Any) -> Any:
+        captured_fds.append(fd)
+        raise KeyboardInterrupt("interrupted in fdopen")
+
+    monkeypatch.setattr(rep_isolation_mod.os, "fdopen", _interrupt_fdopen)
+    with pytest.raises(KeyboardInterrupt, match="interrupted in fdopen"):
+        stage_mutated_artifact(scratch, target, b"payload")
+
+    assert len(captured_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(captured_fds[0])
+    assert list(scratch.iterdir()) == []

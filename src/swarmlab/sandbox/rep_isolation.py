@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import secrets
 import stat
 import tempfile
 import threading
@@ -37,7 +38,7 @@ from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, cast
+from typing import IO, Final, cast
 
 __all__ = [
     "DEFAULT_MAX_SIDECAR_BYTES",
@@ -62,6 +63,12 @@ _MAX_CLEANUP_OPEN_FDS: Final[int] = 64
 _PROCESS_ENV_LOCK: Final[threading.Lock] = threading.Lock()
 _DIR_OPEN_FLAGS: Final[int] = (
     os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_DIR_PATH_FLAGS: Final[int] = (
+    getattr(os, "O_PATH", 0)
     | getattr(os, "O_DIRECTORY", 0)
     | getattr(os, "O_NOFOLLOW", 0)
     | getattr(os, "O_CLOEXEC", 0)
@@ -133,20 +140,44 @@ class _CleanupFrame:
     pending_subdirs: list[str] = field(default_factory=_empty_str_list)
 
 
+def _validate_path_input(path: Path | str, label: str) -> Path:
+    """Validate a caller-supplied path against NUL bytes and lone surrogates."""
+    try:
+        raw_obj = cast(object, os.fspath(path))
+    except TypeError as exc:
+        raise RepIsolationError(f"invalid {label}: {exc}") from exc
+    if not isinstance(raw_obj, str):
+        raise RepIsolationError(f"{label} must be a str or Path")
+    raw_str = raw_obj
+    if "\0" in raw_str:
+        raise RepIsolationError(f"{label} contains a NUL byte")
+    try:
+        raw_str.encode("utf-8")
+        os.fsencode(raw_str)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise RepIsolationError(
+            f"{label} contains invalid encoding or lone surrogate: {exc}"
+        ) from exc
+    return Path(raw_str)
+
+
 def _open_real_dir_fd(path: Path, label: str) -> tuple[Path, int]:
     """Open an existing anchor directory with ``O_DIRECTORY | O_NOFOLLOW``.
 
     Rejects ``..`` segments and symlink final components while allowing pre-existing
     OS ancestors above the anchor to resolve via ``Path.resolve()``.
     """
+    path = _validate_path_input(path, label)
     if ".." in path.parts:
         raise RepIsolationError(f"refusing parent traversal in {label}: {path}")
     if path.is_symlink():
         raise RepIsolationError(f"refusing symlink {label}: {path}")
     try:
         fd = os.open(path, _DIR_OPEN_FLAGS)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and path.is_symlink()):
+    except (OSError, ValueError, UnicodeEncodeError) as exc:
+        if isinstance(exc, OSError) and (
+            exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and path.is_symlink())
+        ):
             raise RepIsolationError(f"refusing symlink {label}: {path}") from exc
         raise RepIsolationError(f"{label} is not an accessible directory: {path} ({exc})") from exc
     try:
@@ -188,7 +219,7 @@ def _open_child_dir_fd(parent_fd: int, name: str, label: str) -> int:
 
 def _ensure_base_dir(base_dir: Path | str) -> tuple[Path, int]:
     """Open or create ``base_dir`` without following symlinks on the target or created suffix."""
-    raw = Path(base_dir)
+    raw = _validate_path_input(base_dir, "base_dir")
     if ".." in raw.parts:
         raise RepIsolationError(f"refusing parent traversal in base_dir: {raw}")
     if raw.is_symlink():
@@ -269,19 +300,146 @@ def _list_entries_fd(dir_fd: int, display: Path) -> list[str]:
         raise RepIsolationError(f"unable to inspect directory {display}: {exc}") from exc
 
 
+def _open_dir_for_cleanup(
+    parent_fd: int,
+    name: str,
+    *,
+    root: Path,
+    expected_dev_ino: tuple[int, int] | None = None,
+    is_root: bool = False,
+) -> tuple[int, os.stat_result]:
+    """Open a directory for cleanup without following symlinks, restoring owner rwx if needed.
+
+    When owner read or exec bits were cleared (for example modes ``0000``, ``0100``, or ``0300``),
+    ``O_RDONLY`` fails with ``EACCES``. On Linux, opens via ``O_PATH | O_DIRECTORY | O_NOFOLLOW``,
+    verifies directory type and identity, restores owner ``0o700`` through
+    ``/proc/self/fd/<path_fd>``, reopens with ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW``, and
+    verifies the reopened descriptor matches ``path_fd``'s ``(st_dev, st_ino)``.
+    """
+
+    def _open_error(exc: OSError) -> RepIsolationError:
+        if is_root:
+            if isinstance(exc, FileNotFoundError):
+                return RepIsolationError(f"rep workspace missing or moved before cleanup: {root}")
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                return RepIsolationError(
+                    f"rep workspace replaced with symlink or non-directory before cleanup: {root}"
+                )
+            return RepIsolationError(f"unable to open rep workspace for cleanup: {root} ({exc})")
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return RepIsolationError(
+                f"unexpected symlink or non-directory during cleanup: {name!r}"
+            )
+        return RepIsolationError(f"cleanup open failed for {name!r} inside {root}: {exc}")
+
+    try:
+        fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno != errno.EACCES or getattr(os, "O_PATH", 0) == 0:
+            raise _open_error(exc) from exc
+
+        try:
+            path_fd = os.open(name, _DIR_PATH_FLAGS, dir_fd=parent_fd)
+        except OSError as path_exc:
+            raise _open_error(path_exc) from path_exc
+
+        try:
+            try:
+                path_st = os.fstat(path_fd)
+            except OSError as stat_exc:
+                raise RepIsolationError(
+                    f"cleanup fstat failed for {name!r} inside {root}: {stat_exc}"
+                ) from stat_exc
+            if not stat.S_ISDIR(path_st.st_mode):
+                if is_root:
+                    raise RepIsolationError(
+                        f"rep workspace is not a directory before cleanup: {root}"
+                    )
+                raise RepIsolationError(f"expected directory during cleanup: {name!r}")
+            path_dev_ino = (path_st.st_dev, path_st.st_ino)
+            if expected_dev_ino is not None and path_dev_ino != expected_dev_ino:
+                if is_root:
+                    raise RepIsolationError(
+                        f"rep workspace identity changed (moved or replaced) before cleanup: {root}"
+                    )
+                raise RepIsolationError(f"directory identity changed during cleanup: {name!r}")
+            try:
+                os.chmod(f"/proc/self/fd/{path_fd}", (path_st.st_mode & 0o7777) | 0o700)
+            except OSError as chmod_exc:
+                raise RepIsolationError(
+                    f"cleanup chmod failed for {name!r} inside {root}: {chmod_exc}"
+                ) from chmod_exc
+            try:
+                fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            except OSError as reopen_exc:
+                raise _open_error(reopen_exc) from reopen_exc
+            try:
+                reopen_st = os.fstat(fd)
+                if not stat.S_ISDIR(reopen_st.st_mode):
+                    raise RepIsolationError(f"expected directory during cleanup: {name!r}")
+                if (reopen_st.st_dev, reopen_st.st_ino) != path_dev_ino:
+                    if is_root:
+                        raise RepIsolationError(
+                            f"rep workspace identity changed (moved or replaced) before cleanup: "
+                            f"{root}"
+                        )
+                    raise RepIsolationError(f"directory identity changed during cleanup: {name!r}")
+                if (reopen_st.st_mode & 0o700) != 0o700:
+                    os.fchmod(fd, (reopen_st.st_mode & 0o7777) | 0o700)
+            except OSError as stat_exc:
+                os.close(fd)
+                raise RepIsolationError(
+                    f"cleanup fstat/fchmod failed for {name!r} inside {root}: {stat_exc}"
+                ) from stat_exc
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd, reopen_st
+        finally:
+            os.close(path_fd)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            if is_root:
+                raise RepIsolationError(f"rep workspace is not a directory before cleanup: {root}")
+            raise RepIsolationError(f"expected directory during cleanup: {name!r}")
+        if expected_dev_ino is not None and (st.st_dev, st.st_ino) != expected_dev_ino:
+            if is_root:
+                raise RepIsolationError(
+                    f"rep workspace identity changed (moved or replaced) before cleanup: {root}"
+                )
+            raise RepIsolationError(f"directory identity changed during cleanup: {name!r}")
+        if (st.st_mode & 0o700) != 0o700:
+            os.fchmod(fd, (st.st_mode & 0o7777) | 0o700)
+    except OSError as exc:
+        os.close(fd)
+        if is_root:
+            raise RepIsolationError(
+                f"unable to prepare rep workspace for cleanup: {root} ({exc})"
+            ) from exc
+        raise RepIsolationError(f"cleanup fchmod failed for {name!r} inside {root}: {exc}") from exc
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
 def _remove_tree_nofollow(
     root: Path,
     *,
     parent_fd: int,
     root_name: str,
     expected_dev_ino: tuple[int, int],
+    pinned_root_fd: int | None = None,
 ) -> None:
     """Iteratively remove ``root`` via pinned ``dir_fd`` without following symlinks.
 
-    Verifies that ``root_name`` still exists inside ``parent_fd`` with the exact
-    ``(st_dev, st_ino)`` recorded at creation before removing any entries. Keeps open
-    directory file descriptors bounded to ``_MAX_CLEANUP_OPEN_FDS`` so arbitrarily
-    deep trees never hit ``RecursionError`` or ``EMFILE``.
+    Verifies that ``pinned_root_fd`` (when provided) still has ``st_nlink > 0`` and that
+    ``root_name`` inside ``parent_fd`` matches the exact ``(st_dev, st_ino)`` recorded at
+    creation before removing any entries. Keeps open directory file descriptors bounded
+    to ``_MAX_CLEANUP_OPEN_FDS`` so arbitrarily deep trees never hit ``RecursionError``
+    or ``EMFILE``.
     """
     if (
         not root_name
@@ -292,41 +450,40 @@ def _remove_tree_nofollow(
     ):
         raise RepIsolationError(f"unsafe rep workspace name during cleanup: {root_name!r}")
 
-    try:
-        root_fd = os.open(root_name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
-    except FileNotFoundError as exc:
-        raise RepIsolationError(f"rep workspace missing or moved before cleanup: {root}") from exc
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+    pinned_dev_ino = expected_dev_ino
+    if pinned_root_fd is not None:
+        try:
+            pinned_st = os.fstat(pinned_root_fd)
+        except OSError as exc:
             raise RepIsolationError(
-                f"rep workspace replaced with symlink or non-directory before cleanup: {root}"
+                f"unable to stat pinned rep workspace descriptor for {root}: {exc}"
             ) from exc
-        raise RepIsolationError(
-            f"unable to open rep workspace for cleanup: {root} ({exc})"
-        ) from exc
-
-    try:
-        root_st = os.fstat(root_fd)
-        if not stat.S_ISDIR(root_st.st_mode):
+        if not stat.S_ISDIR(pinned_st.st_mode):
             raise RepIsolationError(f"rep workspace is not a directory before cleanup: {root}")
-        if (root_st.st_dev, root_st.st_ino) != expected_dev_ino:
+        pinned_dev_ino = (pinned_st.st_dev, pinned_st.st_ino)
+        if pinned_dev_ino != expected_dev_ino:
             raise RepIsolationError(
                 f"rep workspace identity changed (moved or replaced) before cleanup: {root}"
             )
-        if (root_st.st_mode & 0o700) != 0o700:
-            os.fchmod(root_fd, 0o700)
-    except OSError as exc:
+        if pinned_st.st_nlink == 0:
+            raise RepIsolationError(
+                f"rep workspace was deleted before cleanup (identity invalidated): {root}"
+            )
+
+    root_fd, root_st = _open_dir_for_cleanup(
+        parent_fd,
+        root_name,
+        root=root,
+        expected_dev_ino=pinned_dev_ino,
+        is_root=True,
+    )
+    if (root_st.st_dev, root_st.st_ino) != pinned_dev_ino:
         os.close(root_fd)
         raise RepIsolationError(
-            f"unable to prepare rep workspace for cleanup: {root} ({exc})"
-        ) from exc
-    except BaseException:
-        os.close(root_fd)
-        raise
+            f"rep workspace identity changed (moved or replaced) before cleanup: {root}"
+        )
 
-    stack: list[_CleanupFrame] = [
-        _CleanupFrame(name=root_name, dev_ino=expected_dev_ino, fd=root_fd)
-    ]
+    stack: list[_CleanupFrame] = [_CleanupFrame(name=root_name, dev_ino=pinned_dev_ino, fd=root_fd)]
 
     def _open_indices() -> list[int]:
         return [i for i, item in enumerate(stack) if item.fd is not None]
@@ -367,33 +524,12 @@ def _remove_tree_nofollow(
             if step_parent_fd is None:
                 raise RepIsolationError(f"internal cleanup state missing parent fd for {root}")
             step_frame = stack[step_idx]
-            try:
-                reopened = os.open(step_frame.name, _DIR_OPEN_FLAGS, dir_fd=step_parent_fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise RepIsolationError(
-                        f"unexpected symlink or non-directory during cleanup: {step_frame.name!r}"
-                    ) from exc
-                raise RepIsolationError(
-                    f"cleanup reopen failed for {step_frame.name!r} inside {root}: {exc}"
-                ) from exc
-            try:
-                step_st = os.fstat(reopened)
-                if (
-                    not stat.S_ISDIR(step_st.st_mode)
-                    or (step_st.st_dev, step_st.st_ino) != step_frame.dev_ino
-                ):
-                    raise RepIsolationError(
-                        f"directory identity changed during cleanup: {step_frame.name!r}"
-                    )
-            except OSError as exc:
-                os.close(reopened)
-                raise RepIsolationError(
-                    f"cleanup fstat failed for {step_frame.name!r} inside {root}: {exc}"
-                ) from exc
-            except BaseException:
-                os.close(reopened)
-                raise
+            reopened, _step_st = _open_dir_for_cleanup(
+                step_parent_fd,
+                step_frame.name,
+                root=root,
+                expected_dev_ino=step_frame.dev_ino,
+            )
             step_frame.fd = reopened
 
         reopened_target = stack[target_idx].fd
@@ -410,7 +546,7 @@ def _remove_tree_nofollow(
                 try:
                     st = os.fstat(cur_fd)
                     if (st.st_mode & 0o700) != 0o700:
-                        os.fchmod(cur_fd, 0o700)
+                        os.fchmod(cur_fd, (st.st_mode & 0o7777) | 0o700)
                     with os.scandir(cur_fd) as it:
                         entries = list(it)
                 except OSError as exc:
@@ -439,32 +575,11 @@ def _remove_tree_nofollow(
             if frame.pending_subdirs:
                 child_name = frame.pending_subdirs.pop()
                 _evict_one_fd(protected={0, idx})
-                try:
-                    child_fd = os.open(child_name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        raise RepIsolationError(
-                            f"unexpected symlink or non-directory during cleanup: {child_name!r}"
-                        ) from exc
-                    raise RepIsolationError(
-                        f"cleanup open failed for {child_name!r} inside {root}: {exc}"
-                    ) from exc
-                try:
-                    child_st = os.fstat(child_fd)
-                    if not stat.S_ISDIR(child_st.st_mode):
-                        raise RepIsolationError(
-                            f"expected directory during cleanup: {child_name!r}"
-                        )
-                    if (child_st.st_mode & 0o700) != 0o700:
-                        os.fchmod(child_fd, 0o700)
-                except OSError as exc:
-                    os.close(child_fd)
-                    raise RepIsolationError(
-                        f"cleanup fchmod failed for {child_name!r} inside {root}: {exc}"
-                    ) from exc
-                except BaseException:
-                    os.close(child_fd)
-                    raise
+                child_fd, child_st = _open_dir_for_cleanup(
+                    cur_fd,
+                    child_name,
+                    root=root,
+                )
                 stack.append(
                     _CleanupFrame(
                         name=child_name,
@@ -488,6 +603,20 @@ def _remove_tree_nofollow(
                         f"cleanup rmdir failed for {finished.name!r} inside {root}: {exc}"
                     ) from exc
             else:
+                if pinned_root_fd is not None:
+                    try:
+                        final_pinned_st = os.fstat(pinned_root_fd)
+                    except OSError as exc:
+                        raise RepIsolationError(
+                            f"unable to stat pinned rep workspace before final rmdir: {root} ({exc})"
+                        ) from exc
+                    if (
+                        final_pinned_st.st_nlink == 0
+                        or (final_pinned_st.st_dev, final_pinned_st.st_ino) != pinned_dev_ino
+                    ):
+                        raise RepIsolationError(
+                            f"rep workspace identity changed before final rmdir: {root}"
+                        )
                 try:
                     lstat_root = os.lstat(root_name, dir_fd=parent_fd)
                 except OSError as exc:
@@ -496,7 +625,7 @@ def _remove_tree_nofollow(
                     ) from exc
                 if (
                     not stat.S_ISDIR(lstat_root.st_mode)
-                    or (lstat_root.st_dev, lstat_root.st_ino) != expected_dev_ino
+                    or (lstat_root.st_dev, lstat_root.st_ino) != pinned_dev_ino
                 ):
                     raise RepIsolationError(
                         f"rep workspace identity changed before final rmdir: {root}"
@@ -565,27 +694,11 @@ def isolated_rep_env(
                         f"stale entries found in rep base_dir {base_resolved}: {', '.join(stale)}"
                     )
 
-            try:
-                root_str = tempfile.mkdtemp(prefix=validated_prefix, dir=base_resolved)
-            except OSError as exc:
-                raise RepIsolationError(
-                    f"unable to create isolated rep workspace under {base_resolved}: {exc}"
-                ) from exc
-
-            root = Path(root_str)
-            root_name = root.name
-            root_fd = _open_child_dir_fd(parent_fd, root_name, f"rep root {root}")
-            try:
-                root_st = os.fstat(root_fd)
-                expected_dev_ino = (root_st.st_dev, root_st.st_ino)
-            finally:
-                os.close(root_fd)
-
-            tmp_dir = root / "tmp"
-            xdg_cache_home = root / "xdg-cache"
-            xdg_config_home = root / "xdg-config"
-            xdg_state_home = root / "xdg-state"
             subdir_names = ("tmp", "xdg-cache", "xdg-config", "xdg-state")
+            root_name: str | None = None
+            root: Path | None = None
+            pinned_root_fd: int | None = None
+            expected_dev_ino: tuple[int, int] | None = None
 
             saved_env: dict[str, str | None] = {}
             saved_tempdir: str | None = tempfile.tempdir
@@ -594,33 +707,55 @@ def isolated_rep_env(
 
             try:
                 try:
-                    setup_root_fd = _open_child_dir_fd(parent_fd, root_name, f"rep root {root}")
-                    try:
-                        setup_st = os.fstat(setup_root_fd)
-                        if (setup_st.st_dev, setup_st.st_ino) != expected_dev_ino:
+                    for _ in range(128):
+                        candidate = f"{validated_prefix}{secrets.token_hex(8)}"
+                        try:
+                            os.mkdir(candidate, 0o700, dir_fd=parent_fd)
+                        except FileExistsError:
+                            continue
+                        except OSError as exc:
                             raise RepIsolationError(
-                                f"rep workspace identity changed during setup: {root}"
-                            )
-                        for sub_name in subdir_names:
-                            subdir = root / sub_name
-                            try:
-                                os.mkdir(sub_name, 0o700, dir_fd=setup_root_fd)
-                            except OSError as exc:
+                                f"unable to create isolated rep workspace under {base_resolved}: "
+                                f"{exc}"
+                            ) from exc
+                        root_name = candidate
+                        break
+                    else:
+                        raise RepIsolationError(
+                            f"unable to allocate unique rep workspace name under {base_resolved}"
+                        )
+
+                    root = base_resolved / root_name
+                    pinned_root_fd = _open_child_dir_fd(parent_fd, root_name, f"rep root {root}")
+                    try:
+                        root_st = os.fstat(pinned_root_fd)
+                    except OSError as exc:
+                        raise RepIsolationError(f"unable to stat rep root {root}: {exc}") from exc
+                    expected_dev_ino = (root_st.st_dev, root_st.st_ino)
+
+                    tmp_dir = root / "tmp"
+                    xdg_cache_home = root / "xdg-cache"
+                    xdg_config_home = root / "xdg-config"
+                    xdg_state_home = root / "xdg-state"
+
+                    for sub_name in subdir_names:
+                        subdir = root / sub_name
+                        try:
+                            os.mkdir(sub_name, 0o700, dir_fd=pinned_root_fd)
+                        except OSError as exc:
+                            raise RepIsolationError(
+                                f"unable to create isolated subdir {subdir}: {exc}"
+                            ) from exc
+                        sub_fd = _open_child_dir_fd(
+                            pinned_root_fd, sub_name, f"isolated subdir {subdir}"
+                        )
+                        try:
+                            if _list_entries_fd(sub_fd, subdir):
                                 raise RepIsolationError(
-                                    f"unable to create isolated subdir {subdir}: {exc}"
-                                ) from exc
-                            sub_fd = _open_child_dir_fd(
-                                setup_root_fd, sub_name, f"isolated subdir {subdir}"
-                            )
-                            try:
-                                if _list_entries_fd(sub_fd, subdir):
-                                    raise RepIsolationError(
-                                        f"isolated subdir is not empty on creation: {subdir}"
-                                    )
-                            finally:
-                                os.close(sub_fd)
-                    finally:
-                        os.close(setup_root_fd)
+                                    f"isolated subdir is not empty on creation: {subdir}"
+                                )
+                        finally:
+                            os.close(sub_fd)
 
                     overrides_dict: dict[str, str] = {
                         "TMPDIR": str(tmp_dir),
@@ -680,24 +815,44 @@ def isolated_rep_env(
                                 raise restore_err from body_exc
                             raise restore_err
             finally:
-                # Independent finally: workspace cleanup always runs even if env restore raised.
+                # Independent finally: workspace cleanup always runs even if setup or env restore raised.
                 cleanup_error: RepIsolationError | None = None
                 try:
-                    _remove_tree_nofollow(
-                        root,
-                        parent_fd=parent_fd,
-                        root_name=root_name,
-                        expected_dev_ino=expected_dev_ino,
-                    )
-                    if require_clean_base:
-                        leaked = _list_entries_fd(parent_fd, base_resolved)
-                        if leaked:
-                            raise RepIsolationError(
-                                f"files leaked into rep base_dir {base_resolved} after cleanup: "
-                                f"{', '.join(leaked)}"
+                    if root_name is not None:
+                        cleanup_root = root if root is not None else base_resolved / root_name
+                        if expected_dev_ino is not None and pinned_root_fd is not None:
+                            _remove_tree_nofollow(
+                                cleanup_root,
+                                parent_fd=parent_fd,
+                                root_name=root_name,
+                                expected_dev_ino=expected_dev_ino,
+                                pinned_root_fd=pinned_root_fd,
                             )
+                            if require_clean_base:
+                                leaked = _list_entries_fd(parent_fd, base_resolved)
+                                if leaked:
+                                    raise RepIsolationError(
+                                        f"files leaked into rep base_dir {base_resolved} after cleanup: "
+                                        f"{', '.join(leaked)}"
+                                    )
+                        else:
+                            # Setup failed before expected_dev_ino was captured; remove the empty
+                            # rep-* directory created via parent_fd without following symlinks.
+                            try:
+                                os.rmdir(root_name, dir_fd=parent_fd)
+                            except FileNotFoundError:
+                                pass
+                            except OSError as exc:
+                                raise RepIsolationError(
+                                    f"early setup cleanup rmdir failed for {cleanup_root}: {exc}"
+                                ) from exc
                 except RepIsolationError as exc:
                     cleanup_error = exc
+                finally:
+                    if pinned_root_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(pinned_root_fd)
+                        pinned_root_fd = None
                 if cleanup_error is not None:
                     if body_exc is not None:
                         raise cleanup_error from body_exc
@@ -862,6 +1017,8 @@ def _write_new_confined_file_fd(
     scratch_resolved: Path,
     filename: str,
     data: bytes,
+    *,
+    created_names: list[str] | None = None,
 ) -> Path:
     if (
         not filename
@@ -874,40 +1031,60 @@ def _write_new_confined_file_fd(
     dest = scratch_resolved / filename
     if dest.parent != scratch_resolved:
         raise RepIsolationError(f"staged file escapes scratch_dir: {dest}")
+
+    fd: int | None = None
+    handle: IO[bytes] | None = None
+    handle_entered = False
+    created = False
     try:
-        fd = os.open(filename, _FILE_CREATE_FLAGS, 0o600, dir_fd=scratch_fd)
-    except FileExistsError as exc:
         try:
-            existing_st = os.lstat(filename, dir_fd=scratch_fd)
-            if stat.S_ISLNK(existing_st.st_mode):
+            fd = os.open(filename, _FILE_CREATE_FLAGS, 0o600, dir_fd=scratch_fd)
+        except FileExistsError as exc:
+            try:
+                existing_st = os.lstat(filename, dir_fd=scratch_fd)
+                if stat.S_ISLNK(existing_st.st_mode):
+                    raise RepIsolationError(
+                        f"refusing symlink destination in scratch_dir: {dest}"
+                    ) from exc
+            except RepIsolationError:
+                raise
+            except OSError:
+                pass
+            raise RepIsolationError(f"unable to create staged file {dest}: {exc}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
                 raise RepIsolationError(
                     f"refusing symlink destination in scratch_dir: {dest}"
                 ) from exc
-        except RepIsolationError:
+            raise RepIsolationError(f"unable to create staged file {dest}: {exc}") from exc
+
+        created = True
+        if created_names is not None:
+            created_names.append(filename)
+
+        raw_fd = fd
+        fd = None
+        try:
+            handle = os.fdopen(raw_fd, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(raw_fd)
             raise
-        except OSError:
-            pass
-        raise RepIsolationError(f"unable to create staged file {dest}: {exc}") from exc
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise RepIsolationError(f"refusing symlink destination in scratch_dir: {dest}") from exc
-        raise RepIsolationError(f"unable to create staged file {dest}: {exc}") from exc
 
-    try:
-        handle = os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(filename, dir_fd=scratch_fd)
-        raise
-
-    try:
         with handle:
+            handle_entered = True
             handle.write(data)
             handle.flush()
     except BaseException as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(filename, dir_fd=scratch_fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if handle is not None and not handle_entered:
+            with contextlib.suppress(OSError):
+                handle.close()
+        if (created or fd is not None) and (created_names is None or filename not in created_names):
+            with contextlib.suppress(OSError):
+                os.unlink(filename, dir_fd=scratch_fd)
         if isinstance(exc, OSError):
             raise RepIsolationError(f"failed writing staged file {dest}: {exc}") from exc
         raise
@@ -956,19 +1133,23 @@ def stage_mutated_artifact(
     else:
         raise RepIsolationError("content must be bytes or str")
 
-    raw_target = Path(target_path)
+    raw_scratch = _validate_path_input(scratch_dir, "scratch_dir")
+    raw_target = _validate_path_input(target_path, "target_path")
+    raw_source_root = (
+        _validate_path_input(source_root, "source_root") if source_root is not None else None
+    )
     if ".." in raw_target.parts:
         raise RepIsolationError(f"refusing parent traversal in target_path: {raw_target}")
 
-    scratch_resolved, scratch_fd = _open_real_dir_fd(Path(scratch_dir), "scratch_dir")
+    scratch_resolved, scratch_fd = _open_real_dir_fd(raw_scratch, "scratch_dir")
     try:
-        if source_root is not None:
+        if raw_source_root is not None:
             (
                 _source_root_resolved,
                 target_parent_resolved,
                 target_parent_fd,
                 target_name,
-            ) = _open_target_parent_within_source_root(Path(source_root), raw_target)
+            ) = _open_target_parent_within_source_root(raw_source_root, raw_target)
         else:
             target_name = raw_target.name
             if not target_name or target_name in (".", ".."):
@@ -1012,9 +1193,12 @@ def stage_mutated_artifact(
             copied_sidecars: list[Path] = []
             try:
                 staged_target = _write_new_confined_file_fd(
-                    scratch_fd, scratch_resolved, target_name, payload
+                    scratch_fd,
+                    scratch_resolved,
+                    target_name,
+                    payload,
+                    created_names=created_names,
                 )
-                created_names.append(target_name)
 
                 for suffix in validated_suffixes:
                     sidecar_name = f"{target_stem}{suffix}"
@@ -1034,10 +1218,44 @@ def stage_mutated_artifact(
                             ) from None
                         continue
                     dst_sidecar = _write_new_confined_file_fd(
-                        scratch_fd, scratch_resolved, sidecar_name, sidecar_bytes
+                        scratch_fd,
+                        scratch_resolved,
+                        sidecar_name,
+                        sidecar_bytes,
+                        created_names=created_names,
                     )
-                    created_names.append(sidecar_name)
                     copied_sidecars.append(dst_sidecar)
+
+                # Verify scratch_dir still resolves to the exact pinned directory inode before
+                # returning pathnames under scratch_resolved.
+                try:
+                    post_scratch_st = os.fstat(scratch_fd)
+                except OSError as exc:
+                    raise RepIsolationError(
+                        f"unable to verify scratch_dir after staging: {scratch_resolved} ({exc})"
+                    ) from exc
+                if not stat.S_ISDIR(post_scratch_st.st_mode) or post_scratch_st.st_nlink == 0:
+                    raise RepIsolationError(
+                        f"scratch_dir was deleted during staging: {scratch_resolved}"
+                    )
+                post_dev_ino = (post_scratch_st.st_dev, post_scratch_st.st_ino)
+                if post_dev_ino != (scratch_st.st_dev, scratch_st.st_ino):
+                    raise RepIsolationError(
+                        f"scratch_dir identity changed during staging: {scratch_resolved}"
+                    )
+                _reopened_scratch, reopened_fd = _open_real_dir_fd(scratch_resolved, "scratch_dir")
+                try:
+                    reopened_st = os.fstat(reopened_fd)
+                except OSError as exc:
+                    raise RepIsolationError(
+                        f"unable to stat reopened scratch_dir: {scratch_resolved} ({exc})"
+                    ) from exc
+                finally:
+                    os.close(reopened_fd)
+                if (reopened_st.st_dev, reopened_st.st_ino) != post_dev_ino:
+                    raise RepIsolationError(
+                        f"scratch_dir was swapped or replaced during staging: {scratch_resolved}"
+                    )
             except BaseException:
                 for created_name in reversed(created_names):
                     with contextlib.suppress(OSError):
