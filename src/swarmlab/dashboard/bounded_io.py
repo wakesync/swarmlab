@@ -43,7 +43,7 @@ def open_directory(root: Path) -> Generator[int]:
 
 def read_at(directory: int, parts: Sequence[str], limit: int) -> bytes:
     """Read ``parts`` below the open ``directory`` without following any symlink."""
-    if not parts or any(part in ("", ".", "..") or "/" in part for part in parts):
+    if not parts or any(p in ("", ".", "..") or "/" in p or "\0" in p for p in parts):
         raise OSError(errno.EINVAL, "invalid relative path")
     parent = os.dup(directory)
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import http.client
 import json
@@ -9,11 +10,14 @@ import os
 import re
 import shutil
 import socket
+import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -157,6 +161,23 @@ def _raw(server: DashboardServer, request: bytes) -> bytes:
         while chunk := sock.recv(65536):
             data += chunk
     return data
+
+
+def _httpd(server: DashboardServer) -> server_mod.DashboardHTTPServer:
+    assert server._httpd is not None
+    return server._httpd
+
+
+def _handlers(server: DashboardServer) -> list[threading.Thread]:
+    httpd = _httpd(server)
+    with httpd._active_lock:
+        return list(httpd._active)
+
+
+def _descriptors() -> int:
+    gc.collect()  # Sockets that an earlier test dropped must not close between two counts.
+    fds = Path("/proc/self/fd")
+    return len(os.listdir(fds)) if fds.is_dir() else 0
 
 
 def _refusal(response: bytes) -> tuple[int, object]:
@@ -527,7 +548,15 @@ def test_read_at_refuses_ambiguous_parts_and_leaks_no_descriptor(site: Path) -> 
     before = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else 0
     with open_directory(site) as fd:
         assert read_at(fd, ("sub", "ok.txt"), 4) == b"fine"
-        for parts in ((), ("..", "outside"), ("sub/ok.txt",), ("",), ("sub",), ("dir", "ok.txt")):
+        for parts in (
+            (),
+            ("..", "outside"),
+            ("sub/ok.txt",),
+            ("",),
+            ("sub",),
+            ("dir", "ok.txt"),
+            ("a\0b",),
+        ):
             with pytest.raises(OSError):
                 read_at(fd, parts, 100)
         with pytest.raises(OSError):
@@ -621,6 +650,50 @@ def test_keep_alive_and_pipelining_still_work(start: Start) -> None:
     assert _raw(server, one + one + last).count(b"HTTP/1.1 200 OK") == 3
 
 
+@pytest.mark.parametrize(
+    ("oversized", "status", "error"),
+    [
+        (b"GET /" + b"a" * (MAX_REQUEST_PATH_BYTES + 100), 414, "request_path_too_long"),
+        (
+            b"GET / HTTP/1.1\r\nX: " + b"a" * MAX_REQUEST_HEAD_BYTES,
+            431,
+            "request_headers_too_large",
+        ),
+    ],
+    ids=["path", "head"],
+)
+def test_a_refusal_after_head_on_the_same_connection_has_its_body(
+    start: Start, oversized: bytes, status: int, error: str
+) -> None:
+    server = start()
+    head = b"HEAD /healthz HTTP/1.1\r\nHost: x\r\n\r\n"
+    first, _, second = _raw(server, head + oversized).partition(b"\r\n\r\n")
+    assert first.startswith(b"HTTP/1.1 200 ")
+    assert _refusal(second) == (status, {"error": error})
+    fields, _, body = second.partition(b"\r\n\r\n")
+    assert f"Content-Length: {len(body)}".encode() in fields.split(b"\r\n")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, MemoryError, KeyboardInterrupt])
+def test_a_handler_thread_that_cannot_start_is_not_tracked(
+    monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise failure
+
+    httpd = server_mod.DashboardHTTPServer(("127.0.0.1", 0), DemoSource(auto_tick=False))
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+        with pytest.raises(failure):
+            httpd.process_request(ours, ("127.0.0.1", 1))
+        monkeypatch.undo()
+        active = dict(httpd._active)
+        httpd._active.clear()
+    httpd.server_close()
+    assert active == {}
+
+
 @pytest.mark.slow
 def test_dripped_headers_hit_a_total_deadline(start: Start) -> None:
     server = start(client_socket_timeout_seconds=0.5)
@@ -665,14 +738,13 @@ def test_connection_cap_drops_extra_clients_and_recovers(start: Start) -> None:
 @pytest.mark.slow
 def test_stop_ends_idle_and_streaming_connections(start: Start) -> None:
     server = start()
-    before = set(threading.enumerate())
     idle = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
     idle.request("GET", "/healthz")
     idle.getresponse().read()
     stream = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
     stream.request("GET", "/api/events")
     assert stream.getresponse().status == 200
-    handlers = set(threading.enumerate()) - before
+    handlers = _handlers(server)
     assert len(handlers) == 2
     started = time.monotonic()
     server.stop()
@@ -710,6 +782,203 @@ def test_dripped_upstream_state_hits_a_total_deadline(monkeypatch: pytest.Monkey
             done.set()
             thread.join(5)
         assert time.monotonic() - started < 3
+
+
+@contextmanager
+def _upstream(
+    prefix: bytes, *, drip: bytes = b""
+) -> Generator[tuple[ProxySource, threading.Event, threading.Event]]:
+    """One-connection coordinator: sends ``prefix``, then stays idle or repeats ``drip``.
+
+    The events tell that the prefix was sent and that the dashboard hung up.
+    """
+    sent, hung_up = threading.Event(), threading.Event()
+
+    def serve() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(4096)
+            connection.sendall(prefix)
+            sent.set()
+            connection.settimeout(0.05 if drip else 30)
+            while True:
+                try:
+                    if drip:
+                        connection.sendall(drip)
+                    if connection.recv(4096) == b"":
+                        break
+                except TimeoutError:
+                    if not drip:
+                        return
+                except OSError:
+                    break
+            hung_up.set()
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        # Long timeouts, so that only the behavior under test can end a call early.
+        yield ProxySource(url, timeout_seconds=30), sent, hung_up
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+OK = b"HTTP/1.1 200 OK\r\n"
+CHUNKED = OK + b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("path", "prefix", "status"),
+    [
+        ("/api/state", b"", 502),
+        ("/api/state", b"HTTP/1.1 2", 502),
+        ("/api/state", OK + b"Content-Length: 100\r\n\r\n{", 502),
+        ("/api/state", CHUNKED + b"5\r\n{", 502),
+        ("/api/events", b"", 502),
+        ("/api/events", OK + b"\r\n", 502),
+        ("/api/events", CHUNKED, 502),
+        ("/api/events", OK + b"\r\nevent: state\ndata: {}\n\n", 200),
+    ],
+    ids=[
+        "state-silent",
+        "state-status-line",
+        "state-body",
+        "state-chunk",
+        "events-silent",
+        "events-no-frame",
+        "events-chunked",
+        "events-idle",
+    ],
+)
+def test_stop_interrupts_a_blocked_upstream_call(
+    capfd: pytest.CaptureFixture[str], path: str, prefix: bytes, status: int
+) -> None:
+    before = _descriptors()
+    with _upstream(prefix) as (source, sent, hung_up):
+        server = DashboardServer(source, port=0)
+        server.start()
+        httpd = _httpd(server)
+        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        client.request("GET", path)
+        assert sent.wait(5)
+        if status == 200:  # The stream is up, and waits for its second frame.
+            response = client.getresponse()
+            assert response.readline() == b"event: state\n"
+        else:
+            time.sleep(0.1)
+            response = None
+        handlers = _handlers(server)
+        assert len(handlers) == 1
+        assert httpd.upstreams._sockets
+        started = time.monotonic()
+        server.stop()
+        assert time.monotonic() - started < server_mod.SHUTDOWN_GRACE_SECONDS
+        assert not handlers[0].is_alive()
+        assert not httpd.upstreams._sockets
+        assert not httpd._active
+        assert hung_up.wait(5)
+        response = response or client.getresponse()
+        assert response.status == status
+        response.read()
+        response.close()
+        client.close()
+        # A handler that gets this far only now may not start another call.
+        with pytest.raises(UpstreamError):
+            source.state_bytes(httpd.upstreams)
+    if before:
+        assert _descriptors() == before
+    assert "Traceback" not in capfd.readouterr().err
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux listen queue behavior")
+def test_an_interrupt_ends_a_pending_connect() -> None:
+    upstreams = server_mod.UpstreamSockets()
+    with socket.create_server(("127.0.0.1", 0), backlog=0) as listener:
+        address = listener.getsockname()
+        fillers = [socket.socket() for _ in range(4)]  # Fill the queue, so a connect hangs.
+        for filler in fillers:
+            filler.setblocking(False)
+            filler.connect_ex(address)
+        source = ProxySource(f"http://127.0.0.1:{address[1]}", timeout_seconds=30)
+        failures: list[UpstreamError] = []
+
+        def call() -> None:
+            try:
+                source.state_bytes(upstreams)
+            except UpstreamError as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        time.sleep(0.2)
+        assert thread.is_alive()
+        upstreams.interrupt()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(failures) == 1
+        assert not upstreams._sockets
+        for filler in fillers:
+            filler.close()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("prefix", "drip"),
+    [
+        (OK + b"Content-Length: 100\r\n\r\n{", b""),
+        (CHUNKED + b"1\r\n{\r\n", b""),
+        # The whole drip is one chunk size line, so it stays inside a single read1 call.
+        (CHUNKED, b"0"),
+    ],
+    ids=["body", "chunked", "chunk-size-line"],
+)
+def test_one_slow_upstream_read_cannot_outlast_the_state_deadline(
+    monkeypatch: pytest.MonkeyPatch, prefix: bytes, drip: bytes
+) -> None:
+    monkeypatch.setattr(server_mod, "UPSTREAM_STATE_SECONDS", 0.3)
+    with _upstream(prefix, drip=drip) as (source, _, hung_up):
+        started = time.monotonic()
+        with pytest.raises(UpstreamError, match="too long"):
+            source.state_bytes()
+        assert time.monotonic() - started < 3
+        assert hung_up.wait(5)
+
+
+@pytest.mark.parametrize(
+    ("reads", "accepted"),
+    [
+        ([(1.0, b"{}"), (1.0, b"")], True),
+        ([(1.0, b"{}"), (14.0, b"")], False),  # End of file exactly at the deadline.
+        ([(1.0, b"{}"), (20.0, b"")], False),
+        ([(20.0, b"{}"), (0.0, b"")], False),
+    ],
+    ids=["in-time", "eof-at-deadline", "late-eof", "late-chunk"],
+)
+def test_state_that_ends_after_the_deadline_is_refused(
+    monkeypatch: pytest.MonkeyPatch, reads: list[tuple[float, bytes]], accepted: bool
+) -> None:
+    now = 100.0
+    pending = iter(reads)
+
+    def read1(limit: int) -> bytes:
+        nonlocal now
+        seconds, data = next(pending)
+        now += seconds
+        return data
+
+    reader = SimpleNamespace(deadline=None)
+    response: Any = SimpleNamespace(read1=read1, reader=reader)
+    monkeypatch.setattr(server_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    source = ProxySource("http://127.0.0.1:1")
+    if accepted:
+        assert source._read_state(response) == b"{}"
+    else:
+        with pytest.raises(TimeoutError):
+            source._read_state(response)
+    assert reader.deadline == 100.0 + server_mod.UPSTREAM_STATE_SECONDS
 
 
 # Static export -------------------------------------------------------------
@@ -831,6 +1100,43 @@ def test_bundle_verification_covers_the_view(ledger: Path, export: Path, tmp_pat
     assert verify_static_bundle(out) == [
         "manifest.json: file table does not match the bundle file set"
     ]
+
+
+def test_bundle_verification_does_not_follow_a_directory_swapped_in_after_the_layout_check(
+    ledger: Path, export: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundle"
+    export_static_frontier(ledger, out, loss_curve_dir=export, loss_curve_codec=codec)
+    real = export_mod._load_manifest
+
+    def swap(root: Path) -> tuple[dict[str, object] | None, list[str]]:
+        loaded = real(root)
+        (out / "loss-curve").rename(tmp_path / "moved")
+        (out / "loss-curve").symlink_to(tmp_path / "moved")  # Same bytes, so hashes still match.
+        return loaded
+
+    monkeypatch.setattr(export_mod, "_load_manifest", swap)
+    problems = verify_static_bundle(out)
+    assert len(problems) == len(VIEW_FILES)
+    assert all(problem.startswith("loss-curve/") for problem in problems)
+
+
+def test_a_failed_file_wrapper_leaks_no_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+
+    def refuse(fd: int, mode: str) -> None:
+        opened.append(fd)
+        raise MemoryError
+
+    monkeypatch.setattr(os, "fdopen", refuse)
+    with pytest.raises(MemoryError):
+        export_mod._write_new(tmp_path / "new", b"data")
+    monkeypatch.undo()
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
 
 
 def test_staging_never_writes_through_an_existing_path(tmp_path: Path) -> None:

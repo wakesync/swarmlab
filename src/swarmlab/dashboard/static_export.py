@@ -45,6 +45,7 @@ executes candidate code and performs no network I/O.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import hashlib
@@ -78,7 +79,7 @@ from swarmlab.contracts.models import (
     Verdict,
     VerificationReceipt,
 )
-from swarmlab.dashboard.bounded_io import read_regular_fd
+from swarmlab.dashboard.bounded_io import open_directory, read_at, read_regular_fd
 from swarmlab.dashboard.loss_curve import (
     LossCurveCodec,
     LossCurveError,
@@ -930,7 +931,13 @@ def _check_no_overlap(input_dir: Path, output_dir: Path, name: str = "ledger") -
 def _write_new(path: Path, data: bytes) -> None:
     """Create ``path`` with ``data``. An existing file or symlink there is an error."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as handle:
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        with contextlib.suppress(OSError):  # A late failure has already closed it.
+            os.close(fd)
+        raise
+    with handle:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
@@ -1120,27 +1127,27 @@ def _verify_bundle(root: Path, codec: LossCurveCodec | None) -> list[str]:
         return problems
     listed = cast(dict[str, dict[str, object]], manifest["files"])
     contents: dict[str, bytes] = {}
-    for rel in listed:
-        target = root / rel
-        try:
-            data = _read_regular_bytes(target)
-        except FileNotFoundError:
-            problems.append(f"{rel}: missing")
-            continue
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                problems.append(f"{rel}: symlink inside bundle")
-            elif exc.errno in (errno.EISDIR, errno.EINVAL):
-                problems.append(f"{rel}: not a regular file")
-            else:
-                problems.append(f"{rel}: unreadable ({type(exc).__name__})")
-            continue
-        contents[rel] = data
-        entry = listed[rel]
-        if entry.get("bytes") != len(data):
-            problems.append(f"{rel}: size mismatch")
-        if entry.get("sha256") != hashlib.sha256(data).hexdigest():
-            problems.append(f"{rel}: sha256 mismatch")
+    with open_directory(root) as directory:
+        for rel in listed:
+            try:
+                data = read_at(directory, Path(rel).parts, MAX_BUNDLE_FILE_BYTES)
+            except FileNotFoundError:
+                problems.append(f"{rel}: missing")
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    problems.append(f"{rel}: symlink inside bundle")
+                elif exc.errno in (errno.EISDIR, errno.EINVAL):
+                    problems.append(f"{rel}: not a regular file")
+                else:
+                    problems.append(f"{rel}: unreadable ({type(exc).__name__})")
+                continue
+            contents[rel] = data
+            entry = listed[rel]
+            if entry.get("bytes") != len(data):
+                problems.append(f"{rel}: size mismatch")
+            if entry.get("sha256") != hashlib.sha256(data).hexdigest():
+                problems.append(f"{rel}: sha256 mismatch")
     if not problems:
         problems.extend(_consistency_problems(contents))
         if codec is not None and LOSS_CURVE_JSON in contents:

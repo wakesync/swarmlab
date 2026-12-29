@@ -25,26 +25,29 @@ EventSource listeners never observe ``:`` comment lines.
 
 Request line, header block, response size, connection count and the time to receive a
 request head are all bounded. Request bodies are refused. Static files are read without
-following symlinks.
+following symlinks. Stopping the server also interrupts its running upstream calls.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import mimetypes
 import queue
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from email.message import Message
-from http.client import HTTPException, HTTPResponse
+from functools import partial
+from http.client import HTTPS_PORT, HTTPConnection, HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO, Any, Final, Protocol, cast
@@ -155,9 +158,175 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+type Hold = Callable[[socket.socket], None]
+
+
+class UpstreamSockets:
+    """Sockets of running upstream calls, so that another thread can end those calls.
+
+    It keeps duplicates: shutting one down ends the connection even after TLS took over the
+    original, and a descriptor number reused by another thread is never touched.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._interrupted = False
+
+    @contextlib.contextmanager
+    def lease(self) -> Generator[Hold]:
+        """Yield a function that registers a socket until the end of the ``with`` block."""
+        held: list[socket.socket] = []
+
+        def hold(sock: socket.socket) -> None:
+            with self._lock:
+                if self._interrupted:
+                    raise OSError(errno.ECANCELED, "the server is stopping")
+                duplicate = sock.dup()
+                held.append(duplicate)
+                self._sockets.add(duplicate)
+
+        try:
+            yield hold
+        finally:
+            with self._lock:
+                self._sockets.difference_update(held)
+                for duplicate in held:
+                    duplicate.close()
+
+    def interrupt(self) -> None:
+        """End every running call, and refuse new ones from now on."""
+        with self._lock:
+            self._interrupted = True
+            for sock in self._sockets:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Socket reader in which every single receive is limited to the time left.
+
+    One ``HTTPResponse.read1`` can receive many times while it parses chunk framing, so a
+    timeout set once per call would not bound it.
+    """
+
+    def __init__(self, sock: socket.socket, raw: io.RawIOBase) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = raw
+        timeout = sock.gettimeout()
+        # Until the caller sets another deadline, this one covers the response head.
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any, /) -> int | None:
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("upstream deadline passed")
+            self._sock.settimeout(remaining)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _UpstreamResponse(HTTPResponse):
+    def __init__(
+        self,
+        sock: socket.socket,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel, method, url)
+        self.reader = _DeadlineReader(sock, self.fp.detach())
+        self.fp = io.BufferedReader(self.reader)
+
+
+def _dial(host: str, port: int, timeout: float | None, hold: Hold) -> socket.socket:
+    failure = OSError("host has no address")
+    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(timeout)
+            hold(sock)  # An interrupt can end a pending connect.
+            sock.connect(address)
+            hold(sock)  # One that came just before the connect had no effect, so check again.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except OSError as exc:
+            sock.close()
+            failure = exc
+        except BaseException:
+            sock.close()
+            raise
+    raise failure
+
+
+class _UpstreamConnection(HTTPConnection):
+    response_class = _UpstreamResponse
+
+    def __init__(self, hold: Hold, host: str, *, timeout: float | None = None) -> None:
+        super().__init__(host, timeout=timeout)
+        self._hold = hold
+
+    def connect(self) -> None:
+        self.sock = _dial(self.host, self.port, self.timeout, self._hold)
+
+
+class _UpstreamTLSConnection(_UpstreamConnection):
+    default_port = HTTPS_PORT
+
+    def __init__(
+        self, hold: Hold, context: ssl.SSLContext, host: str, *, timeout: float | None = None
+    ) -> None:
+        super().__init__(hold, host, timeout=timeout)
+        self._context = context
+
+    def connect(self) -> None:
+        super().connect()
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _UpstreamRequest(urllib.request.Request):
+    def __init__(self, url: str, accept: str, hold: Hold) -> None:
+        super().__init__(url, headers={"Accept": accept}, method="GET")
+        self.hold = hold
+
+
+class _UpstreamHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> HTTPResponse:
+        hold = cast(_UpstreamRequest, req).hold
+        connection: Any = partial(_UpstreamConnection, hold)
+        return self.do_open(connection, req)
+
+
+class _UpstreamHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        self._tls = ssl.create_default_context()
+        self._tls.set_alpn_protocols(["http/1.1"])
+        super().__init__(context=self._tls)
+
+    def https_open(self, req: urllib.request.Request) -> HTTPResponse:
+        hold = cast(_UpstreamRequest, req).hold
+        connection: Any = partial(_UpstreamTLSConnection, hold, self._tls)
+        return self.do_open(connection, req)
+
+
 def _build_upstream_opener() -> urllib.request.OpenerDirector:
     # ProxyHandler({}) ignores *_proxy environment variables: the coordinator is dialed directly.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        _UpstreamHTTPHandler(),
+        _UpstreamHTTPSHandler(),
+    )
 
 
 class DemoSource:
@@ -271,31 +440,34 @@ class ProxySource:
         self.keepalive_seconds = keepalive_seconds
         self._opener = _build_upstream_opener()
 
-    def _open(self, path: str, accept: str) -> HTTPResponse:
-        request = urllib.request.Request(
-            self.base_url + path, headers={"Accept": accept}, method="GET"
-        )
+    def _open(self, path: str, accept: str, hold: Hold) -> _UpstreamResponse:
+        request = _UpstreamRequest(self.base_url + path, accept, hold)
         try:
-            response = cast(HTTPResponse, self._opener.open(request, timeout=self.timeout_seconds))
+            response = cast(
+                _UpstreamResponse, self._opener.open(request, timeout=self.timeout_seconds)
+            )
         except urllib.error.HTTPError as exc:
             # Non-2xx, including every refused 3xx redirect.
             exc.close()
             raise UpstreamError(f"upstream status {exc.code}") from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, HTTPException) as exc:
             raise UpstreamError(f"upstream request failed: {type(exc).__name__}") from exc
         if response.status != 200:
             response.close()
             raise UpstreamError(f"upstream status {response.status}")
         return response
 
-    def state_bytes(self) -> bytes:
-        response = self._open("/api/state", "application/json")
-        try:
-            body = self._read_state(response)
-        except (OSError, HTTPException) as exc:
-            raise UpstreamError("upstream read failed") from exc
-        finally:
-            response.close()
+    def state_bytes(self, upstreams: UpstreamSockets | None = None) -> bytes:
+        with (upstreams or UpstreamSockets()).lease() as hold:
+            response = self._open("/api/state", "application/json", hold)
+            try:
+                body = self._read_state(response)
+            except TimeoutError as exc:
+                raise UpstreamError("upstream state took too long") from exc
+            except (OSError, HTTPException) as exc:
+                raise UpstreamError("upstream read failed") from exc
+            finally:
+                response.close()
         if len(body) > self.max_state_bytes:
             raise UpstreamError("upstream state exceeds size limit")
         try:
@@ -306,21 +478,24 @@ class ProxySource:
             raise UpstreamError("upstream state is not a JSON object")
         return json.dumps(parsed, separators=(",", ":")).encode("utf-8")
 
-    def _read_state(self, response: HTTPResponse) -> bytes:
+    def _read_state(self, response: _UpstreamResponse) -> bytes:
         """Read one byte past the limit at most, within a total time budget."""
         deadline = time.monotonic() + UPSTREAM_STATE_SECONDS
+        response.reader.deadline = deadline  # Each receive gets only the time that is left.
         body = bytearray()
         while len(body) <= self.max_state_bytes:
             wanted = self.max_state_bytes + 1 - len(body)
             chunk = response.read1(min(SSE_READ_CHUNK_BYTES, wanted))
+            if time.monotonic() >= deadline:  # Also for an end of file that came too late.
+                raise TimeoutError("upstream deadline passed")
             if not chunk:
                 break
             body += chunk
-            if time.monotonic() > deadline:
-                raise UpstreamError("upstream state took too long")
         return bytes(body)
 
-    def event_frames(self, stop: threading.Event) -> Iterator[bytes]:
+    def event_frames(
+        self, stop: threading.Event, upstreams: UpstreamSockets | None = None
+    ) -> Iterator[bytes]:
         """Relay upstream SSE frames.
 
         One frame (its complete lines plus any partial line) may not exceed
@@ -329,60 +504,60 @@ class ProxySource:
         worker thread. Comment-only frames become ``event: ping`` frames,
         throttled to one per ``keepalive_seconds``.
         """
-        response = self._open("/api/events", "text/event-stream")
-        sock = getattr(getattr(response, "fp", None), "raw", None)
-        sock = getattr(sock, "_sock", None)
-        stream_sock = sock if isinstance(sock, socket.socket) else None
-        try:
-            buffer = bytearray()
-            pending: list[bytes] = []
-            pending_size = 0
-            frame_started: float | None = None
-            # The first frame relayed must be real data, so pings only follow a quiet interval.
-            last_yield = time.monotonic()
-            while not stop.is_set():
+        with (upstreams or UpstreamSockets()).lease() as hold:
+            response = self._open("/api/events", "text/event-stream", hold)
+            try:
+                yield from self._relay_frames(response, stop)
+            finally:
+                response.close()
+
+    def _relay_frames(self, response: _UpstreamResponse, stop: threading.Event) -> Iterator[bytes]:
+        buffer = bytearray()
+        pending: list[bytes] = []
+        pending_size = 0
+        frame_started: float | None = None
+        # The first frame relayed must be real data, so pings only follow a quiet interval.
+        last_yield = time.monotonic()
+        while not stop.is_set():
+            newline = buffer.find(b"\n")
+            while newline >= 0:
+                line = bytes(buffer[: newline + 1])
+                del buffer[: newline + 1]
                 newline = buffer.find(b"\n")
-                while newline >= 0:
-                    line = bytes(buffer[: newline + 1])
-                    del buffer[: newline + 1]
-                    newline = buffer.find(b"\n")
-                    if line not in (b"\n", b"\r\n"):
-                        pending.append(line)
-                        pending_size += len(line)
-                        continue
-                    frame, pending, pending_size = pending, [], 0
-                    frame_started = None
-                    if not frame:
-                        continue
-                    if not _is_comment_frame(frame):
-                        last_yield = time.monotonic()
-                        yield b"".join(frame) + b"\n"
-                    elif time.monotonic() - last_yield >= self.keepalive_seconds:
-                        last_yield = time.monotonic()
-                        yield PING_FRAME
-                if pending_size + len(buffer) > self.max_sse_frame_bytes:
+                if line not in (b"\n", b"\r\n"):
+                    pending.append(line)
+                    pending_size += len(line)
+                    continue
+                frame, pending, pending_size = pending, [], 0
+                frame_started = None
+                if not frame:
+                    continue
+                if not _is_comment_frame(frame):
+                    last_yield = time.monotonic()
+                    yield b"".join(frame) + b"\n"
+                elif time.monotonic() - last_yield >= self.keepalive_seconds:
+                    last_yield = time.monotonic()
+                    yield PING_FRAME
+            if pending_size + len(buffer) > self.max_sse_frame_bytes:
+                return
+            timeout = self.stream_idle_timeout_seconds
+            if pending or buffer:
+                now = time.monotonic()
+                if frame_started is None:
+                    frame_started = now
+                remaining = self.max_sse_frame_seconds - (now - frame_started)
+                if remaining <= 0:
                     return
-                timeout = self.stream_idle_timeout_seconds
-                if pending or buffer:
-                    now = time.monotonic()
-                    if frame_started is None:
-                        frame_started = now
-                    remaining = self.max_sse_frame_seconds - (now - frame_started)
-                    if remaining <= 0:
-                        return
-                    timeout = min(timeout, remaining)
-                if stream_sock is not None:
-                    stream_sock.settimeout(timeout)
-                try:
-                    chunk = response.read1(SSE_READ_CHUNK_BYTES)
-                except (TimeoutError, OSError, ValueError):
-                    # Upstream idle or frame budget exhausted: end so the client reconnects.
-                    return
-                if not chunk:
-                    return
-                buffer += chunk
-        finally:
-            response.close()
+                timeout = min(timeout, remaining)
+            response.reader.deadline = time.monotonic() + timeout
+            try:
+                chunk = response.read1(SSE_READ_CHUNK_BYTES)
+            except (OSError, ValueError, HTTPException):
+                # Upstream idle or frame budget exhausted: end so the client reconnects.
+                return
+            if not chunk:
+                return
+            buffer += chunk
 
 
 def resolve_static(static_dir: Path, url_path: str) -> Path | None:
@@ -444,9 +619,20 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.stop_event = threading.Event()
         self.max_connections = max_connections
         self.loss_curve = loss_curve
+        self.upstreams = UpstreamSockets()
         self._active: dict[threading.Thread, socket.socket] = {}
         self._active_lock = threading.Lock()
         super().__init__(address, DashboardRequestHandler)
+
+    def state_bytes(self) -> bytes:
+        if isinstance(self.source, ProxySource):
+            return self.source.state_bytes(self.upstreams)
+        return self.source.state_bytes()
+
+    def event_frames(self) -> Iterator[bytes]:
+        if isinstance(self.source, ProxySource):
+            return self.source.event_frames(self.stop_event, self.upstreams)
+        return self.source.event_frames(self.stop_event)
 
     def shutdown(self) -> None:
         self.stop_event.set()
@@ -468,9 +654,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             return
         try:
             thread.start()
-        except RuntimeError:
+        except BaseException:
             with self._active_lock:
-                del self._active[thread]
+                self._active.pop(thread, None)
             raise
 
     def process_request_thread(
@@ -490,8 +676,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
     def server_close(self) -> None:
-        """Stop listening, let running responses finish, then cut what is left."""
+        """Stop listening, end upstream calls, let responses finish, then cut what is left."""
         super().server_close()
+        self.upstreams.interrupt()
         self._end_connections(socket.SHUT_RD)
         self._end_connections(socket.SHUT_RDWR)
 
@@ -513,9 +700,6 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        # The error path reads these, and can run before a request line was parsed.
-        self.requestline = ""
-        self.command = ""
         # Bound slow request lines/headers, idle keep-alive, and writes to clients that stop
         # reading. SSE handlers only write after the headers, so live streams are unaffected.
         timeout = self._server.client_socket_timeout_seconds
@@ -526,6 +710,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         # The stdlib parser accepts megabytes of headers and has no total deadline. It gets
         # a complete head that is already within bounds.
         stream = self.rfile
+        # A refused head must not be answered as if it were the previous request.
+        self.requestline = ""
+        self.command = ""
         try:
             head = self._read_head(cast(io.BufferedReader, stream))
         except TimeoutError:
@@ -665,7 +852,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             try:
-                body = self._server.source.state_bytes()
+                body = self._server.state_bytes()
             except UpstreamError:
                 self._send_json(502, {"error": "upstream_unavailable"}, head=head)
                 return
@@ -732,9 +919,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             slots.release()
 
     def _relay_events(self) -> None:
-        source = self._server.source
-        stop = self._server.stop_event
-        frames = source.event_frames(stop)
+        frames = self._server.event_frames()
         try:
             first = next(frames)
         except UpstreamError:
