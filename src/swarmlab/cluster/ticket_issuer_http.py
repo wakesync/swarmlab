@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from swarmlab.contracts.ticket import fields, integer, pairs, reject, require
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .service_guard import BoundedThreadingHTTPServer
 from .ticket_issuer import ChangedSpec, Obj, TicketIssuer
@@ -53,7 +54,8 @@ def server(load: Callable[[], TicketIssuer], agent: Auth, node: Auth, port: int 
                 return 404, {}
             if self.command == "POST" and self.path == "/swarmlab/grants":
                 owner = agent(self)
-                if not owner or node(self):
+                owner = protocol.exclusive_identity(owner, node(self) if owner else None)
+                if not owner:
                     raise PermissionError
                 keys = self.headers.get_all("Idempotency-Key", [])
                 require(len(keys) == 1)
@@ -65,7 +67,8 @@ def server(load: Callable[[], TicketIssuer], agent: Auth, node: Auth, port: int 
                 except ValueError:
                     return 403, {}
             spki = node(self)
-            if not spki or agent(self):
+            spki = protocol.exclusive_identity(spki, agent(self) if spki else None)
+            if not spki:
                 raise PermissionError
             aud = issuer.channel(spki)
             if self.command == "GET":
