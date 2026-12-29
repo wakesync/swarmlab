@@ -1,4 +1,7 @@
-"""Seeded process-boundary cuts. Only schedules, not production nonces, are seeded."""
+"""Clean process-boundary restarts, not mid-transaction SIGKILL/WAL crashes.
+
+Only schedules, not production nonces, are seeded.
+"""
 
 from __future__ import annotations
 
@@ -107,14 +110,41 @@ def campaign(
         )
         commits[tid] = digest("sce1", decode(evidence, "sce1")[0])
         receipts.append(load("u1") | dict(ticket=tid, exec=execution))
+
+    def lose(a: Obj | None, h: tuple[int, str], objects: list[str]) -> Obj:
+        assert objects
+        reply = ledger.peer(a, h, objects)
+        assert reply["continuity"] == "ok"
+        raise TimeoutError("response lost after durable write")
+
+    def recover_anchor(pending: set[str]) -> None:
+        old = ledger.out.anchor
+        assert not ledger.out.step(ledger.peer)
+        reply = ledger.replies[-1]
+        assert reply["continuity"] == "stale_anchor"
+        assert reply["results"] == []
+        assert ledger.out.anchor == reply["hw"] != old
+        assert set(ledger.out.batch()) == pending
+        counts["stale_anchor"] += 1
+
+    if seed % 2:
+        with pytest.raises(TimeoutError):
+            ledger.out.step(lose)
+        counts["commit_drops"] += 1
+        recover_anchor(set(commits.values()))
     assert ledger.out.step(ledger.peer) == set(commits.values())
+    if seed % 2:
+        assert ledger.replies[-1]["continuity"] == "ok"
+        assert {r["status"] for r in ledger.replies[-1]["results"]} == {"duplicate"}
+        counts["commit_duplicates"] += len(commits)
     ledger.now = load("d1")["ts"]
     rng.shuffle(receipts)
     expected = {u["ticket"]: digest("sur1", u) for u in receipts}
     for u in receipts:
         ledger.s.finalize(u, Signer("receipt"))
     decisions: dict[str, str] = {}
-    held = False
+    conflict_acks = []
+    by_id = {oid: tid for tid, oid in expected.items()}
 
     def check() -> None:
         rows = ledger.rows("SELECT tid,oid,wire,d FROM settlements")
@@ -131,7 +161,9 @@ def campaign(
                 commits[tid],
             )
             assert decisions.setdefault(tid, d) == d
-        if held:
+        if conflict_acks:
+            assert ledger.rows("SELECT * FROM conflict_acks") == conflict_acks
+            assert set(ledger.out.batch()) == set(expected.values())
             assert ledger.rows("SELECT state FROM tickets") == [("conflict_held",)]
             assert ledger.issuer.hw(AUD)["pin_status"] == "quarantined_conflict"
         for tid, state, ack in ledger.s.sql(
@@ -145,7 +177,8 @@ def campaign(
         reply = ledger.peer(ledger.out.anchor, ledger.s.head(), [wrong])
         assert reply["results"][0]["status"] == "conflict_held"
         ledger.out.prefix(reply["hw"])
-        held = True
+        conflict_acks = ledger.rows("SELECT * FROM conflict_acks")
+        assert len(conflict_acks) == 1
         check()
 
     def restart(kind: str) -> None:
@@ -162,12 +195,6 @@ def campaign(
         counts[kind] += 1
         check()
 
-    def lose(a: Obj | None, h: tuple[int, str], objects: list[str]) -> Obj:
-        assert objects
-        reply = ledger.peer(a, h, objects)
-        assert reply["continuity"] == "ok"
-        raise TimeoutError("response lost after durable write")
-
     def partial(a: Obj | None, h: tuple[int, str], objects: list[str]) -> Obj:
         reply = ledger.peer(a, h, objects)
         assert len(reply["results"]) == len(objects) > 1
@@ -183,13 +210,14 @@ def campaign(
     counts["drops"] += 1
     check()
     assert len(decisions) == (0 if conflict else len(expected))
+    if not conflict:
+        recover_anchor(set(expected.values()))
     actions = ["issuer", "node", "duplicate"] + ([] if conflict else ["partial"])
     rng.shuffle(actions)
     for action in actions:
         if action in ("issuer", "node"):
             restart(action)
             continue
-        ledger.out.prefix(ledger.call(http.NODE + "hw")["hw"])
         if action == "partial":
             with pytest.raises(ValueError, match="invalid ticket contract"):
                 ledger.out.step(partial)
@@ -201,9 +229,11 @@ def campaign(
             assert len(reply["results"]) == len(expected)
             for result in reply["results"]:
                 assert result["status"] == ("conflict_held" if conflict else "decided")
+                if not conflict:
+                    assert result["d"] == decisions[by_id[result["id"]]]
+            ledger.out.prefix(reply["hw"])
         counts[action] += 1
         check()
-    ledger.out.prefix(ledger.call(http.NODE + "hw")["hw"])
     if not conflict:
         # Keep the envelope intact but lose one signed decision. Only that row retries.
         missing = rng.choice(list(expected.values()))
@@ -231,9 +261,23 @@ def campaign(
     else:
         assert states == ["settled"] * len(expected)
         assert not ledger.out.batch()
+        restart("issuer")
+        before = ledger.rows("SELECT * FROM settlements ORDER BY tid")
+        wires = [row[0] for row in ledger.rows("SELECT wire FROM settlements")]
+        replay = ledger.peer(ledger.out.anchor, ledger.s.head(), wires)
+        assert replay["continuity"] == "ok"
+        assert {r["id"] for r in replay["results"]} == set(expected.values())
+        for result in replay["results"]:
+            assert result["status"] == "decided"
+            assert result["d"] == decisions[by_id[result["id"]]]
+        assert ledger.rows("SELECT * FROM settlements ORDER BY tid") == before
+        assert not ledger.out.batch()
+        check()
+        counts["settled_replays"] += len(wires)
         counts["settled"] += len(decisions)
 
 
+@pytest.mark.slow
 def test_dst_outbox_recovery_fuzz() -> None:
     counts: Counter[str] = Counter()
     for seed in range(12):
@@ -241,10 +285,14 @@ def test_dst_outbox_recovery_fuzz() -> None:
         try:
             with ExitStack() as issuer, ExitStack() as node:
                 campaign(seed, counts, ledger, issuer, node)
-        except Exception as exc:
+        except BaseException as exc:
             exc.add_note(f"outbox seed={seed}")
+            try:
+                assert ledger.doCleanups()
+            except Exception as cleanup:
+                exc.add_note(f"cleanup failed: {cleanup!r}")
             raise
-        finally:
+        else:
             assert ledger.doCleanups()
     assert all(
         counts[k] > 0
@@ -255,8 +303,11 @@ def test_dst_outbox_recovery_fuzz() -> None:
             "partial",
             "partial_ack",
             "drops",
+            "commit_drops",
+            "commit_duplicates",
+            "settled_replays",
+            "stale_anchor",
             "held",
             "settled",
         )
     )
-    print(counts)
