@@ -25,6 +25,10 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
 - 0-4 evidence scoring rubric adapted from `dmarzzz/swarm-dynamics-lab`.
 - **Constraint:** Zero subprocess calls and zero network I/O.
 
+### Layer 1: Deterministic simulator (`swarmlab.sim`)
+
+The simulator composes only core reducers with a virtual clock and seeded local RNG. The CLI writes campaign summaries to stdout. No runtime adapters, network, filesystem or worker threads participate.
+
 ### Layer 1A: Sandbox, Anti-Vacuity Gate, and Independent Witness (`swarmlab.sandbox`)
 - `patch_guard`: parses unified diffs and enforces strict path allowlists, frozen verifier denylists, and anti-traversal / anti-symlink checks before execution.
 - `anti_vacuity`: Surface B static AST/spec-binding checks and Surface C hostile-mutant verification; bypasses resolve to `Verdict.REJECTED_VACUOUS`.
