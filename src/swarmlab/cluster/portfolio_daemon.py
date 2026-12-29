@@ -8,25 +8,24 @@ import re
 import socket
 import time
 from collections import Counter
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from fractions import Fraction
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 from threading import BoundedSemaphore, Event, Lock, Thread
 from typing import Any, cast
 from urllib.parse import urlsplit
-from urllib.request import (
-    HTTPHandler,
-    HTTPRedirectHandler,
-    HTTPSHandler,
-    ProxyHandler,
-    Request,
-    build_opener,
-)
+from urllib.request import Request
 
-from swarmlab.cluster._ops_bounded import check_target, loads_json, read_file, write_file
+from swarmlab.cluster._ops_bounded import (
+    Connections,
+    check_target,
+    loads_json,
+    read_file,
+    write_file,
+)
 from swarmlab.cluster.host_pressure import parse_host_pressure
 from swarmlab.cluster.registry import (
     WorkerRecord,
@@ -38,11 +37,13 @@ from swarmlab.cluster.registry import (
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
+# Never given to reservations: room for new hills, ``extra`` and counters to grow before a save.
+STATE_SPARE_BYTES = 512 * 1024
 MAX_WIRE_SLOTS = 1 << 20
 MAX_WIRE_INT = (1 << 53) - 1
 MAX_ROUTER_POOLS = 1024
 MAX_HILLS = 4096
-# Each reservation is a row in the state file, which has its own size limit.
+# Each reservation is a row in the state file, so its size limit may stop dispatch sooner.
 MAX_TRACKED_SLOTS = 16_384
 MAX_TIMEOUT_S = 86400.0
 MAX_POLL_WORKERS = 1024
@@ -51,10 +52,12 @@ MAX_URL_CHARS = 4096
 MAX_NAME_CHARS = 1024
 MAX_ERROR_CHARS = 1024
 MAX_STDERR_TAIL_CHARS = 4096
-_CUT_RETRY_S = 0.05
 _DISPATCH_ID_RE = re.compile(r"d-([0-9]{1,18})-([0-9]{1,18})")
 _READ_CHUNK_BYTES = 16384
 _NO_ROOM = PoolHeadroom(0, 0)
+_STATE_KEYS = frozenset(
+    {"version", "hills", "slots", "reservations", "worker_daemon_ids", "worker_epochs"}
+)
 type Payload = Mapping[str, object]
 type Dispatch = tuple[str, str, str]
 
@@ -165,6 +168,11 @@ def parse_router_snapshot(payload: Payload, *, safety_margin: int = 0) -> Router
     data = _mapping(payload)
     limits = _mapping(data.get("pool_limits", {}))
     busy = _mapping(data.get("pool_inflight", {}))
+    backends = _mapping(data.get("oss_backends", {}))
+    caps = _mapping(data.get("oss_limits", {}))
+    used = _mapping(data.get("oss_inflight", {}))
+    if max(len(limits), len(backends), len(caps)) > MAX_ROUTER_POOLS:
+        raise ValueError(f"router status must have at most {MAX_ROUTER_POOLS} pools")
     frontier_limit_raw = 0
     frontier_free_raw = 0
     for name, limit in limits.items():
@@ -179,11 +187,6 @@ def parse_router_snapshot(payload: Payload, *, safety_margin: int = 0) -> Router
     frontier_free = max(0, frontier_free_raw - margin)
     frontier_inflight = frontier_limit - frontier_free
 
-    backends = _mapping(data.get("oss_backends", {}))
-    caps = _mapping(data.get("oss_limits", {}))
-    used = _mapping(data.get("oss_inflight", {}))
-    if max(len(limits), len(backends), len(caps)) > MAX_ROUTER_POOLS:
-        raise ValueError(f"router status must have at most {MAX_ROUTER_POOLS} pools")
     oss_limit = 0
     oss_free = 0
     for name in backends.keys() | caps.keys():
@@ -275,62 +278,6 @@ def _url(url: str) -> str:
     return url
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class _Connections(HTTPHandler, HTTPSHandler):
-    """Keeps the current connection, so that a watchdog can cut it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.current: HTTPConnection | None = None
-        # The connection gives its socket up once the response headers are in.
-        self.body: socket.socket | None = None
-
-    def _track(self, kind: type[HTTPConnection]) -> Callable[..., HTTPConnection]:
-        def connect(host: str, **kwargs: Any) -> HTTPConnection:
-            self.current = kind(host, **kwargs)
-            return self.current
-
-        return connect
-
-    def http_open(self, req: Request) -> HTTPResponse:
-        return self.do_open(self._track(HTTPConnection), req)
-
-    def https_open(self, req: Request) -> HTTPResponse:
-        return self.do_open(self._track(HTTPSConnection), req)
-
-    @contextmanager
-    def cut_after(self, seconds: float) -> Generator[None]:
-        """The socket timeout restarts on every byte, so a slow trickle needs its own limit."""
-        finished, expired = Event(), Event()
-
-        def watch() -> None:
-            if finished.wait(seconds):
-                return
-            expired.set()
-            # Repeat: at the deadline the connection may not have a socket yet.
-            while True:
-                sock = self.body or (None if self.current is None else self.current.sock)
-                if sock is not None:
-                    with suppress(OSError):
-                        sock.shutdown(socket.SHUT_RDWR)
-                if finished.wait(_CUT_RETRY_S):
-                    return
-
-        Thread(target=watch, name="swarmlab-fetch-deadline", daemon=True).start()
-        try:
-            yield
-        except Exception as exc:
-            if expired.is_set():
-                raise TimeoutError("response deadline exceeded") from exc
-            raise
-        finally:
-            finished.set()
-
-
 def _fetch(
     url: str,
     timeout: float,
@@ -342,10 +289,8 @@ def _fetch(
     request = Request(_url(url), headers=dict(headers) if headers else {})
     chunks: list[bytes] = []
     total = 0
-    # ProxyHandler({}) disables ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars
-    # so local/private-mesh probes cannot be intercepted or leak auth tokens.
-    connections = _Connections()
-    opener = build_opener(ProxyHandler({}), _NoRedirect(), connections)
+    connections = Connections()
+    opener = connections.opener()
     with connections.cut_after(timeout), opener.open(request, timeout=timeout) as response:
         read_chunk: Callable[[int], bytes] = getattr(response, "read1", response.read)
         while True:
@@ -357,7 +302,6 @@ def _fetch(
                 raw_stream = getattr(fp, "raw", None)
                 raw_sock = getattr(raw_stream, "_sock", None)
                 if isinstance(raw_sock, socket.socket):
-                    connections.body = raw_sock
                     raw_sock.settimeout(remaining)
             to_read = min(_READ_CHUNK_BYTES, MAX_STATE_BYTES + 1 - total)
             chunk = read_chunk(to_read)
@@ -660,6 +604,48 @@ class SupervisorTickResult:
     dispatched_slots: tuple[DispatchedSlot, ...] = ()
 
 
+def _longest(values: Iterable[str]) -> str:
+    """The value that takes the most bytes as JSON."""
+    return max(values, key=lambda value: len(json.dumps(value)), default="")
+
+
+def _split_room(
+    plan: AllocationPlan, hills: Mapping[str, HillSpec], headroom: PoolHeadroom, room: int
+) -> PoolHeadroom:
+    """Share ``room`` between the tiers by what ``plan`` gave each hill.
+
+    Like the allocator, this serves minimums in score order, then the rest in proportion to
+    score. A tier without demand gets nothing.
+    """
+    ranked = sorted(
+        (-Fraction(hill.score_numerator, hill.score_denominator), hill_id)
+        for hill_id, hill in hills.items()
+        if plan.slots_by_hill[hill_id]
+    )
+    taken: Counter[str] = Counter()
+    left = room
+    queue: list[tuple[Fraction, str, int]] = []
+    unmet: dict[str, int] = {}
+    for rank, hill_id in ranked:
+        hill = hills[hill_id]
+        first = min(plan.slots_by_hill[hill_id], hill.remaining_min_slots, left)
+        taken[hill.inference_tier] += first
+        left -= first
+        unmet[hill_id] = plan.slots_by_hill[hill_id] - first
+        if unmet[hill_id]:
+            queue.append((rank, hill_id, 1))
+    heapify(queue)
+    while left and queue:
+        rank, hill_id, share = heappop(queue)
+        taken[hills[hill_id].inference_tier] += 1
+        left -= 1
+        unmet[hill_id] -= 1
+        if unmet[hill_id]:
+            heappush(queue, (rank * share / (share + 1), hill_id, share + 1))
+    oss = min(headroom.oss_slots, taken["oss"] + taken["any"])
+    return PoolHeadroom(room - left - oss, oss)
+
+
 class PortfolioSupervisor:
     def __init__(
         self,
@@ -683,6 +669,8 @@ class PortfolioSupervisor:
         self._tick_seq = 0
         self._dispatch_seq = 0
         self._worker_identities: dict[str, tuple[int | None, str]] = {}
+        # Size of the ``extra`` keys in the last state saved or loaded.
+        self._extra_bytes = 0
 
     def register_hill(self, hill: HillSpec) -> None:
         with self._lock:
@@ -1054,6 +1042,29 @@ class PortfolioSupervisor:
                 any_tier += hill.active_slots
         return frontier, oss, any_tier
 
+    def _room_locked(self, snapshots: Sequence[WorkerSnapshot]) -> int:
+        """How many more reservations the state file is sure to hold.
+
+        Each one is charged the longest names and all the rows it could add. That is too much
+        for most, so later ticks can use what is left over.
+        """
+        hill = _longest(self._hills)
+        worker = _longest(s.record.worker_id for s in snapshots)
+        daemon = _longest(s.record.metadata.get("daemon_id", "") for s in snapshots)
+        epoch = max((s.epoch for s in snapshots), default=0)
+        last_id = f"d-{self._tick_seq + 1}-{self._dispatch_seq + MAX_TRACKED_SLOTS}"
+        # The brackets around the rows stand in for separators and growing slot counts.
+        rows = [
+            [last_id, hill, worker, epoch],
+            [hill, worker, MAX_TRACKED_SLOTS, epoch],
+            {worker: daemon},
+            {worker: epoch},
+        ]
+        used = len(json.dumps(self._state_locked(diagnostics=False))) + self._extra_bytes
+        free = MAX_STATE_BYTES - STATE_SPARE_BYTES - used
+        slots = MAX_TRACKED_SLOTS - sum(self._slots.values())
+        return max(0, min(slots, free // len(json.dumps(rows))))
+
     def tick(
         self,
         now: float | None = None,
@@ -1098,12 +1109,12 @@ class PortfolioSupervisor:
                     assert raw_headroom is not None
                     effective_headroom = raw_headroom
 
-                room = max(0, MAX_TRACKED_SLOTS - sum(self._slots.values()))
-                if effective_headroom.frontier_slots + effective_headroom.oss_slots > room:
-                    frontier_room = min(room, effective_headroom.frontier_slots)
-                    effective_headroom = PoolHeadroom(
-                        frontier_room, min(room - frontier_room, effective_headroom.oss_slots)
-                    )
+                room = self._room_locked(snapshots)
+                # Either tier may use all the room. The total is enforced below.
+                effective_headroom = PoolHeadroom(
+                    min(room, effective_headroom.frontier_slots),
+                    min(room, effective_headroom.oss_slots),
+                )
 
                 tracked: Counter[str] = Counter()
                 for (_, worker, _), count in self._slots.items():
@@ -1112,6 +1123,9 @@ class PortfolioSupervisor:
                     s.capability.with_tracked(tracked[s.record.worker_id]) for s in snapshots
                 ]
                 plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
+                if plan.total_allocated > room:
+                    effective_headroom = _split_room(plan, self._hills, effective_headroom, room)
+                    plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
                 # Reserve the batch before dropping the state lock for external calls.
                 self._tick_seq += 1
                 tick_num = self._tick_seq
@@ -1199,6 +1213,35 @@ class PortfolioSupervisor:
                 dispatched_slots=tuple(sent_slots),
             )
 
+    def _state_locked(self, *, diagnostics: bool) -> dict[str, object]:
+        hills = self._hills.values()
+        if not diagnostics:
+            hills = [_replace(h, recent_stderr_tails=(), backpressure_reason="") for h in hills]
+        return {
+            "version": 1,
+            "hills": [dict(asdict(h), required_tags=sorted(h.required_tags)) for h in hills],
+            "slots": [
+                [h, w, n, ep]
+                for (h, w, ep), n in sorted(
+                    self._slots.items(),
+                    key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
+                )
+            ],
+            "reservations": [
+                [did, h, w, ep] for did, (h, w, ep) in sorted(self._reservations.items())
+            ],
+            "worker_daemon_ids": {
+                w: daemon_id
+                for w, (_, daemon_id) in sorted(self._worker_identities.items())
+                if daemon_id
+            },
+            "worker_epochs": {
+                w: epoch
+                for w, (epoch, _) in sorted(self._worker_identities.items())
+                if epoch is not None
+            },
+        }
+
     def save_state(
         self,
         path: Path | str,
@@ -1207,55 +1250,22 @@ class PortfolioSupervisor:
     ) -> Path:
         target = Path(path)
         check_target(target, "state")
-        reserved_keys = frozenset(
-            {
-                "version",
-                "hills",
-                "slots",
-                "reservations",
-                "worker_daemon_ids",
-                "worker_epochs",
-            }
-        )
-        extra_map: Mapping[str, object] | None = None
-        if extra is not None:
-            extra_map = _mapping(extra)
-            overlap = set(extra_map.keys()) & reserved_keys
-            if overlap:
-                raise ValueError(f"extra state keys collide with reserved keys: {sorted(overlap)}")
+        extra_map = _mapping({} if extra is None else extra)
+        overlap = extra_map.keys() & _STATE_KEYS
+        if overlap:
+            raise ValueError(f"extra state keys collide with reserved keys: {sorted(overlap)}")
+        extra_bytes = len(json.dumps(dict(extra_map), allow_nan=False))
         with self._lock:
-            slot_rows = [
-                [h, w, n, ep]
-                for (h, w, ep), n in sorted(
-                    self._slots.items(),
-                    key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
-                )
-            ]
-            reservation_rows = [
-                [did, h, w, ep] for did, (h, w, ep) in sorted(self._reservations.items())
-            ]
-            state: dict[str, object] = {
-                "version": 1,
-                "hills": [
-                    dict(asdict(h), required_tags=sorted(h.required_tags))
-                    for h in self._hills.values()
-                ],
-                "slots": slot_rows,
-                "reservations": reservation_rows,
-                "worker_daemon_ids": {
-                    w: daemon_id
-                    for w, (_, daemon_id) in sorted(self._worker_identities.items())
-                    if daemon_id
-                },
-                "worker_epochs": {
-                    w: epoch
-                    for w, (epoch, _) in sorted(self._worker_identities.items())
-                    if epoch is not None
-                },
-            }
-            if extra_map is not None:
-                state.update(extra_map)
-        raw = json.dumps(state, allow_nan=False).encode("utf-8")
+            # Even if this save fails, so that the next tick leaves room for it.
+            self._extra_bytes = extra_bytes
+            state = self._state_locked(diagnostics=True)
+        raw = json.dumps({**state, **extra_map}, allow_nan=False).encode("utf-8")
+        if len(raw) > MAX_STATE_BYTES:
+            # Recovery needs the reservations. Error texts are only for operators.
+            logging.getLogger(__name__).warning("state is too large, saving it without error texts")
+            with self._lock:
+                state = self._state_locked(diagnostics=False)
+            raw = json.dumps({**state, **extra_map}, allow_nan=False).encode("utf-8")
         if len(raw) <= MAX_STATE_BYTES:
             # ``extra`` is free-form. Never replace a good file with one that load would refuse.
             loads_json(raw)
@@ -1358,6 +1368,8 @@ class PortfolioSupervisor:
                     parsed_epochs[wid] = _positive_int(raw_ep)
                 for wid in parsed_dids.keys() | parsed_epochs.keys():
                     identities[wid] = (parsed_epochs.get(wid), parsed_dids.get(wid, ""))
+                extra = {key: state[key] for key in state.keys() - _STATE_KEYS}
+                extra_bytes = len(json.dumps(extra))
             except (
                 UnicodeDecodeError,
                 json.JSONDecodeError,
@@ -1376,6 +1388,7 @@ class PortfolioSupervisor:
                 self._slots = slots
                 self._reservations = reservations
                 self._worker_identities = identities
+                self._extra_bytes = extra_bytes
                 # Advance monotonic counters past any restored d-<tick>-<seq> ids.
                 for did_str in reservations:
                     match = _DISPATCH_ID_RE.fullmatch(did_str)

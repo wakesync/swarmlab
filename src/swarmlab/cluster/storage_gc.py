@@ -13,7 +13,7 @@ from threading import Thread
 
 from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError
 
-from ._ops_bounded import check_tree
+from ._ops_bounded import Connections, check_tree
 
 MAX_GC_WORKERS = 1024
 MAX_GC_URL_CHARS = 4096
@@ -23,6 +23,8 @@ MAX_GC_MIN_AGE_S = 10 * 365 * 86400.0
 MAX_GC_RESPONSE_BYTES = 4 << 20
 # Lets an ordinary socket timeout report itself before the wall clock limit does.
 GC_DEADLINE_GRACE_S = 5.0
+# Time for a cut request to unwind. Only a name lookup, connect or TLS handshake can outlast it.
+GC_JOIN_GRACE_S = 5.0
 
 
 def _finite(value: object, name: str, maximum: float) -> float:
@@ -42,6 +44,15 @@ def _check_options(dry_run: object, min_age_s: object) -> None:
 
 
 class WorkerGcClient(RemoteWorkerClient):
+    def __init__(
+        self, base_url: str, *, token: str, timeout_s: float, max_response_bytes: int
+    ) -> None:
+        super().__init__(
+            base_url, token=token, timeout_s=timeout_s, max_response_bytes=max_response_bytes
+        )
+        self.connections = Connections()
+        self._opener = self.connections.opener()
+
     def gc(self, *, dry_run: bool = True, min_age_s: float | None = None) -> dict[str, object]:
         _check_options(dry_run, min_age_s)
         payload: dict[str, object] = {"dry_run": dry_run}
@@ -54,13 +65,20 @@ def _collect(
     client: WorkerGcClient, *, dry_run: bool, min_age_s: float | None, deadline_s: float
 ) -> dict[str, object]:
     """One worker's reply, or an error row. The socket timeout alone never ends a slow trickle."""
+    late: dict[str, object] = {
+        "ok": False,
+        "error": "worker gc deadline exceeded, the sweep may still be running",
+    }
     replies: list[dict[str, object]] = []
 
     def call() -> None:
         reply: dict[str, object]
         try:
-            reply = client.gc(dry_run=dry_run, min_age_s=min_age_s)
+            with client.connections.cut_after(deadline_s):
+                reply = client.gc(dry_run=dry_run, min_age_s=min_age_s)
             check_tree(reply)
+        except TimeoutError:
+            reply = late
         except WorkerError as exc:
             reply = {"ok": False, "error": str(exc)}
         except Exception as exc:
@@ -70,10 +88,9 @@ def _collect(
 
     thread = Thread(target=call, name="swarmlab-worker-gc", daemon=True)
     thread.start()
-    thread.join(deadline_s)
-    if replies:
-        return replies[0]
-    return {"ok": False, "error": "worker gc deadline exceeded, the sweep may still be running"}
+    # At the deadline the socket is cut, which ends the thread and closes its connection.
+    thread.join(deadline_s + GC_JOIN_GRACE_S)
+    return replies[0] if replies else late
 
 
 def collect_workers(

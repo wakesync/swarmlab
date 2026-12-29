@@ -8,8 +8,10 @@ import socket
 import stat
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
@@ -463,6 +465,39 @@ def test_affinity_store_drops_only_expired_sessions(
     assert len(json.loads((tmp_path / "a.json").read_text())["affinities"]) == 2
 
 
+def test_affinity_store_drops_expired_sessions_at_the_byte_limit(tmp_path: Path) -> None:
+    reg = rg.WorkerRegistry()
+    reg.register(worker(hibernation=HibernationCapacity(1, 4, 0, 4, 0, 8, 0, 0, 4)))
+    path = tmp_path / "a.json"
+
+    def affinity(session: str, expires: float) -> rg.SessionAffinity:
+        name = session.ljust(rg.MAX_NAME_CHARS, "x")
+        return rg.SessionAffinity("a" * rg.MAX_NAME_CHARS, name, "w1", 1, 0, expires)
+
+    kept = affinity("kept", 90.0)
+    size = len(json.dumps(asdict(kept))) + 2
+    count = (rg.MAX_SNAPSHOT_BYTES - 64) // size
+    assert count < rg.MAX_AFFINITIES // 2
+    rows = [asdict(kept)] + [asdict(affinity(f"old{i}-", 10.0)) for i in range(count - 1)]
+    path.write_text(json.dumps({"schema_version": 1, "affinities": rows}))
+    before = path.read_bytes()
+    assert rg.MAX_SNAPSHOT_BYTES - size < len(before) <= rg.MAX_SNAPSHOT_BYTES
+
+    store = rg.SessionAffinityStore(reg, path)
+    new = affinity("new", 90.0)
+    # Every record is still live, so nothing may make room.
+    with pytest.raises(ValueError, match="maximum size"):
+        store.bind(new, now=5.0)
+    assert path.read_bytes() == before
+    assert store.resolve("a" * rg.MAX_NAME_CHARS, rows[1]["session_id"], now=5.0)[1] == URL
+
+    store.bind(new, now=20.0)
+    for reader in (store, rg.SessionAffinityStore(reg, path)):
+        for record in (kept, new):
+            assert reader.resolve(record.attempt_id, record.session_id, now=20.0)[0] == record
+    assert len(json.loads(path.read_text())["affinities"]) == 2
+
+
 # -- portfolio daemon -------------------------------------------------------------
 
 
@@ -505,6 +540,102 @@ def test_tick_never_tracks_more_slots_than_the_limit(monkeypatch: pytest.MonkeyP
     assert not sup.tick(1.0, headroom=room).dispatched
     assert sup.release_slot("h")
     assert len(sup.tick(1.0, headroom=room).dispatched) == 1
+
+
+def test_router_pool_count_is_checked_before_any_pool_is_read() -> None:
+    for key in ("pool_limits", "oss_backends", "oss_limits"):
+        # Every value is invalid too, so the error shows which check ran first.
+        pools = {f"p{i}": -1 for i in range(pd.MAX_ROUTER_POOLS + 1)}
+        with pytest.raises(ValueError, match="pools"):
+            pd.parse_router_snapshot({"pool_limits": {"p": -1}, key: pools})
+
+
+@pytest.mark.parametrize(
+    ("hills", "room", "expected"),
+    [
+        ([("o", "oss", 1, 0)], 1, {"o": 1}),
+        ([("f", "frontier", 1, 0)], 1, {"f": 1}),
+        ([("f", "frontier", 2, 0), ("o", "oss", 1, 0)], 1, {"f": 1}),
+        ([("f", "frontier", 1, 0), ("o", "oss", 2, 0)], 1, {"o": 1}),
+        ([("f", "frontier", 9, 0), ("o", "oss", 1, 1)], 1, {"o": 1}),
+        ([("f", "frontier", 2, 0), ("o", "oss", 1, 0)], 3, {"f": 2, "o": 1}),
+        ([("a", "any", 1, 0), ("f", "frontier", 1, 0), ("o", "oss", 1, 0)], 3, None),
+    ],
+    ids=["oss-only", "frontier-only", "frontier-first", "oss-first", "minimum", "shares", "any"],
+)
+def test_last_tracked_slots_go_to_the_best_hill_of_any_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    hills: list[tuple[str, Any, int, int]],
+    room: int,
+    expected: dict[str, int] | None,
+) -> None:
+    monkeypatch.setattr(pd, "MAX_TRACKED_SLOTS", room)
+    sup = supervisor(slots=10)
+    for name, tier, priority, minimum in hills:
+        sup.register_hill(
+            HillSpec(name, "p", "cpu", inference_tier=tier, priority=priority, min_slots=minimum)
+        )
+    result = sup.tick(1.0, headroom=PoolHeadroom(room, room))
+    assert len(result.dispatched) == room == result.plan.total_allocated
+    if expected is not None:
+        assert Counter(hill for hill, _, _ in result.dispatched) == expected
+    assert not sup.tick(1.0, headroom=PoolHeadroom(room, room)).dispatched
+
+
+@pytest.mark.parametrize("fill", ["x", "\u00e9"], ids=["ascii", "escaped"])
+def test_dispatch_stops_before_the_state_file_is_full(tmp_path: Path, fill: str) -> None:
+    reg = rg.WorkerRegistry()
+    for i in range(4):
+        name = f"w{i}".ljust(256, fill)
+        reg.register(worker(name, max_slots=8000, metadata={"daemon_id": "d" * 256}), now=1.0)
+
+    def dispatch(_hill: str, _worker: str, _url: str) -> None:
+        return None
+
+    sup = pd.PortfolioSupervisor(reg, dispatch)
+    for i in range(2):
+        sup.register_hill(HillSpec(f"h{i}".ljust(256, fill), "p", "cpu", max_slots=16_000))
+    path = tmp_path / "state.json"
+    extra = {"note": "n" * 100_000}
+    sup.save_state(path, extra=extra)
+    total = 0
+    for _ in range(100):
+        sent = len(sup.tick(1.0, headroom=PoolHeadroom(32_000, 32_000)).dispatched)
+        # Raises if this tick accepted more than the file can hold.
+        size = sup.save_state(path, extra=extra).stat().st_size
+        assert size <= pd.MAX_STATE_BYTES - pd.STATE_SPARE_BYTES
+        if not sent:
+            break
+        total += sent
+    else:
+        pytest.fail("dispatch never stopped")
+    # The bytes ran out, not the slots, and only the last few were left unused.
+    assert 0 < total < pd.MAX_TRACKED_SLOTS
+    assert size > pd.MAX_STATE_BYTES - pd.STATE_SPARE_BYTES - 16_384
+    restored = pd.PortfolioSupervisor(reg, dispatch)
+    assert restored.load_state(path) == 2
+    assert restored.active_reservations() == sup.active_reservations()
+    assert len(restored.active_reservations()) == total
+    assert not restored.tick(1.0, headroom=PoolHeadroom(10, 10)).dispatched
+    assert sup.release_slot("h0".ljust(256, fill))
+
+
+def test_error_texts_never_block_saving_reservations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pd, "MAX_STATE_BYTES", 20_000)
+    monkeypatch.setattr(pd, "STATE_SPARE_BYTES", 1_000)
+    sup = supervisor()
+    sup.register_hill(HillSpec("h", "p", "cpu", max_slots=2))
+    sup.record_episode_outcome("h", improved=False, backpressure=True, stderr_tail="\u00e9" * 4096)
+    assert len(sup.tick(1.0, headroom=PoolHeadroom(2, 2)).dispatched) == 2
+    path = sup.save_state(tmp_path / "state.json")
+    restored = supervisor()
+    assert restored.load_state(path) == 1
+    assert restored.active_reservations() == sup.active_reservations()
+    assert restored.get_hill("h").backpressure_count == 1
+    assert not restored.get_hill("h").backpressure_reason
+    assert sup.get_hill("h").backpressure_reason
 
 
 def test_hill_count_and_stderr_tail_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -586,15 +717,19 @@ def trickle(head: bytes, drip: bytes) -> Generator[str]:
             thread.join(10)
 
 
-@pytest.mark.parametrize(
-    ("head", "drip"),
-    [
-        (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{}", b" "),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"0"),
-    ],
-    ids=["header", "body", "chunk-size"],
-)
+SLOW_REPLIES = {
+    "header": (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
+    "body": (b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{}", b" "),
+    "chunk-size": (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"0"),
+    "complete-but-open": (b'HTTP/1.1 200 OK\r\n\r\n{"ok": true}', b" "),
+}
+# Only the gc client reads the body of an error reply.
+SLOW_GC_REPLIES = SLOW_REPLIES | {
+    "error-body": (b"HTTP/1.1 500 Error\r\nContent-Length: 9999\r\n\r\n{}", b" "),
+}
+
+
+@pytest.mark.parametrize(("head", "drip"), SLOW_REPLIES.values(), ids=SLOW_REPLIES)
 def test_fetch_deadline_covers_every_part_of_a_reply(head: bytes, drip: bytes) -> None:
     with trickle(head, drip) as url:
         start = time.monotonic()
@@ -733,13 +868,34 @@ def test_gc_isolates_each_worker_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {r["worker"] for r in results} == {URL}
 
 
-def test_gc_deadline_ends_a_trickling_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("head", "drip"), SLOW_GC_REPLIES.values(), ids=SLOW_GC_REPLIES)
+def test_gc_deadline_ends_a_trickling_worker(
+    monkeypatch: pytest.MonkeyPatch, head: bytes, drip: bytes
+) -> None:
     monkeypatch.setattr(gc, "GC_DEADLINE_GRACE_S", 0.1)
-    with trickle(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a") as url:
-        start = time.monotonic()
-        results, ok = gc.collect_workers([url], token=TOKEN, timeout_s=0.3)
-        assert time.monotonic() - start < 5
-    assert not ok and "deadline" in str(results[0]["error"])
+    clients: list[gc.WorkerGcClient] = []
+    real = gc.WorkerGcClient.gc
+
+    def spy(client: gc.WorkerGcClient, **options: Any) -> dict[str, object]:
+        clients.append(client)
+        return real(client, **options)
+
+    monkeypatch.setattr(gc.WorkerGcClient, "gc", spy)
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(3):
+        with trickle(head, drip) as url:
+            start = time.monotonic()
+            results, ok = gc.collect_workers([url], token=TOKEN, timeout_s=0.3)
+            assert time.monotonic() - start < 4
+            # The server is still sending, so only the client can have ended these.
+            names = {thread.name for thread in threading.enumerate()}
+            assert not names & {"swarmlab-worker-gc", "swarmlab-fetch-deadline"}
+            body = clients[-1].connections.body
+            assert body is not None and body.fileno() == -1
+        assert not ok and "deadline" in str(results[0]["error"])
+    assert len(clients) == 3
+    # Fewer is fine: an earlier test's garbage may be collected meanwhile.
+    assert len(os.listdir("/proc/self/fd")) <= before
 
 
 # -- workspace replay -------------------------------------------------------------

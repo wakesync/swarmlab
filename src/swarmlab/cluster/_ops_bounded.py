@@ -1,4 +1,4 @@
-"""Shared file and JSON boundaries for the cluster ops modules.
+"""Shared file, JSON and HTTP boundaries for the cluster ops modules.
 
 Only the last path component is checked for symlinks. The directory above it is chosen by the
 operator and may itself be reached through one, such as ``/var/run``.
@@ -11,13 +11,27 @@ import json
 import math
 import os
 import secrets
+import socket
 import stat
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from pathlib import Path
-from typing import cast
+from threading import Event, Thread
+from typing import Any, cast
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 4_000_000
+_CUT_RETRY_S = 0.05
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -145,3 +159,74 @@ def loads_json(raw: bytes, *, max_depth: int = MAX_JSON_DEPTH) -> object:
         raise ValueError("nesting depth exceeded") from exc
     check_tree(value, max_depth=max_depth)
     return value
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class Connections(HTTPHandler, HTTPSHandler):
+    """Keeps the current connection, so that a watchdog can cut it. One request at a time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.current: HTTPConnection | None = None
+        # The connection gives its socket up once the response headers are in.
+        self.body: socket.socket | None = None
+
+    def opener(self) -> OpenerDirector:
+        """Ignores proxy variables, which could intercept a private probe or leak its token."""
+        return build_opener(ProxyHandler({}), _NoRedirect(), self)
+
+    def _open(self, kind: type[HTTPConnection], req: Request) -> HTTPResponse:
+        def connect(host: str, **kwargs: Any) -> HTTPConnection:
+            self.body = None
+            self.current = kind(host, **kwargs)
+            return self.current
+
+        response = self.do_open(cast(Callable[..., HTTPConnection], connect), req)
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if isinstance(sock, socket.socket):
+            self.body = sock
+        return response
+
+    def http_open(self, req: Request) -> HTTPResponse:
+        return self._open(HTTPConnection, req)
+
+    def https_open(self, req: Request) -> HTTPResponse:
+        return self._open(HTTPSConnection, req)
+
+    @contextmanager
+    def cut_after(self, seconds: float) -> Generator[None]:
+        """The socket timeout restarts on every byte, so a slow trickle needs its own limit."""
+        finished, expired = Event(), Event()
+
+        def watch() -> None:
+            if finished.wait(seconds):
+                return
+            expired.set()
+            # Repeat: at the deadline the connection may not have a socket yet.
+            while True:
+                sock = self.body or (None if self.current is None else self.current.sock)
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                if finished.wait(_CUT_RETRY_S):
+                    return
+
+        watchdog = Thread(target=watch, name="swarmlab-fetch-deadline", daemon=True)
+        watchdog.start()
+        try:
+            yield
+        except Exception as exc:
+            if expired.is_set():
+                raise TimeoutError("response deadline exceeded") from exc
+            raise
+        finally:
+            finished.set()
+            watchdog.join()
+        # A cut connection reads like a normal end of body.
+        if expired.is_set():
+            raise TimeoutError("response deadline exceeded")

@@ -1002,12 +1002,15 @@ class SessionAffinityStore:
                 raise ValueError("duplicate affinity entry")
             self._records[key] = record
 
-    def _commit_locked(self, records: dict[tuple[str, str], SessionAffinity]) -> None:
+    @staticmethod
+    def _encode(records: dict[tuple[str, str], SessionAffinity]) -> bytes:
         payload = {
             "schema_version": 1,
             "affinities": [asdict(records[key]) for key in sorted(records)],
         }
-        data = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        return json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+
+    def _commit_locked(self, records: dict[tuple[str, str], SessionAffinity], data: bytes) -> None:
         _write_state_file(self._path, data)
         self._records = records
 
@@ -1044,12 +1047,14 @@ class SessionAffinityStore:
                 ):
                     raise ValueError("update would roll back last_committed_op")
             records = {**self._records, key: record}
-            if len(records) > MAX_AFFINITIES:
+            data = self._encode(records)
+            if len(records) > MAX_AFFINITIES or len(data) > MAX_SNAPSHOT_BYTES:
                 # Expired sessions already resolve as lost, so only they may be dropped.
                 records = {k: r for k, r in records.items() if ts < r.expires_at_s}
                 if len(records) > MAX_AFFINITIES:
                     raise ValueError(f"at most {MAX_AFFINITIES} live affinities")
-            self._commit_locked(records)
+                data = self._encode(records)
+            self._commit_locked(records, data)
 
     def resolve(
         self, attempt_id: str, session_id: str, *, now: float | None = None
@@ -1072,5 +1077,5 @@ class SessionAffinityStore:
             records = dict(self._records)
             if records.pop((attempt_id, session_id), None) is None:
                 return False
-            self._commit_locked(records)
+            self._commit_locked(records, self._encode(records))
             return True
