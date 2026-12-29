@@ -15,6 +15,10 @@ MAX_STEPS = 10000
 MAX_EVENTS = 96
 
 
+class InvariantFailure(AssertionError):
+    pass
+
+
 class Simulation:
     def __init__(self, seed: int):
         if type(seed) is not int or not 0 <= seed < 2**64:
@@ -38,7 +42,9 @@ class Simulation:
 
     def require(self, ok: bool, reason: str) -> None:
         if not ok:
-            raise AssertionError(reason)
+            raise InvariantFailure(
+                f"(seed={self.seed}, step={self.steps}, tick={self.clock}, digest={self.event_trace_digest}) {reason}"
+            )
 
     def refuse(self, reason: str, probe: Callable[[], object], message: str) -> None:
         self.event(reason)
@@ -68,6 +74,21 @@ class Simulation:
             lambda: disk.admit(state, disk.Reserve(0, "a", 7), rules),
             "budget cap exceeded",
         )
+        resumed = state
+        for command in (disk.Reserve(0, "a", 3), disk.Pause(), disk.Replace("cpu", False)):
+            resumed = disk.apply(resumed, disk.admit(resumed, command, rules)[0])
+        self.require(
+            resumed.losses == 1
+            and bool(disk.admit(resumed, disk.Stage(0, "a", 3, "cpu", 1), rules)),
+            "replacement",
+        )
+        for label, amount, losses in (("stage ceiling", 4, 1), ("stage losses", 3, 0)):
+            stage = disk.Stage(0, "a", amount, "cpu", losses)
+            self.refuse(
+                label,
+                lambda stage=stage: disk.admit(resumed, stage, rules),
+                "turn does not match active reservation or backend",
+            )
         for pos, request in enumerate(requests, 1):
             self.event("append", request)
             if pos < 5:
@@ -161,6 +182,12 @@ class Simulation:
             "status pipe",
         )
 
+        self.refuse(
+            "status mismatch",
+            lambda: sub.resolve_supervisor_status(sub.report_record(17, None, complete=True), 18),
+            "External command supervisor status mismatch: reported 17, supervisor returncode 18",
+        )
+
     def execution(self, docker: bool, code: int, cut: bool = False, timeout: bool = False) -> str:
         run = witness.execution_step(witness.Run(docker), "spawned")
         self.event("spawn", (docker, code, cut, timeout))
@@ -204,6 +231,20 @@ class Simulation:
         return s.verdict
 
     def harness(self) -> None:
+        self.event("train rejection")
+        self.require(
+            rsi.admit_harness_promotion(
+                train_verdict="REJECT",
+                holdout_verdict="PASS",
+                require_holdout=True,
+                record_incumbent_id="a",
+                current_incumbent_id="a",
+                candidate_policy_id="b",
+                has_pending=False,
+            )
+            == "promotion refused: train gate is REJECT",
+            "train rejection",
+        )
         model = rsi.Lifecycle()
         lane = rsi.RsiLane()
 
@@ -263,7 +304,18 @@ class Simulation:
         self.require(
             episode.reward == ("improving" if verdict == "pass" else "vacuous"), "reward identity"
         )
-        self.require(episode.improving == (verdict == "pass"), "non-pass metric")
+        self.event("non-pass metric")
+        self.require(
+            ground.reward_class(
+                "rejected_vacuous",
+                improving=True,
+                referenced=False,
+                promoted=False,
+                duplicate=False,
+            )
+            == "vacuous",
+            "non-pass metric",
+        )
         episode = model.episode_step(episode, ground.Event("export", flags=(False,)))
         fault = self.rng.choice(("none", "reward", "held"))
         self.event("receive", (verdict, metrics, fault))
@@ -287,7 +339,9 @@ class Simulation:
                 self.adapter()
                 self.grounding(self.attempt())
                 self.harness()
+            except InvariantFailure:
+                raise
             except Exception as exc:
-                raise AssertionError(
+                raise InvariantFailure(
                     f"(seed={self.seed}, step={self.steps}, tick={self.clock}, digest={self.event_trace_digest}) {exc}"
                 ) from exc

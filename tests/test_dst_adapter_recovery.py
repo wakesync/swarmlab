@@ -10,7 +10,7 @@ from swarmlab.core import durable_recovery as disk
 from swarmlab.core import harness_grounding as ground
 from swarmlab.core import sandbox_witness as witness
 from swarmlab.core import srps_harness_rsi as rsi
-from swarmlab.sim.dst_adapter_recovery import MAX_EVENTS, MAX_STEPS, Simulation
+from swarmlab.sim.dst_adapter_recovery import MAX_EVENTS, MAX_STEPS, InvariantFailure, Simulation
 
 
 def test_coverage_and_chunked_replay() -> None:
@@ -24,6 +24,11 @@ def test_coverage_and_chunked_replay() -> None:
     assert (a.clock, a.counts, a.event_trace_digest) == (b.clock, b.counts, b.event_trace_digest)
     assert len(bytes.fromhex(a.event_trace_digest)) == 32
     assert {
+        "stage ceiling",
+        "stage losses",
+        "train rejection",
+        "status mismatch",
+        "non-pass metric",
         "cut",
         "damaged",
         "restore",
@@ -79,6 +84,7 @@ def test_cumulative_bounds() -> None:
         (ground, "first_mismatch", None, "observation identity"),
         (ground, "reward_class", "improving", "reward identity"),
         (rsi, "admit_proposer_splits", True, "inv_proposer_blinded"),
+        (rsi, "admit_harness_promotion", None, "train rejection"),
         (rsi, "visible_result", "PASS", "inv_proposer_blinded"),
     ],
 )
@@ -152,3 +158,39 @@ def test_exact_adapter_oracle(
         str(caught.value)
         == f"(seed=4, step=1, tick={s.clock}, digest={s.event_trace_digest}) {reason}"
     )
+
+
+def test_direct_context() -> None:
+    s = Simulation(9)
+    with pytest.raises(InvariantFailure) as caught:
+        s.require(False, "probe")
+    assert str(caught.value) == f"(seed=9, step=0, tick=0, digest={s.event_trace_digest}) probe"
+
+
+@pytest.mark.parametrize("reason", ["stage ceiling", "stage losses"])
+def test_stage_guard_mutant(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    admit = disk.admit
+
+    def weak(state: disk.Round, request: disk.Request, rules: disk.Rules) -> tuple[disk.Fact, ...]:
+        if isinstance(request, disk.Stage) and (
+            request.cost > 3 if reason == "stage ceiling" else request.losses != state.losses
+        ):
+            return (disk.Settled(request.agent, "staged", request.cost),)
+        return admit(state, request, rules)
+
+    monkeypatch.setattr(disk, "admit", weak)
+    with pytest.raises(InvariantFailure, match=reason):
+        Simulation(2).recovery()
+
+
+def test_false_improvement(monkeypatch: pytest.MonkeyPatch) -> None:
+    classify = ground.reward_class
+
+    def weak(verdict: str, **flags: bool) -> str:
+        if verdict == "rejected_vacuous" and flags["improving"]:
+            return "improving"
+        return classify(verdict, **flags)
+
+    monkeypatch.setattr(ground, "reward_class", weak)
+    with pytest.raises(InvariantFailure, match="non-pass metric"):
+        Simulation(2).grounding("rejected_vacuous")
