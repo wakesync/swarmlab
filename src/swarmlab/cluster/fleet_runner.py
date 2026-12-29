@@ -3061,6 +3061,7 @@ class FleetRunner:
                     )
                     return AdmittedWitnessClient(
                         raw_client,
+                        reservation=reservation,
                         episode_deadline=admission_deadline,
                         completed_primary=completed_primary,
                         daemon_id=reservation.daemon_id or target.daemon_id,

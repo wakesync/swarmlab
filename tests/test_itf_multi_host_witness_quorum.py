@@ -23,7 +23,12 @@ from swarmlab.cluster.witness_admission import (
 from swarmlab.contracts import Attempt, ModelInfo, Verdict, compute_attempt_id
 from swarmlab.core import multi_host_witness_quorum as q
 from swarmlab.core.itf import replay_itf_trace
-from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError, WorkerProtocolError
+from swarmlab.harness.live_agent import (
+    RemoteWorkerClient,
+    WitnessReservation,
+    WorkerError,
+    WorkerProtocolError,
+)
 from swarmlab.mcp.demo import make_diff
 from swarmlab.mcp.witness import SAMPLE_BOUNTIES, sample_witness
 from test_two_stage_witness import StubWorker
@@ -190,6 +195,10 @@ def test_operator_registry(tmp_path: Path) -> None:
 
     pair = [_receipt(0), _receipt(1)]
     shared = load("west", "west", "east")
+    with pytest.raises(audit.AuditInputError):
+        audit.audit(pair, shared, min_quorum=cast(Any, 2.5))
+    with pytest.raises(audit.AuditInputError):
+        audit.audit(pair, shared, wall_ratio=True)
     report = audit.audit(pair, shared)
     assert report.verdict == "QUORUM_INCOMPLETE" and report.groups[0].votes == 1
     assert "OPERATOR_COUNTED_ONCE" in report.groups[0].remarks
@@ -228,8 +237,10 @@ def test_admission_fences(tmp_path: Path, fault: str) -> None:
         ]
     else:
         wire.verify.return_value = replace(good, **{fault: "different"})
+    reservation = WitnessReservation()
     client = AdmittedWitnessClient(
         cast(RemoteWorkerClient, wire),
+        reservation=reservation,
         gate=WitnessAdmissionGate(tmp_path),
         host="a",
         group="g",
@@ -238,6 +249,7 @@ def test_admission_fences(tmp_path: Path, fault: str) -> None:
     )
     with pytest.raises(WitnessAdmissionError):
         client.verify(None, worker.base_sha, "patch", "verify", timeout_s=1)
+    assert reservation.failed is (fault not in ("restart", "ambiguous"))
     assert wire.verify.call_count == 1 and not client.completed_primary
 
 

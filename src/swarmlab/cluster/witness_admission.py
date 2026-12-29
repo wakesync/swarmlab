@@ -25,6 +25,7 @@ from swarmlab.harness.live_agent import (
     RemoteWorkerClient,
     ReplayDeferred,
     RepoSource,
+    WitnessReservation,
     WorkerError,
     WorkerHealth,
     WorkerProtocolError,
@@ -248,7 +249,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
         daemon_id: str | None = None,
         episode_deadline: float | None = None,
         completed_primary: bool = False,
+        reservation: WitnessReservation | None = None,
     ) -> None:
+        self._reservation = reservation
         self._client = client
         self._gate = gate
         self._host = host.strip().lower()
@@ -399,6 +402,10 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                                 mem_mib=mem_mib,
                                 work_mib=work_mib,
                             )
+                        except WorkerProtocolError:
+                            if self._reservation is not None:
+                                self._reservation.failed = True
+                            raise
                         except WorkerError as exc:
                             if not policy.retry_post(
                                 exc.status, isinstance(exc, WorkerProtocolError)
@@ -416,6 +423,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                                     result.verify_cmd_sha256,
                                 )
                             ):
+                                # Deferral skips the normal attestation failure accounting.
+                                if self._reservation is not None:
+                                    self._reservation.failed = True
                                 raise WorkerProtocolError("Witness result differs from booking")
                             self.completed_primary |= timing.stage == "verify"
                             timing.outcome = "ok"
