@@ -50,6 +50,7 @@ from swarmlab.sandbox import local as local_module
 from swarmlab.sandbox.local import execute
 from swarmlab.sandbox.protocol import TRUNCATION_MARKER
 from swarmlab.sandbox.scan import ScanError
+from witness_signing import ACCEPT, CHECKER_FAILURES, FLAG, REJECT, broken_checker, checker
 
 
 def test_replay(tmp_path: Path) -> None:
@@ -180,7 +181,6 @@ def test_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 # Hostile mutants and receipts through verify_attempt ---------------------------
 
 SCORE = (sys.executable, "-c", "print('{\"score\":1}')")
-FAILS = (sys.executable, "-c", "raise SystemExit(1)")
 
 
 class Jailed:
@@ -268,13 +268,13 @@ def challenge(
 
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
-@pytest.mark.parametrize("code", [0, 3])
+@pytest.mark.parametrize("code", [0, 1, 3, 42])
 def test_mutant_with_cut_output_is_inconclusive(
     pinned: tuple[Path, ProblemSpec, Attempt], stream: str, code: int
 ) -> None:
     script = f"import sys; sys.{stream}.write('x' * (2 << 20)); sys.exit({code})"
-    receipt = challenge(pinned, Jailed(), FAILS, (sys.executable, "-c", script))
-    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    receipt = challenge(pinned, Jailed(), REJECT, checker(script))
+    assert receipt.verdict is Verdict.ERROR
     assert receipt.evidence_level is EvidenceLevel.UNTESTED
     assert receipt.failure_reason is not None and "#1 output was cut" in receipt.failure_reason
 
@@ -286,8 +286,8 @@ def test_guest_truncation_marker_never_scores(
     def edit(index: int, out: ExecutionOutput) -> ExecutionOutput:
         return replace(out, stderr=f"\n{TRUNCATION_MARKER}\n") if index == run else out
 
-    receipt = challenge(pinned, Jailed(edit), FAILS)
-    assert receipt.verdict is (Verdict.FAIL if run == 1 else Verdict.REJECTED_VACUOUS)
+    receipt = challenge(pinned, Jailed(edit), REJECT)
+    assert receipt.verdict is (Verdict.FAIL if run == 1 else Verdict.ERROR)
     assert "cut" in (receipt.failure_reason or "")
 
 
@@ -295,13 +295,40 @@ def test_guest_truncation_marker_never_scores(
 def test_killed_mutant_is_inconclusive(
     pinned: tuple[Path, ProblemSpec, Attempt], script: str
 ) -> None:
-    receipt = challenge(pinned, Jailed(), ("/bin/sh", "-c", script))
-    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    receipt = challenge(pinned, Jailed(), broken_checker(script))
+    assert receipt.verdict is Verdict.ERROR
     assert receipt.failure_reason is not None and "was killed" in receipt.failure_reason
-    # Any other signal stays a rejection: a checker may abort on purpose.
-    aborted = challenge(pinned, Jailed(), ("/bin/sh", "-c", "kill -6 $$"))
-    assert aborted.verdict is Verdict.PASS
-    assert aborted.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+    aborted = challenge(pinned, Jailed(), broken_checker("kill -6 $$"))
+    assert aborted.verdict is Verdict.ERROR
+    assert aborted.evidence_level is EvidenceLevel.UNTESTED
+
+
+@pytest.mark.slow
+def test_checker_failure_is_not_proof(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
+    for script in CHECKER_FAILURES:
+        backend = Jailed()
+        broken = broken_checker(script)
+        r = challenge(pinned, backend, REJECT, broken, ACCEPT)
+        assert r.verdict is Verdict.ERROR, (script, r.failure_reason)
+        assert (
+            r.evidence_level is EvidenceLevel.UNTESTED and not r.metrics and r.metric_value is None
+        )
+        assert "hostile mutant #1" in (r.failure_reason or "")
+        assert backend.commands == [SCORE, REJECT, broken]
+
+
+@pytest.mark.parametrize("field", ["timed_out", "truncated"])
+@pytest.mark.parametrize("command", [REJECT, ACCEPT])
+def test_record_cannot_override_incomplete_run(
+    pinned: tuple[Path, ProblemSpec, Attempt], field: str, command: tuple[str, ...]
+) -> None:
+    def edit(index: int, out: ExecutionOutput) -> ExecutionOutput:
+        if index == 1:
+            return out
+        return replace(out, timed_out=field == "timed_out", truncated=field == "truncated")
+
+    receipt = challenge(pinned, Jailed(edit), command)
+    assert receipt.verdict is Verdict.ERROR and receipt.evidence_level is EvidenceLevel.UNTESTED
 
 
 def test_missing_metric_drops_the_others(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
@@ -552,7 +579,7 @@ def test_docker_run_without_an_outcome_is_an_error(
     pinned: tuple[Path, ProblemSpec, Attempt], docker: FakeDocker, run: str, mutant: bool
 ) -> None:
     script = f'case "$*" in *MUTANT*) {run} ;; *) {RUN_SCORE} ;; esac' if mutant else run
-    receipt = challenge(pinned, docker.answer(script), ("MUTANT",))
+    receipt = challenge(pinned, docker.answer(script), ("MUTANT", FLAG))
     assert receipt.verdict is Verdict.ERROR
     assert receipt.failure_reason == "replay error: RuntimeError"
     assert receipt.metrics == {}
@@ -680,23 +707,25 @@ def test_scan_failure_after_apply_is_an_error(
     assert calls == ["_static_checks", "_apply_checks"] and backend.commands == []
 
 
-def test_every_mutant_must_be_rejected_for_oracle_evidence(
+def test_every_mutant_must_be_proven_even_for_unsigned_pass(
     pinned: tuple[Path, ProblemSpec, Attempt],
 ) -> None:
     for mutants, level in (
         ((), EvidenceLevel.LIMITED),
-        ((FAILS,) * 2, EvidenceLevel.VERIFIED_ORACLE),
+        ((REJECT,) * 2, EvidenceLevel.LIMITED),
     ):
         backend = Jailed()
         receipt = challenge(pinned, backend, *mutants)
         assert receipt.verdict is Verdict.PASS and receipt.evidence_level is level
         assert len(backend.commands) == 1 + len(mutants)
-    assert challenge(pinned, LocalProcessBackend("fixture"), FAILS).evidence_level is (
+    assert challenge(pinned, LocalProcessBackend("fixture"), REJECT).evidence_level is (
         EvidenceLevel.LIMITED
     )
 
 
-@pytest.mark.parametrize("ceiling", [EvidenceLevel.VERIFIED_ORACLE, EvidenceLevel.LIMITED])
+@pytest.mark.parametrize(
+    "ceiling", [EvidenceLevel.VERIFIED_ORACLE, EvidenceLevel.LIMITED, EvidenceLevel.EXPLORATORY]
+)
 def test_evidence_needs_both_the_reducer_and_the_ceiling(
     pinned: tuple[Path, ProblemSpec, Attempt],
     monkeypatch: pytest.MonkeyPatch,
@@ -706,23 +735,24 @@ def test_evidence_needs_both_the_reducer_and_the_ceiling(
         return ceiling
 
     monkeypatch.setattr("swarmlab.sandbox.witness.max_evidence_level", fixed)
-    weak = challenge(pinned, LocalProcessBackend("fixture"), FAILS)
-    strong = challenge(pinned, Jailed(), FAILS)
+    weak = challenge(pinned, LocalProcessBackend("fixture"), REJECT)
+    strong = challenge(pinned, Jailed(), REJECT)
     assert weak.verdict is Verdict.PASS and strong.verdict is Verdict.PASS
-    assert weak.evidence_level is EvidenceLevel.LIMITED  # even if the ceiling allows more
-    assert strong.evidence_level is ceiling
+    expected = min(ceiling, EvidenceLevel.LIMITED)
+    assert weak.evidence_level is expected
+    assert strong.evidence_level is expected
 
 
 def test_primary_output_is_judged_before_a_refused_mutant(
     pinned: tuple[Path, ProblemSpec, Attempt],
 ) -> None:
     repo, problem, attempt = pinned
-    config = AntiVacuityConfig(expected_targets=("T",), hostile_commands=(SCORE, FAILS))
+    config = AntiVacuityConfig(expected_targets=("T",), hostile_commands=(ACCEPT, REJECT))
     backend = Jailed()
     receipt = verify_attempt(problem, attempt, repo, backend, anti_vacuity=config)
     assert receipt.verdict is Verdict.REJECTED_VACUOUS
     assert receipt.failure_reason == "anti-vacuity: expected target T missing"
-    assert backend.commands == [SCORE, SCORE]  # stops at the first refused mutant
+    assert backend.commands == [SCORE, ACCEPT]  # stops at the first refused mutant
 
 
 @pytest.mark.slow
@@ -732,7 +762,7 @@ def test_primary_timeout_and_cut_are_not_passes(
     def late(_index: int, out: ExecutionOutput) -> ExecutionOutput:
         return replace(out, timed_out=True)
 
-    assert challenge(pinned, Jailed(late), FAILS).verdict is Verdict.TIMEOUT
+    assert challenge(pinned, Jailed(late), REJECT).verdict is Verdict.TIMEOUT
     big = (sys.executable, "-c", "print('x' * (2 << 20))")
     assert challenge(pinned, Jailed(), command=big).verdict is Verdict.FAIL
     out = local(tmp_path, big)
@@ -888,7 +918,7 @@ def test_refused_attempt_event_is_an_error_receipt(
         return attempt_step(s, event, value)
 
     monkeypatch.setattr("swarmlab.sandbox.witness.attempt_step", step)
-    receipt = challenge(pinned, Jailed(), FAILS)
+    receipt = challenge(pinned, Jailed(), REJECT)
     assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: ValueError")
     assert receipt.metric_value is None and receipt.metrics == {}
     assert receipt.evidence_level is EvidenceLevel.UNTESTED
@@ -910,9 +940,9 @@ def test_failed_removal_of_the_work_tree_is_never_a_pass(
     monkeypatch.setattr(tempfile, "TemporaryDirectory", Stuck)
     monkeypatch.setattr("swarmlab.sandbox.witness.bounded", other if finished else operator.call)
     backend = Jailed()
-    receipt = challenge(pinned, backend, FAILS)
+    receipt = challenge(pinned, backend, REJECT)
     # The verdict is final before the removal only if another patch was applied.
-    assert backend.commands == ([] if finished else [SCORE, FAILS])
+    assert backend.commands == ([] if finished else [SCORE, REJECT])
     assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: OSError")
     assert receipt.metric_value is None and receipt.metrics == {}
 
@@ -929,19 +959,19 @@ def test_unusable_primary_output_wins_over_a_refused_mutant(
             return True
 
         monkeypatch.setattr("swarmlab.sandbox.witness.fp2_invalid_output", invalid)
-        receipt = challenge(pinned, backend, SCORE)
+        receipt = challenge(pinned, backend, ACCEPT)
         reason = "anti-vacuity: " + fp2_rejection_reason("test")
         assert (receipt.verdict, receipt.failure_reason) == (Verdict.REJECTED_VACUOUS, reason)
     else:
         other = (sys.executable, "-c", "print('{\"other\":3}')")
-        receipt = challenge(pinned, backend, SCORE, command=other)
+        receipt = challenge(pinned, backend, ACCEPT, command=other)
         assert receipt.verdict is Verdict.ERROR
         assert receipt.failure_reason == "replay error: ValueError"
     assert len(backend.commands) == 2  # the accepted mutant did run
 
 
 def test_local_backend_runs_every_mutant(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
-    receipt = challenge(pinned, LocalProcessBackend("fixture"), FAILS, SCORE)
+    receipt = challenge(pinned, LocalProcessBackend("fixture"), REJECT, ACCEPT)
     assert receipt.verdict is Verdict.REJECTED_VACUOUS
     assert receipt.failure_reason == "anti-vacuity: hostile mutant #1 was accepted (exit 0)"
     # The primary did report a score, but only a pass may carry it.
@@ -950,7 +980,7 @@ def test_local_backend_runs_every_mutant(pinned: tuple[Path, ProblemSpec, Attemp
 
 def test_exit_code_failure_scores_zero(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
     repo, problem, attempt = pinned
-    update = {"command": FAILS, "parse_mode": "exit_code"}
+    update = {"command": (sys.executable, "-c", "raise SystemExit(1)"), "parse_mode": "exit_code"}
     verifier = problem.verifier.model_copy(update=update)
     receipt = verify_attempt(
         problem.model_copy(update={"verifier": verifier}), attempt, repo, Jailed()
@@ -965,7 +995,7 @@ def test_receipt_carries_the_environment_of_the_primary(
     def label(index: int, out: ExecutionOutput) -> ExecutionOutput:
         return replace(out, environment_digest=str(index) * 64)
 
-    receipt = challenge(pinned, Jailed(label), FAILS)
+    receipt = challenge(pinned, Jailed(label), REJECT)
     assert receipt.verdict is Verdict.PASS and receipt.environment_digest == "1" * 64
 
 

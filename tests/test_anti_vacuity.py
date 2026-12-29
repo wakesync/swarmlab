@@ -58,6 +58,7 @@ from swarmlab.sandbox.anti_vacuity import (
     strip_dafny_comments,
 )
 from swarmlab.sandbox.local import execute
+from witness_signing import ACCEPT, REJECT, checker
 
 ENSURES = "ensures r == x + 1"
 SPEC_DFY = "method Inc(x: int) returns (r: int)\n  ensures r == x + 1\n{\n  r := x;\n}\n"
@@ -547,8 +548,6 @@ DROP_SPEC = (
     " method Inc(x: int) returns (r: int)\n"
     "-  ensures r == x + 1\n {\n-  r := x;\n+  r := x + 1;\n }\n"
 )
-EXIT_FAIL = (sys.executable, "-c", "raise SystemExit(1)")
-EXIT_OK = (sys.executable, "-c", "pass")
 
 
 class JailedBackend:
@@ -613,17 +612,17 @@ def test_spec_binding_rejects_dropped_ensures(dafny_repo: tuple[Path, ProblemSpe
     assert receipt.failure_reason is not None and "removed or weakened" in receipt.failure_reason
 
 
-def test_jailed_pass_with_policy_is_oracle(dafny_repo: tuple[Path, ProblemSpec]) -> None:
+def test_jailed_pass_with_policy_is_unsigned(dafny_repo: tuple[Path, ProblemSpec]) -> None:
     repo, problem = dafny_repo
     backend = JailedBackend()
     config = AntiVacuityConfig(
-        required_ensures=(ENSURES,), hostile_commands=(EXIT_FAIL,), expected_targets=("Inc",)
+        required_ensures=(ENSURES,), hostile_commands=(REJECT,), expected_targets=("Inc",)
     )
     receipt = verify_attempt(problem, _attempt(problem, GOOD), repo, backend, anti_vacuity=config)
     assert receipt.verdict is Verdict.PASS and receipt.metric_value == 1.0
-    assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.evidence_level is EvidenceLevel.LIMITED
     assert receipt.security_acceptance is True
-    assert backend.commands == [problem.verifier.command, EXIT_FAIL]
+    assert backend.commands == [problem.verifier.command, REJECT]
 
 
 def test_jailed_pass_without_hostile_suite_is_capped(
@@ -661,12 +660,12 @@ def test_local_pass_with_policy_is_capped(dafny_repo: tuple[Path, ProblemSpec]) 
 def test_hostile_mutant_accepted_is_vacuous(dafny_repo: tuple[Path, ProblemSpec]) -> None:
     repo, problem = dafny_repo
     backend = JailedBackend()
-    config = AntiVacuityConfig(hostile_commands=(EXIT_FAIL, EXIT_OK))
+    config = AntiVacuityConfig(hostile_commands=(REJECT, ACCEPT))
     receipt = verify_attempt(problem, _attempt(problem, GOOD), repo, backend, anti_vacuity=config)
     assert receipt.verdict is Verdict.REJECTED_VACUOUS
     assert receipt.evidence_level is EvidenceLevel.UNTESTED
     assert receipt.failure_reason == "anti-vacuity: hostile mutant #1 was accepted (exit 0)"
-    assert backend.commands == [problem.verifier.command, EXIT_FAIL, EXIT_OK]
+    assert backend.commands == [problem.verifier.command, REJECT, ACCEPT]
 
 
 class DegradingBackend(JailedBackend):
@@ -695,13 +694,13 @@ def test_hostile_mutant_security_downgrade_fails_closed(
 ) -> None:
     repo, problem = dafny_repo
     backend = DegradingBackend()
-    config = AntiVacuityConfig(required_ensures=(ENSURES,), hostile_commands=(EXIT_FAIL,))
+    config = AntiVacuityConfig(required_ensures=(ENSURES,), hostile_commands=(REJECT,))
     receipt = verify_attempt(problem, _attempt(problem, GOOD), repo, backend, anti_vacuity=config)
-    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.verdict is Verdict.ERROR
     assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
     assert receipt.failure_reason is not None
     assert "security acceptance" in receipt.failure_reason
-    assert backend.commands == [problem.verifier.command, EXIT_FAIL]
+    assert backend.commands == [problem.verifier.command, REJECT]
     assert verify_receipt_integrity(receipt)
 
 
@@ -710,12 +709,12 @@ def test_hostile_mutant_timeout_fails_closed(dafny_repo: tuple[Path, ProblemSpec
     problem = problem.model_copy(
         update={"verifier": problem.verifier.model_copy(update={"timeout_seconds": 1})}
     )
-    sleeper = (sys.executable, "-c", "import time; time.sleep(10)")
+    sleeper = checker("import time; time.sleep(10)")
     config = AntiVacuityConfig(hostile_commands=(sleeper,))
     receipt = verify_attempt(
         problem, _attempt(problem, GOOD), repo, JailedBackend(), anti_vacuity=config
     )
-    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.verdict is Verdict.ERROR
     assert receipt.failure_reason is not None and "timed out" in receipt.failure_reason
 
 
@@ -724,7 +723,7 @@ def test_hostile_commands_skipped_when_primary_fails(
 ) -> None:
     repo, problem = dafny_repo
     backend = JailedBackend()
-    config = AntiVacuityConfig(hostile_commands=(EXIT_OK,))
+    config = AntiVacuityConfig(hostile_commands=(ACCEPT,))
     receipt = verify_attempt(problem, _attempt(problem, NOOP), repo, backend, anti_vacuity=config)
     assert receipt.verdict is Verdict.FAIL
     assert receipt.evidence_level is EvidenceLevel.UNTESTED
@@ -733,7 +732,7 @@ def test_hostile_commands_skipped_when_primary_fails(
 
 def test_expected_targets_gate(dafny_repo: tuple[Path, ProblemSpec]) -> None:
     repo, problem = dafny_repo
-    config = AntiVacuityConfig(expected_targets=("Inc", "Lemma2"), hostile_commands=(EXIT_FAIL,))
+    config = AntiVacuityConfig(expected_targets=("Inc", "Lemma2"), hostile_commands=(REJECT,))
     missing = verify_attempt(
         problem, _attempt(problem, GOOD), repo, JailedBackend(), anti_vacuity=config
     )
@@ -754,7 +753,7 @@ def test_expected_targets_gate(dafny_repo: tuple[Path, ProblemSpec]) -> None:
         problem, _attempt(problem, GOOD + extra), repo, JailedBackend(), anti_vacuity=config
     )
     assert receipt.verdict is Verdict.PASS
-    assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.evidence_level is EvidenceLevel.LIMITED
 
 
 def test_workspace_cheat_in_untouched_file_rejected(tmp_path: Path) -> None:

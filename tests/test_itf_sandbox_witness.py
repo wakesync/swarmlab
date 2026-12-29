@@ -13,7 +13,14 @@ from typing import Protocol, cast
 import pytest
 
 from swarmlab.core.itf import StateMachine, replay_itf_trace
-from swarmlab.core.sandbox_witness import RUNS, Attempt, Run, attempt_step, execution_step
+from swarmlab.core.sandbox_witness import (
+    MUTANT_RUNS,
+    RUNS,
+    Attempt,
+    Run,
+    attempt_step,
+    execution_step,
+)
 
 SPECS = Path(__file__).resolve().parents[1] / "specs/quint"
 type Event = tuple[str, str]
@@ -30,7 +37,11 @@ class AttemptMachine:
         *(("begin", n) for n in "012"),
         *(("ok", patch) for patch in "ab"),
         *plain("ok", "scan", "hostile", "policy", "raised"),
-        *((op, place) for op in (*RUNS, "falseAccept") for place in ("strong", "weak")),
+        *(
+            (op, place)
+            for op in dict.fromkeys((*RUNS, *MUTANT_RUNS, "falseAccept"))
+            for place in ("strong", "weak")
+        ),
     )
 
     def initial(self) -> Attempt:
@@ -60,10 +71,12 @@ class AttemptMachine:
             "hostile": "rejected_hostile",
             "policy": "rejected_vacuous",
         }
-        judged = {"zero": ("pass", "rejected_vacuous"), "timeout": ("timeout",)}
+        refusal = "rejected_vacuous" if s.mutant == "accepted" else "error"
+        judged: dict[str, tuple[str, ...]] = {
+            "zero": ("pass", refusal) if s.refused else ("pass",),
+            "timeout": ("timeout",),
+        }
         judged["falseAccept"] = ("rejected_vacuous",)
-        whole = s.mutants > 0 and s.held == s.mutants
-        level = "oracle" if s.strong and whole else "limited"
         return {
             "inv_order": before.get(s.phase, s.passed) == s.passed
             and (s.phase != "mutant" or s.primary == "zero")
@@ -74,8 +87,8 @@ class AttemptMachine:
             "inv_patch_bound": not (s.primary or s.phase == "primary") or s.applied == s.patch,
             "inv_pass_complete": s.verdict != "pass"
             or (s.primary == "zero" and not s.refused and s.held == s.mutants),
-            "inv_mutant_conclusive": s.refused == (s.mutant not in ("", "nonzero")),
-            "inv_evidence": s.evidence == (level if s.verdict == "pass" else "untested"),
+            "inv_mutant_conclusive": s.refused == (s.mutant not in ("", "proven")),
+            "inv_evidence": s.evidence == ("limited" if s.verdict == "pass" else "untested"),
         }
 
 
@@ -361,6 +374,9 @@ FAULTS = {
         "ignoreRefusal": "inv_pass_complete",
         "countCut": "inv_mutant_conclusive",
         "unchallenged": "inv_evidence",
+        "countInconclusive": "inv_mutant_conclusive",
+        "blameCheckerFailure": "inv_verdict",
+        "unsignedOracle": "inv_evidence",
     },
     "sandbox_execution": {
         "leaderOnly": "inv_group_stopped",
