@@ -50,15 +50,32 @@ FAULTS = ("500", "502", "503", "429", "timeout", "drop", "garbled")
 
 class Clock:
     # EnvSession's reset timestamp uses a default factory bound at import.
-    # Use that epoch; only explicit test events drive subsequent time.
+    # Round up in that epoch: integral TTL steps stay exact even on a fresh host.
     def __init__(self) -> None:
-        self.now = time.monotonic()
+        self.now = float(math.ceil(time.monotonic()))
 
     def monotonic(self) -> float:
         return self.now
 
     def __getattr__(self, name: str) -> object:
         return getattr(time, name)
+
+
+@pytest.mark.parametrize("start", [482.735085133, 208.701568485])
+def test_recent_boot_clock(start: float) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: start)
+        clock = Clock()
+    assert start <= clock.now < start + 1
+    # Seed 0's held operations. Closing skips the subsequent expiry check.
+    for duration, closes in ((926, False), (920, True), (931, False), (923, False), (938, False)):
+        clock.now += duration
+        if not closes:
+            touched = clock.monotonic()
+            clock.now += 900.0
+            assert clock.monotonic() - touched == 900.0
+            clock.now += 1
+            assert clock.monotonic() - touched == 901.0
 
 
 @dataclass(frozen=True)
@@ -295,7 +312,7 @@ def campaign(
         expected_verifies = int(wire.write and (valid or (target == "score" and case.after)))
         assert log.calls.count("verify") - before == expected_verifies
         if target == "reset" and case.after:
-            clock.now = max(clock.now, time.monotonic())
+            clock.now = max(clock.now, float(math.ceil(time.monotonic())))
         clock.now += server._ttl + 1
         reaped = server.reap_stale()
         assert reaped == ([wire.replies["reset"]["env_id"]] if orphan else [])
