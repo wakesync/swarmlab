@@ -53,12 +53,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ed25519 import verify
-from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.hashing import canonical_json_bytes
 from swarmlab.contracts.open_weight import open_identity
 from swarmlab.contracts.secret_guard import detect_credential, detect_in_object
 from swarmlab.rlvr import gym_eval as g
 from swarmlab.rlvr import heldout_eval_packs as h
+from swarmlab.rlvr._bounded import loads_strict_json
 
 LIMITS = (
     "Offline evaluation only. Never authorizes GPU spend or live rollout.",

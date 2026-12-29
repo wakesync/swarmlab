@@ -86,11 +86,9 @@ search, so an infeasible token result means no match was found, not that none ex
 import hashlib
 import json
 import math
-import os
 import posixpath
 import re
 import shutil
-import stat
 import sys
 import tempfile
 from array import array
@@ -106,6 +104,11 @@ from typing import Any, Final, NamedTuple, TypeGuard, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.harness._secret_guard import REDACTED, detect_in_object, refuse_symlinks_in_path
+from swarmlab.rlvr._bounded import (
+    fsync_dir_nofollow,
+    open_bounded_regular_stream,
+    write_new_file_nofollow,
+)
 from swarmlab.rlvr.distill import (
     DataRightsLane,
     Row,
@@ -1618,6 +1621,16 @@ def _tied(
     }
 
 
+def _check_tolerance(tolerance: object) -> None:
+    if (
+        type(tolerance) is bool
+        or not isinstance(tolerance, (int, float, Fraction))
+        or (isinstance(tolerance, float) and not math.isfinite(tolerance))
+        or not 0 <= tolerance < 1
+    ):
+        raise ValueError("tolerance must be at least 0 and below 1")
+
+
 def verify_match(
     arms: Mapping[str, Sequence[Row]],
     held_out_repo: Sequence[Row],
@@ -1633,6 +1646,7 @@ def verify_match(
     """
     if set(arms) != set(_ARMS):
         raise ValueError("expected the three trained arms")
+    _check_tolerance(tolerance)
     rows = [(arm, row) for arm in _ARMS for row in arms[arm]]
     for arm, row in rows:
         if reason := _rejection(row, arm):
@@ -1702,12 +1716,13 @@ def match_arms(
     """
     if set(arms) != set(_ARMS):
         raise ValueError("expected the three trained arms")
-    if not 0 <= tolerance < 1:
-        raise ValueError("tolerance must be at least 0 and below 1")
-    if rows_per_family is not None and not 0 < rows_per_family <= MAX_ROWS_PER_FAMILY:
+    _check_tolerance(tolerance)
+    if rows_per_family is not None and (
+        type(rows_per_family) is not int or not 0 < rows_per_family <= MAX_ROWS_PER_FAMILY
+    ):
         raise ValueError(f"rows_per_family must be from 1 to {MAX_ROWS_PER_FAMILY}")
-    if max_steps < 0:
-        raise ValueError("max_steps must be non-negative")
+    if type(max_steps) is not int or not 0 <= max_steps <= 1_000_000:
+        raise ValueError("max_steps must be an integer from 0 to 1000000")
     if not held_out_repo or not held_out_harness:
         raise ValueError("both held-out sets are required")
     held_out = [*held_out_repo, *held_out_harness]
@@ -2024,14 +2039,17 @@ def _read(path: Path, role: str, max_rows: int) -> list[Row]:
     """
     _refuse_symlinks(path, role)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stream = open_bounded_regular_stream(
+            path,
+            max_bytes=MAX_FILE_BYTES,
+            refuse_ancestor_symlinks=False,
+        )
     except OSError as exc:
         raise ValueError(f"{role}: cannot open: {exc.strerror}") from None
+    except ValueError:
+        raise ValueError(f"{role}: not a regular file of at most {MAX_FILE_BYTES} bytes") from None
     rows: list[Row] = []
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-            raise ValueError(f"{role}: not a regular file of at most {MAX_FILE_BYTES} bytes")
+    with stream:
         while line := stream.readline(MAX_LINE_BYTES + 1):
             where = f"{role}:{len(rows) + 1}"
             if len(line) > MAX_LINE_BYTES or len(rows) >= max_rows:
@@ -2090,11 +2108,10 @@ def match_files(
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         for name, blob in files.items():
-            with (staging / name).open("xb") as stream:
-                stream.write(blob)
-                stream.flush()
-                os.fsync(stream.fileno())
+            write_new_file_nofollow(staging, name, blob, mode=0o644)
+        fsync_dir_nofollow(staging)
         atomic_place_new(staging, out)
+        fsync_dir_nofollow(out.parent)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return result.report

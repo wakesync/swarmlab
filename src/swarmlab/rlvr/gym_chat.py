@@ -2,12 +2,21 @@
 
 import hashlib
 import importlib
+import os
+import stat
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
+from swarmlab.rlvr._bounded import read_bounded_bytes, scandir_bounded_paths
 from swarmlab.rlvr.gym_eval import canonical, digest
 
 Row = dict[str, Any]
+
+MAX_TOKENIZER_FILES = 1_024
+MAX_TOKENIZER_FILE_BYTES = 64 << 20
+MAX_TOKENIZER_TOTAL_BYTES = 128 << 20
+_TOKENIZER_SUFFIXES = frozenset({".json", ".jinja", ".model", ".txt", ".tiktoken"})
+_TEMPLATE_SUBDIRS = ("chat_templates", "additional_chat_templates")
 
 
 def tokenizer_digest(path: Path, expected: str | None = None) -> str:
@@ -17,22 +26,70 @@ def tokenizer_digest(path: Path, expected: str | None = None) -> str:
     Python files in the directory are neither hashed nor run. Tokenizers requiring
     remote code are not supported. Model weight shards are not covered.
     """
+    if path.is_symlink():
+        raise ValueError("student tokenizer directory must not be a symlink")
     if not path.is_dir():
         raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
-    files = [
-        *path.iterdir(),
-        *(path / "chat_templates").glob("*.jinja"),
-        *(path / "additional_chat_templates").glob("*.jinja"),
-    ]
-    sha = digest(
-        canonical(
-            {
-                str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in files
-                if p.suffix in {".json", ".jinja", ".model", ".txt", ".tiktoken"} and p.is_file()
-            }
-        )
+    top_entries = scandir_bounded_paths(
+        path,
+        max_entries=MAX_TOKENIZER_FILES,
+        refuse_dir_symlinks=False,
+        refuse_entry_symlinks=False,
     )
+    candidates: list[Path] = []
+    for entry in top_entries:
+        if entry.suffix not in _TOKENIZER_SUFFIXES:
+            continue
+        info = os.lstat(entry)
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"student tokenizer file must not be a symlink: {entry.name}")
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
+        candidates.append(entry)
+
+    for subdir_name in _TEMPLATE_SUBDIRS:
+        subdir = path / subdir_name
+        try:
+            sub_info = os.lstat(subdir)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(sub_info.st_mode):
+            raise ValueError(f"student tokenizer subdirectory must not be a symlink: {subdir_name}")
+        if not stat.S_ISDIR(sub_info.st_mode):
+            continue
+        sub_entries = scandir_bounded_paths(
+            subdir,
+            max_entries=MAX_TOKENIZER_FILES,
+            suffix=".jinja",
+            refuse_dir_symlinks=False,
+            refuse_entry_symlinks=True,
+        )
+        for entry in sub_entries:
+            info = os.lstat(entry)
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
+            candidates.append(entry)
+
+    if len(candidates) > MAX_TOKENIZER_FILES:
+        raise ValueError(f"student tokenizer exceeds {MAX_TOKENIZER_FILES} assets")
+
+    digests: dict[str, str] = {}
+    total_bytes = 0
+    for asset in candidates:
+        remaining = MAX_TOKENIZER_TOTAL_BYTES - total_bytes
+        raw = read_bounded_bytes(
+            asset,
+            max_bytes=min(MAX_TOKENIZER_FILE_BYTES, remaining),
+            refuse_ancestor_symlinks=False,
+        )
+        total_bytes += len(raw)
+        digests[str(asset.relative_to(path))] = hashlib.sha256(raw).hexdigest()
+
+    sha = digest(canonical(digests))
     if expected is not None and sha != expected:
         raise ValueError("student tokenizer digest mismatch")
     return sha
