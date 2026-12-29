@@ -23,6 +23,7 @@ THIN = "dm_thin_storage"
 NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
+IG = "inference_gateway_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 FIXED = {
     "relay_lineage": (
@@ -43,6 +44,20 @@ FIXED = {
             "stopRecorded",
             "redrawRefused",
             "interruptedRetryWon",
+        ),
+    ),
+    IG: (
+        ("inv_permit", "inv_auth", "inv_budget", "inv_charge", "inv_replay", "inv_publish"),
+        (
+            "full",
+            "lateFinish",
+            "pending",
+            "replayed",
+            "refused",
+            "retired",
+            "overshoot",
+            "fenced",
+            "billedTwice",
         ),
     ),
     GW: (
@@ -198,6 +213,14 @@ CONTROLS = (
         (GW, op, 35, inv)
         for op, inv in zip(
             ("steal", "stale", "duplicate", "overflow", "leak"), FIXED[GW][0], strict=True
+        )
+    ),
+    *(
+        (IG, op, 35, inv)
+        for op, inv in zip(
+            ("overflow", "stale", "ignoreHeld", "late", "redispatch", "obsolete"),
+            FIXED[IG][0],
+            strict=True,
         )
     ),
     (THIN, "buggyBindStep", 35, "inv_single_guest_binding"),

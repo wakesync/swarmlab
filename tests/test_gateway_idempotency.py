@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -24,6 +25,7 @@ OK = b'{"choices":[{"message":{"role":"assistant","content":"42"},"finish_reason
 class Backend:
     def __init__(self) -> None:
         self.calls = 0
+        self.runs: list[str | None] = []
         self.status = 200
         self.body = OK
         self.extra_length = 0
@@ -40,6 +42,7 @@ class Backend:
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 backend.calls += 1
+                backend.runs.append(self.headers.get("X-SwarmLab-Run-Id"))
                 backend.started.set()
                 backend.ready.wait(4)
                 if backend.drop:
@@ -55,7 +58,7 @@ class Backend:
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}"
@@ -287,3 +290,140 @@ def test_fence_before_reservation(change: str, monkeypatch: pytest.MonkeyPatch) 
         g.bind_slot_run("one", "fresh")
         assert request(g) == (200, OK)
         assert b.calls == 1
+
+
+def test_running_gateway_limit_stop_and_late_settlement() -> None:
+    b = Backend()
+    b.ready.clear()
+    with b.serve() as url, ThreadPoolExecutor(1) as pool:
+        config = InferenceGatewayConfig(
+            upstream_base_url=url, bind_port=0, allowed_slot_ids=("one",)
+        )
+        with pytest.raises(ValueError):
+            InferenceGatewayServer(config, upstream_api_key="synthetic", max_connections=0)
+        with InferenceGatewayServer(config, upstream_api_key="synthetic", max_connections=1) as g:
+            flight = pool.submit(request, g)
+            assert b.started.wait(3)
+            with socket.create_connection(("127.0.0.1", g.server_port), timeout=2) as excess:
+                assert excess.recv(1) == b""
+            g.stop()
+            assert g.stats().active_requests == 1
+            b.ready.set()
+            assert flight.result() == (200, OK)
+            assert g._slots["one"].tokens_used == 8
+            assert g._slots["one"].tokens_reserved == 0
+
+
+def test_running_gateway_failed_spawn_and_permit_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    b = Backend()
+    with b.serve() as url, gateway(url) as g:
+        assert g.max_connections == 256
+        g.max_connections = 1
+        httpd = g._httpd
+        assert httpd is not None
+        failed = threading.Event()
+        start = threading.Thread.start
+
+        def fail_once(thread: threading.Thread) -> None:
+            if threading.current_thread() is g._thread and not failed.is_set():
+                failed.set()
+                raise RuntimeError("synthetic spawn failure")
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", fail_once)
+        with socket.create_connection(("127.0.0.1", g.server_port), timeout=2) as conn:
+            assert conn.recv(1) == b""
+        assert failed.is_set()
+        for _ in range(2):
+            assert request(g) == (200, OK)
+            deadline = time.monotonic() + 2
+            while httpd._handlers and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert not httpd._handlers
+        assert b.calls == 1
+
+
+def test_running_gateway_reservation_and_retired_epoch() -> None:
+    b = Backend()
+    b.ready.clear()
+    with b.serve() as url, gateway(url) as g, ThreadPoolExecutor(1) as pool:
+        g.config = g.config.model_copy(update={"default_token_budget": 8})
+        g.bind_slot_run("one", "first")
+        flight = pool.submit(request, g)
+        assert b.started.wait(3)
+        assert request(g)[0] == 425
+        assert request(g, key="b" * 64)[0] == 429
+        g.reset_slot_budget("one")
+        g.bind_slot_run("one", "second")
+        fresh = g.reserve_slot_budget(
+            slot_id="one", body=b"{}", requested_deadline=None, requested_budget=None
+        )
+        b.ready.set()
+        assert flight.result() == (200, OK)
+        assert request(g) == (200, OK)
+        assert b.calls == 1 and b.runs == ["first"]
+        assert g._slots["one"].tokens_used == 0
+        assert g._slots["one"].tokens_reserved == fresh[1] == 8
+
+
+def test_running_gateway_paid_retry_and_delivery_loss() -> None:
+    b = Backend()
+    b.drop = True
+    with b.serve() as url, gateway(url) as g:
+        status, error = request(g)
+        assert status == 502
+        state = g._slots["one"]
+        estimated = 4 + (len(error) + 3) // 4
+        assert state.tokens_used == estimated and not state.tokens_reserved
+        b.drop = False
+        seen, resume = threading.Event(), threading.Event()
+
+        def sink(_: object) -> None:
+            seen.set()
+            assert resume.wait(5)
+
+        g._telemetry_sink = sink
+        conn = http.client.HTTPConnection("127.0.0.1", g.server_port, timeout=3)
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=b'{"messages":[]}',
+                headers={
+                    "Authorization": "Bearer " + g.slot_token("one"),
+                    "X-SwarmLab-Turn-Key": KEY,
+                    "Content-Type": "application/json",
+                },
+            )
+            assert seen.wait(3)
+        finally:
+            conn.close()
+            resume.set()
+        assert request(g) == (200, OK)
+        assert b.calls == 2
+        assert state.tokens_used == estimated + 8 and not state.tokens_reserved
+
+
+def test_running_gateway_stop_before_handler_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    b = Backend()
+    with b.serve() as url, gateway(url) as g:
+        httpd = g._httpd
+        assert httpd is not None
+        accepted, dispatched = threading.Event(), threading.Event()
+
+        def pause(_conn: object, _address: object) -> bool:
+            accepted.set()
+            assert httpd._stop_requested.wait(3)
+            return True
+
+        def unexpected(conn: socket.socket, _address: object) -> None:
+            dispatched.set()
+            httpd.shutdown_request(conn)
+
+        monkeypatch.setattr(httpd, "verify_request", pause)
+        monkeypatch.setattr(httpd, "process_request", unexpected)
+        with socket.create_connection(("127.0.0.1", g.server_port), timeout=3) as conn:
+            assert accepted.wait(2)
+            g.stop()
+            assert conn.recv(1) == b""
+        assert not dispatched.is_set() and not httpd._handlers
