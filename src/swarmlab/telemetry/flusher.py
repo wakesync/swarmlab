@@ -240,6 +240,12 @@ def _has_entry(parent_fd: int, name: str) -> bool:
 
 
 def _clear_previous(root: Path, run: Path, keep: set[str]) -> None:
+    """Remove superseded chunk/keyframe files after manifest publication.
+
+    Runs only after the new manifest is atomically published, so raising on
+    ``MAX_STALE_ARTIFACTS`` signals a post-publish cleanup error without losing
+    or rolling back the newly published bundle.
+    """
     for sub in ("chunks", "keyframes"):
         if not _safe(root, run / sub).exists():
             continue
@@ -263,7 +269,7 @@ def _artifact_exists(root: Path, relative: Path) -> bool:
         with directory_fd(root, relative.parent) as parent:
             os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
             return True
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return False
 
 
@@ -279,8 +285,27 @@ def _read_manifest_state(root: Path, run: Path) -> tuple[str, bytes | None]:
         return ("unknown", None)
 
 
-def _cleanup_created(root: Path, run: Path, created: Sequence[str]) -> None:
+def _manifest_artifact_paths(manifest_bytes: bytes | None) -> frozenset[str]:
+    if manifest_bytes is None:
+        return frozenset()
+    try:
+        loads_strict_json(manifest_bytes.decode("utf-8"))
+        manifest = RunManifest.model_validate_json(manifest_bytes, strict=True)
+    except (UnicodeDecodeError, ValueError, ValidationError):
+        return frozenset()
+    return frozenset(ref.path for ref in (*manifest.chunks, *manifest.keyframes))
+
+
+def _cleanup_created(
+    root: Path,
+    run: Path,
+    created: Sequence[str],
+    *,
+    protected: frozenset[str] = frozenset(),
+) -> None:
     for relative in created:
+        if relative in protected:
+            continue
         rel_path = run / relative
         with suppress(OSError, ValueError), directory_fd(root, rel_path.parent) as parent:
             os.unlink(rel_path.name, dir_fd=parent)
@@ -374,7 +399,8 @@ def _write_generation(
     created: list[str] = []
     state: dict[str, Any] | None = None
     manifest_attempted = False
-    prior_manifest: tuple[str, bytes | None] = ("unknown", None)
+    prior_manifest = _read_manifest_state(root, run)
+    prior_artifacts = _manifest_artifact_paths(prior_manifest[1])
     manifest_bytes: bytes | None = None
     try:
         for index, start in enumerate(range(0, len(projected), max_events_per_chunk), 1):
@@ -389,7 +415,7 @@ def _write_generation(
                 raise ValueError("bundle byte budget exceeded")
             chunk_path = f"chunks/{index:06d}-{hashlib.sha256(chunk_bytes).hexdigest()}.ndjson.gz"
             existed = _artifact_exists(root, run / chunk_path)
-            if not existed:
+            if not existed and chunk_path not in prior_artifacts:
                 created.append(chunk_path)
             _write_atomic(root, run / chunk_path, chunk_bytes)
             chunk_refs.append(
@@ -421,7 +447,7 @@ def _write_generation(
                 f"keyframes/{index:06d}-{hashlib.sha256(keyframe_bytes).hexdigest()}.json.gz"
             )
             existed = _artifact_exists(root, run / keyframe_path)
-            if not existed:
+            if not existed and keyframe_path not in prior_artifacts:
                 created.append(keyframe_path)
             _write_atomic(root, run / keyframe_path, keyframe_bytes)
             keyframe_refs.append(
@@ -447,20 +473,21 @@ def _write_generation(
         manifest_bytes = _manifest_bytes(manifest)
         if len(manifest_bytes) > min(MAX_MANIFEST_BYTES, budget):
             raise ValueError("manifest byte budget exceeded")
-        prior_manifest = _read_manifest_state(root, run)
         manifest_attempted = True
         _write_atomic(root, run / MANIFEST_NAME, manifest_bytes)
     except BaseException:
         if not manifest_attempted:
-            _cleanup_created(root, run, created)
+            _cleanup_created(root, run, created, protected=prior_artifacts)
         elif prior_manifest[0] != "unknown":
             current_manifest = _read_manifest_state(root, run)
             if current_manifest == prior_manifest and current_manifest != (
                 "present",
                 manifest_bytes,
             ):
-                _cleanup_created(root, run, created)
+                _cleanup_created(root, run, created, protected=prior_artifacts)
         raise
+    # Runs post-publish: exceeding MAX_STALE_ARTIFACTS raises a cleanup error
+    # without rolling back or losing the newly published bundle.
     _clear_previous(root, run, {ref.path for ref in (*chunk_refs, *keyframe_refs)})
     return manifest
 

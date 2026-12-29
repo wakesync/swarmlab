@@ -308,6 +308,52 @@ def test_store_iter_events_snapshot_semantics_during_append(
         assert store.count_events("run-a") == 11
 
 
+def test_store_iter_events_two_connections_no_busy_snapshot(tmp_path: Path) -> None:
+    db_path = tmp_path / "wal_two_conn.db"
+    total_rows = 3000
+    with TelemetryStore(db_path) as store_a, TelemetryStore(db_path) as store_b:
+        with store_a.atomic_import("run-wal", SourceRuntime.SYNTHETIC, None):
+            for i in range(total_rows):
+                store_a.append(
+                    "run-wal",
+                    kind=EventKind.METRIC_SAMPLE,
+                    tick=i,
+                    ts_ms=i,
+                    payload={"i": i},
+                )
+
+        seen_seqs: list[int] = []
+        ev_b: Any = None
+        ev_a: Any = None
+        for event in store_a.iter_events("run-wal"):
+            seen_seqs.append(event.seq)
+            if event.seq == 5:
+                ev_b = store_b.append(
+                    "run-wal",
+                    kind=EventKind.METRIC_SAMPLE,
+                    tick=10_000,
+                    ts_ms=10_000,
+                    payload={"writer": "b"},
+                )
+                ev_a = store_a.append(
+                    "run-wal",
+                    kind=EventKind.METRIC_SAMPLE,
+                    tick=10_001,
+                    ts_ms=10_001,
+                    payload={"writer": "a"},
+                )
+
+        assert seen_seqs == list(range(1, total_rows + 1))
+        assert ev_b is not None and ev_b.seq == total_rows + 1
+        assert ev_a is not None and ev_a.seq == total_rows + 2
+        assert store_a.count_events("run-wal") == total_rows + 2
+        assert store_b.latest_seq("run-wal") == total_rows + 2
+
+        # Multi-batch keyset iteration with after_seq + limit respects exact bounds.
+        sliced = [ev.seq for ev in store_a.iter_events("run-wal", after_seq=100, limit=1500)]
+        assert sliced == list(range(101, 1601))
+
+
 def test_store_export_ndjson_is_atomic_and_refuses_symlinks(tmp_path: Path) -> None:
     with TelemetryStore(tmp_path / "t.db") as store:
         store.append("run-a", kind=EventKind.METRIC_SAMPLE, tick=0, ts_ms=0, payload={"n": 1})
@@ -470,6 +516,127 @@ def test_flusher_preserves_new_artifacts_when_post_failure_manifest_unreadable(
     verified = load_and_verify_bundle(tmp_path, "run-unreadable")
     assert verified.manifest.event_count == 2
     assert [e.seq for e in verified.events] == [1, 2]
+
+
+def test_flusher_transient_eio_on_existing_chunk_stat_preserves_committed_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "run-eio-stat"
+    ev1 = build_event(run_id=run_id, seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    ev2 = build_event(run_id=run_id, seq=2, tick=1, ts_ms=1, kind=EventKind.METRIC_SAMPLE)
+    old = flush_bundle([ev1], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+    existing_chunk_name = Path(old.chunks[0].path).name
+
+    real_stat = flusher.os.stat
+    real_write = flusher._write_atomic
+    stat_failed = False
+
+    def transient_eio_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal stat_failed
+        if not stat_failed and path == existing_chunk_name:
+            stat_failed = True
+            raise OSError(errno.EIO, "transient stat EIO")
+        return real_stat(path, *args, **kwargs)
+
+    def fail_chunk_write(root: Path, relative: Path, data: bytes) -> None:
+        if relative.name == existing_chunk_name:
+            raise OSError(errno.EIO, "write_atomic failed")
+        real_write(root, relative, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher.os, "stat", transient_eio_stat)
+        patch.setattr(flusher, "_write_atomic", fail_chunk_write)
+        with pytest.raises(OSError) as exc_info:
+            flush_bundle([ev1, ev2], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+        assert exc_info.value.errno == errno.EIO
+
+    assert stat_failed
+    verified = load_and_verify_bundle(tmp_path, run_id)
+    assert verified.manifest == old
+    assert [e.seq for e in verified.events] == [1]
+
+
+def test_flusher_emfile_on_existing_chunk_stat_and_enospc_keyframe_preserves_committed_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "run-emfile-stat"
+    ev1 = build_event(run_id=run_id, seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    ev2 = build_event(run_id=run_id, seq=2, tick=1, ts_ms=1, kind=EventKind.METRIC_SAMPLE)
+    old = flush_bundle([ev1], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+    existing_chunk_name = Path(old.chunks[0].path).name
+
+    real_stat = flusher.os.stat
+    real_write = flusher._write_atomic
+    stat_failed = False
+
+    def transient_emfile_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal stat_failed
+        if not stat_failed and path == existing_chunk_name:
+            stat_failed = True
+            raise OSError(errno.EMFILE, "too many open files")
+        return real_stat(path, *args, **kwargs)
+
+    def fail_keyframe_enospc(root: Path, relative: Path, data: bytes) -> None:
+        if relative.parent.name == "keyframes":
+            raise OSError(errno.ENOSPC, "no space left on device")
+        real_write(root, relative, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher.os, "stat", transient_emfile_stat)
+        patch.setattr(flusher, "_write_atomic", fail_keyframe_enospc)
+        with pytest.raises(OSError) as exc_info:
+            flush_bundle([ev1, ev2], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+        assert exc_info.value.errno == errno.EMFILE
+
+    assert stat_failed
+    verified = load_and_verify_bundle(tmp_path, run_id)
+    assert verified.manifest == old
+    assert [e.seq for e in verified.events] == [1]
+
+
+def test_flusher_cleanup_created_never_unlinks_prior_manifest_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "run-belt-suspenders"
+    ev1 = build_event(run_id=run_id, seq=1, tick=0, ts_ms=0, kind=EventKind.METRIC_SAMPLE)
+    ev2 = build_event(run_id=run_id, seq=2, tick=1, ts_ms=1, kind=EventKind.METRIC_SAMPLE)
+    old = flush_bundle([ev1], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+
+    real_write = flusher._write_atomic
+
+    def fail_keyframe_enospc(root: Path, relative: Path, data: bytes) -> None:
+        if relative.parent.name == "keyframes":
+            raise OSError(errno.ENOSPC, "no space left on device")
+        real_write(root, relative, data)
+
+    def _always_false(_root: Path, _rel: Path) -> bool:
+        return False
+
+    # Even if _artifact_exists is forced to return False, prior-manifest protection
+    # prevents committed chunk/keyframe artifacts from ever being unlinked.
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "_artifact_exists", _always_false)
+        patch.setattr(flusher, "_write_atomic", fail_keyframe_enospc)
+        with pytest.raises(OSError) as exc_info:
+            flush_bundle([ev1, ev2], tmp_path, run_id, detail_level="full", max_events_per_chunk=1)
+        assert exc_info.value.errno == errno.ENOSPC
+
+    verified = load_and_verify_bundle(tmp_path, run_id)
+    assert verified.manifest == old
+
+    # Direct _cleanup_created check: removes genuine orphans, never unlinks protected paths.
+    run_dir = bundle_run_dir(tmp_path, run_id)
+    orphan_rel = f"chunks/000099-{'f' * 64}.ndjson.gz"
+    (run_dir / orphan_rel).write_bytes(b"orphan")
+    protected = flusher._manifest_artifact_paths((run_dir / flusher.MANIFEST_NAME).read_bytes())
+    flusher._cleanup_created(
+        tmp_path,
+        run_dir.relative_to(tmp_path),
+        [old.chunks[0].path, orphan_rel],
+        protected=protected,
+    )
+    assert not (run_dir / orphan_rel).exists()
+    assert load_and_verify_bundle(tmp_path, run_id).manifest == old
 
 
 def test_flusher_handles_over_4096_vm_agent_episodes(tmp_path: Path) -> None:

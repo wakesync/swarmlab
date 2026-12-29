@@ -327,32 +327,40 @@ class TelemetryStore:
         self, run_id: str, after_seq: int, max_seq: int, limit: int | None
     ) -> Iterator[SwarmEvent]:
         sql = (
-            "SELECT run_id, seq, tick, kind, event_json, event_sha256 "
-            "FROM events WHERE run_id = ? AND seq > ? AND seq <= ? ORDER BY seq"
+            "SELECT seq, run_id, tick, kind, event_json, event_sha256 "
+            "FROM events WHERE run_id = ? AND seq > ? AND seq <= ? "
+            "ORDER BY seq ASC LIMIT ?"
         )
-        params: tuple[object, ...] = (run_id, after_seq, max_seq)
-        if limit is not None:
-            sql += " LIMIT ?"
-            params = (*params, limit)
-        cursor = self._conn.execute(sql, params)
-        prev_seq = after_seq
-        try:
-            while batch := cursor.fetchmany(ITER_BATCH_SIZE):
-                for row_run_id, row_seq, row_tick, row_kind, event_json, event_sha256 in batch:
-                    event = self._decode(
-                        event_json,
-                        event_sha256,
-                        expected_run_id=row_run_id,
-                        expected_seq=row_seq,
-                        expected_tick=row_tick,
-                        expected_kind=row_kind,
-                    )
-                    if event.seq <= prev_seq:
-                        raise TelemetryStoreError("non-monotonic stored event sequence")
-                    prev_seq = event.seq
-                    yield event
-        finally:
-            cursor.close()
+        last_seq = after_seq
+        remaining = limit
+        while last_seq < max_seq:
+            batch_size = ITER_BATCH_SIZE if remaining is None else min(ITER_BATCH_SIZE, remaining)
+            if batch_size <= 0:
+                break
+            cursor = self._conn.execute(sql, (run_id, last_seq, max_seq, batch_size))
+            try:
+                rows = cursor.fetchall()
+            finally:
+                cursor.close()
+            if not rows:
+                break
+            for row_seq, row_run_id, row_tick, row_kind, event_json, event_sha256 in rows:
+                event = self._decode(
+                    event_json,
+                    event_sha256,
+                    expected_run_id=row_run_id,
+                    expected_seq=row_seq,
+                    expected_tick=row_tick,
+                    expected_kind=row_kind,
+                )
+                if event.seq <= last_seq:
+                    raise TelemetryStoreError("non-monotonic stored event sequence")
+                last_seq = event.seq
+                if remaining is not None:
+                    remaining -= 1
+                yield event
+            if len(rows) < batch_size or (remaining is not None and remaining <= 0):
+                break
 
     def count_events(self, run_id: str) -> int:
         """Number of events stored for ``run_id``."""
