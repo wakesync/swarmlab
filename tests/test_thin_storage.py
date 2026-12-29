@@ -1,6 +1,7 @@
 """Exercise kernel effect ordering without host device privileges."""
 
 import base64
+import errno
 import io
 import json
 import os
@@ -329,6 +330,45 @@ def test_stale_node(env: Env) -> None:
     assert q.state.get(i).phase == "quarantined" and node.read_text() == "foreign"
     node.unlink()
     assert q.sweep() == (i,)
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_unreadable_node_keeps_mapping(
+    env: Env, absent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p, k, image, _ = env
+    b = p.import_base(image)
+    node = image.parent / "work.ext4"
+    i = p.snapshot(b, "guest", node, 10, 11)
+    p.enqueue_retirement(i)
+    if absent:
+        assert not os.path.lexists(node)
+        assert p.sweep() == (i,) and k.ids == {b}
+        return
+    node.touch()
+    path_lstat, os_lstat = Path.lstat, os.lstat
+
+    def block(path: Path) -> os.stat_result:
+        if path == node:
+            return Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, i))
+        return path_lstat(path)
+
+    def unreadable(path: str | Path) -> os.stat_result:
+        if Path(path) == node:
+            raise OSError(errno.EIO, "injected")
+        return os_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", block)
+    k.history.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", unreadable)
+        for _ in range(2):
+            assert p.sweep() == ()
+            assert node.exists() and p.name(i) in k.maps and k.ids == {b, i}
+            assert p.state.get(i).phase == "quarantined" and p.state.get(b).refs == 1
+    assert not any(args[1] in ("remove", "message") for args in k.history)
+    assert p.sweep() == (i,)
+    assert not node.exists() and p.name(i) not in k.maps and k.ids == {b}
 
 
 def test_integer_boundary(env: Env) -> None:

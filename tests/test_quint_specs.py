@@ -17,6 +17,7 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 RECOVERY = "durable_recovery"
+HANDOFF = "firecracker_thin_handoff"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
@@ -39,6 +40,7 @@ LIFECYCLES = (
     "worker_witness_pool",
     HIBERNATION,
     RECOVERY,
+    HANDOFF,
     ADAPTER_SUBREAPER,
     COORD,
     GROUNDING,
@@ -208,6 +210,15 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RECOVERY} inv_terminal_final step=rewriteStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_pause_bound step=endlessStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_tier step=pureStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_one_live_guest step=buggyShareStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyForceStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyDeleteStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_bound_snapshot_not_retired step=buggyRetireStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_policy_before_boot step=buggyPolicyStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggySkipStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggyForgetStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_no_live_id_reuse step=buggyReuseStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_clean_close_means_vmm_gone step=buggyCleanStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_double_close step=buggyDoubleCloseStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_pipes_closed_on_settle step=buggyPipeLeakStep seed=35 exit=1",
         f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyMaskExitStep seed=35 exit=1",
