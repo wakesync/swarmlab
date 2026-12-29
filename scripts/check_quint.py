@@ -15,6 +15,7 @@ from check_spec_drift import verify
 ROOT = Path(__file__).resolve().parents[1]
 SPECS = Path("specs/quint")
 RLVR = "rlvr_session_lifecycle"
+ENV = "rlvr_env_protocol"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
@@ -278,6 +279,25 @@ FIXED = {
             "inv_capacity_bounds",
         ),
         ("scored", "closeDuringScore", "stopDuringCreate", "stopped"),
+    ),
+    ENV: (
+        (
+            "inv_one_rpc",
+            "inv_no_late_work",
+            "inv_one_evidence",
+            "inv_score_kept",
+            "inv_no_early_reap",
+            "inv_one_delete",
+        ),
+        (
+            "repeatedStep",
+            "lostScore",
+            "ledgerRetry",
+            "closeWaits",
+            "stopDuringStep",
+            "reaped",
+            "remoteLeft",
+        ),
     ),
     TICKET: (
         (
@@ -607,6 +627,13 @@ CONTROLS = (
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
+    (ENV, "unlocked", 35, "inv_one_rpc"),
+    (ENV, "closing", 35, "inv_no_late_work"),
+    (ENV, "thaw", 35, "inv_no_late_work"),
+    (ENV, "reverify", 35, "inv_one_evidence"),
+    (ENV, "forget", 35, "inv_score_kept"),
+    (ENV, "clock", 35, "inv_no_early_reap"),
+    (ENV, "twice", 35, "inv_one_delete"),
     (TICKET, "unfencedStep", 35, "inv_launch_authority"),
     (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch"),

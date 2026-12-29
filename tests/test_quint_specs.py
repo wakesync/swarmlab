@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "specs/quint"
 FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
+ENV = "rlvr_env_protocol"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 RECOVERY = "durable_recovery"
@@ -31,6 +32,7 @@ LIFECYCLES = (
     "gateway_lease_lifecycle",
     "inference_gateway_lifecycle",
     RLVR,
+    ENV,
     TICKET,
     "dm_thin_storage",
     "v2_network_grants",
@@ -186,6 +188,13 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {ENV} inv_one_rpc step=unlocked seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_late_work step=closing seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_late_work step=thaw seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_one_evidence step=reverify seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_score_kept step=forget seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_early_reap step=clock seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_one_delete step=twice seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_launch_authority step=unfencedStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
