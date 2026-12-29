@@ -178,8 +178,8 @@ def _secret_problem(record: TrajectoryRecord) -> str | None:
         if step.reasoning_content:
             fields_to_check.append((f"steps[{idx}].reasoning_content", step.reasoning_content))
     for field_name, text in fields_to_check:
-        _, hits = scrub_text(text)
-        if redaction(False, hits, False) == "refuse":
+        cleaned, hits = scrub_text(text)
+        if redaction(False, hits, cleaned != text) == "refuse":
             return (
                 f"trajectory {record.trajectory_id} failed defense-in-depth secret check "
                 f"in {field_name} ({hits} redaction hit(s))"

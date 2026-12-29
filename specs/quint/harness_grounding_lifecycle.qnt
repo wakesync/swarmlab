@@ -1,7 +1,9 @@
 // covered_files: src/swarmlab/core/harness_grounding.py, src/swarmlab/harness/grounding.py, src/swarmlab/harness/trajectories.py, src/swarmlab/harness/scrub.py, src/swarmlab/harness/rlvr_pilot.py
-// last_checked_digest: 155ab68419f0df7d73e5423a941785d2928d21a59301f93a8a4f997a8620c499
+// last_checked_digest: e3533d6b63a32c291f08188467870c2877bb4246749c5bc43ac9ba049f3f8993
 // Two independent lanes. g is one UI episode: elements A and B, three snapshots, two
 // recorded steps, then export in order. r is one training record from build to dataset.
+// Each snapshot is one observation, numbered by snaps. Grounding carries that number (seen).
+// The recorder names an observation of its own (obs), and a wrong one is refused.
 // Nothing carries a UI step into a training record: the harness has no such path.
 // Text is a flag (raw: holds a secret), hashes are a relation (address: content or
 // stale) and rewards are classes. That the detector finds a secret is assumed.
@@ -11,8 +13,8 @@
 // Export keeps the source address after redaction (release lineage uses it), so a
 // training load refuses such a row. Only the store moves a raw record to a new address.
 module harness_grounding_lifecycle {
-  type Row = { obs: int, kind: str, source: str, ref: int, who: str, want: str, raw: bool }
-  type Ground = { a: int, b: int, owner: List[str], snaps: int, route: str, ref: int, want: str,
+  type Row = { obs: int, seen: int, kind: str, source: str, ref: int, who: str, want: str, raw: bool }
+  type Ground = { a: int, b: int, owner: List[str], snaps: int, route: str, ref: int, seen: int, want: str,
     ask: str, hits: int, pixels: bool, rows: List[Row], sent: List[Row], denied: bool }
   type Episode = { phase: str, verdict: str, improving: bool, earned: str, reward: str, raw: bool,
     scrubbed: bool, address: str, receipt: str, held: bool, leak: bool, fault: str, ledger: bool,
@@ -21,7 +23,7 @@ module harness_grounding_lifecycle {
   var g: Ground
   var r: Episode
   action init = all {
-    g' = { a: 0, b: 0, owner: List(), snaps: 0, route: "none", ref: 0, want: "none",
+    g' = { a: 0, b: 0, owner: List(), snaps: 0, route: "none", ref: 0, seen: 0, want: "none",
       ask: "none", hits: 0, pixels: false, rows: List(), sent: List(), denied: false },
     r' = { phase: "draft", verdict: "none", improving: false, earned: "none", reward: "none", raw: false,
       scrubbed: false, address: "none", receipt: "match", held: false, leak: false, fault: "none",
@@ -56,28 +58,31 @@ module harness_grounding_lifecycle {
     val hitA = g.a > 0 and (Set("A", "both").contains(query) or (query == "exact" and g.a == 1))
     val hitB = g.b > 0 and (Set("B", "both").contains(query) or (query == "exact" and g.b == 1))
     val one = hitA != hitB
-    g' = { ...g, ask: query, pixels: perception,
+    g' = { ...g, ask: query, pixels: perception, seen: g.snaps,
       hits: (if (hitA) 1 else 0) + (if (hitB) 1 else 0), ref: if (not(one)) 0 else if (hitA) g.a else g.b,
       want: if (not(one)) "none" else if (hitA) "A" else "B",
       route: if (one) "a11y_ref"
         else if (query != "exact" and not(hitA) and perception) "pixel_fallback" else "ungrounded" }
   }
-  action record(checkRef: bool, checkSource: bool): bool = all {
+  action record(checkRef: bool, checkSource: bool, checkObs: bool): bool = all {
     recording, g.route != "none", g.rows.length() < 2,
     nondet claim = Set("a11y_ref", "pixel_fallback", "ungrounded").oneOf()
+    nondet obs = 1.to(g.snaps).oneOf()
     nondet raw = Set(true, false).oneOf()
     val kind = kind_for(g.route)
     val ok = (not(checkRef) or holder(g.ref) != "gone") and (not(checkSource) or claim == source_for(kind))
-    val row = { obs: g.rows.length() + 1, kind: kind, source: claim, ref: g.ref,
+      and (not(checkObs) or obs == g.seen)
+    val row = { obs: obs, seen: g.seen, kind: kind, source: claim, ref: g.ref,
       who: holder(g.ref), want: g.want, raw: raw }
-    g' = { ...g, route: "none", ref: 0, want: "none", ask: "none", hits: 0, pixels: false, denied: g.denied or not(ok),
+    g' = { ...g, route: "none", ref: 0, seen: 0, want: "none", ask: "none", hits: 0, pixels: false,
+      denied: g.denied or not(ok),
       rows: if (ok) g.rows.append(row) else g.rows }
   }
   action emit = all {
     g.sent.length() < g.rows.length(),
     g' = { ...g, sent: g.sent.append({ ...g.rows[g.sent.length()], raw: false }) }
   }
-  action groundStep = any { look, ground, record(true, true), emit }
+  action groundStep = any { look, ground, record(true, true, true), emit }
 
   // Record lane.
   pure val classes = Set("hostile", "vacuous", "error", "fail", "improving", "duplicate", "baseline", "flat")
@@ -182,6 +187,7 @@ module harness_grounding_lifecycle {
   val trained = r.phase == "admitted" or r.phase == "prepared"
   val inv_ref_identity = (g.a == 0 or g.owner[g.a - 1] == "A") and (g.b == 0 or g.owner[g.b - 1] == "B")
   val inv_action_hits_grounded_element = g.rows.indices().forall(i => g.rows[i].who == g.rows[i].want)
+  val inv_action_keeps_observation = g.rows.indices().forall(i => g.rows[i].obs == g.rows[i].seen)
   val inv_pixels_only_without_match = g.route != "pixel_fallback" or (g.hits == 0 and g.pixels and g.ask != "exact")
   val inv_source_matches_action = g.rows.indices().forall(i => g.rows[i].source == source_for(g.rows[i].kind))
   val inv_export_keeps_pairs = g.sent.length() <= g.rows.length() and
@@ -205,6 +211,7 @@ module harness_grounding_lifecycle {
   val staleRefPending = g.route == "a11y_ref" and holder(g.ref) == "gone"
   val stepDenied = g.denied
   val twoStepsExported = g.sent.length() == 2 and g.rows[0] != g.rows[1]
+  val stepsFromTwoObservations = g.rows.length() == 2 and g.rows[0].obs != g.rows[1].obs
   val rawReaddressed = r.phase == "stored" and r.fault == "unscrubbed"
   val redactedRowRefused = r.phase == "refused" and r.fault == "unscrubbed" and r.position == 2 and r.scrubbed
   val forgedRewardRefused = r.phase == "refused" and r.position == 5
@@ -219,12 +226,15 @@ module harness_grounding_lifecycle {
   action buggyRecycleStep = if (recording and g.snaps == 1 and g.a == 1 and g.b == 0 and g.route == "none")
     all { g' = { ...g, snaps: 2, a: 0, b: 1 }, r' = r } else step
   action buggyStaleRefStep = if (staleRefPending and g.rows.length() < 2 and recording)
-    all { record(false, true), r' = r } else step
+    all { record(false, true, true), r' = r } else step
   // Let pixels settle an ambiguous query.
   action buggyPixelStep = if (g.route == "ungrounded" and g.hits == 2)
     all { g' = g.with("route", "pixel_fallback"), r' = r } else step
   action buggySourceStep = if (g.route != "none" and g.rows.length() < 2 and recording)
-    all { record(true, false), r' = r } else step
+    all { record(true, false, true), r' = r } else step
+  // Pair the action with whichever observation the recorder names.
+  action buggyObservationStep = if (g.route != "none" and g.rows.length() < 2 and recording)
+    all { record(true, true, false), r' = r } else step
   action buggySwapStep = if (g.rows.length() == 2 and recording)
     all { g' = { ...g, sent: List({ ...g.rows[1], raw: false }) }, r' = r } else step
   action buggyRawStep = if (g.rows.length() > g.sent.length())

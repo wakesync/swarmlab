@@ -129,6 +129,7 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {GROUNDING} inv_action_hits_grounded_element step=buggyStaleRefStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_pixels_only_without_match step=buggyPixelStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_source_matches_action step=buggySourceStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_action_keeps_observation step=buggyObservationStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_export_keeps_pairs step=buggySwapStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_step_export_clean step=buggyRawStep seed=35 exit=1",
         f"PASS counterexample {GROUNDING} inv_reward_identity step=buggyRewardStep seed=35 exit=1",

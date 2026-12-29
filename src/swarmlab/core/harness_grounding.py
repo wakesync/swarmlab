@@ -123,6 +123,7 @@ def group_outcome(size: int, minimum: int, signal: bool) -> str:
 @dataclass(frozen=True)
 class Row:
     obs: int
+    seen: int
     kind: str
     source: str
     ref: int
@@ -139,6 +140,7 @@ class Ground:
     snaps: int = 0
     route: str = "none"
     ref: int = 0
+    seen: int = 0
     want: str = "none"
     ask: str = "none"
     hits: int = 0
@@ -186,6 +188,7 @@ class Event:
     text: str = "none"
     other: str = "none"
     flags: tuple[bool, ...] = ()
+    obs: int = 0
 
 
 VERDICTS = ("pass", "fail", "error", "timeout", "rejected_hostile", "rejected_vacuous")
@@ -264,8 +267,9 @@ class Lifecycle:
             yield from (Event("look", flags=f) for f in product(BOOLS, repeat=2))
         if not g.sent and len(g.rows) < 2:
             if g.route != "none":
-                for claim in ("a11y_ref", "pixel_fallback", "ungrounded"):
-                    yield from (Event("act", claim, flags=(raw,)) for raw in BOOLS)
+                sources = ("a11y_ref", "pixel_fallback", "ungrounded")
+                for claim, obs, raw in product(sources, range(1, g.snaps + 1), BOOLS):
+                    yield Event("act", claim, flags=(raw,), obs=obs)
             elif g.snaps:
                 for query in ("A", "B", "both", "nothing", "exact"):
                     yield from (Event("ground", query, flags=(p,)) for p in BOOLS)
@@ -295,6 +299,7 @@ class Lifecycle:
                     g,
                     route=source,
                     ref=live[found[0]] if hit else 0,
+                    seen=g.snaps,
                     want=found[0] if hit else "none",
                     ask=action.text,
                     hits=len(found),
@@ -304,13 +309,15 @@ class Lifecycle:
                 kind = {"a11y_ref": "click_ref", "pixel_fallback": "click_xy"}.get(g.route, "shell")
                 live = {ref: name for name, ref in (("A", g.a), ("B", g.b)) if ref}
                 usable = ref_usable(g.ref or None, live)
+                paired = first_mismatch((("observation", g.seen, action.obs),)) is None
                 done = replace(
-                    g, route="none", ref=0, want="none", ask="none", hits=0, pixels=False
+                    g, route="none", ref=0, seen=0, want="none", ask="none", hits=0, pixels=False
                 )
-                if not usable or action.text != source_for(kind):
+                if not usable or not paired or action.text != source_for(kind):
                     return replace(done, denied=True)
                 row = Row(
-                    obs=len(g.rows) + 1,
+                    obs=action.obs,
+                    seen=g.seen,
                     kind=kind,
                     source=action.text,
                     ref=g.ref,
@@ -429,6 +436,6 @@ class Lifecycle:
             "split": not r.held,
             "reward": r.reward in reward_classes(r.verdict, r.improving),
             "ledger": not r.ledger or r.receipt == "match",
-            "secrets": redaction(False, int(r.raw), False) != "refuse",
+            "secrets": redaction(False, int(r.raw), r.raw) != "refuse",
             "leakage": not r.leak,
         }

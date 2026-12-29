@@ -252,6 +252,32 @@ def store_moves_only_proven_records(tmp: Path) -> None:
     assert len(store.load_all()) == 1
 
 
+def store_checks_the_id_before_scrubbing(tmp: Path) -> None:
+    """Scrubbing maps many records to one, so a match after it proves nothing."""
+    rec, _receipt = record(diff="+[REDACTED:email]\n")
+    secret = f"+{MAIL}\n"
+    unflagged = rec.model_copy(update={"scrubbed": False})
+    raw = rec.model_copy(update={"scrubbed": False, "patch_diff": secret})
+    mislabeled = rec.model_copy(update={"patch_diff": secret})
+    for forged in (unflagged, raw, mislabeled):
+        assert compute_trajectory_id(scrub_trajectory(forged)) == forged.trajectory_id
+        assert compute_trajectory_id(forged) != forged.trajectory_id
+    store = TrajectoryStore(tmp / "ledger")
+    for forged, on_fly in (
+        (unflagged, True),
+        (raw, True),
+        (mislabeled, False),
+        (mislabeled, True),
+        # A false scrubbed flag is refused even under the true ID of the raw content.
+        (edited(mislabeled), False),
+        (edited(mislabeled), True),
+    ):
+        with pytest.raises(TrajectoryIntegrityError):
+            store.save(forged, scrub_on_fly=on_fly)
+    assert store.load_all() == []
+    assert store.load(store.save(rec).stem) == rec
+
+
 def export_keeps_source_id_and_load_refuses(tmp: Path) -> None:
     rec, _receipt = record()
     raw = edited(rec, patch_diff=f"+{MAIL}\n", scrubbed=False)
@@ -302,6 +328,34 @@ def every_earned_reward_is_admitted(tmp: Path) -> None:
         record(diff="+again\n", duplicate=True)[0],
     ]
     assert load(tmp, *rows) == tuple(rows)
+
+
+def improving_reward_is_bounded_by_delta(tmp: Path) -> None:
+    rec, _receipt = record(delta=0.5, best=1.0)
+    for delta, reward, ok in (
+        (1e-15, 1.0, True),
+        (1e-15, 1.000001, True),
+        (1e-15, 1.00001, False),
+        (1e-15, 2.0, False),
+        (5e-10, 1.5, True),
+        (5e-10, 1.6, False),
+        (1e-9, 2.0, True),
+        (0.5, 1.0, True),
+        (0.5, 1.5, True),
+        (0.5, 2.0, True),
+        (0.5, 2.1, False),
+        (0.5, 0.9, False),
+    ):
+        row = edited(rec, marginal_delta=delta, reward_scalar=reward)
+        if ok:
+            assert load(tmp, row) == (row,)
+        else:
+            with pytest.raises(RlvrPilotError, match="verdict/reward mismatch"):
+                load(tmp, row)
+    # The bound is attained by a reference at zero.
+    top, _receipt = record(delta=1e-15, best=0.0)
+    assert abs(top.reward_scalar - 1.000001) < 1e-12
+    assert load(tmp, top) == (top,)
 
 
 def dataset_needs_audit_and_signal(tmp: Path) -> None:
@@ -361,9 +415,11 @@ SCENARIOS: tuple[Callable[[Path], None], ...] = (
     free_text_redacted_identifiers_refused,
     foreign_receipt_never_builds,
     store_moves_only_proven_records,
+    store_checks_the_id_before_scrubbing,
     export_keeps_source_id_and_load_refuses,
     every_admission_check_refuses,
     every_earned_reward_is_admitted,
+    improving_reward_is_bounded_by_delta,
     dataset_needs_audit_and_signal,
 )
 
@@ -519,6 +575,20 @@ def test_checks_cannot_be_reordered() -> None:
         core.admit(0, "leakage", True)
     with pytest.raises(ValueError, match="out of order"):
         core.admit(core.REFUSED, "scrubbed", True)
+
+
+def test_uncounted_redaction_refused_on_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changed text is refused even if the scrubber reports no hits."""
+    rec, _receipt = record(diff="+odd\n")
+
+    def uncounted(text: str) -> tuple[str, int]:
+        return text.replace("odd", "even"), 0
+
+    monkeypatch.setattr(rlvr_pilot, "scrub_text", uncounted)
+    with pytest.raises(RlvrPilotError, match=r"secret check in patch_diff"):
+        load(tmp_path, rec)
 
 
 def test_dirty_identifier_refused_on_load(tmp_path: Path) -> None:

@@ -187,6 +187,7 @@ FIXED = {
         (
             "inv_ref_identity",
             "inv_action_hits_grounded_element",
+            "inv_action_keeps_observation",
             "inv_pixels_only_without_match",
             "inv_source_matches_action",
             "inv_export_keeps_pairs",
@@ -209,6 +210,7 @@ FIXED = {
             "staleRefPending",
             "stepDenied",
             "twoStepsExported",
+            "stepsFromTwoObservations",
             "rawReaddressed",
             "redactedRowRefused",
             "forgedRewardRefused",
@@ -283,6 +285,7 @@ CONTROLS = (
     (GROUNDING, "buggyStaleRefStep", 35, "inv_action_hits_grounded_element"),
     (GROUNDING, "buggyPixelStep", 35, "inv_pixels_only_without_match"),
     (GROUNDING, "buggySourceStep", 35, "inv_source_matches_action"),
+    (GROUNDING, "buggyObservationStep", 35, "inv_action_keeps_observation"),
     (GROUNDING, "buggySwapStep", 35, "inv_export_keeps_pairs"),
     (GROUNDING, "buggyRawStep", 35, "inv_step_export_clean"),
     (GROUNDING, "buggyRewardStep", 35, "inv_reward_identity"),

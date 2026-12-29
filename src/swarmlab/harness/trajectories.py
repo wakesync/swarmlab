@@ -39,7 +39,6 @@ REWARD_FAIL = 0.0
 REWARD_PASS_NON_IMPROVING = 0.1
 REWARD_PASS_DUPLICATE = 0.0
 REWARD_PASS_BASELINE = 1.0
-REWARD_MAX = 2.0
 _REL_DELTA_FLOOR = 1e-9
 # "improving" is the one class with a range: (1.0, 2.0], or 1.0 if the gain rounds away.
 _FIXED_REWARDS = {
@@ -102,16 +101,18 @@ def compute_reward_scalar(
 def reward_matches_record(record: TrajectoryRecord, *, tolerance: float) -> bool:
     """Whether ``compute_reward_scalar`` can give this reward for the stored verdict and delta.
 
-    The reference metric, promotion and duplicate flags are not stored. So the size of an
-    improving reward and the choice between the non-improving PASS rewards stay unchecked.
+    The reference metric, promotion and duplicate flags are not stored. So an improving
+    reward is only held to the largest value its delta can earn, which is the one for a
+    reference near zero. The choice between the non-improving PASS rewards stays unchecked.
     """
     reward, delta = record.reward_scalar, record.marginal_delta
     if not math.isfinite(reward) or not math.isfinite(delta) or delta < 0.0:
         return False
+    ceiling = REWARD_PASS_BASELINE + min(1.0, delta / _REL_DELTA_FLOOR)
     return any(
         math.isclose(reward, _FIXED_REWARDS[name], abs_tol=tolerance)
         if name in _FIXED_REWARDS
-        else REWARD_PASS_BASELINE - tolerance <= reward <= REWARD_MAX + tolerance
+        else REWARD_PASS_BASELINE - tolerance <= reward <= ceiling + tolerance
         for name in reward_classes(record.verdict, delta > 0.0)
     )
 
@@ -270,13 +271,19 @@ class TrajectoryStore:
 
         ``scrub_on_fly`` stores an unscrubbed record under the ID of its scrubbed
         content, because the ID covers the text and the flag. The given ID must
-        match the unscrubbed content first.
+        always match the content as given: scrubbing maps many records to one, so a
+        match after scrubbing proves nothing about the source.
         """
         scrubbed = _prepare_scrubbed_records([record], scrub_on_fly=scrub_on_fly)[0]
-        address_ok = record.scrubbed or record.trajectory_id == compute_trajectory_id(record)
+        address_ok = record.trajectory_id == compute_trajectory_id(record)
         if readdress(record.scrubbed, scrub_on_fly, address_ok):
             scrubbed = scrubbed.model_copy(
                 update={"trajectory_id": compute_trajectory_id(scrubbed)}
+            )
+        elif not address_ok:
+            raise TrajectoryIntegrityError(
+                f"Refusing to overwrite or store trajectory {record.trajectory_id[:80]!r}: "
+                "the ID does not match the content as given"
             )
         validate_trajectory_id(scrubbed.trajectory_id)
         try:

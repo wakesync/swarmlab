@@ -36,8 +36,9 @@ def check_ground(g: Ground) -> None:
     assert not g.b or g.owner[g.b - 1] == "B"
     if g.route == "pixel_fallback":
         assert not g.hits and g.pixels and g.ask != "exact"
-    for i, row in enumerate(g.rows):
-        assert row.obs == i + 1 and row.who == row.want and row.source == SOURCES[row.kind]
+    for row in g.rows:
+        assert 1 <= row.obs == row.seen <= g.snaps
+        assert row.who == row.want and row.source == SOURCES[row.kind]
     assert g.sent == tuple(replace(row, raw=False) for row in g.rows[: len(g.sent)])
 
 
@@ -62,7 +63,7 @@ def expected_ground(g: Ground) -> set[Ground]:
             for name, ref in (("A", g.a), ("B", g.b)):
                 if ref and (query in (name, "both") or (query == "exact" and ref == 1)):
                     hits.append((name, ref))
-            asked = replace(g, ask=query, hits=len(hits), pixels=pixels)
+            asked = replace(g, seen=g.snaps, ask=query, hits=len(hits), pixels=pixels)
             if len(hits) == 1:
                 result.add(replace(asked, route="a11y_ref", want=hits[0][0], ref=hits[0][1]))
             elif not hits and pixels and query != "exact":
@@ -70,13 +71,15 @@ def expected_ground(g: Ground) -> set[Ground]:
             else:
                 result.add(replace(asked, route="ungrounded"))
     if not g.sent and len(g.rows) < 2 and g.route != "none":
-        rest = replace(g, route="none", ref=0, want="none", ask="none", hits=0, pixels=False)
+        rest = replace(
+            g, route="none", ref=0, seen=0, want="none", ask="none", hits=0, pixels=False
+        )
         gone = g.ref != 0 and g.ref not in (g.a, g.b)
         result.add(replace(rest, denied=True))  # a wrong source claim is always possible
         if not gone:
             who = "none" if not g.ref else "A" if g.ref == g.a else "B"
             for raw in BOOLS:
-                row = Row(len(g.rows) + 1, KINDS[g.route], g.route, g.ref, who, g.want, raw)
+                row = Row(g.seen, g.seen, KINDS[g.route], g.route, g.ref, who, g.want, raw)
                 result.add(replace(rest, rows=(*g.rows, row)))
     if len(g.sent) < len(g.rows):
         result.add(replace(g, sent=(*g.sent, replace(g.rows[len(g.sent)], raw=False))))
@@ -220,6 +223,24 @@ def test_exhaustive_ground() -> None:
     assert any(len(g.owner) > 2 for g in seen)
     assert any(len(g.sent) == 2 for g in seen)
     assert any(g.denied for g in seen)
+    assert any(len({row.obs for row in g.rows}) == 2 for g in seen)
+
+
+def test_mismatched_observation_is_refused() -> None:
+    machine = Lifecycle()
+    g = Ground()
+    for event in (
+        Event("look", flags=(True, False)),
+        Event("ground", "A", flags=(False,)),
+        Event("look", flags=(True, False)),
+    ):
+        g = machine.ground_step(g, event)
+    assert (g.seen, g.snaps) == (1, 2)
+    good, bad = (
+        machine.ground_step(g, Event("act", "a11y_ref", flags=(False,), obs=obs)) for obs in (1, 2)
+    )
+    assert [(row.obs, row.seen) for row in good.rows] == [(1, 1)] and not good.denied
+    assert not bad.rows and bad.denied
 
 
 def test_exhaustive_episode() -> None:
@@ -297,6 +318,7 @@ GROUND_MUTANTS: dict[str, tuple[str, Callable[..., object]]] = {
     "pixels never": ("route", no_pixels),
     "source constant": ("source_for", always("ungrounded")),
     "stale ref": ("ref_usable", always(True)),
+    "wrong observation": ("first_mismatch", always(None)),
     "raw step": ("redaction", always("keep")),
 }
 EPISODE_MUTANTS: dict[str, tuple[str, Callable[..., object]]] = {
