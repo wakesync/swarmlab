@@ -1,16 +1,25 @@
 """Regression tests for policy isolation and request-time sampling metadata."""
 
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from swarmlab.rlvr import (
+    RLVREnvClient,
     SamplingParams,
     SpotGPUGRPOBridge,
+    TokenAlignmentError,
+    TokenizedTrajectory,
     TokenizedTurn,
     VLLMPolicyClient,
+    align_multiturn_tokens,
     build_grpo_group,
+    to_skyrl_trajectory,
     to_verifiers_record,
 )
 from swarmlab.rlvr.env_server import verifiers_rollout_adapter
@@ -214,3 +223,116 @@ def test_aborted_turn_is_untrainable(env: Mock, allow: bool) -> None:
     turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), (1,), finish_reason="abort")
     row = SpotGPUGRPOBridge(env, lambda _: turn, train_on_truncated=allow).rollout("x")
     assert row.stop_reason == "aborted" and row.reward is None and not row.trainable
+
+
+# Every token has its own ID and every sampled ID its own logprob, so a shifted, swapped or
+# lost value is visible in the output without a second alignment algorithm.
+type Shape = list[tuple[int, int]]
+SHAPES = st.lists(st.tuples(st.integers(1, 4), st.integers(1, 4)), min_size=1, max_size=5)
+
+
+def _logprob_of(token: float) -> float:
+    return -token / 1024
+
+
+def _sample(shape: Shape) -> tuple[list[TokenizedTurn], set[int]]:
+    """Turns of (observation, completion) lengths and the set of sampled IDs."""
+    turns: list[TokenizedTurn] = []
+    sampled: set[int] = set()
+    prefix: tuple[int, ...] = ()
+    for observed, completed in shape:
+        start = len(prefix) + 1
+        prompt = prefix + tuple(range(start, start + observed))
+        ids = tuple(range(len(prompt) + 1, len(prompt) + 1 + completed))
+        turns.append(TokenizedTurn({}, ids, tuple(map(_logprob_of, ids)), prompt))
+        sampled |= set(ids)
+        prefix = prompt + ids
+    return turns, sampled
+
+
+def _check_pairing(ids: object, probs: object, mask: object, sampled: set[int]) -> None:
+    columns = (cast(Sequence[float], column) for column in (ids, probs, mask))
+    for token, prob, bit in zip(*columns, strict=True):
+        assert bit == (token in sampled)
+        assert prob == (_logprob_of(token) if token in sampled else 0)
+
+
+@settings(max_examples=200, deadline=None)
+@given(shape=SHAPES)
+def test_tokens_logprobs_and_mask_stay_together(shape: Shape) -> None:
+    turns, sampled = _sample(shape)
+    row = align_multiturn_tokens(turns, task_id="x")
+    total = sum(map(sum, shape))
+    assert row.token_ids == tuple(range(1, total + 1))
+    assert row.prompt_token_ids == turns[0].prompt_token_ids
+    _check_pairing(row.token_ids, row.sampling_logprobs, row.loss_mask, sampled)
+    sky, record = to_skyrl_trajectory(row), to_verifiers_record(row)
+    _check_pairing(sky["token_ids"], sky["sampling_logprobs"], sky["loss_mask"], sampled)
+    ids = record["completion_ids"]
+    _check_pairing(ids, record["completion_logprobs"], record["completion_mask"], sampled)
+    assert [*row.prompt_token_ids, *cast(list[int], ids)] == list(row.token_ids)
+
+
+@settings(max_examples=200, deadline=None)
+@given(shape=SHAPES.filter(lambda s: len(s) > 1), data=st.data())
+def test_any_change_of_the_prefix_is_refused(shape: Shape, data: st.DataObject) -> None:
+    turns, _ = _sample(shape)
+    index = data.draw(st.integers(1, len(turns) - 1))
+    prompt = turns[index].prompt_token_ids
+    assert prompt is not None
+    before = len(prompt) - shape[index][0]
+    at = data.draw(st.integers(0, before - 1))
+    changed = data.draw(
+        st.sampled_from([(*prompt[:at], 9999, *prompt[at + 1 :]), prompt[:at], None])
+    )
+    turns[index] = replace(turns[index], prompt_token_ids=changed)
+    with pytest.raises(TokenAlignmentError):
+        align_multiturn_tokens(turns)
+
+
+@settings(max_examples=200, deadline=None)
+@given(rewards=st.lists(st.none() | st.integers(-50, 50), min_size=1, max_size=8))
+def test_failed_samples_never_move_a_reward(rewards: list[int | None]) -> None:
+    rows = [
+        TokenizedTrajectory(
+            "x", (1,), (1, 10 + i), (0, -1), (0, 1), reward, trainable=reward is not None
+        )
+        if reward is not None or i % 2
+        else TokenizedTrajectory("x", (), (), (), ())  # Failed before the first turn.
+        for i, reward in enumerate(rewards)
+    ]
+    batch = build_grpo_group(rows)
+    assert batch.trajectories == tuple(rows)
+    assert [a is None for a in batch.advantages] == [r is None for r in rewards]
+    alone = build_grpo_group([row for row in rows if row.trainable]).advantages
+    assert tuple(a for a in batch.advantages if a is not None) == alone
+    pairs = [(r, a) for r, a in zip(rewards, batch.advantages, strict=True) if r is not None]
+    for left, a in pairs:
+        for right, b in pairs:
+            assert a is not None and b is not None
+            assert (a < b) == (left < right) and (a == b) == (left == right)
+
+
+@settings(max_examples=100, deadline=None)
+@given(shape=SHAPES, failed=st.integers(0, 5))
+def test_rollout_exports_exactly_the_aligned_turns(shape: Shape, failed: int) -> None:
+    """The policy fails at one turn. Earlier turns keep their pairing, without a reward."""
+    turns, _ = _sample(shape)
+    replies: list[object] = [replace(t, message={"content": "x"}) for t in turns]
+    if failed < len(turns):
+        replies[failed] = RuntimeError("backend")
+    client = Mock(spec=RLVREnvClient)
+    client.reset.return_value = {"env_id": "e", "system_prompt": "s", "observation": "o"}
+    client.step.side_effect = [
+        {"done": i == len(turns) - 1, "observation": "next"} for i in range(len(turns))
+    ]
+    client.score.return_value = GOOD_SCORE
+    row = SpotGPUGRPOBridge(client, Mock(side_effect=replies)).rollout("x")
+    kept = align_multiturn_tokens(turns[:failed])
+    assert (row.token_ids, row.sampling_logprobs, row.loss_mask) == (
+        kept.token_ids,
+        kept.sampling_logprobs,
+        kept.loss_mask,
+    )
+    assert row.reward == (2.0 if failed >= len(turns) else None)
+    client.close.assert_called_once_with("e")
