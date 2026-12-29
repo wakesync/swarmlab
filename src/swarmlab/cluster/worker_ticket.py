@@ -64,6 +64,8 @@ class Journal(Store):
 
 
 class Relay:
+    MAX_REPLY_BYTES = 1 << 20
+
     def __init__(self, url: str, tls: ssl.SSLContext | None):
         parts = urlsplit(url)
         require(parts.path == "" and not parts.query and not parts.fragment)
@@ -86,7 +88,10 @@ class Relay:
         )
         try:
             with self.http.open(req, timeout=5) as response:
-                return json.loads(response.read(1 << 20))
+                raw = response.read(self.MAX_REPLY_BYTES + 1)
+                if len(raw) > self.MAX_REPLY_BYTES:
+                    raise ValueError("issuer reply exceeds byte limit")
+                return json.loads(raw)
         except urllib.error.HTTPError as exc:
             if exc.code != 409:
                 raise

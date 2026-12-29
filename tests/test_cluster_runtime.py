@@ -654,6 +654,48 @@ def test_inference_gateway_security_regressions_h1_h2_h3_m1_m2_m5_l3() -> None:
         upstream_thread.join(timeout=3.0)
 
 
+def test_retained_telemetry_budget_is_atomic(monkeypatch: pytest.MonkeyPatch) -> None:
+    stat = InferenceBackendStats(backend_name="pool")
+    update = FrontierUpdate(
+        problem_id="task",
+        best_metric=1,
+        best_attempt_id="a" * 16,
+        contributor_id="agent",
+        marginal_delta=1,
+        updated_at=datetime.now(UTC),
+    )
+    limit = len(stat.model_dump_json().encode()) + len(update.model_dump_json().encode())
+    monkeypatch.setattr("swarmlab.cluster.coordinator._MAX_RETAINED_TELEMETRY_BYTES", limit)
+    with ClusterCoordinatorServer(_six_node_roster(), auth_token="test") as coord:
+
+        def post(payload: NodeHeartbeatPayload) -> int:
+            return _http_request(
+                f"{coord.url}/api/heartbeat",
+                method="POST",
+                headers={"Authorization": "Bearer test"},
+                body=payload.model_dump_json().encode(),
+            )[0]
+
+        node = NodeTelemetry(node_id="node-1", status="online")
+        assert post(NodeHeartbeatPayload(node=node, inference_stats=(stat, stat))) == 200
+        exact = NodeHeartbeatPayload(node=node, frontier_updates=(update,))
+        assert post(exact) == 200
+        now = datetime.now(UTC)
+        before = coord.store.snapshot(now=now)
+        larger = update.model_copy(update={"contributor_id": "agent2"})
+        assert (
+            post(
+                NodeHeartbeatPayload(
+                    node=NodeTelemetry(node_id="node-2", status="online"),
+                    frontier_updates=(larger,),
+                )
+            )
+            == 413
+        )
+        assert coord.store.snapshot(now=now) == before
+        assert post(exact) == 200
+
+
 def test_six_node_coordinator_state_heartbeats_and_sse_stream() -> None:
     roster = _six_node_roster(heartbeat_timeout_seconds=30.0)
     cluster_token = "cluster-shared-secret-token"

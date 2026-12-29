@@ -2892,9 +2892,7 @@ def test_artifact_generation_gc_on_rotation_and_startup_sweep(
         p.close()
 
 
-def test_host_namespace_lock_blocks_overlapping_uid_and_cgroup_across_ramdisks(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_host_namespace_lock_blocks_overlapping_uid_and_cgroup_across_ramdisks(root: Path) -> None:
     rd1 = root / "rd1"
     rd2 = root / "rd2"
     rd3 = root / "rd3"
@@ -3029,9 +3027,7 @@ def test_pool_lock_not_held_during_slow_snapshot_or_artifact_pin(
         p.close()
 
 
-def test_sweep_orphans_rejects_traversal_jail_dir_and_permissive_records_dir(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sweep_orphans_rejects_traversal_jail_dir_and_permissive_records_dir(root: Path) -> None:
     b = backend(root)
     fc = executable(root / "firecracker", "#!/bin/sh\nexit 0\n")
     fake_jailer = executable(root / "jailer", "#!/bin/sh\nexit 0\n")

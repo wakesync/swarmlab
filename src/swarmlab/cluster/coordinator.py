@@ -33,6 +33,22 @@ from .config import (
     RolloutTelemetry,
 )
 
+# Unlike per-node rollouts, these records accumulate across all heartbeats.
+_MAX_RETAINED_TELEMETRY_BYTES = 8 << 20
+
+
+class TelemetryCapacityError(ValueError):
+    """Retaining this heartbeat would exceed the backend and frontier JSON budget."""
+
+
+def _growth[T: BaseModel](current: dict[str, T], updates: dict[str, T]) -> int:
+    delta = 0
+    for key, record in updates.items():
+        delta += len(record.model_dump_json().encode())
+        if key in current:
+            delta -= len(current[key].model_dump_json().encode())
+    return delta
+
 
 class UnknownClusterNodeError(KeyError):
     """Raised when a heartbeat arrives for a node_id not in the configured roster."""
@@ -85,6 +101,7 @@ class ClusterStateStore:
         }
         self._inference_stats: dict[str, InferenceBackendStats] = {}
         self._frontier: dict[str, FrontierUpdate] = {}
+        self._retained_bytes = 0
         self._subscribers: set[queue.Queue[str | None]] = set()
 
     def subscribe(self) -> queue.Queue[str | None] | None:
@@ -115,11 +132,20 @@ class ClusterStateStore:
         now = _ensure_aware_utc(received_at) if received_at is not None else datetime.now(UTC)
         node_id = payload.node.node_id
         with self._lock:
-            if node_id not in self._nodes:
-                if not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes:
-                    raise UnknownClusterNodeError(node_id)
-                self._node_order.append(node_id)
             previous = self._nodes.get(node_id)
+            if previous is None and (
+                not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes
+            ):
+                raise UnknownClusterNodeError(node_id)
+            # Charge only the last update per key, before changing even node liveness.
+            stats = {stat.backend_name: stat for stat in payload.inference_stats}
+            frontier = {update.problem_id: update for update in payload.frontier_updates}
+            retained = self._retained_bytes + _growth(self._inference_stats, stats)
+            retained += _growth(self._frontier, frontier)
+            if retained > _MAX_RETAINED_TELEMETRY_BYTES:
+                raise TelemetryCapacityError("retained telemetry exceeds byte limit")
+            if previous is None:
+                self._node_order.append(node_id)
             ecc_total = (
                 payload.node.ecc_ram_total_gib
                 if payload.node.ecc_ram_total_gib > 0.0
@@ -134,10 +160,9 @@ class ClusterStateStore:
             )
             self._nodes[node_id] = updated_node
             self._rollouts_by_node[node_id] = payload.rollouts
-            for stat in payload.inference_stats:
-                self._inference_stats[stat.backend_name] = stat
-            for update in payload.frontier_updates:
-                self._frontier[update.problem_id] = update
+            self._inference_stats.update(stats)
+            self._frontier.update(frontier)
+            self._retained_bytes = retained
             snapshot = self._build_snapshot_locked(now)
             event_frame = _format_sse_event("state", snapshot.model_dump_json())
             subscribers = tuple(self._subscribers)
@@ -308,6 +333,9 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
 
         try:
             snapshot = coordinator.store.record_heartbeat(payload)
+        except TelemetryCapacityError:
+            self._send_json(413, {"error": "retained_telemetry_too_large"})
+            return
         except UnknownClusterNodeError:
             self._send_json(403, {"error": "unknown_cluster_node"})
             return
