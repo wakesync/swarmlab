@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -13,7 +14,7 @@ import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -936,7 +937,9 @@ def test_ticket_store_sqlite_and_cap_bounds(
 # ---------------------------------------------------------------------------
 
 
-def test_ticket_swarm_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ticket_swarm_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     backend = Mock()
     backend.sandbox_kind = SandboxKind.OPENSWARM_FIRECRACKER
     backend.security_acceptance = True
@@ -1012,12 +1015,14 @@ def test_ticket_swarm_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(poll_coord, "_write", _hung_write)
     try:
         t0 = time.monotonic()
-        progressed = poll_coord.step()
+        with caplog.at_level(logging.ERROR, logger=ticket_swarm.__name__):
+            progressed = poll_coord.step()
         elapsed = time.monotonic() - t0
         assert started_worker.is_set()
         assert progressed is False
         assert poll_store.is_stopped() is True
         assert elapsed < 2.0
+        assert any("Wave wait poll limit exceeded" in rec.message for rec in caplog.records)
     finally:
         release_worker.set()
 
@@ -1331,3 +1336,103 @@ def test_reviewer_lone_surrogate_and_max_cost_cap_boundary(tmp_path: Path) -> No
     ).review(cap_entry)
     assert cap_outcome.status is ReviewStatus.HELD
     assert cap_store.entries()[0].state is State.HELD
+
+
+def test_landed_in_preserves_global_first_parent_order_across_257_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _git_init_repo(repo)
+    paths = [f"p/f{i:04d}.py" for i in range(257)]
+    (repo / "p").mkdir()
+    for rel in paths:
+        (repo / rel).write_text("v = 0\n", encoding="utf-8")
+    subprocess.run(("git", "add", "p"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "base-257"), cwd=repo, check=True)
+    base = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    # Commit 1 (older): touches only path index 256 (quiet second chunk under 256-path batching).
+    (repo / paths[256]).write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(("git", "commit", "-qam", "older"), cwd=repo, check=True)
+    older = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    # Commit 2 (landed): touches path index 0 (busy first chunk).
+    (repo / paths[0]).write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(("git", "commit", "-qam", "landed"), cwd=repo, check=True)
+    landed = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    # Commit 3 (newest): touches path index 0 again.
+    (repo / paths[0]).write_text("v = 2\n", encoding="utf-8")
+    subprocess.run(("git", "commit", "-qam", "newest"), cwd=repo, check=True)
+    newest = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    # With cap=2, global first-parent order is [newest, landed] (not [newest, older]).
+    monkeypatch.setattr(ticket_git, "MAX_LANDED_SCAN_COMMITS", 2)
+    assert landed_in(repo, base, landed, newest, paths) is True
+    assert landed_in(repo, base, older, newest, paths) is False
+    assert landed_in(repo, base, newest, newest, paths) is True
+
+    # Literal pathspecs over rev-list --stdin handle spaces, leading dashes, and colon prefixes.
+    special_paths = ["a b.py", "-dash.py", ":!magic.py"]
+    for name in special_paths:
+        (repo / name).write_text("s = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "--", *special_paths), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "special-paths"), cwd=repo, check=True)
+    special_sha = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+    assert landed_in(repo, newest, special_sha, special_sha, special_paths) is True
+
+
+def test_ticket_store_journal_write_enforces_max_json_depth_transactionally(
+    tmp_path: Path,
+) -> None:
+    store = TicketStore(tmp_path / "depth.sqlite")
+    store.seed((TICKETS[0],))
+    store.advance(store.entries()[0], State.READY)
+    entry = store.claim()
+    assert entry is not None
+
+    # 135-byte dict wrapping 64 nested lists (depth 65 > MAX_JSON_DEPTH=64).
+    deep_list: Any = 1
+    for _ in range(ticket_store.MAX_JSON_DEPTH):
+        deep_list = [deep_list]
+    deep_body: dict[str, object] = {"a": deep_list}
+    assert len(json.dumps(deep_body, separators=(",", ":")).encode("utf-8")) == 135
+
+    with pytest.raises(
+        ValueError, match=f"JSON nesting depth exceeds {ticket_store.MAX_JSON_DEPTH}"
+    ):
+        store.append(entry, "note", deep_body)
+    # Rejected before persistence; store remains cleanly readable.
+    prior_records = store.records()
+    assert all(r.kind != "note" for r in prior_records)
+
+    # Same protection on retry(..., record=...) rolls back the entire transaction cleanly.
+    with pytest.raises(
+        ValueError, match=f"JSON nesting depth exceeds {ticket_store.MAX_JSON_DEPTH}"
+    ):
+        store.retry(entry, "retry feedback", record=("note", deep_body))
+    assert store.entries()[0].state is State.LEASED
+    assert store.records() == prior_records
+
+    # Nested tuples (serialized as JSON arrays by canonical_json) are also rejected.
+    deep_tuple: Any = 1
+    for _ in range(ticket_store.MAX_JSON_DEPTH):
+        deep_tuple = (deep_tuple,)
+    with pytest.raises(
+        ValueError, match=f"JSON nesting depth exceeds {ticket_store.MAX_JSON_DEPTH}"
+    ):
+        store.append(entry, "note", {"t": deep_tuple})
+    assert store.records() == prior_records
+
+    # Exact MAX_JSON_DEPTH (dict + 63 nested lists = depth 64) succeeds and reads back cleanly.
+    max_ok: Any = 1
+    for _ in range(ticket_store.MAX_JSON_DEPTH - 1):
+        max_ok = [max_ok]
+    store.append(entry, "note", {"ok": max_ok})
+    notes = store.records("note")
+    assert len(notes) == 1
+    assert "ok" in notes[0].body
+
+    # ticket_metrics spend constant is explicitly namespaced and distinct from ticket_store.
+    assert hasattr(ticket_metrics, "MAX_METRICS_SPEND_USD")
+    assert not hasattr(ticket_metrics, "MAX_SPEND_USD")

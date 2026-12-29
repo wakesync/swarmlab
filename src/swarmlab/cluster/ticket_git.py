@@ -349,9 +349,10 @@ def landed_in(
     """True if some main commit after ``base_sha`` holds ``paths`` exactly as ``head_sha`` does.
 
     Comparing content rather than ancestry also recognizes squash and rebase merges.
-    History lookup filters to commits touching ``paths`` (chunked under the argv cap)
-    and inspects at most ``MAX_LANDED_SCAN_COMMITS`` recent matching commits so long
-    unrelated history never wedges settlement while keeping git I/O strictly bounded.
+    History lookup filters to commits touching ``paths`` via ``rev-list --stdin`` (so
+    all paths stay in one bounded query without per-chunk ordering skew) and inspects at
+    most ``MAX_LANDED_SCAN_COMMITS`` recent matching commits in global first-parent order
+    so long unrelated history never wedges settlement while keeping git I/O bounded.
     """
     if not (is_commit_sha(base_sha) and is_commit_sha(head_sha) and is_commit_sha(main_sha)):
         raise GitError("full commit SHAs are required")
@@ -361,40 +362,23 @@ def landed_in(
     wanted = _blobs(repo, head_sha, checked)
     if wanted == _blobs(repo, base_sha, checked):
         return False
-    per_chunk: list[list[str]] = []
-    for chunk in _path_chunks(checked):
-        commits_raw = run_git(
-            repo,
-            "--literal-pathspecs",
-            "rev-list",
-            "--first-parent",
-            "--max-count",
-            str(MAX_LANDED_SCAN_COMMITS),
-            f"{base_sha}..{main_sha}",
-            "--",
-            *chunk,
-        )
-        chunk_commits = commits_raw.decode().split()
-        for sha in chunk_commits:
-            if not is_commit_sha(sha):
-                raise GitError("unexpected commit SHA from rev-list")
-        if chunk_commits:
-            per_chunk.append(chunk_commits)
-    commits: list[str] = []
-    seen: set[str] = set()
-    for depth in range(MAX_LANDED_SCAN_COMMITS):
-        if len(commits) >= MAX_LANDED_SCAN_COMMITS:
-            break
-        added = False
-        for chunk_commits in per_chunk:
-            if depth < len(chunk_commits):
-                added = True
-                sha = chunk_commits[depth]
-                if sha not in seen:
-                    seen.add(sha)
-                    commits.append(sha)
-                    if len(commits) >= MAX_LANDED_SCAN_COMMITS:
-                        break
-        if not added:
-            break
+    unique_paths = tuple(dict.fromkeys(checked))
+    stdin_payload = ("--\n" + "\n".join(unique_paths) + "\n").encode("utf-8")
+    commits_raw = run_git(
+        repo,
+        "--literal-pathspecs",
+        "rev-list",
+        "--first-parent",
+        "--max-count",
+        str(MAX_LANDED_SCAN_COMMITS),
+        f"{base_sha}..{main_sha}",
+        "--stdin",
+        data=stdin_payload,
+    )
+    commits = commits_raw.decode().split()
+    if len(commits) > MAX_LANDED_SCAN_COMMITS:
+        raise GitError("rev-list exceeded commit scan cap")
+    for sha in commits:
+        if not is_commit_sha(sha):
+            raise GitError("unexpected commit SHA from rev-list")
     return any(_blobs(repo, sha, checked) == wanted for sha in commits)

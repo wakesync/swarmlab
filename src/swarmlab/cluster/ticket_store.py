@@ -25,6 +25,7 @@ from swarmlab.cluster._ticket_bounded import (
     MAX_SQLITE_DB_BYTES,
     MAX_SQLITE_LENGTH,
     MAX_SQLITE_WAL_BYTES,
+    check_json_depth,
     is_str,
     require_bounded_str,
     require_finite_float,
@@ -457,9 +458,17 @@ class TicketStore:
     def _log(
         db: sqlite3.Connection, ticket: str, generation: int, kind: str, body: Mapping[str, object]
     ) -> None:
-        payload = canonical_json(dict(body))
+        if not isinstance(cast(object, body), Mapping):
+            raise ValueError("journal body must be a mapping")
+        check_json_depth(body, MAX_JSON_DEPTH)
+        try:
+            payload = canonical_json(dict(body))
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting depth exceeds {MAX_JSON_DEPTH}") from exc
         if len(payload.encode("utf-8")) > MAX_SQLITE_LENGTH:
             raise ValueError(f"journal payload exceeds {MAX_SQLITE_LENGTH} bytes")
+        # Verify write/read symmetry with records() before persisting to SQLite.
+        strict_json_loads(payload, max_bytes=MAX_SQLITE_LENGTH, max_depth=MAX_JSON_DEPTH)
         db.execute(
             "INSERT INTO journal(at,kind,id,generation,body) VALUES(run_now(),?,?,?,?)",
             (kind, ticket, generation, payload),

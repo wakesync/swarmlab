@@ -130,7 +130,7 @@ def sanitize_bounded_text(
     max_bytes: int,
     allow_empty: bool = False,
 ) -> str:
-    """Sanitize untrusted text (escaping NUL bytes and lone surrogates) within a UTF-8 byte cap."""
+    """Sanitize untrusted text by escaping NUL bytes and lone surrogates, failing closed if UTF-8 length exceeds ``max_bytes``."""
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
     if not allow_empty and not value:
@@ -165,19 +165,19 @@ def check_json_depth(value: object, max_depth: int = MAX_JSON_DEPTH) -> None:
     stack: list[tuple[object, int]] = [(value, 0)]
     while stack:
         current, depth = stack.pop()
-        if isinstance(current, dict):
+        if isinstance(current, Mapping):
             next_depth = depth + 1
             if next_depth > max_depth:
                 raise ValueError(f"JSON nesting depth exceeds {max_depth}")
-            for child in cast(dict[object, object], current).values():
-                if isinstance(child, (dict, list)):
+            for child in cast(Mapping[object, object], current).values():
+                if isinstance(child, (Mapping, list, tuple)):
                     stack.append((cast(object, child), next_depth))
-        elif isinstance(current, list):
+        elif isinstance(current, (list, tuple)):
             next_depth = depth + 1
             if next_depth > max_depth:
                 raise ValueError(f"JSON nesting depth exceeds {max_depth}")
-            for child in cast(list[object], current):
-                if isinstance(child, (dict, list)):
+            for child in cast(Sequence[object], current):
+                if isinstance(child, (Mapping, list, tuple)):
                     stack.append((cast(object, child), next_depth))
 
 
@@ -220,10 +220,12 @@ def strict_json_dumps(
     obj: object,
     *,
     max_bytes: int | None = None,
+    max_depth: int = MAX_JSON_DEPTH,
     sort_keys: bool = False,
     indent: int | None = None,
 ) -> str:
-    """Serialize strict finite JSON (``allow_nan=False``) with optional byte-size bound."""
+    """Serialize strict finite JSON (``allow_nan=False``) with depth and optional byte-size bounds."""
+    check_json_depth(obj, max_depth)
     text = json.dumps(obj, allow_nan=False, sort_keys=sort_keys, indent=indent)
     if max_bytes is not None:
         require_int(max_bytes, "max_bytes", min_value=1, max_value=256 * 1024 * 1024)

@@ -420,6 +420,10 @@ class TicketSwarmCoordinator:
                         self.sessions.cleanup(store.stop_all().sessions, live=True)
                 else:
                     timed_out = True
+                    logging.getLogger(__name__).error(
+                        "Wave wait poll limit exceeded (%d polls); stopping run",
+                        MAX_WAIT_POLLS,
+                    )
                     self.sessions.cleanup(store.stop_all().sessions, live=True)
                     raise RuntimeError("wave wait poll limit exceeded")
                 for job in jobs:

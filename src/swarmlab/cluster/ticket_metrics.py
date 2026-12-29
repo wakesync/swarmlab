@@ -18,10 +18,10 @@ __all__ = [
     "MAX_EXTERNAL_SPEND_ITEMS",
     "MAX_METRICS_CALLS",
     "MAX_METRICS_REVERTS",
+    "MAX_METRICS_SPEND_USD",
     "MAX_METRICS_TICKETS",
     "MAX_REPORT_BYTES",
     "MAX_RUN_ELAPSED_SECONDS",
-    "MAX_SPEND_USD",
     "REVERT_WINDOW_SECONDS",
     "ExternalSpend",
     "MetricsReport",
@@ -36,7 +36,7 @@ MAX_METRICS_CALLS = 100_000
 MAX_EXTERNAL_SPEND_ITEMS = 10_000
 MAX_METRICS_TICKETS = 100_000
 MAX_METRICS_REVERTS = 100_000
-MAX_SPEND_USD = 1_000_000_000.0
+MAX_METRICS_SPEND_USD = 1_000_000_000.0
 MAX_RUN_ELAPSED_SECONDS = 10 * 365 * 24 * 3600.0
 MAX_REPORT_BYTES = 1 * 1024 * 1024
 MAX_LABEL_BYTES = 512
@@ -190,16 +190,16 @@ def build_report(
     for call_key, amount in cash_by_call.items():
         require_bounded_str(call_key, "call key", max_bytes=MAX_LABEL_BYTES, allow_newlines=False)
         validated_cash[call_key] = require_finite_float(
-            amount, "spend", min_value=0.0, max_value=MAX_SPEND_USD
+            amount, "spend", min_value=0.0, max_value=MAX_METRICS_SPEND_USD
         )
     validated_external: list[tuple[float, float]] = []
     for item in external_spend:
         require_bounded_str(item.label, "external_spend.label", max_bytes=MAX_LABEL_BYTES)
         list_val = require_finite_float(
-            item.list_usd, "external_spend.list_usd", min_value=0.0, max_value=MAX_SPEND_USD
+            item.list_usd, "external_spend.list_usd", min_value=0.0, max_value=MAX_METRICS_SPEND_USD
         )
         cash_val = require_finite_float(
-            item.cash_usd, "external_spend.cash_usd", min_value=0.0, max_value=MAX_SPEND_USD
+            item.cash_usd, "external_spend.cash_usd", min_value=0.0, max_value=MAX_METRICS_SPEND_USD
         )
         validated_external.append((list_val, cash_val))
     validated_reverts: list[tuple[str, float]] = []
