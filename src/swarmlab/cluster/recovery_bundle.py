@@ -79,13 +79,15 @@ def export_checkpoint(journal: RoundJournal, root: Path) -> RecoveryManifest:
         # A crash before the marker leaves only its temporary file, which stays as it is.
         if PRIVATE_MARKER not in entries and not all(_leftover(parent, e) for e in entries):
             raise ValueError("refusing to mix private and existing artifacts")
-        files.write(Path(PRIVATE_MARKER), journal.config.run_id.encode(), immutable=True)
         previous = None
         if "manifest.json" in entries:
             previous = RecoveryManifest.model_validate_json(
                 files.read(Path("manifest.json"), 2 << 20), strict=True
             )
-        return _export(journal, files, previous)
+        events, summary = _history(journal, previous)
+        # The first file. A refused history leaves none.
+        files.write(Path(PRIVATE_MARKER), journal.config.run_id.encode(), immutable=True)
+        return _export(journal, files, previous, events, summary)
 
 
 def _barrier(events: list[SwarmEvent] | tuple[SwarmEvent, ...]) -> SwarmEvent:
@@ -98,9 +100,10 @@ def _snapshot_path(sha: str) -> Path:
     return Path("snapshots") / (sha + ".json.gz")
 
 
-def _export(
-    journal: RoundJournal, files: RecoveryFiles, previous: RecoveryManifest | None
-) -> RecoveryManifest:
+def _history(
+    journal: RoundJournal, previous: RecoveryManifest | None
+) -> tuple[tuple[SwarmEvent, ...], dict[str, Any]]:
+    """Read one consistent snapshot. Refuse a damaged or rewound one."""
     with journal.transaction():
         events = journal.snapshot_events(max_events=MAX_EVENTS, max_bytes=MAX_BYTES)
         summary = journal.summary_in_transaction()
@@ -108,8 +111,20 @@ def _export(
         previous.run_id != journal.config.run_id or len(events) < previous.event_count
     ):
         raise ValueError("checkpoint would rewind published history")
+    if not events:
+        raise ValueError("checkpoint requires a journal with events")
     if any(e.seq != position for position, e in enumerate(events, 1)):
         raise ValueError("checkpoint requires consecutive events")
+    return events, summary
+
+
+def _export(
+    journal: RoundJournal,
+    files: RecoveryFiles,
+    previous: RecoveryManifest | None,
+    events: tuple[SwarmEvent, ...],
+    summary: dict[str, Any],
+) -> RecoveryManifest:
     history = hashlib.sha256()
     chunks: list[str] = []
     buf = bytearray()

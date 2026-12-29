@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/multi_host_witness_quorum.py, src/swarmlab/cluster/witness_admission.py, src/swarmlab/cluster/witness_quorum_audit.py, src/swarmlab/mcp/witness.py]
-// last_checked_digest: 122b9083ea44b3c7d59b4dfe695c9e300a4cc4b519964db778d4562df3067834
+// last_checked_digest: 495fca8d0db294889d62d5532f29c83b78a41e2e5388fd8f46eec843a4c3f4ad
 // One immutable replay, serialized bookings. Host a and c share an operator.
 // A booking's daemon and patch are symbolic originals. Move/restart change the
 // probe; host/daemon/patch change the envelope. Disabled events stutter.
