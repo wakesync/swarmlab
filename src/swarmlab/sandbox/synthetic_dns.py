@@ -1,11 +1,13 @@
 """Single-question synthetic DNS, no recursion or upstream forwarding."""
 
 import hashlib
+import socket
 import socketserver
 import struct
 import threading
 import time
 from collections import deque
+from contextlib import suppress
 from ipaddress import IPv4Address
 from typing import Any
 
@@ -153,7 +155,12 @@ class SyntheticDnsStub:
         udp_limit: int = 64,
         tcp_lifetime_s: float = 30,
     ) -> tuple[socketserver.UDPServer, socketserver.TCPServer]:
-        """Excess datagrams get no reply. Excess or expired connections are closed."""
+        """Excess datagrams get no reply. Excess connections are closed.
+
+        A connection is shut down ``tcp_lifetime_s`` after its handler starts, whatever it is
+        doing. Its slot is free once a policy check that is still running returns. A single
+        read or reply gets at most 3 s of that time.
+        """
         stub = self
 
         class UDP(socketserver.DatagramRequestHandler):
@@ -175,14 +182,33 @@ class SyntheticDnsStub:
                     data += block
                 return data
 
+            def cutoff(self) -> None:
+                with suppress(OSError):
+                    self.connection.shutdown(socket.SHUT_RDWR)
+
             def handle(self) -> None:
                 deadline = time.monotonic() + tcp_lifetime_s
+                # A policy check can wait for a lock, where no socket timeout applies.
+                timer = threading.Timer(tcp_lifetime_s, self.cutoff)
+                timer.daemon = True
+                timer.start()
+                try:
+                    self.answer(deadline)
+                finally:
+                    timer.cancel()
+                    timer.join()
+
+            def answer(self, deadline: float) -> None:
                 while prefix := self.take(2, deadline):
                     data = self.take(int.from_bytes(prefix, "big"), deadline)
-                    if data is None:
+                    if data is None or time.monotonic() >= deadline:
                         return
                     reply = stub.reply(data, self.client_address[0])
-                    self.wfile.write(len(reply).to_bytes(2, "big") + reply)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return
+                    self.connection.settimeout(min(3, left))  # For all of sendall
+                    self.connection.sendall(len(reply).to_bytes(2, "big") + reply)
 
         class DatagramServer(_LimitedServer, socketserver.UDPServer):
             max_packet_size = 65535

@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import shutil
@@ -17,11 +18,14 @@ from contextlib import ExitStack, suppress
 from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
 from swarmlab.cluster import ed25519
+from swarmlab.sandbox import synthetic_dns
 from swarmlab.sandbox.authz_pep import (
     MAX_ADDRESSES,
     STEWARD,
@@ -763,3 +767,121 @@ def test_dns_tcp_lifetime(engine: SwarmlabAuthzEngine) -> None:
             except OSError:
                 closed = True
         assert closed and time.monotonic() - start >= 0.9
+
+
+@pytest.mark.parametrize(
+    ("read_at", "reply_at", "timeouts"),
+    [
+        (9.5, 9.75, [3, 0.25]),
+        (9.5, 10, [3]),
+        (10, 10, [3]),
+        (6, 6.5, [3, 3]),
+    ],
+    ids=["just in time", "reply too late", "frame too late", "write limit"],
+)
+def test_dns_tcp_deadline_covers_the_reply(
+    engine: SwarmlabAuthzEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    read_at: float,
+    reply_at: float,
+    timeouts: list[float],
+) -> None:
+    """Two frames on one connection, with a clock that only the reads and replies move."""
+    now, asked = 0.0, 0
+    sent: list[tuple[bytes, float]] = []
+    chunks = [(b"\0\1", 1.0), (b"a", 2.0), (b"\0\1", 5.0), (b"b", read_at)]
+    intervals: list[float] = []
+
+    class Wire:
+        limit = 0.0
+
+        def settimeout(self, value: float) -> None:
+            self.limit = value
+
+        def recv(self, size: int) -> bytes:
+            nonlocal now
+            if not chunks:
+                return b""
+            assert self.limit == min(3, 10 - now)
+            data, now = chunks.pop(0)
+            return data
+
+        def sendall(self, data: bytes) -> None:
+            sent.append((data, self.limit))
+
+        def makefile(self, *args: object) -> io.BytesIO:
+            return io.BytesIO()
+
+    class IdleTimer(threading.Timer):
+        def start(self) -> None:
+            intervals.append(self.interval)
+
+        def join(self, timeout: float | None = None) -> None:
+            assert self.finished.is_set()
+
+    def reply(data: bytes, ip: str) -> bytes:
+        nonlocal now, asked
+        asked += 1
+        now = 4.0 if data == b"a" else reply_at
+        return data
+
+    stub = SyntheticDnsStub(engine)
+    monkeypatch.setattr(stub, "reply", reply)
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=10)
+    with udp, tcp, monkeypatch.context() as patch:
+        patch.setattr(synthetic_dns, "time", SimpleNamespace(monotonic=lambda: now))
+        patch.setattr(threading, "Timer", IdleTimer)
+        tcp.finish_request(cast(Any, Wire()), (IP, 1))
+    assert sent == list(zip((b"\0\1a", b"\0\1b"), timeouts, strict=False))
+    assert asked == (1 if read_at == 10 else 2)
+    assert intervals == [10]
+
+
+def test_dns_tcp_is_cut_off_during_a_policy_check(
+    engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, gate = SyntheticDnsStub(engine), threading.Event()
+
+    def held(data: bytes, ip: str) -> bytes:
+        assert gate.wait(10)
+        return b"late"
+
+    monkeypatch.setattr(stub, "reply", held)
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=0.5)
+    with udp, tcp, socket.create_connection((IP, tcp.server_address[1]), 5) as sock:
+        try:
+            start = time.monotonic()
+            tcp.handle_request()
+            sock.sendall(b"\0\1x")
+            assert sock.recv(8) == b"" and 0.4 <= time.monotonic() - start < 4
+        finally:
+            gate.set()
+
+
+def test_dns_tcp_slow_reader(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reader takes a little at a time, so that the reply is sent in many parts."""
+    stub, done = SyntheticDnsStub(engine), threading.Event()
+    monkeypatch.setattr(stub, "reply", Mock(return_value=b"x" * 60000))
+    udp, tcp = stub.servers(IP, 0, tcp_lifetime_s=1)
+    ours, theirs = socket.socketpair()
+    taken = 0
+
+    def read() -> None:
+        nonlocal taken
+        while not done.wait(0.02):
+            taken += len(theirs.recv(256))
+
+    with udp, tcp, ours, theirs:
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        theirs.sendall(b"\0\1x")
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        start = time.monotonic()
+        try:
+            with pytest.raises(OSError):  # The send times out or finds the socket shut down.
+                tcp.finish_request(ours, (IP, 1))
+            assert 0.9 <= time.monotonic() - start < 3
+        finally:
+            done.set()
+            reader.join(5)
+    assert 0 < taken < 60000
