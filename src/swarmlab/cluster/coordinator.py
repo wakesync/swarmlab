@@ -71,6 +71,9 @@ class ClusterStateStore:
         self._max_dynamic_nodes = max_dynamic_nodes
         self._max_sse_subscribers = max_sse_subscribers
         self._lock = threading.RLock()
+        self._publish_lock = threading.Lock()
+        self._publish_gen = 0
+        self._last_published_gen = 0
         self._node_order: list[str] = [node.node_id for node in roster.nodes]
         self._nodes: dict[str, NodeTelemetry] = {
             node.node_id: NodeTelemetry(
@@ -111,6 +114,17 @@ class ClusterStateStore:
             self._subscribers.add(sub_queue)
         return sub_queue
 
+    def subscribe_with_snapshot(
+        self, *, now: datetime | None = None
+    ) -> tuple[queue.Queue[str | None], ClusterStateSnapshot] | None:
+        current = _ensure_aware_utc(now) if now is not None else datetime.now(UTC)
+        sub_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        with self._lock:
+            if len(self._subscribers) >= self._max_sse_subscribers:
+                return None
+            self._subscribers.add(sub_queue)
+            return sub_queue, self._build_snapshot_locked(current)
+
     def unsubscribe(self, sub_queue: queue.Queue[str | None]) -> None:
         with self._lock:
             self._subscribers.discard(sub_queue)
@@ -119,8 +133,15 @@ class ClusterStateStore:
         with self._lock:
             subscribers = tuple(self._subscribers)
             self._subscribers.clear()
-        for sub_queue in subscribers:
-            self._enqueue_nonblocking(sub_queue, None)
+            self._publish_gen += 1
+            close_gen = self._publish_gen
+        if not subscribers:
+            return
+        with self._publish_lock:
+            if close_gen > self._last_published_gen:
+                self._last_published_gen = close_gen
+            for sub_queue in subscribers:
+                self._enqueue_nonblocking(sub_queue, None)
 
     def record_heartbeat(
         self,
@@ -176,15 +197,32 @@ class ClusterStateStore:
             self._nodes[node_id] = updated_node
             self._rollouts_by_node[node_id] = payload.rollouts
             snapshot = self._build_snapshot_locked(now)
+            self._publish_gen += 1
+            publish_gen = self._publish_gen
             subscribers = tuple(self._subscribers)
 
         if subscribers:
-            event_frame = _format_sse_event("state", snapshot.model_dump_json())
-            for sub_queue in subscribers:
-                self._enqueue_nonblocking(sub_queue, event_frame)
+            self._publish_state(publish_gen, snapshot, subscribers)
         if not fits:
             raise TelemetryCapacityError("heartbeat accepted; records refused: node byte limit")
         return snapshot
+
+    def _publish_state(
+        self,
+        gen: int,
+        snapshot: ClusterStateSnapshot,
+        subscribers: tuple[queue.Queue[str | None], ...],
+    ) -> None:
+        # Serialize outside _lock and _publish_lock, then suppress stale generations
+        # under _publish_lock so older snapshots never overtake newer ones. Neither
+        # lock is ever nested inside the other.
+        event_frame = _format_sse_event("state", snapshot.model_dump_json())
+        with self._publish_lock:
+            if gen <= self._last_published_gen:
+                return
+            self._last_published_gen = gen
+            for sub_queue in subscribers:
+                self._enqueue_nonblocking(sub_queue, event_frame)
 
     def snapshot(self, *, now: datetime | None = None) -> ClusterStateSnapshot:
         current = _ensure_aware_utc(now) if now is not None else datetime.now(UTC)
@@ -379,10 +417,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 return
             max_events = parsed_max
 
-        sub_queue = coordinator.store.subscribe()
-        if sub_queue is None:
+        subscribed = coordinator.store.subscribe_with_snapshot()
+        if subscribed is None:
             self._send_json(503, {"error": "too_many_subscribers"})
             return
+        sub_queue, initial = subscribed
 
         sent = 0
         try:
@@ -392,7 +431,6 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            initial = coordinator.store.snapshot()
             self.wfile.write(_format_sse_event("state", initial.model_dump_json()).encode("utf-8"))
             self.wfile.flush()
             sent += 1
