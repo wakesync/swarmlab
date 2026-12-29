@@ -24,6 +24,7 @@ NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 FIXED = {
@@ -212,6 +213,33 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    ADAPTER_SUBREAPER: (
+        (
+            "inv_no_double_close",
+            "inv_pipes_closed_on_settle",
+            "inv_exit_status_preserved",
+            "inv_drained_requires_empty_tree",
+            "inv_no_stale_pgid_signal",
+            "inv_cleanup_timeout_fails_closed",
+            "inv_subreaper_gates_spawn",
+            "inv_boot_cancel_prevents_spawn",
+        ),
+        (
+            "normalOk",
+            "spawnFailedClean",
+            "autoReapedNonzero",
+            "autoReapedSignaled",
+            "autoReapedCrash",
+            "competingSignalDrained",
+            "twoDescendantsCompeting",
+            "cleanupTimedOut",
+            "subreaperDenied",
+            "timeoutStopped",
+            "cancelStopped",
+            "timeoutDuringNormalDrain",
+            "bootCancelled",
+        ),
+    ),
     GROUNDING: (
         (
             "inv_ref_identity",
@@ -325,6 +353,16 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (ADAPTER_SUBREAPER, "buggyDoubleCloseStep", 35, "inv_no_double_close"),
+    (ADAPTER_SUBREAPER, "buggyPipeLeakStep", 35, "inv_pipes_closed_on_settle"),
+    (ADAPTER_SUBREAPER, "buggyMaskExitStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyStopMaskStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyLateStopRecordStep", 35, "inv_exit_status_preserved"),
+    (ADAPTER_SUBREAPER, "buggyEarlyDrainStep", 35, "inv_drained_requires_empty_tree"),
+    (ADAPTER_SUBREAPER, "buggyStalePgidStep", 35, "inv_no_stale_pgid_signal"),
+    (ADAPTER_SUBREAPER, "buggyCleanupIgnoreStep", 35, "inv_cleanup_timeout_fails_closed"),
+    (ADAPTER_SUBREAPER, "buggySubreaperSpawnStep", 35, "inv_subreaper_gates_spawn"),
+    (ADAPTER_SUBREAPER, "buggyBootCancelSpawnStep", 35, "inv_boot_cancel_prevents_spawn"),
     (GROUNDING, "buggyRecycleStep", 35, "inv_ref_identity"),
     (GROUNDING, "buggyStaleRefStep", 35, "inv_action_hits_grounded_element"),
     (GROUNDING, "buggyPixelStep", 35, "inv_pixels_only_without_match"),
