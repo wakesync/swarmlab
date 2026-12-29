@@ -32,6 +32,7 @@ from swarmlab.contracts.board import (
     BoardValidationError,
 )
 from swarmlab.contracts.cohort import BoardScope, CohortRole
+from swarmlab.core import cluster_coordinator as core
 
 from .ed25519 import Ed25519KeyPair, generate_keypair, verify
 
@@ -384,7 +385,83 @@ class BoardStore:
                 stored_pub = str(meta_row["pubkey_hex"])
                 if not hmac.compare_digest(stored_pub, self._keypair.public_key_hex):
                     raise BoardValidationError("board keypair does not match persisted run pubkey")
-            self._conn.execute("UPDATE slots SET revoked=1 WHERE run_id=?", (self.run_id,))
+            # Reopening a run's board revokes every token issued before it, and no peer's.
+            before = core.State(self._clock(), tokens=self._load_tokens("revoked = 0"))
+            self._store_revocations(before, core.transition(before, core.Reopen(self.run_id)).state)
+
+    # -- reducer state: load the rows an event can touch, persist only the difference
+
+    def _load_tokens(self, where: str, params: Sequence[object] = ()) -> tuple[core.Token, ...]:
+        rows = self._conn.execute(
+            f"SELECT token_sha256, lease_id, run_id, agent_id, revoked FROM slots WHERE {where}",
+            tuple(params),
+        ).fetchall()
+        return tuple(
+            core.Token(
+                token_id=str(row["token_sha256"]),
+                lease_id=str(row["lease_id"]),
+                run=str(row["run_id"]),
+                agent=str(row["agent_id"]),
+                revoked=bool(row["revoked"]),
+            )
+            for row in rows
+        )
+
+    def _load_leases(self, lease_ids: Sequence[str]) -> tuple[core.Lease, ...]:
+        found: list[core.Lease] = []
+        for lease_id in dict.fromkeys(lease_ids):
+            row = self._conn.execute(
+                "SELECT * FROM slot_leases WHERE lease_id = ?", (lease_id,)
+            ).fetchone()
+            if row is not None:
+                found.append(
+                    core.Lease(
+                        lease_id=lease_id,
+                        who=core.Identity(
+                            run=str(row["run_id"]),
+                            node=str(row["node_id"]),
+                            cohort=str(row["cohort_id"]),
+                            agent=str(row["agent_id"]),
+                            vm=str(row["vm_id"]),
+                        ),
+                        slot=int(row["slot_index"]),
+                        acquired=float(row["acquired_at"]),
+                        expires=float(row["expires_at"]),
+                        state=str(row["state"]),
+                    )
+                )
+        return tuple(found)
+
+    def _store_revocations(self, before: core.State, after: core.State) -> None:
+        for token in before.tokens:
+            current = after.token(token.token_id)
+            if current is not None and current.revoked and not token.revoked:
+                self._conn.execute(
+                    "UPDATE slots SET revoked = 1 WHERE token_sha256 = ?", (token.token_id,)
+                )
+
+    def _load_board(self, author: str, digest: str) -> core.Board:
+        """Chain length plus the author's latest post and latest post with this digest.
+
+        Those two rows decide the interval and duplicate checks for any history.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM (SELECT seq, body_norm_sha256, event_ts FROM posts "
+            "WHERE run_id = ? AND agent_id = ? AND pinned = 0 AND body_norm_sha256 = ? "
+            "ORDER BY event_ts DESC LIMIT 1) "
+            "UNION SELECT * FROM (SELECT seq, body_norm_sha256, event_ts FROM posts "
+            "WHERE run_id = ? AND agent_id = ? AND pinned = 0 ORDER BY seq DESC LIMIT 1) "
+            "ORDER BY seq",
+            (self.run_id, author, digest, self.run_id, author),
+        ).fetchall()
+        return core.Board(
+            self.run_id,
+            count=self.checkpoint().post_count,
+            posts=tuple(
+                core.Post(author, str(row["body_norm_sha256"]), float(row["event_ts"]))
+                for row in rows
+            ),
+        )
 
     def checkpoint(self) -> BoardCheckpoint:
         """Capture from coordinator state, never infer a checkpoint from a candidate page."""
@@ -447,20 +524,24 @@ class BoardStore:
         now_iso = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
         try:
             with self._write_tx():
-                now = self._clock()
-                lease = self._conn.execute(
-                    "SELECT 1 FROM slot_leases WHERE lease_id=? AND run_id=? AND agent_id=? "
-                    "AND vm_id=? AND cohort_id=? AND node_id=? AND state='active' "
-                    "AND acquired_at<=? AND expires_at>?",
-                    (lease_id, self.run_id, agent_id, vm_id, cohort_id, node_id, now, now),
-                ).fetchone()
-                if lease is None:
-                    raise BoardValidationError("slot identity requires a matching active lease")
-                self._conn.execute(
-                    "UPDATE slots SET revoked=1 WHERE run_id=? AND agent_id=? AND lease_id NOT IN "
-                    "(SELECT lease_id FROM slot_leases WHERE state='active' AND expires_at>?)",
-                    (self.run_id, agent_id, now),
+                tokens = self._load_tokens(
+                    "(run_id = ? AND agent_id = ? AND revoked = 0) OR token_sha256 = ?",
+                    (self.run_id, agent_id, digest),
                 )
+                before = core.State(
+                    self._clock(),
+                    leases=self._load_leases([lease_id, *(t.lease_id for t in tokens)]),
+                    tokens=tokens,
+                )
+                who = core.Identity(self.run_id, node_id, cohort_id, agent_id, vm_id)
+                decision = core.transition(before, core.Bind(digest, lease_id, who))
+                if decision.outcome == "no_lease":
+                    raise BoardValidationError("slot identity requires a matching active lease")
+                if not decision.accepted:
+                    raise BoardValidationError(
+                        "slot_token or active agent_id is already registered in this run"
+                    )
+                self._store_revocations(before, decision.state)
                 self._conn.execute(
                     "INSERT INTO slots (token_sha256, run_id, agent_id, vm_id, cohort_id, "
                     "node_id, board_scope, role, created_at, lease_id, revoked) "
@@ -489,21 +570,18 @@ class BoardStore:
         if not slot_token or not slot_token.strip():
             return False
         digest = _token_digest(slot_token.strip())
-        with self._write_tx():
-            cur = self._conn.execute(
-                "UPDATE slots SET revoked = 1 WHERE token_sha256 = ? AND run_id = ? AND revoked = 0",
-                (digest, self.run_id),
-            )
-            return cur.rowcount > 0
+        return self._revoke("token_sha256 = ?", digest, core.Revoke(self.run_id, token_id=digest))
 
     def revoke_agent(self, agent_id: str) -> bool:
         """Revoke all active slot tokens for an agent_id in this run."""
+        return self._revoke("agent_id = ?", agent_id, core.Revoke(self.run_id, agent=agent_id))
+
+    def _revoke(self, where: str, key: str, event: core.Revoke) -> bool:
         with self._write_tx():
-            cur = self._conn.execute(
-                "UPDATE slots SET revoked = 1 WHERE agent_id = ? AND run_id = ? AND revoked = 0",
-                (agent_id, self.run_id),
-            )
-            return cur.rowcount > 0
+            before = core.State(self._clock(), tokens=self._load_tokens(where, (key,)))
+            decision = core.transition(before, event)
+            self._store_revocations(before, decision.state)
+            return decision.accepted
 
     def resolve_slot(self, slot_token: str) -> SlotIdentity | None:
         """Resolve an active ephemeral slot token to its server-bound SlotIdentity."""
@@ -514,14 +592,20 @@ class BoardStore:
         except BoardValidationError:
             return None
         with self._lock:
+            now = self._clock()
+            # Token first, then its lease. A lease only ever loses authority, so if the
+            # lease is live now it was also live when the token row was read.
+            tokens = self._load_tokens("token_sha256 = ?", (digest,))
+            view = core.State(
+                now, leases=self._load_leases([t.lease_id for t in tokens]), tokens=tokens
+            )
+            token = view.token(digest)
+            lease = view.lease(token.lease_id) if token is not None else None
+            if not core.authorizes(token, lease, self.run_id, now):
+                return None
             row = self._conn.execute(
-                "SELECT s.* FROM slots s JOIN slot_leases l ON l.lease_id=s.lease_id "
-                "WHERE s.token_sha256=? AND s.run_id=? AND s.revoked=0 AND l.state='active' "
-                "AND l.acquired_at<=? AND l.expires_at>?",
-                (digest, self.run_id, (now := self._clock()), now),
+                "SELECT * FROM slots WHERE token_sha256 = ?", (digest,)
             ).fetchone()
-        if row is None:
-            return None
         return SlotIdentity(
             run_id=str(row["run_id"]),
             agent_id=str(row["agent_id"]),
@@ -574,7 +658,7 @@ class BoardStore:
         body: str,
         norm_digest: str,
         pinned: bool,
-        event_ts: float,
+        admitted: core.State,
     ) -> BoardPost:
         created_at = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
         tags_json = json.dumps(list(tags), separators=(",", ":"), ensure_ascii=True)
@@ -587,7 +671,7 @@ class BoardStore:
             (
                 self.run_id,
                 created_at,
-                event_ts,
+                admitted.now,
                 agent_id,
                 vm_id,
                 cohort_id,
@@ -654,8 +738,8 @@ class BoardStore:
             (sig_hex, seq),
         )
         self._conn.execute(
-            "UPDATE board_meta SET post_count=post_count+1, head_sha256=? WHERE run_id=?",
-            (_post_digest(post), self.run_id),
+            "UPDATE board_meta SET post_count=?, head_sha256=? WHERE run_id=?",
+            (admitted.board(self.run_id).count, _post_digest(post), self.run_id),
         )
         return post
 
@@ -670,35 +754,8 @@ class BoardStore:
         """Accept, rate-limit, deduplicate, persist, and Ed25519-sign an agent post."""
         valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
         valid_body, norm_digest = self._validate_body(body)
-        now_ts = self._clock()
-
         with self._write_tx():
-            identity = self.resolve_slot(slot_token)
-            if identity is None:
-                raise BoardAuthError("invalid or unknown slot_token")
-            if self._min_post_interval_seconds > 0.0:
-                last_row = self._conn.execute(
-                    "SELECT event_ts FROM posts "
-                    "WHERE run_id = ? AND agent_id = ? AND pinned = 0 "
-                    "ORDER BY seq DESC LIMIT 1",
-                    (self.run_id, identity.agent_id),
-                ).fetchone()
-                if last_row is not None:
-                    elapsed = now_ts - float(last_row["event_ts"])
-                    if elapsed < self._min_post_interval_seconds:
-                        raise BoardRateLimitError(
-                            f"rate limit exceeded for agent {identity.agent_id!r}"
-                        )
-            if self._duplicate_window_seconds > 0.0:
-                cutoff = now_ts - self._duplicate_window_seconds
-                dup_row = self._conn.execute(
-                    "SELECT seq FROM posts "
-                    "WHERE run_id = ? AND agent_id = ? AND pinned = 0 "
-                    "AND body_norm_sha256 = ? AND event_ts >= ? LIMIT 1",
-                    (self.run_id, identity.agent_id, norm_digest, cutoff),
-                ).fetchone()
-                if dup_row is not None:
-                    raise BoardValidationError("duplicate post suppressed within rolling window")
+            identity, admitted = self._admit(slot_token, norm_digest, None)
             return self._insert_signed_post_in_tx(
                 agent_id=identity.agent_id,
                 vm_id=identity.vm_id,
@@ -711,8 +768,82 @@ class BoardStore:
                 body=valid_body,
                 norm_digest=norm_digest,
                 pinned=False,
-                event_ts=now_ts,
+                admitted=admitted,
             )
+
+    def _admit(
+        self, slot_token: str, norm_digest: str, evidence: core.Evidence | None
+    ) -> tuple[SlotIdentity, core.State]:
+        """Decide a token-bearing write inside the caller's transaction, or raise."""
+        identity = self.resolve_slot(slot_token)
+        if identity is None:
+            raise BoardAuthError("invalid or unknown slot_token")
+        token_id = _token_digest(slot_token.strip())
+        tokens = self._load_tokens("token_sha256 = ?", (token_id,))
+        author = identity.agent_id if evidence is None else core.COORDINATOR
+        before = core.State(
+            self._clock(),
+            leases=self._load_leases([t.lease_id for t in tokens]),
+            tokens=tokens,
+            boards=(self._load_board(author, norm_digest),),
+        )
+        limits = core.Limits(self._min_post_interval_seconds, self._duplicate_window_seconds)
+        decision = core.transition(
+            before,
+            core.Finding(self.run_id, token_id, norm_digest, limits)
+            if evidence is None
+            else core.Projection(self.run_id, token_id, norm_digest, evidence, limits),
+        )
+        if decision.outcome == "stale":
+            raise BoardAuthError("invalid or unknown slot_token")
+        if decision.outcome == "rate_limited":
+            raise BoardRateLimitError(f"rate limit exceeded for agent {identity.agent_id!r}")
+        if decision.outcome == "duplicate":
+            raise BoardValidationError("duplicate post suppressed within rolling window")
+        if not decision.accepted:
+            raise BoardValidationError(f"board write refused: {decision.outcome}")
+        return identity, decision.state
+
+    def post_receipt_note(
+        self,
+        slot_token: str,
+        body: str,
+        *,
+        evidence: core.Evidence,
+        channel: str,
+        tags: Sequence[str],
+    ) -> BoardPost:
+        """Coordinator-signed post about a receipt, on behalf of a live episode slot.
+
+        Refused when the receipt does not belong to the attempt, when the slot's lease
+        or token is stale, or when the same body was posted within the duplicate window.
+        Cohort, scope and node come from the slot, never from the caller.
+        """
+        valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
+        valid_body, norm_digest = self._validate_body(body)
+        with self._write_tx():
+            identity, admitted = self._admit(slot_token, norm_digest, evidence)
+            return self._insert_signed_post_in_tx(
+                agent_id=core.COORDINATOR,
+                vm_id=core.COORDINATOR,
+                cohort_id=identity.cohort_id,
+                node_id=identity.node_id,
+                role="investigator",
+                board_scope=identity.board_scope,
+                channel=valid_channel,
+                tags=valid_tags,
+                body=valid_body,
+                norm_digest=norm_digest,
+                pinned=False,
+                admitted=admitted,
+            )
+
+    def _extend_chain(self, norm_digest: str) -> core.State:
+        """Admit a trusted coordinator post, which needs no slot token."""
+        before = core.State(
+            self._clock(), boards=(core.Board(self.run_id, self.checkpoint().post_count),)
+        )
+        return core.transition(before, core.Note(self.run_id, norm_digest)).state
 
     def post_milestone(
         self,
@@ -728,7 +859,6 @@ class BoardStore:
             raise BoardValidationError("node_id must be 1..128 non-blank characters")
         valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
         valid_body, norm_digest = self._validate_body(body)
-        now_ts = self._clock()
         with self._write_tx():
             return self._insert_signed_post_in_tx(
                 agent_id="coordinator",
@@ -742,7 +872,7 @@ class BoardStore:
                 body=valid_body,
                 norm_digest=norm_digest,
                 pinned=True,
-                event_ts=now_ts,
+                admitted=self._extend_chain(norm_digest),
             )
 
     def post_coordinator_note(
@@ -770,7 +900,6 @@ class BoardStore:
             raise BoardValidationError(f"invalid board_scope: {board_scope!r}")
         valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
         valid_body, norm_digest = self._validate_body(body)
-        now_ts = self._clock()
         with self._write_tx():
             return self._insert_signed_post_in_tx(
                 agent_id="coordinator",
@@ -784,7 +913,7 @@ class BoardStore:
                 body=valid_body,
                 norm_digest=norm_digest,
                 pinned=False,
-                event_ts=now_ts,
+                admitted=self._extend_chain(norm_digest),
             )
 
     def _is_spectator(self, token: str | None) -> bool:
