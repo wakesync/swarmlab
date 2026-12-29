@@ -96,6 +96,7 @@ FROZEN_PATHS: tuple[str, ...] = (
     "src/swarmlab/cluster/ticket_store.py",
     "src/swarmlab/cluster/ticket_swarm.py",
     "src/swarmlab/contracts/work_ticket.py",
+    "src/swarmlab/core/live_gate.py",
     "src/swarmlab/harness/live_agent.py",
     "src/swarmlab/sandbox/_oracle.py",
     "src/swarmlab/sandbox/anti_vacuity.py",

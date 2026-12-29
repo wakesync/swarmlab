@@ -10,7 +10,8 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from swarmlab.harness.scrub import scrub_text
+from swarmlab.core.harness_grounding import assign_ref, ref_usable, route, source_for
+from swarmlab.harness.scrub import redact_text
 
 Source = Literal["a11y_ref", "pixel_fallback", "ungrounded"]
 
@@ -80,7 +81,11 @@ class A11ySnapshot:
             if count > max_elements:
                 raise ValueError("accessibility element limit exceeded")
             pending.extend((child, depth + 1) for child in node.children)
-        old = {node.node_id: ref for ref, node in previous.refs.items()} if previous else {}
+        old = (
+            {node.node_id: int(ref.removeprefix("@e")) for ref, node in previous.refs.items()}
+            if previous
+            else {}
+        )
         serial = previous._serial if previous else 0
         self._width, self._height = width, height
         refs: dict[str, A11yNode] = {}
@@ -96,11 +101,8 @@ class A11ySnapshot:
                 if w <= 0 or h <= 0 or x + w > width or y + h > height:
                     raise ValueError("invalid bounding box for viewport")
             if node.actionable:
-                ref = old.get(node.node_id)
-                if ref is None:
-                    serial += 1
-                    ref = f"@e{serial}"
-                refs[ref] = node
+                number, serial = assign_ref(old.get(node.node_id), serial)
+                refs[f"@e{number}"] = node
             nodes.extend(reversed(node.children))
         self._refs = MappingProxyType(refs)
         self._serial = serial
@@ -111,7 +113,7 @@ class A11ySnapshot:
 
     def render_refs(self) -> str:
         return "\n".join(
-            f"{ref} {json.dumps(scrub_text(node.role)[0])} {json.dumps(scrub_text(node.name)[0])}"
+            f"{ref} {json.dumps(redact_text(node.role))} {json.dumps(redact_text(node.name))}"
             for ref, node in self._refs.items()
         )
 
@@ -145,18 +147,20 @@ def ground_target(
     if type(query) is not str or len(query) > 256 or not query.strip():
         raise ValueError("invalid target query")
     target = query.strip().casefold()
-    if target.startswith("@e"):
-        if target in snapshot.refs:
-            return GroundingResult(source="a11y_ref", ref=target)
-        return GroundingResult(source="ungrounded")
+    exact = target.startswith("@e")
     matches = [
         ref
         for ref, node in snapshot.refs.items()
-        if target in (node.name.strip().casefold(), node.role.casefold())
+        if (
+            target == ref
+            if exact
+            else target in (node.name.strip().casefold(), node.role.casefold())
+        )
     ]
-    if len(matches) == 1:
+    source = route(exact, len(matches), perception is not None)
+    if source == "a11y_ref":
         return GroundingResult(source="a11y_ref", ref=matches[0])
-    if not matches and perception is not None:
+    if source == "pixel_fallback" and perception is not None:
         point = perception(snapshot, query)
         if point is not None:
             if type(point) is not tuple or len(point) != 2:
@@ -197,7 +201,7 @@ class GroundedAction(_Data):
     @classmethod
     def parse(cls, data: Mapping[str, object], snapshot: A11ySnapshot) -> Self:
         action = cls.model_validate(data)
-        if action.ref is not None and action.ref not in snapshot.refs:
+        if not ref_usable(action.ref, snapshot.refs):
             raise ValueError("unknown accessibility reference in current snapshot")
         if action.x is not None and action.y is not None:
             snapshot.check_xy(action.x, action.y)
@@ -214,8 +218,7 @@ class CuaTrajectoryStep(_Data):
 
     @model_validator(mode="after")
     def provenance(self) -> Self:
-        expected = {"click_ref": "a11y_ref", "type_ref": "a11y_ref", "click_xy": "pixel_fallback"}
-        if self.source != expected.get(self.action.kind, "ungrounded"):
+        if self.source != source_for(self.action.kind):
             raise ValueError("source does not match action")
         return self
 
@@ -229,10 +232,10 @@ def trajectory_jsonl(steps: Iterable[CuaTrajectoryStep]) -> Iterator[str]:
         step = CuaTrajectoryStep.model_validate(step.model_dump(exclude_unset=True))
         action = step.action.model_dump(exclude_none=True)
         if step.action.payload is not None:
-            action["payload"] = scrub_text(step.action.payload)[0]
+            action["payload"] = redact_text(step.action.payload)
         record = {
             "step_idx": step.step_idx,
-            "observation": scrub_text(step.observation)[0],
+            "observation": redact_text(step.observation),
             "action": action,
             "source": step.source,
         }

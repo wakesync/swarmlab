@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from swarmlab.contracts.ticket import decode, require, signed_bytes
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .ed25519 import verify
 from .redemption import Store, cas
@@ -21,7 +22,7 @@ STATUSES = {
     "released_with_conflict",
     "invalid",
 }
-TERMINAL = ("decided", "settled_with_conflict", "released_with_conflict")
+
 MAX_BATCH = 16  # §7.3: at most 16 objects per request
 
 
@@ -47,7 +48,13 @@ class Outbox:
             row = self.store.sql(
                 "SELECT chain FROM journal_chain WHERE lsn=?", (hw["lsn"],)
             ).fetchone()
-            if not row or row[0] != hw["chain"] or hw["epoch"] > self.store.epoch:
+            if (
+                not row
+                or protocol.anchor_step(
+                    (hw["lsn"], hw["chain"], hw["epoch"]), row[0], self.store.epoch
+                )
+                == "diverged"
+            ):
                 self.retired = True
                 raise ValueError("divergent journal")
             self.anchor = hw
@@ -81,7 +88,8 @@ class Outbox:
         for result in results:
             oid, status = result["id"], result["status"]
             row = rows[oid]
-            if status in ("stored", "duplicate") and row["kind"] == "commit" and not self.retired:
+            step = protocol.reply_step(row["kind"], status, self.retired)
+            if step == "authorize":
                 with s.tx("N", "stored"):
                     cas(
                         s.sql(
@@ -90,7 +98,7 @@ class Outbox:
                         )
                     )
                 allowed.add(oid)
-            elif status in TERMINAL:
+            elif step == "decide":
                 if status != "decided":
                     self.alerts.add(oid)
                 try:
@@ -99,13 +107,16 @@ class Outbox:
                     # Unusable D: log only, the row stays eligible with the same bytes.
                     self.alerts.add(oid)
                     continue
-                if self.matches(row, d):
+                decision = protocol.decision_step(
+                    status, d["path"], self.matches(row, d), self.retired
+                )
+                if decision == "ack":
                     try:
                         self.ack(row, d, result["d"])
                     except (ValueError, KeyError):
                         # Failed W6 check or local transaction: nothing changed, stays eligible.
                         self.alerts.add(oid)
-                elif status != "decided" and d["path"] != "conflict_held" and not self.retired:
+                elif decision == "park":
                     # Verified terminal D for another object of this K: this row is the
                     # conflicting secondary submission. Park it for operator review.
                     self.alerts.add(oid)
@@ -118,7 +129,7 @@ class Outbox:
                         )
                 else:
                     self.alerts.add(oid)
-            elif status != "stored":
+            elif step == "alert":
                 self.alerts.add(oid)
         self.rotate(rows)
         return allowed

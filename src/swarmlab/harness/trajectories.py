@@ -23,6 +23,13 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.ledger import TRAJECTORIES_DIR
 from swarmlab.contracts.preferences import preference_lines
+from swarmlab.core.harness_grounding import (
+    first_mismatch,
+    may_scrub,
+    readdress,
+    reward_class,
+    reward_classes,
+)
 from swarmlab.harness.scrub import scrub_text, scrub_trajectory
 
 REWARD_HOSTILE = -1.0
@@ -32,8 +39,17 @@ REWARD_FAIL = 0.0
 REWARD_PASS_NON_IMPROVING = 0.1
 REWARD_PASS_DUPLICATE = 0.0
 REWARD_PASS_BASELINE = 1.0
-REWARD_MAX = 2.0
 _REL_DELTA_FLOOR = 1e-9
+# "improving" is the one class with a range: (1.0, 2.0], or 1.0 if the gain rounds away.
+_FIXED_REWARDS = {
+    "hostile": REWARD_HOSTILE,
+    "vacuous": REWARD_VACUOUS,
+    "error": REWARD_ERROR,
+    "fail": REWARD_FAIL,
+    "duplicate": REWARD_PASS_DUPLICATE,
+    "baseline": REWARD_PASS_BASELINE,
+    "flat": REWARD_PASS_NON_IMPROVING,
+}
 
 
 def compute_reward_scalar(
@@ -65,29 +81,40 @@ def compute_reward_scalar(
     """
     if not math.isfinite(marginal_delta) or marginal_delta < 0.0:
         raise ValueError(f"marginal_delta must be finite and >= 0, got {marginal_delta!r}")
-    if verdict is Verdict.REJECTED_HOSTILE:
-        return REWARD_HOSTILE
-    if verdict is Verdict.REJECTED_VACUOUS:
-        return REWARD_VACUOUS
-    if verdict in (Verdict.ERROR, Verdict.TIMEOUT):
-        return REWARD_ERROR
-    if verdict is Verdict.FAIL:
-        return REWARD_FAIL
-    if verdict is not Verdict.PASS:
-        raise ValueError(f"Unsupported verdict: {verdict}")
+    earned = reward_class(
+        verdict,
+        improving=marginal_delta > 0.0,
+        referenced=reference_best is not None,
+        promoted=promoted,
+        duplicate=is_duplicate,
+    )
+    if earned in _FIXED_REWARDS:
+        return _FIXED_REWARDS[earned]
+    if earned == "invalid" or reference_best is None:
+        raise ValueError("marginal_delta > 0 requires a reference_best frontier value")
+    if not math.isfinite(reference_best):
+        raise ValueError(f"reference_best must be finite, got {reference_best!r}")
+    rel_delta = marginal_delta / max(abs(reference_best), _REL_DELTA_FLOOR)
+    return REWARD_PASS_BASELINE + min(1.0, max(0.0, rel_delta))
 
-    if marginal_delta > 0.0:
-        if reference_best is None:
-            raise ValueError("marginal_delta > 0 requires a reference_best frontier value")
-        if not math.isfinite(reference_best):
-            raise ValueError(f"reference_best must be finite, got {reference_best!r}")
-        rel_delta = marginal_delta / max(abs(reference_best), _REL_DELTA_FLOOR)
-        return REWARD_PASS_BASELINE + min(1.0, max(0.0, rel_delta))
-    if is_duplicate:
-        return REWARD_PASS_DUPLICATE
-    if promoted and reference_best is None:
-        return REWARD_PASS_BASELINE
-    return REWARD_PASS_NON_IMPROVING
+
+def reward_matches_record(record: TrajectoryRecord, *, tolerance: float) -> bool:
+    """Whether ``compute_reward_scalar`` can give this reward for the stored verdict and delta.
+
+    The reference metric, promotion and duplicate flags are not stored. So an improving
+    reward is only held to the largest value its delta can earn, which is the one for a
+    reference near zero. The choice between the non-improving PASS rewards stays unchecked.
+    """
+    reward, delta = record.reward_scalar, record.marginal_delta
+    if not math.isfinite(reward) or not math.isfinite(delta) or delta < 0.0:
+        return False
+    ceiling = REWARD_PASS_BASELINE + min(1.0, delta / _REL_DELTA_FLOOR)
+    return any(
+        math.isclose(reward, _FIXED_REWARDS[name], abs_tol=tolerance)
+        if name in _FIXED_REWARDS
+        else REWARD_PASS_BASELINE - tolerance <= reward <= ceiling + tolerance
+        for name in reward_classes(record.verdict, delta > 0.0)
+    )
 
 
 def prompt_sha256(prompt_text: str) -> str:
@@ -117,14 +144,14 @@ def build_trajectory(
     The identifier is computed by ``swarmlab.contracts.hashing.compute_trajectory_id``
     after scrubbing, and the record is bound to ``receipt.receipt_id``.
     """
-    if attempt.attempt_id != receipt.attempt_id:
-        raise ValueError(
-            f"Attempt ID mismatch: attempt={attempt.attempt_id} receipt={receipt.attempt_id}"
-        )
-    if attempt.problem_id != receipt.problem_id:
-        raise ValueError(
-            f"Problem ID mismatch: attempt={attempt.problem_id} receipt={receipt.problem_id}"
-        )
+    pairs = (
+        ("Attempt", attempt.attempt_id, receipt.attempt_id),
+        ("Problem", attempt.problem_id, receipt.problem_id),
+    )
+    mismatch = first_mismatch(pairs)
+    if mismatch is not None:
+        left, right = next((a, b) for name, a, b in pairs if name == mismatch)
+        raise ValueError(f"{mismatch} ID mismatch: attempt={left} receipt={right}")
 
     reward_scalar = compute_reward_scalar(
         receipt.verdict,
@@ -163,16 +190,13 @@ def _prepare_scrubbed_records(
 ) -> list[TrajectoryRecord]:
     prepared: list[TrajectoryRecord] = []
     for record in records:
-        if not record.scrubbed:
-            if not scrub_on_fly:
-                raise ValueError(
-                    f"Refusing to export unscrubbed trajectory {record.trajectory_id}; "
-                    "scrub it first or pass scrub_on_fly=True"
-                )
-            prepared.append(scrub_trajectory(record))
-        else:
-            # Idempotent defense-in-depth pass guarantees no raw secrets reach disk.
-            prepared.append(scrub_trajectory(record))
+        if not may_scrub(record.scrubbed, scrub_on_fly):
+            raise ValueError(
+                f"Refusing to export unscrubbed trajectory {record.trajectory_id}; "
+                "scrub it first or pass scrub_on_fly=True"
+            )
+        # Also for scrubbed records: an idempotent defense-in-depth pass.
+        prepared.append(scrub_trajectory(record))
     return prepared
 
 
@@ -244,8 +268,23 @@ class TrajectoryStore:
         different content under an existing ID, or a record whose ID does not
         match its content, raises ``TrajectoryIntegrityError`` and leaves the
         stored file untouched.
+
+        ``scrub_on_fly`` stores an unscrubbed record under the ID of its scrubbed
+        content, because the ID covers the text and the flag. The given ID must
+        always match the content as given: scrubbing maps many records to one, so a
+        match after scrubbing proves nothing about the source.
         """
         scrubbed = _prepare_scrubbed_records([record], scrub_on_fly=scrub_on_fly)[0]
+        address_ok = record.trajectory_id == compute_trajectory_id(record)
+        if readdress(record.scrubbed, scrub_on_fly, address_ok):
+            scrubbed = scrubbed.model_copy(
+                update={"trajectory_id": compute_trajectory_id(scrubbed)}
+            )
+        elif not address_ok:
+            raise TrajectoryIntegrityError(
+                f"Refusing to overwrite or store trajectory {record.trajectory_id[:80]!r}: "
+                "the ID does not match the content as given"
+            )
         validate_trajectory_id(scrubbed.trajectory_id)
         try:
             return self._ledger.save_trajectory(scrubbed)
@@ -280,7 +319,11 @@ class TrajectoryExporter:
         *,
         scrub_on_fly: bool = False,
     ) -> int:
-        """Write scrubbed TrajectoryRecords as JSONL ready for GRPO/RLVR training."""
+        """Write scrubbed TrajectoryRecords as JSONL ready for GRPO/RLVR training.
+
+        A row keeps the ID of its source record even if redaction changed it, so that
+        release lineage still resolves. The pilot loader refuses such a row.
+        """
         prepared = _prepare_scrubbed_records(records, scrub_on_fly=scrub_on_fly)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(rec.model_dump(mode="json"), sort_keys=True) for rec in prepared]
