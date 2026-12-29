@@ -1,0 +1,553 @@
+"""Thin handoff: independent relation, Quint traces, and the real session on fake commands."""
+
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from swarmlab.core.firecracker_thin_handoff import (
+    GUESTS,
+    Handoff,
+    HandoffError,
+    Lifecycle,
+    Model,
+    advance,
+    retirement,
+)
+from swarmlab.core.itf import replay_itf_trace
+from swarmlab.sandbox import firecracker as fc
+from swarmlab.sandbox import thin_storage as thin
+from test_thin_storage import Env, Kernel
+from test_thin_storage import env as env
+
+SPEC = Path(__file__).resolve().parents[1] / "specs/quint/firecracker_thin_handoff.qnt"
+OPEN = ("fresh", "staged", "allowed", "booted")
+RETIRING = ("tearing_down", "quarantined")
+ABSENT = ("absent", "", False)
+
+type Guest = tuple[str, int, str, bool, bool]  # phase, disk, vmm, policy, drive
+type Disk = tuple[str, str, bool]  # phase, owner, mapped
+
+
+@dataclass(frozen=True)
+class View:
+    guests: tuple[Guest, ...]
+    disks: tuple[Disk, ...]
+    pending: frozenset[int]
+    cursor: int
+    event: str
+
+    def attached(self, i: int) -> bool:
+        return any(g[1] == i and g[2] == "attached" for g in self.guests)
+
+    def guest(self, n: int, g: Guest, event: str) -> "View":
+        guests = tuple(g if k == n else old for k, old in enumerate(self.guests))
+        return replace(self, guests=guests, event=event)
+
+    def disk(self, i: int, d: Disk, event: str) -> "View":
+        disks = tuple(d if k == i else old for k, old in enumerate(self.disks, 2))
+        return replace(self, disks=disks, event=event)
+
+
+def view(m: Model) -> View:
+    by_id = {d.id: d for d in m.pool.devices}
+    disks = [by_id.get(i) for i in (2, 3)]
+    return View(
+        tuple((g.handoff.phase, g.handoff.disk, g.vmm, g.policy, g.drive) for g in m.guests),
+        tuple((d.phase, d.owner, d.mapped) if d else ABSENT for d in disks),
+        m.pending,
+        m.pool.next_id,
+        m.event,
+    )
+
+
+def expected(v: View) -> Iterator[View]:
+    """The fixed Quint relation, transcribed without the reducer or the pool code."""
+    for n, (phase, disk, vmm, policy, drive) in enumerate(v.guests):
+        name = "ab"[n]
+        if phase == "fresh" and vmm == "none":
+            yield v.guest(n, (phase, disk, "running", policy, drive), "launch")
+        if (
+            phase == "fresh"
+            and vmm == "running"
+            and v.cursor < 4
+            and all(d[1] != name for d in v.disks)
+        ):
+            for event, left in (
+                ("snapshot", ("active", name, True)),
+                ("rolledBack", ABSENT),
+                ("unacknowledged", ("tearing_down", name, False)),
+                ("stuck", ("quarantined", name, True)),
+            ):
+                after = replace(v.disk(v.cursor, left, event), cursor=v.cursor + 1)
+                if event == "snapshot":
+                    after = after.guest(n, ("staged", v.cursor, vmm, policy, drive), event)
+                yield after
+        if phase == "staged" and vmm == "running":
+            yield v.guest(n, ("allowed", disk, vmm, True, drive), "allow")
+        if phase == "allowed":
+            yield v.guest(n, ("booted", disk, vmm, policy, True), "boot")
+        if drive and vmm == "running" and v.disks[disk - 2][2]:
+            yield v.guest(n, (phase, disk, "attached", policy, drive), "open")
+        if vmm in ("running", "attached"):
+            yield v.guest(n, (phase, disk, "dead", policy, drive), "exit")
+        if phase in OPEN and vmm != "none":
+            queue = v.pending | {disk} if disk else v.pending
+            closed = v.guest(n, ("closed", disk, "dead", policy, drive), "close")
+            yield replace(closed, pending=queue)
+            unsure = v.guest(n, ("uncertain", disk, vmm, policy, drive), "abandon")
+            yield replace(unsure, pending=queue)
+    for i, (phase, owner, mapped) in enumerate(v.disks, 2):
+        if i in v.pending:
+            after = v.disk(i, ("tearing_down", owner, mapped), "retire")
+            yield replace(after, pending=v.pending - {i})
+        if phase in RETIRING and mapped:
+            yield v.disk(i, ("quarantined", owner, True), "refuse")
+            if not v.attached(i):
+                yield v.disk(i, (phase, owner, False), "unmap")
+        if phase in RETIRING and not mapped:
+            yield v.disk(i, ABSENT, "delete")
+    if any(g[2] != "none" for g in v.guests):
+        for event in ("restart", "restartKilled"):
+            guests = tuple(
+                g
+                if g[2] == "none"
+                else (
+                    "lost" if g[0] in OPEN else g[0],
+                    g[1],
+                    "dead" if event == "restartKilled" else g[2],
+                    *g[3:],
+                )
+                for g in v.guests
+            )
+            disks = tuple(("tearing_down", *d[1:]) if d[0] == "active" else d for d in v.disks)
+            yield View(guests, disks, frozenset(), v.cursor, event)
+
+
+def check(v: View) -> None:
+    bound = [g for g in v.guests if g[1]]
+    for i, (phase, _, mapped) in enumerate(v.disks, 2):
+        holders = [g for g in bound if g[1] == i and (g[0] in OPEN or g[2] == "attached")]
+        assert len(holders) <= 1
+        assert mapped or not v.attached(i)
+        if phase == "active":
+            assert i in v.pending or any(g[0] in OPEN for g in holders)
+        assert (phase == "absent" and not v.attached(i)) or i < v.cursor
+    for phase, disk, vmm, policy, drive in v.guests:
+        if phase in OPEN and disk:
+            assert v.disks[disk - 2][0] == "active" and v.disks[disk - 2][2]
+        assert policy or not (drive or vmm == "attached")
+        assert phase != "closed" or vmm in ("none", "dead")
+
+
+def parity(machine: Lifecycle, m: Model) -> set[Model]:
+    v = view(m)
+    check(v)
+    assert m.pool.get(1).refs == sum(d != ABSENT for d in v.disks)
+    after = {machine.step(m, a) for a in machine.actions(m)}
+    views = {view(n) for n in after}
+    assert views == set(expected(v)) and len(views) == len(after)
+    return after
+
+
+def test_exhaustive() -> None:
+    machine = Lifecycle()
+    # No guard reads the event, so one representative per state suffices.
+    todo = {machine.initial()}
+    seen: set[Model] = set()
+    while todo:
+        m = todo.pop()
+        seen.add(m)
+        todo |= {replace(n, event="") for n in parity(machine, m)} - seen
+    assert len(seen) == 31110
+
+
+def simulate(out: Path, *args: str) -> tuple[int, list[Path]]:
+    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    assert quint, "Quint not installed"
+    command = [quint, "run", str(SPEC), "--backend=rust", "--n-threads=1", "--seed=35"]
+    command += ["--max-steps=40", f"--out-itf={out}/trace_{{seq}}.json", "--verbosity=0", *args]
+    code = subprocess.run(command, capture_output=True, timeout=90).returncode
+    return code, sorted(out.glob("*.json"))
+
+
+def test_replay(tmp_path: Path) -> None:
+    code, paths = simulate(tmp_path, "--max-samples=300", "--n-traces=300")
+    assert code == 0 and len(paths) == 300
+    machine = Lifecycle()
+    seen: list[str] = []
+
+    def visit(m: Model) -> None:
+        parity(machine, m)
+        seen.append(m.event)
+
+    for path in paths:
+        replay_itf_trace(machine, path.read_text(), visit=visit)
+    assert len(seen) == 300 * 41
+    assert set(seen) == {
+        *("", "launch", "snapshot", "rolledBack", "unacknowledged", "stuck", "allow", "boot"),
+        *("open", "exit", "close", "abandon", "retire", "refuse", "unmap", "delete"),
+        *("restart", "restartKilled"),
+    }
+
+
+def from_row(row: dict[str, Any]) -> View:
+    s = row["s"]
+    guests, disks = dict(s["guests"]["#map"]), [d for _, d in s["disks"]["#map"]]
+    return View(
+        tuple(
+            (g["phase"], int(g["disk"]["#bigint"]), g["vmm"], g["policy"], g["drive"])
+            for g in (guests["a"], guests["b"])
+        ),
+        tuple((d["phase"], d["owner"], d["mapped"]) for d in disks),
+        frozenset(int(i["#bigint"]) for i in s["pending"]["#set"]),
+        int(s["cursor"]["#bigint"]),
+        s["event"],
+    )
+
+
+FAULTS = re.findall(r"action (buggy\w+)", SPEC.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_fault_rejected_at_first_bad_edge(fault: str, tmp_path: Path) -> None:
+    invariants = re.findall(r"val (inv_\w+)", SPEC.read_text(encoding="utf-8"))
+    code, paths = simulate(
+        tmp_path, "--max-samples=2000", f"--step={fault}", "--invariants", *invariants
+    )
+    assert code == 1 and len(paths) == 1
+    text = paths[0].read_text()
+    rows = [from_row(row) for row in json.loads(text)["states"]]
+    with pytest.raises(AssertionError):
+        check(rows[-1])
+    bad = next(n for n in range(1, len(rows)) if rows[n] not in set(expected(rows[n - 1])))
+    with pytest.raises(ValueError, match=rf"^step {bad}: "):
+        replay_itf_trace(Lifecycle(), text)
+
+
+def test_fault_list() -> None:
+    assert len(FAULTS) == 9
+
+
+def test_reducer_edges() -> None:
+    fresh = Handoff()
+    for op in ("bind", "allow", "unknown"):
+        with pytest.raises(HandoffError):
+            advance(fresh, op, 2)
+    with pytest.raises(HandoffError):
+        advance(advance(fresh, "stage"), "bind", 0)
+    assert advance(fresh, "boot") == fresh and retirement(advance(fresh, "close")) is None
+    staged = advance(advance(fresh, "stage"), "bind", 2)
+    assert retirement(staged) is None
+    for first, second in (("close", "abandon"), ("abandon", "close")):
+        closed = advance(staged, first)
+        assert retirement(closed) == 2 and advance(closed, second) == closed
+        with pytest.raises(HandoffError):
+            advance(closed, "boot")
+
+
+class OpenKernel(Kernel):
+    """Refuses to remove a mapper that a VMM holds open, as dmsetup does without --force."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open: set[int] = set()
+
+    def __call__(self, args: list[str]) -> str:
+        if args[1] == "remove":
+            assert args[2:] == [args[-1]], "never forced or deferred"
+            if int(args[-1].split("-")[-1]) in self.open:
+                self.history.append(args)
+                raise OSError(16, "busy")
+        return super().__call__(args)
+
+
+class Host:
+    """Real sessions and a real pool. Only the VMM, cgroup files and dmsetup are fake."""
+
+    def __init__(self, env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+        old, _, image, self.node = env
+        old.close()
+        self.root = image.parent
+        self.image = image
+        self.kernel = OpenKernel()
+        self.pool = thin.DmThinPool(
+            thin.ThinPoolConfig("test", self.root / "host-journal"), self.kernel, initialize=True
+        )
+        assert self.pool.import_base(image) == 1
+        self.vms: dict[int, fc.FirecrackerInteractiveSession] = {}
+        clock = Mock()
+        clock.monotonic.side_effect = iter(range(10**9)).__next__
+        monkeypatch.setattr(fc, "time", clock)
+        self.policy = Mock()
+        monkeypatch.setattr(fc.subprocess, "run", self.policy)
+        monkeypatch.setattr(fc.FirecrackerInteractiveSession, "validate_thin_policy", Mock())
+        monkeypatch.setattr(fc.FirecrackerInteractiveSession, "stage_readonly", Mock())
+        monkeypatch.setattr(
+            fc.FirecrackerInteractiveSession, "_rpc", Mock(side_effect=OSError("no guest"))
+        )
+        self.api = Mock()
+        monkeypatch.setattr(fc.FirecrackerInteractiveSession, "api", self.api)
+
+    def launch(self, n: int = 0) -> fc.FirecrackerInteractiveSession:
+        true = Path("/bin/true")
+        vm = fc.FirecrackerInteractiveSession(
+            *(GUESTS[n], self.root, true, self.image, self.image, 1, 128, None),
+            jailer=true,
+            jailer_uid=9876,
+            jailer_gid=9876,
+            cgroup_root=self.root / "cg",
+        )
+        vm.run_dir.mkdir(parents=True, exist_ok=True)
+        assert vm.cgroup_dir
+        vm.cgroup_dir.mkdir(parents=True, exist_ok=True)
+        self.populate(vm, True)
+        vm._vmm_pid = 42
+        self.vms[n] = vm
+        return vm
+
+    def populate(self, vm: fc.FirecrackerInteractiveSession, alive: bool) -> None:
+        # No cgroup.kill file here, so killing a populated cgroup fails.
+        assert vm.cgroup_dir
+        (vm.cgroup_dir / "cgroup.events").write_text(f"populated {int(alive)}\n")
+        (vm.cgroup_dir / "cgroup.procs").write_text("42\n" if alive else "")
+
+    def gone(self, vm: fc.FirecrackerInteractiveSession) -> None:
+        assert vm.cgroup_dir
+        shutil.rmtree(vm.cgroup_dir, ignore_errors=True)
+        self.kernel.open.discard(vm._thin.disk)
+
+    def reopen(self) -> None:
+        self.pool.close()
+        self.pool = thin.DmThinPool(self.pool.config, self.kernel)
+
+    def stage(self, n: int, fault: str = "") -> None:
+        vm = self.vms[n]
+        self.kernel.fail = {"rolledBack": "create", "unacknowledged": "message"}.get(fault, "")
+        staged = self.node.side_effect
+        if fault == "stuck":
+            self.node.side_effect, self.kernel.busy = OSError("node"), True
+        try:
+            if fault:
+                with pytest.raises(OSError):
+                    vm.stage_work_disk_thin(self.pool, 1)
+            else:
+                assert vm.stage_work_disk_thin(self.pool, 1) == vm.run_dir / "work.ext4"
+        finally:
+            self.node.side_effect, self.kernel.fail, self.kernel.busy = staged, "", False
+
+
+@pytest.fixture
+def host(env: Env, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
+    h = Host(env, monkeypatch)
+    yield h
+    h.pool.close()
+
+
+def swept(machine: Lifecycle, m: Model, confirmed: set[int]) -> Model:
+    """What one full maintenance pass does, as model steps."""
+    for i in sorted(m.pending):
+        m = machine.step(m, ("retire", i))
+    for d in m.pool.devices:
+        # An unacknowledged create stays for the operator.
+        if d.phase not in RETIRING or d.id not in confirmed:
+            continue
+        if view(m).attached(d.id):
+            m = machine.step(m, ("refuse", d.id))
+        else:
+            m = machine.step(machine.step(m, ("unmap", d.id)), ("delete", d.id))
+    return m
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_session_and_pool_follow_the_model(host: Host, seed: int) -> None:
+    rng = random.Random(seed)
+    machine = Lifecycle()
+    m = machine.initial()
+    for _ in range(16):
+        choices = [a for a in machine.actions(m) if a[0] not in ("retire", "refuse", "delete")]
+        choices = [a for a in choices if a[0] != "unmap"] + [("sweep", 0)]
+        # Restarts end sessions, so keep them rare enough for full lifecycles.
+        op, n = rng.choices(choices, [1 if a[0].startswith("restart") else 4 for a in choices])[0]
+        vm = host.vms.get(n)
+        if op == "sweep":
+            m = swept(machine, m, host.pool.confirmed)
+            host.pool.sweep()
+        elif op.startswith("restart"):
+            confirmed = set(host.pool.confirmed)
+            m = swept(machine, machine.step(m, (op, n)), confirmed)
+            if op == "restartKilled":
+                for session in host.vms.values():
+                    host.gone(session)
+            host.vms.clear()
+            host.reopen()
+        else:
+            m = machine.step(m, (op, n))
+            if op == "launch":
+                host.launch(n)
+            elif op == "open":
+                host.kernel.open.add(m.guests[n].handoff.disk)
+            elif op in ("snapshot", "rolledBack", "unacknowledged", "stuck"):
+                host.stage(n, "" if op == "snapshot" else op)
+            elif op == "exit":
+                host.kernel.open.discard(m.guests[n].handoff.disk)
+                if vm is not None:
+                    host.populate(vm, False)
+            else:
+                assert vm is not None
+                if op == "allow":
+                    vm.allow_thin_disk(host.image.parent / "disks" / f"work-{vm._thin.disk}")
+                elif op == "boot":
+                    vm.boot()
+                else:
+                    if op == "close":
+                        host.gone(vm)
+                    vm.close()
+                    assert vm.teardown_clean == (op == "close")
+        assert host.pool.state == m.pool and host.pool._pending == m.pending
+        for k, session in host.vms.items():
+            assert session._thin == m.guests[k].handoff
+            refuse_disabled(host, session)
+
+
+def refuse_disabled(host: Host, vm: fc.FirecrackerInteractiveSession) -> None:
+    before = (host.pool.state, len(host.kernel.history), host.api.call_count)
+    calls, handoff = host.policy.call_count, vm._thin
+    if handoff.phase != "fresh":
+        with pytest.raises(RuntimeError):
+            vm.stage_work_disk_thin(host.pool, 1)
+    if handoff.phase != "staged":
+        with pytest.raises(HandoffError):
+            vm.allow_thin_disk(vm.run_dir / "work.ext4")
+    if handoff.phase not in ("fresh", "allowed"):
+        with pytest.raises(HandoffError):
+            vm.boot()
+    assert before == (host.pool.state, len(host.kernel.history), host.api.call_count)
+    assert calls == host.policy.call_count and vm._thin == handoff
+
+
+@pytest.fixture(autouse=True)
+def block_nodes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Paths under disks/ are block nodes of the mapper they name."""
+    original = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        if path.parent == tmp_path / "disks":
+            minor = int(path.name.split("-")[-1])
+            return Mock(st_mode=0o060600, st_rdev=os.makedev(253, minor))
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+@pytest.mark.parametrize("fault", ["rolledBack", "unacknowledged", "stuck"])
+def test_failed_snapshot_is_never_bound(host: Host, fault: str) -> None:
+    vm = host.launch()
+    host.stage(0, fault)
+    assert vm._thin == Handoff() and vm._thin_pool is None
+    if fault == "rolledBack":
+        # The ID is spent, the next attempt gets a fresh one.
+        host.stage(0)
+        assert vm._thin.disk == 3
+    else:
+        # The leftover still owns the jail path, so a retry cannot double-bind it.
+        with pytest.raises(ValueError, match="unsafe jail target"):
+            vm.stage_work_disk_thin(host.pool, 1)
+    vm.close()
+    assert host.pool._pending == ({3} if fault == "rolledBack" else set())
+    host.pool.sweep()
+    left = [d.id for d in host.pool.state.devices if d.parent]
+    assert left == ([2] if fault == "unacknowledged" else [])
+
+
+def test_failed_policy_blocks_boot(host: Host) -> None:
+    vm = host.launch()
+    host.stage(0)
+    host.policy.side_effect = subprocess.CalledProcessError(1, "policy")
+    with pytest.raises(subprocess.CalledProcessError):
+        vm.allow_thin_disk(host.root / "disks" / "work-2")
+    with pytest.raises(HandoffError, match="boot refused while staged"):
+        vm.boot()
+    host.api.assert_not_called()
+    vm.close()
+    assert host.pool._pending == {2}
+
+
+def test_failed_kill_queues_but_never_frees_an_open_device(host: Host) -> None:
+    vm = host.launch()
+    host.stage(0)
+    vm.allow_thin_disk(host.root / "disks" / "work-2")
+    assert host.policy.call_args.args[0][-2:] == ["253", "2"]
+    vm.boot()
+    host.kernel.open.add(2)
+    enqueue = Mock(wraps=host.pool.enqueue_retirement)
+    host.pool.enqueue_retirement = enqueue
+    vm.close()
+    vm.close()
+    enqueue.assert_called_once_with(2)
+    assert vm._thin == Handoff("uncertain", 2) and not vm.teardown_clean and vm.jail_dir.exists()
+    for _ in range(2):
+        assert host.pool.sweep() == ()
+        assert 2 in host.kernel.ids and "swl-test-2" in host.kernel.maps
+    # Restart loses the session. The survivor keeps its ID, the next guest gets another one.
+    host.reopen()
+    assert host.pool.state.get(2).phase == "quarantined" and "swl-test-2" in host.kernel.maps
+    host.launch(1)
+    host.stage(1)
+    assert host.vms[1]._thin.disk == 3
+    host.kernel.open.clear()
+    assert host.pool.sweep() == (2,) and host.kernel.ids == {1, 3}
+
+
+def test_restart_before_the_queue_is_swept(host: Host) -> None:
+    vm = host.launch()
+    host.stage(0)
+    vm.close()
+    assert host.pool._pending == {2} and host.pool.state.get(2).phase == "active"
+    host.reopen()
+    assert host.kernel.ids == {1} and host.pool.state.next_id == 3
+
+
+@pytest.mark.parametrize("error", [RuntimeError("kill"), KeyboardInterrupt()])
+def test_exception_inside_close_still_queues(
+    host: Host, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    vm = host.launch()
+    host.stage(0)
+    closed = Mock()
+    vm._on_close = closed
+    monkeypatch.setattr(vm, "_kill_vmm", Mock(side_effect=error))
+    with pytest.raises(type(error)):
+        vm.close()
+    vm.close()
+    assert vm._thin == Handoff("uncertain", 2) and host.pool._pending == {2}
+    closed.assert_called_once_with(False)
+
+
+def test_bridge_failure_still_queues(host: Host) -> None:
+    vm = host.launch()
+    host.stage(0)
+    bridge = Mock()
+    bridge.close.side_effect = RuntimeError("bridge")
+    vm._bridge = bridge
+    host.gone(vm)
+    with pytest.raises(RuntimeError, match="bridge"):
+        vm.close()
+    assert vm._thin == Handoff("closed", 2) and host.pool._pending == {2}
+
+
+def test_session_without_thin_disk_boots_and_closes(host: Host) -> None:
+    vm = host.launch()
+    vm.boot()
+    assert host.api.call_args.args[1] == "/actions" and vm._thin == Handoff()
+    vm.close()
+    assert not host.pool._pending

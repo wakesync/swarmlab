@@ -16,6 +16,7 @@ FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+HANDOFF = "firecracker_thin_handoff"
 LIFECYCLES = (
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -26,6 +27,7 @@ LIFECYCLES = (
     FLEET,
     "worker_witness_pool",
     HIBERNATION,
+    HANDOFF,
 )
 
 
@@ -123,6 +125,15 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_one_live_guest step=buggyShareStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyForceStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyDeleteStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_bound_snapshot_not_retired step=buggyRetireStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_policy_before_boot step=buggyPolicyStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggySkipStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggyForgetStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_no_live_id_reuse step=buggyReuseStep seed=35 exit=1",
+        f"PASS counterexample {HANDOFF} inv_clean_close_means_vmm_gone step=buggyCleanStep seed=35 exit=1",
     }
 
 

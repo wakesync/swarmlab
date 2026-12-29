@@ -24,6 +24,7 @@ NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+HANDOFF = "firecracker_thin_handoff"
 FIXED = {
     "relay_lineage": (
         (
@@ -182,6 +183,30 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    HANDOFF: (
+        (
+            "inv_one_live_guest",
+            "inv_open_device_stays_mapped",
+            "inv_bound_snapshot_not_retired",
+            "inv_policy_before_boot",
+            "inv_active_snapshot_accounted",
+            "inv_no_live_id_reuse",
+            "inv_clean_close_means_vmm_gone",
+        ),
+        (
+            "bothAttached",
+            "partialLeftover",
+            "retriedAfterRollback",
+            "closedWithoutPolicy",
+            "cleanQueued",
+            "queuedWhileAttached",
+            "openedAfterGivingUp",
+            "refusedWhileAttached",
+            "reclaimedAfterUncertain",
+            "survivedRestart",
+            "freshIdBesideSurvivor",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
@@ -242,6 +267,15 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (HANDOFF, "buggyShareStep", 35, "inv_one_live_guest"),
+    (HANDOFF, "buggyForceStep", 35, "inv_open_device_stays_mapped"),
+    (HANDOFF, "buggyDeleteStep", 35, "inv_open_device_stays_mapped"),
+    (HANDOFF, "buggyRetireStep", 35, "inv_bound_snapshot_not_retired"),
+    (HANDOFF, "buggyPolicyStep", 35, "inv_policy_before_boot"),
+    (HANDOFF, "buggySkipStep", 35, "inv_active_snapshot_accounted"),
+    (HANDOFF, "buggyForgetStep", 35, "inv_active_snapshot_accounted"),
+    (HANDOFF, "buggyReuseStep", 35, "inv_no_live_id_reuse"),
+    (HANDOFF, "buggyCleanStep", 35, "inv_clean_close_means_vmm_gone"),
 )
 
 

@@ -35,6 +35,7 @@ from typing import Literal, Self, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.contracts.models import HostTelemetry, SandboxKind
+from swarmlab.core.firecracker_thin_handoff import Handoff, advance, retirement
 from swarmlab.sandbox.openswarm import HOST_PATH, ZERO_CHUNK, read_sparse, scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.storage_hygiene import ScratchRule, SweepReport, sweep_stale_artifacts
@@ -1396,7 +1397,8 @@ class FirecrackerInteractiveSession:
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
         self.thin_work = False
-        self._thin_disk: tuple[DmThinPool, int] | None = None
+        self._thin_pool: DmThinPool | None = None
+        self._thin = Handoff()
         self.chroot_base = chroot_base.resolve()
         self.firecracker = firecracker.resolve(strict=True)
         self.kernel = kernel.resolve(strict=True)
@@ -1686,13 +1688,12 @@ class FirecrackerInteractiveSession:
 
     def stage_work_disk_thin(self, pool: DmThinPool, base: int) -> Path:
         """Opt in after jail creation, instead of copy staging, before boot."""
-        if not self.jailed or self._closed or self._thin_disk is not None:
+        if not self.jailed or self._closed:
             raise RuntimeError("thin disk requires a fresh jail")
+        staging = advance(self._thin, "stage")
         target = self.run_dir / "work.ext4"
-        self._thin_disk = (
-            pool,
-            pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid),
-        )
+        disk = pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid)
+        self._thin_pool, self._thin = pool, advance(staging, "bind", disk)
         return target
 
     @staticmethod
@@ -1708,6 +1709,7 @@ class FirecrackerInteractiveSession:
                 raise RuntimeError("untrusted thin device policy path")
 
     def allow_thin_disk(self, disk: Path) -> None:
+        allowed = advance(self._thin, "allow")
         cg = self.cgroup_dir
         if (
             cg is None
@@ -1726,6 +1728,7 @@ class FirecrackerInteractiveSession:
             check=True,
             timeout=10,
         )
+        self._thin = allowed
 
     def populate_thin_workspace(self, workspace: Path, *, timeout_s: float = 300) -> None:
         # Never mount guest filesystems on the host. Stream a bounded chunk per
@@ -2028,6 +2031,8 @@ class FirecrackerInteractiveSession:
         self.restored_from_snapshot = True
 
     def boot(self, *, track_dirty_pages: bool = False) -> None:
+        # Refuse a thin disk whose device policy is not attached.
+        self._thin = advance(getattr(self, "_thin", Handoff()), "boot")
         self.stage_readonly(self.kernel, "vmlinux")
         self.stage_readonly(self.rootfs, "rootfs.ext4")
         self.api(
@@ -2168,10 +2173,10 @@ class FirecrackerInteractiveSession:
                         clean = False
                 except OSError:
                     clean = False
-                if self._thin_disk is not None:
-                    pool, device = self._thin_disk
-                    pool.enqueue_retirement(device)
-                    self._thin_disk = None
+                self._thin = advance(self._thin, "close" if clean else "abandon")
+                disk = retirement(self._thin)
+                if self._thin_pool is not None and disk is not None:
+                    self._thin_pool.enqueue_retirement(disk)
                 self.teardown_clean = clean
                 if clean:
                     with contextlib.suppress(OSError):
