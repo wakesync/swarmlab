@@ -7,7 +7,17 @@ import zlib
 from contextlib import suppress
 from pathlib import Path
 
-from .limits import confined, directory_fd, read_artifact
+from ._support_bounded import (
+    MAX_FILE_BYTES,
+    is_int,
+    open_directory,
+    read_file,
+    sync_directory,
+    write_new_at,
+)
+from .limits import confined
+
+MAX_ARTIFACT_BYTES = MAX_FILE_BYTES
 
 
 class BundleVerificationError(ValueError):
@@ -17,7 +27,13 @@ class BundleVerificationError(ValueError):
 _CANONICAL_GZIP_HEADER = bytes.fromhex("1f8b08000000000002ff")
 
 
+def _check_size(data: bytes) -> None:
+    if len(data) > MAX_ARTIFACT_BYTES:
+        raise BundleVerificationError("artifact byte budget exceeded")
+
+
 def canonical_gzip(data: bytes) -> bytes:
+    _check_size(data)
     compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
     payload = compressor.compress(data) + compressor.flush()
     trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
@@ -25,15 +41,14 @@ def canonical_gzip(data: bytes) -> bytes:
 
 
 def write_atomic(root: Path, relative: Path, data: bytes, *, immutable: bool = False) -> None:
+    if relative.name in ("", ".", ".."):
+        raise BundleVerificationError("invalid artifact path")
+    _check_size(data)
     confined(root, relative)
-    with directory_fd(root, relative.parent, create=True) as parent:
+    with open_directory(root, relative.parent, create=True) as parent:
         tmp = ".bundle-" + random_secrets.token_hex(16)
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        write_new_at(parent, tmp, data, 0o600)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
             if immutable:
                 try:
                     os.link(
@@ -44,11 +59,11 @@ def write_atomic(root: Path, relative: Path, data: bytes, *, immutable: bool = F
                         follow_symlinks=False,
                     )
                 except FileExistsError:
-                    if read_artifact(root, relative, len(data)) != data:
+                    if read_file(root, relative, len(data)) != data:
                         raise BundleVerificationError("immutable artifact collision") from None
             else:
                 os.replace(tmp, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
-            os.fsync(parent)
+            sync_directory(parent)
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(tmp, dir_fd=parent)
@@ -61,7 +76,7 @@ def decode_gzip(data: bytes, limit: int) -> bytes:
     # unknown-OS marker (255). Deflate bytes may still vary.
     if data[:10] != _CANONICAL_GZIP_HEADER:
         raise BundleVerificationError("invalid gzip header")
-    if limit < 0:
+    if not is_int(limit, 0, MAX_ARTIFACT_BYTES) or len(data) > MAX_ARTIFACT_BYTES:
         raise BundleVerificationError("invalid gzip or byte budget exceeded")
     decoder = zlib.decompressobj(wbits=31)
     try:

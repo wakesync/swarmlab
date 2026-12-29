@@ -22,10 +22,10 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
-import math
 import re
 import socket
 import ssl
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from swarmlab.telemetry._support_bounded import is_finite, is_utf8
 from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
 from swarmlab.telemetry.trace_bundle import INDEX, Scrub, verify_trace
 
@@ -52,6 +53,41 @@ IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 MANIFEST_CACHE_CONTROL = "public, max-age=5"
 _ALGORITHM = "AWS4-HMAC-SHA256"
 _UNRESERVED = "-_.~"
+
+MAX_TIMEOUT_SECONDS = 300
+MAX_PUBLISH_SECONDS = 6 * 3600  # Checked before each object. No manifest follows a miss.
+MAX_OBJECTS = 100_000
+MAX_OBJECT_BYTES = 64 << 20
+MAX_PUBLISH_BYTES = 128 << 20
+MAX_KEY_BYTES = 1024  # The S3 limit.
+MAX_URL_CHARS = 8192
+MAX_HEADERS = 32
+MAX_HEADER_CHARS = 8192
+MAX_QUERY_FIELDS = 64
+MAX_ADDRESSES = 64
+MAX_RESPONSE_LINE_BYTES = 8192
+MAX_RESPONSE_HEADERS = 100
+MAX_TRUSTED_HOSTS = 64
+MAX_CONFIG_CHARS = 1024
+
+
+def _is_text(value: object, limit: int) -> bool:
+    """Encodable text without control characters."""
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and is_utf8(value)
+        and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+    )
+
+
+def _check_request(url: str, headers: Mapping[str, str]) -> None:
+    if not _is_text(url, MAX_URL_CHARS):
+        raise ValueError("invalid request URL")
+    if len(headers) > MAX_HEADERS or any(
+        len(name) + len(value) > MAX_HEADER_CHARS for name, value in headers.items()
+    ):
+        raise ValueError("request header limit exceeded")
 
 
 class PublishError(RuntimeError):
@@ -78,6 +114,11 @@ class S3Config:
     trusted_endpoint_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        texts = (self.endpoint, self.bucket, self.access_key_id, self.secret_access_key)
+        if not all(_is_text(text, MAX_CONFIG_CHARS) for text in (*texts, self.region, self.prefix)):
+            raise ValueError("invalid S3 configuration text")
+        if len(self.trusted_endpoint_hosts) > MAX_TRUSTED_HOSTS:
+            raise ValueError("too many trusted S3 hosts")
         # Accept DNS names only, no alternate authority spellings or nonstandard ports.
         match = re.fullmatch(r"https://([a-z0-9.-]+)/?", self.endpoint)
         host = match[1] if match else ""
@@ -118,7 +159,7 @@ class UrllibTransport:
     """Direct HTTPS PUT. No proxy discovery, redirects, retries or response bodies."""
 
     def __init__(self, timeout_seconds: float = 60.0) -> None:
-        if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 300:
+        if not is_finite(timeout_seconds) or not 0 < timeout_seconds <= MAX_TIMEOUT_SECONDS:
             raise ValueError("invalid transport deadline")
         self._timeout = timeout_seconds
 
@@ -137,13 +178,23 @@ class UrllibTransport:
 
     async def _send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
         async with asyncio.timeout(self._timeout):
+            _check_request(url, headers)
+            if len(body) > MAX_OBJECT_BYTES:
+                raise ValueError("upload byte limit exceeded")
             parsed = urllib.parse.urlsplit(url)
             host = parsed.hostname
-            if parsed.scheme != "https" or not host or method != "PUT":
+            if (
+                parsed.scheme != "https"
+                or not host
+                or method != "PUT"
+                or not re.fullmatch(r"[!-~]*", parsed.path)
+            ):
                 raise ValueError("invalid upload request")
             records = await asyncio.get_running_loop().getaddrinfo(
                 host, 443, type=socket.SOCK_STREAM
             )
+            if len(records) > MAX_ADDRESSES:
+                raise ValueError("too many addresses")
             addresses = [ipaddress.ip_address(str(record[4][0])) for record in records]
             if not addresses or any(
                 not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses
@@ -159,7 +210,7 @@ class UrllibTransport:
                 ssl=context,
                 server_hostname=host,
                 ssl_handshake_timeout=self._timeout,
-                limit=8192,
+                limit=MAX_RESPONSE_LINE_BYTES,
             )
             try:
                 lines = [
@@ -179,7 +230,7 @@ class UrllibTransport:
                 )
                 if not match:
                     raise ValueError("upload rejected")
-                for _ in range(100):
+                for _ in range(MAX_RESPONSE_HEADERS):
                     line = await reader.readline()
                     if line == b"\r\n":
                         return int(match[1])
@@ -199,7 +250,7 @@ def _hmac(key: bytes, message: str) -> bytes:
 
 
 def _canonical_query(query: str) -> str:
-    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_QUERY_FIELDS)
     encoded = sorted(
         (_uri_encode(key, keep_slash=False), _uri_encode(value, keep_slash=False))
         for key, value in pairs
@@ -225,6 +276,7 @@ def sign_v4(
     ``x-amz-content-sha256``; every supplied header is signed. ``url`` path
     segments must already be URI-encoded (S3 does not double-encode).
     """
+    _check_request(url, headers)
     parsed = urllib.parse.urlsplit(url)
     lowered = {name.lower().strip(): " ".join(value.split()) for name, value in headers.items()}
     signed_headers = ";".join(sorted(lowered))
@@ -312,17 +364,17 @@ class R2Publisher:
             "x-amz-content-sha256": payload_sha256,
             **{name.lower(): value for name, value in extra_headers.items()},
         }
-        headers["authorization"] = sign_v4(
-            method="PUT",
-            url=url,
-            headers=headers,
-            payload_sha256=payload_sha256,
-            access_key_id=config.access_key_id,
-            secret_access_key=config.secret_access_key,
-            region=config.region,
-            amz_date=amz_date,
-        )
         try:
+            headers["authorization"] = sign_v4(
+                method="PUT",
+                url=url,
+                headers=headers,
+                payload_sha256=payload_sha256,
+                access_key_id=config.access_key_id,
+                secret_access_key=config.secret_access_key,
+                region=config.region,
+                amz_date=amz_date,
+            )
             status, _ = self._transport("PUT", url, headers, body)
             if type(status) is not int or not 200 <= status < 300:
                 raise PublishError("upload rejected")
@@ -381,7 +433,21 @@ class R2Publisher:
                 return 1
             return 2 * int(name == f"dvr/runs/{run_id}/{MANIFEST_NAME}")
 
+        # Check everything first, so a refused bundle uploads nothing.
+        if (
+            len(data) > MAX_OBJECTS
+            or any(len(body) > MAX_OBJECT_BYTES for body in data.values())
+            or sum(map(len, data.values())) > MAX_PUBLISH_BYTES
+        ):
+            raise PublishError("bundle exceeds the upload limits")
+        for name in data:
+            key = self._config.object_key(f"{prefix}/{name}")
+            if not is_utf8(key) or len(key.encode()) > MAX_KEY_BYTES:
+                raise PublishError("invalid object key")
+        deadline = time.monotonic() + MAX_PUBLISH_SECONDS
         for name in sorted(data, key=priority):
+            if time.monotonic() >= deadline:
+                raise PublishError("publish deadline exceeded")
             relative = f"{prefix}/{name}"
             if dry_run:
                 keys.append(self._config.object_key(relative))

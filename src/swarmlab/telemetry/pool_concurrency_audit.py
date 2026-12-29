@@ -142,8 +142,16 @@ from typing import Any, NamedTuple, cast
 
 from swarmlab.contracts.harness_policy import loads_strict_json
 
+from ._support_bounded import (
+    check_json_shape,
+    check_relative,
+    is_finite,
+    is_int,
+    is_utf8,
+    read_file,
+    split_trusted,
+)
 from .artifacts import write_atomic
-from .limits import read_artifact
 from .scrubber import find_leaks
 
 type Record = dict[str, Any]
@@ -157,6 +165,10 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_LINES = 1_000_000
 MAX_LINE_BYTES = 64 * 1024
 MAX_TEXT = 512
+MAX_JSON_DEPTH = 64
+MAX_JSON_NODES = 8192
+MAX_EDGES = 1024
+MAX_SETTING = 10**9
 MAX_BACKENDS = 256
 MAX_INT = 10**18
 MAX_TOKENS = 10**9
@@ -307,12 +319,18 @@ class Settings:
     strict: bool = False
 
     def __post_init__(self) -> None:
+        if not (type(self.threshold) is Fraction or is_finite(self.threshold)):
+            raise ValueError("threshold must be a finite number")
         if not 0 <= self.threshold < 1:
             raise ValueError("threshold must be at least 0 and below 1")
-        if self.min_requests < 1 or self.margin < 0:
+        if not is_int(self.min_requests, 1, MAX_SETTING) or not is_int(self.margin, 0, MAX_SETTING):
             raise ValueError("invalid minimum count or margin")
-        if not 1 <= self.min_cap <= self.max_cap <= MAX_OSS_CAP:
+        if not is_int(self.max_cap, 1, MAX_OSS_CAP) or not is_int(self.min_cap, 1, self.max_cap):
             raise ValueError("invalid cap bounds")
+        if type(self.strict) is not bool:
+            raise ValueError("strict must be a boolean")
+        if len(self.edges) > MAX_EDGES or not all(is_int(e, 1, MAX_SETTING) for e in self.edges):
+            raise ValueError("bucket edges must be positive and increasing")
         if not self.edges or self.edges[0] < 1 or list(self.edges) != sorted(set(self.edges)):
             raise ValueError("bucket edges must be positive and increasing")
 
@@ -383,12 +401,14 @@ def _screen(row: Record, number: int) -> None:
                 allowed = {"measure": (int, float), "flag": (bool,)}.get(kind, ())
                 if kind != "plain" and not (allowed and (value is None or type(value) in allowed)):
                     raise Refused(f"line {number}: carries a private field")
+                damaged |= not is_utf8(name)
                 stack.append(value)
         elif isinstance(node, list):
             stack.extend(cast(list[object], node))
         elif isinstance(node, str):
             if len(node) > MAX_TEXT:
                 raise Refused(f"line {number}: carries long text")
+            damaged |= not is_utf8(node)
         elif isinstance(node, float):
             damaged |= not math.isfinite(node)
         elif isinstance(node, int):
@@ -428,7 +448,12 @@ def _call(row: Record) -> tuple[str, Call]:
 
 def _decode(line: bytes) -> object:
     try:
-        return loads_strict_json(line.decode("utf-8"))
+        text = line.decode("utf-8")
+        opened = text.count("[") + text.count("{")
+        # The cheap counts bound both limits from above, so ordinary rows skip the scan.
+        if opened > MAX_JSON_DEPTH or opened + text.count(",") >= MAX_JSON_NODES:
+            check_json_shape(text, depth=MAX_JSON_DEPTH, nodes=MAX_JSON_NODES)
+        return loads_strict_json(text)
     except (ValueError, RecursionError, OverflowError):
         raise _Damaged from None
 
@@ -1167,16 +1192,12 @@ def render_markdown(report: Record) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def _from_root(path: Path) -> tuple[Path, Path]:
-    """Split a path so that the shared helpers walk every component without symlinks."""
-    absolute = path.absolute()
-    root = Path(absolute.anchor)
-    return root, absolute.relative_to(root)
-
-
 def read_log(path: Path) -> bytes:
     """Read a bounded regular file. Refuse symlinks, ``..`` and special files."""
-    return read_artifact(*_from_root(path), MAX_BYTES)
+    if path.name in ("", ".", ".."):
+        raise ValueError("invalid log path")
+    root, relative = split_trusted(path)
+    return read_file(root, relative, MAX_BYTES)
 
 
 def publish(directory: Path, report: Record) -> list[str]:
@@ -1189,11 +1210,12 @@ def publish(directory: Path, report: Record) -> list[str]:
     files = {REPORT_JSON: render_json(report), REPORT_MARKDOWN: render_markdown(report)}
     if report["recommended_pool_limits"]:
         files[LIMITS_JSON] = render_json(report["recommended_pool_limits"])
-    root, relative = _from_root(directory)
+    root, relative = split_trusted(directory)
+    check_relative(relative / REPORT_JSON)
     for name in (REPORT_JSON, REPORT_MARKDOWN, LIMITS_JSON):
-        if os.path.lexists(directory / name):
+        if os.path.lexists(root / relative / name):
             data = files.get(name, "").encode("utf-8")
-            if name not in files or read_artifact(root, relative / name, len(data)) != data:
+            if name not in files or read_file(root, relative / name, len(data)) != data:
                 raise ValueError("a different file is already there")
     for name, text in files.items():
         write_atomic(root, relative / name, text.encode("utf-8"), immutable=True)

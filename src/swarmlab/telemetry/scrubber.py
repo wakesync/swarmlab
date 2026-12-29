@@ -23,9 +23,9 @@ event is rehashed.
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import islice
 from typing import Any, cast
 
 from swarmlab.contracts._telemetry_text import (
@@ -34,10 +34,19 @@ from swarmlab.contracts._telemetry_text import (
 from swarmlab.contracts._telemetry_text import (
     MIN_EXTRA_SECRET_LENGTH,
     TelemetryScrubError,
-    scrub_telemetry_text,
 )
 from swarmlab.contracts._telemetry_text import (
     normalize_extra_secrets as _normalize_extra_secrets,
+)
+from swarmlab.contracts._telemetry_text import (
+    scrub_telemetry_text as _scrub_text,
+)
+from swarmlab.telemetry._support_bounded import (
+    MAX_INT64,
+    check_tree,
+    is_finite,
+    is_int,
+    is_utf8,
 )
 from swarmlab.telemetry.schema import (
     PRIVATE_JOURNAL_NODE,
@@ -60,6 +69,11 @@ __all__ = [
 
 
 _MAX_DEPTH = 64
+MAX_SCRUB_CHARS = 16 << 20  # One string.
+MAX_VALUE_CHARS = 64 << 20  # All strings in one value.
+MAX_VALUE_NODES = 1 << 20
+MAX_EXTRA_SECRETS = 1024
+MAX_EXTRA_SECRET_CHARS = 1 << 16
 _CREDENTIAL_NAME = (
     r"(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|auth[_-]?token|"
     r"access[_-]?token|refresh[_-]?token|token|passwd|password|pwd)"
@@ -191,6 +205,28 @@ SUMMARY_KEYS = {kind: frozenset(schema) for kind, schema in _PUBLIC.items()}
 _IDENTITY_FIELDS: tuple[str, ...] = ("run_id", "node_id", "vm_id", "agent_id", "cohort", "model_id")
 
 
+def _bounded_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
+    # Each secret costs a pass over the text, so their number is part of the scan cost.
+    secrets = tuple(islice(extra_secrets, MAX_EXTRA_SECRETS + 1))
+    if len(secrets) > MAX_EXTRA_SECRETS or any(len(s) > MAX_EXTRA_SECRET_CHARS for s in secrets):
+        raise TelemetryScrubError("extra secret limit exceeded")
+    return _normalize_extra_secrets(secrets)
+
+
+def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:
+    """Bounded form of the shared scrubber. Oversized text is refused, never passed through."""
+    if len(text) > MAX_SCRUB_CHARS:
+        raise TelemetryScrubError("text exceeds the scrub limit")
+    return _scrub_text(text, _bounded_secrets(extra_secrets))
+
+
+def _check_value(value: object) -> None:
+    try:
+        check_tree(value, depth=_MAX_DEPTH, nodes=MAX_VALUE_NODES, chars=MAX_VALUE_CHARS)
+    except ValueError as exc:
+        raise TelemetryScrubError(f"payload {exc}") from None
+
+
 def find_leaks(text: str, extra_secrets: Iterable[str] = ()) -> int:
     """Return the number of sensitive matches remaining in ``text`` (0 when clean)."""
     return scrub_telemetry_text(text, extra_secrets)[1]
@@ -212,7 +248,8 @@ def _iter_strings(value: object, _depth: int = 0) -> Iterable[str]:
 
 def event_leak_count(event: SwarmEvent, extra_secrets: Iterable[str] = ()) -> int:
     """Count sensitive matches across every string field and payload key/value of ``event``."""
-    secrets = _normalize_extra_secrets(extra_secrets)
+    secrets = _bounded_secrets(extra_secrets)
+    _check_value(event.payload)
     strings = [
         *(value for name in _IDENTITY_FIELDS if (value := getattr(event, name)) is not None),
         *_iter_strings(event.payload),
@@ -222,17 +259,25 @@ def event_leak_count(event: SwarmEvent, extra_secrets: Iterable[str] = ()) -> in
 
 def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 0) -> Any:
     """Recursively scrub every string (including mapping keys) inside ``value``."""
+    if _depth == 0:
+        _check_value(value)
     if _depth > _MAX_DEPTH:
         raise TelemetryScrubError("payload nesting exceeds the export depth limit")
+    if isinstance(value, float) and not is_finite(value):
+        raise TelemetryScrubError("non-finite payload number")
     if value is None or isinstance(value, bool | int | float):
         return value
     if isinstance(value, str):
+        if not is_utf8(value):
+            raise TelemetryScrubError("payload text is not valid Unicode")
         return scrub_telemetry_text(value, extra_secrets)[0]
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in cast("Mapping[object, object]", value).items():
             if not isinstance(key, str):
                 raise TelemetryScrubError("payload mapping keys must be strings")
+            if not is_utf8(key):
+                raise TelemetryScrubError("payload text is not valid Unicode")
             scrubbed_key = scrub_telemetry_text(key, extra_secrets)[0]
             if scrubbed_key in out:
                 raise TelemetryScrubError("scrubbing collapsed two payload keys into one")
@@ -252,6 +297,8 @@ def summary_id(field: str, value: str, *, verify: bool = False) -> str:
     # is domain-separated, including raw input that already resembles a hash.
     if field == "run_id" and re.fullmatch(r"run-[1-9][0-9]{0,3}", value):
         return value
+    if not is_utf8(value):
+        raise TelemetryScrubError("invalid summary identifier")
     if verify:
         if not re.fullmatch(r"id-[0-9a-f]{24}", value):
             raise TelemetryScrubError("invalid summary identifier")
@@ -274,11 +321,8 @@ def _public_fields(
             out[key] = summary_id(domain, value, verify=verify)
         elif (
             (rule is bool and type(value) is bool)
-            or (rule is int and type(value) is int)
-            or (
-                rule is float
-                and (type(value) is int or (type(value) is float and math.isfinite(value)))
-            )
+            or (rule is int and is_int(value, -MAX_INT64 - 1, MAX_INT64))
+            or (rule is float and is_finite(value))
             or (isinstance(rule, tuple) and isinstance(value, str) and value in rule)
         ):
             out[key] = value
@@ -310,7 +354,7 @@ def project_event_for_export(
     if event.node_id == PRIVATE_JOURNAL_NODE:
         raise TelemetryScrubError("private checkpoint events cannot be published")
     level = DetailLevel(detail_level)
-    secrets = _normalize_extra_secrets(extra_secrets)
+    secrets = _bounded_secrets(extra_secrets)
     _check_identity(event, secrets)
 
     def identity(field: str, value: str | None) -> str | None:

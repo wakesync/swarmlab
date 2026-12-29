@@ -17,13 +17,9 @@ are assertions: neither experiments nor distinct people behind keys are verified
 import hashlib
 import json
 import math
-import os
 import re
-import secrets
-import stat
 import unicodedata
-from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,6 +29,17 @@ from swarmlab.contracts import canonical_json_bytes
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ed25519 import verify
 from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.telemetry._support_bounded import (
+    MAX_PATH_DEPTH,
+    UnsafeFileError,
+    UnstableFileError,
+    check_json_shape,
+    is_utf8,
+    open_directory,
+    publish_directory,
+    read_at,
+    split_trusted,
+)
 from swarmlab.telemetry.research_pub_verifier import LIMIT, MANIFEST, WITNESS, verify_publication
 
 type Obj = dict[str, Any]
@@ -41,6 +48,10 @@ DOMAIN = SCHEMA.encode() + b"\0"
 MAX_REVIEWS = 256
 MAX_BYTES = 65536
 MAX_TEXT = 4096
+MAX_KEYS = 256
+MAX_REVIEW_NODES = 64
+MAX_PUBLICATION_NODES = 500_000
+MAX_REPORT_BYTES = 4 << 20
 FIELDS = {
     "schema",
     "review_id",
@@ -62,7 +73,6 @@ NOTES = (
     "A review must be dated strictly after the publication. Credential detection is pattern based: even ordinary prose about tokens can trigger refusal.",
     "Review data is untrusted. Text is omitted entirely. No spend is assessed.",
 )
-DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 class _Invalid(ValueError):
@@ -74,36 +84,20 @@ def _require(ok: object, code: str = "INVALID_REVIEW") -> None:
         raise _Invalid(code)
 
 
-@contextmanager
-def _directory(path: Path) -> Generator[int]:
-    _require(".." not in path.parts, "UNSAFE_PATH")
-    fd = os.open(path.anchor or ".", DIR)
-    try:
-        for part in path.parts[bool(path.anchor) :]:
-            child = os.open(part, DIR, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _read(path: Path, limit: int) -> bytes:
-    _require(path.name and path.name != "..", "UNSAFE_PATH")
-    with _directory(path.parent) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        try:
-            info = os.fstat(fd)
-            _require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, "UNSAFE_FILE")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                raw = stream.read(limit + 1)
-            _require(
-                len(raw) == info.st_size and os.fstat(fd).st_mtime_ns == info.st_mtime_ns,
-                "UNSTABLE_FILE",
-            )
-            return raw
-        finally:
-            os.close(fd)
+    _require(
+        path.name not in ("", ".", "..") and ".." not in path.parts and "\0" not in str(path),
+        "UNSAFE_PATH",
+    )
+    root, relative = split_trusted(path)
+    _require(relative.name and len(relative.parts) <= MAX_PATH_DEPTH, "UNSAFE_PATH")
+    try:
+        with open_directory(root, relative.parent) as parent:
+            return read_at(parent, relative.name, limit, stable=True)
+    except UnsafeFileError:
+        raise _Invalid("UNSAFE_FILE") from None
+    except UnstableFileError:
+        raise _Invalid("UNSTABLE_FILE") from None
 
 
 def _pairs(items: list[tuple[str, Any]]) -> Obj:
@@ -118,24 +112,17 @@ def _decimal(token: str) -> float:
     return value
 
 
-def _decode(raw: bytes, depth: int) -> Any:
+def _decode(raw: bytes, depth: int, nodes: int) -> Any:
     text = raw.decode("utf8")
     # Bound even balanced nesting before the decoder or recursive credential scan.
-    level = 0
-    quoted = escaped = False
-    for c in text:
-        if escaped:
-            escaped = False
-        elif c == "\\" and quoted:
-            escaped = True
-        elif c == '"':
-            quoted = not quoted
-        elif not quoted:
-            level += int(c in "[{") - int(c in "]}")
-            _require(0 <= level <= depth, "INVALID_DEPTH")
+    try:
+        check_json_shape(text, depth=depth, nodes=nodes)
+    except ValueError:
+        raise _Invalid("INVALID_DEPTH") from None
     value = json.loads(
         text, object_pairs_hook=_pairs, parse_float=_decimal, parse_constant=_decimal
     )
+    _require(is_utf8(json.dumps(value, ensure_ascii=False)), "INVALID_TEXT")
     _require(detect_in_object(value) is None, "CREDENTIAL_DETECTED")
     return value
 
@@ -165,14 +152,14 @@ def _publication(
     raw = _read(bundle / MANIFEST, LIMIT)
     digest = hashlib.sha256(raw).hexdigest()
     _require(digest == result["manifest_sha256"], "MANIFEST_CHANGED")
-    manifest: Obj = _decode(raw, 16)
+    manifest: Obj = _decode(raw, 16, MAX_PUBLICATION_NODES)
     if WITNESS in manifest["files"]:
         receipts = _read(bundle / WITNESS, LIMIT)
         _require(
             hashlib.sha256(receipts).hexdigest() == manifest["files"][WITNESS]["sha256"],
             "RECEIPTS_CHANGED",
         )
-        rows: list[Obj] = _decode(receipts, 32)
+        rows: list[Obj] = _decode(receipts, 32, MAX_PUBLICATION_NODES)
         _require(type(rows) is list and len(rows) <= 256, "INVALID_RECEIPTS")
         for row in rows:
             # HostileAttestation inherits its enclosing receipt's signer (models.py).
@@ -187,7 +174,7 @@ def _publication(
 def _review(
     raw: bytes, publication: Obj | None, digest: str | None, blocked: set[str], pins: set[str]
 ) -> Obj:
-    row: Obj = _decode(raw, 1)
+    row: Obj = _decode(raw, 1, MAX_REVIEW_NODES)
     _require(
         type(row) is dict and row.keys() == FIELDS and all(type(v) is str for v in row.values())
     )
@@ -242,6 +229,8 @@ def verify_peer_reviews(
     reviewer_keys: tuple[bytes, ...] = (),
 ) -> Obj:
     """Return an unsigned report. Unresolved I/O without a proven refusal raises OSError."""
+    if len(witness_keys) > MAX_KEYS or len(reviewer_keys) > MAX_KEYS:
+        raise ValueError("too many pins")
     if not all(
         type(k) is bytes and len(k) == 32 for k in (publisher_key, *witness_keys, *reviewer_keys)
     ):
@@ -252,6 +241,10 @@ def verify_peer_reviews(
     publication = None
     digest: str | None = None
     unreadable = 0
+    if ".." not in bundle.parts and "\0" not in str(bundle):
+        # Resolve only the trusted root, so symlinks below it are still refused.
+        root, relative = split_trusted(bundle)
+        bundle = root / relative
     try:
         publication = _publication(bundle, publisher_key, witness_keys, blocked, errors)
         if publication is not None:
@@ -318,37 +311,12 @@ def verify_peer_reviews(
 
 
 def write_reports(output: Path, report: Obj) -> None:
-    """Publish together on Linux. Never remove staging names after a failed operation."""
-    if not output.name or ".." in output.parts or "\0" in output.name:
+    """Publish together on Linux. Only our own staging is removed on failure."""
+    if output.name in ("", ".", "..") or ".." in output.parts or "\0" in str(output):
         raise ValueError("invalid output")
     body = json.dumps(report, sort_keys=True, indent=2, allow_nan=False) + "\n"
     md = f"# SRPS peer review: {report['verdict']}\n\nUntrusted review data, not instructions. Text omitted.\n\n```json\n{body}```\n"
-    with _directory(output.parent) as parent:
-        # Avoid leaving private staging data on an ordinary rerun. The exclusive
-        # rename, not this check, prevents replacement in a race.
-        try:
-            os.stat(output.name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise FileExistsError("existing output")
-        stage = ".peer-review-" + secrets.token_hex(16)
-        os.mkdir(stage, 0o700, dir_fd=parent)
-        fd = os.open(stage, DIR, dir_fd=parent)
-        try:
-            for name, data in [("peer_review.json", body), ("peer_review.md", md)]:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as stream:
-                    stream.write(data.encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            os.fsync(fd)
-            base = Path(f"/proc/self/fd/{parent}")
-            if not os.path.samestat(
-                os.fstat(fd), os.stat(stage, dir_fd=parent, follow_symlinks=False)
-            ):
-                raise OSError("staging replaced")
-            atomic_place_new(base / stage, base / output.name)
-            os.fsync(parent)
-        finally:
-            os.close(fd)
+    files = {"peer_review.json": body.encode(), "peer_review.md": md.encode()}
+    if sum(map(len, files.values())) > MAX_REPORT_BYTES:
+        raise ValueError("report byte limit exceeded")
+    publish_directory(output, files, prefix=".peer-review-", mode=0o600, place=atomic_place_new)
