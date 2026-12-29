@@ -37,6 +37,7 @@ from swarmlab.telemetry import anytime_aupc as aupc
 from swarmlab.telemetry import loss_curve_bridge as bridge
 from swarmlab.telemetry import loss_curve_ingestor as ingestor
 from swarmlab.telemetry.loss_curve_inbox import DashboardError, FrontierPoint
+from test_witness_decision import ReplayRun
 from witness_signing import REJECT_CMD, WITNESS_KEY, seal, sign_receipt
 
 NOW = datetime(2026, 12, 29, tzinfo=UTC)
@@ -465,6 +466,42 @@ def test_replay_treats_a_malformed_receipt_as_unmet() -> None:
     missing = {k: v for k, v in raw.items() if k != "evidence_level"}
     for bad in ({}, missing, {**raw, "evidence_level": "x"}, {**raw, "extra": 1}, {"a": object()}):
         assert meets(bad, E2) is False
+
+
+def test_replay_load_survives_malformed_receipts(tmp_path: Path) -> None:
+    run = ReplayRun(tmp_path)
+    good = run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    # Three valid receipts stay beside each malformed one, which is a full quorum of better scores.
+    missing = run.add([3.0, 3.01, 3.02, 3.03], [5, 6, 7, 8], verdict_at=9)
+    text = run.add([4.0, 4.01, 4.02, 4.03], [10, 11, 12, 13], verdict_at=14)
+    broken = run.add([5.0], [15], verdict_at=16)
+    clean = run.report()
+    assert (clean["batches"], clean["malformed_receipts"]) == (4, 0)
+
+    def corrupt(attempt_id: str, index: int, edit: Callable[[dict[str, Any]], object]) -> None:
+        ((ids,),) = run.sql(
+            run.LEDGER, "SELECT receipt_ids FROM batches WHERE attempt_id=?", attempt_id
+        )
+        key = json.loads(ids)[index]
+        where = "WHERE kind='receipts' AND id=?"
+        ((raw,),) = run.sql(run.LEDGER, f"SELECT body FROM records {where}", key)
+        body = json.loads(raw)
+        edit(body)
+        run.sql(run.LEDGER, f"UPDATE records SET body=? {where}", json.dumps(body).encode(), key)
+
+    corrupt(missing, 1, lambda body: body.pop("evidence_level"))
+    corrupt(text, 0, lambda body: body.update(evidence_level="x"))
+    corrupt(broken, 0, lambda body: body.pop("verified_at"))
+    hill = run_path("scripts/replay_witness_rules.py")["load"](tmp_path)
+    assert hill.counts["malformed_receipts"] == 3
+    batches = {b.attempt_id: b for b in hill.batches}
+    assert set(batches) == {good, missing, text}
+    assert batches[good].values == [2.0, 2.01, 2.02] and batches[good].promoted
+    # The malformed row ends the quorum where it stood, and only readable rows have a cost.
+    assert batches[missing].values == [3.0] and batches[text].values == []
+    for attempt_id in (missing, text):
+        assert batches[attempt_id].seconds == [100.0] * 3
+        assert not batches[attempt_id].won
 
 
 def test_fixture_binds_the_real_command() -> None:

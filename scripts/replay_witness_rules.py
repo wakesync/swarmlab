@@ -14,6 +14,8 @@ tried and the result is a `[low, high]` range. A win counts as lost if any of th
 The baseline is a zero-margin screen, then a quorum only if the first replicate wins. Work
 that looser rules let through is reported under `baseline_exclusions`, with its wins, and
 is not a saving.
+A malformed receipt ends its quorum like a failed replicate. Its time and cost cannot be read, so
+it is only counted, under `malformed_receipts`.
 The niche archive is rebuilt from the inserts it recorded, and is assumed to be on for
 every row. History is replayed as it happened: once a rule loses a promotion, later rows are only
 indicative, because the frontier would have moved differently.
@@ -31,13 +33,12 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
-from swarmlab.contracts import EvidenceLevel, ProblemSpec, VerificationReceipt
+from swarmlab.contracts import EvidenceLevel, ProblemSpec, Verdict, VerificationReceipt
 from swarmlab.contracts.invariants import TrustedPubkeys
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core import relay
@@ -131,19 +132,34 @@ def _events(path: Path) -> tuple[dict[str, tuple[Span, Json]], dict[str, float]]
     return screens, verdicts
 
 
+def _parse_receipt(raw: Json | str | bytes) -> VerificationReceipt | None:
+    """The receipt, or None if malformed. Pydantic's ``ValidationError`` is a ``ValueError``.
+
+    The model defaults a missing evidence level, but a recorded receipt always states one.
+    """
+    try:
+        parsed = VerificationReceipt.model_validate_json(
+            json.dumps(raw) if isinstance(raw, dict) else raw
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if "evidence_level" in parsed.model_fields_set else None
+
+
 def _meets(
-    receipt: Json, floor: EvidenceLevel, trusted_pubkeys: TrustedPubkeys | None = None
+    receipt: Json | VerificationReceipt,
+    floor: EvidenceLevel,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> bool:
     """Whether a receipt reaches ``floor`` and its evidence is supported, whatever the floor.
 
-    A malformed receipt does not. Pydantic's ``ValidationError`` is a ``ValueError``.
+    A malformed receipt does not.
     """
-    try:
-        parsed = VerificationReceipt.model_validate_json(json.dumps(receipt))
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return parsed.evidence_level >= floor and receipt_evidence_supported(
-        parsed, trusted_pubkeys=trusted_pubkeys
+    parsed = receipt if isinstance(receipt, VerificationReceipt) else _parse_receipt(receipt)
+    return (
+        parsed is not None
+        and parsed.evidence_level >= floor
+        and receipt_evidence_supported(parsed, trusted_pubkeys=trusted_pubkeys)
     )
 
 
@@ -213,11 +229,15 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
         if len(stored) != 1:
             raise ValueError(f"{run}: expected one stored niche archive for policy and baseline")
         envelope: Json = json.loads(stored[0][0])
-        records: dict[str, dict[str, Json]] = {"attempts": {}, "receipts": {}}
+        attempts: dict[str, Json] = {}
+        receipts: dict[str, VerificationReceipt | None] = {}
         for kind, key, body in db.execute(
             "SELECT kind, id, body FROM records WHERE kind IN ('attempts', 'receipts')"
         ):
-            records[kind][key] = json.loads(body)
+            if kind == "attempts":
+                attempts[key] = json.loads(body)
+            else:
+                receipts[key] = _parse_receipt(body)
         ((raw_problem,),) = db.execute(
             "SELECT body FROM records WHERE kind='problems' AND id=?", (envelope["problem_id"],)
         ).fetchall()
@@ -236,7 +256,7 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
     )
     minimize = final.direction == "minimize"
     hill = Hill(run.name, policy, minimize)
-    patches = [a["patch_diff"] for a in records["attempts"].values()]
+    patches = [a["patch_diff"] for a in attempts.values()]
     hill.counts.update(
         attempts=len(patches),
         exact_repeats=len(patches) - len(set(patches)),
@@ -258,31 +278,38 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
         if not ids:
             hill.counts["empty_batches"] += 1
             continue
-        samples = [records["receipts"][rid] for rid in ids]
-        ends = [datetime.fromisoformat(r["verified_at"]).timestamp() for r in samples]
+        rows_read = [(rid, receipts[rid]) for rid in ids]
+        readable = [(rid, r) for rid, r in rows_read if r is not None]
+        hill.counts["malformed_receipts"] += len(ids) - len(readable)
+        if not readable:
+            continue
+        samples = [r for _, r in readable]
+        ends = [r.verified_at.timestamp() for r in samples]
         clock = max(clock, *ends)
         committed = (clock, max(clock, latest[i]))
         # A repeated receipt keeps the time of its first observation.
         times = [
             (end, committed[1] if ids.count(rid) > 1 else end)
-            for rid, end in zip(ids, ends, strict=True)
+            for (rid, _), end in zip(readable, ends, strict=True)
         ]
         hill.counts["unmeasured_hostile_receipts"] += sum(
-            int(r["evidence_level"]) >= EvidenceLevel.VERIFIED_ORACLE for r in samples
+            r.evidence_level >= EvidenceLevel.VERIFIED_ORACLE for r in samples
         )
-        patch: str = records["attempts"][aid]["patch_diff"]
+        patch: str = attempts[aid]["patch_diff"]
         values: list[float] = []
-        for r in samples:
+        # Every row, so that a malformed one ends the quorum instead of shrinking it.
+        for _, r in rows_read:
             if not (
-                r["verdict"] == "pass"
-                and r["security_acceptance"]
+                r is not None
+                and r.verdict is Verdict.PASS
+                and r.security_acceptance
                 and _meets(r, floor, trusted_pubkeys)
-                and r["metric_value"] is not None
-                and r["environment_digest"] == samples[0]["environment_digest"]
+                and r.metric_value is not None
+                and r.environment_digest == samples[0].environment_digest
             ):
                 break
-            values.append(float(r["metric_value"]))
-        batch = Batch(aid, [float(r["duration_seconds"]) for r in samples], values)
+            values.append(r.metric_value)
+        batch = Batch(aid, [r.duration_seconds for r in samples], values)
         batch.base = len(samples)
         batch.stop = (len(samples), len(samples))
         hill.batches.append(batch)
@@ -311,11 +338,11 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
             relay.witnessed_median(values, minimize=minimize),
             True,
             True,
-            min(int(r["evidence_level"]) for r in samples),
+            min(int(r.evidence_level) for r in samples),
             len(values),
         )
         now = states[-1]
-        measured = len(values) == len(samples)
+        measured = len(values) == len(ids)
         starts = _quorum_starts(candidate, values[0], _possible(states, times[0]), policy, minimize)
         fewest, most = _stop_range(candidate, batch, times, states, policy, minimize)
         if not any(starts):
@@ -369,7 +396,7 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
             batch.niche_insert = result.accepted
         score = candidate.metric if batch.promoted else now.score
         niche_seen = now.niche_seen
-        if stopped or settles_niche(records["attempts"][aid]["metadata"]):
+        if stopped or settles_niche(attempts[aid]["metadata"]):
             niche_seen |= {patch}
         states.append(State(committed, score, archive, now.seen | {patch}, niche_seen))
     if {e.attempt_id for e in archive.entries.values()} != {
@@ -430,6 +457,7 @@ def report(hill: Hill, allowances: Sequence[float]) -> Json:
                 "replay_mismatches",
                 "niche_archive_mismatch",
                 "empty_batches",
+                "malformed_receipts",
                 "escalated_without_batch",
                 "ambiguous_quorum_starts",
                 "unmeasured_hostile_receipts",
