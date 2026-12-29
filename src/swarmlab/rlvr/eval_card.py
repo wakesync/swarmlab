@@ -34,6 +34,7 @@ be left out, and so may hardware or concurrency, which withholds only the latenc
 are refused. Errors name the input and a fixed reason, never its content or path.
 """
 
+import contextlib
 import hashlib
 import json
 import math
@@ -886,7 +887,8 @@ def publish(card: Card, output: Path) -> None:
             write_new_file_nofollow(stage, "card.md", markdown(card).encode("utf-8"), mode=0o644)
             fsync_dir_nofollow(stage)
             atomic_place_new(stage, output)
-            fsync_dir_nofollow(parent)
+            with contextlib.suppress(OSError):
+                fsync_dir_nofollow(parent)
     except FileExistsError:
         raise EvalCardError("output", "already exists") from None
     except OSError:

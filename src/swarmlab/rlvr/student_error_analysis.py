@@ -14,6 +14,7 @@ counted as ``other``; anything else is refused. ``unlabelled`` is reserved for m
 modes. All other fields are refused, so task and answer bodies cannot reach a report.
 """
 
+import contextlib
 import json
 import re
 import stat
@@ -509,4 +510,5 @@ def publish(report: Report, output: Path) -> None:
         write_new_file_nofollow(stage, "report.md", markdown(report).encode("utf-8"), mode=0o644)
         fsync_dir_nofollow(stage)
         atomic_place_new(stage, output)
-        fsync_dir_nofollow(output.parent)
+        with contextlib.suppress(OSError):
+            fsync_dir_nofollow(output.parent)

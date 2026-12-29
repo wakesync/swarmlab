@@ -1,5 +1,6 @@
 """Offline rights audit, matched SFT experiment and candidate sampling diagnostics."""
 
+import contextlib
 import hashlib
 import json
 import math
@@ -30,11 +31,46 @@ from swarmlab.rlvr._bounded import (
 
 Row = dict[str, Any]
 
-MAX_FILE_BYTES = 64 << 20
+MAX_EVENT_FILE_BYTES = 1 << 30
+MAX_EVENT_ROWS = 1_000_000
+MAX_FILE_BYTES = MAX_EVENT_FILE_BYTES
 MAX_LINE_BYTES = 16 << 20
-MAX_ROWS = 500_000
+MAX_ROWS = MAX_EVENT_ROWS
+MAX_CORPUS_FILE_BYTES = 64 << 20
+MAX_CORPUS_TOTAL_BYTES = 256 << 20
+MAX_CORPUS_TOTAL_ROWS = 500_000
 MAX_DIR_ENTRIES = 100_000
 MAX_RECEIPT_BYTES = 8 << 20
+MAX_RECEIPT_TOTAL_BYTES = 256 << 20
+MAX_RECEIPT_TOTAL_ROWS = 500_000
+
+
+class _InputBudget:
+    """Cumulative byte and row budget across multi-file directory scans."""
+
+    def __init__(self, *, max_bytes: int, max_rows: int) -> None:
+        self.max_bytes = max_bytes
+        self.max_rows = max_rows
+        self.bytes_read = 0
+        self.rows_read = 0
+
+    def remaining_bytes(self) -> int:
+        return max(0, self.max_bytes - self.bytes_read)
+
+    def remaining_rows(self) -> int:
+        return max(0, self.max_rows - self.rows_read)
+
+    def consume_bytes(self, count: int) -> None:
+        self.bytes_read += count
+        if self.bytes_read > self.max_bytes:
+            raise ValueError(
+                f"aggregate input exceeds maximum byte budget ({self.max_bytes} bytes)"
+            )
+
+    def consume_row(self) -> None:
+        self.rows_read += 1
+        if self.rows_read > self.max_rows:
+            raise ValueError(f"aggregate input exceeds maximum row budget ({self.max_rows} rows)")
 
 
 class DataRightsLane(StrEnum):
@@ -370,10 +406,24 @@ def _witness_index(receipts: Path | Sequence[Row | VerificationReceipt]) -> _Wit
             else:
                 paths = []
             loaded: list[Row] = []
+            receipt_budget = _InputBudget(
+                max_bytes=MAX_RECEIPT_TOTAL_BYTES, max_rows=MAX_RECEIPT_TOTAL_ROWS
+            )
             for p in paths:
-                raw_bytes = read_bounded_bytes(
-                    p, max_bytes=MAX_RECEIPT_BYTES, refuse_ancestor_symlinks=True
-                )
+                remaining_bytes = receipt_budget.remaining_bytes()
+                per_receipt_cap = min(MAX_RECEIPT_BYTES, remaining_bytes)
+                try:
+                    raw_bytes = read_bounded_bytes(
+                        p, max_bytes=per_receipt_cap, refuse_ancestor_symlinks=True
+                    )
+                except ValueError as exc:
+                    if remaining_bytes < MAX_RECEIPT_BYTES and "exceeds maximum" in str(exc):
+                        raise ValueError(
+                            f"aggregate input exceeds maximum byte budget ({receipt_budget.max_bytes} bytes)"
+                        ) from exc
+                    raise
+                receipt_budget.consume_bytes(len(raw_bytes))
+                receipt_budget.consume_row()
                 parsed = loads_strict_json(raw_bytes.decode("utf-8"), object_pairs_hook=_unique)
                 if not isinstance(parsed, dict):
                     raise ValueError("expected JSON object")
@@ -463,14 +513,28 @@ def attest_corpus_witness(source: Path, receipts: Path, out: Path) -> Row:
         raise ValueError("expected regular file or directory")
     if not files:
         raise ValueError("no JSONL inputs")
-    splits = {p.name: [_attest_witness(row, index) for row in read_rows(p)] for p in files}
+    budget = _InputBudget(max_bytes=MAX_CORPUS_TOTAL_BYTES, max_rows=MAX_CORPUS_TOTAL_ROWS)
+    splits = {
+        p.name: [
+            _attest_witness(row, index)
+            for row in read_rows(
+                p,
+                max_bytes=MAX_CORPUS_FILE_BYTES,
+                max_rows=MAX_CORPUS_TOTAL_ROWS,
+                _budget=budget,
+            )
+        ]
+        for p in files
+    }
     count = sum(row["witness_verified"] for rows in splits.values() for row in rows)
     return _publish(out, splits, dict(attested=count), "witness_report.json")
 
 
 def enrich_corpus(source: Path, events: Path, out: Path) -> Row:
     """Publish enriched splits. The report counts attested rows and each gap found."""
-    index = _index_events(read_rows(events))
+    index = _index_events(
+        read_rows(events, max_bytes=MAX_EVENT_FILE_BYTES, max_rows=MAX_EVENT_ROWS)
+    )
     jsonl_files = scandir_bounded_paths(
         _safe(source),
         max_entries=MAX_DIR_ENTRIES,
@@ -478,7 +542,16 @@ def enrich_corpus(source: Path, events: Path, out: Path) -> Row:
         refuse_dir_symlinks=True,
         refuse_entry_symlinks=True,
     )
-    inputs = {path.name: read_rows(path) for path in jsonl_files}
+    budget = _InputBudget(max_bytes=MAX_CORPUS_TOTAL_BYTES, max_rows=MAX_CORPUS_TOTAL_ROWS)
+    inputs = {
+        path.name: read_rows(
+            path,
+            max_bytes=MAX_CORPUS_FILE_BYTES,
+            max_rows=MAX_CORPUS_TOTAL_ROWS,
+            _budget=budget,
+        )
+        for path in jsonl_files
+    }
     claims = _request_claims([row for rows in inputs.values() for row in rows])
     splits: dict[str, list[Row]] = {}
     outcomes: Counter[str] = Counter()
@@ -512,18 +585,51 @@ def _unique(items: list[tuple[str, Any]]) -> Row:
     return dict(items)
 
 
-def read_rows(path: Path) -> list[Row]:
+def read_rows(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_rows: int | None = None,
+    max_line_bytes: int | None = None,
+    _budget: _InputBudget | None = None,
+) -> list[Row]:
+    file_limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
+    row_limit = MAX_ROWS if max_rows is None else max_rows
+    line_limit = MAX_LINE_BYTES if max_line_bytes is None else max_line_bytes
+    effective_file_limit = file_limit
+    budget_byte_limited = False
+    if _budget is not None:
+        remaining = _budget.remaining_bytes()
+        if remaining < effective_file_limit:
+            effective_file_limit = remaining
+            budget_byte_limited = True
+    try:
+        stream = open_bounded_regular_stream(
+            _safe(path),
+            max_bytes=effective_file_limit,
+            refuse_ancestor_symlinks=False,
+        )
+    except ValueError as exc:
+        if _budget is not None and budget_byte_limited and "exceeds maximum size" in str(exc):
+            raise ValueError(
+                f"aggregate input exceeds maximum byte budget ({_budget.max_bytes} bytes)"
+            ) from exc
+        raise
     rows: list[Row] = []
-    with open_bounded_regular_stream(
-        _safe(path),
-        max_bytes=MAX_FILE_BYTES,
-        refuse_ancestor_symlinks=False,
-    ) as stream:
-        while line := stream.readline(MAX_LINE_BYTES + 1):
-            if len(line) > MAX_LINE_BYTES:
-                raise ValueError(f"JSONL line exceeds {MAX_LINE_BYTES} bytes")
-            if len(rows) >= MAX_ROWS:
-                raise ValueError(f"JSONL exceeds {MAX_ROWS} rows")
+    file_bytes = 0
+    with stream:
+        while line := stream.readline(line_limit + 1):
+            if len(line) > line_limit:
+                raise ValueError(f"JSONL line exceeds {line_limit} bytes")
+            file_bytes += len(line)
+            if file_bytes > file_limit:
+                raise ValueError(f"JSONL exceeds {file_limit} bytes")
+            if _budget is not None:
+                _budget.consume_bytes(len(line))
+            if len(rows) >= row_limit:
+                raise ValueError(f"JSONL exceeds {row_limit} rows")
+            if _budget is not None:
+                _budget.consume_row()
             obj: object = loads_strict_json(line.decode("utf8"), object_pairs_hook=_unique)
             if not isinstance(obj, dict):
                 raise ValueError("expected JSON object")
@@ -555,7 +661,8 @@ def _publish(out: Path, splits: dict[str, list[Row]], report: Row, name: str) ->
             write_new_file_nofollow(stage, filename, text.encode("utf8"), mode=0o644)
         fsync_dir_nofollow(stage)
         atomic_place_new(stage, out)
-        fsync_dir_nofollow(out.parent)
+        with contextlib.suppress(OSError):
+            fsync_dir_nofollow(out.parent)
     return report
 
 
@@ -636,9 +743,15 @@ def filter_distillation_corpus(source: Path, out: Path) -> Row:
         refuse_dir_symlinks=True,
         refuse_entry_symlinks=True,
     )
+    budget = _InputBudget(max_bytes=MAX_CORPUS_TOTAL_BYTES, max_rows=MAX_CORPUS_TOTAL_ROWS)
     for path in jsonl_files:
         clean: list[Row] = []
-        for row in read_rows(path):
+        for row in read_rows(
+            path,
+            max_bytes=MAX_CORPUS_FILE_BYTES,
+            max_rows=MAX_CORPUS_TOTAL_ROWS,
+            _budget=budget,
+        ):
             lane = classify_data_rights(row)
             counts[lane.value] += 1
             if lane == DataRightsLane.GREEN:
@@ -901,11 +1014,14 @@ def build_ablation(
         raise ValueError("invalid student")
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
-    index = _index_events(read_rows(events))
+    index = _index_events(
+        read_rows(events, max_bytes=MAX_EVENT_FILE_BYTES, max_rows=MAX_EVENT_ROWS)
+    )
     inputs: dict[str, list[Row]] = {}
     problems: list[Row] = []
     roles: list[tuple[str, str | None]] = [(file, arm) for arm, file in _ARM_FILES.items()]
     roles += [("held_out_repo.jsonl", None), ("held_out_harness.jsonl", None)]
+    budget = _InputBudget(max_bytes=MAX_CORPUS_TOTAL_BYTES, max_rows=MAX_CORPUS_TOTAL_ROWS)
     for file, _ in roles:
         path = _safe(source / file)
         try:
@@ -915,7 +1031,12 @@ def build_ablation(
         else:
             if not stat.S_ISREG(mode):
                 raise ValueError(f"expected regular file: {file}")
-            inputs[file] = read_rows(path)
+            inputs[file] = read_rows(
+                path,
+                max_bytes=MAX_CORPUS_FILE_BYTES,
+                max_rows=MAX_CORPUS_TOTAL_ROWS,
+                _budget=budget,
+            )
         if not inputs[file]:
             problems.append(dict(file=file, row=0, field="file", reason="missing or empty"))
     claims = _request_claims([row for rows in inputs.values() for row in rows])
@@ -1002,10 +1123,16 @@ def build_triage_dataset(source: Path, out: Path) -> Row:
         refuse_dir_symlinks=True,
         refuse_entry_symlinks=True,
     )
+    budget = _InputBudget(max_bytes=MAX_CORPUS_TOTAL_BYTES, max_rows=MAX_CORPUS_TOTAL_ROWS)
     examples = [
         triage_example(r)
         for path in jsonl_files
-        for r in read_rows(path)
+        for r in read_rows(
+            path,
+            max_bytes=MAX_CORPUS_FILE_BYTES,
+            max_rows=MAX_CORPUS_TOTAL_ROWS,
+            _budget=budget,
+        )
         if "witness_passed" in _fields(r)
     ]
     if not examples:

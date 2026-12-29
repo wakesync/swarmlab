@@ -10,7 +10,7 @@ import math
 import os
 import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, TypeGuard
 
@@ -127,6 +127,10 @@ def unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class JSONNestingError(ValueError):
+    """Raised when JSON input exceeds Python's parser recursion depth."""
+
+
 def loads_strict_json(
     raw: str,
     *,
@@ -141,7 +145,7 @@ def loads_strict_json(
             object_pairs_hook=object_pairs_hook or unique_json_pairs,
         )
     except RecursionError as exc:
-        raise ValueError("JSON nesting depth exceeded") from exc
+        raise JSONNestingError("JSON nesting depth exceeded") from exc
 
 
 def _check_non_negative_limit(limit: int, name: str) -> int:
@@ -204,6 +208,67 @@ def read_bounded_bytes(
                 raise ValueError(f"file exceeds maximum read size ({max_bytes} bytes)")
             chunks.append(chunk)
         return b"".join(chunks)
+
+
+def iter_bounded_stream_lines(
+    stream: BinaryIO,
+    *,
+    name: str,
+    max_file_bytes: int,
+    max_line_bytes: int,
+    max_lines: int,
+    hasher: Any | None = None,
+) -> Iterator[tuple[int, bytes]]:
+    """Stream physical lines from a binary stream, enforcing byte and line limits before skipping.
+
+    Checks cumulative file bytes, physical line count, and physical line byte length (excluding a
+    single trailing ``\\n``) incrementally before yielding ``(line_no, raw_line)`` so oversized
+    whitespace-only lines or blank-line floods fail closed without materializing the full file.
+    """
+    _check_non_negative_limit(max_file_bytes, "max_file_bytes")
+    _check_non_negative_limit(max_line_bytes, "max_line_bytes")
+    _check_non_negative_limit(max_lines, "max_lines")
+    total_bytes = 0
+    line_no = 0
+    read_cap = max_line_bytes + 2
+    while chunk := stream.readline(read_cap):
+        total_bytes += len(chunk)
+        if total_bytes > max_file_bytes:
+            raise ValueError(f"{name}: file exceeds maximum read size ({max_file_bytes} bytes)")
+        if hasher is not None:
+            hasher.update(chunk)
+        line_no += 1
+        if line_no > max_lines:
+            raise ValueError(f"{name}: exceeds maximum line limit ({max_lines})")
+        raw_line = chunk[:-1] if chunk.endswith(b"\n") else chunk
+        if len(raw_line) > max_line_bytes:
+            raise ValueError(
+                f"{name}:{line_no}: line exceeds maximum byte limit ({max_line_bytes})"
+            )
+        yield line_no, raw_line
+
+
+def iter_bounded_jsonl_lines(
+    path: Path,
+    *,
+    max_file_bytes: int,
+    max_line_bytes: int,
+    max_lines: int,
+    refuse_ancestor_symlinks: bool = True,
+) -> Iterator[tuple[int, bytes]]:
+    """Open ``path`` safely and stream bounded physical JSONL lines without loading the whole file."""
+    with open_bounded_regular_stream(
+        path,
+        max_bytes=max_file_bytes,
+        refuse_ancestor_symlinks=refuse_ancestor_symlinks,
+    ) as stream:
+        yield from iter_bounded_stream_lines(
+            stream,
+            name=path.name,
+            max_file_bytes=max_file_bytes,
+            max_line_bytes=max_line_bytes,
+            max_lines=max_lines,
+        )
 
 
 def scandir_bounded_names(
@@ -362,7 +427,8 @@ def write_file_atomic(
                 raise ValueError(f"output path is a directory: {target}")
         os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
-        os.fsync(dir_fd)
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
     finally:
         if tmp_name is not None and not replaced:
             with contextlib.suppress(OSError):

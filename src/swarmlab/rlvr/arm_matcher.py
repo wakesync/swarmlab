@@ -2111,7 +2111,8 @@ def match_files(
             write_new_file_nofollow(staging, name, blob, mode=0o644)
         fsync_dir_nofollow(staging)
         atomic_place_new(staging, out)
-        fsync_dir_nofollow(out.parent)
+        with suppress(OSError):
+            fsync_dir_nofollow(out.parent)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return result.report

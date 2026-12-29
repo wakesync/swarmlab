@@ -18,7 +18,7 @@ import json
 import random
 import re
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -320,5 +320,6 @@ def export_gym_sft(
             )
             fsync_dir_nofollow(Path(staging))
             atomic_place_new(Path(staging), out_dir)
-            fsync_dir_nofollow(out_dir.parent)
+            with suppress(OSError):
+                fsync_dir_nofollow(out_dir.parent)
     return report

@@ -83,8 +83,12 @@ from swarmlab.rlvr._bounded import (
     DEFAULT_MAX_SQLITE_BYTES,
     DEFAULT_MAX_SQLITE_EVENTS,
     DEFAULT_MAX_SQLITE_RUNS,
+    JSONNestingError,
     is_finite_number,
+    iter_bounded_jsonl_lines,
+    iter_bounded_stream_lines,
     loads_strict_json,
+    open_bounded_regular_stream,
     read_bounded_bytes,
     scandir_bounded_paths,
     write_file_atomic,
@@ -148,6 +152,7 @@ MAX_DIR_ENTRIES: Final[int] = DEFAULT_MAX_DIR_ENTRIES
 MAX_JSONL_LINES: Final[int] = DEFAULT_MAX_JSONL_ROWS
 MAX_JSONL_LINE_BYTES: Final[int] = DEFAULT_MAX_LINE_BYTES
 MAX_SQLITE_DB_BYTES: Final[int] = DEFAULT_MAX_SQLITE_BYTES
+MAX_SQLITE_EVENT_BYTES: Final[int] = DEFAULT_MAX_SQLITE_BYTES
 MAX_SQLITE_RUNS: Final[int] = DEFAULT_MAX_SQLITE_RUNS
 MAX_SQLITE_EVENTS: Final[int] = DEFAULT_MAX_SQLITE_EVENTS
 MAX_RUN_DIRS: Final[int] = 1_024
@@ -1836,7 +1841,7 @@ def _verify_transcript(
         messages = _as_list((_as_dict(doc.get("transcript")) or {}).get("messages"))
         if not messages or len(messages) < 3:
             raise ValueError
-    except (_DuplicateField, RecursionError):
+    except (_DuplicateField, JSONNestingError, RecursionError):
         raise
     except (ValueError, OSError):
         return "invalid_transcript"
@@ -1980,19 +1985,16 @@ def _load_trajectory_steps(
     for entry in traj_paths:
         if entry.is_symlink() or not entry.is_file():
             raise ValueError(f"unreadable trajectory: {entry.name}")
-        text = _read_text_nofollow(entry)
-        line_count = 0
-        for line_no, raw_line in enumerate(text.split("\n"), 1):
-            line = raw_line.strip()
+        for line_no, raw_line in iter_bounded_jsonl_lines(
+            entry,
+            max_file_bytes=_MAX_READ_FILE_BYTES,
+            max_line_bytes=MAX_JSONL_LINE_BYTES,
+            max_lines=MAX_JSONL_LINES,
+            refuse_ancestor_symlinks=False,
+        ):
+            line = raw_line.decode("utf-8").strip()
             if not line:
                 continue
-            line_count += 1
-            if line_count > MAX_JSONL_LINES:
-                raise ValueError(f"{entry.name}: exceeds maximum line limit ({MAX_JSONL_LINES})")
-            if len(raw_line.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
-                raise ValueError(
-                    f"{entry.name}:{line_no}: line exceeds maximum byte limit ({MAX_JSONL_LINE_BYTES})"
-                )
             try:
                 parsed: object = loads_strict_json(line, object_pairs_hook=_unique_fields)
             except _DuplicateField as exc:
@@ -2164,9 +2166,10 @@ def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
         info = os.fstat(db_fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"sqlite path is not a regular file: {db_path}")
-        if info.st_size > MAX_SQLITE_DB_BYTES:
+        total_bytes = info.st_size
+        if total_bytes > MAX_SQLITE_DB_BYTES:
             raise ValueError(
-                f"sqlite database exceeds maximum size ({info.st_size} > {MAX_SQLITE_DB_BYTES} bytes)"
+                f"sqlite database exceeds maximum size ({total_bytes} > {MAX_SQLITE_DB_BYTES} bytes)"
             )
     finally:
         os.close(db_fd)
@@ -2181,6 +2184,12 @@ def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
             raise ValueError(f"refusing symlink sqlite sidecar: {sidecar}")
         if not stat.S_ISREG(sidecar_info.st_mode):
             raise ValueError(f"sqlite sidecar is not a regular file: {sidecar}")
+        if suffix in ("wal", "journal"):
+            total_bytes += sidecar_info.st_size
+            if total_bytes > MAX_SQLITE_DB_BYTES:
+                raise ValueError(
+                    f"sqlite database and sidecars exceed maximum size ({total_bytes} > {MAX_SQLITE_DB_BYTES} bytes)"
+                )
 
     base_uri = db_path.absolute().as_uri()
     con: sqlite3.Connection | None = None
@@ -2357,187 +2366,235 @@ def _load_telemetry(
     if not stat.S_ISREG(os.lstat(db_path).st_mode):
         raise ValueError(f"telemetry database is not a regular file: {db_path}")
 
-    try:
-        with contextlib.closing(_open_sqlite_readonly(db_path)) as con:
-            runs_table_ids: list[str] = []
-            try:
-                run_rows = con.execute(
-                    "SELECT run_id FROM runs LIMIT ?", (MAX_SQLITE_RUNS + 1,)
-                ).fetchall()
-                if len(run_rows) > MAX_SQLITE_RUNS:
-                    raise ValueError(
-                        f"telemetry runs table exceeds maximum limit ({MAX_SQLITE_RUNS})"
-                    )
-                for run_row in run_rows:
-                    if run_row and isinstance(run_row[0], str) and run_row[0].strip():
-                        runs_table_ids.append(run_row[0].strip())
-            except sqlite3.DatabaseError:
-                pass
-            distinct_runs = sorted(set(runs_table_ids))
-            if len(distinct_runs) == 1:
-                index.run_id = distinct_runs[0]
-            elif len(distinct_runs) > 1:
-                index.has_multiple_runs = True
-
-            try:
-                rows = con.execute(
-                    "SELECT run_id, seq, kind, event_json FROM events ORDER BY run_id ASC, seq ASC LIMIT ?",
-                    (MAX_SQLITE_EVENTS + 1,),
-                ).fetchall()
-            except sqlite3.DatabaseError:
-                raw_rows = con.execute(
-                    "SELECT seq, kind, event_json FROM events ORDER BY seq ASC LIMIT ?",
-                    (MAX_SQLITE_EVENTS + 1,),
-                ).fetchall()
-                rows = [(None, r[0], r[1], r[2]) for r in raw_rows]
-            if len(rows) > MAX_SQLITE_EVENTS:
-                raise ValueError(
-                    f"telemetry events table exceeds maximum limit ({MAX_SQLITE_EVENTS})"
-                )
-    except sqlite3.DatabaseError as exc:
-        raise ValueError("unreadable telemetry database") from exc
-
     rollout_to_attempts: dict[str, set[str]] = {}
     attempt_to_rollouts: dict[str, set[str]] = {}
     rollout_run_ids: dict[str, set[str]] = {}
     attempt_run_ids: dict[str, set[str]] = {}
     model_candidates: dict[str, set[str]] = {}
     seen_event_run_ids: set[str] = set()
+    total_event_bytes = 0
 
-    # Report the one-based position in the ordered event stream, never payload text.
-    for row_no, row in enumerate(rows, 1):
-        if len(row) != 4:
-            counters.skipped_corrupt += 1
-            continue
-        row_run_raw, seq_raw, kind_raw, event_json_raw = row
-        if not isinstance(kind_raw, str) or not isinstance(event_json_raw, str):
-            raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event")
-        try:
-            parsed: object = loads_strict_json(event_json_raw, object_pairs_hook=_unique_fields)
-        except _DuplicateField as exc:
-            raise _DuplicateField(f"{db_path.name}:{row_no}: duplicate field") from exc
-        except ValueError as exc:
-            raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event") from exc
-        event_obj = _as_dict(parsed)
-        if event_obj is None or not isinstance(event_obj.get("payload", {}), dict):
-            raise ValueError(f"{db_path.name}:{row_no}: malformed telemetry event")
+    try:
+        with contextlib.closing(_open_sqlite_readonly(db_path)) as con:
+            master_rows = con.execute(
+                "SELECT lower(name), type, COALESCE(sql, '') FROM main.sqlite_master "
+                "WHERE lower(name) IN ('runs', 'events')"
+            ).fetchall()
+            schema_info = {str(name): (str(kind), str(sql)) for name, kind, sql in master_rows}
+            for table_name in ("runs", "events"):
+                if table_name in schema_info:
+                    obj_type, obj_sql = schema_info[table_name]
+                    if obj_type != "table" or obj_sql.lstrip().upper().startswith(
+                        "CREATE VIRTUAL TABLE"
+                    ):
+                        raise ValueError(
+                            f"telemetry schema object '{table_name}' must be a regular table"
+                        )
+            if "events" not in schema_info:
+                raise ValueError("unreadable telemetry database")
 
-        payload = _as_dict(event_obj.get("payload")) or {}
-        seq = _as_int(seq_raw) if _as_int(seq_raw) is not None else _as_int(event_obj.get("seq"))
-        ts_ms = _as_int(event_obj.get("ts_ms"))
+            runs_table_ids: list[str] = []
+            if "runs" in schema_info:
+                try:
+                    run_rows = con.execute(
+                        "SELECT run_id FROM runs LIMIT ?", (MAX_SQLITE_RUNS + 1,)
+                    ).fetchall()
+                    if len(run_rows) > MAX_SQLITE_RUNS:
+                        raise ValueError(
+                            f"telemetry runs table exceeds maximum limit ({MAX_SQLITE_RUNS})"
+                        )
+                    for run_row in run_rows:
+                        if run_row and isinstance(run_row[0], str) and run_row[0].strip():
+                            runs_table_ids.append(run_row[0].strip())
+                except sqlite3.DatabaseError:
+                    pass
+            distinct_runs = sorted(set(runs_table_ids))
+            if len(distinct_runs) == 1:
+                index.run_id = distinct_runs[0]
+            elif len(distinct_runs) > 1:
+                index.has_multiple_runs = True
 
-        rollout_id = _as_nonempty_str(payload.get("rollout_id")) or _as_nonempty_str(
-            payload.get("leg_id")
-        )
-        attempt_id = _as_nonempty_str(payload.get("attempt_id"))
-        model_id = _as_nonempty_str(event_obj.get("model_id"))
-
-        # MAP-Elites niche.selected events reference earlier archive attempts as
-        # seeds for later runs; they do not assert run/rollout ownership.
-        event_name = _as_str(payload.get("event")) or ""
-        metric_name = _as_str(payload.get("name")) or ""
-        is_niche_reference = (
-            kind_raw == "niche.selected"
-            or event_name == "niche.selected"
-            or metric_name == "niche_selected"
-            or (
-                (
-                    kind_raw == "niche.error"
-                    or event_name == "niche.error"
-                    or metric_name == "niche_error"
+            has_run_id_col = True
+            try:
+                cursor = con.execute(
+                    "SELECT run_id, seq, kind, event_json FROM events ORDER BY run_id ASC, seq ASC LIMIT ?",
+                    (MAX_SQLITE_EVENTS + 1,),
                 )
-                and _as_str(payload.get("operation")) == "select"
-            )
-        )
+            except sqlite3.DatabaseError:
+                has_run_id_col = False
+                cursor = con.execute(
+                    "SELECT seq, kind, event_json FROM events ORDER BY seq ASC LIMIT ?",
+                    (MAX_SQLITE_EVENTS + 1,),
+                )
 
-        # Disputed run identity must not erase otherwise readable restrictions.
-        if not is_niche_reference:
-            counters.quarantine.observe(
-                event_obj, payload=payload, source=f"{db_path.name}:{row_no}"
-            )
+            with contextlib.closing(cursor):
+                # Report the one-based position in the ordered event stream, never payload text.
+                for row_no, raw_row in enumerate(cursor, 1):
+                    if row_no > MAX_SQLITE_EVENTS:
+                        raise ValueError(
+                            f"telemetry events table exceeds maximum limit ({MAX_SQLITE_EVENTS})"
+                        )
+                    row = raw_row if has_run_id_col else (None, raw_row[0], raw_row[1], raw_row[2])
+                    if len(row) != 4:
+                        counters.skipped_corrupt += 1
+                        continue
+                    row_run_raw, seq_raw, kind_raw, event_json_raw = row
+                    if not isinstance(kind_raw, str) or not isinstance(event_json_raw, str):
+                        raise ValueError(f"{db_path.name}:{row_no}: unreadable telemetry event")
+                    event_bytes = len(event_json_raw.encode("utf-8"))
+                    if event_bytes > MAX_JSONL_LINE_BYTES:
+                        raise ValueError(
+                            f"{db_path.name}:{row_no}: telemetry event exceeds maximum byte limit ({MAX_JSONL_LINE_BYTES})"
+                        )
+                    total_event_bytes += event_bytes
+                    if total_event_bytes > MAX_SQLITE_EVENT_BYTES:
+                        raise ValueError(
+                            f"telemetry events exceed maximum byte budget ({MAX_SQLITE_EVENT_BYTES} bytes)"
+                        )
+                    try:
+                        parsed: object = loads_strict_json(
+                            event_json_raw, object_pairs_hook=_unique_fields
+                        )
+                    except _DuplicateField as exc:
+                        raise _DuplicateField(f"{db_path.name}:{row_no}: duplicate field") from exc
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"{db_path.name}:{row_no}: unreadable telemetry event"
+                        ) from exc
+                    event_obj = _as_dict(parsed)
+                    if event_obj is None or not isinstance(event_obj.get("payload", {}), dict):
+                        raise ValueError(f"{db_path.name}:{row_no}: malformed telemetry event")
 
-        row_run_id = _as_nonempty_str(row_run_raw)
-        ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
-        if row_run_id is not None and ev_run_id is not None and row_run_id != ev_run_id:
-            counters.skipped_corrupt += 1
-            continue
-        event_run_id = ev_run_id or row_run_id
-        if event_run_id is not None:
-            seen_event_run_ids.add(event_run_id)
+                    payload = _as_dict(event_obj.get("payload")) or {}
+                    seq = (
+                        _as_int(seq_raw)
+                        if _as_int(seq_raw) is not None
+                        else _as_int(event_obj.get("seq"))
+                    )
+                    ts_ms = _as_int(event_obj.get("ts_ms"))
 
-        # Track ownership mappings across ALL rows first so cross-run / cross-attempt
-        # collisions are always caught even when expected_run_id is specified.
-        if not is_niche_reference:
-            if rollout_id is not None and event_run_id is not None:
-                rollout_run_ids.setdefault(rollout_id, set()).add(event_run_id)
-            if attempt_id is not None and event_run_id is not None:
-                attempt_run_ids.setdefault(attempt_id, set()).add(event_run_id)
-            if attempt_id is not None and rollout_id is not None:
-                rollout_to_attempts.setdefault(rollout_id, set()).add(attempt_id)
-                attempt_to_rollouts.setdefault(attempt_id, set()).add(rollout_id)
+                    rollout_id = _as_nonempty_str(payload.get("rollout_id")) or _as_nonempty_str(
+                        payload.get("leg_id")
+                    )
+                    attempt_id = _as_nonempty_str(payload.get("attempt_id"))
+                    model_id = _as_nonempty_str(event_obj.get("model_id"))
 
-        # Do not ingest foreign-run events into payloads/traces when expected_run_id is known.
-        if (
-            expected_run_id is not None
-            and event_run_id is not None
-            and event_run_id != expected_run_id
-        ):
-            continue
+                    # MAP-Elites niche.selected events reference earlier archive attempts as
+                    # seeds for later runs; they do not assert run/rollout ownership.
+                    event_name = _as_str(payload.get("event")) or ""
+                    metric_name = _as_str(payload.get("name")) or ""
+                    is_niche_reference = (
+                        kind_raw == "niche.selected"
+                        or event_name == "niche.selected"
+                        or metric_name == "niche_selected"
+                        or (
+                            (
+                                kind_raw == "niche.error"
+                                or event_name == "niche.error"
+                                or metric_name == "niche_error"
+                            )
+                            and _as_str(payload.get("operation")) == "select"
+                        )
+                    )
 
-        if rollout_id is not None and not is_niche_reference:
-            is_turn = "llm.turn" in (kind_raw, event_obj.get("kind"), event_name)
-            for source in (event_obj, payload):
-                for key, values in _provenance(source).items():
-                    target = index.provenance_by_rollout
-                    if is_turn and key in ("served_model", "provider_model"):
-                        target = index.turn_names_by_rollout
-                    target.setdefault(rollout_id, {}).setdefault(key, set()).update(values)
-        if rollout_id is not None and model_id is not None:
-            model_candidates.setdefault(rollout_id, set()).add(model_id)
+                    # Disputed run identity must not erase otherwise readable restrictions.
+                    if not is_niche_reference:
+                        counters.quarantine.observe(
+                            event_obj, payload=payload, source=f"{db_path.name}:{row_no}"
+                        )
 
-        tagged = _TaggedPayload(run_id=event_run_id, rollout_id=rollout_id, payload=payload)
-        if kind_raw == "oracle.verdict" and attempt_id is not None:
-            prev_oracle = index.oracle_by_attempt.get(attempt_id)
-            if prev_oracle is not None and _oracle_signature(
-                prev_oracle.payload
-            ) != _oracle_signature(payload):
-                index.conflicting_oracle_attempts.add(attempt_id)
-                counters.skipped_corrupt += 1
-            else:
-                index.oracle_by_attempt[attempt_id] = tagged
-        elif kind_raw == "leg.completed" and attempt_id is not None:
-            prev_leg = index.leg_by_attempt.get(attempt_id)
-            if prev_leg is not None and _leg_signature(prev_leg.payload) != _leg_signature(payload):
-                index.conflicting_leg_attempts.add(attempt_id)
-                counters.skipped_corrupt += 1
-            else:
-                index.leg_by_attempt[attempt_id] = tagged
-        elif (
-            kind_raw == "witness.screen"
-            or _as_str(payload.get("event")) == "witness.screen"
-            or (_as_str(payload.get("name")) or "").startswith("witness_screen")
-        ) and attempt_id is not None:
-            prev_screen = index.screen_by_attempt.get(attempt_id)
-            if prev_screen is not None and _screen_signature(
-                prev_screen.payload
-            ) != _screen_signature(payload):
-                index.conflicting_screen_attempts.add(attempt_id)
-                counters.skipped_corrupt += 1
-            else:
-                index.screen_by_attempt[attempt_id] = tagged
+                    row_run_id = _as_nonempty_str(row_run_raw)
+                    ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
+                    if row_run_id is not None and ev_run_id is not None and row_run_id != ev_run_id:
+                        counters.skipped_corrupt += 1
+                        continue
+                    event_run_id = ev_run_id or row_run_id
+                    if event_run_id is not None:
+                        seen_event_run_ids.add(event_run_id)
 
-        trace_entry = _classify_telemetry_trace_event(kind_raw, payload, seq=seq, ts_ms=ts_ms)
-        if trace_entry is not None:
-            tagged_trace = _TaggedTraceEntry(
-                run_id=event_run_id,
-                rollout_id=rollout_id,
-                attempt_id=attempt_id,
-                entry=trace_entry,
-            )
-            if rollout_id is not None:
-                index.trace_by_rollout.setdefault(rollout_id, []).append(tagged_trace)
-            elif attempt_id is not None:
-                index.trace_by_attempt.setdefault(attempt_id, []).append(tagged_trace)
+                    # Track ownership mappings across ALL rows first so cross-run / cross-attempt
+                    # collisions are always caught even when expected_run_id is specified.
+                    if not is_niche_reference:
+                        if rollout_id is not None and event_run_id is not None:
+                            rollout_run_ids.setdefault(rollout_id, set()).add(event_run_id)
+                        if attempt_id is not None and event_run_id is not None:
+                            attempt_run_ids.setdefault(attempt_id, set()).add(event_run_id)
+                        if attempt_id is not None and rollout_id is not None:
+                            rollout_to_attempts.setdefault(rollout_id, set()).add(attempt_id)
+                            attempt_to_rollouts.setdefault(attempt_id, set()).add(rollout_id)
+
+                    # Do not ingest foreign-run events into payloads/traces when expected_run_id is known.
+                    if (
+                        expected_run_id is not None
+                        and event_run_id is not None
+                        and event_run_id != expected_run_id
+                    ):
+                        continue
+
+                    if rollout_id is not None and not is_niche_reference:
+                        is_turn = "llm.turn" in (kind_raw, event_obj.get("kind"), event_name)
+                        for source in (event_obj, payload):
+                            for key, values in _provenance(source).items():
+                                target = index.provenance_by_rollout
+                                if is_turn and key in ("served_model", "provider_model"):
+                                    target = index.turn_names_by_rollout
+                                target.setdefault(rollout_id, {}).setdefault(key, set()).update(
+                                    values
+                                )
+                    if rollout_id is not None and model_id is not None:
+                        model_candidates.setdefault(rollout_id, set()).add(model_id)
+
+                    tagged = _TaggedPayload(
+                        run_id=event_run_id, rollout_id=rollout_id, payload=payload
+                    )
+                    if kind_raw == "oracle.verdict" and attempt_id is not None:
+                        prev_oracle = index.oracle_by_attempt.get(attempt_id)
+                        if prev_oracle is not None and _oracle_signature(
+                            prev_oracle.payload
+                        ) != _oracle_signature(payload):
+                            index.conflicting_oracle_attempts.add(attempt_id)
+                            counters.skipped_corrupt += 1
+                        else:
+                            index.oracle_by_attempt[attempt_id] = tagged
+                    elif kind_raw == "leg.completed" and attempt_id is not None:
+                        prev_leg = index.leg_by_attempt.get(attempt_id)
+                        if prev_leg is not None and _leg_signature(
+                            prev_leg.payload
+                        ) != _leg_signature(payload):
+                            index.conflicting_leg_attempts.add(attempt_id)
+                            counters.skipped_corrupt += 1
+                        else:
+                            index.leg_by_attempt[attempt_id] = tagged
+                    elif (
+                        kind_raw == "witness.screen"
+                        or _as_str(payload.get("event")) == "witness.screen"
+                        or (_as_str(payload.get("name")) or "").startswith("witness_screen")
+                    ) and attempt_id is not None:
+                        prev_screen = index.screen_by_attempt.get(attempt_id)
+                        if prev_screen is not None and _screen_signature(
+                            prev_screen.payload
+                        ) != _screen_signature(payload):
+                            index.conflicting_screen_attempts.add(attempt_id)
+                            counters.skipped_corrupt += 1
+                        else:
+                            index.screen_by_attempt[attempt_id] = tagged
+
+                    trace_entry = _classify_telemetry_trace_event(
+                        kind_raw, payload, seq=seq, ts_ms=ts_ms
+                    )
+                    if trace_entry is not None:
+                        tagged_trace = _TaggedTraceEntry(
+                            run_id=event_run_id,
+                            rollout_id=rollout_id,
+                            attempt_id=attempt_id,
+                            entry=trace_entry,
+                        )
+                        if rollout_id is not None:
+                            index.trace_by_rollout.setdefault(rollout_id, []).append(tagged_trace)
+                        elif attempt_id is not None:
+                            index.trace_by_attempt.setdefault(attempt_id, []).append(tagged_trace)
+    except sqlite3.DatabaseError as exc:
+        raise ValueError("unreadable telemetry database") from exc
 
     if index.run_id is None and not index.has_multiple_runs:
         if len(seen_event_run_ids) == 1:
@@ -2619,79 +2676,96 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
             continue
         try:
-            text = _read_text_nofollow(entry)
+            stream = open_bounded_regular_stream(
+                entry, max_bytes=_MAX_READ_FILE_BYTES, refuse_ancestor_symlinks=False
+            )
         except (OSError, ValueError):
             counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
             counters.skipped_corrupt += 1
             continue
         events: list[_JournalEntry] = []
-        line_count = 0
-        for line_no, raw_line in enumerate(text.split("\n"), 1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            line_count += 1
-            if line_count > MAX_JSONL_LINES:
-                raise ValueError(f"{entry.name}: exceeds maximum line limit ({MAX_JSONL_LINES})")
-            if len(raw_line.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
-                raise ValueError(
-                    f"{entry.name}:{line_no}: line exceeds maximum byte limit ({MAX_JSONL_LINE_BYTES})"
-                )
-            try:
-                parsed: object = loads_strict_json(line, object_pairs_hook=_unique_fields)
-            except _DuplicateField as exc:
-                raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
-            except ValueError:
-                counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
-                counters.skipped_corrupt += 1
-                continue
-            obj = _as_dict(parsed)
-            if obj is None:
-                counters.quarantine.observe({}, journal=entry.stem, source=entry.name, marked=True)
-                counters.skipped_corrupt += 1
-                continue
-            counters.quarantine.observe(obj, journal=entry.stem, source=f"{entry.name}:{line_no}")
-            entry_run_id = _as_nonempty_str(obj.get("run_id"))
-            entry_rollout_id = _as_nonempty_str(obj.get("rollout_id")) or _as_nonempty_str(
-                obj.get("leg_id")
-            )
-            entry_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
-
-            normalized: dict[str, object] = {"source": "journal"}
-            for key in (
-                "event",
-                "kind",
-                "turn",
-                "call_id",
-                "tool",
-                "command_sha256",
-                "executed",
-                "exit_code",
-                "action",
-                "stop",
-                "gate",
-                "confidence",
-                "reason",
-                "passed",
-                "escalated",
-                "metric",
-                "ts",
-                "detail",
+        valid_utf8 = True
+        with stream:
+            for line_no, raw_line in iter_bounded_stream_lines(
+                stream,
+                name=entry.name,
+                max_file_bytes=_MAX_READ_FILE_BYTES,
+                max_line_bytes=MAX_JSONL_LINE_BYTES,
+                max_lines=MAX_JSONL_LINES,
             ):
-                if key in obj:
-                    normalized[key] = obj[key]
-            if len(normalized) == 1:
-                for k, v in obj.items():
-                    normalized[k] = v
-            events.append(
-                _JournalEntry(
-                    run_id=entry_run_id,
-                    rollout_id=entry_rollout_id,
-                    attempt_id=entry_attempt_id,
-                    entry=normalized,
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    counters.quarantine.observe(
+                        {}, journal=entry.stem, source=entry.name, marked=True
+                    )
+                    counters.skipped_corrupt += 1
+                    valid_utf8 = False
+                    break
+                if not line:
+                    continue
+                try:
+                    parsed: object = loads_strict_json(line, object_pairs_hook=_unique_fields)
+                except _DuplicateField as exc:
+                    raise _DuplicateField(f"{entry.name}:{line_no}: duplicate field") from exc
+                except ValueError:
+                    counters.quarantine.observe(
+                        {}, journal=entry.stem, source=entry.name, marked=True
+                    )
+                    counters.skipped_corrupt += 1
+                    continue
+                obj = _as_dict(parsed)
+                if obj is None:
+                    counters.quarantine.observe(
+                        {}, journal=entry.stem, source=entry.name, marked=True
+                    )
+                    counters.skipped_corrupt += 1
+                    continue
+                counters.quarantine.observe(
+                    obj, journal=entry.stem, source=f"{entry.name}:{line_no}"
                 )
-            )
-        journals[entry.stem] = events
+                entry_run_id = _as_nonempty_str(obj.get("run_id"))
+                entry_rollout_id = _as_nonempty_str(obj.get("rollout_id")) or _as_nonempty_str(
+                    obj.get("leg_id")
+                )
+                entry_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+
+                normalized: dict[str, object] = {"source": "journal"}
+                for key in (
+                    "event",
+                    "kind",
+                    "turn",
+                    "call_id",
+                    "tool",
+                    "command_sha256",
+                    "executed",
+                    "exit_code",
+                    "action",
+                    "stop",
+                    "gate",
+                    "confidence",
+                    "reason",
+                    "passed",
+                    "escalated",
+                    "metric",
+                    "ts",
+                    "detail",
+                ):
+                    if key in obj:
+                        normalized[key] = obj[key]
+                if len(normalized) == 1:
+                    for k, v in obj.items():
+                        normalized[k] = v
+                events.append(
+                    _JournalEntry(
+                        run_id=entry_run_id,
+                        rollout_id=entry_rollout_id,
+                        attempt_id=entry_attempt_id,
+                        entry=normalized,
+                    )
+                )
+        if valid_utf8:
+            journals[entry.stem] = events
     return journals
 
 
@@ -3988,23 +4062,20 @@ def _load_record_index_file(
     if not stat.S_ISREG(os.lstat(path).st_mode):
         raise ValueError(f"index path is not a regular file: {path}")
 
-    text = _read_text_nofollow(path)
     record_ids: set[str] = set()
     valid_lines: list[str] = []
     skipped_corrupt = 0
-    line_count = 0
 
-    for line_no, raw_line in enumerate(text.split("\n"), start=1):
-        line = raw_line.strip()
+    for line_no, raw_line in iter_bounded_jsonl_lines(
+        path,
+        max_file_bytes=_MAX_READ_FILE_BYTES,
+        max_line_bytes=MAX_JSONL_LINE_BYTES,
+        max_lines=MAX_JSONL_LINES,
+        refuse_ancestor_symlinks=False,
+    ):
+        line = raw_line.decode("utf-8").strip()
         if not line:
             continue
-        line_count += 1
-        if line_count > MAX_JSONL_LINES:
-            raise ValueError(f"{path.name}: exceeds maximum line limit ({MAX_JSONL_LINES})")
-        if len(raw_line.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
-            raise ValueError(
-                f"{path.name}:{line_no}: line exceeds maximum byte limit ({MAX_JSONL_LINE_BYTES})"
-            )
         if line.startswith("{"):
             try:
                 parsed: object = loads_strict_json(line, object_pairs_hook=_unique_fields)

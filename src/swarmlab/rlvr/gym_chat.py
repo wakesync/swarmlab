@@ -19,6 +19,64 @@ _TOKENIZER_SUFFIXES = frozenset({".json", ".jinja", ".model", ".txt", ".tiktoken
 _TEMPLATE_SUBDIRS = ("chat_templates", "additional_chat_templates")
 
 
+def _hf_cache_blobs_dir(tokenizer_dir: Path) -> Path | None:
+    """Return ``<repo_cache>/blobs`` when ``tokenizer_dir`` is a standard HF ``snapshots/<rev>`` dir."""
+    try:
+        resolved_dir = tokenizer_dir.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved_dir.parent.name != "snapshots":
+        return None
+    repo_root = resolved_dir.parent.parent
+    if repo_root == resolved_dir.parent:
+        return None
+    blobs = repo_root / "blobs"
+    try:
+        blobs_info = os.lstat(blobs)
+    except OSError:
+        return None
+    if stat.S_ISLNK(blobs_info.st_mode) or not stat.S_ISDIR(blobs_info.st_mode):
+        return None
+    return blobs
+
+
+def _resolve_tokenizer_asset(entry: Path, hf_blobs_dir: Path | None) -> Path | None:
+    """Validate a tokenizer asset entry and resolve standard HF cache blob symlinks safely.
+
+    Returns ``None`` for regular subdirectories (which callers skip), a regular file ``Path``
+    safe to open with ``O_NOFOLLOW | O_NONBLOCK``, or raises ``ValueError`` on disallowed symlinks,
+    escaping targets, dangling links, or non-regular files (e.g. FIFOs).
+    """
+    info = os.lstat(entry)
+    if stat.S_ISLNK(info.st_mode):
+        if hf_blobs_dir is None:
+            raise ValueError(f"student tokenizer file must not be a symlink: {entry.name}")
+        try:
+            raw_link = Path(os.readlink(entry))
+            parent_real = entry.parent.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"student tokenizer symlink is invalid: {entry.name}") from exc
+        target = Path(os.path.normpath(parent_real / raw_link))
+        if target.parent != hf_blobs_dir:
+            raise ValueError(
+                f"student tokenizer symlink escapes HF cache blobs directory: {entry.name}"
+            )
+        try:
+            target_info = os.lstat(target)
+        except OSError as exc:
+            raise ValueError(f"student tokenizer symlink is invalid: {entry.name}") from exc
+        if stat.S_ISLNK(target_info.st_mode):
+            raise ValueError(f"student tokenizer symlink must not chain to symlink: {entry.name}")
+        if not stat.S_ISREG(target_info.st_mode):
+            raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
+        return target
+    if stat.S_ISDIR(info.st_mode):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
+    return entry
+
+
 def tokenizer_digest(path: Path, expected: str | None = None) -> str:
     """Bind names and bytes of top-level .json, .jinja, .model, .txt and .tiktoken files,
     plus *.jinja directly under chat_templates/ and additional_chat_templates/.
@@ -30,24 +88,20 @@ def tokenizer_digest(path: Path, expected: str | None = None) -> str:
         raise ValueError("student tokenizer directory must not be a symlink")
     if not path.is_dir():
         raise ValueError("--student-tokenizer needs a local directory, not tokenizer.json alone")
+    hf_blobs_dir = _hf_cache_blobs_dir(path)
     top_entries = scandir_bounded_paths(
         path,
         max_entries=MAX_TOKENIZER_FILES,
         refuse_dir_symlinks=False,
         refuse_entry_symlinks=False,
     )
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, Path]] = []
     for entry in top_entries:
         if entry.suffix not in _TOKENIZER_SUFFIXES:
             continue
-        info = os.lstat(entry)
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"student tokenizer file must not be a symlink: {entry.name}")
-        if stat.S_ISDIR(info.st_mode):
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
-        candidates.append(entry)
+        resolved = _resolve_tokenizer_asset(entry, hf_blobs_dir)
+        if resolved is not None:
+            candidates.append((entry.relative_to(path), resolved))
 
     for subdir_name in _TEMPLATE_SUBDIRS:
         subdir = path / subdir_name
@@ -64,22 +118,19 @@ def tokenizer_digest(path: Path, expected: str | None = None) -> str:
             max_entries=MAX_TOKENIZER_FILES,
             suffix=".jinja",
             refuse_dir_symlinks=False,
-            refuse_entry_symlinks=True,
+            refuse_entry_symlinks=False,
         )
         for entry in sub_entries:
-            info = os.lstat(entry)
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"student tokenizer entry is not a regular file: {entry.name}")
-            candidates.append(entry)
+            resolved = _resolve_tokenizer_asset(entry, hf_blobs_dir)
+            if resolved is not None:
+                candidates.append((entry.relative_to(path), resolved))
 
     if len(candidates) > MAX_TOKENIZER_FILES:
         raise ValueError(f"student tokenizer exceeds {MAX_TOKENIZER_FILES} assets")
 
     digests: dict[str, str] = {}
     total_bytes = 0
-    for asset in candidates:
+    for rel_path, asset in candidates:
         remaining = MAX_TOKENIZER_TOTAL_BYTES - total_bytes
         raw = read_bounded_bytes(
             asset,
@@ -87,7 +138,7 @@ def tokenizer_digest(path: Path, expected: str | None = None) -> str:
             refuse_ancestor_symlinks=False,
         )
         total_bytes += len(raw)
-        digests[str(asset.relative_to(path))] = hashlib.sha256(raw).hexdigest()
+        digests[str(rel_path)] = hashlib.sha256(raw).hexdigest()
 
     sha = digest(canonical(digests))
     if expected is not None and sha != expected:

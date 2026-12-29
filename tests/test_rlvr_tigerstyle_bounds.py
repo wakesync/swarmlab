@@ -707,3 +707,406 @@ def test_distill_build_ablation_rejects_bool_seed_and_fifo_split(tmp_path: Path)
     os.mkfifo(src / "openfrontier.jsonl")
     with pytest.raises(ValueError, match="expected regular file"):
         distill.build_ablation(src, events, tmp_path / "out", "Qwen/Qwen3.5-4B", seed=0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 1 regression tests (streaming JSONL, distill budgets, HF symlinks,
+#    SQLite combined size / real tables / event budget, post-commit dir fsync)
+# ---------------------------------------------------------------------------
+
+
+def test_streamed_jsonl_rejects_oversized_whitespace_and_blank_line_flood(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # _bounded.iter_bounded_jsonl_lines: normal blank lines accepted; oversized whitespace and
+    # blank-line floods fail closed before skipping.
+    ok_file = tmp_path / "ok.jsonl"
+    ok_file.write_bytes(b'{"a": 1}\n\n   \n{"a": 2}\n')
+    lines = list(
+        _bounded.iter_bounded_jsonl_lines(
+            ok_file, max_file_bytes=1024, max_line_bytes=32, max_lines=10
+        )
+    )
+    assert len(lines) == 4
+    assert lines[0] == (1, b'{"a": 1}')
+    assert lines[3] == (4, b'{"a": 2}')
+
+    ws_file = tmp_path / "ws_oversized.jsonl"
+    ws_file.write_bytes(b" " * 40 + b'\n{"a": 1}\n')
+    with pytest.raises(ValueError, match="line exceeds maximum byte limit"):
+        list(
+            _bounded.iter_bounded_jsonl_lines(
+                ws_file, max_file_bytes=1024, max_line_bytes=16, max_lines=10
+            )
+        )
+
+    blank_flood = tmp_path / "blank_flood.jsonl"
+    blank_flood.write_bytes(b"\n\n\n\n")
+    with pytest.raises(ValueError, match="exceeds maximum line limit"):
+        list(
+            _bounded.iter_bounded_jsonl_lines(
+                blank_flood, max_file_bytes=1024, max_line_bytes=16, max_lines=3
+            )
+        )
+
+    # trace_harvester: trajectories, journals, and record index all enforce physical line limits
+    # before skipping whitespace-only lines.
+    monkeypatch.setattr(trace_harvester, "MAX_JSONL_LINE_BYTES", 32)
+    monkeypatch.setattr(trace_harvester, "MAX_JSONL_LINES", 3)
+
+    traj_run = tmp_path / "traj_run"
+    traj_dir = traj_run / "ledger" / "trajectories"
+    traj_dir.mkdir(parents=True)
+    (traj_dir / "t.jsonl").write_bytes(b" " * 40 + b"\n")
+    with pytest.raises(ValueError, match="line exceeds maximum byte limit"):
+        trace_harvester._load_trajectory_steps(
+            traj_run / "ledger", trace_harvester._MutableCounters()
+        )
+    (traj_dir / "t.jsonl").write_bytes(b"\n\n\n\n")
+    with pytest.raises(ValueError, match="exceeds maximum line limit"):
+        trace_harvester._load_trajectory_steps(
+            traj_run / "ledger", trace_harvester._MutableCounters()
+        )
+
+    j_run = tmp_path / "journal_run"
+    j_dir = j_run / "journals"
+    j_dir.mkdir(parents=True)
+    (j_dir / "j.jsonl").write_bytes(b"\t" * 40 + b"\n")
+    with pytest.raises(ValueError, match="line exceeds maximum byte limit"):
+        trace_harvester._load_journals(j_run, trace_harvester._MutableCounters())
+    (j_dir / "j.jsonl").write_bytes(b"\n\n\n\n")
+    with pytest.raises(ValueError, match="exceeds maximum line limit"):
+        trace_harvester._load_journals(j_run, trace_harvester._MutableCounters())
+
+    idx_ws = tmp_path / "idx_ws.jsonl"
+    idx_ws.write_bytes(b" " * 40 + b"\n")
+    with pytest.raises(ValueError, match="line exceeds maximum byte limit"):
+        trace_harvester._load_record_index_file(idx_ws, require_valid_jsonl=False)
+    idx_blank = tmp_path / "idx_blank.jsonl"
+    idx_blank.write_bytes(b"\n\n\n\n")
+    with pytest.raises(ValueError, match="exceeds maximum line limit"):
+        trace_harvester._load_record_index_file(idx_blank, require_valid_jsonl=False)
+    monkeypatch.undo()
+
+    # corpus_bridge: oversized whitespace-only line rejected even in non-strict mode, and blank-line
+    # flood rejected before skipping.
+    bridge_ws = tmp_path / "bridge_ws.jsonl"
+    bridge_ws.write_bytes(b" " * 200 + b"\n")
+    with pytest.raises(ValueError, match="max_line_bytes"):
+        corpus_bridge.build_corpus(
+            [bridge_ws],
+            tmp_path / "bridge_out_ws",
+            corpus_bridge.BridgeConfig(max_line_bytes=128, strict=False),
+        )
+
+    bridge_blanks = tmp_path / "bridge_blanks.jsonl"
+    bridge_blanks.write_bytes(b"\n\n\n\n")
+    monkeypatch.setattr(corpus_bridge, "MAX_TOTAL_RECORDS", 3)
+    with pytest.raises(ValueError, match="maximum record limit"):
+        corpus_bridge.build_corpus([bridge_blanks], tmp_path / "bridge_out_blanks")
+
+
+def test_distill_router_log_limits_aligned_with_arm_matcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert distill.MAX_EVENT_FILE_BYTES == arm_matcher.MAX_FILE_BYTES == (1 << 30)
+    assert distill.MAX_EVENT_ROWS == arm_matcher.MAX_EVENTS == 1_000_000
+    assert distill.MAX_FILE_BYTES == arm_matcher.MAX_FILE_BYTES
+    assert distill.MAX_ROWS == arm_matcher.MAX_EVENTS
+
+    # Both arm_matcher and distill accept a router event log exceeding corpus split limits.
+    events_path = tmp_path / "events.jsonl"
+    event_rows = [
+        {
+            "request_id": f"req-{idx}",
+            "attempt_id": f"att-{idx}",
+            "http": 200,
+            "backend": "local-vllm",
+            "provider": "local",
+            "served_model": "Qwen/Qwen3.5-4B",
+            "provider_model": "Qwen/Qwen3.5-4B",
+            "rights_class": "open_weight_distillable",
+            "provider_model_verified": True,
+        }
+        for idx in range(5)
+    ]
+    events_path.write_text(
+        "".join(json.dumps(r) + "\n" for r in event_rows),
+        encoding="utf-8",
+    )
+
+    arm_loaded = arm_matcher._read(events_path, "router events", arm_matcher.MAX_EVENTS)
+    distill_loaded = distill.read_rows(events_path)
+    assert arm_loaded == distill_loaded
+
+    # Tighten corpus split limits below the router log size/rows while keeping event limits intact:
+    # enrich_corpus must still accept the router log using event-log limits.
+    src_dir = tmp_path / "corpus_src"
+    src_dir.mkdir()
+    (src_dir / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "attempt_id": "att-0",
+                "request_ids": ["req-0"],
+                "served_model": "Qwen/Qwen3.5-4B",
+                "provider_model": "Qwen/Qwen3.5-4B",
+                "rights_class": "open_weight_distillable",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok"},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(distill, "MAX_CORPUS_FILE_BYTES", 512)
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_BYTES", 512)
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_ROWS", 2)
+    assert events_path.stat().st_size > distill.MAX_CORPUS_FILE_BYTES
+    report = distill.enrich_corpus(src_dir, events_path, tmp_path / "enriched_out")
+    assert report["attested"] == 1
+
+
+def test_distill_multi_file_aggregate_byte_and_row_budgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "multi_src"
+    src.mkdir()
+    row_text = json.dumps(
+        {
+            "problem_family": "fam-a",
+            "served_model": "Qwen/Qwen3.5-4B",
+            "provider_model": "Qwen/Qwen3.5-4B",
+            "provider_model_verified": True,
+            "witness_passed": True,
+            "problem_id": "pack:t1",
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+            ],
+        }
+    )
+    for idx in range(3):
+        (src / f"part_{idx}.jsonl").write_text(row_text + "\n", encoding="utf-8")
+
+    # Individual files fit under MAX_CORPUS_FILE_BYTES, but combined bytes exceed aggregate cap.
+    single_size = (src / "part_0.jsonl").stat().st_size
+    monkeypatch.setattr(distill, "MAX_CORPUS_FILE_BYTES", single_size * 2)
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_BYTES", single_size * 2)
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_ROWS", 100)
+
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum byte budget"):
+        distill.filter_distillation_corpus(src, tmp_path / "out_bytes_filter")
+
+    events = tmp_path / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum byte budget"):
+        distill.enrich_corpus(src, events, tmp_path / "out_bytes_enrich")
+
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum byte budget"):
+        distill.build_triage_dataset(src, tmp_path / "out_bytes_triage")
+
+    receipts = tmp_path / "receipts.jsonl"
+    receipts.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum byte budget"):
+        distill.attest_corpus_witness(src, receipts, tmp_path / "out_bytes_attest")
+
+    # Combined rows exceed aggregate row cap even when combined bytes fit.
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_BYTES", single_size * 10)
+    monkeypatch.setattr(distill, "MAX_CORPUS_TOTAL_ROWS", 2)
+
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum row budget"):
+        distill.filter_distillation_corpus(src, tmp_path / "out_rows_filter")
+
+    with pytest.raises(ValueError, match="aggregate input exceeds maximum row budget"):
+        distill.enrich_corpus(src, events, tmp_path / "out_rows_enrich")
+
+
+def test_gym_chat_tokenizer_digest_hf_cache_symlinks_accepted_and_escapes_rejected(
+    tmp_path: Path,
+) -> None:
+    # Build standard HF cache layout: <repo_cache>/blobs/<sha> + <repo_cache>/snapshots/<rev>/...
+    repo_cache = tmp_path / "models--Qwen--Qwen3.5-4B"
+    blobs = repo_cache / "blobs"
+    blobs.mkdir(parents=True)
+    snap = repo_cache / "snapshots" / "0123456789abcdef"
+    (snap / "chat_templates").mkdir(parents=True)
+
+    tok_bytes = b'{"version": "1.0", "model": {"type": "BPE"}}'
+    cfg_bytes = b'{"tokenizer_class": "Qwen2Tokenizer"}'
+    tpl_bytes = b"{{ messages }}"
+
+    blob_tok = blobs / hashlib.sha256(tok_bytes).hexdigest()
+    blob_cfg = blobs / hashlib.sha256(cfg_bytes).hexdigest()
+    blob_tpl = blobs / hashlib.sha256(tpl_bytes).hexdigest()
+    blob_tok.write_bytes(tok_bytes)
+    blob_cfg.write_bytes(cfg_bytes)
+    blob_tpl.write_bytes(tpl_bytes)
+
+    (snap / "tokenizer.json").symlink_to(f"../../blobs/{blob_tok.name}")
+    (snap / "tokenizer_config.json").symlink_to(f"../../blobs/{blob_cfg.name}")
+    (snap / "chat_templates" / "default.jinja").symlink_to(f"../../../blobs/{blob_tpl.name}")
+
+    # Materialized regular-file copy must produce the exact same digest.
+    plain = tmp_path / "plain_tokenizer"
+    (plain / "chat_templates").mkdir(parents=True)
+    (plain / "tokenizer.json").write_bytes(tok_bytes)
+    (plain / "tokenizer_config.json").write_bytes(cfg_bytes)
+    (plain / "chat_templates" / "default.jinja").write_bytes(tpl_bytes)
+
+    assert gym_chat.tokenizer_digest(snap) == gym_chat.tokenizer_digest(plain)
+
+    # Escaping symlink outside HF cache root must be rejected.
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"secret": true}', encoding="utf-8")
+    escape_link = snap / "escape.json"
+    escape_link.symlink_to("../../../outside.json")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    escape_link.unlink()
+
+    # Sibling symlink inside snapshots/<rev> (not pointing into blobs/) must be rejected.
+    sibling_link = snap / "alias.json"
+    sibling_link.symlink_to("tokenizer.json")
+    with pytest.raises(ValueError, match="escapes HF cache blobs"):
+        gym_chat.tokenizer_digest(snap)
+    sibling_link.unlink()
+
+    # Dangling symlink into blobs/ must be rejected.
+    dangling_link = snap / "dangling.json"
+    dangling_link.symlink_to("../../blobs/does_not_exist")
+    with pytest.raises(ValueError, match="symlink is invalid"):
+        gym_chat.tokenizer_digest(snap)
+    dangling_link.unlink()
+
+    # FIFO inside blobs/ referenced via HF symlink must be rejected.
+    blob_fifo = blobs / "fifo_blob"
+    os.mkfifo(blob_fifo)
+    fifo_link = snap / "pipe.json"
+    fifo_link.symlink_to("../../blobs/fifo_blob")
+    with pytest.raises(ValueError, match="not a regular file"):
+        gym_chat.tokenizer_digest(snap)
+    fifo_link.unlink()
+    blob_fifo.unlink()
+
+
+def test_trace_harvester_sqlite_combined_sidecar_size_views_event_budget_and_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Small DB + large WAL exceeding combined MAX_SQLITE_DB_BYTES -> rejected.
+    wal_run = tmp_path / "run_big_wal"
+    wal_run.mkdir()
+    wal_db = wal_run / "telemetry.sqlite"
+    _make_telemetry_db(wal_db, num_runs=1, num_events=1)
+    db_size = wal_db.stat().st_size
+    (wal_run / "telemetry.sqlite-wal").write_bytes(b"\x00" * (db_size + 512))
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_DB_BYTES", db_size + 256)
+    with pytest.raises(ValueError, match="exceed maximum size"):
+        trace_harvester._load_telemetry(wal_run, trace_harvester._MutableCounters())
+    monkeypatch.undo()
+
+    # Small DB + large -journal exceeding combined MAX_SQLITE_DB_BYTES -> rejected.
+    jrn_run = tmp_path / "run_big_journal"
+    jrn_run.mkdir()
+    jrn_db = jrn_run / "telemetry.sqlite"
+    _make_telemetry_db(jrn_db, num_runs=1, num_events=1)
+    (jrn_run / "telemetry.sqlite-journal").write_bytes(b"\x00" * (db_size + 512))
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_DB_BYTES", db_size + 256)
+    with pytest.raises(ValueError, match="exceed maximum size"):
+        trace_harvester._load_telemetry(jrn_run, trace_harvester._MutableCounters())
+    monkeypatch.undo()
+
+    # Malicious VIEW masquerading as events table (case-insensitive check) -> rejected.
+    view_events_run = tmp_path / "run_view_events"
+    view_events_run.mkdir()
+    con = sqlite3.connect(view_events_run / "telemetry.sqlite")
+    try:
+        con.execute("CREATE TABLE runs (run_id TEXT)")
+        con.execute(
+            "CREATE VIEW Events AS SELECT 'run-0' AS run_id, 1 AS seq, 'witness.screen' AS kind, '{}' AS event_json"
+        )
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="must be a regular table"):
+        trace_harvester._load_telemetry(view_events_run, trace_harvester._MutableCounters())
+
+    # Malicious VIEW masquerading as runs table -> rejected.
+    view_runs_run = tmp_path / "run_view_runs"
+    view_runs_run.mkdir()
+    con = sqlite3.connect(view_runs_run / "telemetry.sqlite")
+    try:
+        con.execute("CREATE VIEW runs AS SELECT 'run-0' AS run_id")
+        con.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="must be a regular table"):
+        trace_harvester._load_telemetry(view_runs_run, trace_harvester._MutableCounters())
+
+    # Aggregate event_json byte budget enforced while iterating rows.
+    budget_run = tmp_path / "run_event_budget"
+    budget_run.mkdir()
+    _make_telemetry_db(budget_run / "telemetry.sqlite", num_runs=1, num_events=4)
+    monkeypatch.setattr(trace_harvester, "MAX_SQLITE_EVENT_BYTES", 200)
+    with pytest.raises(ValueError, match="exceed maximum byte budget"):
+        trace_harvester._load_telemetry(budget_run, trace_harvester._MutableCounters())
+    monkeypatch.undo()
+
+    # Deeply nested transcript JSON raises JSONNestingError rather than silent invalid_transcript.
+    ledger_dir = tmp_path / "ledger"
+    transcripts_dir = ledger_dir / "transcripts"
+    transcripts_dir.mkdir(parents=True)
+    tid = "a" * 64
+    (transcripts_dir / f"{tid}.json").write_text("[" * 10_000 + "]" * 10_000, encoding="utf-8")
+    with pytest.raises(_bounded.JSONNestingError, match="nesting depth"):
+        trace_harvester._verify_transcript(
+            ledger_dir,
+            {"trajectory_id": tid, "attempt_id": "att-1", "problem_id": "p1"},
+            [{"tool": "prompt", "input_summary": "p"}],
+            trace_harvester._MutableCounters(),
+        )
+
+
+def test_write_file_atomic_and_publish_succeed_when_post_commit_dir_fsync_raises_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fsync = os.fsync
+    dir_fsync_calls = 0
+
+    def _fail_dir_fsync(fd: int) -> None:
+        nonlocal dir_fsync_calls
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_fsync_calls += 1
+            raise OSError(errno.EINVAL, "directory fsync unsupported")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_dir_fsync)
+    target = tmp_path / "committed.json"
+    payload = b'{"committed": true}\n'
+    digest = _bounded.write_file_atomic(target, payload)
+    assert dir_fsync_calls == 1
+    assert digest == hashlib.sha256(payload).hexdigest()
+    assert target.read_bytes() == payload
+    monkeypatch.undo()
+
+    # Also verify distill._publish treats post-commit parent-dir fsync as best-effort while
+    # keeping pre-commit staging-dir fsync strict.
+    real_fsync_dir = distill.fsync_dir_nofollow
+    out_dir = tmp_path / "published_dir"
+    parent_fsync_attempts = 0
+
+    def _fail_parent_dir_fsync(directory: Path) -> None:
+        nonlocal parent_fsync_attempts
+        if directory == out_dir.parent:
+            parent_fsync_attempts += 1
+            raise OSError(errno.EIO, "post-commit parent dir fsync failed")
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(distill, "fsync_dir_nofollow", _fail_parent_dir_fsync)
+    report = distill._publish(out_dir, {"split.jsonl": [{"ok": 1}]}, {"note": "r1"}, "report.json")
+    assert parent_fsync_attempts == 1
+    assert (out_dir / "split.jsonl").is_file()
+    assert (out_dir / "report.json").is_file()
+    assert "sha256" in report
