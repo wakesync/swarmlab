@@ -24,6 +24,7 @@ NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+GROUNDING = "harness_grounding_lifecycle"
 FIXED = {
     "relay_lineage": (
         (
@@ -182,6 +183,42 @@ FIXED = {
             "nvmeRetryPreserved",
         ),
     ),
+    GROUNDING: (
+        (
+            "inv_ref_identity",
+            "inv_action_hits_grounded_element",
+            "inv_pixels_only_without_match",
+            "inv_source_matches_action",
+            "inv_export_keeps_pairs",
+            "inv_step_export_clean",
+            "inv_reward_identity",
+            "inv_dirty_identifier_refused",
+            "inv_address_matches_content",
+            "inv_no_laundered_address",
+            "inv_record_clean",
+            "inv_admitted_once",
+            "inv_split_isolated",
+            "inv_receipt_bound",
+            "inv_training_authorized",
+            "inv_training_has_signal",
+        ),
+        (
+            "refReissued",
+            "refKeptAcrossSnapshots",
+            "pixelStep",
+            "staleRefPending",
+            "stepDenied",
+            "twoStepsExported",
+            "rawReaddressed",
+            "redactedRowRefused",
+            "forgedRewardRefused",
+            "foreignReceiptRefused",
+            "leakRefused",
+            "improvingPrepared",
+            "preparedFromLedger",
+            "failedAuditRefused",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
@@ -242,6 +279,23 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (GROUNDING, "buggyRecycleStep", 35, "inv_ref_identity"),
+    (GROUNDING, "buggyStaleRefStep", 35, "inv_action_hits_grounded_element"),
+    (GROUNDING, "buggyPixelStep", 35, "inv_pixels_only_without_match"),
+    (GROUNDING, "buggySourceStep", 35, "inv_source_matches_action"),
+    (GROUNDING, "buggySwapStep", 35, "inv_export_keeps_pairs"),
+    (GROUNDING, "buggyRawStep", 35, "inv_step_export_clean"),
+    (GROUNDING, "buggyRewardStep", 35, "inv_reward_identity"),
+    (GROUNDING, "buggyIdentifierStep", 35, "inv_dirty_identifier_refused"),
+    (GROUNDING, "buggyAddressStep", 35, "inv_address_matches_content"),
+    (GROUNDING, "buggyLaunderStep", 35, "inv_no_laundered_address"),
+    (GROUNDING, "buggyScrubStep", 35, "inv_record_clean"),
+    (GROUNDING, "buggyDuplicateStep", 35, "inv_admitted_once"),
+    (GROUNDING, "buggySplitStep", 35, "inv_split_isolated"),
+    (GROUNDING, "buggyLeakStep", 35, "inv_split_isolated"),
+    (GROUNDING, "buggyReceiptStep", 35, "inv_receipt_bound"),
+    (GROUNDING, "buggyAuditStep", 35, "inv_training_authorized"),
+    (GROUNDING, "buggySignalStep", 35, "inv_training_has_signal"),
 )
 
 

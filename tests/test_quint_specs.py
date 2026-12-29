@@ -16,6 +16,7 @@ FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+GROUNDING = "harness_grounding_lifecycle"
 LIFECYCLES = (
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -26,6 +27,7 @@ LIFECYCLES = (
     FLEET,
     "worker_witness_pool",
     HIBERNATION,
+    GROUNDING,
 )
 
 
@@ -123,6 +125,23 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_ref_identity step=buggyRecycleStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_action_hits_grounded_element step=buggyStaleRefStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_pixels_only_without_match step=buggyPixelStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_source_matches_action step=buggySourceStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_export_keeps_pairs step=buggySwapStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_step_export_clean step=buggyRawStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_reward_identity step=buggyRewardStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_dirty_identifier_refused step=buggyIdentifierStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_address_matches_content step=buggyAddressStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_no_laundered_address step=buggyLaunderStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_record_clean step=buggyScrubStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_admitted_once step=buggyDuplicateStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_split_isolated step=buggySplitStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_split_isolated step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_receipt_bound step=buggyReceiptStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_training_authorized step=buggyAuditStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_training_has_signal step=buggySignalStep seed=35 exit=1",
     }
 
 

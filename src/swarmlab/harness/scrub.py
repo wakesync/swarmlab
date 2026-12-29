@@ -19,10 +19,13 @@ from swarmlab.contracts._scrub_multiline import (
     scrub_url_credentials,
     url_credential_start,
 )
+from swarmlab.core.harness_grounding import redaction
 
 __all__ = [
     "ScrubError",
+    "assert_identifiers_clean",
     "iter_url_credentials",
+    "redact_text",
     "scrub_pii",
     "scrub_text",
     "scrub_trajectory",
@@ -225,26 +228,29 @@ def scrub_text(text: str) -> tuple[str, int]:
     return _scrub_text_impl(text, 0)
 
 
+def redact_text(text: str) -> str:
+    """Free text as it may be exported: redacted if the scrubber found anything."""
+    clean, hits = scrub_text(text)
+    return text if redaction(True, hits, clean != text) == "keep" else clean
+
+
 def _scrub_step(step: ToolStep) -> ToolStep:
     from swarmlab.harness.reasoning import safe_reasoning
 
-    tool_name, _ = scrub_text(step.tool_name)
-    input_summary, _ = scrub_text(step.input_summary)
-    output_summary, _ = scrub_text(step.output_summary)
     return step.model_copy(
         update={
-            "tool_name": tool_name,
+            "tool_name": redact_text(step.tool_name),
             "reasoning_content": safe_reasoning(step.reasoning_content),
-            "input_summary": input_summary,
-            "output_summary": output_summary,
+            "input_summary": redact_text(step.input_summary),
+            "output_summary": redact_text(step.output_summary),
         }
     )
 
 
 def _scrub_model(model: ModelInfo) -> ModelInfo:
-    family, _ = scrub_text(model.family)
-    model_name, _ = scrub_text(model.model_name)
-    return model.model_copy(update={"family": family, "model_name": model_name})
+    return model.model_copy(
+        update={"family": redact_text(model.family), "model_name": redact_text(model.model_name)}
+    )
 
 
 # Identifier fields are validated rather than rewritten: silently mutating an ID would
@@ -260,13 +266,14 @@ _IDENTIFIER_FIELDS: tuple[str, ...] = (
 _OPTIONAL_IDENTIFIER_FIELDS: tuple[str, ...] = ("receipt_id",)
 
 
-def _assert_identifiers_clean(record: TrajectoryRecord) -> None:
+def assert_identifiers_clean(record: TrajectoryRecord) -> None:
+    """Raise ``ScrubError`` if an identifier holds something the scrubber would change."""
     for field_name in _IDENTIFIER_FIELDS:
         value = getattr(record, field_name)
         if not isinstance(value, str):
             raise ScrubError(f"Trajectory field {field_name} must be a string")
         cleaned, count = scrub_text(value)
-        if count or cleaned != value:
+        if redaction(False, count, cleaned != value) == "refuse":
             raise ScrubError(f"Trajectory field {field_name} contains sensitive content")
     for field_name in _OPTIONAL_IDENTIFIER_FIELDS:
         value = getattr(record, field_name)
@@ -275,7 +282,7 @@ def _assert_identifiers_clean(record: TrajectoryRecord) -> None:
         if not isinstance(value, str):
             raise ScrubError(f"Trajectory field {field_name} must be a string or None")
         cleaned, count = scrub_text(value)
-        if count or cleaned != value:
+        if redaction(False, count, cleaned != value) == "refuse":
             raise ScrubError(f"Trajectory field {field_name} contains sensitive content")
 
 
@@ -285,13 +292,12 @@ def scrub_trajectory(record: TrajectoryRecord) -> TrajectoryRecord:
     Free-text fields (patch_diff, steps, model metadata) are redacted. Identifier
     fields are validated and raise ``ScrubError`` if they contain sensitive content.
     """
-    _assert_identifiers_clean(record)
-    scrubbed_patch, _ = scrub_text(record.patch_diff)
+    assert_identifiers_clean(record)
     scrubbed_steps = tuple(_scrub_step(step) for step in record.steps)
     return record.model_copy(
         update={
             "model": _scrub_model(record.model),
-            "patch_diff": scrubbed_patch,
+            "patch_diff": redact_text(record.patch_diff),
             "steps": scrubbed_steps,
             "scrubbed": True,
         }
