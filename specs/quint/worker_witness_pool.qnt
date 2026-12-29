@@ -1,7 +1,9 @@
 // covered_files: [src/swarmlab/core/witness_pool.py, src/swarmlab/cluster/worker_daemon.py, src/swarmlab/cluster/fleet_runner.py]
-// last_checked_digest: da6c84d78055d9206d5fe3164531b60c4db8f70cc59dfb3dce8fef918ed649b3
+// last_checked_digest: 61cc8a4af10d9cdd7d95a499025eb166d30f006947f1791efef7b51ff60336f1
 // These slots belong to the daemon. Yielding and reacquiring a coordinator
 // lane before any verify request neither reserves a pin nor incurs release debt.
+// Which episode gets that lane next is decided before any request, so the arrival
+// order there changes no transition here.
 module worker_witness_pool {
   pure val pins = Set(1, 2)
   pure val verifySlots = 2

@@ -1657,6 +1657,40 @@ def test_unclear_alternate_witness_stops_the_run(
     assert board_rows(tmp_path) == (["failed"], [1])
 
 
+@pytest.mark.parametrize("site", ["rejected", "retry"])
+def test_strict_failover_keeps_its_place_in_the_lane_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    config = {**STRICT, "witness_hosts": ("n2", "n3"), "episodes": 1}
+    runner = board_runner(Trace(tmp_path, nodes=("n1", "n2", "n3")), **config)
+    rpc, acquire, places = fleet_runner.witness_rpc, runner.pool.acquire_witness, list[int]()
+    late: list[int] = []
+
+    def health(interrupted: Callable[[], bool], call: Callable[[], Any]) -> Any:
+        fresh = rpc(interrupted, call)
+        return replace(fresh, jailed_verify=site != "rejected" or len(places) > 1)
+
+    def agent_run(self: LiveMicroVMAgent, *args: Any) -> Any:
+        witness: Any = self._witness
+        witness()
+        if site == "retry":
+            assert self.witness_reservation.retry is not None
+            self.witness_reservation.retry(time.monotonic() + WAIT_S)
+        raise WorkerError("done")
+
+    def traced(*args: Any, **kwargs: Any) -> Any:
+        places.append(kwargs["place"])
+        late.append(runner.pool.arrive())  # Somebody else arrives after every call.
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(fleet_runner, "witness_rpc", health)
+    monkeypatch.setattr(LiveMicroVMAgent, "run", agent_run)
+    monkeypatch.setattr(runner.pool, "acquire_witness", traced)
+    runner.run()
+    assert len(places) == 2 and places[0] == places[1] < min(late)
+    assert not runner.pool._line and not any(n.inflight for n in runner.pool.nodes)
+
+
 @pytest.mark.slow
 def test_control_unavailable_lane_does_not_stop_the_run(async_runner: FleetRunner) -> None:
     """An ordinary lane error holds nothing, so the next episode still runs."""

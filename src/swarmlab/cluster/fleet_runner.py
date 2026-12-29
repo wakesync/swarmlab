@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import itertools
 import json
 import logging
 import math
@@ -693,6 +694,9 @@ class NodePool:
         if self.witness_hosts and self.allow_same_host_witness:
             raise ValueError("witness_host conflicts with allow_same_host_witness")
         self._cond = threading.Condition(self._lock)
+        self._arrivals = itertools.count()
+        # Who waits for the dedicated lane right now, by arrival: (stopped, choose).
+        self._line: dict[int, tuple[Callable[[], bool], Callable[[], tuple[NodeState, ...]]]] = {}
 
     @property
     def nodes(self) -> tuple[NodeState, ...]:
@@ -807,6 +811,27 @@ class NodePool:
         with self._cond:
             self._cond.notify_all()
 
+    def arrive(self) -> int:
+        """A place in the order of the dedicated lane. It holds nobody back by itself."""
+        return next(self._arrivals)
+
+    def _leave(self, place: int | None) -> None:
+        if place is not None:
+            with self._lock:
+                if self._line.pop(place, None):
+                    self._cond.notify_all()  # The next one may have waited only for this one.
+
+    def _held_back(self, place: int) -> bool:
+        """Whether someone who came earlier waits now and could take a lane now."""
+        with self._lock:
+            for earlier, (stopped, choose) in self._line.items():
+                try:
+                    if earlier < place and not stopped() and choose():
+                        return True
+                except Exception:
+                    continue  # It fails when it looks for itself. That must not end this one.
+            return False
+
     def _wait(
         self,
         choose: Callable[[], tuple[NodeState, ...]],
@@ -814,25 +839,37 @@ class NodePool:
         stopped: Callable[[], bool] = lambda: False,
         *,
         witness_only: bool = False,
+        place: int | None = None,
+        keep_place: bool = False,
     ) -> tuple[NodeState, ...]:
-        """Choose and reserve the entire request under one lock, or hold nothing."""
+        """Choose and reserve the entire request under one lock, or hold nothing.
+
+        With a ``place``, wait in line for the dedicated lane. ``keep_place`` stays in line
+        on return: the caller comes back at once, or calls ``_leave``.
+        """
         deadline = time.monotonic() + timeout_s
-        while True:
-            self.schedule_health()
-            with self._lock:
-                if stopped():
-                    return ()
-                best = choose()
-                if best:
-                    for index, node in enumerate(best):
-                        node.inflight += 1
-                        if witness_only or index == 1:
-                            node.bookings.append(node.identity)
-                    return best
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return ()
-                self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
+        try:
+            while True:
+                self.schedule_health()
+                with self._lock:
+                    if stopped():
+                        return ()
+                    if place is not None:
+                        self._line[place] = stopped, choose
+                    best = choose()
+                    if best and (place is None or not self._held_back(place)):
+                        for index, node in enumerate(best):
+                            node.inflight += 1
+                            if witness_only or index == 1:
+                                node.bookings.append(node.identity)
+                        return best
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return ()
+                    self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
+        finally:
+            if not keep_place:
+                self._leave(place)
 
     def _work_host(self, node: NodeState) -> bool:
         name = (node.node_name or "").strip().lower()
@@ -1028,40 +1065,55 @@ class NodePool:
         deadline_s: float | None = None,
         *,
         require_jailed: bool = False,
+        place: int | None = None,
     ) -> NodeState:
-        # A healthy busy lane can outlast many acquisition windows.
+        # A healthy busy lane can outlast many acquisition windows. Stay in line between them.
         end = None if deadline_s is None else time.monotonic() + max(0.0, deadline_s)
-        while not stopped():
-            step = max(0.05, timeout_s)
-            if end is not None:
-                if (left := end - time.monotonic()) <= 0:
-                    raise _LaneDeadline("independent witness lane wait deadline exceeded")
-                step = min(step, left)
-            witness = self.acquire_witness(
-                work, timeout_s=step, require_jailed=require_jailed, stopped=stopped
+        place = self.arrive() if place is None else place
+
+        def busy() -> bool:
+            # A free lane that an earlier waiter is about to take is not unavailable.
+            return self.lane_busy(require_jailed=require_jailed) or self._held_back(place)
+
+        def acquire(window_s: float) -> NodeState | None:
+            return self.acquire_witness(
+                work,
+                timeout_s=window_s,
+                require_jailed=require_jailed,
+                stopped=stopped,
+                place=place,
+                keep_place=True,
             )
-            if witness is not None:
-                return witness
-            if not self.lane_busy(require_jailed=require_jailed):
-                # A failed probe can hide a busy lane for the entire health TTL.
-                # Never pass an expired budget as zero (a full client-timeout pass).
-                if require_jailed:
-                    grace = timeout_s if end is None else min(timeout_s, end - time.monotonic())
-                    if grace <= 0 or not self.has_jailed_witness(
-                        grace, force=True, stopped=stopped
-                    ):
-                        break
-                # A release may have raced the timeout. Retry before failing closed.
-                retry = 0.05 if end is None else min(0.05, end - time.monotonic())
-                if stopped() or retry <= 0:
-                    break
-                witness = self.acquire_witness(
-                    work, timeout_s=retry, require_jailed=require_jailed, stopped=stopped
-                )
-                if witness is not None:
+
+        try:
+            while not stopped():
+                step = max(0.05, timeout_s)
+                if end is not None:
+                    if (left := end - time.monotonic()) <= 0:
+                        raise _LaneDeadline("independent witness lane wait deadline exceeded")
+                    step = min(step, left)
+                if (witness := acquire(step)) is not None:
                     return witness
-                if not self.lane_busy(require_jailed=require_jailed):
-                    break
+                if not busy():
+                    # A failed probe can hide a busy lane for the entire health TTL.
+                    # Never pass an expired budget as zero (a full client-timeout pass).
+                    if require_jailed:
+                        self._leave(place)  # A slow probe must not hold the others back.
+                        grace = timeout_s if end is None else min(timeout_s, end - time.monotonic())
+                        if grace <= 0 or not self.has_jailed_witness(
+                            grace, force=True, stopped=stopped
+                        ):
+                            break
+                    # A release may have raced the timeout. Retry before failing closed.
+                    retry = 0.05 if end is None else min(0.05, end - time.monotonic())
+                    if stopped() or retry <= 0:
+                        break
+                    if (witness := acquire(retry)) is not None:
+                        return witness
+                    if not busy():
+                        break
+        finally:
+            self._leave(place)
         raise WorkerError("independent witness lane unavailable")
 
     def acquire_pair(
@@ -1159,6 +1211,8 @@ class NodePool:
         allow_same_host_witness: bool | None = None,
         stopped: Callable[[], bool] = lambda: False,
         excluded: frozenset[str] = frozenset(),
+        place: int | None = None,
+        keep_place: bool = False,
     ) -> NodeState | None:
         """Reserve capacity on a healthy daemon independent of ``work``.
 
@@ -1166,7 +1220,14 @@ class NodePool:
         name than the work node (unless ``allow_same_host_witness=True`` on a
         non-jailed/non-promotable run with no dedicated witness host). Returns
         None (fail closed) when no independent daemon has capacity in time.
+
+        The dedicated lane goes to the earliest ``place`` that waits now and can use it.
+        A call without a place joins at the back.
         """
+        if self.witness_host is None or self.external_witness_admission:
+            place = None
+        elif place is None:
+            place = self.arrive()
 
         def choose() -> tuple[NodeState, ...]:
             candidates = [
@@ -1180,7 +1241,9 @@ class NodePool:
             ]
             return (min(candidates, key=self._witness_rank),) if candidates else ()
 
-        nodes = self._wait(choose, timeout_s, stopped, witness_only=True)
+        nodes = self._wait(
+            choose, timeout_s, stopped, witness_only=True, place=place, keep_place=keep_place
+        )
         return nodes[0] if nodes else None
 
     def release(self, node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
@@ -1687,6 +1750,7 @@ class _Admission:
     lease: GatewaySlotLease | None = None
     node: NodeState | None = None
     witness: NodeState | None = None
+    lane_place: int | None = None  # Set at the first lane wait, kept while salvaging.
     board_episode: BoardEpisode | None = None
     queued: bool = False  # Counted in FleetRunner._pending.
     board_started: float = 0.0
@@ -2746,6 +2810,7 @@ class FleetRunner:
                             require_jailed=strict,
                             stopped=cancelled,
                             excluded=frozenset(rejected),
+                            place=own.lane_place,
                         )
                 if cancelled():
                     raise ReplayDeferred
@@ -2842,6 +2907,8 @@ class FleetRunner:
                 fresh: WorkerHealth | None = None
                 lane_start = time.monotonic()
                 if own.witness is None and self._pool.witness_host is not None:
+                    if own.lane_place is None:
+                        own.lane_place = self._pool.arrive()
                     try:
                         with self._stop_on_error("witness reservation failed", clean=WorkerError):
                             own.witness = self._pool.wait_for_lane(
@@ -2859,6 +2926,7 @@ class FleetRunner:
                                     else None
                                 ),
                                 require_jailed=strict,
+                                place=own.lane_place,
                             )
                     except WorkerError as exc:
                         if self._witness_admission and isinstance(exc, _LaneDeadline):
@@ -2941,6 +3009,7 @@ class FleetRunner:
                                 require_jailed=True,
                                 stopped=cancelled,
                                 excluded=frozenset(rejected),
+                                place=own.lane_place,
                             )
                     if cancelled():
                         raise ReplayDeferred

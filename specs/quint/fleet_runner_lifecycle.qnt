@@ -1,8 +1,14 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 00ac35fe6a0de92d36fe7d7afc31febd924f7b31662f89b89fb956b2378223f2
+// last_checked_digest: 105b80692c081a4f58f1dd858726b187a1dca3ec578d29d895112f71dbdca62c
 // verifying_sync includes pre-screen work. Inline lane waits, yields and
 // salvage rounds stutter there: one accepted episode, still cancellable, no
-// publication evidence yet. waiting_admission is the separate per-POST wait.
+// publication evidence yet. The lane goes to the earliest arrival that waits and
+// can use it; with one episode here, that order is not modeled.
+// waiting_admission is the wait of --witness-admission-dir: each POST, and there
+// also a lane reservation that failed or timed out, which is reported the same way.
+// "ended" is an accepted episode that ends by itself without a publication and
+// without force: a dropped patch, a worker, model or ledger error, or an ordinary
+// stop in the lane wait. The number stays spent and nothing is held.
 // Frontier refreshes before lane release and at accounting are reads after
 // publication, not another commit. The lane is not the evidence held here.
 // One accepted episode. A deadline and a second signal share the force edge.
@@ -39,6 +45,7 @@ module fleet_runner_lifecycle {
     all { verifying, s' = s.with("work", "waiting_admission") },
     all { waiting, s' = s.with("work", "verifying_async") },
     all { waiting, s' = s.with("work", "infrastructure_timeout") },
+    all { verifying, s' = s.with("work", "ended") },
     all { verifying, s' = { ...s, work: "committing", held: true } },
     all { s.work == "committing", s' = { ...s, work: "published", held: false, visible: 2,
       grace: ordinary, receipts: s.receipts + 1 } },
@@ -62,7 +69,7 @@ module fleet_runner_lifecycle {
       s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } }
   }
   val inv_at_most_once_publish = s.receipts <= 1
-  val inv_no_publish_after_cancel = not(Set("cancelled", "infrastructure_timeout", "waiting_admission").contains(s.work)) or (s.receipts == 0 and s.usage == 1)
+  val inv_no_publish_after_cancel = not(Set("cancelled", "infrastructure_timeout", "waiting_admission", "ended").contains(s.work)) or (s.receipts == 0 and s.usage == 1)
   val inv_batch_all_or_nothing = s.visible == (if (s.receipts == 0) 0 else 2)
   val inv_evidence_held_until_settled = s.held == publishing
   val inv_strict_jail_precedence = not(s.fatal) or (s.reason == "strict_jail_error" and s.code == 2)
@@ -77,6 +84,7 @@ module fleet_runner_lifecycle {
   val commitUnknown = s.work == "uncertain"
   val stoppedAfterCommit = s.phase == "escalated" and s.work == "uncertain"
   val infraReported = s.work == "infrastructure_error"
+  val endedUnpublished = s.work == "ended" and s.phase == "stopped" and s.reason == "signal"
   val startupCleanup = s.phase == "running" and s.reader_owner == "cleanup" and not(s.pipe_open)
 
   action buggyPublishStep = if (s.work == "published" and s.phase != "stopped")

@@ -103,6 +103,7 @@ FIXED = {
             "commitUnknown",
             "stoppedAfterCommit",
             "infraReported",
+            "endedUnpublished",
         ),
     ),
     POOL: (

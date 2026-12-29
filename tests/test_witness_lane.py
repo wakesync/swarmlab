@@ -1,11 +1,15 @@
 import threading
 import time
+from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import replace
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
 
-from swarmlab.cluster.fleet_runner import NodePool
+from swarmlab.cluster.fleet_runner import NodePool, NodeState
 from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError, WorkerHealth
 
 
@@ -250,3 +254,362 @@ def test_failed_witness_penalty_survives_successful_health_refresh() -> None:
         peer = pool.acquire_witness(work, timeout_s=0)
         assert peer and peer.node_name == "b"
         pool.release(peer, witness=True)
+
+
+# ---------------------------------------------------------------------------
+# Arrival order of the dedicated lane
+# ---------------------------------------------------------------------------
+
+WAIT_S = 20.0
+
+
+def spawn[T](name: str, call: Callable[[], T]) -> Future[T]:
+    """Run ``call`` on a daemon thread called ``name``, so a failed test cannot hang."""
+    future: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(call())
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return future
+
+
+class Line:
+    """Decides which waiter looks at the lane first after a wakeup.
+
+    Without ``poll`` nobody wakes up by a timeout, so a lost wakeup fails the test.
+    """
+
+    def __init__(self, pool: NodePool, *, poll: bool = False) -> None:
+        self.pool, self.poll = pool, poll
+        self.first: str | None = None
+        self.asleep: str | None = None
+        self.parked: defaultdict[str, threading.Event] = defaultdict(threading.Event)
+        self._real = pool._cond.wait
+        pool._cond.wait = self._wait
+
+    def _wait(self, timeout: float | None = None) -> bool:
+        me = threading.current_thread().name
+        limit = timeout if self.poll else None
+        self.parked[me].set()
+        woken = self._real(limit)
+        while self.first not in (None, me) or self.asleep == me:
+            woken = self._real(limit)
+        if self.first == me:
+            # Still under the lock: the others look only after this waiter parks or leaves.
+            self.first = None
+            self.pool._cond.notify_all()
+        return woken
+
+    def park(self, name: str) -> None:
+        assert self.parked[name].wait(WAIT_S), f"{name} does not wait"
+
+    def release(self, node: NodeState, first: str | None = None) -> None:
+        with self.pool._lock:
+            self.first = first
+            if first is not None:
+                self.parked[first].clear()
+            self.pool.release(node, witness=True)
+
+
+def lane_pool(*urls: str, hosts: tuple[str, ...] = ("a",)) -> tuple[NodePool, NodeState]:
+    """A pool whose health never expires, so no probe wakes a waiter by accident."""
+    pool = NodePool([*(urls or hosts), "work"], witness_hosts=hosts, client_factory=client)
+    pool._ttl = 1e9
+    pool.refresh()
+    return pool, next(n for n in pool.nodes if n.url == "work")
+
+
+def take(pool: NodePool, work: NodeState) -> NodeState:
+    lane = pool.acquire_witness(work, timeout_s=0)
+    assert lane is not None
+    return lane
+
+
+def test_newcomer_at_the_release_does_not_pass() -> None:
+    pool, work = lane_pool()
+    line = Line(pool)
+    lane = take(pool, work)
+    old = spawn("old", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    line.park("old")
+    with pool._lock:  # The newcomer looks before the old waiter can wake up.
+        pool.release(lane, witness=True)
+        assert pool.acquire_witness(work, timeout_s=0) is None
+    assert old.result(WAIT_S) is lane
+
+
+def test_arrival_order_under_contention() -> None:
+    pool, work = lane_pool()
+    line = Line(pool)
+    lane = take(pool, work)
+    names = [f"w{i}" for i in range(6)]
+    queue: list[tuple[str, Future[NodeState]]] = []
+
+    def arrive(name: str) -> None:
+        line.parked[name].clear()
+        queue.append((name, spawn(name, lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))))
+        line.park(name)
+
+    for name in names:
+        arrive(name)
+    for turn in range(300):
+        # Another waiter looks first each time: the last, the middle, the next one.
+        line.release(lane, first=queue[-1 - turn % len(queue)][0])
+        name, granted = queue.pop(0)
+        assert granted.result(WAIT_S) is lane, turn
+        assert not any(waiter.done() for _, waiter in queue)
+        arrive(name)
+    for _ in names:
+        line.release(lane)
+        assert queue.pop(0)[1].result(WAIT_S) is lane
+    line.release(lane)
+    assert not pool.lane_busy()
+
+
+def queue_up(line: Line, name: str, call: Callable[[], NodeState]) -> Future[NodeState]:
+    waiter = spawn(name, call)
+    line.park(name)
+    return waiter
+
+
+def test_place_survives_acquisition_windows() -> None:
+    pool, work = lane_pool()
+    line = Line(pool, poll=True)
+    lane = take(pool, work)
+    windows, enough = 0, threading.Event()
+    acquire = pool.acquire_witness
+
+    def counted(*args: Any, **kwargs: Any) -> NodeState | None:
+        nonlocal windows
+        if threading.current_thread().name == "old":
+            windows += 1
+            if windows > 4:
+                enough.set()
+        return acquire(*args, **kwargs)
+
+    with patch.object(pool, "acquire_witness", counted):
+        old = queue_up(line, "old", lambda: pool.wait_for_lane(work, 0.05, lambda: False))
+        new = queue_up(line, "new", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+        assert enough.wait(WAIT_S)
+        line.release(lane, first="new")
+        assert old.result(WAIT_S) is lane and not new.done()
+        pool.release(lane, witness=True)
+        assert new.result(WAIT_S) is lane
+
+
+def test_a_place_alone_holds_nobody_back_and_wins_on_return() -> None:
+    pool, work = lane_pool()
+    line = Line(pool)
+    lane = take(pool, work)
+    place = pool.arrive()  # As an episode does that now salvages, or that has ended.
+    second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    third = queue_up(line, "third", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    line.release(lane, first="third")
+    assert second.result(WAIT_S) is lane
+    back = queue_up(
+        line, "back", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False, place=place)
+    )
+    line.release(lane, first="third")
+    assert back.result(WAIT_S) is lane and not third.done()
+    line.release(lane)
+    assert third.result(WAIT_S) is lane and not pool._line
+
+
+@pytest.mark.parametrize("why", ["same_host", "same_daemon", "excluded", "unjailed"])
+def test_waiter_that_cannot_use_the_free_host_blocks_nobody(why: str) -> None:
+    pool, work = lane_pool("a", "b", hosts=("a", "b"))
+    other = work
+    if why in ("same_host", "same_daemon"):
+        assert work.health
+        name, daemon = ("a.", "x") if why == "same_host" else ("elsewhere", "a")
+        other = NodeState("other", client("other"), healthy=True)
+        other.health = replace(work.health, node=name, daemon_id=daemon)
+    a, b = (next(n for n in pool.nodes if n.url == url) for url in "ab")
+    assert b.health
+    b.health = replace(b.health, jailed_verify=True)
+    line = Line(pool)
+    assert {take(pool, work).url, take(pool, work).url} == {"a", "b"}
+    first = queue_up(
+        line,
+        "first",
+        lambda: cast(
+            NodeState,
+            pool.acquire_witness(
+                other,
+                timeout_s=WAIT_S,
+                require_jailed=why == "unjailed",
+                excluded=frozenset({"a"} if why == "excluded" else ()),
+            ),
+        ),
+    )
+    second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    line.release(a, first="first")
+    assert second.result(WAIT_S) is a and not first.done()
+    line.release(b)
+    assert first.result(WAIT_S) is b
+
+
+def test_two_hosts_serve_two_waiters_at_once() -> None:
+    pool, work = lane_pool("a", "b", hosts=("a", "b"))
+    line = Line(pool)
+    lanes = take(pool, work), take(pool, work)
+    waiters = [
+        queue_up(line, n, lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+        for n in ("one", "two", "three")
+    ]
+    with pool._lock:
+        line.first = "three"
+        for lane in lanes:
+            pool.release(lane, witness=True)
+    assert {waiters[0].result(WAIT_S).url, waiters[1].result(WAIT_S).url} == {"a", "b"}
+    assert not waiters[2].done()
+    line.release(lanes[1])
+    assert waiters[2].result(WAIT_S) is lanes[1]
+
+
+@pytest.mark.parametrize("end", ["cancel", "deadline", "error", "interrupt", "window"])
+def test_a_waiter_that_leaves_wakes_the_next_one(end: str) -> None:
+    pool, work = lane_pool()
+    line = Line(pool)
+    lane = take(pool, work)
+    gone, broken = threading.Event(), threading.Event()
+    candidates, now = pool._witness_candidates_locked, time.monotonic
+    late = 0.0
+
+    def choose(*args: Any, **kwargs: Any) -> list[NodeState]:
+        if broken.is_set() and threading.current_thread().name == "first":
+            raise KeyboardInterrupt if end == "interrupt" else RuntimeError("choose")
+        return candidates(*args, **kwargs)
+
+    def first_wait() -> NodeState:
+        if end == "window":
+            assert pool.acquire_witness(work, timeout_s=WAIT_S) is None
+            raise WorkerError("window")
+        return pool.wait_for_lane(
+            work, WAIT_S, gone.is_set, deadline_s=WAIT_S if end == "deadline" else None
+        )
+
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = lambda: (
+        now() + (late if threading.current_thread().name == "first" else 0.0)
+    )
+    with (
+        patch("swarmlab.cluster.fleet_runner.time", clock),
+        patch.object(pool, "_witness_candidates_locked", choose),
+    ):
+        first = queue_up(line, "first", first_wait)
+        second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+        # The second waiter looks first and steps back. Only the first one can wake it now.
+        with pool._lock:
+            line.parked["second"].clear()
+            line.release(lane, first="second")
+            late = WAIT_S + 1 if end in ("deadline", "window") else 0.0
+            if end == "cancel":
+                line.first = None
+                gone.set()
+            elif end in ("error", "interrupt"):
+                broken.set()
+            if end in ("deadline", "window"):
+                # Nothing is free when its time is up.
+                lane.inflight += 1
+                lane.bookings.append(lane.identity)
+        with pytest.raises((WorkerError, RuntimeError, KeyboardInterrupt)):
+            first.result(WAIT_S)
+        if end in ("deadline", "window"):
+            assert len(pool._line) == 1 and not second.done()
+            pool.release(lane, witness=True)
+        assert second.result(WAIT_S) is lane
+    assert not pool._line
+
+
+def test_stopped_waiter_that_still_sleeps_holds_nobody_back() -> None:
+    pool, work = lane_pool()
+    line = Line(pool)
+    lane = take(pool, work)
+    stop = threading.Event()
+    first = queue_up(line, "first", lambda: pool.wait_for_lane(work, WAIT_S, stop.is_set))
+    second = queue_up(line, "second", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    with pool._lock:
+        line.asleep = "first"
+        stop.set()
+        pool.release(lane, witness=True)
+    assert second.result(WAIT_S) is lane and not first.done()
+    with pool._lock:
+        line.asleep = None
+        pool._cond.notify_all()
+    with pytest.raises(WorkerError, match="unavailable"):
+        first.result(WAIT_S)
+    assert not pool._line
+
+
+def test_slow_probe_holds_nobody_back() -> None:
+    """A strict waiter without a visible jailed lane probes outside the line."""
+    pool, work = lane_pool()
+    lane = pool.nodes[0]
+    probing, resume = threading.Event(), threading.Event()
+
+    def probe(*_: Any, **__: Any) -> bool:
+        probing.set()
+        return not resume.wait(WAIT_S)
+
+    with patch.object(pool, "has_jailed_witness", probe):
+        strict = spawn(
+            "strict", lambda: pool.wait_for_lane(work, 0.05, lambda: False, require_jailed=True)
+        )
+        assert probing.wait(WAIT_S) and not pool._line
+        assert lane.health
+        lane.health = replace(lane.health, jailed_verify=True)  # It could use the lane now.
+        assert pool.wait_for_lane(work, WAIT_S, lambda: False) is lane
+        resume.set()
+        with pytest.raises(WorkerError, match="unavailable"):
+            strict.result(WAIT_S)
+    assert not pool._line
+
+
+def test_free_lane_kept_for_an_earlier_waiter_is_not_unavailable() -> None:
+    pool, work = lane_pool()
+    lane = take(pool, work)
+    line = Line(pool)
+    old = queue_up(line, "old", lambda: pool.wait_for_lane(work, WAIT_S, lambda: False))
+    looks, looked = 0, threading.Event()
+    held_back = pool._held_back
+
+    def look(place: int) -> bool:
+        nonlocal looks
+        result = held_back(place)
+        if result and threading.current_thread().name == "new":
+            looks += 1
+            if looks > 8:  # Several windows, and the check after each of them.
+                looked.set()
+        return result
+
+    with patch.object(pool, "_held_back", look):
+        with pool._lock:
+            line.asleep = "old"  # It is slow to wake up.
+            pool.release(lane, witness=True)
+        line.poll = True
+        new = spawn("new", lambda: pool.wait_for_lane(work, 0.05, lambda: False))
+        assert looked.wait(WAIT_S) and not new.done()
+        with pool._lock:
+            line.asleep = None
+            pool._cond.notify_all()
+        assert old.result(WAIT_S) is lane
+        pool.release(lane, witness=True)
+        assert new.result(WAIT_S) is lane
+
+
+def test_external_admission_and_pairs_do_not_queue() -> None:
+    pool, work = lane_pool()
+    pool.external_witness_admission = True
+    lanes = [pool.wait_for_lane(work, 1, lambda: False) for _ in range(3)]
+    assert len(lanes) == 3 and not pool._line
+    pair_pool = NodePool(["b", "c"], client_factory=client)
+    pair_pool.refresh()
+    pair = pair_pool.acquire_pair(timeout_s=0)
+    assert pair and pair[1] and not pair_pool._line
+    pair_pool.release(pair[1], witness=True)
+    assert pair_pool.acquire_witness(pair[0], timeout_s=0) is pair[1]
+    assert next(pair_pool._arrivals) == 0
