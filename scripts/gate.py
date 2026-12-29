@@ -104,6 +104,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_decontamination.py": 63.4,
     "tests/test_differential_oracle.py": 7.7,
     "tests/test_dst_oracle.py": 1.9,
+    "tests/test_dst_rlvr_bridge.py": 54.0,
     "tests/test_ed25519.py": 0.1,
     "tests/test_eval_client.py": 7.7,
     "tests/test_eval_scorecard.py": 0.1,
