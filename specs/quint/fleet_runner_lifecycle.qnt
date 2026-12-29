@@ -1,5 +1,10 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 5500978a07e1123831cc8dab3fc5400653466aedd332f7a3f1d6c07b1abef706
+// last_checked_digest: 00ac35fe6a0de92d36fe7d7afc31febd924f7b31662f89b89fb956b2378223f2
+// verifying_sync includes pre-screen work. Inline lane waits, yields and
+// salvage rounds stutter there: one accepted episode, still cancellable, no
+// publication evidence yet. waiting_admission is the separate per-POST wait.
+// Frontier refreshes before lane release and at accounting are reads after
+// publication, not another commit. The lane is not the evidence held here.
 // One accepted episode. A deadline and a second signal share the force edge.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
 // COMMIT makes both visible. A quorum stop record commits with the receipts and is
