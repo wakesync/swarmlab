@@ -265,6 +265,7 @@ def test_frozen_paths_rejected_at_any_risk(path: str, risk: str) -> None:
 
 def test_ticket_checker_and_guest_image_recipe_are_frozen() -> None:
     for path in (
+        "src/swarmlab/contracts/witness_output.py",
         "src/swarmlab/sandbox/ticket_checker.py",
         "scripts/build_swarmlab_ticket_rootfs.py",
         "scripts/ticket_rootfs",

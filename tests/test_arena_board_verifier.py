@@ -791,9 +791,9 @@ def _colon_entry(
             run_id=mutant_run_id,
             request_nonce=mutant_nonce,
             command_sha256=hostile_cmd_sha,
-            stdout_sha256=empty_sha,
+            stdout_sha256=hashlib.sha256(b"SWARMLAB-HOSTILE-V1 REJECT\n").hexdigest(),
             stderr_sha256=empty_sha,
-            witness_outcome="fail",
+            witness_outcome="hostile_rejected_v1",
             hostile_parent_nonce=nonce,
             **shared,
         )
@@ -802,7 +802,7 @@ def _colon_entry(
         command_sha256=hostile_cmd_sha,
         run_id=mutant_run_id,
         request_nonce=mutant_nonce,
-        stdout_sha256=empty_sha,
+        stdout_sha256=hashlib.sha256(b"SWARMLAB-HOSTILE-V1 REJECT\n").hexdigest(),
         stderr_sha256=empty_sha,
         signature_hex=mutant_sig,
     )

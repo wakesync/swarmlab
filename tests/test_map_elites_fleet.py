@@ -261,9 +261,9 @@ class _FakeAttestedWitness:
             metric = self._screen_scores.pop(0)
             stdout = json.dumps({"score": metric}) + "\n"
             exit_code = 0
-        elif "hostile" in verify_cmd or "false" in verify_cmd:
-            stdout = ""
-            exit_code = 1
+        elif verify_cmd == "check --swarmlab-hostile-v1":
+            stdout = "SWARMLAB-HOSTILE-V1 REJECT\n"
+            exit_code = 42
         else:
             self.verify_calls.append(verify_cmd)
             metric = self._verify_scores.pop(0)
@@ -302,7 +302,7 @@ class _FakeAttestedWitness:
 class _PassGate:
     """Minimal SubmissionGate that accepts patches and supplies one hostile command."""
 
-    hostile_commands: tuple[str, ...] = ("false",)
+    hostile_commands: tuple[str, ...] = ("check --swarmlab-hostile-v1",)
 
     def inspect(self, problem: ProblemSpec, patch_diff: str) -> live.GateDecision:
         del problem, patch_diff

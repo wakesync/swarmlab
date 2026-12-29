@@ -72,6 +72,7 @@ class CreateSpy:
         create_error: BaseException | None = None,
         exec_error: BaseException | None = None,
         verify_exit: Callable[[str], int] | None = None,
+        verify_stdout: Callable[[str], str] | None = None,
     ) -> None:
         self.patch = monkeypatch
         self.guest_reply = guest_reply
@@ -90,6 +91,7 @@ class CreateSpy:
         self.create_error = create_error
         self.exec_error = exec_error
         self.verify_exit = verify_exit
+        self.verify_stdout = verify_stdout
         self.calls: list[dict[str, Any]] = []
         self.patch_modes: list[int] = []
         self.patch_texts: list[str] = []
@@ -154,6 +156,8 @@ class CreateSpy:
                 close()
                 raise GuestTimeoutError("guest command timed out")
             res = real_exec(cmd, cwd, timeout_s)
+            if self.verify_stdout is not None:
+                res = res.model_copy(update={"stdout": self.verify_stdout(cmd)})
             if self.verify_exit is not None:
                 res = res.model_copy(update={"exit_code": self.verify_exit(cmd)})
             return res
@@ -541,11 +545,15 @@ def test_witness_mutant_setup_failure_is_error_not_pass(jailed_env: Any) -> None
     )
     from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 
-    # Primary verifier exits 0; the hostile mutant would exit 1 (a real rejection) if it ran.
+    # Primary verifier exits 0; the hostile mutant would report a real rejection if it ran.
     def mutant_rejects(cmd: str) -> int:
-        return 1 if "false" in cmd else 0
+        return 42 if "--swarmlab-hostile-v1" in cmd else 0
 
-    d, spy, bare, sha = jailed_env(setup_fail_vm=1, verify_exit=mutant_rejects)
+    d, spy, bare, sha = jailed_env(
+        setup_fail_vm=1,
+        verify_exit=mutant_rejects,
+        verify_stdout=lambda cmd: "SWARMLAB-HOSTILE-V1 REJECT\n" if mutant_rejects(cmd) else "",
+    )
     problem = ProblemSpec(
         problem_id="toy-exit",
         title="toy",
@@ -569,7 +577,7 @@ def test_witness_mutant_setup_failure_is_error_not_pass(jailed_env: Any) -> None
         diff=DiffResult(PATCH, ("a.txt",), sha),
         metadata={},
     )
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("check", "--swarmlab-hostile-v1"),)))
     receipt, _trace = verify_with_remote_witness(
         problem,
         attempt,

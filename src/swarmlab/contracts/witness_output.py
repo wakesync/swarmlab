@@ -4,12 +4,62 @@ from __future__ import annotations
 
 import json
 import math
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from .fp2 import FP2_IDS, fp2_extract_timing_samples, fp2_invalid_output
-from .models import WitnessOutcome
+from .models import HOSTILE_REJECTION, WitnessOutcome
+
+HOSTILE_FLAG = "--swarmlab-hostile-v1"
+HOSTILE_ACCEPTANCE = "SWARMLAB-HOSTILE-V1 ACCEPT\n"
+
+
+def _canonical_argv(text: str) -> list[str]:
+    argv = shlex.split(text)
+    return argv if shlex.join(argv) == text else []
+
+
+def declared_hostile_command(command: Sequence[str] | str) -> bool:
+    """Require an explicit checker protocol, not a shell program or a legacy stub.
+
+    This checks the invocation, not the trustworthiness of the operator's checker.
+    Fleet wraps one canonical command in bash -c; a policy can use direct argv.
+    """
+    try:
+        argv = _canonical_argv(command) if isinstance(command, str) else list(command)
+        if len(argv) == 3 and argv[:2] == ["bash", "-c"]:
+            argv = _canonical_argv(argv[2])
+    except ValueError:
+        return False
+    return (
+        len(argv) >= 2
+        and argv[-1] == HOSTILE_FLAG
+        and all(arg and "\x00" not in arg and "\n" not in arg and "\r" not in arg for arg in argv)
+        and argv[0].rsplit("/", 1)[-1]
+        not in {"true", "false", "exit", "sh", "bash", "dash", "zsh", "ksh", ":"}
+    )
+
+
+def hostile_observation(
+    command: Sequence[str] | str,
+    stdout: str,
+    *,
+    stderr: str | None,
+    exit_code: int,
+    timed_out: bool,
+    truncated: bool,
+    clean: bool,
+) -> Literal["proven", "accepted", "inconclusive"]:
+    """Only a complete, exact verdict from the trusted judge counts in either direction."""
+    if not clean or timed_out or truncated or stderr != "" or not declared_hostile_command(command):
+        return "inconclusive"
+    if exit_code == 42 and stdout == HOSTILE_REJECTION:
+        return "proven"
+    if exit_code == 0 and stdout == HOSTILE_ACCEPTANCE:
+        return "accepted"
+    return "inconclusive"
 
 
 @dataclass(frozen=True)
@@ -59,15 +109,33 @@ def observe_verifier_output(
     metric_key: str | None,
     parse_mode: Literal["json_stdout", "exit_code"] | None,
     hostile: bool = False,
+    stderr: str | None = None,
+    hostile_set_sha256: str | None = None,
+    firecracker_rc: int | None = None,
 ) -> WitnessObservation:
     """Judge one replay. Only a clean exit with valid output is ever a ``pass``.
 
-    For a hostile mutant only the exit status counts. Exit 0 is always ``pass`` there,
-    even with unusable output, so an accepted mutant can never be signed as rejected.
+    The portable signature does not retain the envelope exit code. Sign a distinct
+    outcome only for a proven mutant rejection; generic failure is never proof.
     """
     if timed_out:
         return WitnessObservation("timeout")
     if hostile:
+        # The guest signals either cut on stderr; a record needs empty stderr.
+        if (
+            hostile_set_sha256
+            and hostile_observation(
+                command,
+                stdout,
+                stderr=stderr,
+                exit_code=exit_code,
+                timed_out=timed_out,
+                truncated=False,
+                clean=firecracker_rc == 0,
+            )
+            == "proven"
+        ):
+            return WitnessObservation("hostile_rejected_v1")
         return WitnessObservation("pass" if exit_code == 0 else "fail")
     if exit_code != 0:
         return WitnessObservation("fail", 0.0 if parse_mode == "exit_code" else None)

@@ -102,8 +102,8 @@ def study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Row:
             "llm-url": ["https://router.example"],
             "price": ["m=1,2"],
             "hostile-cmd": [
-                "python3 check.py --mutant zero",
-                "python3 check.py --mutant 'bad proof'",
+                "python3 check.py --mutant zero --swarmlab-hostile-v1",
+                "python3 check.py --mutant 'bad proof' --swarmlab-hostile-v1",
             ],
             "witness-pubkey": [WITNESS_KEY.public_key_hex],
         },
@@ -1877,8 +1877,8 @@ class SigningWitness(StubWorker):
             runner_receipt=dict(
                 run_id=uuid.uuid4().hex,
                 node=self.node,
-                exit_code=int(hostile),
-                stdout="" if hostile else json.dumps(data) + "\n",
+                exit_code=42 if hostile else 0,
+                stdout="SWARMLAB-HOSTILE-V1 REJECT\n" if hostile else json.dumps(data) + "\n",
                 stderr="",
                 vm_wall_ms=5.0,
                 total_ms=6.0,

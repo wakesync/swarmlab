@@ -68,7 +68,7 @@ from test_run1_staging import (
     jailed_env,  # noqa: F401  # pyright: ignore[reportUnusedImport]
     worker_token,  # noqa: F401  # pyright: ignore[reportUnusedImport]
 )
-from witness_signing import sign_receipt
+from witness_signing import REJECT_LINE, sign_receipt
 
 KEY = ed25519.keypair_from_seed(b"\x01" * 32)
 OTHER = ed25519.keypair_from_seed(b"\x02" * 32)
@@ -163,13 +163,15 @@ def _record(
 
 
 def _exit(cmd: str) -> int:
-    return int("hostile" in cmd)
+    return 42 if "--swarmlab-hostile-v1" in cmd else 0
 
 
 def _replay(
     env: Any, tamper: Tamper | None = None, **kwargs: Any
 ) -> tuple[ProblemSpec, Attempt, VerificationReceipt, live.WitnessTrace, str]:
-    daemon, _, bare, sha = env(verify_exit=_exit)
+    daemon, _, bare, sha = env(
+        verify_exit=_exit, verify_stdout=lambda cmd: REJECT_LINE if _exit(cmd) else ""
+    )
     problem = _problem(str(bare), sha)
     attempt = _attempt(problem)
     client = live.RemoteWorkerClient(f"http://127.0.0.1:{daemon.port}", token=TEST_TOKEN)
@@ -186,7 +188,9 @@ def _replay(
     receipt, trace = live.verify_with_remote_witness(
         problem,
         attempt,
-        gate=PatchGuardGate(AntiVacuityConfig(hostile_commands=(("hostile",),))),
+        gate=PatchGuardGate(
+            AntiVacuityConfig(hostile_commands=(("hostile", "--swarmlab-hostile-v1"),))
+        ),
         witness=client,
         source=live.RepoSource(repo_path=str(bare)),
         session_daemon_id="work",
@@ -919,3 +923,118 @@ def test_receipt_keeps_ordered_samples_and_rejects_inconsistent_ones() -> None:
     for samples in bad:
         with pytest.raises(ValidationError):
             VerificationReceipt.model_validate({**base, "timing_samples_s": samples})
+
+
+def test_hostile_record_truth_table() -> None:
+    from itertools import product
+
+    from swarmlab.contracts.witness_output import hostile_observation
+    from witness_signing import ACCEPT_LINE, REJECT_CMD
+
+    records = (
+        REJECT_LINE,
+        ACCEPT_LINE,
+        "",
+        REJECT_LINE.rstrip(),
+        "x" + REJECT_LINE,
+        REJECT_LINE * 2,
+        REJECT_LINE + " ",
+    )
+    for code, text, err, timeout, cut, clean in product(
+        (0, 1, 42, 124, 126, 127, 137, 139, -9),
+        records,
+        ("", "warning", None),
+        (True, False),
+        (True, False),
+        (True, False),
+    ):
+        expected = "inconclusive"
+        if (err, timeout, cut, clean) == ("", False, False, True):
+            if (code, text) == (42, REJECT_LINE):
+                expected = "proven"
+            if (code, text) == (0, ACCEPT_LINE):
+                expected = "accepted"
+        assert (
+            hostile_observation(
+                REJECT_CMD,
+                text,
+                stderr=err,
+                exit_code=code,
+                timed_out=timeout,
+                truncated=cut,
+                clean=clean,
+            )
+            == expected
+        )
+
+
+def test_hostile_signer_requires_context_and_complete_record() -> None:
+    from swarmlab.contracts.witness_output import observe_verifier_output
+    from witness_signing import REJECT_CMD
+
+    facts: dict[str, Any] = dict(
+        stdout=REJECT_LINE,
+        stderr="",
+        exit_code=42,
+        timed_out=False,
+        command=REJECT_CMD,
+        hostile=True,
+        hostile_set_sha256="1" * 64,
+        firecracker_rc=0,
+        problem_id="p",
+        metric_key=None,
+        parse_mode=None,
+    )
+    assert observe_verifier_output(**facts).outcome == "hostile_rejected_v1"
+    for change in (
+        dict(stdout=""),
+        dict(stderr="cut"),
+        dict(exit_code=1),
+        dict(timed_out=True),
+        dict(command="false"),
+        dict(hostile=False),
+        dict(hostile_set_sha256=None),
+        dict(firecracker_rc=1),
+        dict(firecracker_rc=None),
+        dict(stderr=None),
+    ):
+        assert observe_verifier_output(**(facts | change)).outcome != "hostile_rejected_v1"
+
+
+def test_signed_hostile_history_needs_positive_proof() -> None:
+    from swarmlab.contracts.models import receipt_evidence_supported
+    from witness_signing import REJECT_CMD
+
+    problem = _problem()
+    attempt = _attempt(problem)
+    good = _receipt(problem, attempt, hostile=(REJECT_CMD,))
+    assert receipt_evidence_supported(good)
+    for level in (EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE):
+        unsigned = _seal(
+            good.model_copy(
+                update=dict(
+                    signature_hex=None,
+                    signer_pubkey_hex=None,
+                    hostile_attestations=None,
+                    hostile_set_sha256=None,
+                    evidence_level=level,
+                )
+            )
+        )
+        assert not receipt_evidence_supported(unsigned) and not live.is_eligible_receipt(unsigned)
+        assert live.learning_reward(problem, unsigned) is None
+    for changes in (
+        dict(legacy=True),
+        dict(legacy=True, mutant_stdout=""),
+        dict(mutant_stdout=""),
+        dict(mutant_stderr="warning"),
+    ):
+        old = sign_receipt(
+            good, problem, attempt, key=KEY, hostile=(REJECT_CMD,), **cast(dict[str, Any], changes)
+        )
+        assert VerificationReceipt.model_validate_json(old.model_dump_json()) == old
+        assert not verify_receipt_signature(old) and not live.is_eligible_receipt(old)
+        assert not verify_receipt_signature(
+            _seal(old.model_copy(update={"evidence_level": EvidenceLevel.LIMITED}))
+        )
+        assert live.measured_candidate(problem, attempt, [good, old], EvidenceLevel.LIMITED) is None

@@ -234,7 +234,7 @@ class HostileGate(PatchGuardGate):
 
     @property
     def hostile_commands(self) -> tuple[str, ...]:
-        return ("hostile",)
+        return ("hostile --swarmlab-hostile-v1",)
 
 
 @pytest.mark.parametrize(
@@ -256,7 +256,13 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
     problem = _make_problem()
     work = StubWorker("work", "d1", problem.base_sha, _sample_patch())
     witness = StubWorker("verify", "d2", problem.base_sha)
-    witness.verify_handler = lambda cmd, _: (int(cmd == "hostile"), '{"score":0.5}', False, True)
+
+    def replay(cmd: str, _: str) -> tuple[int, str, bool, bool]:
+        if cmd == "hostile --swarmlab-hostile-v1":
+            return 42, "SWARMLAB-HOSTILE-V1 REJECT\n", False, True
+        return 0, '{"score":0.5}', False, True
+
+    witness.verify_handler = replay
     clients = {"work": work, "verify": witness}
     pool = NodePool(
         list(clients),
@@ -333,7 +339,7 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
             def handler(cmd: str, _: str):
                 if len(witness.verify_cmds) == 2:
                     runner.stop("signal")
-                return int(cmd == "hostile"), '{"score":0.5}', False, True
+                return replay(cmd, _)
 
             witness.verify_handler = handler
         if mode == "restart":
