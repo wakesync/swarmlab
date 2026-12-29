@@ -20,6 +20,7 @@ from typing import cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from swarmlab.contracts.cohort import MAX_BUDGET_MICROS, CohortRunPlan, CohortSlug, usd_to_micros
+from swarmlab.core import cluster_coordinator as core
 
 from .config import (
     BuildLockStatus,
@@ -934,22 +935,17 @@ class CoordinatorStateStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_leases_run_state ON slot_leases(run_id, state)"
             )
-            if self._run_id is None:
-                # Unscoped owner takes the whole database: restart retires all active leases.
-                self._conn.execute("UPDATE slot_leases SET state='retired' WHERE state='active'")
-            else:
-                # Run-scoped owner fences only its own prior generations; peer runs keep leases.
-                self._conn.execute(
-                    "UPDATE slot_leases SET state='retired' WHERE run_id = ? AND state='active'",
-                    (self._run_id,),
-                )
+            # An unscoped owner retires every active lease. A run-scoped owner fences only
+            # its own prior generations; peer runs keep their leases.
+            before = core.State(self._clock(), leases=self._load_leases("state = 'active'"))
+            self._store_leases(before, core.transition(before, core.Restart(self._run_id)).state)
 
     @property
     def run_id(self) -> str | None:
         return self._run_id
 
     def _require_run_scope(self, run_id: str) -> None:
-        if self._run_id is not None and run_id != self._run_id:
+        if not core.owns(self._run_id, run_id):
             raise ValueError(
                 f"coordinator store is scoped to run_id={self._run_id!r}, got {run_id!r}"
             )
@@ -963,6 +959,83 @@ class CoordinatorStateStore:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+    # -- reducer state: load the rows an event can touch, persist only the difference
+
+    def _load_leases(self, where: str, params: Sequence[object] = ()) -> tuple[core.Lease, ...]:
+        rows = self._conn.execute(
+            f"SELECT * FROM slot_leases WHERE {where} ORDER BY acquired_at, lease_id",
+            tuple(params),
+        ).fetchall()
+        return tuple(
+            core.Lease(
+                lease_id=str(row["lease_id"]),
+                who=core.Identity(
+                    run=str(row["run_id"]),
+                    node=str(row["node_id"]),
+                    cohort=str(row["cohort_id"]),
+                    agent=str(row["agent_id"]),
+                    vm=str(row["vm_id"]),
+                ),
+                slot=int(row["slot_index"]),
+                acquired=float(row["acquired_at"]),
+                expires=float(row["expires_at"]),
+                exclusive=bool(row["exclusive"]),
+                state=str(row["state"]),
+            )
+            for row in rows
+        )
+
+    def _load_shards(
+        self, key: tuple[str, str, str], *, active_only: bool = False
+    ) -> tuple[core.Shard, ...]:
+        row = self._conn.execute(
+            "SELECT slot_start, slot_count, budget_cap_micros, spent_micros, status FROM shards "
+            "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
+            key,
+        ).fetchone()
+        if row is None or (active_only and row["status"] != "active"):
+            return ()
+        return (
+            core.Shard(
+                *key,
+                start=int(row["slot_start"]),
+                count=int(row["slot_count"]),
+                cap=int(row["budget_cap_micros"]),
+                spent=int(row["spent_micros"]),
+            ),
+        )
+
+    def _store_leases(self, before: core.State, after: core.State) -> None:
+        # Terminal rows first, so a successor never collides with the row it replaces.
+        known = {lease.lease_id: lease for lease in before.leases}
+        for lease in after.leases:
+            old = known.get(lease.lease_id)
+            if old is not None and old.state != lease.state:
+                self._conn.execute(
+                    "UPDATE slot_leases SET state = ? WHERE lease_id = ?",
+                    (lease.state, lease.lease_id),
+                )
+        for lease in after.leases:
+            if lease.lease_id not in known:
+                self._conn.execute(
+                    "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
+                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at, exclusive) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        lease.lease_id,
+                        lease.who.run,
+                        lease.who.node,
+                        lease.slot,
+                        lease.who.cohort,
+                        lease.who.agent,
+                        lease.who.vm,
+                        lease.state,
+                        lease.acquired,
+                        lease.expires,
+                        int(lease.exclusive),
+                    ),
+                )
 
     def _slot_limit(self, node_id: str) -> int:
         if self._slot_limits is None:
@@ -984,44 +1057,36 @@ class CoordinatorStateStore:
                 end = placement.slot_start + placement.slot_count
                 if end > self._slot_limit(placement.node_id):
                     raise ClusterCapacityError("shard range exceeds configured node capacity")
-                existing = self._conn.execute(
-                    "SELECT spent_micros FROM shards "
-                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
-                    (placement.run_id, placement.node_id, placement.cohort_id),
-                ).fetchone()
-                if existing is not None and placement.budget_cap_micros < int(
-                    existing["spent_micros"]
-                ):
-                    raise ValueError("budget cap cannot be below accrued spend")
-                self._conn.execute(
-                    "UPDATE slot_leases SET state = 'retired' "
-                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ? AND state = 'active' "
-                    "AND (slot_index < ? OR slot_index >= ?)",
-                    (
-                        placement.run_id,
-                        placement.node_id,
-                        placement.cohort_id,
-                        placement.slot_start,
-                        end,
+                key = (placement.run_id, placement.node_id, placement.cohort_id)
+                before = core.State(
+                    self._clock(),
+                    shards=self._load_shards(key),
+                    leases=self._load_leases(
+                        "run_id = ? AND node_id = ? AND cohort_id = ? AND state = 'active'", key
                     ),
                 )
+                wanted = core.Shard(
+                    *key,
+                    start=placement.slot_start,
+                    count=placement.slot_count,
+                    cap=placement.budget_cap_micros,
+                )
+                decision = core.transition(before, core.Place(self._run_id, wanted))
+                shard = decision.state.shard(key)
+                if not decision.accepted or shard is None:
+                    raise ValueError("budget cap cannot be below accrued spend")
+                self._store_leases(before, decision.state)
                 self._conn.execute(
                     "INSERT INTO shards (run_id, node_id, cohort_id, slot_start, "
                     "slot_count, budget_cap_micros, spent_micros, status) "
-                    "VALUES (?, ?, ?, ?, ?, ?, 0, 'active') "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active') "
                     "ON CONFLICT(run_id, node_id, cohort_id) DO UPDATE SET "
                     "slot_start = excluded.slot_start, "
                     "slot_count = excluded.slot_count, "
                     "budget_cap_micros = excluded.budget_cap_micros, "
+                    "spent_micros = excluded.spent_micros, "
                     "status = excluded.status",
-                    (
-                        placement.run_id,
-                        placement.node_id,
-                        placement.cohort_id,
-                        placement.slot_start,
-                        placement.slot_count,
-                        placement.budget_cap_micros,
-                    ),
+                    (*key, shard.start, shard.count, shard.cap, shard.spent),
                 )
 
     def acquire_lease(
@@ -1058,75 +1123,40 @@ class CoordinatorStateStore:
             acquired_at=now_ts,
             expires_at=exp_ts,
         )
+        lease = core.Lease(
+            lease_id=lease_id,
+            who=core.Identity(run_id, node_id, cohort_id, agent_id, vm_id),
+            slot=slot_index,
+            acquired=now_ts,
+            expires=exp_ts,
+            exclusive=self._run_id is None,
+        )
         try:
             with self._write_tx():
-                shard_row = self._conn.execute(
-                    "SELECT slot_start, slot_count FROM shards "
-                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ? AND status = 'active'",
-                    (run_id, node_id, cohort_id),
-                ).fetchone()
-                if shard_row is None:
+                before = core.State(
+                    self._clock(),
+                    shards=self._load_shards(lease.shard, active_only=True),
+                    leases=self._load_leases(
+                        "(node_id = ? AND slot_index = ? AND state = 'active') OR lease_id = ?",
+                        (node_id, slot_index, lease_id),
+                    ),
+                )
+                decision = core.transition(before, core.Acquire(self._run_id, lease))
+                if decision.outcome == "no_shard":
                     raise ValueError(
                         f"no active shard placement for {run_id}/{node_id}/{cohort_id}"
                     )
-                start = int(shard_row["slot_start"])
-                count = int(shard_row["slot_count"])
-                if slot_index < start or slot_index >= start + count:
+                if decision.outcome == "out_of_range":
+                    held = before.shards[0]
                     raise ValueError(
-                        f"slot_index {slot_index} outside shard range [{start}, {start + count})"
+                        f"slot_index {slot_index} outside shard range "
+                        f"[{held.start}, {held.start + held.count})"
                     )
-                now = self._clock()
-                if self._run_id is None:
-                    # Unscoped owner enforces global physical-slot exclusivity across all runs.
-                    self._conn.execute(
-                        "UPDATE slot_leases SET state = 'expired' "
-                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
-                        "AND expires_at <= ?",
-                        (node_id, slot_index, now),
-                    )
-                    conflict = self._conn.execute(
-                        "SELECT 1 FROM slot_leases "
-                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' LIMIT 1",
-                        (node_id, slot_index),
-                    ).fetchone()
-                    if conflict is not None:
-                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
-                    exclusive = 1
-                else:
-                    # Run-scoped owner reclaims its own expired leases and expired global
-                    # exclusive leases on the slot, while leaving peer runs isolated.
-                    self._conn.execute(
-                        "UPDATE slot_leases SET state = 'expired' "
-                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
-                        "AND expires_at <= ? AND (run_id = ? OR exclusive = 1)",
-                        (node_id, slot_index, now, run_id),
-                    )
-                    exclusive_conflict = self._conn.execute(
-                        "SELECT 1 FROM slot_leases "
-                        "WHERE node_id = ? AND slot_index = ? AND state = 'active' "
-                        "AND exclusive = 1 LIMIT 1",
-                        (node_id, slot_index),
-                    ).fetchone()
-                    if exclusive_conflict is not None:
-                        raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
-                    exclusive = 0
-                self._conn.execute(
-                    "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
-                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at, exclusive) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
-                    (
-                        record.lease_id,
-                        record.run_id,
-                        record.node_id,
-                        record.slot_index,
-                        record.cohort_id,
-                        record.agent_id,
-                        record.vm_id,
-                        record.acquired_at,
-                        record.expires_at,
-                        exclusive,
-                    ),
-                )
+                if decision.outcome == "bad_expiry":
+                    raise ValueError("expires_at must be strictly after acquired_at")
+                if not decision.accepted:
+                    raise ValueError(f"slot lease conflict for {node_id}/{slot_index}")
+                self._store_leases(before, decision.state)
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"slot lease conflict for {node_id}/{slot_index}") from exc
         return record
@@ -1135,43 +1165,33 @@ class CoordinatorStateStore:
         if state == "active":
             raise ValueError("release_lease requires a non-active terminal state")
         with self._write_tx():
-            if self._run_id is None:
-                cur = self._conn.execute(
-                    "UPDATE slot_leases SET state = ? WHERE lease_id = ? AND state = 'active'",
-                    (state, lease_id),
-                )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE slot_leases SET state = ? "
-                    "WHERE lease_id = ? AND run_id = ? AND state = 'active'",
-                    (state, lease_id, self._run_id),
-                )
-            return cur.rowcount > 0
+            before = core.State(
+                self._clock(), leases=self._load_leases("lease_id = ?", (lease_id,))
+            )
+            decision = core.transition(before, core.Release(self._run_id, lease_id, state))
+            self._store_leases(before, decision.state)
+            return decision.accepted
 
     def active_leases(self, run_id: str) -> tuple[SlotLeaseRecord, ...]:
         self._require_run_scope(run_id)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT lease_id, run_id, node_id, slot_index, cohort_id, agent_id, vm_id, "
-                "state, acquired_at, expires_at FROM slot_leases "
-                "WHERE run_id = ? AND state = 'active' AND acquired_at <= ? AND expires_at > ? "
-                "ORDER BY node_id, slot_index",
-                (run_id, (now := self._clock()), now),
-            ).fetchall()
+            now = self._clock()
+            leases = self._load_leases("run_id = ? AND state = 'active'", (run_id,))
         return tuple(
             SlotLeaseRecord(
-                lease_id=str(row["lease_id"]),
-                run_id=str(row["run_id"]),
-                node_id=str(row["node_id"]),
-                slot_index=int(row["slot_index"]),
-                cohort_id=str(row["cohort_id"]),
-                agent_id=str(row["agent_id"]),
-                vm_id=str(row["vm_id"]),
-                state=str(row["state"]),
-                acquired_at=float(row["acquired_at"]),
-                expires_at=float(row["expires_at"]),
+                lease_id=lease.lease_id,
+                run_id=lease.who.run,
+                node_id=lease.who.node,
+                slot_index=lease.slot,
+                cohort_id=lease.who.cohort,
+                agent_id=lease.who.agent,
+                vm_id=lease.who.vm,
+                state=lease.state,
+                acquired_at=lease.acquired,
+                expires_at=lease.expires,
             )
-            for row in rows
+            for lease in sorted(leases, key=lambda x: (x.who.node, x.slot))
+            if lease.live(now)
         )
 
     def record_shard_spend(
@@ -1184,27 +1204,20 @@ class CoordinatorStateStore:
         self._require_run_scope(run_id)
         delta = usd_to_micros(delta_usd)
         with self._write_tx():
-            cur = self._conn.execute(
-                "UPDATE shards SET spent_micros = spent_micros + ? "
-                "WHERE run_id = ? AND node_id = ? AND cohort_id = ? "
-                "AND ? <= budget_cap_micros - spent_micros",
-                (delta, run_id, node_id, cohort_id, delta),
-            )
-            if cur.rowcount == 0:
-                row = self._conn.execute(
-                    "SELECT 1 FROM shards WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
-                    (run_id, node_id, cohort_id),
-                ).fetchone()
-                if row is None:
-                    raise KeyError(f"unknown shard: {run_id}/{node_id}/{cohort_id}")
+            key = (run_id, node_id, cohort_id)
+            before = core.State(self._clock(), shards=self._load_shards(key))
+            decision = core.transition(before, core.Spend(self._run_id, key, delta))
+            shard = decision.state.shard(key)
+            if shard is None:
+                raise KeyError(f"unknown shard: {run_id}/{node_id}/{cohort_id}")
+            if not decision.accepted:
                 raise ValueError(f"shard budget exceeded for {node_id}/{cohort_id}")
-            updated = self._conn.execute(
-                "SELECT spent_micros FROM shards "
+            self._conn.execute(
+                "UPDATE shards SET spent_micros = ? "
                 "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
-                (run_id, node_id, cohort_id),
-            ).fetchone()
-            assert updated is not None
-            return int(updated["spent_micros"]) / 1_000_000
+                (shard.spent, *key),
+            )
+            return shard.spent / 1_000_000
 
     def get_shard_budget(self, run_id: str, node_id: str, cohort_id: str) -> tuple[float, float]:
         """Return (budget_spent_usd, budget_cap_usd) for a registered shard."""
