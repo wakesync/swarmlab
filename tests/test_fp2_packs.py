@@ -2758,12 +2758,13 @@ def test_rust_in_lean_shebang_limit_boundary_and_scaling(
     # Scaling check: 10x more `#!` lines must fail closed linearly, not O(N^2) (100x).
     small_diff = _new_file_diff("proved/FV/Proof/s1.lean", ["#!"] * 500)
     large_diff = _new_file_diff("proved/FV/Proof/s2.lean", ["#!"] * 5000)
-    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
 
     def check(diff: str) -> None:
         dec = gate.inspect(problem, diff)
         assert not dec.ok and dec.verdict == Verdict.REJECTED_VACUOUS
 
+    check(large_diff)  # Exercise the real scan deadline before measuring checker CPU.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
     assert _scan_cpu(lambda: check(large_diff)) < 25 * _scan_cpu(lambda: check(small_diff))
 
 
@@ -2857,12 +2858,13 @@ def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
             "}",
         ],
     )
-    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
 
     def check(diff: str) -> None:
         dec = gate.inspect(problem, diff)
         assert not dec.ok and dec.verdict == Verdict.REJECTED_HOSTILE
 
+    check(d_large)  # Exercise the real scan deadline before measuring checker CPU.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
     assert _scan_cpu(lambda: check(d_large)) < 20 * _scan_cpu(lambda: check(d_small))
 
     # At-limit D=256 scaling check (8x items -> linear, well below 64x).
@@ -2912,7 +2914,7 @@ def test_repeated_macro_use_gate_and_scaling(
     assert _scan_cpu(lambda: rejected(large)) < 12 * _scan_cpu(lambda: rejected(small))
     body_s = "#[macro_use]\n" * 500 + "mod a {}\n"
     body_l = "#[macro_use]\n" * 3000 + "mod a {}\n"
-    assert _scan_cpu(lambda: preserved(body_l)) < 12 * _scan_cpu(lambda: preserved(body_s))
+    assert _scan_cpu(lambda: preserved(body_l)) < 9 * _scan_cpu(lambda: preserved(body_s))
 
 
 def _slow_item_start(code: str, pos: int) -> int:

@@ -38,16 +38,7 @@ _MAX_RETAINED_TELEMETRY_BYTES = 8 << 20
 
 
 class TelemetryCapacityError(ValueError):
-    """Retaining this heartbeat would exceed the backend and frontier JSON budget."""
-
-
-def _growth[T: BaseModel](current: dict[str, T], updates: dict[str, T]) -> int:
-    delta = 0
-    for key, record in updates.items():
-        delta += len(record.model_dump_json().encode())
-        if key in current:
-            delta -= len(current[key].model_dump_json().encode())
-    return delta
+    """Liveness and rollouts accepted, but the node cannot retain these records."""
 
 
 class UnknownClusterNodeError(KeyError):
@@ -71,8 +62,8 @@ class ClusterStateStore:
         max_dynamic_nodes: int = 256,
         max_sse_subscribers: int = 64,
     ) -> None:
-        if max_dynamic_nodes < 1:
-            raise ValueError("max_dynamic_nodes must be >= 1")
+        if type(max_dynamic_nodes) is not int or max_dynamic_nodes < 1:
+            raise ValueError("max_dynamic_nodes must be an integer >= 1")
         if max_sse_subscribers < 1:
             raise ValueError("max_sse_subscribers must be >= 1")
         self.roster = roster
@@ -101,7 +92,15 @@ class ClusterStateStore:
         }
         self._inference_stats: dict[str, InferenceBackendStats] = {}
         self._frontier: dict[str, FrontierUpdate] = {}
-        self._retained_bytes = 0
+        # Fixed: 8 MiB divided by roster size. Dynamic: reserve for the full node
+        # cap (32 KiB each at 256), or the roster if larger. Joining never cuts a share.
+        slots = (
+            max(len(roster.nodes), max_dynamic_nodes) if allow_dynamic_nodes else len(roster.nodes)
+        )
+        self._node_budget = _MAX_RETAINED_TELEMETRY_BYTES // slots
+        self._retained_by_node: dict[str, int] = {}
+        # (kind, key) -> (last writer, UTF-8 JSON bytes)
+        self._charges: dict[tuple[str, str], tuple[str, int]] = {}
         self._subscribers: set[queue.Queue[str | None]] = set()
 
     def subscribe(self) -> queue.Queue[str | None] | None:
@@ -137,13 +136,29 @@ class ClusterStateStore:
                 not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes
             ):
                 raise UnknownClusterNodeError(node_id)
-            # Charge only the last update per key, before changing even node liveness.
+            # Stage all transfers together. Only the last update per key is retained.
             stats = {stat.backend_name: stat for stat in payload.inference_stats}
             frontier = {update.problem_id: update for update in payload.frontier_updates}
-            retained = self._retained_bytes + _growth(self._inference_stats, stats)
-            retained += _growth(self._frontier, frontier)
-            if retained > _MAX_RETAINED_TELEMETRY_BYTES:
-                raise TelemetryCapacityError("retained telemetry exceeds byte limit")
+            charges = {
+                (kind, key): (node_id, len(record.model_dump_json().encode()))
+                for kind, records in (("backend", stats), ("frontier", frontier))
+                for key, record in records.items()
+            }
+            totals = self._retained_by_node.copy()
+            totals.setdefault(node_id, 0)
+            for key, (_, size) in charges.items():
+                if old := self._charges.get(key):
+                    owner, old_size = old
+                    totals[owner] -= old_size
+                totals[node_id] += size
+            fits = totals[node_id] <= self._node_budget
+            if fits:
+                self._charges.update(charges)
+                self._retained_by_node = totals
+                self._inference_stats.update(stats)
+                self._frontier.update(frontier)
+
+            # Capacity refusal never suppresses liveness, rollouts or their SSE update.
             if previous is None:
                 self._node_order.append(node_id)
             ecc_total = (
@@ -160,15 +175,15 @@ class ClusterStateStore:
             )
             self._nodes[node_id] = updated_node
             self._rollouts_by_node[node_id] = payload.rollouts
-            self._inference_stats.update(stats)
-            self._frontier.update(frontier)
-            self._retained_bytes = retained
             snapshot = self._build_snapshot_locked(now)
-            event_frame = _format_sse_event("state", snapshot.model_dump_json())
             subscribers = tuple(self._subscribers)
 
-        for sub_queue in subscribers:
-            self._enqueue_nonblocking(sub_queue, event_frame)
+        if subscribers:
+            event_frame = _format_sse_event("state", snapshot.model_dump_json())
+            for sub_queue in subscribers:
+                self._enqueue_nonblocking(sub_queue, event_frame)
+        if not fits:
+            raise TelemetryCapacityError("heartbeat accepted; records refused: node byte limit")
         return snapshot
 
     def snapshot(self, *, now: datetime | None = None) -> ClusterStateSnapshot:
@@ -334,7 +349,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         try:
             snapshot = coordinator.store.record_heartbeat(payload)
         except TelemetryCapacityError:
-            self._send_json(413, {"error": "retained_telemetry_too_large"})
+            self._send_json(413, {"error": "heartbeat_accepted_records_refused_node_byte_limit"})
             return
         except UnknownClusterNodeError:
             self._send_json(403, {"error": "unknown_cluster_node"})
