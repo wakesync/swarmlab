@@ -225,7 +225,7 @@ class Machine:
     def successors(self, x: Live) -> Iterator[tuple[Label, Live]]:
         ops = "begin commit abort pause resume mixed crash reopen export restore older damage cut"
         labels: list[Label] = [(op, "", 0) for op in ops.split()]
-        amounts = range(self.bounds.cap + 2)
+        amounts = range(-1, self.bounds.cap + 2)  # One outside the relation on each side
         labels += [
             (o, a, n) for o in ("reserve", "stage", "terminal") for a in "ab" for n in amounts
         ]
@@ -481,6 +481,25 @@ def test_core_matches_every_edge(bounds: Bounds, states: int) -> None:
                 seen.add(y.view())
                 todo.append(y)
     assert len(seen) == states
+
+
+@pytest.mark.parametrize("amount", [-1, 0])
+def test_admission_refuses_a_negative_amount(amount: int) -> None:
+    rules = core.Rules(frozenset("ab"), 2, True, 1)
+    held = core.apply(START, core.Reserved("a", 1))
+    cases: list[tuple[core.Round, core.Request]] = [
+        (START, core.Reserve(0, "a", amount)),
+        (START, core.Terminal(0, "a", "refused", amount)),
+        (held, core.Terminal(0, "a", "refused", amount)),
+        (held, core.Stage(0, "a", amount, "A", 0)),
+        (held, core.Stage(0, "a", amount, "A", 0, repeat=True)),
+    ]
+    for state, request in cases:
+        if amount < 0:
+            with pytest.raises(ValueError, match="negative amount"):
+                core.admit(state, request, rules)
+        else:
+            core.admit(state, request, rules)
 
 
 def test_replay(tmp_path: Path) -> None:

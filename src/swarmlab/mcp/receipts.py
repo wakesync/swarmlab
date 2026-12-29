@@ -29,6 +29,7 @@ from swarmlab.contracts.ed25519 import Ed25519KeyPair, keypair_from_seed, verify
 RECEIPT_DOMAIN = b"swarmlab:mcp-receipt:v1"
 KEY_FILE = "receipt_signing_seed"
 PUBLIC_KEY_FILE = "receipt_public_key.hex"
+MAX_RECEIPT_BYTES = 1 << 20
 
 
 def log_improvement(direction: MetricDirection, old_best: float, new_best: float) -> float:

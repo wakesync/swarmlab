@@ -248,6 +248,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--patch", required=True, type=Path)
     args = parser.parse_args(argv)
     bounty = next(b for b in SAMPLE_BOUNTIES if b.bounty_id == args.bounty)
+    with args.patch.open(encoding="utf-8") as handle:
+        patch = handle.read(Limits().max_patch_bytes + 1)  # The screen refuses this length.
     draft = Attempt(
         attempt_id="0" * 64,
         problem_id=bounty.bounty_id,
@@ -255,7 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         contributor_id="local-check",
         model=ModelInfo(family="unknown", model_name="unknown"),
         hypothesis="local check",
-        patch_diff=canonical_patch(args.patch.read_text(encoding="utf-8")),
+        patch_diff=canonical_patch(patch),
         created_at=datetime.now(UTC),
     )
     attempt = draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})

@@ -4,14 +4,27 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
 from statistics import median
-from typing import Literal
+from typing import Literal, cast
 
 from swarmlab.sandbox._oracle import NonReproduction, Output, ddmin, execute, validate_budget
 
+MAX_REPLICATES = 1_000
+MAX_CASES = 100_000
+MAX_STDIN_BYTES = 64 * 1024 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_TIMEOUT_S = 3600.0
+MAX_SHRINK_EVALS = 10_000
 
-def _validate_replicates(value: object) -> None:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError("invalid replicates")
+
+def _validate_count(name: str, value: object, maximum: int) -> None:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError(f"invalid {name}")
+
+
+def _validate_seconds(name: str, value: object) -> None:
+    # The range check also refuses NaN and infinity.
+    if type(value) not in (int, float) or not 0 < cast(float, value) <= MAX_TIMEOUT_S:
+        raise ValueError(f"invalid {name}")
 
 
 @dataclass(frozen=True)
@@ -20,6 +33,12 @@ class DifferentialCase:
     stdin_bytes: bytes = b""
     args: tuple[str, ...] = ()
     expected_exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        if len(self.stdin_bytes) > MAX_STDIN_BYTES:
+            raise ValueError("oversize case input")
+        if self.expected_exit_code is not None and type(self.expected_exit_code) is not int:
+            raise ValueError("invalid expected exit code")
 
 
 @dataclass(frozen=True)
@@ -59,9 +78,20 @@ class DifferentialOracle:
     max_shrink_wall_s: float | None = None
 
     def __post_init__(self) -> None:
-        if not isfinite(self.spread_limit) or self.spread_limit < 0:
+        if not self.reference or not self.candidate:
+            raise ValueError("empty command")
+        if (
+            type(self.spread_limit) not in (int, float)
+            or not isfinite(self.spread_limit)
+            or self.spread_limit < 0
+        ):
             raise ValueError("invalid spread limit")
-        _validate_replicates(self.replicates)
+        _validate_seconds("timeout", self.timeout)
+        _validate_count("output limit", self.output_limit, MAX_OUTPUT_BYTES)
+        _validate_count("replicates", self.replicates, MAX_REPLICATES)
+        _validate_count("shrink budget", self.max_shrink_evals, MAX_SHRINK_EVALS)
+        if self.max_shrink_wall_s is not None:
+            _validate_seconds("shrink budget", self.max_shrink_wall_s)
         validate_budget(self.max_shrink_evals, self.max_shrink_wall_s)
 
     def _pair(self, case: DifferentialCase, reverse: bool = False) -> tuple[Output, Output]:
@@ -136,7 +166,7 @@ class DifferentialOracle:
 
     def run(self, cases: Sequence[DifferentialCase], *, shrink: bool = False) -> DifferentialResult:
         """Report median whole-corpus latency and peak RSS across paired runs."""
-        if not cases or self.stderr_policy not in ("exact", "ignore"):
+        if not 1 <= len(cases) <= MAX_CASES or self.stderr_policy not in ("exact", "ignore"):
             raise ValueError("invalid corpus or stderr policy")
         refs: list[int] = []
         cands: list[int] = []

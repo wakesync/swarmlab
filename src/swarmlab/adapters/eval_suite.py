@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, Self
+from typing import Literal, Self, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
 from swarmlab.contracts.hashing import JsonValue, canonical_json, canonical_sha256
 
-from ._eval_expression import run_assertions, valid_assertion
+from ._eval_expression import MAX_ASSERTIONS, run_assertions, valid_assertion
 from .eval_client import (
+    MAX_COMPLETION_TOKENS,
+    MAX_RESPONSE_BYTES,
     EvalClientError,
     EvalEndpointConfig,
     EvalTransport,
     call_chat_completion,
     detect_refusal,
-    unique_json_object,
+    strict_json_loads,
 )
+from .eval_client import StrictRecord as _Record
+
+MAX_TASKS = 10_000
+_MAX_LABEL_CHARS = 256
+_MAX_TEXT_CHARS = 1024 * 1024
+_MAX_REGEX_CHARS = 4096
 
 type Cohort = Literal["primary", "baseline"]
 type ErrorKind = Literal[
@@ -31,23 +38,19 @@ type ErrorKind = Literal[
 type Verifiers = Mapping[str, Callable[[str], bool]]
 
 
-class _Record(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
-
-
 def _parse_json(text: str) -> JsonValue:
-    return json.loads(text, object_pairs_hook=unique_json_object)
+    return cast(JsonValue, strict_json_loads(text, max_bytes=MAX_RESPONSE_BYTES))
 
 
 class EvalTask(_Record):
-    task_id: str = Field(default="", min_length=1)
-    category: str = Field(min_length=1)
-    prompt: str = Field(min_length=1)
+    task_id: str = Field(default="", min_length=1, max_length=_MAX_LABEL_CHARS)
+    category: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    prompt: str = Field(min_length=1, max_length=_MAX_TEXT_CHARS)
     verifier_kind: Literal[
         "exact_match", "regex_match", "ast_expression", "json_schema", "custom_callable"
     ]
-    expected: str = ""
-    assertions: tuple[str, ...] = ()
+    expected: str = Field(default="", max_length=_MAX_TEXT_CHARS)
+    assertions: tuple[str, ...] = Field(default=(), max_length=MAX_ASSERTIONS)
 
     @model_validator(mode="after")
     def validate_task(self) -> Self:
@@ -57,6 +60,8 @@ class EvalTask(_Record):
         elif not self.expected:
             raise ValueError("verifier requires an expected value")
         elif self.verifier_kind == "regex_match":
+            if len(self.expected) > _MAX_REGEX_CHARS:
+                raise ValueError("oversize regex")
             try:
                 re.compile(self.expected)
             except re.error as exc:
@@ -75,8 +80,8 @@ class EvalTask(_Record):
 
 
 class EvalSuite(_Record):
-    suite_id: str = Field(min_length=1)
-    tasks: tuple[EvalTask, ...] = Field(min_length=1)
+    suite_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    tasks: tuple[EvalTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
     suite_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @classmethod
@@ -133,7 +138,7 @@ class PairedABRunConfig(_Record):
     baseline: EvalEndpointConfig | None = None
     base_seed: int = 0
     max_workers: int = Field(default=4, ge=1, le=128)
-    max_tokens: int = Field(default=256, ge=1)
+    max_tokens: int = Field(default=256, ge=1, le=MAX_COMPLETION_TOKENS)
     max_total_budget_usd: Decimal | None = Field(
         default=None, ge=0, max_digits=18, decimal_places=12
     )
@@ -160,16 +165,22 @@ class EvalTaskOutcome(_Record):
     refusal_rule_id: str | None = None
     anti_vacuity_failed: bool = False
     error_kind: ErrorKind | None = None
-    latency_ms: float | None = None
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cost_usd: Decimal | None = None
+    latency_ms: float | None = Field(default=None, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    cost_usd: Decimal | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_verdict(self) -> Self:
+        if self.passed and (self.refused or self.anti_vacuity_failed or self.error_kind):
+            raise ValueError("a refused, vacuous or failed exchange cannot pass")
+        return self
 
 
 class CohortEvalResult(_Record):
     cohort_id: Cohort
     model_id: str
-    outcomes: tuple[EvalTaskOutcome, ...] = Field(min_length=1)
+    outcomes: tuple[EvalTaskOutcome, ...] = Field(min_length=1, max_length=MAX_TASKS)
 
     @model_validator(mode="after")
     def validate_members(self) -> Self:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from swarmlab.adapters import asr_turn_taking_pack as pack
 from swarmlab.contracts import ProblemSpec
+from swarmlab.contracts.witness_output import HOSTILE_FLAG
 
 PREFIX = "asr-turn-taking-standalone-v1"
 README = """# Streaming turn taking
@@ -365,5 +367,6 @@ def build_problem(
 
 
 def hostile_command(problem: ProblemSpec) -> str:
-    args = " ".join(problem.verifier.command[5:])
-    return f"python3 -I -S -B check.py {args} || test $? -ne 42"
+    return shlex.join(
+        ("python3", "-I", "-S", "-B", "check.py", *problem.verifier.command[5:], HOSTILE_FLAG)
+    )

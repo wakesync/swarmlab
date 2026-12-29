@@ -12,7 +12,6 @@ import json
 import math
 import os
 import secrets
-import stat
 from collections.abc import Callable, Generator, Iterable
 from fractions import Fraction
 from pathlib import Path
@@ -21,7 +20,10 @@ from typing import Annotated, Any, Literal, Never
 from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts.models import MetricDirection
+from swarmlab.rsi import _bounded
 
+MAX_EVENTS = 50000
+MAX_SEEDS = 4096
 MAX_BYTES = 16 * 1024 * 1024
 BoundedInt = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
 type Row = dict[str, Any]
@@ -54,7 +56,7 @@ class Design(Frozen):
     arm_y: str = Field(min_length=1)
     problem_pack: Pack
     pack_lock_sha256: str
-    seeds: tuple[BoundedInt, ...] = Field(min_length=1)
+    seeds: tuple[BoundedInt, ...] = Field(min_length=1, max_length=MAX_SEEDS)
     max_cost_usd: float = Field(gt=0)
     max_tokens: BoundedInt = Field(gt=0)
     max_wall_seconds: float = Field(gt=0)
@@ -87,7 +89,7 @@ class Event(Frozen):
 
 class Trace(Frozen):
     design: Design
-    events: tuple[Event, ...]
+    events: tuple[Event, ...] = Field(max_length=MAX_EVENTS)
 
 
 type ArmExecutor = Callable[[Design, int, str], Iterable[Event]]
@@ -142,6 +144,8 @@ def run(d: Design, execute: ArmExecutor) -> Trace:
             for event in execute(d, s, arm):
                 if (event.seed, event.arm) != (s, arm):
                     raise ValueError("wrong trial")
+                if len(events) >= MAX_EVENTS:
+                    raise ValueError("event limit")
                 events.append(event)
     trace = Trace(design=d, events=tuple(events))
     _groups(trace)
@@ -150,6 +154,10 @@ def run(d: Design, execute: ArmExecutor) -> Trace:
 
 def sign_test(signs: list[int]) -> Row:
     """Exact binomial sign test, excluding ties. One-sided alternative favors X."""
+    if len(signs) > MAX_SEEDS or any(
+        type(sign) is not int or sign not in (-1, 0, 1) for sign in signs
+    ):
+        raise ValueError("invalid sign sample")
     wins, losses = signs.count(1), signs.count(-1)
     n = wins + losses
     tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / (1 << n)
@@ -297,16 +305,21 @@ def load(path: Path) -> Trace:
     """Accept only bounded regular receipts through pinned directories."""
     with _directory(path.parent) as fd:
         leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(leaf, "rb") as stream:
-            info = os.fstat(leaf)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
-                raise ValueError("invalid receipt file")
-            raw = stream.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
+        try:
+            with _bounded.sized_stream(leaf, "rb", MAX_BYTES) as (stream, size):
+                raw = stream.read(MAX_BYTES + 1)
+        except ValueError as exc:
+            raise ValueError("invalid receipt file") from exc
+    if len(raw) != size or len(raw) > MAX_BYTES:
         raise ValueError("receipt too large")
     try:
         return _validate(
-            json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+            json.loads(
+                raw,
+                object_pairs_hook=_unique,
+                parse_float=_bounded.finite,
+                parse_constant=_reject_constant,
+            )
         )
     except (RecursionError, OverflowError) as exc:
         raise ValueError("invalid receipt") from exc
@@ -330,6 +343,8 @@ def emit(out: Path, receipt: Row) -> None:
     """Create only, no overwrite. Walk every directory relative to a pinned fd."""
     _validate(receipt)
     text = canonical(receipt)
+    if len(text.encode()) + 1 > MAX_BYTES:
+        raise ValueError("receipt too large")
     lines = [
         "# Controlled A/B",
         "",
@@ -351,7 +366,7 @@ def emit(out: Path, receipt: Row) -> None:
                     temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
                 )
                 try:
-                    with os.fdopen(leaf, "w", encoding="utf8") as stream:
+                    with _bounded.regular(leaf, "w", encoding="utf8") as stream:
                         stream.write(body + "\n")
                         stream.flush()
                         os.fsync(leaf)

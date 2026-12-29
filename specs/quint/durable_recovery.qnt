@@ -1,12 +1,12 @@
 // covered_files: src/swarmlab/core/durable_recovery.py, src/swarmlab/cluster/resume.py, src/swarmlab/cluster/recovery_bundle.py
-// last_checked_digest: af3a874cfcaf15b38176500334d96abef39abf8a8b3c2001f46c5682855b029a
+// last_checked_digest: ea4b61ea279d6c8fb57adc39214d9d9e9cb17c9b687a523672d2aa6f2d37c547
 // The offline round journal (RoundJournal) and its private checkpoint bundles. Only
 // "swarmlab resume" and "verify --bundle" use them. No live fleet run does.
 // Two agents. An accepted request appends to the log and folds the same event into the
 // cache. Refusals and exact repeats stutter and are not edges. All three terminal
 // statuses behave alike, so there is one here.
 // Assumed, not modeled: a commit is all or nothing and survives a crash, hashes do not
-// collide, stored rows are not lost (export refuses a gap in the event numbers), the bundle
+// collide, stored rows are not lost (export refuses an empty log or a gap in the event numbers), the bundle
 // has one writer at a time. Prompts, patches and workspaces are absent.
 // begin..commit is one SQLite transaction: nothing is on disk before the commit.
 // "older" restores the first export, taken before any request. A journal that then moves

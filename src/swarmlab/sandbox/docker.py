@@ -1,6 +1,7 @@
 import re
 import shutil
 import subprocess
+import time
 import uuid
 
 from swarmlab.contracts.models import SandboxKind
@@ -49,6 +50,43 @@ def build_docker_command(
     )
 
 
+_CLIENT_SECONDS = 15
+
+
+def _remove(name: str, env: dict[str, str]) -> bool:
+    """Remove a container. True only if it is certainly gone; a daemon error proves nothing."""
+
+    def docker(*args: str, seconds: float) -> subprocess.CompletedProcess[bytes] | None:
+        try:
+            return subprocess.run(
+                ("docker", *args),
+                cwd="/",
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=seconds,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    done = docker("rm", "--force", name, seconds=_CLIENT_SECONDS)
+    if done is not None and done.returncode == 0:
+        return True
+    # It may be gone already, or the daemon may be removing it right now because of --rm.
+    deadline = time.monotonic() + _CLIENT_SECONDS
+    while (left := deadline - time.monotonic()) > 0:
+        found = docker(
+            "container", "ls", "--all", "--quiet", "--filter", f"name={name}", seconds=left
+        )
+        if found is None or found.returncode:
+            return False
+        if not found.stdout.strip():
+            return True
+        time.sleep(0.1)
+    return False
+
+
 class DockerBackend:
     sandbox_kind: SandboxKind = SandboxKind.DOCKER
     security_acceptance = False
@@ -62,21 +100,12 @@ class DockerBackend:
     def run(self, request: ExecutionRequest) -> ExecutionOutput:
         command = build_docker_command(request, self.image)
         name = "witness-" + uuid.uuid4().hex
-        output = execute(
+        # Killing the client does not necessarily stop the daemon-side workload.
+        return execute(
             request,
             (*command[:2], "--name", name, *command[2:]),
             self.sandbox_kind,
             None,
             self.image,
+            remove=lambda: _remove(name, environment(request)),
         )
-        if output.timed_out:
-            # Killing the client does not necessarily stop the daemon-side workload.
-            subprocess.run(
-                ("docker", "rm", "--force", name),
-                cwd="/",
-                env=environment(request),
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-        return output

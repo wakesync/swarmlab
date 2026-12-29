@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,7 +52,7 @@ class Issuer(BaseHTTPRequestHandler):
     def respond(self, data: Data):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+        self.wfile.write(json.dumps(data).encode() + self.state.get("suffix", b""))
 
     def do_GET(self):
         assert self.path == "/swarmlab/node/hw"
@@ -413,6 +414,34 @@ def test_hold_checkpoint_error(rig: Any, monkeypatch: pytest.MonkeyPatch):
     assert not worker.dirty
 
 
+def test_issuer_reply_size(rig: Any) -> None:
+    _, worker, _, _ = rig
+    # A complete JSON object at the limit must not hide a trailing byte.
+    data = {"padding": ""}
+    data["padding"] = "a" * (worker.relay.MAX_REPLY_BYTES - len(json.dumps(data)))
+    Issuer.state["startup"] = data
+    assert worker.relay.send("hw") == data
+    Issuer.state["suffix"] = b"!"
+    with pytest.raises(ValueError, match="issuer reply exceeds byte limit"):
+        worker.relay.send("hw")
+
+
+@pytest.mark.parametrize("stale", [3, 4])
+def test_supervisor_stale_anchor_limit(rig: Any, monkeypatch: pytest.MonkeyPatch, stale: int):
+    _, worker, _, _ = rig
+    client = worker.sup
+    reply = dict(error="STALE_ANCHOR", cp=client.cp)
+    rpc = MagicMock(side_effect=[reply] * stale + [dict(cp=list(client.cp))])
+    monkeypatch.setattr(client, "rpc", rpc)
+    result = worker.pool.submit(client.checkpoint, worker.s.epoch, client.cp)
+    if stale == 3:
+        assert result.result()
+    else:
+        with pytest.raises(ValueError, match="stale-anchor retry limit"):
+            result.result()
+    assert rpc.call_count == 4
+
+
 def test_stale_anchor(rig: Any, monkeypatch: pytest.MonkeyPatch):
     _, worker, _, _ = rig
     lsn, chain = worker.sup.cp
@@ -426,7 +455,7 @@ def test_stale_anchor(rig: Any, monkeypatch: pytest.MonkeyPatch):
 
 def test_conflict(rig: Any, monkeypatch: pytest.MonkeyPatch):
     _, worker, _, _ = rig
-    error = urllib.error.HTTPError("http://localhost", 409, "conflict", MagicMock(), None)
+    error = urllib.error.HTTPError("http://localhost", 409, "conflict", HTTPMessage(), None)
     monkeypatch.setattr(worker.relay.http, "open", MagicMock(side_effect=error))
     with pytest.raises(ValueError):
         worker.pool.submit(worker.poll).result()

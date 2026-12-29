@@ -934,7 +934,14 @@ def fetch_readonly_bytes(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise UnsafeUrlError("request timed out waiting for response headers")
-                response = conn.getresponse()
+                try:
+                    response = conn.getresponse()
+                except ValueError as exc:
+                    if "digits" in str(exc).lower():
+                        raise UnsafeUrlError(
+                            f"Content-Length header exceeds maximum allowed size ({max_bytes} bytes)"
+                        ) from None
+                    raise UnsafeUrlError("invalid HTTP response header") from None
                 if 300 <= response.status < 400:
                     raise UnsafeUrlError(f"refusing HTTP redirect ({response.status})")
                 if response.status != 200:

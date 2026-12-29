@@ -145,6 +145,9 @@ def admit(r: Round, request: Request, rules: Rules) -> tuple[Fact, ...]:
     strict run declines while it stays paused.
     """
     match request:
+        # The upper limits below do not stop a negative amount, which would raise the budget.
+        case Reserve(ceiling=amount) | Stage(cost=amount) | Terminal(cost=amount) if amount < 0:
+            raise ValueError("negative amount")
         case Reserve(index, agent, ceiling):
             if index != r.index or agent not in rules.agents or not r.pending(agent) or r.paused:
                 raise ValueError("turn not pending")

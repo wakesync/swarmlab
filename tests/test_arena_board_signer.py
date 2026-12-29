@@ -839,6 +839,27 @@ def test_duplicates(fast: ProblemSpec, good: VerificationReceipt) -> None:
             _board(FAST, good, other)
 
 
+def test_entry_limit_is_checked_before_signatures(
+    fast: ProblemSpec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipts = [_receipt(fast, float(n), str(n)) for n in range(1, 4)]
+    real, checked = bs.verify_receipt_signature, 0
+
+    def counting(*args: Any, **kwargs: Any) -> bool:
+        nonlocal checked
+        checked += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bs, "verify_receipt_signature", counting)
+    monkeypatch.setattr(bs, "MAX_ENTRIES", 2)
+    assert len(_board(FAST, *receipts[:2], receipts[0]).entries) == 2  # A copy is no entry.
+    assert checked
+    checked = 0
+    with pytest.raises(bs.BoardSignerError, match="at most 2 receipts"):
+        _board(FAST, *receipts)
+    assert checked == 0
+
+
 # --- tampering --------------------------------------------------------------
 
 

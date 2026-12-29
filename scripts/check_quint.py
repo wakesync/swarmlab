@@ -15,6 +15,7 @@ from check_spec_drift import verify
 ROOT = Path(__file__).resolve().parents[1]
 SPECS = Path("specs/quint")
 RLVR = "rlvr_session_lifecycle"
+ENV = "rlvr_env_protocol"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
@@ -26,6 +27,8 @@ FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 IG = "inference_gateway_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
+WITNESS = "witness_attempt"
+EXECUTION = "sandbox_execution"
 RECOVERY = "durable_recovery"
 HANDOFF = "firecracker_thin_handoff"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
@@ -279,6 +282,25 @@ FIXED = {
         ),
         ("scored", "closeDuringScore", "stopDuringCreate", "stopped"),
     ),
+    ENV: (
+        (
+            "inv_one_rpc",
+            "inv_no_late_work",
+            "inv_one_evidence",
+            "inv_score_kept",
+            "inv_no_early_reap",
+            "inv_one_delete",
+        ),
+        (
+            "repeatedStep",
+            "lostScore",
+            "ledgerRetry",
+            "closeWaits",
+            "stopDuringStep",
+            "reaped",
+            "remoteLeft",
+        ),
+    ),
     TICKET: (
         (
             "inv_commit_before_launch",
@@ -327,6 +349,58 @@ FIXED = {
             "concurrentOps",
             "thawFencedDeleteOrExpiry",
             "nvmeRetryPreserved",
+        ),
+    ),
+    WITNESS: (
+        (
+            "inv_order",
+            "inv_verdict",
+            "inv_patch_bound",
+            "inv_pass_complete",
+            "inv_mutant_conclusive",
+            "inv_evidence",
+        ),
+        (
+            "strongProvenLimited",
+            "unchallengedPass",
+            "weakPass",
+            "mutantAccepted",
+            "mutantCut",
+            "mutantWeaker",
+            "mutantInconclusive",
+            "mutantRaised",
+            "primaryCut",
+            "timedOut",
+            "falseAccept",
+            "hostile",
+            "scanStatic",
+            "scanApply",
+            "otherPatchRefused",
+        ),
+    ),
+    EXECUTION: (
+        (
+            "inv_group_stopped",
+            "inv_signal_before_reap",
+            "inv_container_gone",
+            "inv_outcome_known",
+            "inv_timeout_sticky",
+            "inv_cut_not_success",
+            "inv_cancel_no_result",
+            "inv_cleanup_bounded",
+        ),
+        (
+            "cleanExit",
+            "timedOutZero",
+            "cutReturned",
+            "escapedLocal",
+            "removedAfterTimeout",
+            "removalFailed",
+            "neverStarted",
+            "cancelled",
+            "cancelledDocker",
+            "cleanupInterrupted",
+            "spawnFailed",
         ),
     ),
     RECOVERY: (
@@ -607,6 +681,13 @@ CONTROLS = (
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
+    (ENV, "unlocked", 35, "inv_one_rpc"),
+    (ENV, "closing", 35, "inv_no_late_work"),
+    (ENV, "thaw", 35, "inv_no_late_work"),
+    (ENV, "reverify", 35, "inv_one_evidence"),
+    (ENV, "forget", 35, "inv_score_kept"),
+    (ENV, "clock", 35, "inv_no_early_reap"),
+    (ENV, "twice", 35, "inv_one_delete"),
     (TICKET, "unfencedStep", 35, "inv_launch_authority"),
     (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch"),
@@ -620,6 +701,24 @@ CONTROLS = (
     (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
     (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
     (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
+    (WITNESS, "skipBind", 35, "inv_order"),
+    (WITNESS, "scanHostile", 35, "inv_verdict"),
+    (WITNESS, "otherPatch", 35, "inv_patch_bound"),
+    (WITNESS, "skipMutants", 35, "inv_pass_complete"),
+    (WITNESS, "ignoreRefusal", 35, "inv_pass_complete"),
+    (WITNESS, "countCut", 35, "inv_mutant_conclusive"),
+    (WITNESS, "unchallenged", 35, "inv_evidence"),
+    (WITNESS, "countInconclusive", 35, "inv_mutant_conclusive"),
+    (WITNESS, "blameCheckerFailure", 35, "inv_verdict"),
+    (WITNESS, "unsignedOracle", 35, "inv_evidence"),
+    (EXECUTION, "leaderOnly", 35, "inv_group_stopped"),
+    (EXECUTION, "reapFirst", 35, "inv_signal_before_reap"),
+    (EXECUTION, "ignoreKept", 35, "inv_container_gone"),
+    (EXECUTION, "unknownReturns", 35, "inv_outcome_known"),
+    (EXECUTION, "lateExit", 35, "inv_timeout_sticky"),
+    (EXECUTION, "cutPasses", 35, "inv_cut_not_success"),
+    (EXECUTION, "cancelReturns", 35, "inv_cancel_no_result"),
+    (EXECUTION, "cancelSkips", 35, "inv_cleanup_bounded"),
     *(
         (RECOVERY, f"{fault}Step", 35, inv)
         for fault, inv in zip(

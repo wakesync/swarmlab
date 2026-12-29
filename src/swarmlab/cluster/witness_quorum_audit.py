@@ -641,7 +641,7 @@ def audit(
 ) -> Report:
     """Audit a loaded bundle. The order of the receipts does not matter."""
     if type(min_quorum) is not int or min_quorum < 2:
-        raise AuditInputError("min_quorum must be at least 2")
+        raise AuditInputError("min_quorum must be an integer of at least 2")
     if type(wall_ratio) not in (int, float) or not 1 <= wall_ratio <= sys.float_info.max:
         raise AuditInputError("wall_ratio must be a finite number of at least 1")
     owners: dict[str, str | None] = {}
