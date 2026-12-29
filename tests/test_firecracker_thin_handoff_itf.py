@@ -26,20 +26,21 @@ from swarmlab.core.firecracker_thin_handoff import (
     retirement,
 )
 from swarmlab.core.itf import replay_itf_trace
+from swarmlab.core.thin_storage import ThinPressure
 from swarmlab.sandbox import firecracker as fc
 from swarmlab.sandbox import thin_storage as thin
-from test_thin_storage import Env, Kernel
+from test_thin_storage import STATUS, Env, Kernel
 from test_thin_storage import env as env
 
 SPEC = Path(__file__).resolve().parents[1] / "specs/quint/firecracker_thin_handoff.qnt"
-OPEN = ("fresh", "staged", "allowed", "booted")
+OPEN = ("fresh", "staging", "staged", "allowed", "booted")
 RETIRING = ("tearing_down", "quarantined")
 ABSENT = ("absent", "", False)
 
 ACTIONS = {
     *("launch", "snapshot", "rolledBack", "unacknowledged", "stuck", "unbound", "allow"),
     *("boot", "open", "exit", "close", "abandon", "retire", "refuse", "unmap", "delete"),
-    *("restart", "restartKilled"),
+    *("denied", "restart", "restartKilled"),
 }
 
 type Guest = tuple[str, int, str, bool, bool]  # phase, disk, vmm, policy, drive
@@ -84,6 +85,8 @@ def expected(v: View) -> Iterator[View]:
         name = "ab"[n]
         if phase == "fresh" and vmm == "none":
             yield v.guest(n, (phase, disk, "running", policy, drive), "launch")
+        if phase == "fresh" and vmm == "running":
+            yield v.guest(n, ("staging", 0, vmm, policy, drive), "denied")
         if (
             phase == "fresh"
             and vmm == "running"
@@ -98,8 +101,8 @@ def expected(v: View) -> Iterator[View]:
                 ("unbound", ("active", name, True)),
             ):
                 after = replace(v.disk(v.cursor, left, event), cursor=v.cursor + 1)
-                if event == "snapshot":
-                    after = after.guest(n, ("staged", v.cursor, vmm, policy, drive), event)
+                bound = ("staged", v.cursor) if event == "snapshot" else ("staging", 0)
+                after = after.guest(n, (*bound, vmm, policy, drive), event)
                 if event == "unbound":
                     after = replace(after, pending=v.pending | {v.cursor})
                 yield after
@@ -179,7 +182,7 @@ def test_exhaustive() -> None:
         m = todo.pop()
         seen.add(m)
         todo |= {replace(n, event="") for n in parity(machine, m)} - seen
-    assert len(seen) == 36886
+    assert len(seen) == 37034
 
 
 def simulate(out: Path, *args: str) -> tuple[int, list[Path]]:
@@ -265,8 +268,11 @@ def test_reducer_edges() -> None:
     for op in ("bind", "allow", "unknown"):
         with pytest.raises(HandoffError):
             advance(fresh, op, 2)
-    with pytest.raises(HandoffError):
-        advance(advance(fresh, "stage"), "bind", 0)
+    staging = advance(fresh, "stage")
+    for op in ("stage", "bind", "allow", "boot"):
+        with pytest.raises(HandoffError):
+            advance(staging, op)
+    assert retirement(advance(staging, "close")) is None
     assert advance(fresh, "boot") == fresh and retirement(advance(fresh, "close")) is None
     staged = advance(advance(fresh, "stage"), "bind", 2)
     assert retirement(staged) is None
@@ -393,18 +399,21 @@ class Host:
         staged = self.node.side_effect
         if fault == "stuck":
             self.node.side_effect, self.kernel.busy = OSError("node"), True
+        if fault == "denied":
+            self.kernel.status = STATUS.replace("2/100", "85/100")
         try:
             if fault == "unbound":
                 with self.monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
                     patch.setattr(fc, "advance", interrupted_bind)
                     vm.stage_work_disk_thin(self.pool, 1)
             elif fault:
-                with pytest.raises(OSError):
+                with pytest.raises(ThinPressure if fault == "denied" else OSError):
                     vm.stage_work_disk_thin(self.pool, 1)
             else:
                 assert vm.stage_work_disk_thin(self.pool, 1) == vm.run_dir / "work.ext4"
         finally:
             self.node.side_effect, self.kernel.fail, self.kernel.busy = staged, "", False
+            self.kernel.status = STATUS
 
     def allow(self, n: int) -> None:
         vm = self.vms[n]
@@ -435,10 +444,10 @@ def host(env: Env, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
 WEIGHTS = {
     **{"restart": 1, "restartKilled": 1, "exit": 1, "close": 2, "abandon": 2, "sweep": 3},
     **{"snapshot": 20, "allow": 20, "boot": 20, "open": 20, "launch": 6},
-    **dict.fromkeys(("rolledBack", "unacknowledged", "stuck", "unbound"), 4),
+    **dict.fromkeys(("rolledBack", "unacknowledged", "stuck", "unbound", "denied"), 4),
 }
 
-WALKS = 80
+WALKS = 100
 
 type Step = tuple[str, int]
 
@@ -501,7 +510,7 @@ def test_session_and_pool_follow_the_model(host: Host, seed: int) -> None:
                 assert host.open(n) == m.guests[n].handoff.disk
             case "snapshot":
                 host.stage(n)
-            case "rolledBack" | "unacknowledged" | "stuck" | "unbound":
+            case "rolledBack" | "unacknowledged" | "stuck" | "unbound" | "denied":
                 host.stage(n, op)
             case "exit":
                 host.kernel.open.discard(m.guests[n].handoff.disk)
@@ -546,24 +555,32 @@ def refuse_disabled(host: Host, vm: fc.FirecrackerInteractiveSession) -> None:
     assert calls == host.policy.call_count and vm._thin == handoff
 
 
-@pytest.mark.parametrize("fault", ["rolledBack", "unacknowledged", "stuck"])
-def test_failed_snapshot_is_never_bound(host: Host, fault: str) -> None:
+@pytest.mark.parametrize("fault", ["denied", "rolledBack", "unacknowledged", "stuck", "unbound"])
+def test_failed_stage_can_only_close(host: Host, fault: str) -> None:
     vm = host.launch()
+    enqueue = Mock(wraps=host.pool.enqueue_retirement)
+    host.pool.enqueue_retirement = enqueue
     host.stage(0, fault)
-    assert vm._thin == Handoff() and vm._thin_pool is None
-    if fault == "rolledBack":
-        # The ID is spent, the next attempt gets a fresh one.
-        host.stage(0)
-        assert vm._thin.disk == 3
-    else:
-        # The leftover still owns the jail path, so a retry cannot double-bind it.
-        with pytest.raises(ValueError, match="unsafe jail target"):
-            vm.stage_work_disk_thin(host.pool, 1)
+    assert vm._thin == Handoff("staging") and vm._thin_pool is None
+    with pytest.raises(HandoffError, match="boot refused while staging"):
+        vm.boot()
+    refuse_disabled(host, vm)
+    host.api.assert_not_called()
+    host.policy.assert_not_called()
     vm.close()
-    assert host.pool._pending == ({3} if fault == "rolledBack" else set())
+    vm.close()
+    assert vm._thin == Handoff("uncertain")
+    assert [c.args for c in enqueue.call_args_list] == ([(2,)] if fault == "unbound" else [])
+    host.pool.sweep()
     host.pool.sweep()
     left = [d.id for d in host.pool.state.devices if d.parent]
     assert left == ([2] if fault == "unacknowledged" else [])
+    deleted = [args for args in host.kernel.history if args[-1] == "delete 2"]
+    assert len(deleted) == (fault in ("rolledBack", "stuck", "unbound"))
+    # A new session starts over, with a fresh ID unless none was spent.
+    host.launch(1)
+    host.stage(1)
+    assert host.vms[1]._thin.disk == (2 if fault == "denied" else 3)
 
 
 def test_failed_policy_blocks_boot(host: Host) -> None:

@@ -1689,11 +1689,12 @@ class FirecrackerInteractiveSession:
     def stage_work_disk_thin(self, pool: DmThinPool, base: int) -> Path:
         """Opt in after jail creation, instead of copy staging, before boot.
 
-        One owner calls stage, allow, boot and close one after another.
+        One owner calls stage, allow, boot and close one after another. A failed stage is
+        final: the session then refuses to boot and can only be closed.
         """
         if not self.jailed or self._closed:
             raise RuntimeError("thin disk requires a fresh jail")
-        staging = advance(self._thin, "stage")
+        self._thin = staging = advance(self._thin, "stage")
         target = self.run_dir / "work.ext4"
         disk = pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid)
         try:

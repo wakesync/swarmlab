@@ -27,7 +27,8 @@ class Handoff:
 def advance(h: Handoff, op: str, disk: int = 0) -> Handoff:
     match op:
         case "stage" if h.phase == "fresh":
-            # Never stored: a failed snapshot leaves the session fresh, the pool owns the rest.
+            # Stored before the snapshot: after a failed one only close is possible, and the
+            # pool owns what is left.
             return replace(h, phase="staging")
         case "bind" if h.phase == "staging" and disk > 0:
             return Handoff("staged", disk)
@@ -97,7 +98,7 @@ class Lifecycle:
 
     def actions(self, state: Model) -> Iterable[Action]:
         guest_ops = ("launch", "snapshot", "rolledBack", "unacknowledged", "stuck", "unbound")
-        guest_ops += ("allow", "boot", "open", "exit", "close", "abandon")
+        guest_ops += ("denied", "allow", "boot", "open", "exit", "close", "abandon")
         for action in (
             *((op, g) for op in guest_ops for g in range(len(GUESTS))),
             *((op, i) for op in ("retire", "refuse", "unmap", "delete") for i in IDS),
@@ -122,10 +123,15 @@ class Lifecycle:
             case "launch":
                 _require(h.phase == "fresh" and vmm == "none")
                 guest = replace(guest, vmm="running")
+            case "denied":
+                # The pool refused before it recorded anything, for example under pressure.
+                _require(vmm == "running")
+                guest = replace(guest, handoff=advance(h, "stage"))
             case "snapshot" | "rolledBack" | "unacknowledged" | "stuck" | "unbound":
                 i = pool.next_id
                 _require(vmm == "running" and i in IDS)
                 staging = advance(h, "stage")
+                guest = replace(guest, handoff=staging)
                 pool = advance_pool(pool, "snap", 1, GUESTS[n])
                 if op == "snapshot":
                     pool = _run(pool, i, "map", "finish")
@@ -143,7 +149,7 @@ class Lifecycle:
                 _require(vmm == "running")
                 guest = replace(guest, handoff=advance(h, op), policy=True)
             case "boot":
-                _require(h.disk > 0)
+                _require(h.phase != "fresh")  # Sessions without a thin disk are left out.
                 guest = replace(guest, handoff=advance(h, op), drive=True)
             case "open":
                 _require(guest.drive and vmm == "running" and pool.get(h.disk).mapped)
