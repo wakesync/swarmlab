@@ -32,6 +32,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     # The live agent talks to workers over HTTP and never imports the sandbox.
     "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     "harness": frozenset({"swarmlab.contracts", "swarmlab.core"}),
+    "sim": frozenset({"swarmlab.core"}),
     # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.
@@ -73,44 +74,49 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
 }
 
 # Stdlib and third-party deny lists that apply on top of the internal matrix.
+CORE_BANS = (
+    "threading",
+    "multiprocessing",
+    "concurrent",
+    "asyncio",
+    "subprocess",
+    "os",
+    "signal",
+    "socket",
+    "http",
+    "urllib",
+    "httpx",
+    "requests",
+    "ssl",
+    "time",
+    "datetime",
+    "random",
+    "tempfile",
+    "shutil",
+    "pathlib",
+    "sqlite3",
+    "io",
+    "sys",
+    "secrets",
+    "logging",
+    "importlib",
+    "ctypes",
+    "queue",
+    "sched",
+    "selectors",
+    "select",
+    "mmap",
+    "glob",
+    "pickle",
+    "uuid",
+    "_thread",
+    "posix",
+)
+
 FORBIDDEN_IMPORTS = {
+    "sim": tuple(name for name in CORE_BANS if name not in {"random", "sys"}),
     "core": (
-        "threading",
-        "multiprocessing",
-        "concurrent",
-        "asyncio",
-        "subprocess",
-        "os",
-        "signal",
-        "socket",
-        "http",
-        "urllib",
-        "httpx",
-        "requests",
-        "ssl",
-        "time",
-        "datetime",
-        "random",
-        "tempfile",
-        "shutil",
-        "pathlib",
-        "sqlite3",
-        "io",
-        "sys",
-        "secrets",
-        "logging",
-        "importlib",
-        "ctypes",
-        "queue",
-        "sched",
-        "selectors",
-        "select",
-        "mmap",
-        "glob",
-        "pickle",
-        "uuid",
-        "_thread",
-        "posix",
+        *CORE_BANS,
         *(f"swarmlab.{layer}" for layer in ALLOWED_INTERNAL_IMPORTS if layer != "core"),
     ),
     "contracts": (
@@ -544,13 +550,13 @@ def check_layer_imports(root: Path) -> list[str]:
         violations.extend(_runtime_checks(tree, relative))
         for node in ast.walk(tree):
             if (
-                layer == "core"
+                layer in {"core", "sim"}
                 and isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
                 and node.id
                 in {"open", "input", "print", "eval", "exec", "__import__", "breakpoint"}
             ):
-                violations.append(f"{relative}:{node.lineno}: core cannot load {node.id}")
+                violations.append(f"{relative}:{node.lineno}: {layer} cannot load {node.id}")
             if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:

@@ -13,12 +13,15 @@ import socketserver
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Generator
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -1349,3 +1352,132 @@ def test_capture_refuses_preexisting_jail_artifacts(quarantine: Path) -> None:
         assert planted.is_symlink()  # attacker-placed entries are not our files to follow
         assert [m for m, _, _ in state.calls] == ["PATCH"]
     assert list(quarantine.iterdir()) == []
+
+
+@pytest.mark.parametrize(("size", "ok"), [(4, True), (400, False)])
+def test_api_deadline_covers_a_slow_reply(size: int, ok: bool) -> None:
+    """Every byte arrives in time for the socket timeout."""
+    with tempfile.TemporaryDirectory(prefix="fx-", dir="/tmp") as tmp:
+        path = Path(tmp) / "api.sock"
+
+        class Slow(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                self.request.recv(65536)
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size)
+                with contextlib.suppress(OSError):
+                    for _ in range(size):
+                        self.wfile.write(b"x")
+                        time.sleep(0.02)
+
+        with _UnixHTTPServer(str(path), Slow) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            start = time.monotonic()
+            try:
+                if ok:
+                    forensics._api_call(path, "PATCH", "/vm", {}, 1.0)
+                else:
+                    with pytest.raises(TimeoutError, match="deadline"):
+                        forensics._api_call(path, "PATCH", "/vm", {}, 1.0)
+                    assert 0.9 <= time.monotonic() - start < 4
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("connected", "finished", "fails", "fires", "error"),
+    [
+        (0.5, 0.75, False, False, None),
+        (0.5, 1.0, False, False, "deadline"),
+        (1.0, 1.0, False, False, "deadline"),
+        (0.5, 0.75, True, False, "reset"),
+        (0.5, 1.0, True, False, "deadline"),
+        (0.5, 0.75, False, True, "deadline"),
+    ],
+)
+def test_api_deadline_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    connected: float,
+    finished: float,
+    fails: bool,
+    fires: bool,
+    error: str | None,
+) -> None:
+    """A clock that only the connect and the reply move, and a timer that runs late or never."""
+    now = 0.0
+    log: list[object] = []
+
+    class LateTimer(threading.Timer):
+        def start(self) -> None:
+            log.append(self.interval)
+
+        def cancel(self) -> None:
+            log.append("cancel")
+
+        def join(self, timeout: float | None = None) -> None:
+            log.append("join")
+            if fires:
+                self.function()
+
+    class Api:
+        sock = Mock()
+
+        def __init__(self, path: Path, timeout: float) -> None:
+            assert timeout == 1.0
+
+        def connect(self) -> None:
+            nonlocal now
+            now = connected
+
+        def request(self, *args: object) -> None:
+            log.append("request")
+
+        def getresponse(self) -> Mock:
+            nonlocal now
+            now = finished
+            if fails:
+                raise ConnectionResetError("reset")
+            return Mock(status=204)
+
+        def close(self) -> None:
+            log.append("close")
+
+    monkeypatch.setattr(forensics, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(forensics, "_UnixAPI", Api)
+    monkeypatch.setattr(threading, "Timer", LateTimer)
+    expected = TimeoutError if error == "deadline" else ConnectionResetError
+    with pytest.raises(expected, match=error) if error else contextlib.nullcontext():
+        forensics._api_call(Path("/api.sock"), "PATCH", "/vm", {}, 1.0)
+    sent = [0.5, "request", "cancel", "join"] if connected < 1 else []
+    assert log == [*sent, "close"]
+
+
+def test_api_deadline_is_shared_by_connect_and_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = forensics._UnixAPI.connect
+
+    def slow_connect(api: forensics._UnixAPI) -> None:
+        time.sleep(0.6)
+        connect(api)
+
+    class Slow(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            self.request.recv(65536)
+            time.sleep(0.6)
+            with contextlib.suppress(OSError):
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+    monkeypatch.setattr(forensics._UnixAPI, "connect", slow_connect)
+    with tempfile.TemporaryDirectory(prefix="fx-", dir="/tmp") as tmp:
+        path = Path(tmp) / "api.sock"
+        with _UnixHTTPServer(str(path), Slow) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            start = time.monotonic()
+            try:
+                with pytest.raises(TimeoutError, match="deadline"):
+                    forensics._api_call(path, "PATCH", "/vm", {}, 1.0)
+                assert 0.9 <= time.monotonic() - start < 4
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)

@@ -14,7 +14,16 @@ check_layer_imports = cast(Callable[[Path], list[str]], _LINT["check_layer_impor
 MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
 internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
-LOWER_THAN_RLVR = ("core", "contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
+LOWER_THAN_RLVR = (
+    "sim",
+    "core",
+    "contracts",
+    "telemetry",
+    "sandbox",
+    "harness",
+    "adapters",
+    "cluster",
+)
 
 
 def _write(root: Path, name: str, body: str) -> None:
@@ -374,3 +383,18 @@ def test_dispatch_reader_rebinding(binding: str) -> None:
     checks = _LINT["_runtime_checks"]
     assert not list(checks(ast.parse(source), path))
     assert any("os.pipe requires" in error for error in checks(ast.parse(mutant), path))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        *(f"import {mod}" for mod in ("os", "socket", "time", "subprocess", "swarmlab.cluster")),
+        *(
+            f"alias = {name}"
+            for name in ("open", "input", "eval", "exec", "__import__", "print", "breakpoint")
+        ),
+    ],
+)
+def test_sim_purity(tmp_path: Path, statement: str) -> None:
+    _write(tmp_path, "src/swarmlab/sim/x.py", statement)
+    assert check_layer_imports(tmp_path)

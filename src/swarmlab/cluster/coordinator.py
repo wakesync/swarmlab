@@ -33,6 +33,13 @@ from .config import (
     RolloutTelemetry,
 )
 
+# Unlike per-node rollouts, these records accumulate across all heartbeats.
+_MAX_RETAINED_TELEMETRY_BYTES = 8 << 20
+
+
+class TelemetryCapacityError(ValueError):
+    """Liveness and rollouts accepted, but the node cannot retain these records."""
+
 
 class UnknownClusterNodeError(KeyError):
     """Raised when a heartbeat arrives for a node_id not in the configured roster."""
@@ -55,8 +62,8 @@ class ClusterStateStore:
         max_dynamic_nodes: int = 256,
         max_sse_subscribers: int = 64,
     ) -> None:
-        if max_dynamic_nodes < 1:
-            raise ValueError("max_dynamic_nodes must be >= 1")
+        if type(max_dynamic_nodes) is not int or max_dynamic_nodes < 1:
+            raise ValueError("max_dynamic_nodes must be an integer >= 1")
         if max_sse_subscribers < 1:
             raise ValueError("max_sse_subscribers must be >= 1")
         self.roster = roster
@@ -64,6 +71,9 @@ class ClusterStateStore:
         self._max_dynamic_nodes = max_dynamic_nodes
         self._max_sse_subscribers = max_sse_subscribers
         self._lock = threading.RLock()
+        self._publish_lock = threading.Lock()
+        self._publish_gen = 0
+        self._last_published_gen = 0
         self._node_order: list[str] = [node.node_id for node in roster.nodes]
         self._nodes: dict[str, NodeTelemetry] = {
             node.node_id: NodeTelemetry(
@@ -85,6 +95,15 @@ class ClusterStateStore:
         }
         self._inference_stats: dict[str, InferenceBackendStats] = {}
         self._frontier: dict[str, FrontierUpdate] = {}
+        # Fixed: 8 MiB divided by roster size. Dynamic: reserve for the full node
+        # cap (32 KiB each at 256), or the roster if larger. Joining never cuts a share.
+        slots = (
+            max(len(roster.nodes), max_dynamic_nodes) if allow_dynamic_nodes else len(roster.nodes)
+        )
+        self._node_budget = _MAX_RETAINED_TELEMETRY_BYTES // slots
+        self._retained_by_node: dict[str, int] = {}
+        # (kind, key) -> (last writer, UTF-8 JSON bytes)
+        self._charges: dict[tuple[str, str], tuple[str, int]] = {}
         self._subscribers: set[queue.Queue[str | None]] = set()
 
     def subscribe(self) -> queue.Queue[str | None] | None:
@@ -95,6 +114,17 @@ class ClusterStateStore:
             self._subscribers.add(sub_queue)
         return sub_queue
 
+    def subscribe_with_snapshot(
+        self, *, now: datetime | None = None
+    ) -> tuple[queue.Queue[str | None], ClusterStateSnapshot] | None:
+        current = _ensure_aware_utc(now) if now is not None else datetime.now(UTC)
+        sub_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        with self._lock:
+            if len(self._subscribers) >= self._max_sse_subscribers:
+                return None
+            self._subscribers.add(sub_queue)
+            return sub_queue, self._build_snapshot_locked(current)
+
     def unsubscribe(self, sub_queue: queue.Queue[str | None]) -> None:
         with self._lock:
             self._subscribers.discard(sub_queue)
@@ -103,8 +133,15 @@ class ClusterStateStore:
         with self._lock:
             subscribers = tuple(self._subscribers)
             self._subscribers.clear()
-        for sub_queue in subscribers:
-            self._enqueue_nonblocking(sub_queue, None)
+            self._publish_gen += 1
+            close_gen = self._publish_gen
+        if not subscribers:
+            return
+        with self._publish_lock:
+            if close_gen > self._last_published_gen:
+                self._last_published_gen = close_gen
+            for sub_queue in subscribers:
+                self._enqueue_nonblocking(sub_queue, None)
 
     def record_heartbeat(
         self,
@@ -115,11 +152,36 @@ class ClusterStateStore:
         now = _ensure_aware_utc(received_at) if received_at is not None else datetime.now(UTC)
         node_id = payload.node.node_id
         with self._lock:
-            if node_id not in self._nodes:
-                if not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes:
-                    raise UnknownClusterNodeError(node_id)
-                self._node_order.append(node_id)
             previous = self._nodes.get(node_id)
+            if previous is None and (
+                not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes
+            ):
+                raise UnknownClusterNodeError(node_id)
+            # Stage all transfers together. Only the last update per key is retained.
+            stats = {stat.backend_name: stat for stat in payload.inference_stats}
+            frontier = {update.problem_id: update for update in payload.frontier_updates}
+            charges = {
+                (kind, key): (node_id, len(record.model_dump_json().encode()))
+                for kind, records in (("backend", stats), ("frontier", frontier))
+                for key, record in records.items()
+            }
+            totals = self._retained_by_node.copy()
+            totals.setdefault(node_id, 0)
+            for key, (_, size) in charges.items():
+                if old := self._charges.get(key):
+                    owner, old_size = old
+                    totals[owner] -= old_size
+                totals[node_id] += size
+            fits = totals[node_id] <= self._node_budget
+            if fits:
+                self._charges.update(charges)
+                self._retained_by_node = totals
+                self._inference_stats.update(stats)
+                self._frontier.update(frontier)
+
+            # Capacity refusal never suppresses liveness, rollouts or their SSE update.
+            if previous is None:
+                self._node_order.append(node_id)
             ecc_total = (
                 payload.node.ecc_ram_total_gib
                 if payload.node.ecc_ram_total_gib > 0.0
@@ -134,17 +196,33 @@ class ClusterStateStore:
             )
             self._nodes[node_id] = updated_node
             self._rollouts_by_node[node_id] = payload.rollouts
-            for stat in payload.inference_stats:
-                self._inference_stats[stat.backend_name] = stat
-            for update in payload.frontier_updates:
-                self._frontier[update.problem_id] = update
             snapshot = self._build_snapshot_locked(now)
-            event_frame = _format_sse_event("state", snapshot.model_dump_json())
+            self._publish_gen += 1
+            publish_gen = self._publish_gen
             subscribers = tuple(self._subscribers)
 
-        for sub_queue in subscribers:
-            self._enqueue_nonblocking(sub_queue, event_frame)
+        if subscribers:
+            self._publish_state(publish_gen, snapshot, subscribers)
+        if not fits:
+            raise TelemetryCapacityError("heartbeat accepted; records refused: node byte limit")
         return snapshot
+
+    def _publish_state(
+        self,
+        gen: int,
+        snapshot: ClusterStateSnapshot,
+        subscribers: tuple[queue.Queue[str | None], ...],
+    ) -> None:
+        # Serialize outside _lock and _publish_lock, then suppress stale generations
+        # under _publish_lock so older snapshots never overtake newer ones. Neither
+        # lock is ever nested inside the other.
+        event_frame = _format_sse_event("state", snapshot.model_dump_json())
+        with self._publish_lock:
+            if gen <= self._last_published_gen:
+                return
+            self._last_published_gen = gen
+            for sub_queue in subscribers:
+                self._enqueue_nonblocking(sub_queue, event_frame)
 
     def snapshot(self, *, now: datetime | None = None) -> ClusterStateSnapshot:
         current = _ensure_aware_utc(now) if now is not None else datetime.now(UTC)
@@ -308,6 +386,9 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
 
         try:
             snapshot = coordinator.store.record_heartbeat(payload)
+        except TelemetryCapacityError:
+            self._send_json(413, {"error": "heartbeat_accepted_records_refused_node_byte_limit"})
+            return
         except UnknownClusterNodeError:
             self._send_json(403, {"error": "unknown_cluster_node"})
             return
@@ -336,10 +417,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 return
             max_events = parsed_max
 
-        sub_queue = coordinator.store.subscribe()
-        if sub_queue is None:
+        subscribed = coordinator.store.subscribe_with_snapshot()
+        if subscribed is None:
             self._send_json(503, {"error": "too_many_subscribers"})
             return
+        sub_queue, initial = subscribed
 
         sent = 0
         try:
@@ -349,7 +431,6 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            initial = coordinator.store.snapshot()
             self.wfile.write(_format_sse_event("state", initial.model_dump_json()).encode("utf-8"))
             self.wfile.flush()
             sent += 1

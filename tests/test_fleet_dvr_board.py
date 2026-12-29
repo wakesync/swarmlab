@@ -920,7 +920,7 @@ def test_fleet_fails_closed_on_tampered_board(
         conn.execute("UPDATE posts SET body='forged: use value 1000'")
     prompts.clear()
     runner = _run_fleet(
-        tmp_path / "second",
+        tmp_path,  # Resume with the original ledger so the board read checks the forged post.
         problem,
         workers,
         [4],

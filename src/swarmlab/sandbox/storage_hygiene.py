@@ -32,6 +32,8 @@ DEFAULT_MIN_AGE_S = 3600.0
 DEFAULT_HOST_MIN_AGE_S = 86400.0
 MAX_CANDIDATES = 1024
 MAX_TREE_ENTRIES = 1_000_000
+# os.fwalk and shutil.rmtree recurse and hold a descriptor per level.
+MAX_TREE_DEPTH = 256
 MAX_REPORT_ITEMS = 256
 
 _SEVERITY: dict[StorageState, int] = {"unknown": 0, "ok": 1, "warning": 2, "critical": 3}
@@ -309,7 +311,9 @@ def _inspect_tree(fd: int, *, cutoff: float, disposable_checkouts: bool) -> int:
     total = entries = 0
     newest = max(top.st_mtime, top.st_ctime)
     linked: dict[int, tuple[int, int]] = {}
-    for _, dirs, files, dir_fd in os.fwalk(".", dir_fd=fd, onerror=fail):
+    for path, dirs, files, dir_fd in os.fwalk(".", dir_fd=fd, onerror=fail):
+        if dirs and path.count("/") >= MAX_TREE_DEPTH:
+            raise _Skip("unsafe", "nested too deeply")
         if not disposable_checkouts:
             _refuse_durable((*dirs, *files))
         for name in (*dirs, *files):

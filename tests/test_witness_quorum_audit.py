@@ -45,11 +45,12 @@ from swarmlab.contracts.models import (
     HostTelemetry,
     hostile_set_digest,
     verify_receipt_signature,
+    witness_receipt_signing_payload,
 )
 from swarmlab.harness import host_identity
 from swarmlab.mcp.join_cli import WITNESS_SIGNED_RECEIPT_FIELDS, WITNESS_UNSIGNED_RECEIPT_FIELDS
 from swarmlab.sandbox.firecracker import RunReceipt
-from witness_signing import seal, sign_receipt
+from witness_signing import REJECT_CMD, REJECT_LINE, seal, sign_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "audit_witness_quorum.py"
@@ -201,9 +202,9 @@ def test_quorum_size(registry: Callable[..., wq.Registry]) -> None:
             assert report.verdict == ("QUORUM_VERIFIED" if verified else "QUORUM_INCOMPLETE")
             assert bool(report.caveats) is verified
     assert wq.audit([], fleet).groups == []
-    for bad in (1, 0, -1):
-        with pytest.raises(wq.AuditInputError):
-            wq.audit(rows, fleet, min_quorum=bad)
+    for bad in (1, 0, -1, 2.0, 2.5, True, "3"):
+        with pytest.raises(wq.AuditInputError, match="must be an integer of at least 2"):
+            wq.audit(rows, fleet, min_quorum=cast(Any, bad))
 
 
 def test_repeated_receipts_and_daemons_are_not_extra_votes(
@@ -726,14 +727,15 @@ def test_timing_pools_samples_per_host(registry: Callable[..., wq.Registry]) -> 
 # The daemon's own signer ------------------------------------------------------------------
 
 
-def _daemon_receipt(n: int, exit_code: int = 0) -> VerificationReceipt:
+def _daemon_receipt(n: int, exit_code: int = 0, *, legacy: bool = False) -> VerificationReceipt:
     """Signed by ``ClusterWorkerDaemon._sign_verify_reply``. Only the VM result is made up."""
     daemon = cast(
         ClusterWorkerDaemon,
         SimpleNamespace(node=f"node-{n}", daemon_id=DAEMONS[n], _witness_keypair=KEYS[n]),
     )
     environment = canonical_sha256(["jailed-verify-v1", "a" * 64, 1, 512, 512])
-    hostile_set = hostile_set_digest([sha256_text("false")])
+    command, code, record = ("false", 1, "") if legacy else (REJECT_CMD, 42, REJECT_LINE)
+    hostile_set = hostile_set_digest([sha256_text(command)])
     nonce = f"daemon-nonce-{n:020d}"
 
     def reply(command: str, code: int, stdout: str, run_id: str, **request: Any) -> dict[str, Any]:
@@ -775,9 +777,9 @@ def _daemon_receipt(n: int, exit_code: int = 0) -> VerificationReceipt:
         hostile_set_sha256=hostile_set,
     )
     mutant = reply(
-        "false",
-        1,
-        "",
+        command,
+        code,
+        record,
         f"vm-{n}-mutant",
         request_nonce=nonce + "-mutant",
         hostile_set_sha256=hostile_set,
@@ -785,10 +787,10 @@ def _daemon_receipt(n: int, exit_code: int = 0) -> VerificationReceipt:
     )
     passed = exit_code == 0
     proof = HostileAttestation(
-        command_sha256=sha256_text("false"),
+        command_sha256=sha256_text(command),
         run_id=f"vm-{n}-mutant",
         request_nonce=nonce + "-mutant",
-        stdout_sha256=sha256_text(""),
+        stdout_sha256=sha256_text(record),
         stderr_sha256=sha256_text(""),
         signature_hex=mutant["signature_hex"],
     )
@@ -833,6 +835,58 @@ def test_receipts_from_the_daemon_signer_and_ledger_writer(
     ledger.save_receipt(_daemon_receipt(2, exit_code=1))
     group = _only(wq.audit(wq.load_bundle(bundle), registry()))
     assert group.refusals == ["EVIDENCE_BELOW_VERIFIED_ORACLE", "VERDICT_NOT_PASS"]
+
+
+def test_legacy_daemon_failure_is_not_a_rejection(registry: Callable[..., wq.Registry]) -> None:
+    rows = [_daemon_receipt(n, legacy=True) for n in (0, 1)]
+    for n, r in enumerate(rows):
+        # SIGNATURE_INVALID covers both malformed signatures and inadequate proof.
+        # Independently authenticate both original signed messages and their bindings.
+        assert r.hostile_attestations and r.signature_hex and r.request_nonce and r.run_id
+        (m,) = r.hostile_attestations
+        assert m.command_sha256 == sha256_text("false")
+        assert m.stdout_sha256 == m.stderr_sha256 == sha256_text("")
+        assert r.hostile_set_sha256 == hostile_set_digest([m.command_sha256])
+        assert r.command_sha256 is not None
+        assert r.command_sha256 == sha256_text("check")
+        assert r.stdout_sha256 == sha256_text('{"score": 3}') and r.stderr_sha256 == sha256_text("")
+        assert r.daemon_id == DAEMONS[n] and r.patch_sha256 == sha256_text("p")
+        shared: dict[str, Any] = dict(
+            daemon_id=r.daemon_id,
+            problem_id=r.problem_id,
+            base_sha=r.replayed_from_base_sha,
+            patch_sha256=r.patch_sha256,
+            environment_digest=r.environment_digest,
+            security_acceptance=r.security_acceptance,
+            hostile_set_sha256=r.hostile_set_sha256,
+        )
+        primary = witness_receipt_signing_payload(
+            run_id=r.run_id,
+            request_nonce=r.request_nonce,
+            command_sha256=r.command_sha256,
+            stdout_sha256=r.stdout_sha256,
+            stderr_sha256=r.stderr_sha256,
+            witness_outcome="pass",
+            metric_value=r.metric_value,
+            metrics=r.metrics,
+            **shared,
+        )
+        mutant = witness_receipt_signing_payload(
+            run_id=m.run_id,
+            request_nonce=m.request_nonce,
+            command_sha256=m.command_sha256,
+            stdout_sha256=m.stdout_sha256,
+            stderr_sha256=m.stderr_sha256,
+            witness_outcome="fail",
+            hostile_parent_nonce=r.request_nonce,
+            **shared,
+        )
+        assert ed25519.verify(KEYS[n].public_key, primary, bytes.fromhex(r.signature_hex))
+        assert ed25519.verify(KEYS[n].public_key, mutant, bytes.fromhex(m.signature_hex))
+    group = _only(wq.audit(rows, registry()))
+    assert group.verdict == "QUORUM_REFUSED" and group.votes == 0
+    assert group.refusals == ["SIGNATURE_INVALID", "UNAUTHENTICATED_RECEIPT_IN_BUNDLE"]
+    assert all(entry.reasons == ["SIGNATURE_INVALID"] for entry in group.receipts)
 
 
 # Registry ---------------------------------------------------------------------------------

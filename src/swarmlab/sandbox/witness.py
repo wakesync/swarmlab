@@ -29,6 +29,9 @@ from swarmlab.contracts.models import (
     Verdict,
     VerificationReceipt,
 )
+from swarmlab.contracts.witness_output import hostile_observation
+from swarmlab.core.sandbox_witness import Attempt as State
+from swarmlab.core.sandbox_witness import attempt_step, run_observation
 
 from .anti_vacuity import (
     AntiVacuityConfig,
@@ -53,6 +56,20 @@ _SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
     SandboxKind.LOCAL_PROCESS: 0,
     SandboxKind.DOCKER: 1,
     SandboxKind.OPENSWARM_FIRECRACKER: 2,
+}
+
+
+_EVIDENCE = {
+    "untested": EvidenceLevel.UNTESTED,
+    "limited": EvidenceLevel.LIMITED,
+}
+_MUTANT_REASONS = {
+    "weaker": "ran without the primary run's security acceptance (failing closed)",
+    "timeout": "timed out (inconclusive, failing closed)",
+    "cut": "output was cut (inconclusive, failing closed)",
+    "accepted": "was accepted (exit 0)",
+    "inconclusive": "inconclusive",
+    "killed": "was killed (inconclusive, failing closed)",
 }
 
 
@@ -137,36 +154,43 @@ def _check_label(output: ExecutionOutput, backend: ExecutionBackend) -> None:
         raise ValueError("backend label mismatch")
 
 
-def _run_hostile_mutants(
-    root: Path,
-    config: AntiVacuityConfig,
-    timeout: int,
+def _report(
+    s: State,
+    output: ExecutionOutput,
+    problem: ProblemSpec,
     backend: ExecutionBackend,
-    primary: ExecutionOutput,
-) -> str | None:
-    """Run Surface C hostile commands; return a rejection detail or None if all held.
+    command: tuple[str, ...],
+) -> State:
+    """Report how the primary verifier or a hostile mutant ended.
 
-    A hostile run must carry at least the isolation of the ``primary`` verifier
-    run. If the primary ran security-accepted inside Firecracker, a mutant that
-    ran anywhere weaker proves nothing about the oracle, so it fails closed
-    instead of letting ``VERIFIED_ORACLE`` be stamped.
+    A hostile run must carry at least the isolation of the primary verifier run. If the
+    primary ran security-accepted inside Firecracker, a mutant that ran anywhere weaker
+    proves nothing about the oracle, so it fails closed.
     """
-    for index, command in enumerate(config.hostile_commands):
-        hostile = backend.run(ExecutionRequest(root, command, timeout, {}))
-        _check_label(hostile, backend)
-        if primary.security_acceptance and (
-            not hostile.security_acceptance
-            or hostile.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
-        ):
-            return (
-                f"hostile mutant #{index} ran without the primary run's security "
-                "acceptance (failing closed)"
-            )
-        if hostile.timed_out:
-            return f"hostile mutant #{index} timed out (inconclusive, failing closed)"
-        if hostile.returncode == 0:
-            return f"hostile mutant #{index} was accepted (exit 0)"
-    return None
+    _check_label(output, backend)
+    seen = run_observation(
+        returncode=output.returncode, timed_out=output.timed_out, truncated=output.is_truncated
+    )
+    if s.phase == "mutant" and seen in ("zero", "nonzero"):
+        # Preserve the specific cut, timeout and killed observations for diagnostics.
+        seen = hostile_observation(
+            command,
+            output.stdout,
+            stderr=output.stderr,
+            exit_code=output.returncode,
+            timed_out=output.timed_out,
+            truncated=output.is_truncated,
+            clean=True,
+        )
+    if (
+        s.phase == "primary"
+        and problem.problem_id in FP2_IDS
+        and output.returncode == 4
+        and not output.timed_out
+    ):
+        seen = "falseAccept"
+    # _check_label allows acceptance only for Firecracker.
+    return attempt_step(s, seen, "strong" if output.security_acceptance else "weak")
 
 
 def _static_checks(
@@ -188,7 +212,8 @@ def _apply_checks(
     paths: tuple[str, ...],
     originals: dict[str, str],
     config: AntiVacuityConfig | None,
-) -> None:
+) -> str:
+    """Apply ``patch``, check the result and return the digest of the applied bytes."""
     _git(root, "apply", "--check", "-", data=patch)
     _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
     if problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST):
@@ -210,6 +235,73 @@ def _apply_checks(
         workspace = check_workspace_anti_vacuity(_read_dafny_files(root), config)
         if not workspace.ok:
             raise _Vacuous(workspace.diagnostics)
+    return hashlib.sha256(patch).hexdigest()
+
+
+def _check_identity(problem: ProblemSpec, attempt: Attempt) -> None:
+    if (
+        attempt.problem_id != problem.problem_id
+        or attempt.base_sha != problem.base_sha
+        or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", problem.base_sha)
+    ):
+        raise ValueError("attempt base mismatch")
+
+
+def _checkout(problem: ProblemSpec, repo_path: Path, root: Path) -> None:
+    if problem.problem_id in FP2_IDS:
+        if not fp2_bound(problem):
+            raise ValueError("unreviewed FP2 pin")
+        manifest = build_narrow_mirror(
+            repo_path,
+            root,
+            base_sha=problem.base_sha,
+            budget=fp2_budget(problem.tags[-2]),
+        )
+        if manifest.tree_sha256 != problem.tags[-1]:
+            raise ValueError("FP2 mirror mismatch")
+    else:
+        root.mkdir(mode=0o755)
+        # Read committed blobs directly: no archive attributes, checkout
+        # filters, symlinks, submodules, or repository metadata in replay.
+        if (
+            _git(repo_path, "rev-parse", "--verify", problem.base_sha + "^{commit}").strip()
+            != problem.base_sha.encode()
+        ):
+            raise ValueError("expected full commit object ID")
+        entries = _git(repo_path, "ls-tree", "-rz", problem.base_sha)
+        for entry in entries.split(b"\0")[:-1]:
+            header, name = entry.split(b"\t", 1)
+            mode, kind, oid = header.split()
+            parts = os.fsdecode(name).split("/")
+            if (
+                kind != b"blob"
+                or mode not in (b"100644", b"100755")
+                or any(p.casefold() in ("", ".", "..", ".git") for p in parts)
+            ):
+                raise ValueError("unsupported checkout entry")
+            dest = root.joinpath(*parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
+            dest.chmod(int(mode, 8) & 0o777)
+
+
+def _judge(
+    problem: ProblemSpec, output: ExecutionOutput, config: AntiVacuityConfig | None
+) -> dict[str, float]:
+    """Metrics of a primary run that exited 0. Raises if its output cannot support a pass."""
+    spec = problem.verifier
+    if fp2_invalid_output(problem.problem_id, output.stdout, command=spec.command):
+        raise _Vacuous(fp2_rejection_reason(problem.problem_id))
+    metrics = {spec.metric_key: 1.0} if spec.parse_mode == "exit_code" else _metrics(output.stdout)
+    if metrics.get(spec.metric_key) is None:
+        raise ValueError("missing numeric metric")
+    if config is not None and config.expected_targets:
+        targets_ok, reasons = evaluate_expected_targets(
+            config.expected_targets, parse_target_verdicts(output.stdout)
+        )
+        if not targets_ok:
+            raise _Vacuous("; ".join(reasons))
+    return metrics
 
 
 def verify_attempt(
@@ -225,11 +317,9 @@ def verify_attempt(
     With ``anti_vacuity`` set, the Witness also rejects the candidate as
     ``REJECTED_VACUOUS`` when Surface B static checks fail on the patch or the
     post-patch Dafny sources, when an expected target is not reported as
-    passed, or when any Surface C hostile command exits 0 after the primary
-    verifier passed. ``evidence_level`` is always capped by
-    :func:`swarmlab.contracts.invariants.max_evidence_level`, and
-    ``VERIFIED_ORACLE`` is only stamped when ``anti_vacuity`` ran at least one
-    hostile command.
+    passed, or when a Surface C judge explicitly admits a mutant. Inconclusive
+    checks give ERROR. These unsigned receipts never exceed LIMITED, even when
+    every configured mutant was proven rejected inside a security-accepted jail.
     """
     if problem.problem_id in FP2_IDS:
         from dataclasses import replace
@@ -241,8 +331,12 @@ def verify_attempt(
     command_paths = tuple(
         os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
     )
+    hostile = anti_vacuity.hostile_commands if anti_vacuity else ()
+    # core.sandbox_witness decides each next step, the verdict and the evidence.
+    s = attempt_step(State(_sha(attempt.patch_diff)), "begin", str(len(hostile)))
     output: ExecutionOutput | None = None
     metric = None
+    mutant_exit: int | None = None
     metrics: dict[str, float] = {}
     failure = None
     try:
@@ -253,143 +347,106 @@ def verify_attempt(
         failure = str(exc)
         guard, static, changed = PatchGuardResult(False, ()), None, False
     if failure:
-        verdict = Verdict.ERROR
+        s = attempt_step(s, "scan")
     elif changed:
-        verdict = Verdict.REJECTED_HOSTILE
+        s = attempt_step(s, "hostile")
         failure = "protected inline tests"
     elif not guard.ok:
-        verdict = Verdict.REJECTED_HOSTILE
+        s = attempt_step(s, "hostile")
         failure = guard.reason
     elif anti_vacuity is not None and static is not None and not static.ok:
-        verdict = Verdict.REJECTED_VACUOUS
+        s = attempt_step(s, "policy")
         failure = _vacuous_reason(anti_vacuity, static.diagnostics)
     else:
-        try:
-            if (
-                attempt.problem_id != problem.problem_id
-                or attempt.base_sha != problem.base_sha
-                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", problem.base_sha)
-            ):
-                raise ValueError("attempt base mismatch")
+        s = attempt_step(s, "ok")
+    try:
+        if s.phase == "bind":
+            _check_identity(problem, attempt)
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp) / "work"
-                if problem.problem_id in FP2_IDS:
-                    if not fp2_bound(problem):
-                        raise ValueError("unreviewed FP2 pin")
-                    manifest = build_narrow_mirror(
-                        repo_path,
-                        root,
-                        base_sha=problem.base_sha,
-                        budget=fp2_budget(problem.tags[-2]),
-                    )
-                    if manifest.tree_sha256 != problem.tags[-1]:
-                        raise ValueError("FP2 mirror mismatch")
-                else:
-                    root.mkdir(mode=0o755)
-                    # Read committed blobs directly: no archive attributes, checkout
-                    # filters, symlinks, submodules, or repository metadata in replay.
-                    if (
-                        _git(
-                            repo_path, "rev-parse", "--verify", problem.base_sha + "^{commit}"
-                        ).strip()
-                        != problem.base_sha.encode()
-                    ):
-                        raise ValueError("expected full commit object ID")
-                    entries = _git(repo_path, "ls-tree", "-rz", problem.base_sha)
-                    for entry in entries.split(b"\0")[:-1]:
-                        header, name = entry.split(b"\t", 1)
-                        mode, kind, oid = header.split()
-                        parts = os.fsdecode(name).split("/")
-                        if (
-                            kind != b"blob"
-                            or mode not in (b"100644", b"100755")
-                            or any(p.casefold() in ("", ".", "..", ".git") for p in parts)
-                        ):
-                            raise ValueError("unsupported checkout entry")
-                        dest = root.joinpath(*parts)
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
-                        dest.chmod(int(mode, 8) & 0o777)
-                originals = {
-                    name: (root / name).read_bytes().decode("utf-8")
-                    for name in guard.touched_paths
-                    if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
-                    and name.endswith(".rs")
-                    and (root / name).is_file()
-                }
-                bounded(
-                    _apply_checks,
-                    root,
-                    attempt.patch_diff.encode(),
-                    problem.problem_id,
-                    guard.touched_paths,
-                    originals,
-                    anti_vacuity,
+
+                def run(command: tuple[str, ...]) -> ExecutionOutput:
+                    seconds = problem.verifier.timeout_seconds
+                    return backend.run(ExecutionRequest(root, command, seconds, {}))
+
+                while s.phase not in ("judge", "done"):
+                    match s.phase:
+                        case "bind":
+                            _checkout(problem, repo_path, root)
+                            s = attempt_step(s, "ok")
+                        case "apply":
+                            originals = {
+                                name: (root / name).read_bytes().decode("utf-8")
+                                for name in guard.touched_paths
+                                if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
+                                and name.endswith(".rs")
+                                and (root / name).is_file()
+                            }
+                            applied = bounded(
+                                _apply_checks,
+                                root,
+                                attempt.patch_diff.encode(),
+                                problem.problem_id,
+                                guard.touched_paths,
+                                originals,
+                                anti_vacuity,
+                            )
+                            s = attempt_step(s, "ok", applied)
+                            if s.cause == "mismatch":
+                                failure = "replay error: another patch was applied"
+                        case "primary":
+                            output = run(problem.verifier.command)
+                            s = _report(s, output, problem, backend, problem.verifier.command)
+                        case _:
+                            command = hostile[s.held]
+                            mutant = run(command)
+                            mutant_exit = mutant.returncode
+                            s = _report(s, mutant, problem, backend, command)
+        if s.phase == "judge":
+            assert output is not None
+            passing = _judge(problem, output, anti_vacuity) if s.primary == "zero" else {}
+            s = attempt_step(s, "ok")
+            if s.verdict == "pass":
+                metrics = passing
+                metric = metrics[problem.verifier.metric_key]
+            elif s.verdict == "error":
+                failure = (
+                    f"hostile mutant #{s.held} {_MUTANT_REASONS[s.mutant]} (exit {mutant_exit})"
                 )
-                spec = problem.verifier
-                output = backend.run(ExecutionRequest(root, spec.command, spec.timeout_seconds, {}))
-                _check_label(output, backend)
-                if (
-                    anti_vacuity is not None
-                    and anti_vacuity.hostile_commands
-                    and not output.timed_out
-                    and not output.returncode
-                ):
-                    hostile_reason = _run_hostile_mutants(
-                        root, anti_vacuity, spec.timeout_seconds, backend, output
-                    )
-                else:
-                    hostile_reason = None
-            if output.timed_out:
-                verdict = Verdict.TIMEOUT
+            elif s.verdict == "timeout":
                 failure = "verifier timed out"
-            elif problem.problem_id in FP2_IDS and output.returncode == 4:
-                raise _Vacuous("FP2 adversarial false accept")
-            elif output.returncode:
-                verdict = Verdict.FAIL
-                failure = "verifier exited nonzero"
-                metric = 0.0 if spec.parse_mode == "exit_code" else None
+            elif s.verdict == "fail":
+                failure = "verifier exited nonzero" if output.returncode else "verifier output cut"
+                metric = 0.0 if problem.verifier.parse_mode == "exit_code" else None
             else:
-                if fp2_invalid_output(problem.problem_id, output.stdout, command=spec.command):
-                    raise _Vacuous(fp2_rejection_reason(problem.problem_id))
-                metrics = (
-                    {spec.metric_key: 1.0}
-                    if spec.parse_mode == "exit_code"
-                    else _metrics(output.stdout)
+                assert anti_vacuity is not None
+                failure = _vacuous_reason(
+                    anti_vacuity,
+                    f"hostile mutant #{s.held} {_MUTANT_REASONS[s.mutant]}"
+                    if s.refused
+                    else "FP2 adversarial false accept",
                 )
-                metric = metrics.get(spec.metric_key)
-                if metric is None:
-                    raise ValueError("missing numeric metric")
-                if anti_vacuity is not None and anti_vacuity.expected_targets:
-                    targets_ok, reasons = evaluate_expected_targets(
-                        anti_vacuity.expected_targets, parse_target_verdicts(output.stdout)
-                    )
-                    if not targets_ok:
-                        raise _Vacuous("; ".join(reasons))
-                if hostile_reason is not None:
-                    raise _Vacuous(hostile_reason)
-                verdict = Verdict.PASS
-        except ScanError as exc:
-            verdict = Verdict.ERROR
-            failure = str(exc)
-        except _Hostile:
-            verdict = Verdict.REJECTED_HOSTILE
-            failure = "protected inline tests"
-        except _Vacuous as exc:
-            assert anti_vacuity is not None
-            verdict = Verdict.REJECTED_VACUOUS
-            failure = _vacuous_reason(anti_vacuity, str(exc))
-            metric = None
-            metrics = {}
-        except (
-            ValueError,
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-            OverflowError,
-        ) as exc:
-            verdict = Verdict.ERROR
-            failure = "replay error: " + type(exc).__name__
+    except ScanError as exc:
+        s = attempt_step(s, "scan" if s.phase == "apply" else "raised")
+        failure = str(exc)
+    except _Hostile:
+        s = attempt_step(s, "hostile")
+        failure = "protected inline tests"
+    except _Vacuous as exc:
+        assert anti_vacuity is not None
+        s = attempt_step(s, "policy")
+        failure = _vacuous_reason(anti_vacuity, str(exc))
+    except (
+        ValueError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        OverflowError,
+    ) as exc:
+        if s.phase != "done":  # else only the temporary folder could not be removed
+            s = attempt_step(s, "raised")
+        failure = "replay error: " + type(exc).__name__
+    verdict = Verdict(s.verdict)
     sandbox_kind = output.sandbox_kind if output is not None else backend.sandbox_kind
     security_acceptance = bool(
         output
@@ -402,18 +459,16 @@ def verify_attempt(
     if output is not None and verdict is Verdict.PASS and problem.problem_id in FP2_IDS:
         timing_samples_s, warmup_samples_s = fp2_extract_timing_samples(output.stdout)
     receipt = VerificationReceipt(
-        patch_sha256=_sha(attempt.patch_diff),
+        patch_sha256=s.patch,
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=problem.problem_id,
         verdict=verdict,
         metric_value=metric,
         metrics=metrics,
-        evidence_level=_evidence_level(
-            verdict,
-            sandbox_kind,
-            security_acceptance,
-            anti_vacuity_enforced=bool(anti_vacuity and anti_vacuity.hostile_commands),
+        # Never above the ceiling that the ledger auditor enforces.
+        evidence_level=min(
+            _EVIDENCE[s.evidence], max_evidence_level(verdict, sandbox_kind, security_acceptance)
         ),
         sandbox_kind=sandbox_kind,
         security_acceptance=security_acceptance,
@@ -432,27 +487,6 @@ def verify_attempt(
         warmup_samples_s=warmup_samples_s,
     )
     return receipt.model_copy(update={"receipt_id": compute_receipt_id(receipt)})
-
-
-def _evidence_level(
-    verdict: Verdict,
-    sandbox_kind: SandboxKind,
-    security_acceptance: bool,
-    *,
-    anti_vacuity_enforced: bool,
-) -> EvidenceLevel:
-    """Evidence level the Witness stamps, never above the Layer 0 ceiling.
-
-    :func:`max_evidence_level` is the ceiling the ledger auditor enforces, so a
-    Witness receipt always passes the audit. The Witness is stricter still:
-    ``VERIFIED_ORACLE`` additionally requires that the anti-vacuity policy ran
-    with at least one Surface C hostile mutant. A security-accepted PASS that
-    was never challenged by a mutant is capped at ``LIMITED``.
-    """
-    ceiling = max_evidence_level(verdict, sandbox_kind, security_acceptance)
-    if ceiling is EvidenceLevel.VERIFIED_ORACLE and not anti_vacuity_enforced:
-        return EvidenceLevel.LIMITED
-    return ceiling
 
 
 class Witness:

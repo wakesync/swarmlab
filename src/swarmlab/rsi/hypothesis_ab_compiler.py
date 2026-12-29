@@ -39,6 +39,7 @@ from pydantic import BeforeValidator, Field, TypeAdapter
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.rsi import _bounded
 from swarmlab.rsi.controlled_ab import BoundedInt, Design, Frozen, Pack, canonical, digest
 
 type Row = dict[str, Any]
@@ -457,7 +458,7 @@ def publish(output: Path, plan: Row) -> None:
         try:
             for name, body in reports:
                 flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, 0o600, dir_fd=folder), "wb") as dest:
+                with _bounded.regular(os.open(name, flags, 0o600, dir_fd=folder), "wb") as dest:
                     dest.write((body + "\n").encode())
                     dest.flush()
                     os.fsync(dest.fileno())

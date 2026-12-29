@@ -371,12 +371,36 @@ def test_export_refuses_a_gap_in_the_log(tmp_path: Path, lost: int) -> None:
         for target in (bundle, tmp_path / "new"):
             with pytest.raises(ValueError, match="requires consecutive events"):
                 export_checkpoint(j, target)
-        assert [p.name for p in (tmp_path / "new").iterdir()] == [PRIVATE_MARKER]
+        assert not list((tmp_path / "new").iterdir())
         assert sorted(p for p in bundle.rglob("*") if p.is_file()) == before
         assert (bundle / "manifest.json").read_bytes() == latest
         assert recover(bundle)["manifest_sha256"] == first.manifest_sha256
     finally:
         j.close()
+
+
+def test_export_of_an_empty_journal_writes_no_file(tmp_path: Path) -> None:
+    root, new, used = tmp_path / "live", tmp_path / "new", tmp_path / "used"
+    j = RoundJournal(root, config())
+    try:
+        export_checkpoint(j, used)
+        before = {p: p.read_bytes() for p in used.rglob("*") if p.is_file()}
+        with contextlib.closing(sqlite3.connect(root / "journal.sqlite3")) as db, db:
+            db.execute("DELETE FROM events")
+        with pytest.raises(ValueError, match="requires a journal with events"):
+            export_checkpoint(j, new)
+        assert not list(new.iterdir())
+        with pytest.raises(ValueError, match="would rewind published history"):
+            export_checkpoint(j, used)
+        assert {p: p.read_bytes() for p in used.rglob("*") if p.is_file()} == before
+    finally:
+        j.close()
+    other = RoundJournal(tmp_path / "other", config())
+    try:  # The refused directory stays usable.
+        export_checkpoint(other, new)
+        assert recover(new)["events_verified"] == 1
+    finally:
+        other.close()
 
 
 def test_export_survives_death_at_every_write(tmp_path: Path) -> None:

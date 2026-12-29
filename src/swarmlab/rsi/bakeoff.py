@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
+import os
 import random
 import re
 import sqlite3
@@ -19,10 +21,10 @@ from importlib import import_module
 from itertools import product
 from pathlib import Path
 from statistics import fmean
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from swarmlab.contracts import (
     Attempt,
@@ -34,6 +36,7 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.core.relay import SeedCandidate, can_promote_frontier, witnessed_median
+from swarmlab.rsi import _bounded
 
 type Row = dict[str, Any]
 type Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")]
@@ -70,14 +73,32 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
 
 
+Count = Annotated[int, Field(strict=True, ge=1, le=4096)]
+
+
+def _coerce_finite_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError("expected finite number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("number out of range") from exc
+    if not math.isfinite(number):
+        raise ValueError("expected finite number")
+    return number
+
+
+FiniteNumber = Annotated[float, BeforeValidator(_coerce_finite_float)]
+
+
 class Pack(Config):
     name: Name
     problem: str = Field(min_length=1)
-    baseline: float
+    baseline: FiniteNumber
     direction: Literal["minimize", "maximize"] = "minimize"
-    noise_floor_ratio: float = Field(default=0.01, ge=0, lt=1)
-    min_delta: float = Field(default=0, ge=0)
-    min_witness_replicates: PositiveInt = 1
+    noise_floor_ratio: FiniteNumber = Field(default=0.01, ge=0, lt=1)
+    min_delta: FiniteNumber = Field(default=0, ge=0)
+    min_witness_replicates: Count = 1
     evidence_floor: Literal["limited", "replicated", "verified_oracle"] = "verified_oracle"
 
 
@@ -85,16 +106,18 @@ class Arm(Config):
     name: Name
     model: str | None = None
     models: tuple[str, ...] = ()
-    mix: dict[str, Annotated[int, Field(gt=0, le=512)]] = Field(default_factory=dict)
+    mix: dict[str, Annotated[int, Field(strict=True, gt=0, le=512)]] = Field(default_factory=dict)
     reasoning_effort: Name | None = None
     harness_profile: Name = "v1"
-    k: int = Field(default=1, ge=1, le=512, alias="K")
-    max_turns: PositiveInt = 24
+    k: int = Field(strict=True, default=1, ge=1, le=512, alias="K")
+    max_turns: Count = 24
     handoff: Literal["code", "code+notes", "code+summary", "none"] = "code"
     board: bool = False
     extra_args: tuple[str, ...] = ()
 
     def rotation(self, seed: int) -> list[str]:
+        if max(len(self.models), sum(self.mix.values())) > 512:
+            raise ValueError("model rotation limit")
         models = list(self.models) or (
             [self.model]
             if self.model
@@ -114,11 +137,11 @@ class Spec(Config):
     arms: tuple[Arm, ...] = Field(min_length=2)
     packs: tuple[Pack, ...] = Field(min_length=1)
     holdout_packs: tuple[Name, ...] = ()
-    pools_per_arm: PositiveInt = 8
-    seeds: tuple[int, ...] | None = None
-    alpha: float = Field(default=0.05, gt=0, lt=1)
-    min_nonzero_pairs: PositiveInt = 5
-    budget_per_arm_equiv_usd: float = Field(gt=0)
+    pools_per_arm: Count = 8
+    seeds: tuple[Annotated[int, Field(strict=True)], ...] | None = None
+    alpha: FiniteNumber = Field(default=0.05, gt=0, lt=1)
+    min_nonzero_pairs: Count = 5
+    budget_per_arm_equiv_usd: FiniteNumber = Field(gt=0)
     extra_args: tuple[str, ...] = ()
 
     @property
@@ -127,6 +150,8 @@ class Spec(Config):
 
     @model_validator(mode="after")
     def matched(self) -> Self:
+        if len(self.arms) * len(self.packs) * self.pools_per_arm > 4096:
+            raise ValueError("job limit")
         if (
             len(set(self.paired_seeds)) != self.pools_per_arm
             or len(self.paired_seeds) != self.pools_per_arm
@@ -153,8 +178,8 @@ class Job(Config):
     run_id: str
     arm: str
     pack: str
-    seed: int
-    budget: float
+    seed: int = Field(strict=True)
+    budget: float = Field(strict=True, gt=0)
     directory: Path
     models: tuple[str, ...]
     argv: tuple[str, ...] = Field(repr=False, exclude=True)
@@ -169,6 +194,7 @@ class Job(Config):
 
 
 def plan(spec: Spec, root: Path) -> list[Job]:
+    root = root.resolve(strict=root.is_symlink())
     jobs: list[Job] = []
     cap = spec.budget_per_arm_equiv_usd / (len(spec.packs) * spec.pools_per_arm)
     for i, seed in enumerate(spec.paired_seeds):
@@ -267,31 +293,108 @@ def _safe(path: Path) -> Path:
     return path
 
 
+MAX_FILE = 16 << 20
+MAX_LOG = 64 << 20
+MAX_LINE = 1 << 20
+# Per-pool retained telemetry, independent of the shared router scan budget.
+MAX_ROWS = 500_000
+MAX_ROUTER_LINES = 1_000_000
+MAX_ROUTER_BYTES = 256 << 20
+MAX_ENTRIES = 4096
+
+
+def _files(directory: Path) -> Iterator[Path]:
+    try:
+        entries = os.scandir(_safe(directory))
+    except FileNotFoundError:
+        return
+    with entries:
+        for index, entry in enumerate(entries):
+            if index >= MAX_ENTRIES:
+                raise InvalidPool("directory entry limit")
+            if entry.name.endswith(".json"):
+                yield _safe(Path(entry.path))
+
+
+def _artifact(path: Path) -> bytes:
+    raw = _bounded.read(_safe(path), MAX_FILE)
+    _bounded.loads(raw)
+    return raw
+
+
+def _object(raw: bytes | str) -> Row:
+    value = _bounded.loads(raw)
+    if type(value) is not dict:
+        raise InvalidPool("expected JSON object")
+    return cast(Row, value)
+
+
 def _json(path: Path) -> Row:
-    return json.loads(_safe(path).read_bytes())
+    return _object(_bounded.read(_safe(path), MAX_FILE))
 
 
-def _lines(path: Path) -> Iterator[Row]:
-    with _safe(path).open() as stream:
-        for line in stream:
-            if line.strip():
-                yield json.loads(line)
+def _router_lines(path: Path) -> Iterator[Row]:
+    fd = os.open(_safe(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with _bounded.regular(fd, "rb", max_bytes=MAX_ROUTER_BYTES) as stream:
+        total = 0
+        for index in range(MAX_ROUTER_LINES + 1):
+            line = stream.readline(MAX_LINE + 1)
+            if not line:
+                return
+            total += len(line)
+            if index >= MAX_ROUTER_LINES or total > MAX_ROUTER_BYTES or len(line) > MAX_LINE:
+                raise InvalidPool("router scan limit")
+            if not line.strip():
+                continue
+            yield _object(line)
+
+
+def _lines(path: Path, *, sealed: bool = False) -> Iterator[Row]:
+    if not sealed:
+        yield from _router_lines(path)
+        return
+    with io.BytesIO(_bounded.read(_safe(path), MAX_LOG)) as stream:
+        for index, line in enumerate(stream):
+            if index >= MAX_ROWS or len(line) > MAX_LINE or (sealed and not line.endswith(b"\n")):
+                raise InvalidPool("oversized or truncated log")
+            yield _object(line)
 
 
 def pool_events(job: Job) -> Iterator[Row]:
     d = job.directory
     exported = _safe(d / "events.jsonl")
     if exported.exists():
-        yield from _lines(exported)
+        yield from _lines(exported, sealed=True)
         return
     # Only read closed coordinator databases, never follow journal sidecars.
     db_path = _safe(d / "telemetry.sqlite")
-    if any(_safe(d / f"telemetry.sqlite-{suffix}").exists() for suffix in ("wal", "journal")):
+    if any(
+        _safe(d / f"telemetry.sqlite-{suffix}").exists() for suffix in ("wal", "shm", "journal")
+    ):
         raise InvalidPool("uncheckpointed telemetry")
-    uri = db_path.absolute().as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        for line, digest in db.execute("SELECT event_json, event_sha256 FROM events ORDER BY seq"):
-            event = json.loads(line)
+    image = bytearray(_bounded.read(db_path, 256 << 20))
+    # deserialize requires rollback-journal mode even for a checkpointed WAL image.
+    if image.startswith(b"SQLite format 3\0") and bytes(image[18:20]) == b"\2\2":
+        image[18:20] = b"\1\1"
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(image)
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_LINE)
+        ticks = iter(range(10000))
+        db.set_progress_handler(lambda: next(ticks, None) is None, 1000)
+        total = 0
+        for index, (line, digest) in enumerate(
+            db.execute(
+                "SELECT event_json,event_sha256 FROM events ORDER BY seq LIMIT ?", (MAX_ROWS + 1,)
+            )
+        ):
+            if type(line) is not str:
+                raise InvalidPool("invalid event encoding")
+            total += len(line.encode())
+            if index >= MAX_ROWS or total > MAX_LOG:
+                raise InvalidPool("telemetry limit")
+            event = _object(line)
             if event["event_sha256"] != digest:
                 raise InvalidPool("telemetry digest mismatch")
             yield event
@@ -372,8 +475,8 @@ def _frontier(
     if problem is not None and _problem(problem, p, fallback=fallback) != digest:
         raise InvalidPool("ledger problem mismatch")
     attempts: dict[str, Attempt] = {}
-    for path in _safe(root / "attempts").glob("*.json"):
-        a = Attempt.model_validate_json(_safe(path).read_bytes())
+    for path in _files(root / "attempts"):
+        a = Attempt.model_validate_json(_artifact(path))
         if (
             not problem
             or a.problem_id != p.name
@@ -386,8 +489,8 @@ def _frontier(
             raise InvalidPool("attempt binding mismatch")
         attempts[a.attempt_id] = a
     receipts: dict[str, VerificationReceipt] = {}
-    for path in _safe(root / "receipts").glob("*.json"):
-        r = VerificationReceipt.model_validate_json(_safe(path).read_bytes())
+    for path in _files(root / "receipts"):
+        r = VerificationReceipt.model_validate_json(_artifact(path))
         if (
             r.problem_id != p.name
             or r.attempt_id not in attempts
@@ -397,7 +500,7 @@ def _frontier(
             raise InvalidPool("receipt binding mismatch")
         receipts[r.receipt_id] = r
     transcripts: dict[str, Row] = {}
-    for path in _safe(root / "transcripts").glob("*.json"):
+    for path in _files(root / "transcripts"):
         t = _json(path)
         aid = t["attempt_id"]
         if (
@@ -411,7 +514,16 @@ def _frontier(
     if attempts.keys() != verdicts.keys() or transcripts.keys() != verdicts.keys():
         raise InvalidPool("missing coordinator evidence")
     relay = _safe(root / "relay" / f"{p.name}.json")
-    batches: list[list[str]] = json.loads(relay.read_bytes()) if verdicts or relay.exists() else []
+    batches: list[list[str]] = (
+        _bounded.loads(_bounded.read(relay, MAX_FILE)) if verdicts or relay.exists() else []
+    )
+    if (
+        type(batches) is not list
+        or len(batches) > MAX_ENTRIES
+        or any(type(batch) is not list or not batch for batch in batches)
+        or sum(map(len, batches)) > MAX_ENTRIES
+    ):
+        raise InvalidPool("invalid relay batches")
     best = p.baseline
     minimize = p.direction == "minimize"
     solves = 0
@@ -527,6 +639,14 @@ def observe_pool(
     status = _json(job.directory / "status.json")
     summary = status["summary"]
     n = summary["episodes_finished"]
+    if (
+        any(
+            type(count) is not int or not 0 <= count <= MAX_ROWS
+            for count in (n, status["episodes_target"], summary["submitted"])
+        )
+        or len(summary["legs"]) > MAX_ROWS
+    ):
+        raise InvalidPool("invalid episode counts")
     capped = (
         allow_budget_stop
         and summary.get("stop_reason")
@@ -561,28 +681,27 @@ def execute(job: Job, p: Pack, digest: str) -> bool:
     """Claim outside the disposable pool directory, then seal observed evidence."""
     path = _safe(job.manifest)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x") as stream:
-        stream.write(json.dumps(dict(**job.identity, problem_digest=digest)) + "\n")
-        stream.flush()
-        try:
-            _safe(job.directory).mkdir()
-            code = subprocess.run(job.argv, check=False).returncode
-            if code:
-                raise InvalidPool(f"fleet exited {code}")
-            observed = observe_pool(job, p, digest)
-            result = dict(observation_digest=canonical_sha256(observed))
-        except ARTIFACT_ERRORS as exc:
-            result = dict(
-                failure=str(exc) if isinstance(exc, InvalidPool) else "fleet or evidence error"
-            )
-        stream.write(json.dumps(result) + "\n")
+    claim = json.dumps(dict(**job.identity, problem_digest=digest)) + "\n"
+    _bounded.publish(path, claim, exclusive=True)
+    try:
+        _safe(job.directory).mkdir()
+        code = subprocess.run(job.argv, check=False).returncode
+        if code:
+            raise InvalidPool(f"fleet exited {code}")
+        observed = observe_pool(job, p, digest)
+        result = dict(observation_digest=canonical_sha256(observed))
+    except ARTIFACT_ERRORS as exc:
+        result = dict(
+            failure=str(exc) if isinstance(exc, InvalidPool) else "fleet or evidence error"
+        )
+    _bounded.publish(path, claim + json.dumps(result) + "\n")
     return "failure" not in result
 
 
 def ingest(
     job: Job, p: Pack, *, router: Path | None = None, register: Callable[[Row], None] | None = None
 ) -> Row:
-    records = list(_lines(job.manifest))
+    records = list(_lines(job.manifest, sealed=True))
     if len(records) != 2:
         raise InvalidPool("interrupted or repeated execution")
     start, end = records
@@ -598,6 +717,7 @@ def ingest(
         raise InvalidPool("coordinator observations changed")
     equiv = cash = 0.0
     tokens = calls = unknown = fallback = 0
+    retained = 0
     for e in _lines(router or job.directory / "router/events.jsonl"):
         if "run_id" in e:
             if e["run_id"] != job.run_id:
@@ -608,17 +728,27 @@ def ingest(
             <= datetime.fromisoformat(score["updated_at"]).timestamp()
         ):
             continue
+        retained += 1
+        if retained > MAX_ROWS:
+            raise InvalidPool("router row limit")
         if "run_id" not in e:
             fallback += 1
         charge = e.get("paid_nusd")
         if charge is None:
             unknown += 1
             charge = e["reservation_nusd"]
-        if charge < 0 or not math.isfinite(charge):
+        if type(charge) not in (int, float) or charge < 0 or not math.isfinite(charge):
             raise InvalidPool("invalid cash charge")
         cash += charge / 1e9
+        if not math.isfinite(cash):
+            raise InvalidPool("cash total overflow")
         if e["http"] == 200:
-            if min(e["equiv_cost_usd"], e["prompt_tokens"], e["completion_tokens"]) < 0:
+            if (
+                type(e["prompt_tokens"]) is not int
+                or type(e["completion_tokens"]) is not int
+                or type(e["equiv_cost_usd"]) not in (int, float)
+                or min(e["equiv_cost_usd"], e["prompt_tokens"], e["completion_tokens"]) < 0
+            ):
                 raise InvalidPool("invalid usage")
             calls += 1
             tokens += e["prompt_tokens"] + e["completion_tokens"]
@@ -635,6 +765,8 @@ def ingest(
     if equiv > job.budget + 1e-9:
         raise InvalidPool("over budget")
     rate = 100 * score["relative_improvement"] / equiv
+    if not math.isfinite(rate):
+        raise InvalidPool("nonfinite improvement rate")
     if not all(map(math.isfinite, (rate, cash, tokens))):
         raise InvalidPool("nonfinite cost or score")
     return dict(
@@ -649,7 +781,13 @@ def ingest(
 
 def paired_test(deltas: Sequence[float], *, alpha: float = 0.05, min_nonzero_pairs: int = 5) -> Row:
     """One-sided randomization test on the sum. Zero flips cancel exactly."""
-    if not deltas or not all(map(math.isfinite, deltas)):
+    if (
+        type(min_nonzero_pairs) is not int
+        or not 1 <= min_nonzero_pairs <= 4096
+        or not 0 < alpha < 1
+        or not 0 < len(deltas) <= 4096
+        or not all(type(d) in (int, float) and math.isfinite(d) for d in deltas)
+    ):
         raise ValueError("missing or invalid pairs")
     values = [d for d in deltas if d]
     observed = math.fsum(values)
@@ -811,15 +949,18 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
 
 
 def write_report(result: Row, root: Path, plot: bool = False) -> None:
+    root = root.resolve(strict=root.is_symlink())
     _safe(root).mkdir(parents=True, exist_ok=True)
-    _safe(root / "report.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    _bounded.publish(
+        _safe(root / "report.json"), json.dumps(result, indent=2, allow_nan=False) + "\n"
+    )
     lines = ["arm\tequiv_usd\trelative_improvement\tpareto\tfailed_pools"]
     arms: dict[str, Row] = result["arms"]
     for name, t in sorted(arms.items(), key=lambda pair: pair[1]["equiv_usd"]):
         lines.append(
             f"{name}\t{t['equiv_usd']}\t{t['relative_improvement']}\t{t['pareto']}\t{t['failed_pools']}"
         )
-    _safe(root / "pareto.tsv").write_text("\n".join(lines) + "\n")
+    _bounded.publish(_safe(root / "pareto.tsv"), "\n".join(lines) + "\n")
     if plot:
         try:
             fig = import_module("matplotlib.figure").Figure()
@@ -833,7 +974,9 @@ def write_report(result: Row, root: Path, plot: bool = False) -> None:
             ax.scatter(*xy, marker="*" if t["pareto"] else "o")
             ax.annotate(name, xy)
         ax.set(xlabel="Equivalent USD", ylabel="Sum of relative improvements")
-        fig.savefig(_safe(root / "pareto.png"), bbox_inches="tight")
+        image = io.BytesIO()
+        fig.savefig(image, format="png", bbox_inches="tight")
+        _bounded.publish(_safe(root / "pareto.png"), image.getvalue())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -848,7 +991,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args(argv)
     try:
-        spec = Spec.model_validate(yaml.safe_load(_safe(args.spec).read_text()))
+        spec = Spec.model_validate(yaml.safe_load(_bounded.read(_safe(args.spec), MAX_FILE)))
         if args.report:
             result = report(spec, args.root, args.router_events)
             write_report(result, args.root, args.plot)
@@ -859,7 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         packs = {p.name: p for p in spec.packs}
         digests = {
-            p.name: _problem(yaml.safe_load(_safe(Path(p.problem)).read_text()), p)
+            p.name: _problem(yaml.safe_load(_bounded.read(_safe(Path(p.problem)), MAX_FILE)), p)
             for p in spec.packs
         }
         if any(_safe(j.manifest).exists() or _safe(j.directory).exists() for j in jobs):

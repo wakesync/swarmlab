@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler
 from ipaddress import IPv6Address, ip_address
+from itertools import islice
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
 from typing import Any, Literal, cast
@@ -25,6 +26,8 @@ from swarmlab.core.network_grants import identity
 from .network_pep import CedarAuthzEvaluator, NetworkPepManager
 
 STEWARD = "steward.internal"
+# Each address costs two policy evaluations, and the owner of the name chooses how many there are.
+MAX_ADDRESSES = 64
 Verify = Callable[[bytes, bytes, bytes], bool]
 
 
@@ -300,7 +303,9 @@ class SwarmlabAuthzEngine:
             if internal and not self.steward_up:
                 return 503, {}
             # UDS has no IP; use a policy-only public sentinel, never a dial target.
-            raw = ["1.1.1.1"] if internal else list(self.resolver(name))
+            raw = ["1.1.1.1"] if internal else list(islice(self.resolver(name), MAX_ADDRESSES + 1))
+            if len(raw) > MAX_ADDRESSES:
+                return deny
             addresses = [normalized(a) for a in raw]
             # As in network_pep, also enforce G2 on the canonical mapped form.
             checks = set(addresses) | {str(ip_address(a)) for a in raw}

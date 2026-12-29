@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import queue
+import random
 import socket
 import threading
 import time
@@ -23,6 +25,7 @@ from swarmlab.cluster import (
     ClusterCoordinatorServer,
     ClusterRosterConfig,
     ClusterStateSnapshot,
+    ClusterStateStore,
     FrontierUpdate,
     InferenceBackendStats,
     InferenceGatewayConfig,
@@ -36,6 +39,8 @@ from swarmlab.cluster import (
     load_cluster_roster,
     load_gateway_config,
 )
+from swarmlab.cluster import coordinator as coordinator_mod
+from swarmlab.cluster.coordinator import TelemetryCapacityError
 
 
 def _six_node_roster(*, heartbeat_timeout_seconds: float = 30.0) -> ClusterRosterConfig:
@@ -652,6 +657,306 @@ def test_inference_gateway_security_regressions_h1_h2_h3_m1_m2_m5_l3() -> None:
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=3.0)
+
+
+def _frontier(key: str, contributor: str) -> FrontierUpdate:
+    return FrontierUpdate(
+        problem_id=key,
+        best_metric=1,
+        best_attempt_id="a" * 64,
+        contributor_id=contributor,
+        marginal_delta=1,
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+def test_retained_telemetry_budget_is_atomic(monkeypatch: pytest.MonkeyPatch) -> None:
+    stat = InferenceBackendStats(backend_name="pool")
+    update = _frontier("task", "René")
+    limit = len(stat.model_dump_json().encode()) + len(update.model_dump_json().encode())
+    monkeypatch.setattr("swarmlab.cluster.coordinator._MAX_RETAINED_TELEMETRY_BYTES", 6 * limit)
+    with ClusterCoordinatorServer(_six_node_roster(), auth_token="test") as coord:
+
+        def post(payload: NodeHeartbeatPayload) -> tuple[int, bytes]:
+            return _http_request(
+                f"{coord.url}/api/heartbeat",
+                method="POST",
+                headers={"Authorization": "Bearer test"},
+                body=payload.model_dump_json().encode(),
+            )
+
+        node = NodeTelemetry(node_id="node-1", status="offline")
+        exact = NodeHeartbeatPayload(
+            node=node, inference_stats=(stat, stat), frontier_updates=(update,)
+        )
+        assert post(exact)[0] == 200
+        rollout = RolloutTelemetry(
+            rollout_id="roll",
+            node_id=node.node_id,
+            problem_id="task",
+            worker_slot="slot",
+            model_name="model",
+            phase=RolloutPhase.THINKING,
+            updated_at=update.updated_at,
+        )
+        # Change both records but grow the combined UTF-8 representation by only one byte.
+        changed = stat.model_copy(update={"active_requests": 1})
+        stream = coord.store.subscribe()
+        assert stream is not None
+        before = datetime.now(UTC)
+        status, body = post(
+            NodeHeartbeatPayload(
+                node=NodeTelemetry(node_id=node.node_id, status="online"),
+                rollouts=(rollout,),
+                inference_stats=(changed,),
+                frontier_updates=(_frontier("task", "René2"),),
+            )
+        )
+        assert status == 413
+        assert json.loads(body)["error"] == "heartbeat_accepted_records_refused_node_byte_limit"
+        snapshot = coord.store.snapshot()
+        assert snapshot.nodes[0].status == "online"
+        received = snapshot.nodes[0].last_heartbeat_at
+        assert received is not None and received >= before
+        assert snapshot.active_rollouts == (rollout,)
+        frame = stream.get_nowait()
+        assert frame and rollout.model_dump_json() in frame
+        coord.store.unsubscribe(stream)
+        assert snapshot.inference_backends == (stat,)
+        assert snapshot.frontier == (update,)
+        other = NodeTelemetry(node_id="node-2", status="online")
+        assert (
+            post(
+                NodeHeartbeatPayload(
+                    node=other, inference_stats=(InferenceBackendStats(backend_name="peer"),)
+                )
+            )[0]
+            == 200
+        )
+        assert len(coord.store.snapshot().inference_backends) == 2
+
+
+def test_telemetry_key_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = (NodeTelemetry(node_id=f"node-{i}", status="online") for i in (1, 2))
+    first, second = _frontier("task", "A"), _frontier("task", "B")
+    limit = len(first.model_dump_json().encode())
+    monkeypatch.setattr("swarmlab.cluster.coordinator._MAX_RETAINED_TELEMETRY_BYTES", 6 * limit)
+    store = ClusterStateStore(_six_node_roster())
+    for node, record in ((a, first), (b, second), (a, first)):
+        snap = store.record_heartbeat(NodeHeartbeatPayload(node=node, frontier_updates=(record,)))
+        assert snap.frontier == (record,)
+        assert store._retained_by_node[node.node_id] == limit
+        assert sum(store._retained_by_node.values()) == limit
+    # A failed takeover cannot credit the old owner or replace the old record.
+    with pytest.raises(TelemetryCapacityError):
+        store.record_heartbeat(
+            NodeHeartbeatPayload(node=b, frontier_updates=(_frontier("task", "BB"),))
+        )
+    assert store.snapshot().frontier == (first,)
+    assert store._retained_by_node == {a.node_id: limit, b.node_id: 0}
+
+
+@pytest.mark.parametrize("cap", [4, 8])
+def test_telemetry_recount(monkeypatch: pytest.MonkeyPatch, cap: int) -> None:
+    rng = random.Random(1249)
+    slots = max(6, cap)
+    budget = 900
+    monkeypatch.setattr(
+        "swarmlab.cluster.coordinator._MAX_RETAINED_TELEMETRY_BYTES", budget * slots
+    )
+    store = ClusterStateStore(_six_node_roster(), allow_dynamic_nodes=True, max_dynamic_nodes=cap)
+    # Independent oracle: rebuild the entire proposed store and recount every owner's bytes.
+    records: dict[tuple[str, str], tuple[str, InferenceBackendStats | FrontierUpdate]] = {}
+    expected: dict[str, int] = {}
+    for step in range(500):
+        writer = f"node-{rng.randint(1, slots)}"
+        stats = tuple(
+            InferenceBackendStats(backend_name=str(rng.randrange(12)), total_requests=step)
+            for _ in range(rng.randrange(4))
+        )
+        updates = tuple(
+            _frontier(str(rng.randrange(12)), "é" * rng.randint(1, 40))
+            for _ in range(rng.randrange(4))
+        )
+        payload = NodeHeartbeatPayload(
+            node=NodeTelemetry(node_id=writer, status="online"),
+            inference_stats=stats,
+            frontier_updates=updates,
+        )
+        proposed = records.copy()
+        for stat in stats:
+            proposed["backend", stat.backend_name] = writer, stat
+        for update in updates:
+            proposed["frontier", update.problem_id] = writer, update
+        totals: dict[str, int] = {}
+        for owner, record in proposed.values():
+            totals[owner] = totals.get(owner, 0) + len(record.model_dump_json().encode())
+        if totals.get(writer, 0) > budget:
+            with pytest.raises(TelemetryCapacityError):
+                store.record_heartbeat(payload)
+        else:
+            store.record_heartbeat(payload)
+            records, expected = proposed, totals
+        assert {k: v for k, v in store._retained_by_node.items() if v} == expected, step
+        snapshot = store.snapshot()
+        assert {s.backend_name: s for s in snapshot.inference_backends} == {
+            k: r for (kind, k), (_, r) in records.items() if kind == "backend"
+        }, step
+        assert {f.problem_id: f for f in snapshot.frontier} == {
+            k: r for (kind, k), (_, r) in records.items() if kind == "frontier"
+        }, step
+
+
+def test_cluster_state_store_rejects_non_int_max_dynamic_nodes() -> None:
+    roster = _six_node_roster()
+    for bad in (True, False, 0, -1, 1.5, "4"):
+        with pytest.raises(ValueError, match="max_dynamic_nodes must be an integer >= 1"):
+            ClusterStateStore(roster, max_dynamic_nodes=cast(int, bad))
+    store = ClusterStateStore(roster, allow_dynamic_nodes=True, max_dynamic_nodes=1)
+    assert store._max_dynamic_nodes == 1
+
+
+def _drain_sse_snapshots(stream: queue.Queue[str | None]) -> list[ClusterStateSnapshot | None]:
+    items: list[ClusterStateSnapshot | None] = []
+    while True:
+        try:
+            frame = stream.get_nowait()
+        except queue.Empty:
+            break
+        if frame is None:
+            items.append(None)
+            continue
+        data_lines = [line[6:] for line in frame.splitlines() if line.startswith("data: ")]
+        assert len(data_lines) == 1
+        items.append(ClusterStateSnapshot.model_validate_json(data_lines[0]))
+    return items
+
+
+def test_concurrent_heartbeat_sse_suppresses_stale_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Restrict per-node budget so we can also exercise capacity-refusal SSE updates.
+    monkeypatch.setattr("swarmlab.cluster.coordinator._MAX_RETAINED_TELEMETRY_BYTES", 60)
+    store = ClusterStateStore(_six_node_roster())
+    stream = store.subscribe()
+    assert stream is not None
+
+    real_format = coordinator_mod._format_sse_event
+    pause_gate = threading.Event()
+    entered_gate = threading.Event()
+    pause_next = False
+    hook_lock = threading.Lock()
+
+    def gated_format(event_name: str, data: str) -> str:
+        nonlocal pause_next
+        should_pause = False
+        with hook_lock:
+            if pause_next:
+                pause_next = False
+                should_pause = True
+        if should_pause:
+            entered_gate.set()
+            assert pause_gate.wait(timeout=5.0)
+        return real_format(event_name, data)
+
+    monkeypatch.setattr(coordinator_mod, "_format_sse_event", gated_format)
+
+    def run_interleaved(
+        first_payload: NodeHeartbeatPayload,
+        second_payload: NodeHeartbeatPayload,
+        *,
+        expect_capacity_error: bool = False,
+    ) -> None:
+        nonlocal pause_next
+        pause_gate.clear()
+        entered_gate.clear()
+        with hook_lock:
+            pause_next = True
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                store.record_heartbeat(first_payload)
+            except BaseException as exc:  # pragma: no cover - asserted below
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t1.start()
+        assert entered_gate.wait(timeout=5.0)
+
+        if expect_capacity_error:
+            with pytest.raises(TelemetryCapacityError):
+                store.record_heartbeat(second_payload)
+        else:
+            snap2 = store.record_heartbeat(second_payload)
+            assert snap2.total_active_microvms == second_payload.node.active_microvms
+
+        pause_gate.set()
+        t1.join(timeout=5.0)
+        assert not t1.is_alive()
+        if expect_capacity_error:
+            assert len(errors) == 1 and isinstance(errors[0], TelemetryCapacityError)
+        else:
+            assert errors == []
+
+    # 1. Normal concurrent heartbeats: HB1 (vms=1) paused during SSE formatting while
+    # HB2 (vms=2) completes. Subscriber must never see stale [2, 1].
+    run_interleaved(
+        NodeHeartbeatPayload(
+            node=NodeTelemetry(node_id="node-1", status="online", active_microvms=1)
+        ),
+        NodeHeartbeatPayload(
+            node=NodeTelemetry(node_id="node-1", status="online", active_microvms=2)
+        ),
+    )
+    snaps = _drain_sse_snapshots(stream)
+    assert [s.total_active_microvms for s in snaps if s is not None] == [2]
+    assert store.snapshot().total_active_microvms == 2
+
+    # 2. Capacity-refusal heartbeats: liveness/rollout SSE updates still obey monotonic
+    # generation suppression even when both heartbeats raise TelemetryCapacityError.
+    oversized = (_frontier("oversized-task", "x" * 120),)
+    run_interleaved(
+        NodeHeartbeatPayload(
+            node=NodeTelemetry(node_id="node-1", status="online", active_microvms=3),
+            frontier_updates=oversized,
+        ),
+        NodeHeartbeatPayload(
+            node=NodeTelemetry(node_id="node-1", status="online", active_microvms=4),
+            frontier_updates=oversized,
+        ),
+        expect_capacity_error=True,
+    )
+    refusal_snaps = _drain_sse_snapshots(stream)
+    assert [s.total_active_microvms for s in refusal_snaps if s is not None] == [4]
+    assert store.snapshot().total_active_microvms == 4
+
+    # 3. Close-subscribers races with in-flight publish: stale frame cannot arrive after None.
+    pause_gate.clear()
+    entered_gate.clear()
+    with hook_lock:
+        pause_next = True
+    close_errors: list[BaseException] = []
+
+    def close_worker() -> None:
+        try:
+            store.record_heartbeat(
+                NodeHeartbeatPayload(
+                    node=NodeTelemetry(node_id="node-1", status="online", active_microvms=5)
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - asserted below
+            close_errors.append(exc)
+
+    t3 = threading.Thread(target=close_worker)
+    t3.start()
+    assert entered_gate.wait(timeout=5.0)
+    store.close_subscribers()
+    pause_gate.set()
+    t3.join(timeout=5.0)
+    assert not t3.is_alive()
+    assert close_errors == []
+    assert _drain_sse_snapshots(stream) == [None]
 
 
 def test_six_node_coordinator_state_heartbeats_and_sse_stream() -> None:

@@ -2362,6 +2362,16 @@ def test_rust_lexer_confusion_real_flashprove_targets() -> None:
         assert not gate.inspect(p_fast, udiff("proved/fast/simd.rs", simd_rs, after_simd)).ok
 
 
+def _scan_cpu(check: Callable[[], None]) -> float:
+    # Compare the best of three checker CPU samples, independent of host scheduling.
+    best = float("inf")
+    for _ in range(3):
+        start = time.thread_time()
+        check()
+        best = min(best, time.thread_time() - start)
+    return best
+
+
 def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
     for sample in (
         (
@@ -2376,27 +2386,34 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
             expected = frozenset(o for o, c in view.spans if o < pos <= c)
             assert view.opens(pos) == expected, (sample, pos)
 
-    wide = "\n".join(f"mod m{i} {{ fn f{i}() {{ let x = {i}; }} }}" for i in range(4000))
-    wide += "\n#[test] fn t() { assert!(true); }\n"
-    t0 = time.monotonic()
-    big = _RustView(wide)
-    assert big.spans is not None
-    for o, _ in big.spans:
-        _ = big.opens(o)
-    assert time.monotonic() - t0 < 1.5
+    def wide_cost(n: int) -> float:
+        wide = "\n".join(f"mod m{i} {{ fn f{i}() {{ let x = {i}; }} }}" for i in range(n))
+        wide += "\n#[test] fn t() { assert!(true); }\n"
 
-    # Closed subtrees within the depth limit followed by many `use` queries must skip closed spans.
+        def check() -> None:
+            big = _RustView(wide)
+            assert big.spans is not None
+            for o, _ in big.spans:
+                _ = big.opens(o)
+
+        return _scan_cpu(check)
+
     base_test = "#[test]\nfn t() { my_mac!(); }\n"
-    towers = ("{" * 200 + "}" * 200) * 250 + "\n" + ("use a::*;\n" * 2000) + base_test
-    t1 = time.monotonic()
-    assert rust_tests_preserved(base_test, towers)
-    assert time.monotonic() - t1 < 2.0
 
-    # Nesting beyond _MAX_RUST_DELIMITER_DEPTH fails closed quickly.
-    too_deep = "{" * 50_000 + "}" * 50_000 + "\n" + ("use a::*;\n" * 2000) + base_test
-    t2 = time.monotonic()
-    assert not rust_tests_preserved(base_test, too_deep)
-    assert time.monotonic() - t2 < 2.0
+    def nested_cost(n: int, *, deep: bool) -> float:
+        # Closed towers must skip closed spans; excessive nesting must fail closed.
+        braces = ("{" * (200 * n) + "}" * (200 * n)) if deep else ("{" * 200 + "}" * 200) * n
+        body = braces + "\n" + ("use a::*;\n" * (8 * n)) + base_test
+
+        def check() -> None:
+            assert rust_tests_preserved(base_test, body) == (not deep)
+
+        return _scan_cpu(check)
+
+    # Five times the input should cost much less than 25 times the CPU.
+    assert wide_cost(4000) < 12 * wide_cost(800)
+    for deep in (False, True):
+        assert nested_cost(250, deep=deep) < 12 * nested_cost(50, deep=deep)
 
 
 def test_rust_substantive_token_change_inside_string_with_slashes() -> None:
@@ -2741,16 +2758,14 @@ def test_rust_in_lean_shebang_limit_boundary_and_scaling(
     # Scaling check: 10x more `#!` lines must fail closed linearly, not O(N^2) (100x).
     small_diff = _new_file_diff("proved/FV/Proof/s1.lean", ["#!"] * 500)
     large_diff = _new_file_diff("proved/FV/Proof/s2.lean", ["#!"] * 5000)
-    t0 = time.perf_counter()
-    dec_small = gate.inspect(problem, small_diff)
-    dt_small = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    dec_large = gate.inspect(problem, large_diff)
-    dt_large = time.perf_counter() - t1
-    assert not dec_small.ok and dec_small.verdict == Verdict.REJECTED_VACUOUS
-    assert not dec_large.ok and dec_large.verdict == Verdict.REJECTED_VACUOUS
-    assert dt_large < max(dt_small * 25.0, 0.5)
-    assert dt_large < 2.0
+
+    def check(diff: str) -> None:
+        dec = gate.inspect(problem, diff)
+        assert not dec.ok and dec.verdict == Verdict.REJECTED_VACUOUS
+
+    check(large_diff)  # Exercise the real scan deadline before measuring checker CPU.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
+    assert _scan_cpu(lambda: check(large_diff)) < 25 * _scan_cpu(lambda: check(small_diff))
 
 
 def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
@@ -2843,16 +2858,14 @@ def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
             "}",
         ],
     )
-    t0 = time.perf_counter()
-    res_s = gate.inspect(problem, d_small)
-    dt_s = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    res_l = gate.inspect(problem, d_large)
-    dt_l = time.perf_counter() - t1
-    assert not res_s.ok and res_s.verdict == Verdict.REJECTED_HOSTILE
-    assert not res_l.ok and res_l.verdict == Verdict.REJECTED_HOSTILE
-    assert dt_l < max(dt_s * 20.0, 0.5)
-    assert dt_l < 2.0
+
+    def check(diff: str) -> None:
+        dec = gate.inspect(problem, diff)
+        assert not dec.ok and dec.verdict == Verdict.REJECTED_HOSTILE
+
+    check(d_large)  # Exercise the real scan deadline before measuring checker CPU.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
+    assert _scan_cpu(lambda: check(d_large)) < 20 * _scan_cpu(lambda: check(d_small))
 
     # At-limit D=256 scaling check (8x items -> linear, well below 64x).
     s_at = (
@@ -2871,13 +2884,11 @@ def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
         + "}" * inner_ok
         + "\n}\n"
     )
-    t2 = time.perf_counter()
-    assert rust_tests_preserved(base_test, s_at)
-    dt_at_s = time.perf_counter() - t2
-    t3 = time.perf_counter()
-    assert rust_tests_preserved(base_test, l_at)
-    dt_at_l = time.perf_counter() - t3
-    assert dt_at_l < max(dt_at_s * 16.0, 0.3)
+
+    def preserved(body: str) -> None:
+        assert rust_tests_preserved(base_test, body)
+
+    assert _scan_cpu(lambda: preserved(l_at)) < 16 * _scan_cpu(lambda: preserved(s_at))
 
 
 def test_repeated_macro_use_gate_and_scaling(
@@ -2886,23 +2897,24 @@ def test_repeated_macro_use_gate_and_scaling(
     problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
     gate = PatchGuardGate(mirror=tmp_path / "repo")
 
-    diff = _new_file_diff("verifier/src/macro_use.rs", ["#[macro_use]"] * 3000 + ["mod a {}"])
-    t0 = time.perf_counter()
-    dec = gate.inspect(problem, diff)
-    assert not dec.ok and dec.verdict == Verdict.REJECTED_HOSTILE
-    assert time.perf_counter() - t0 < 1.0
+    def diff(n: int) -> str:
+        return _new_file_diff("verifier/src/macro_use.rs", ["#[macro_use]"] * n + ["mod a {}"])
 
-    # Direct rust_tests_preserved scaling check: 6x more attributes must scale linearly (<< 36x).
+    def rejected(patch: str) -> None:
+        dec = gate.inspect(problem, patch)
+        assert not dec.ok and dec.verdict == Verdict.REJECTED_HOSTILE
+
+    def preserved(body: str) -> None:
+        assert rust_tests_preserved(body, body)
+
+    small, large = diff(500), diff(3000)
+    rejected(large)  # Keep the real subprocess check, but do not time interpreter startup.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
+    # Six times the attributes should cost about 6x, not 36x, on each path independently.
+    assert _scan_cpu(lambda: rejected(large)) < 12 * _scan_cpu(lambda: rejected(small))
     body_s = "#[macro_use]\n" * 500 + "mod a {}\n"
     body_l = "#[macro_use]\n" * 3000 + "mod a {}\n"
-    t1 = time.perf_counter()
-    assert rust_tests_preserved(body_s, body_s)
-    dt_s = time.perf_counter() - t1
-    t2 = time.perf_counter()
-    assert rust_tests_preserved(body_l, body_l)
-    dt_l = time.perf_counter() - t2
-    assert dt_l < max(dt_s * 12.0, 0.25)
-    assert dt_l < 1.0
+    assert _scan_cpu(lambda: preserved(body_l)) < 9 * _scan_cpu(lambda: preserved(body_s))
 
 
 def _slow_item_start(code: str, pos: int) -> int:

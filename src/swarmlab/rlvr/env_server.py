@@ -30,10 +30,16 @@ Capacity and exposure invariants:
   when a pair is unavailable. ``allow_same_node_witness`` is a
   single-node debugging override capped at ``LIMITED`` without acceptance.
 - /env/reset returns 422 for permanent task or mirror misconfiguration and 503 for
-  transient preflight or capacity failures. verifiers_rollout_adapter re-raises
-  422 and masks 503 as untrainable.
+  transient preflight or capacity failures. It returns 429 when max_envs is reached.
+- verifiers_rollout_adapter masks the failure of one environment as an untrainable
+  sample: every 5xx, 429, and after a successful reset also 404, 409 and 410
+  (environment gone, busy or closing). An unknown task (404 at reset), 400, 401,
+  413 and 422 are caller errors and are re-raised.
 - The first /env/score freezes the episode (done = True). Later /env/step calls
   return episode_done even across a 502 or 503 score retry.
+- An environment is idle from the end of its last operation, not from its start.
+- A step is not idempotent. If its reply is lost, the command has still run, and
+  a client that sends the step again runs it again.
 - A finished verification is kept on its environment until the ledger commits it.
   When the ledger stays unavailable, /env/score returns 503 and a retry publishes
   the same evidence under the same publication ID, without another Witness replay.
@@ -62,8 +68,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
+from http.client import HTTPException, InvalidURL
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import IO, Literal, cast
@@ -88,6 +95,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
 )
 from swarmlab.contracts.ledger_db import PUBLICATION_LOCK_TIMEOUT_S, LedgerUnavailableError
+from swarmlab.core.rlvr_env import Env, transition
 from swarmlab.core.rlvr_session import Lifecycle, Session
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
@@ -130,6 +138,8 @@ _ENV_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _STEP_CHARS = 16_000
 # A verified score may still commit this long after a stop or close was requested.
 _STOP_PUBLISH_GRACE_S = 5.0
+# After a successful reset these mean that this one environment is gone, busy or closing.
+_LOST_ENV_STATUSES = frozenset({404, 409, 410})
 
 
 class RLVREnvError(RuntimeError):
@@ -210,10 +220,14 @@ class _Reservation:
     """One logical work/witness pair. All transitions hold the registry lock."""
 
     state: Session = field(default_factory=Session)
+    protocol: Env = field(default_factory=Env)
 
     def advance(self, op: str) -> None:
         node = 0 if op in ("stop", "stopped") else 1
         self.state = Lifecycle().step(self.state, (op, node))
+        if self.state.closing:
+            # The only join of both reducers: close and stop fence the environment too.
+            self.protocol = transition(self.protocol, "close", limit=0).post
 
 
 @dataclass(frozen=True)
@@ -240,8 +254,6 @@ class EnvSession:
     max_turns: int
     created: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
-    turns: int = 0
-    done: bool = False
     finish_summary: str = ""
     steps: list[ToolStep] = field(default_factory=list[ToolStep])
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -250,14 +262,31 @@ class EnvSession:
     witness: NodeState | None = None
     witness_binding: WitnessReservation = field(default_factory=WitnessReservation)
     reservation: _Reservation = field(default_factory=_Reservation)
-    closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_id: str = ""
     session_base_sha: str | None = None
 
     @property
+    def protocol(self) -> Env:
+        return self.reservation.protocol
+
+    @property
     def closing(self) -> bool:
-        return self.reservation.state.closing
+        return self.protocol.closing
+
+    @property
+    def turns(self) -> int:
+        return self.protocol.turns
+
+    def apply(self, op: str) -> bool:
+        """Put one event to the reducer. Every caller holds the registry lock."""
+        outcome = transition(self.protocol, op, limit=self.max_turns)
+        self.reservation.protocol = outcome.post
+        return outcome.accepted
+
+    def advance(self, op: str) -> None:
+        if not self.apply(op):
+            raise RuntimeError(f"environment protocol refused {op}")
 
 
 class RLVREnvServer:
@@ -612,28 +641,51 @@ class RLVREnvServer:
         }
         return env, payload
 
-    def _finish_operation(self, env: EnvSession) -> None:
-        env.lock.release()
-        # If shutdown timed out on this operation, finish its cleanup now.
-        if self._stop.is_set():
-            with contextlib.suppress(RLVREnvError):
-                self.close(env.env_id)
+    def _advance(self, env: EnvSession, op: str) -> None:
+        with self._lock:
+            env.advance(op)
+
+    @contextlib.contextmanager
+    def _operation(self, env: EnvSession, op: str) -> Generator[str]:
+        """Run a step or score. The caller has taken env.lock, this releases it.
+
+        Yields the first remote call, or "" if none is needed. The idle time starts at the
+        very end, also after an exception. A refused operation does not restart it.
+        """
+        begun = False
+        try:
+            with self._lock:
+                if not env.apply(op):
+                    raise RLVREnvError("environment closed", 410)
+                begun = True
+                if op == "score" and env.protocol.call and env.reservation.state.phase != "scoring":
+                    env.reservation.advance("score")
+                call = env.protocol.call
+            yield call
+        finally:
+            with self._lock:
+                env.apply("fail")  # Refused if the call has already ended with a result.
+                if begun:
+                    env.touched = time.monotonic()
+            env.lock.release()
+            # If shutdown timed out on this operation, finish its cleanup now.
+            if self._stop.is_set():
+                with contextlib.suppress(RLVREnvError):
+                    self.close(env.env_id)
 
     def step(self, env_id: str, action: object) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=1.0):
             raise RLVREnvError("environment busy", 409)
-        try:
-            if env.closed or env.closing:
-                raise RLVREnvError("environment closed", 410)
-            env.touched = time.monotonic()
-            if env.done:
+        with self._operation(env, "step") as call:
+            if not call:
                 return {
                     "observation": "episode is done; call /env/score",
                     "reward": 0.0,
                     "done": True,
                     "info": {"turn": env.turns, "error": "episode_done"},
                 }
+            finished = False
             parsed = parse_env_action(action)
             if parsed is None:
                 observation = "error: no valid tool call; use one of " + ", ".join(TOOL_NAMES)
@@ -650,10 +702,10 @@ class RLVREnvServer:
                 exit_code, duration = result.exit_code, result.duration_ms
                 info = {"tool": name, "ok": ok, "exit_code": exit_code}
                 if result.finished:
-                    env.done = True
+                    finished = True
                     env.finish_summary = result.summary
                     info["finished"] = True
-            env.turns += 1
+            self._advance(env, "step_finish" if finished else "step_ok")
             info["turn"] = env.turns
             env.steps.append(
                 ToolStep(
@@ -668,29 +720,20 @@ class RLVREnvServer:
             env.transcript.append(
                 {"turn": env.turns, "action": action, "observation": _scrub(observation)}
             )
-            if env.turns >= env.max_turns and not env.done:
-                env.done = True
+            done = env.protocol.frozen
+            if done and not finished:
                 info["truncated"] = True
-            return {"observation": observation, "reward": 0.0, "done": env.done, "info": info}
-        finally:
-            self._finish_operation(env)
+            return {"observation": observation, "reward": 0.0, "done": done, "info": info}
 
     def score(self, env_id: str) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=5.0):
             raise RLVREnvError("environment busy", 409)
-        try:
-            with self._lock:
-                if env.closed or env.closing:
-                    raise RLVREnvError("environment closed", 410)
-                if env.scored is not None:
-                    return env.scored
-                if env.reservation.state.phase != "scoring":
-                    env.reservation.advance("score")
-            env.touched = time.monotonic()
-            env.done = True  # Freeze steps even if the diff needs a retry.
-            if env.pending is not None:
-                scored = self._publish_score(env, env.pending)
+        with self._operation(env, "score") as call:
+            if not call:
+                return cast(dict[str, object], env.scored)
+            if call == "publish":
+                scored = self._publish_score(env, cast(_PendingScore, env.pending))
             else:
                 scored = self._verify_score(env)
             scored["learning_reward"] = scored["reward"]
@@ -699,12 +742,11 @@ class RLVREnvServer:
                 self._pool.release(env.witness, failed=env.witness_binding.failed, witness=True)
                 env.witness = None
             with self._lock:
+                env.advance("commit" if env.protocol.call == "publish" else "diff_final")
                 env.reservation.advance("finish")
                 env.scored = scored
                 env.pending = None
             return scored
-        finally:
-            self._finish_operation(env)
 
     def _verify_score(self, env: EnvSession) -> dict[str, object]:
         try:
@@ -810,6 +852,7 @@ class RLVREnvServer:
                 )
             return (env.witness or env.node).client
 
+        self._advance(env, "diff_ok")
         receipt, trace = verify_with_remote_witness(
             problem,
             attempt,
@@ -839,6 +882,7 @@ class RLVREnvServer:
         )
         # Kept before the first try, so every score retry publishes this same evidence.
         env.pending = _PendingScore(uuid.uuid4().hex, attempt, receipt, trace, steps)
+        self._advance(env, "verified")
         return self._publish_score(env, env.pending)
 
     def _publish_score(self, env: EnvSession, pending: _PendingScore) -> dict[str, object]:
@@ -876,7 +920,6 @@ class RLVREnvServer:
                 check=check,
             )
         except LedgerUnavailableError as exc:
-            env.touched = time.monotonic()  # A long wait must not make the retry look idle.
             raise RLVREnvError(f"{exc.reason}; retry score", 503) from exc
         reward = learning_reward(problem, receipt, self._evidence_floor)
         gate_rejected = not trace.gate.ok
@@ -959,19 +1002,21 @@ class RLVREnvServer:
             with self._lock:
                 if self._envs.get(env_id) is not env:
                     return False
-                if (
-                    only_if_stale
-                    and not env.closing
-                    and time.monotonic() - env.touched <= self._ttl
-                ):
-                    return False
-                if not env.closing:
+                if time.monotonic() - env.touched > self._ttl:
+                    env.apply("tick")
+                if not env.apply("drain"):
+                    # Still open, so this is the reaper. A close or stop marks it closing first.
+                    if not env.apply("reap"):
+                        return False
                     env.reservation.advance("close")
-                env.closed = True
                 del self._envs[env_id]
+            ok = False
             try:
-                return self._release_session(env.node, env.session_id, env.witness)
+                ok = self._release_session(env.node, env.session_id, env.witness)
+                return ok
             finally:
+                with self._lock:
+                    env.apply("deleted" if ok else "fail")
                 self._release_slot(env.reservation)
         finally:
             env.lock.release()
@@ -1122,6 +1167,10 @@ class RLVREnvClient:
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read(4096).decode("utf-8", errors="replace")
+            except (OSError, HTTPException) as error:
+                raise RLVREnvError(
+                    f"incomplete error body: {type(error).__name__}", exc.code
+                ) from None
             finally:
                 exc.close()
             message = body
@@ -1131,7 +1180,9 @@ class RLVREnvClient:
                     error = cast(dict[str, object], parsed).get("error")
                     message = error if isinstance(error, str) else body
             raise RLVREnvError(_scrub(message, 300), exc.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except InvalidURL:
+            raise
+        except (OSError, HTTPException) as exc:
             raise RLVREnvError(f"env server unreachable: {type(exc).__name__}", 503) from None
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise RLVREnvError("env server response too large", 502)
@@ -1181,9 +1232,12 @@ def verifiers_rollout_adapter(
     ``policy(messages)`` returns either assistant text (JSON action protocol)
     or an assistant message dict (``{"role": "assistant", "content": ...,
     "tool_calls": [...]}``). The return value has ``prompt``, ``completion``
-    (OpenAI chat messages), ``reward`` (null on infrastructure failures),
+    (OpenAI chat messages), ``env_id`` (null when no environment was allocated),
+    ``reward`` (null on infrastructure failures),
     ``trainable`` (drop the sample when false), and ``info``
     (the full ``/env/score`` payload including the anti-vacuity audit).
+    A full server and a lost, busy or closing environment give an untrainable
+    record, so one rollout cannot abort a batch. Caller errors are raised.
 
     Exact integration hook (no ML dependency inside SwarmLab)::
 
@@ -1249,7 +1303,8 @@ def verifiers_rollout_adapter(
                 break
         scored = client.score(env_id)
     except RLVREnvError as exc:
-        if exc.status < 500:
+        lost = env_id is not None and exc.status in _LOST_ENV_STATUSES
+        if exc.status < 500 and exc.status != 429 and not lost:
             raise
         scored = {
             "error": _scrub(str(exc)),
@@ -1264,6 +1319,7 @@ def verifiers_rollout_adapter(
     reward = scored.get("reward")
     return {
         "task_id": task_id,
+        "env_id": env_id,
         "prompt": prompt,
         "completion": completion,
         "reward": reward,

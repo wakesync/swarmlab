@@ -61,6 +61,7 @@ from pydantic import Field, PlainValidator
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.secret_guard import detect_in_object
+from swarmlab.rsi import _bounded
 from swarmlab.rsi.controlled_ab import Frozen, Pack, canonical, digest
 
 type Row = dict[str, Any]
@@ -566,7 +567,10 @@ def _parent(path: Path) -> Generator[int]:
 
 def _read(path: Path) -> bytes:
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
-    with _parent(path) as parent, os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as src:
+    with (
+        _parent(path) as parent,
+        _bounded.regular(os.open(path.name, flags, dir_fd=parent), "rb") as src,
+    ):
         info = os.fstat(src.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
             raise ValueError("unsafe input")
@@ -710,7 +714,7 @@ def publish(output: Path, result: Row) -> None:
         try:
             for name, body in reports:
                 flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, 0o600, dir_fd=folder), "wb") as dest:
+                with _bounded.regular(os.open(name, flags, 0o600, dir_fd=folder), "wb") as dest:
                     dest.write((body + "\n").encode())
                     dest.flush()
                     os.fsync(dest.fileno())

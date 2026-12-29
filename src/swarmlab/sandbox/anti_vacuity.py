@@ -15,9 +15,8 @@ passing run before it may emit ``Verdict.PASS``:
   literals are stripped by a single-pass scanner so a cheat cannot hide behind
   comment-ordering tricks, and a cheat inside a real comment is not flagged.
 - **Surface C hostile mutants.** :attr:`AntiVacuityConfig.hostile_commands`
-  are executed by the Witness (not here) through the same sandbox backend; any
-  hostile command that exits 0 means the spec admitted a mutant and the
-  candidate is rejected as vacuous.
+  run through the same Witness backend. Only a declared, trusted checker can
+  report admission or rejection. Incomplete judgments fail closed as errors.
 
 Everything in this module is pure: no subprocesses, no network, no filesystem.
 Diagnostics are bounded by :attr:`AntiVacuityConfig.max_diagnostic_bytes` and
@@ -39,6 +38,7 @@ from functools import partial
 from typing import cast
 
 from swarmlab.contracts.fp2 import FP2_CORE, FP2_FAST, FP2_GPU, FP2_INDEX, FP2_PLAN
+from swarmlab.contracts.witness_output import require_hostile_command
 
 __all__ = [
     "AntiVacuityConfig",
@@ -156,9 +156,10 @@ class AntiVacuityConfig:
         for clause in self.required_ensures:
             if not _normalize(strip_dafny_comments(clause)).startswith("ensures "):
                 raise ValueError("required_ensures entries must be 'ensures <expr>' clauses")
-        for command in self.hostile_commands:
+        for index, command in enumerate(self.hostile_commands):
             if not command or not all(arg for arg in command):
                 raise ValueError("hostile_commands entries must be non-empty argv tuples")
+            require_hostile_command(command, index)
         if len(set(self.expected_targets)) != len(self.expected_targets):
             raise ValueError("expected_targets must be unique")
 

@@ -281,6 +281,7 @@ from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_teleme
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.core.relay import witnessed_median
+from swarmlab.rsi import _bounded
 from swarmlab.rsi.bakeoff import paired_test
 from swarmlab.rsi.promotion_gate import MIN_PAIRED_OBSERVATIONS
 
@@ -746,7 +747,12 @@ def _unique(pairs: list[tuple[str, object]]) -> Record:
 def _parse(raw: str | bytes) -> object:
     """Strict JSON: UTF-8, finite numbers and no repeated keys."""
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique)
+    return json.loads(
+        text,
+        parse_float=_bounded.finite,
+        parse_constant=_reject_constant,
+        object_pairs_hook=_unique,
+    )
 
 
 def _loads(raw: str | bytes) -> Record:
@@ -784,7 +790,7 @@ def _need[T](value: T | None) -> T:
 
 def _tail(name: str, parent: int, limit: int) -> tuple[bytes, bool]:
     """Last ``limit`` bytes from the first complete line, and whether anything was cut."""
-    with os.fdopen(_open_file(name, parent), "rb") as stream:
+    with _bounded.regular(_open_file(name, parent), "rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         cut = size > limit
         if cut:
@@ -804,7 +810,7 @@ def _database_image(run: int, name: str) -> bytearray:
                 raise _Unavailable("database is still open or was not closed cleanly")
 
         refuse_sidecars()
-        with os.fdopen(_open_file(path.name, parent), "rb") as stream:
+        with _bounded.regular(_open_file(path.name, parent), "rb") as stream:
             before = os.fstat(stream.fileno())
             if before.st_size > MAX_DB_BYTES:
                 raise _Unavailable("database is over the size limit")

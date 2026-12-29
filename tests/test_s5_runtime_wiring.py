@@ -1317,9 +1317,7 @@ def test_disabled_worker_keeps_the_existing_contract(make_rig: MakeRig) -> None:
     assert rig.exec(sid, "two").status == 404
 
 
-def test_enabled_without_an_engine_never_oversubscribes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_enabled_without_an_engine_never_oversubscribes(tmp_path: Path) -> None:
     daemon = wd.ClusterWorkerDaemon(
         port=0,
         token=TOKEN,

@@ -712,3 +712,24 @@ def test_host_rules_cover_real_tempfile_names(root: Path) -> None:
     for prefix in ("swarmlab-openswarm-", ".site.staging."):
         name = Path(tempfile.mkdtemp(prefix=prefix, dir=root)).name
         assert any(rule.pattern.fullmatch(name) for rule in HOST_SCRATCH_RULES)
+
+
+@pytest.mark.parametrize("extra", [0, 1, 1000])
+def test_tree_depth_is_bounded(root: Path, extra: int) -> None:
+    top = root / "job-deep"
+    top.mkdir()
+    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    for _ in range(hygiene.MAX_TREE_DEPTH + extra):
+        os.mkdir("d", dir_fd=fd)
+        child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.close(fd)
+    try:
+        report = sweep(root)
+        assert (report.removed, report.skipped_unsafe) == ((1, 0) if not extra else (0, 1))
+        assert top.exists() is bool(extra)
+        if extra:
+            assert report.items[0].reason == "nested too deeply"
+    finally:
+        subprocess.run(["rm", "-rf", str(top)], check=True)

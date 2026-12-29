@@ -2750,6 +2750,9 @@ class ClusterWorkerDaemon:
             metric_key=req.metric_key,
             parse_mode=req.parse_mode,
             hostile=req.hostile_parent_nonce is not None,
+            stderr=receipt.stderr,
+            firecracker_rc=receipt.firecracker_rc,
+            hostile_set_sha256=req.hostile_set_sha256,
         )
         receipt_payload = witness_receipt_signing_payload(
             daemon_id=self.daemon_id,

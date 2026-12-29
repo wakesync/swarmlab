@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "specs/quint"
 FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
+ENV = "rlvr_env_protocol"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 RECOVERY = "durable_recovery"
@@ -31,6 +32,7 @@ LIFECYCLES = (
     "gateway_lease_lifecycle",
     "inference_gateway_lifecycle",
     RLVR,
+    ENV,
     TICKET,
     "dm_thin_storage",
     "v2_network_grants",
@@ -39,6 +41,8 @@ LIFECYCLES = (
     "multi_host_witness_quorum",
     "worker_witness_pool",
     HIBERNATION,
+    "witness_attempt",
+    "sandbox_execution",
     RECOVERY,
     HANDOFF,
     ADAPTER_SUBREAPER,
@@ -186,6 +190,13 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {ENV} inv_one_rpc step=unlocked seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_late_work step=closing seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_late_work step=thaw seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_one_evidence step=reverify seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_score_kept step=forget seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_no_early_reap step=clock seed=35 exit=1",
+        f"PASS counterexample {ENV} inv_one_delete step=twice seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_launch_authority step=unfencedStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
@@ -199,6 +210,24 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_terminal_monotonic step=buggyReviveTerminalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_witness_sleep step=buggyWitnessSleepStep seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_order step=skipBind seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_verdict step=scanHostile seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_patch_bound step=otherPatch seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_pass_complete step=skipMutants seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_pass_complete step=ignoreRefusal seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_mutant_conclusive step=countCut seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_evidence step=unchallenged seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_mutant_conclusive step=countInconclusive seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_verdict step=blameCheckerFailure seed=35 exit=1",
+        "PASS counterexample witness_attempt inv_evidence step=unsignedOracle seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_group_stopped step=leaderOnly seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_signal_before_reap step=reapFirst seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_container_gone step=ignoreKept seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_outcome_known step=unknownReturns seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_timeout_sticky step=lateExit seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cut_not_success step=cutPasses seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cancel_no_result step=cancelReturns seed=35 exit=1",
+        "PASS counterexample sandbox_execution inv_cleanup_bounded step=cancelSkips seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_sealed_only step=eagerStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_barrier_atomic step=tornStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_tail_survives step=forgetStep seed=35 exit=1",

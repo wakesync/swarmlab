@@ -35,6 +35,8 @@ from statistics import median
 from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
+from swarmlab.rsi import _bounded
+
 __all__ = [
     "ClusterError",
     "CpuVerdict",
@@ -75,11 +77,43 @@ if len(sys.argv) == 1:
     import ctypes, resource, sqlite3
     print("ready")
     sys.exit(0)
-packed = base64.b64decode(Path(sys.argv[1]).read_bytes(), validate=True)
+import stat, math
+
+def unique(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate key")
+    return obj
+
+def finite(token):
+    n = float(token)
+    if not math.isfinite(n):
+        raise ValueError("nonfinite")
+    return n
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 32 << 20:
+        sys.exit(79)
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        sys.exit(79)
+finally:
+    os.close(fd)
+packed = base64.b64decode(data, validate=True)
 if hashlib.sha256(packed).hexdigest() != sys.argv[2]:
     sys.exit(79)
 os.unlink(sys.argv[1])
-job = json.loads(zlib.decompress(packed))
+decoder = zlib.decompressobj()
+raw = decoder.decompress(packed, (16 << 20) + 1)
+if len(raw) > 16 << 20 or not decoder.eof or decoder.unused_data:
+    sys.exit(79)
+job = decode(raw)
 root = Path(tempfile.mkdtemp())
 for name, text in job["files"].items():
     path = root / name
@@ -115,7 +149,7 @@ def answer(inputs):
     if not payload or len(payload) > 4096:
         return None
     try:
-        envelope = json.loads(payload)
+        envelope = decode(payload)
     except (ValueError, RecursionError):
         return None
     if not isinstance(envelope, dict) or set(envelope) != {"nonce", "value"}:
@@ -257,7 +291,7 @@ class WorkerClient:
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise WorkerFault("worker reply is too large")
         try:
-            parsed: object = json.loads(raw)
+            parsed: object = _bounded.loads(raw)
         except (ValueError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
@@ -337,13 +371,11 @@ class CpuVerdict:
     error: str
 
 
-def _reject_constant(value: str) -> None:
-    raise ValueError(value)
-
-
 def _loads(stdout: str) -> object:
     try:
-        return json.loads(stdout, parse_constant=_reject_constant)
+        if len(stdout) > _MAX_RESPONSE_BYTES:
+            raise ValueError("oversized result")
+        return _bounded.loads(stdout)
     except (ValueError, RecursionError):
         raise WorkerFault("guest sent a malformed result") from None
 
@@ -354,6 +386,8 @@ def parse_cpu_verdict(stdout: str, reps: int) -> CpuVerdict:
     These are the consistency rules of ``cpu_perf_regression.verify_candidate``,
     applied again because the report crossed a trust boundary.
     """
+    if type(reps) is not int or not 1 <= reps <= 10000:
+        raise WorkerFault("invalid repetition count")
     raw = _loads(stdout)
     bad = WorkerFault("guest sent an inconsistent benchmark report")
     fields = {
@@ -391,7 +425,10 @@ def parse_cpu_verdict(stdout: str, reps: int) -> CpuVerdict:
         if not isinstance(row, list) or len(cast(list[Any], row)) != 4:
             raise bad
         a, b, c, d = cast(list[Any], row)
-        if any(type(x) is not int or x <= 0 for x in (a, b, c, d)) or min(a, d) < 100_000:
+        if (
+            any(type(x) is not int or not 0 < x < 2**63 for x in (a, b, c, d))
+            or min(a, d) < 100_000
+        ):
             raise bad
         ratios.append((a + d) / (b + c))
     ratios.sort()
@@ -404,9 +441,11 @@ def parse_cpu_verdict(stdout: str, reps: int) -> CpuVerdict:
 
 def parse_ticket_outputs(stdout: str, cases: int, visible: int) -> list[tuple[object] | None]:
     """Return one entry per case: a 1-tuple with the value, or None for no valid answer."""
+    if type(cases) is not int or type(visible) is not int or not 0 <= visible <= cases <= 50000:
+        raise WorkerFault("invalid case count")
     raw = _loads(stdout)
     bad = WorkerFault("guest sent an inconsistent ticket report")
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or len(cast(list[object], raw)) > cases:
         raise bad
     out: list[tuple[object] | None] = []
     for item in cast(list[object], raw):
@@ -437,6 +476,16 @@ class _Node:
         self.excluded = ""
 
 
+def _pack_job(job: Mapping[str, object]) -> bytes:
+    raw = json.dumps(job, allow_nan=False).encode()
+    if len(raw) > 16 << 20:
+        raise ClusterError("job exceeds size limit")
+    packed = zlib.compress(raw)
+    if len(packed) > 16 << 20:
+        raise ClusterError("compressed job exceeds size limit")
+    return packed
+
+
 class FirecrackerEvaluator:
     """Spread verifications over the eligible nodes, one fresh VM each.
 
@@ -456,10 +505,13 @@ class FirecrackerEvaluator:
         mem_mib: int = 2048,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if not math.isfinite(busy_wait_s) or busy_wait_s < 0:
+        if type(busy_wait_s) not in (int, float) or not 0 <= busy_wait_s <= 86400:
             raise ValueError("capacity wait must be finite and nonnegative")
-        if not clients or per_node < 1 or attempts < 1:
-            raise ValueError("need at least one node, one VM per node and one attempt")
+        if not 1 <= len(clients) <= 4096 or any(
+            type(n) is not int or not 1 <= n <= cap
+            for n, cap in ((per_node, 4096), (attempts, 1024), (vcpus, 1024), (mem_mib, 1 << 24))
+        ):
+            raise ValueError("invalid cluster size, resource or attempt limit")
         if len({client.url for client in clients}) != len(clients):
             raise ValueError("worker URLs must be unique")
         self._nodes = [_Node(client) for client in clients]
@@ -623,7 +675,7 @@ class FirecrackerEvaluator:
         parse: Callable[[str], T],
         validate: Callable[[_Node, T], None] | None = None,
     ) -> T:
-        packed = zlib.compress(json.dumps(job, allow_nan=False).encode())
+        packed = _pack_job(job)
         busy_until = time.monotonic() + self._busy_wait_s
         failures = waits = 0
         avoid: _Node | None = None
@@ -664,6 +716,8 @@ class FirecrackerEvaluator:
         allow_held_out: bool = False,
     ) -> CpuVerdict:
         """Run ``verify_candidate`` in a VM. ``files`` holds the adapter and its pack files."""
+        if type(reps) is not int or not 1 <= reps <= 10000 or len(files) > 4096:
+            raise ValueError("invalid CPU job bounds")
         job = {
             "kind": "cpu",
             "files": dict(files),
@@ -687,6 +741,13 @@ class FirecrackerEvaluator:
         matches: Callable[[int, tuple[object] | None], bool],
     ) -> list[tuple[object] | None]:
         """Collect the candidate's answers. The first ``visible`` inputs always all run."""
+        if (
+            type(visible) is not int
+            or type(public) is not int
+            or not 0 <= public <= len(inputs) <= 50000
+            or not 0 <= visible <= len(inputs)
+        ):
+            raise ValueError("invalid ticket case counts")
         job = {
             "kind": "ticket",
             "files": dict[str, str](),
@@ -705,7 +766,7 @@ class FirecrackerEvaluator:
             reference = dict(job, source=baseline, inputs=list(inputs[:public]), visible=public)
             answers = self._attempt(
                 node,
-                zlib.compress(json.dumps(reference, allow_nan=False).encode()),
+                _pack_job(reference),
                 timeout_s,
                 lambda out: parse_ticket_outputs(out, public, public),
             )
