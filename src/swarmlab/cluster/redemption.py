@@ -21,6 +21,7 @@ from swarmlab.contracts.ticket import (
     strict,
     ticket_id,
 )
+from swarmlab.core import ticket_issuer_outbox as protocol
 
 from .ticket_verify import window
 
@@ -121,10 +122,11 @@ class Store:
         with self.db:
             self.sql("BEGIN IMMEDIATE")
             w = self.sql("SELECT * FROM writer").fetchone()
-            require(w["epoch"] == self.epoch and guard in ("T", "I", "R", "O", "N"))
-            if guard != "T":
-                require(w["fence_acked"] == int(guard != "I"))
-                require(w["admission_open"] == int(guard == "N"))
+            require(
+                protocol.writable(
+                    guard, w["epoch"] == self.epoch, w["fence_acked"], w["admission_open"]
+                )
+            )
             n, prev = self.head()
             require(n < MAX)
             before = self.snapshot()
@@ -156,7 +158,11 @@ class Store:
         require(continuity(self.head()))
         with self.tx("R", "reconcile"):
             # Live executions need the independent adoption protocol; fail closed.
-            require(not self.sql("SELECT 1 FROM admissions WHERE state='committed'").fetchone())
+            require(
+                protocol.adoptable(
+                    {r[0] for r in self.sql("SELECT DISTINCT state FROM admissions")}
+                )
+            )
             self.sql("UPDATE admissions SET owner_epoch=?", (self.epoch,))
         with self.tx("O", "open"):
             self.sql("UPDATE writer SET admission_open=1")

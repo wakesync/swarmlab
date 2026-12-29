@@ -291,6 +291,9 @@ _MAX_LLM_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_ERROR_BODY_BYTES = 4096
 _MAX_DIAGNOSTIC_CHARS = 300
 _TRUNCATION_MARKER = "\n...[truncated {n} chars]...\n"
+# Same text as TRUNCATION_MARKER in src/swarmlab/sandbox/protocol.py, which harness may not
+# import. The guest agent ends stderr with it, and turns exit 0 into 1, when it cut a stream.
+_GUEST_TRUNCATION_MARKER = "swarm-vsock-agent: output truncated"
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_+./@-]+$")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -4431,6 +4434,11 @@ def verify_with_remote_witness(
                         vacuous = f"hostile mutant #{hostile_runs - 1} timed out (failing closed)"
                     elif mutant.exit_code == 0:
                         vacuous = f"hostile mutant #{hostile_runs - 1} was accepted (exit 0)"
+                    elif _GUEST_TRUNCATION_MARKER in mutant.stderr:
+                        # The exit code may hide an acceptance, so this is no rejection.
+                        vacuous = (
+                            f"hostile mutant #{hostile_runs - 1} output was cut (failing closed)"
+                        )
                     if vacuous is not None:
                         break
                     if mutant.signature_hex is not None and mutant.request_nonce is not None:
