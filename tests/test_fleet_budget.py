@@ -647,9 +647,9 @@ def test_read_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return real(*args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", observe)
-    meter.status()
-    meter.stop_reason(starting=False)
-    meter.stop_reason(starting=True)
+    meter.status(required=False)
+    meter.stop_reason(starting=False, required=False)
+    meter.stop_reason(starting=True, required=True)
     assert meter.reserve(0.1)
     meter.settle(0.1, 0.01)
     assert len(timeouts) == 5
@@ -667,7 +667,7 @@ def test_read_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def read() -> None:
         start.wait()
         try:
-            meter.status()
+            meter.status(required=False)
         except SnapshotLockTimeoutError:
             return
         assert writer.is_set()  # The lock was released only once the writer got through.
@@ -694,3 +694,152 @@ def test_read_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             job.result(timeout=1)
     meter.settle(0.1, 0.05)
     assert meter.spent_usd == 0.06
+
+
+def _delay_budget_read(
+    patch: pytest.MonkeyPatch,
+    path: Path,
+    when: Callable[[], bool],
+) -> list[threading.Timer]:
+    """Hold a real exclusive lock longer than the short deadline on exactly one open."""
+    patch.setattr(fleet_budget, "_READ_TIMEOUT_S", 0.02)
+    patch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 2.0)
+    connect = sqlite3.connect
+    timers: list[threading.Timer] = []
+
+    def delay(database: str, **kwargs: Any) -> sqlite3.Connection:
+        if not timers and path.name in str(database) and when():
+            blocker = connect(path, check_same_thread=False)
+            blocker.execute("BEGIN EXCLUSIVE")
+            timer = threading.Timer(0.15, blocker.close)
+            timers.append(timer)
+            timer.start()
+        return connect(database, **kwargs)
+
+    patch.setattr(sqlite3, "connect", delay)
+    return timers
+
+
+def test_refinement_waits_for_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.contracts.harness_policy import HarnessPolicy
+    from test_harness_policy_live_wiring import PolicyAwareClient, _agent
+    from test_two_stage_witness import _tool_turn
+
+    config = fleet_config(tmp_path, None)
+    runner = FleetRunner(config)
+    client = PolicyAwareClient([_tool_turn("finish", {"summary": "pass"})])
+    agent = _agent(
+        tmp_path / "episode",
+        client,
+        policy=HarnessPolicy(
+            continue_after_pass=True, refinement_turns=1, max_turns=4, turn0_brief_enabled=False
+        ),
+    )
+    agent.budget._parent = runner.budget
+    timers = _delay_budget_read(monkeypatch, _record(config.ledger_root), lambda: client.calls > 0)
+    outcome = agent.run()
+    assert timers and outcome.status == "submitted" and outcome.attempt is not None
+    assert outcome.refinement_turns_used == 1 and outcome.turns == 2
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_last_episode_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncertain: bool
+) -> None:
+    config = fleet_config(tmp_path, None)
+    runner = FleetRunner(config, pool=fake_pool())
+    meter = runner._budget
+    original = meter.stop_reason
+    skipped = False
+
+    def check(*, starting: bool, **kwargs: Any) -> str | None:
+        nonlocal skipped
+        if not starting and not skipped:
+            assert runner.summary.episodes_finished == 1
+            assert meter.reserve(0.1)
+
+            def fail(when: str, sql: str) -> None:
+                if uncertain and when == "before" and sql == "COMMIT":
+                    raise sqlite3.OperationalError("database is locked")
+
+            with pytest.MonkeyPatch.context() as patch:
+                _hook(patch, fail)
+                meter.settle(0.1, 0.9)
+            skipped = True
+            raise SnapshotLockTimeoutError("skip the last periodic check")
+        return original(starting=starting, **kwargs)
+
+    monkeypatch.setattr(meter, "stop_reason", check)
+    summary = runner.run()
+    assert skipped and summary.stop_reason == "cluster budget overrun"
+    assert summary.episodes_finished == 1 and meter.overrun_usd == 0.8
+
+
+def test_required_final_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "status.json"
+    config = fleet_config(tmp_path, None, status_path=path)
+    runner = FleetRunner(config, pool=fake_pool())
+    timers = _delay_budget_read(
+        monkeypatch, _record(config.ledger_root), lambda: runner._phase == "stopped"
+    )
+    summary = runner.run()
+    assert timers and summary.stop_reason == "episodes complete"
+    assert json.loads(path.read_text())["summary"]["stop_reason"] == "episodes complete"
+
+
+@pytest.mark.parametrize("phase", ["draining_normal", "stopped"])
+def test_final_timeout_is_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str
+) -> None:
+    # Isolate the stop read: a second timeout in write_status must not mask its loss.
+    status_path = tmp_path / "status.json" if phase == "stopped" else None
+    config = fleet_config(
+        tmp_path, None, status_path=status_path, telemetry_db=tmp_path / "events.db"
+    )
+    runner = FleetRunner(config, pool=fake_pool())
+    timers = _delay_budget_read(
+        monkeypatch, _record(config.ledger_root), lambda: runner._phase == phase
+    )
+    monkeypatch.setattr(fleet_budget, "STARTUP_LOCK_TIMEOUT_S", 0.06)
+    monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=config))
+    monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
+    assert fleet_runner.main(_fleet_args(tmp_path)) == 1
+    assert timers
+    timers[0].join(1)
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["stop_reason"] == "final budget snapshot unavailable"
+    assert runner.summary.infrastructure_error == "snapshot_lock_timeout"
+    from swarmlab.telemetry.store import TelemetryStore
+
+    with TelemetryStore(tmp_path / "events.db") as telemetry:
+        terminal = list(telemetry.iter_events(config.run_id))[-1].payload
+    assert terminal["phase"] == "finished"
+    assert cast(dict[str, object], terminal["summary"])["stop_reason"] == summary["stop_reason"]
+
+
+def test_exhausted_does_not_serialize_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meter = FleetRunner(fleet_config(tmp_path, None))._budget
+    assert meter.reserve(1)
+    reading = threading.Event()
+    release = threading.Event()
+
+    # Hold the completed read just before it returns. A concurrent settlement
+    # must be able to land and the reader must discard its old snapshot.
+    def pause(when: str, sql: str) -> None:
+        if when == "after" and sql == "COMMIT" and not reading.is_set():
+            reading.set()
+            assert release.wait(5)
+
+    _hook(monkeypatch, pause)
+    with ThreadPoolExecutor(3) as pool:
+        check = pool.submit(lambda: meter.exhausted)
+        try:
+            assert reading.wait(2)
+            pool.submit(meter.settle, 1, 0.2).result(timeout=2)
+            status = pool.submit(meter.status, required=False).result(timeout=2)
+            assert status["spent_usd"] == 0.2 and status["held_calls"] == 0
+        finally:
+            release.set()
+        assert not check.result(timeout=2)

@@ -269,6 +269,7 @@ _FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
 )
 BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
 _STATUS_LOCK_TIMEOUT_S = 2.0
+_FINAL_BUDGET_TIMEOUT = "final budget snapshot unavailable"
 _STATUS_RUNS_KEPT = 32
 _JAIL_ERROR = (
     "verified_oracle requires an independent healthy Witness reporting jailed_verify=true "
@@ -1883,6 +1884,7 @@ class FleetRunner:
         # unique across restarts of the same run_id, with or without a board.
         self.generation = secrets.token_hex(4)
         self._phase = "running"
+        self._terminal_budget: dict[str, float | int] | None = None
         self._summary = FleetSummary()
         self._scout_completed = 0
         self._scouting = config.scout_episodes > 0
@@ -2439,7 +2441,10 @@ class FleetRunner:
             frontier=tuple(frontier),
         )
 
-    def status(self) -> dict[str, object]:
+    def status(self, *, required: bool = True) -> dict[str, object]:
+        return self._status_with_budget(self._budget.status(required=required))
+
+    def _status_with_budget(self, budget: dict[str, float | int]) -> dict[str, object]:
         with self._lock:
             summary = self._summary.to_dict()
             pending = self._pending
@@ -2452,7 +2457,7 @@ class FleetRunner:
             "mode": "daemon" if self._config.daemon else "episodes",
             "episodes_target": None if self._config.daemon else self._config.episodes,
             "concurrency": self._config.concurrency,
-            "budget": self._budget.status(),
+            "budget": budget,
             "summary": summary,
             "nodes": [
                 {
@@ -2517,8 +2522,14 @@ class FleetRunner:
         path = self._config.status_path
         if path is None:
             return
+        # Keep the no-argument hook used by status observers. Only a
+        # terminal publication needs a mandatory read and ledger write.
+        final = self._phase == "stopped"
         try:
-            status = self.status()
+            if final and self._terminal_budget is not None:
+                status = self._status_with_budget(self._terminal_budget)
+            else:
+                status = self.status(required=final)
             status["best_scope"] = self._best_scope()
             status["problem_digest"] = self._problem_digest()
             # Siblings share ``path``, so each generation also keeps its own snapshot.
@@ -2526,11 +2537,15 @@ class FleetRunner:
             self._replace_status(own, status)
             _prune_status(own.parent)
             # The ledger write lock only orders the shared snapshot. Nothing is written to it.
-            with transaction(self._config.ledger_root, write=True, timeout=_STATUS_LOCK_TIMEOUT_S):
+            timeout = STARTUP_LOCK_TIMEOUT_S if final else _STATUS_LOCK_TIMEOUT_S
+            with transaction(self._config.ledger_root, write=True, timeout=timeout):
                 self._merge_best(path, status)
                 self._replace_status(path, status)
         except LedgerUnavailableError as exc:
-            logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+            if final:
+                self._final_read_failed(exc)
+            else:
+                logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
 
     def _problem_digest(self) -> str | None:
         """SHA-256 hex digest of the active problem spec(s), or None if unavailable."""
@@ -2650,7 +2665,7 @@ class FleetRunner:
 
     def _budget_stop_check(self, outcome: LiveRunOutcome | None = None) -> None:
         try:
-            reason = self._budget.stop_reason(starting=outcome is None)
+            reason = self._budget.stop_reason(starting=outcome is None, required=outcome is None)
         except SnapshotLockTimeoutError as exc:
             if outcome is None:
                 raise
@@ -3851,6 +3866,25 @@ class FleetRunner:
         logging.getLogger(__name__).error("Worker %s ended with %s", slot, error)
         self._emit("run.lifecycle", {"phase": "warning", "failed_slot": slot, "error_type": error})
 
+    def _final_read_failed(self, exc: LedgerUnavailableError) -> None:
+        logging.getLogger(__name__).error("Final fleet snapshot failed: %s", exc)
+        with self._lock:
+            self._summary.note_infrastructure(exc.reason)
+            if self._summary.stop_reason not in (_JAIL_ERROR, "cluster budget overrun"):
+                self._summary.stop_reason = _FINAL_BUDGET_TIMEOUT
+
+    def _final_budget_check(self) -> None:
+        # The worker, replay and gateway drains are complete. Do not reopen
+        # admission or start another drain just to record the terminal reason.
+        try:
+            reason = self._budget.stop_reason(starting=False, required=True)
+        except SnapshotLockTimeoutError as exc:
+            self._final_read_failed(exc)
+            return
+        if reason:
+            with self._lock:
+                self._summary.stop_reason = self._summary.stop_reason or reason
+
     def _end_reason(self) -> str:
         """Why a run ended that nobody stopped."""
         if self._summary.slot_failures:
@@ -3983,18 +4017,28 @@ class FleetRunner:
                 try:
                     status_stop.set()
                     ticker.join(timeout=5)
+                    self._final_budget_check()
                     with self._lock:
                         self._phase = "stopped"
                         if self._drain_timer is not None:
                             self._drain_timer.cancel()
                         if not self._summary.stop_reason:
                             self._summary.stop_reason = self._end_reason()
+                    # Read before emitting the finished event so a timeout cannot
+                    # publish success. Reuse that read in the terminal write.
+                    if config.status_path is not None:
+                        try:
+                            self._terminal_budget = self._budget.status(required=True)
+                        except SnapshotLockTimeoutError as exc:
+                            self._final_read_failed(exc)
+                    with self._lock:
                         final = self._summary.to_dict()
                     self._emit(
                         "run.lifecycle",
                         {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
                     )
-                    self.write_status()
+                    if config.status_path is None or self._terminal_budget is not None:
+                        self.write_status()
                 except BaseException as cleanup_error:
                     if interrupted is None:
                         raise
@@ -4658,7 +4702,7 @@ class _StatusServer:
                     self._json(200, owner.state_payload())
                 elif path == "/api/fleet":
                     try:
-                        status = owner._runner.status()
+                        status = owner._runner.status(required=False)
                     except SnapshotLockTimeoutError:
                         self._json(503, {"error": "fleet budget busy; retry later"})
                     else:
@@ -5831,7 +5875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
     # Drain normally and keep the summary, but do not report a provider
     # ceiling violation as a successful completion to the caller.
-    return 1 if summary.stop_reason == "cluster budget overrun" else 0
+    return 1 if summary.stop_reason in ("cluster budget overrun", _FINAL_BUDGET_TIMEOUT) else 0
 
 
 if __name__ == "__main__":

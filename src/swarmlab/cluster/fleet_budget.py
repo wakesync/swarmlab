@@ -157,6 +157,7 @@ class FleetBudget(BudgetMeter):
         self._pid = os.getpid()
         self._open: Counter[Fraction] = Counter()
         self._pending = Fraction()
+        self._revision = 0
         # A failed COMMIT may have landed. Never merge an uncertain delta
         # with a later database read or replay it. Keep a local projection
         # from the last confirmed precharge for the terminal status instead.
@@ -248,31 +249,43 @@ class FleetBudget(BudgetMeter):
                 raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}") from exc
             raise self._invalid("lost or unreadable budget record") from exc
 
-    def _snapshot(self, *, starting: bool = False) -> _Balance:
-        # One deadline for the queue AND SQLite, so queued readers cannot
-        # each add another full busy timeout ahead of a settlement.
-        timeout = STARTUP_LOCK_TIMEOUT_S if starting else _READ_TIMEOUT_S
-        deadline = time.monotonic() + timeout
-        if not self._mutex.acquire(timeout=timeout):
-            raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
-        try:
-            if self._unconfirmed:
-                state = self._last
-            else:
-                with self._balance(timeout=max(0.0, deadline - time.monotonic())) as durable:
-                    state = durable
-            return replace(
-                state,
-                spent=state.spent - self._pending,
-                held=state.held - self._pending,
-                calls=state.calls - self._open.total(),
-                reserved=self._pending,
-            )
-        finally:
-            self._mutex.release()
+    def _snapshot(self, *, required: bool) -> _Balance:
+        # Never wait for the database under the mutex: a refinement read
+        # must not block settlement or periodic status. Only combine a read
+        # with local reservations from the same revision. Close the SQLite
+        # transaction before re-taking the mutex (writers take the mutex first).
+        deadline = time.monotonic() + (STARTUP_LOCK_TIMEOUT_S if required else _READ_TIMEOUT_S)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not self._mutex.acquire(timeout=left):
+                raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+            try:
+                if self._unconfirmed:
+                    return self._project(self._last)
+                revision = self._revision
+            finally:
+                self._mutex.release()
+            with self._balance(timeout=max(0.0, deadline - time.monotonic())) as state:
+                pass
+            if not self._mutex.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}")
+            try:
+                if revision == self._revision:
+                    return self._project(state)
+            finally:
+                self._mutex.release()
 
-    def status(self) -> dict[str, float | int]:
-        state = self._snapshot()
+    def _project(self, state: _Balance) -> _Balance:
+        return replace(
+            state,
+            spent=state.spent - self._pending,
+            held=state.held - self._pending,
+            calls=state.calls - self._open.total(),
+            reserved=self._pending,
+        )
+
+    def status(self, *, required: bool = True) -> dict[str, float | int]:
+        state = self._snapshot(required=required)
         return {
             "cap_usd": float(state.cap),
             "spent_usd": round(float(state.spent), 8),
@@ -281,8 +294,8 @@ class FleetBudget(BudgetMeter):
             "overrun_usd": float(state.overrun),
         }
 
-    def stop_reason(self, *, starting: bool) -> str | None:
-        state = self._snapshot(starting=starting)
+    def stop_reason(self, *, starting: bool, required: bool = True) -> str | None:
+        state = self._snapshot(required=required)
         if state.overrun:
             return "cluster budget overrun"
         if state.spent >= state.cap and (not starting or state.cap or state.spent):
@@ -291,11 +304,11 @@ class FleetBudget(BudgetMeter):
 
     @property
     def cap_usd(self) -> float:
-        return float(self._snapshot().cap)
+        return float(self._snapshot(required=True).cap)
 
     @property
     def spent_usd(self) -> float:
-        return float(self._snapshot().spent)
+        return float(self._snapshot(required=True).spent)
 
     @property
     def reserved_usd(self) -> float:
@@ -304,23 +317,23 @@ class FleetBudget(BudgetMeter):
 
     @property
     def held_usd(self) -> float:
-        return float(self._snapshot().held)
+        return float(self._snapshot(required=True).held)
 
     @property
     def held_calls(self) -> int:
-        return self._snapshot().calls
+        return self._snapshot(required=True).calls
 
     @property
     def overrun_usd(self) -> float:
-        return float(self._snapshot().overrun)
+        return float(self._snapshot(required=True).overrun)
 
     @property
     def remaining_usd(self) -> float:
-        return self._snapshot().remaining
+        return self._snapshot(required=True).remaining
 
     @property
     def exhausted(self) -> bool:
-        state = self._snapshot()
+        state = self._snapshot(required=True)
         return state.spent >= state.cap or state.overrun > 0
 
     def reserve(self, amount_usd: float) -> bool:
@@ -336,6 +349,7 @@ class FleetBudget(BudgetMeter):
                 state.spent += amount
                 state.held += amount
                 state.calls += 1
+            self._revision += 1
             self._last = state
             self._open[amount] += 1
             self._pending += amount
@@ -348,6 +362,7 @@ class FleetBudget(BudgetMeter):
                 raise FleetBudgetError("no matching fleet budget reservation")
             # Consume ownership before attempting a refund. Even an uncertain
             # COMMIT cannot be retried against this precharge.
+            self._revision += 1
             self._open[amount] -= 1
             if not self._open[amount]:
                 del self._open[amount]
