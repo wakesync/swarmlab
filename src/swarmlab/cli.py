@@ -206,6 +206,14 @@ def _read_file(path: Path, limit: int = _MAX_BYTES) -> bytes:
 
 
 def _read_input(path: Path, limit: int = _MAX_BYTES) -> bytes:
+    if type(limit) is not int or not 0 <= limit <= _MAX_BYTES:
+        raise ValueError("invalid read limit")
+    return _read_operator_file(path, limit)
+
+
+def _read_operator_file(path: Path, limit: int) -> bytes:
+    if type(limit) is not int or not 0 <= limit <= max(_MAX_BYTES, MAX_RESULTS_BYTES):
+        raise ValueError("invalid read limit")
     # Operator inputs follow normal filesystem semantics, including /dev/stdin.
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
@@ -1186,7 +1194,9 @@ def _cmd_export_trajectories(args: argparse.Namespace) -> int:
 
 def _cmd_import_flashprove(args: argparse.Namespace) -> int:
     results_path = Path(args.results_yaml)
-    parsed = parse_flashprove_results_yaml(_read_input(results_path, MAX_RESULTS_BYTES).decode())
+    parsed = parse_flashprove_results_yaml(
+        _read_operator_file(results_path, MAX_RESULTS_BYTES).decode()
+    )
     baseline = extract_cpu_verifier_baseline(
         parsed,
         result_id=args.result_id,
@@ -1208,12 +1218,13 @@ def _cmd_import_flashprove(args: argparse.Namespace) -> int:
             raise _CliError("problem lock too deep") from exc
         lock_verified = True
 
+    out_path = Path(os.path.realpath(args.out)) if args.out else None
+
     if args.ledger:
         store = LedgerStore(Path(args.ledger), verify_content_ids=True)
         store.save_problem(problem)
 
-    if args.out:
-        out_path = Path(args.out)
+    if out_path is not None:
         _write_file(
             out_path,
             json.dumps(problem.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -1280,7 +1291,8 @@ def _cmd_step_propose(args: argparse.Namespace) -> int:
     else:
         if args.patch_file:
             try:
-                patch_diff = _read_input(Path(args.patch_file)).decode()
+                patch_diff = _read_input(Path(args.patch_file), _MAX_BYTES).decode("utf-8")
+                patch_diff = patch_diff.replace("\r\n", "\n").replace("\r", "\n")
             except OSError as exc:
                 raise _CliError(f"cannot read --patch-file: {exc}") from exc
         elif args.patch is not None:

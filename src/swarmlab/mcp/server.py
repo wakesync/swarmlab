@@ -174,11 +174,9 @@ class McpSession:
         method = request.get("method")
         try:
             validate_tree(request)
-        except UnicodeEncodeError:
-            if method == "tools/call" and id_ok:
-                return _error(request_id, INVALID_PARAMS, "invalid tool arguments")
-            return _error(None, PARSE_ERROR, "invalid JSON")
         except ValueError:
+            if id_ok:
+                return _error(request_id, INVALID_PARAMS, "invalid request data")
             return _error(None, PARSE_ERROR, "invalid JSON")
         if (
             request.get("jsonrpc") != "2.0"
@@ -435,7 +433,7 @@ class _RequestReader(io.RawIOBase):
             start = max(0, len(self.header) - size - 3)
             ends = [
                 pos + len(marker)
-                for marker in (b"\r\n\r\n", b"\n\n")
+                for marker in (b"\r\n\r\n", b"\n\n", b"\n\r\n")
                 if (pos := self.header.find(marker, start)) >= 0
             ]
             if min(ends, default=len(self.header)) > 65536:

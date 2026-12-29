@@ -1,5 +1,6 @@
 """Boundary checks for MCP and CLI inputs."""
 
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from swarmlab import cli
 from swarmlab.mcp import attested, contributor_doctor, demo, prescreen, server
 from swarmlab.mcp._mcp_bounded import read_file
 from swarmlab.mcp.models import McpError
+from swarmlab.sandbox.patch_guard import inspect_unified_diff
 
 PING = b'{"jsonrpc":"2.0","method":"ping","id":1}'
 
@@ -263,10 +265,15 @@ def test_long_frame_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
             + PING.ljust(70000),
             200,
         ),
+        (
+            b"POST /mcp HTTP/1.1\nHost: localhost\nContent-Type: application/json\nContent-Length: 70000\n\r\n"
+            + PING.ljust(70000),
+            200,
+        ),
         (b"POST /mcp HTTP/1.1\r\n" + b"X: a\r\n" * 101 + b"\r\n", 431),
         (b"malformed\r\n\r\n", 400),
     ],
-    ids=["lf-ows", "header-count", "bad-line"],
+    ids=["lf-ows", "mixed", "header-count", "bad-line"],
 )
 def test_http_framing(request_bytes: bytes, status: int) -> None:
     with server.McpHttpServer(("127.0.0.1", 0), Mock(), None) as http:
@@ -336,3 +343,72 @@ def test_fdopen_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(OSError):
         os.fstat(failed.call_args.args[0])
     assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("limit", [-1, True, (8 << 20) + 1])
+def test_invalid_input_limit(tmp_path: Path, limit: int) -> None:
+    with pytest.raises(ValueError, match="invalid read limit"):
+        cli._read_input(tmp_path / "absent", limit)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"])
+def test_patch_newlines(tmp_path: Path, capsys: pytest.CaptureFixture[str], newline: str) -> None:
+    payload = tmp_path / "input.json"
+    payload.write_text(json.dumps({"problem_id": "p", "base_sha": "a" * 40}))
+    patch = tmp_path / "change.diff"
+    diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+    patch.write_bytes(diff.replace("\n", newline).encode())
+    assert cli.main(["step", "propose", "--input", str(payload), "--patch-file", str(patch)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["patch_diff"] == diff
+    assert result["patch_diff_sha256"] == hashlib.sha256(diff.encode()).hexdigest()
+    assert inspect_unified_diff(result["patch_diff"], ("x",), ()).ok
+
+
+@pytest.mark.parametrize("out", ["../x.json", "linkdir/x.json", "linkfile"])
+def test_import_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out: str) -> None:
+    results = Path(__file__).resolve().parent / "fixtures" / "flashprove_results_sample.yaml"
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.chdir(child)
+    target = tmp_path / "x.json"
+    target.write_text("{}")
+    Path("linkfile").symlink_to(target)
+    Path("linkdir").symlink_to(tmp_path)
+    assert (
+        cli.main(
+            [
+                "import-flashprove",
+                "--results-yaml",
+                str(results),
+                "--base-sha",
+                "a" * 40,
+                "--ledger",
+                "ledger",
+                "--out",
+                out,
+            ]
+        )
+        == 0
+    )
+    assert json.loads(target.read_text())["base_sha"] == "a" * 40
+    assert Path("linkfile").is_symlink()
+
+
+@pytest.mark.parametrize("method", ["tools/call", "ping"])
+def test_invalid_params_keep_id(method: str) -> None:
+    value = "[" * 50 + "0" + "]" * 50 if method == "tools/call" else r'"\ud800"'
+    raw = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "abc",
+            "method": method,
+            "params": {"arguments": {"x": json.loads(value)}},
+        }
+    )
+    reply = server.McpSession(Mock(), require_initialize=False).handle(raw.encode())
+    assert (
+        reply
+        and reply["id"] == "abc"
+        and json.loads(server.encode(reply))["error"]["code"] == -32602
+    )
