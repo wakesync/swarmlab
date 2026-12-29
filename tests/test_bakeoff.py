@@ -1,6 +1,6 @@
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -14,7 +14,6 @@ from swarmlab.contracts import (
     ProblemSpec,
     VerificationReceipt,
     compute_attempt_id,
-    compute_receipt_id,
 )
 from swarmlab.rsi import bakeoff
 from swarmlab.rsi.bakeoff import (
@@ -114,7 +113,9 @@ def artifact(
     quorum: int = 3,
     omit: str = "",
     edit: Edit | None = None,
+    batch: Sequence[tuple[float, Edit]] = (),
 ) -> bool:
+    """Run one fake pool. ``batch`` gives each replicate its own receipt, the middle one selected."""
     d = j.directory
 
     def fleet(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -159,22 +160,30 @@ def artifact(
                 verified_at=ts,
             )
         )
+        contract = ProblemSpec.model_validate(problem(p))
         if edit is not None:
-            r = edit(r, ProblemSpec.model_validate(problem(p)), a)
-        key = compute_receipt_id(r)
-        (d / f"ledger/receipts/{key}.json").write_text(
-            r.model_copy(update={"receipt_id": key}).model_dump_json()
-        )
+            r = edit(r, contract, a)
+        samples = [
+            seal(change(r.model_copy(update=dict(metric_value=value)), contract, a))
+            for value, change in batch
+        ] or [seal(r)] * quorum
+        for sample in samples:
+            (d / f"ledger/receipts/{sample.receipt_id}.json").write_text(sample.model_dump_json())
+        r = samples[len(samples) // 2]
+        key = r.receipt_id
         runs = [
             dict(
                 # The live transcript names the run that a signed receipt names.
-                run_id=r.run_id if r.run_id and i == 0 else f"{replay or j.run_id}-{i}",
-                receipt_id=key,
-                metric=metric,
+                run_id=sample.run_id
+                if sample.run_id and (batch or i == 0)
+                else f"{replay or j.run_id}-{i}",
+                receipt_id=sample.receipt_id,
+                metric=sample.metric_value,
             )
-            for i in range(quorum)
+            for i, sample in enumerate(samples)
         ]
-        (d / f"ledger/relay/{j.pack}.json").write_text(json.dumps([[key] * quorum]))
+        relay = [[sample.receipt_id for sample in samples]]
+        (d / f"ledger/relay/{j.pack}.json").write_text(json.dumps(relay))
         (d / f"ledger/transcripts/{aid}.json").write_text(
             json.dumps(
                 dict(
@@ -183,7 +192,7 @@ def artifact(
                     attempt_id=aid,
                     receipt_id=key,
                     problem_id=j.pack,
-                    replicates=quorum,
+                    replicates=len(samples),
                     transcript=dict(witness_runs=runs),
                 )
             )
@@ -209,10 +218,10 @@ def artifact(
                     attempt_id=aid,
                     receipt_id=key,
                     verdict="pass",
-                    metric_value=metric,
+                    metric_value=r.metric_value,
                     security_acceptance=True,
                     evidence_level=int(r.evidence_level),
-                    replicates=quorum,
+                    replicates=len(samples),
                 ),
             ),
             ("vm.lifecycle", dict(phase="deleted")),
@@ -575,6 +584,30 @@ def test_one_signed_run_cannot_fill_a_quorum(tmp_path: Path) -> None:
         ingest(j, p)
 
 
+@pytest.mark.parametrize("level", HIGH)
+def test_signed_quorum_needs_every_sample(tmp_path: Path, level: EvidenceLevel) -> None:
+    s = spec()
+    floor = level.name.lower()
+    p = s.packs[0].model_copy(update=dict(min_witness_replicates=3, evidence_floor=floor))
+    s = s.model_copy(update=dict(packs=(p,)))
+
+    def score(name: str, bad: Edit | None = None, at: int = 0) -> tuple[int, int, float]:
+        j = plan(s, tmp_path / name)[0]
+        batch = [(value, signing(level, f"run-{value}")) for value in (88.0, 90.0, 92.0)]
+        if bad is not None:
+            batch[at] = (batch[at][0], bad)
+        assert artifact(j, p, 90, batch=batch)
+        assert len(list((j.directory / "ledger/receipts").glob("*.json"))) == 3
+        row = ingest(j, p)
+        return row["solves"], row["verified_gains"], row["best_metric"]
+
+    assert score("good") == (1, 1, 90)
+    # The fleet reports the middle sample, so its valid proof must not cover for the others.
+    for at in (0, 2):
+        assert score(f"unsigned{at}", level_to(level), at) == (0, 0, 100)
+        assert score(f"legacy{at}", signing(level, "old", legacy=True), at) == (0, 0, 100)
+
+
 def test_pool_sealed_before_the_check_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,3 +631,5 @@ def test_unreadable_pins_are_refused(tmp_path: Path, pins: tuple[str, ...]) -> N
     s = spec()
     j, p = plan(s, tmp_path)[0], s.packs[0]
     assert not artifact(j.model_copy(update=dict(argv=(*j.argv, *pins))), p, 90)
+    sealed = json.loads(j.manifest.read_text().splitlines()[-1])
+    assert sealed == {"failure": "invalid Witness key pin"}
