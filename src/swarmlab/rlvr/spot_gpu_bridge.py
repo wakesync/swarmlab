@@ -296,13 +296,14 @@ def trusted_reward(score: Mapping[str, object], env_id: object) -> float | None:
     """The learning reward of this environment's own valid score, else None. Never raises.
 
     A null verdict stays valid: an empty diff and a refused patch have fixed rewards.
-    A score without an env_id is accepted, one that names another environment is not.
+    A known env_id must be present and match. If the caller has no env_id (None),
+    only an absent or null score env_id is compatible.
     """
     if (
         score.get("trainable") is not True
         or score.get("reward") is None
         or score.get("verdict") == Verdict.ERROR.value
-        or score.get("env_id", env_id) != env_id
+        or score.get("env_id") != env_id
     ):
         return None
     try:
