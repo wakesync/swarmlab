@@ -16,7 +16,12 @@ from typing import Any, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.ledger import receipt_id_matches_content
-from swarmlab.contracts.models import SandboxKind, Verdict, VerificationReceipt
+from swarmlab.contracts.models import (
+    SandboxKind,
+    Verdict,
+    VerificationReceipt,
+    receipt_evidence_supported,
+)
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
 from swarmlab.harness._secret_guard import detect_in_object
 from swarmlab.rlvr._bounded import (
@@ -480,6 +485,8 @@ def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
             continue
         if digest and not _answer_matches_patch(clean, binding[2]):
             continue
+        if not receipt_evidence_supported(r):
+            continue  # It claims a signature or a level above LIMITED without valid proof.
         clean.update(
             witness_verified=True, witness_receipt_id=r.receipt_id, witness_patch_sha256=binding[2]
         )
@@ -490,7 +497,10 @@ def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
 def attest_witness_receipts(
     rows: list[Row], receipts: Path | Sequence[Row | VerificationReceipt]
 ) -> list[Row]:
-    """Only use independently trusted receipts. Content IDs do not authenticate issuers."""
+    """Only use independently trusted receipts. Content IDs do not authenticate issuers.
+
+    A signature must be valid, but no key is pinned: it does not show who signed.
+    """
     index = _witness_index(receipts)
     return [_attest_witness(row, index) for row in rows]
 
