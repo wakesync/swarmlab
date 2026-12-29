@@ -34,6 +34,10 @@ Guarantees:
   with sorted keys, so rebuilding from the same ledger yields identical bytes
   across the whole output tree. ``manifest.json`` records the SHA-256 and size
   of every other file and :func:`verify_static_bundle` re-checks it.
+- **Optional loss-curve view.** With ``loss_curve_dir`` and ``loss_curve_codec`` the bundle
+  also holds ``loss-curve/`` with the verified page, its JSON and the decision inbox. All
+  three files are present and in the manifest, or none is. See
+  :mod:`swarmlab.dashboard.loss_curve` for what is verified.
 
 This module reads the ledger and writes only into ``output_dir``. It never
 executes candidate code and performs no network I/O.
@@ -74,10 +78,19 @@ from swarmlab.contracts.models import (
     Verdict,
     VerificationReceipt,
 )
+from swarmlab.dashboard.bounded_io import read_regular_fd
+from swarmlab.dashboard.loss_curve import (
+    LossCurveCodec,
+    LossCurveError,
+    LossCurveView,
+    read_view,
+    verify_view,
+)
 
 __all__ = [
     "BUNDLE_FILES",
     "BUNDLE_KIND",
+    "LOSS_CURVE_FILES",
     "REPLACEABLE_SCHEMA_VERSIONS",
     "SCHEMA_VERSION",
     "StaticExportError",
@@ -106,9 +119,12 @@ ASSET_FILES = ("index.html", "styles.css", "explorer.js")
 DATA_FILE = "data/frontier.json"
 MANIFEST_FILE = "manifest.json"
 BUNDLE_FILES = (*ASSET_FILES, DATA_FILE)
-BUNDLE_DIRS = frozenset({"data"})
-EXPECTED_FILES = frozenset({*BUNDLE_FILES, MANIFEST_FILE})
-EXPECTED_FILE_ORDER = (MANIFEST_FILE, *BUNDLE_FILES)
+LOSS_CURVE_DIR = "loss-curve"
+LOSS_CURVE_PAGE = f"{LOSS_CURVE_DIR}/index.html"
+LOSS_CURVE_JSON = f"{LOSS_CURVE_DIR}/dashboard.json"
+LOSS_CURVE_INBOX = f"{LOSS_CURVE_DIR}/decision-inbox.json"
+LOSS_CURVE_FILES = (LOSS_CURVE_PAGE, LOSS_CURVE_JSON, LOSS_CURVE_INBOX)
+MAX_BUNDLE_FILE_BYTES = 256 * 1024 * 1024
 MANIFEST_KEYS = frozenset({"bundle_kind", "files", "schema_version"})
 _AT_FDCWD = -100
 _LINUX_RENAME_EXCHANGE = 2
@@ -614,7 +630,9 @@ def _dump_json(obj: object) -> str:
         raise StaticExportError("payload contains a non-finite number") from exc
 
 
-def _render_bundle(payload: Mapping[str, Any]) -> dict[str, bytes]:
+def _render_bundle(
+    payload: Mapping[str, Any], loss_curve: LossCurveView | None = None
+) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for name in ASSET_FILES:
         source = ASSET_DIR / name
@@ -633,8 +651,15 @@ def _render_bundle(payload: Mapping[str, Any]) -> dict[str, bytes]:
     mismatch = _consistency_problems(files)
     if mismatch:
         raise StaticExportError("bundle version mismatch: " + "; ".join(mismatch))
+    if loss_curve is not None:
+        files[LOSS_CURVE_PAGE] = loss_curve.page
+        files[LOSS_CURVE_JSON] = loss_curve.dashboard_json
+        files[LOSS_CURVE_INBOX] = loss_curve.inbox_json
     manifest = _manifest_for(files)
     files[MANIFEST_FILE] = _dump_json(manifest.to_json()).encode("utf-8")
+    for name, data in files.items():
+        if len(data) > MAX_BUNDLE_FILE_BYTES:
+            raise StaticExportError(f"{name}: exceeds the bundle file size limit")
     return files
 
 
@@ -708,6 +733,8 @@ def _manifest_for(files: Mapping[str, bytes]) -> StaticExportManifest:
 def _scan_bundle(payload: Mapping[str, Any], files: Mapping[str, bytes]) -> None:
     findings: list[str] = []
     _scan_values(payload, DATA_FILE, findings)
+    if LOSS_CURVE_JSON in files:
+        _scan_values(json.loads(files[LOSS_CURVE_JSON]), LOSS_CURVE_JSON, findings)
     for path in sorted(files):
         findings.extend(scan_export_for_leaks(files[path].decode("utf-8"), source=path))
     if findings:
@@ -715,21 +742,19 @@ def _scan_bundle(payload: Mapping[str, Any], files: Mapping[str, bytes]) -> None
 
 
 def _read_regular_bytes(path: Path) -> bytes:
-    """Open ``path`` without following symlinks, confirm it is regular, and return its bytes."""
+    """Read a regular file of bounded size without following a symlink."""
     fd = os.open(path, _OPEN_NOFOLLOW_FLAGS)
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
+        return read_regular_fd(fd, MAX_BUNDLE_FILE_BYTES)
     finally:
         os.close(fd)
+
+
+def _bundle_files(root: Path) -> tuple[str, ...]:
+    """Files that ``root`` must hold. The loss-curve view is complete or absent."""
+    if os.path.lexists(root / LOSS_CURVE_DIR):
+        return (*BUNDLE_FILES, *LOSS_CURVE_FILES)
+    return BUNDLE_FILES
 
 
 def _load_manifest(
@@ -767,10 +792,11 @@ def _load_manifest(
         problems.append(f"{MANIFEST_FILE}: malformed files table")
         return None, problems
     listed = cast(dict[str, object], files_obj)
-    if set(listed) != set(BUNDLE_FILES):
+    expected = _bundle_files(root)
+    if set(listed) != set(expected):
         problems.append(f"{MANIFEST_FILE}: file table does not match the bundle file set")
         return None, problems
-    for rel in BUNDLE_FILES:
+    for rel in expected:
         if not _valid_entry(listed[rel]):
             problems.append(f"{rel}: malformed manifest entry")
     return (None, problems) if problems else (manifest, [])
@@ -794,6 +820,10 @@ def _valid_entry(entry: object) -> bool:
 
 def _layout_problems(root: Path) -> list[str]:
     """Check ``root`` holds the exact expected dirs and regular files with no symlinks or extras."""
+    bundle_files = _bundle_files(root)
+    file_order = (MANIFEST_FILE, *bundle_files)
+    expected_files = frozenset(file_order)
+    expected_dirs = {rel.partition("/")[0] for rel in bundle_files if "/" in rel}
     problems: list[str] = []
     seen_files: set[str] = set()
     seen_dirs: set[str] = set()
@@ -812,29 +842,29 @@ def _layout_problems(root: Path) -> list[str]:
                 else:
                     problems.append(f"{rel}: symlink inside bundle")
             elif stat.S_ISDIR(mode):
-                if rel in BUNDLE_DIRS:
+                if rel in expected_dirs:
                     seen_dirs.add(rel)
                     accounted.add(rel)
                     _scan(Path(entry.path), rel)
-                elif rel in EXPECTED_FILES:
+                elif rel in expected_files:
                     accounted.add(rel)
                     problems.append(f"{rel}: not a regular file")
                 else:
                     problems.append(f"{rel}: unexpected directory")
             elif stat.S_ISREG(mode):
-                if rel in EXPECTED_FILES:
+                if rel in expected_files:
                     seen_files.add(rel)
                     accounted.add(rel)
-                elif rel in BUNDLE_DIRS:
+                elif rel in expected_dirs:
                     accounted.add(rel)
                     problems.append(f"{rel}: not a directory")
                 else:
                     problems.append(f"{rel}: unexpected file")
             else:
                 accounted.add(rel)
-                if rel in EXPECTED_FILES:
+                if rel in expected_files:
                     problems.append(f"{rel}: not a regular file")
-                elif rel in BUNDLE_DIRS:
+                elif rel in expected_dirs:
                     problems.append(f"{rel}: not a directory")
                 else:
                     problems.append(f"{rel}: unexpected non-regular entry")
@@ -842,10 +872,10 @@ def _layout_problems(root: Path) -> list[str]:
     _scan(root, "")
 
     missing: list[str] = []
-    for rel in sorted(BUNDLE_DIRS):
+    for rel in sorted(expected_dirs):
         if rel not in seen_dirs and rel not in accounted:
             missing.append(f"{rel}: missing directory")
-    for rel in EXPECTED_FILE_ORDER:
+    for rel in file_order:
         if rel not in seen_files and rel not in accounted:
             missing.append(f"{rel}: missing")
     return missing + problems
@@ -887,14 +917,24 @@ def _check_replaceable(output_dir: Path) -> bool:
     return True
 
 
-def _check_no_overlap(ledger_dir: Path, output_dir: Path) -> None:
+def _check_no_overlap(input_dir: Path, output_dir: Path, name: str = "ledger") -> None:
     try:
-        ledger = Path(os.path.realpath(ledger_dir))
+        source = Path(os.path.realpath(input_dir))
         out = Path(os.path.realpath(output_dir))
     except OSError as exc:
         raise StaticExportError(f"cannot resolve paths: {type(exc).__name__}") from exc
-    if ledger == out or ledger.is_relative_to(out) or out.is_relative_to(ledger):
-        raise StaticExportError("ledger directory and output directory overlap")
+    if source.is_relative_to(out) or out.is_relative_to(source):
+        raise StaticExportError(f"{name} directory and output directory overlap")
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """Create ``path`` with ``data``. An existing file or symlink there is an error."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        os.fchmod(handle.fileno(), FILE_MODE)
 
 
 def _stage(files: Mapping[str, bytes], parent: Path, name: str) -> Path:
@@ -903,8 +943,7 @@ def _stage(files: Mapping[str, bytes], parent: Path, name: str) -> Path:
         for rel in sorted(files):
             target = staging / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(files[rel])
-            target.chmod(FILE_MODE)
+            _write_new(target, files[rel])
         for directory in sorted({(staging / rel).parent for rel in files}, reverse=True):
             directory.chmod(DIR_MODE)
         staging.chmod(DIR_MODE)
@@ -987,23 +1026,36 @@ def export_static_frontier(
     title: str = "SwarmLab Frontier",
     problem_ids: Sequence[str] | None = None,
     require_security_acceptance: bool = False,
+    loss_curve_dir: Path | None = None,
+    loss_curve_codec: LossCurveCodec | None = None,
 ) -> StaticExportResult:
     """Verify the ledger, render the explorer, leak-scan it, and install it into ``output_dir``.
 
     Nothing is written unless every check passes. ``output_dir`` is replaced
     as a whole, so stale files from an earlier export never survive. It must be
-    absent, empty, or a clean earlier export, and must not overlap ``ledger_dir``.
+    absent, empty, or a clean earlier export, and must not overlap an input directory.
+    ``loss_curve_dir`` adds the verified loss-curve view and needs ``loss_curve_codec``.
     """
     out = Path(output_dir)
+    if (loss_curve_dir is None) != (loss_curve_codec is None):
+        raise StaticExportError("loss_curve_dir and loss_curve_codec go together")
     _check_no_overlap(Path(ledger_dir), out)
+    if loss_curve_dir is not None:
+        _check_no_overlap(loss_curve_dir, out, "loss-curve")
     _check_replaceable(out)
+    loss_curve = None
+    if loss_curve_dir is not None and loss_curve_codec is not None:
+        try:
+            loss_curve = read_view(loss_curve_codec, loss_curve_dir)
+        except LossCurveError as exc:
+            raise StaticExportError(f"loss-curve view refused: {exc}") from exc
     payload = build_frontier_payload(
         ledger_dir,
         title=title,
         problem_ids=problem_ids,
         require_security_acceptance=require_security_acceptance,
     )
-    files = _render_bundle(payload)
+    files = _render_bundle(payload, loss_curve)
     _scan_bundle(payload, files)
     _install(files, out)
     problems: list[Any] = payload["problems"]
@@ -1018,21 +1070,35 @@ def export_static_frontier(
     )
 
 
-def verify_static_bundle(output_dir: Path) -> list[str]:
+def verify_static_bundle(
+    output_dir: Path, *, loss_curve_codec: LossCurveCodec | None = None
+) -> list[str]:
     """Re-check a bundle against its manifest; returns problems, never raises on bad input.
 
     The directory must be a real directory (not a symlink) holding exactly the
     exporter file set plus ``manifest.json``, with no symlinks anywhere. The
     manifest must be exporter-owned and list exactly :data:`BUNDLE_FILES`
-    before any listed file is opened, and only those fixed paths are read.
+    (and :data:`LOSS_CURVE_FILES` if that view is there) before any listed file is opened,
+    and only those fixed paths are read. A loss-curve view is checked against the manifest;
+    ``loss_curve_codec`` also recomputes it from its own data.
     """
     try:
-        return _verify_bundle(Path(output_dir))
+        return _verify_bundle(Path(output_dir), loss_curve_codec)
     except OSError as exc:
         return [f"bundle unreadable ({type(exc).__name__})"]
 
 
-def _verify_bundle(root: Path) -> list[str]:
+def _loss_curve_problems(codec: LossCurveCodec, files: Mapping[str, bytes]) -> list[str]:
+    try:
+        view = verify_view(codec, files[LOSS_CURVE_JSON], files[LOSS_CURVE_PAGE])
+    except LossCurveError as exc:
+        return [f"{LOSS_CURVE_DIR}: {exc}"]
+    if view.inbox_json != files[LOSS_CURVE_INBOX]:
+        return [f"{LOSS_CURVE_INBOX}: does not match {LOSS_CURVE_JSON}"]
+    return []
+
+
+def _verify_bundle(root: Path, codec: LossCurveCodec | None) -> list[str]:
     try:
         mode = root.lstat().st_mode
     except FileNotFoundError:
@@ -1054,7 +1120,7 @@ def _verify_bundle(root: Path) -> list[str]:
         return problems
     listed = cast(dict[str, dict[str, object]], manifest["files"])
     contents: dict[str, bytes] = {}
-    for rel in BUNDLE_FILES:
+    for rel in listed:
         target = root / rel
         try:
             data = _read_regular_bytes(target)
@@ -1077,4 +1143,6 @@ def _verify_bundle(root: Path) -> list[str]:
             problems.append(f"{rel}: sha256 mismatch")
     if not problems:
         problems.extend(_consistency_problems(contents))
+        if codec is not None and LOSS_CURVE_JSON in contents:
+            problems.extend(_loss_curve_problems(codec, contents))
     return problems
