@@ -11,6 +11,7 @@ import shlex
 from pathlib import Path
 
 from swarmlab.contracts.worker_limits import MAX_EXEC_CMD_CHARS
+from swarmlab.harness._bounded import GUEST_IO, publish
 
 COUNTERS = (
     "stale_patches_saved",
@@ -22,6 +23,13 @@ COUNTERS = (
 
 
 def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
+    if (
+        len(patch) > 4 << 20
+        or len(patch.encode()) > 4 << 20
+        or len(base) > 256
+        or (parent and len(parent) > 1024)
+    ):
+        raise ValueError("oversized submission")
     directory = root.absolute() / "submitted-patches"
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(directory.anchor, flags)
@@ -37,23 +45,18 @@ def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
             raise PermissionError("unsafe submission archive")
         digest = hashlib.sha256(patch.encode()).hexdigest()
         name = secrets.token_hex(16)
-        with os.fdopen(
-            os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd),
-            "w",
-            encoding="utf8",
-        ) as f:
-            json.dump(
-                dict(base_sha=base, parent_attempt_id=parent, sha256=digest, patch_diff=patch), f
-            )
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(name, f"{name}-{digest}.json", src_dir_fd=fd, dst_dir_fd=fd)
+        data = json.dumps(
+            dict(base_sha=base, parent_attempt_id=parent, sha256=digest, patch_diff=patch)
+        ).encode()
+        publish(fd, f"{name}-{digest}.json", data, mode=0o600)
     finally:
         os.close(fd)
     return digest
 
 
 def median(stdout: str) -> float:
+    if len(stdout) > 1048576:
+        raise ValueError("oversized bench output")
     values = re.findall(r"^current core \d+ n \d+ median_s (\S+) ", stdout, re.M)
     if len(values) != 1 or not math.isfinite(value := float(values[0])) or value <= 0:
         raise ValueError("invalid local bench")
@@ -62,7 +65,9 @@ def median(stdout: str) -> float:
 
 # Private index: leave HEAD and the worker's diff base unchanged. Only existing
 # tracked text files are supported. Never run guest git commands on the host.
-_SCRIPT = r"""
+_SCRIPT = (
+    GUEST_IO
+    + r"""
 import json, sys, subprocess, tempfile, os, pathlib
 
 base, seed, submitted, best, edits = json.loads(sys.argv[1])
@@ -70,8 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, GIT_INDEX_FILE=tmp + "/index")
 
     def git(*args, data=None, check=True):
-        return subprocess.run(
-            ["git", *args], env=env, input=data, text=True, capture_output=True, check=check
+        return bounded_run(
+            ["git", *args], env=env, input=data, check=check
         )
 
     def tree(p):
@@ -91,6 +96,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if git("diff", "--name-only", "--diff-filter=ADRT", base, tree_id).stdout:
             sys.exit(2)
     paths = git("diff", "--name-only", source, target).stdout.splitlines()
+    if len(paths) > 128: raise ValueError("too many paths")
 
     def restore():
         git("read-tree", parent)
@@ -116,28 +122,39 @@ with tempfile.TemporaryDirectory() as tmp:
     elif edits:
         for edit in edits:
             p = pathlib.Path(edit["path"])
-            assert (
+            if not (
                 str(p) in paths
                 and p.resolve().is_relative_to(pathlib.Path.cwd())
                 and not p.is_symlink()
-            )
-            text = p.read_text()
+            ): raise ValueError("invalid path")
+            text = read_file(p)
             old = edit["old"]
-            assert old and text.count(old) == 1
-            p.write_text(text.replace(old, edit["new"]))
+            if not old or text.count(old) != 1: raise ValueError("invalid edit")
+            write_file(p, text.replace(old, edit["new"]))
         git("add", "--", *paths)
     if edits != [] and git("write-tree").stdout.strip() == parent:
         print("DROP")
         sys.exit(0)
     print("OK")
 """
+)
 
 
 def command(
     base: str, seed: str | None, submitted: str, best: str, edits: list[object] | None
 ) -> str:
+    if sum(len(s) for s in (base, seed or "", submitted, best)) > MAX_EXEC_CMD_CHARS or (
+        edits and len(edits) > 128
+    ):
+        raise ValueError("stale patch too large")
     cmd = shlex.join(
-        ["python3", "-I", "-c", _SCRIPT, json.dumps([base, seed, submitted, best, edits])]
+        [
+            "python3",
+            "-I",
+            "-c",
+            _SCRIPT,
+            json.dumps([base, seed, submitted, best, edits], allow_nan=False),
+        ]
     )
     if len(cmd) > MAX_EXEC_CMD_CHARS:
         raise ValueError("stale patch too large")

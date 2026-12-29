@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import secrets
 import stat
 import time
 import unicodedata
@@ -20,6 +19,7 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from swarmlab.harness._bounded import publish
 from swarmlab.harness.grounding import A11ySnapshot
 from swarmlab.harness.scrub import scrub_text
 
@@ -170,15 +170,7 @@ class ProgressNotebook:
     def _replace(self, fd: int, data: bytes) -> None:
         with suppress(FileNotFoundError):
             self._regular(os.stat(self._name, dir_fd=fd, follow_symlinks=False))
-        tmp = ".note-" + secrets.token_hex(16)
-        out = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
-        try:
-            with os.fdopen(out, "wb") as stream:
-                stream.write(data)
-            os.replace(tmp, self._name, src_dir_fd=fd, dst_dir_fd=fd)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(tmp, dir_fd=fd)
+        publish(fd, self._name, data)
 
     def read(self) -> str:
         """Create a missing note; rewrite an existing note if normalization or scrubbing changes it."""
@@ -190,9 +182,16 @@ class ProgressNotebook:
                 return ""
             self._regular(info)
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-            with os.fdopen(os.open(self._name, flags, dir_fd=fd), "rb") as stream:
-                self._regular(os.fstat(stream.fileno()))
-                raw = stream.read(self._max + 1)
+            source = os.open(self._name, flags, dir_fd=fd)
+            try:
+                opened = os.fstat(source)
+                self._regular(opened)
+                if opened.st_size > self._max:
+                    raise ValueError("invalid notebook size")
+                with os.fdopen(source, "rb", closefd=False) as stream:
+                    raw = stream.read(self._max + 1)
+            finally:
+                os.close(source)
             if len(raw) > self._max:
                 raise ValueError("invalid notebook size")
             clean = self.prepare(raw.decode())

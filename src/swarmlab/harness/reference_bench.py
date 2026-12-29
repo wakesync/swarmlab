@@ -4,6 +4,8 @@ import re
 import shlex
 from collections.abc import Mapping
 
+from swarmlab.harness._bounded import GUEST_IO
+
 # A nudge for common copy/pastes, not a shell parser or a security boundary.
 # Never rewrite part of a command or pretend a skipped operation succeeded.
 _FULL_BENCH = re.compile(
@@ -45,7 +47,9 @@ def requests_full_bench(arguments: Mapping[str, object]) -> bool:
     return isinstance(cmd, str) and len(cmd) <= 60_000 and _FULL_BENCH.search(cmd) is not None
 
 
-_GUEST = """
+_GUEST = (
+    GUEST_IO
+    + """
 import ctypes, errno, hashlib, json, os, pathlib, runpy, select, shutil, signal, socket, statistics, subprocess, sys, tempfile, time
 
 def terminate(signum, frame):
@@ -72,22 +76,13 @@ def make_writable(path, contents=False):
             path.chmod(0o700)
         except OSError:
             pass
-        for root_dir, dirs, files in os.walk(path):
-            root_path = pathlib.Path(root_dir)
-            for name in dirs:
-                entry = root_path / name
-                if not entry.is_symlink():
-                    try:
-                        entry.chmod(0o700)
-                    except OSError:
-                        pass
-            for name in files:
-                entry = root_path / name
-                if contents and not entry.is_symlink():
-                    try:
-                        entry.chmod(0o600)
-                    except OSError:
-                        pass
+        for entry in entries(path, True):
+            if entry.is_symlink(): continue
+            try:
+                if entry.is_dir(): entry.chmod(0o700)
+                elif contents: entry.chmod(0o600)
+            except OSError:
+                pass
 
 def move_aside(path, folder):
     # Moving a directory to a new parent needs write permission on it. A symlink
@@ -141,6 +136,26 @@ PROC = '/proc'
 # Only tests rewrite this line, for hosts whose AppArmor policy blocks id maps.
 ALLOW_UNMAPPED_IDS = False
 
+def proc_bytes(path):
+    # procfs reports zero st_size even for populated pseudo-files.
+    fd = os.open(path, os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size>4194304: raise OSError("invalid proc file")
+        with os.fdopen(fd,"rb",closefd=False) as f:
+            data = f.read(4194305)
+        if len(data)>4194304: raise OSError("oversized proc file")
+        return data
+    finally:
+        os.close(fd)
+
+def processes():
+    yield "self"
+    with os.scandir(PROC) as it:
+        for i, entry in enumerate(it):
+            if i >= 65536: raise OSError("process scan limit")
+            if entry.name.isdigit(): yield entry.name
+
 def earlier_init_alive():
     # Call only while holding the lock. An earlier init was forked by a lock owner,
     # so it predates our bind, inherited MARK at fork, and never execs. The kernel
@@ -149,12 +164,12 @@ def earlier_init_alive():
     # descendants fork, and no new one can appear. Nothing here is ever signalled.
     try:
         # hidepid can silently omit even our own processes: refuse, not guess.
-        for mount in pathlib.Path(PROC, 'self/mounts').read_bytes().splitlines():
+        for mount in proc_bytes(pathlib.Path(PROC, 'self/mounts')).splitlines():
             if b' /proc proc ' in mount and b'hidepid=' in mount:
                 raise OSError('/proc is mounted with hidepid')
-        for pid in ('self', *filter(str.isdigit, os.listdir(PROC))):
+        for pid in processes():
             try:
-                raw = pathlib.Path(PROC, pid, 'status').read_bytes()
+                raw = proc_bytes(pathlib.Path(PROC, pid, 'status'))
             except (FileNotFoundError, ProcessLookupError):
                 if pid == 'self':
                     raise
@@ -501,9 +516,50 @@ def _run_in_pid_namespace(target):
     target()
     sys.exit(0)
 
+def entries(root, recursive=False):
+    pending = [(root, 0)]
+    remaining = 16384
+    while pending:
+        folder, depth = pending.pop()
+        if depth > 32: raise ValueError("directory nesting limit")
+        with os.scandir(folder) as it:
+            for entry in it:
+                remaining -= 1
+                if remaining < 0: raise ValueError("directory entry limit")
+                path = pathlib.Path(entry.path)
+                if recursive and entry.is_dir(follow_symlinks=False):
+                    pending.append((path, depth+1))
+                yield path
+
+def copy_tree(source, dest):
+    if source.is_symlink() or not source.is_dir(): raise ValueError("invalid cache root")
+    dest.mkdir(mode=0o700)
+    remaining = 4 << 30
+    for path in entries(source, True):
+        target = dest / path.relative_to(source)
+        if path.is_symlink(): raise ValueError("cache symlink")
+        if path.is_dir():
+            target.mkdir(mode=0o700)
+            continue
+        fd = os.open(path, os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            remaining -= info.st_size
+            if not stat.S_ISREG(info.st_mode) or remaining < 0: raise ValueError("invalid cache file")
+            with os.fdopen(fd,"rb",closefd=False) as src, target.open("xb") as dst:
+                for _ in range(info.st_size // 65536 + 1):
+                    chunk = src.read(65536)
+                    if not chunk: break
+                    dst.write(chunk)
+                if dst.tell()!=info.st_size: raise ValueError("cache changed")
+                os.fchmod(dst.fileno(), info.st_mode & 0o755)
+        finally:
+            os.close(fd)
+
 def run_bench():
     # Every live run holds the lock, so any run directory visible here was abandoned.
-    for left in base.parent.glob(RUN + '*'):
+    for left in entries(base.parent):
+        if not left.name.startswith(RUN): continue
         make_writable(left)
         try:
             left.unlink() if left.is_symlink() or not left.is_dir() else shutil.rmtree(left)
@@ -513,18 +569,18 @@ def run_bench():
     def pinned(path):
         if path.is_symlink() or not (path / '.git').is_dir():
             return False
-        head = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        head = bounded_run(['git', '-C', path, 'rev-parse', 'HEAD'])
         if head.returncode or head.stdout.strip() != sha:
             return False
-        status = subprocess.run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
-                                capture_output=True)
+        status = bounded_run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
+                                )
         return status.returncode == 0 and not status.stdout
 
     if not pinned(base):
         with tempfile.TemporaryDirectory(dir=base.parent, prefix=RUN) as staging:
             fresh = pathlib.Path(staging) / 'checkout'
-            subprocess.run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True)
-            subprocess.run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True)
+            bounded_run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True)
+            bounded_run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True)
             if not pinned(fresh):
                 sys.exit('wrong reference HEAD')
             move_aside(base, pathlib.Path(staging))
@@ -548,9 +604,18 @@ def run_bench():
 
     def sha256_file(path):
         digest = hashlib.sha256()
-        with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(65536), b''):
-                digest.update(chunk)
+        fd = os.open(path, os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2<<30: raise ValueError("invalid artifact")
+            with os.fdopen(fd,"rb",closefd=False) as stream:
+                for _ in range(info.st_size//65536+1):
+                    chunk = stream.read(65536)
+                    if not chunk: break
+                    digest.update(chunk)
+                if stream.tell()!=info.st_size: raise ValueError("artifact changed")
+        finally:
+            os.close(fd)
         return digest.hexdigest()
 
     def manifest(folder):
@@ -562,7 +627,7 @@ def run_bench():
             raise ValueError('invalid executable')
         regular(fixture / 'ids')
         files = [binary]
-        for path in fixture.rglob('*'):
+        for path in entries(fixture, True):
             if path.is_symlink() or not path.is_dir():
                 files.append(regular(path))
         hashes = {str(path.relative_to(folder)): sha256_file(path) for path in files}
@@ -573,9 +638,9 @@ def run_bench():
         if cache.is_symlink() or not cache.is_dir():
             return None
         try:
-            shutil.copytree(cache, dest, symlinks=True)
+            copy_tree(cache, dest)
             marker = regular(dest / 'manifest.json')
-            if json.loads(marker.read_text()) != manifest(dest):
+            if json.loads(read_file(marker),object_pairs_hook=unique,parse_constant=number,parse_float=number) != manifest(dest):
                 return None
             return dest
         except (OSError, ValueError, RecursionError):
@@ -586,8 +651,8 @@ def run_bench():
             fresh = pathlib.Path(tmp) / 'build'
             fresh.mkdir(mode=0o700)
             shutil.copy(binary, fresh / artifact)
-            shutil.copytree(fixture, fresh / 'fixture', symlinks=True)
-            (fresh / 'manifest.json').write_text(json.dumps(manifest(fresh)))
+            copy_tree(fixture, fresh / 'fixture')
+            write_file(fresh / 'manifest.json', json.dumps(manifest(fresh)))
             move_aside(cache, pathlib.Path(tmp))
             fresh.rename(cache)
 
@@ -595,7 +660,7 @@ def run_bench():
         # Keep the pinned compiler, target detection and overflow checks, but use
         # a cheaper optimization profile for BOTH samples. Only the private staged
         # copy gets an extra script. Never feed rollout artifacts to the Witness.
-        script = (root / 'build.sh').read_text()
+        script = read_file(root / 'build.sh')
         if script.count('opt-level=3') != 1 or script.count('codegen-units=1 ') != 1:
             sys.exit('unsupported indexer build profile')
         # Randomized source paths invalidate rustc's incremental state. Use one
@@ -613,7 +678,7 @@ def run_bench():
             script = script.replace('$out.$$', '$out.advisory')
             script = script.replace('opt-level=3', 'opt-level=1').replace(
                 'codegen-units=1 ', 'codegen-units=16 -C incremental=' + str(incremental) + ' ')
-            (root / 'advisory.sh').write_text(script)
+            write_file(root / 'advisory.sh', script)
             root.rename(stable)
             try:
                 compiler = fp['Runner'](remaining(), scratch, stable)
@@ -666,7 +731,7 @@ def run_bench():
         # untrusted candidate code cannot mutate baseline inputs mid-sampling.
         if base_fixture is not None:
             cand_fixture = scratch / 'current-fixture'
-            shutil.copytree(base_fixture, cand_fixture, symlinks=True)
+            copy_tree(base_fixture, cand_fixture)
         else:
             cand_fixture = None
         cmd = fp['commands'](base_fixture, root)[int(index)]
@@ -691,9 +756,12 @@ def run_bench():
 
 _run_in_pid_namespace(run_bench)
 """
+)
 
 
 def bench_command(sha: str, reps: object, timeout_s: int, *, indexer: bool = False) -> str:
+    if type(timeout_s) is not int or not 1 <= timeout_s <= 86400 or type(indexer) is not bool:
+        raise ValueError("invalid bench limits")
     if not re.fullmatch("[0-9a-f]{40}", sha) or type(reps) is not int or not 1 <= reps <= 31:
         raise ValueError("bench requires a pinned SHA and integer reps in 1..31")
     # Runner owns separate sessions. Let its budgets expire first; TERM also

@@ -21,6 +21,8 @@ def safe_reasoning(value: object, secrets: Sequence[str] = ()) -> str | None:
         return None
     if not isinstance(value, str):
         return REDACTED
+    if len(value) > 32768:
+        return None
     if not value.strip():
         return None
     try:
@@ -78,6 +80,28 @@ def _parts(value: object, depth: int = 0) -> list[str]:
 def parse_message(
     message: Mapping[str, object], secrets: Sequence[str]
 ) -> tuple[str | None, str | None]:
+    # Count repeated references too: a small shared subtree can expand exponentially.
+    pending = [
+        message.get(k) for k in ("content", "reasoning_content", "reasoning", "reasoning_details")
+    ]
+    nodes = 8192
+    chars = 4194304
+    while pending:
+        item = pending.pop()
+        nodes -= 1
+        if isinstance(item, str):
+            chars -= len(item)
+        elif isinstance(item, (dict, list)):
+            children = (
+                cast(list[object], item)
+                if isinstance(item, list)
+                else cast(dict[str, object], item).values()
+            )
+            if len(children) > nodes - len(pending):
+                raise ValueError("too many message parts")
+            pending.extend(children)
+        if nodes < 0 or chars < 0:
+            raise ValueError("oversized message")
     raw = message.get("content")
     content = raw if isinstance(raw, str) else None
     thoughts: list[str] = []
@@ -105,6 +129,8 @@ def parse_message(
 
 
 def request_messages(messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    if len(messages) > 8192 or sum(len(m) for m in messages) > 65536:
+        raise ValueError("oversized message history")
     return [
         {
             k: v
