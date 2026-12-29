@@ -17,6 +17,9 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 HANDOFF = "firecracker_thin_handoff"
+ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
+COORD = "cluster_coordinator_lifecycle"
+GROUNDING = "harness_grounding_lifecycle"
 LIFECYCLES = (
     "relay_lineage",
     "gateway_lease_lifecycle",
@@ -28,6 +31,9 @@ LIFECYCLES = (
     "worker_witness_pool",
     HIBERNATION,
     HANDOFF,
+    ADAPTER_SUBREAPER,
+    COORD,
+    GROUNDING,
 )
 
 
@@ -134,6 +140,51 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {HANDOFF} inv_active_snapshot_accounted step=buggyForgetStep seed=35 exit=1",
         f"PASS counterexample {HANDOFF} inv_no_live_id_reuse step=buggyReuseStep seed=35 exit=1",
         f"PASS counterexample {HANDOFF} inv_clean_close_means_vmm_gone step=buggyCleanStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_double_close step=buggyDoubleCloseStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_pipes_closed_on_settle step=buggyPipeLeakStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyMaskExitStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyStopMaskStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_exit_status_preserved step=buggyLateStopRecordStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_drained_requires_empty_tree step=buggyEarlyDrainStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_no_stale_pgid_signal step=buggyStalePgidStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_cleanup_timeout_fails_closed step=buggyCleanupIgnoreStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_subreaper_gates_spawn step=buggySubreaperSpawnStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER_SUBREAPER} inv_boot_cancel_prevents_spawn step=buggyBootCancelSpawnStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=stealStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=peerStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_unique_live_lease_per_slot step=displaceStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_stale_write_rejected step=revokedStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_stale_write_rejected step=retiredStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_stale_write_rejected step=expiredStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_stale_write_rejected step=receiptStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_no_duplicate_finding_in_window step=duplicateStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_no_duplicate_finding_in_window step=burstStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_chain_and_budget_monotone step=overspendStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_chain_and_budget_monotone step=capStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_chain_and_budget_monotone step=forgetStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_chain_and_budget_monotone step=forkStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_chain_and_budget_monotone step=leakStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_restart_fences_prior_generation step=surviveStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_restart_fences_prior_generation step=wideStep seed=35 exit=1",
+        f"PASS counterexample {COORD} inv_restart_fences_prior_generation step=keepTokensStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_ref_identity step=buggyRecycleStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_action_hits_grounded_element step=buggyStaleRefStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_pixels_only_without_match step=buggyPixelStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_source_matches_action step=buggySourceStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_action_keeps_observation step=buggyObservationStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_export_keeps_pairs step=buggySwapStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_step_export_clean step=buggyRawStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_reward_identity step=buggyRewardStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_dirty_identifier_refused step=buggyIdentifierStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_address_matches_content step=buggyAddressStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_no_laundered_address step=buggyLaunderStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_record_clean step=buggyScrubStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_admitted_once step=buggyDuplicateStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_split_isolated step=buggySplitStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_split_isolated step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_receipt_bound step=buggyReceiptStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_training_authorized step=buggyAuditStep seed=35 exit=1",
+        f"PASS counterexample {GROUNDING} inv_training_has_signal step=buggySignalStep seed=35 exit=1",
     }
 
 
