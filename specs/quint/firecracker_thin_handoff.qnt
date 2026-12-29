@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/firecracker_thin_handoff.py, src/swarmlab/core/thin_storage.py, src/swarmlab/sandbox/firecracker.py, src/swarmlab/sandbox/thin_storage.py, src/swarmlab/cluster/worker_daemon.py
-// last_checked_digest: 0ef61b051bc898f90893071e8ac55d2a654a8b01a95aaccbb3359dcfee546984
+// last_checked_digest: 6b1c33ee4767102c005ad8fb51cacf93a8ff92a4e34b1f7ebde492c3c2e8cd32
 // The seam between a jailed session and the thin pool. dm_thin_storage proves the
 // pool alone. Template 1 is ready and stays; two guests share child IDs 2 and 3.
 //
@@ -7,8 +7,8 @@
 // (1) mapper removal without force refuses an open device; (2) no usable jail node
 // survives its unlink; (3) no lookup of the node is in flight at that time; (4) no
 // device number is reused for a stale node. Under it a VMM cannot open a snapshot
-// after its unmap, so open requires a mapped disk. (2) is not fully enforced:
-// sandbox/thin_storage.py reads a failed lookup of the node as absence.
+// after its unmap, so open requires a mapped disk. The pool unlinks the node before
+// it unmaps, and a node it cannot look up keeps the mapping.
 //
 // VMM: attached means the work device is open. Boot is a one-shot intent to send the
 // drive request, not its delivery. The device may be opened late, while still mapped,
