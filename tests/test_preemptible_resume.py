@@ -25,7 +25,7 @@ from swarmlab.cluster.workspace_replay import (
     materialize,
     workspace_digest,
 )
-from swarmlab.telemetry.checkpoint import RecoveryFiles, digest
+from swarmlab.telemetry.checkpoint import PRIVATE_MARKER, RecoveryFiles, digest
 from swarmlab.telemetry.flusher import flush_bundle, load_and_verify_bundle
 from swarmlab.telemetry.schema import EventKind, SwarmEvent, build_event, turn_key, turn_seed
 
@@ -291,6 +291,119 @@ def test_private_history_and_public_boundary(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="snapshot mismatch"):
             recover(bundle, destination=destination)
         assert not destination.exists()
+    finally:
+        j.close()
+
+
+def test_export_refuses_an_open_transaction(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    bundle = tmp_path / "bundle"
+    try:
+        with j.transaction():
+            j.reserve(0, "agent-0", 3)
+            with pytest.raises(ValueError, match="requires a committed journal"):
+                export_checkpoint(j, bundle)
+        assert not bundle.exists()
+        first = export_checkpoint(j, bundle)
+        with pytest.raises(RuntimeError, match="rolled back"), j.transaction():
+            j.reserve(0, "agent-1", 3)
+            with pytest.raises(ValueError, match="requires a committed journal"):
+                export_checkpoint(j, bundle)
+            raise RuntimeError("rolled back")
+        assert recover(bundle)["reserved_micro"] == j.summary()["reserved_micro"] == 3
+        assert export_checkpoint(j, bundle) == first
+    finally:
+        j.close()
+
+
+def test_export_survives_death_at_every_write(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    finish(j, "agent-0")
+    j.close()
+
+    def export(bundle: Path, stop: int) -> None:
+        calls = 0
+
+        def dying(real: Any) -> Any:
+            def call(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == stop:
+                    os._exit(31)
+                return real(*args, **kwargs)
+
+            return call
+
+        for name in ("fsync", "link", "replace"):
+            setattr(os, name, dying(getattr(os, name)))
+        export_checkpoint(RoundJournal(tmp_path / "live"), bundle)
+        os._exit(0)
+
+    stop, code, leftovers = 0, 31, 0
+    while code == 31:
+        stop += 1
+        bundle = tmp_path / f"bundle-{stop}"
+        proc = multiprocessing.get_context("fork").Process(target=export, args=(bundle, stop))
+        proc.start()
+        proc.join(40)
+        code = proc.exitcode
+        before = {p.name for p in bundle.iterdir()}
+        leftovers += PRIVATE_MARKER not in before
+        reopened = RoundJournal(tmp_path / "live")
+        try:
+            assert export_checkpoint(reopened, bundle).event_count == 3
+        finally:
+            reopened.close()
+        assert before <= {p.name for p in bundle.iterdir()}
+        assert recover(bundle)["spent_micro"] == 3
+    assert code == 0 and leftovers == 2
+
+
+def test_only_own_leftovers_are_ignored(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    own = ".bundle-" + "0a" * 16
+
+    def directory(name: str) -> Path:
+        path = tmp_path / name
+        path.mkdir(mode=0o700)
+        return path
+
+    try:
+        for i, name in enumerate(
+            (own + "0", own[:-1], own.upper(), own + "\n", "x" + own, ".bundle-", "manifest.json")
+        ):
+            foreign = directory(f"foreign-{i}")
+            (foreign / own).write_bytes(b"partial")
+            (foreign / name).write_bytes(b"")
+            with pytest.raises(ValueError, match="refusing to mix"):
+                export_checkpoint(j, foreign)
+            assert {p.name for p in foreign.iterdir()} == {own, name}
+        linked, nested, piped = directory("linked"), directory("nested"), directory("piped")
+        (linked / own).symlink_to(tmp_path / "live" / "journal.sqlite3")
+        (nested / own).mkdir()
+        os.mkfifo(piped / own)
+        for path in (linked, nested, piped):
+            with pytest.raises(ValueError, match="refusing to mix"):
+                export_checkpoint(j, path)
+            assert [p.name for p in path.iterdir()] == [own]
+
+        # The public writer uses the same temporary name.
+        event = build_event(run_id="chaos", seq=1, tick=0, ts_ms=0, kind="run.lifecycle")
+        public = tmp_path / "public"
+        run = public / "runs" / "chaos"
+        flush_bundle([event], public, "chaos", detail_level="full")
+        (run / own).write_bytes(b"partial")
+        run.chmod(0o700)
+        with pytest.raises(ValueError, match="refusing to mix"):
+            export_checkpoint(j, run)
+        load_and_verify_bundle(public, "chaos")
+        shutil.rmtree(run)
+        run.mkdir(mode=0o700)
+        (run / own).write_bytes(b"partial")
+        export_checkpoint(j, run)
+        assert (run / own).read_bytes() == b"partial"
+        with pytest.raises(ValueError, match="private checkpoint directory"):
+            flush_bundle([event], public, "chaos", detail_level="full")
     finally:
         j.close()
 

@@ -189,6 +189,10 @@ class RoundJournal:
     def config(self) -> RunConfig:
         return self._config.model_copy(deep=True)
 
+    @property
+    def in_transaction(self) -> bool:
+        return self._db.in_transaction
+
     def close(self) -> None:
         self._db.close()
 
