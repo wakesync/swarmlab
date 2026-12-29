@@ -1201,6 +1201,203 @@ def test_turn_must_fit_its_vm_and_tools(study: Study, names: Sequence[str], hidd
     assert axis(report, "wall_s").usable_pairs == 1
 
 
+def ported(
+    study: Study,
+    ports: int = 1,
+    *,
+    failed: bool = False,
+    session: bool = True,
+    number: int = 1,
+    metadata: Mapping[str, str] | None = None,
+) -> tuple[Path, list[SwarmEvent]]:
+    """X's second episode ends its session before the first verdict, and ports after it.
+
+    With two ports, the first one also precedes that verdict. The session and the ports together
+    cost 4 USD and 400 tokens, each port 1 USD and 100 tokens.
+    """
+    stored = dict(turns=str(ports + session)) | dict(metadata or {})
+    second = Try(4.0, 400, None if failed else 80.0, metadata=stored)
+    folder = study.run("x", 0, [Try(score=90.0), second, Try(score=70.0)])
+    study.run("y", 0, [Try(usd=9.0, tokens=900, score=70.0)])
+    events = read_events(folder)
+    at = [i for i, e in enumerate(events) if e.kind is EventKind.LLM_TURN][1]
+    turn, verdict = events.pop(at), events[at - 1]
+    assert verdict.kind is EventKind.ORACLE_VERDICT
+
+    def spent(usd: int, number: int) -> SwarmEvent:
+        cost = dict(cost_usd=float(usd), prompt_tokens=usd * 90, completion_tokens=usd * 10)
+        payload = turn.payload | cost | dict(turn=number)
+        return turn.model_copy(update=dict(payload=payload, ts_ms=verdict.ts_ms))
+
+    def vm(phase: str) -> SwarmEvent:
+        bound = {key: turn.payload[key] for key in ("rollout_id", "problem_id")}
+        payload = bound | dict(event="vm.session", phase=phase)
+        change = dict(kind=EventKind.VM_LIFECYCLE, payload=payload, ts_ms=verdict.ts_ms)
+        return turn.model_copy(update=change)
+
+    late = [spent(1 if session else 4, number + i) for i in range(ports)]
+    if late:
+        late[-1] = late[-1].model_copy(update=dict(ts_ms=turn.ts_ms))
+    before = [vm("started"), *([spent(4 - ports, 0)] if session else []), vm("deleted")]
+    events[at:at] = late[-1:]
+    events[at - 1 : at - 1] = [*before, *late[:-1]]
+    leg = next(e for e in events if str(e.payload.get("leg_id")).endswith("-000001"))
+    leg.payload.update(
+        stale_patches_saved=1,
+        stale_rebase_merged=0,
+        stale_port_attempted=ports,
+        stale_port_succeeded=0 if failed else ports,
+        stale_skipped_dominated=0,
+    )
+    # The first and the last episode share a worker slot.
+    for i, event in enumerate(events):
+        if event.vm_id:
+            index = int(episode_of(event)[-6:])
+            tag = f"slot-{index % 2}-{GENERATION}-{index:06d}"
+            events[i] = event.model_copy(update=dict(agent_id=tag))
+    write_events(folder, events)
+    return folder, events
+
+
+def port_turn(events: Sequence[SwarmEvent]) -> int:
+    """Where the second episode's last model turn is."""
+    return max(
+        i
+        for i, e in enumerate(events)
+        if e.kind is EventKind.LLM_TURN and episode_of(e).endswith("-000001")
+    )
+
+
+@pytest.mark.parametrize(
+    ("ports", "failed"), [(1, False), (1, True), (2, False), (2, True)], ids=str
+)
+def test_port_turns_keep_their_cost_in_event_order(study: Study, ports: int, failed: bool) -> None:
+    ported(study, ports, failed=failed)
+    # At the first verdict the session and any earlier port are paid, but not the last port.
+    for score, usd in ((90.0, 4), (80.0, 6 if failed else 5), (70.0, 6)):
+        report = analyze(study.root, replace(PLAN, targets={"latency": score}))
+        assert not any(a.exclusions for a in report.axes)
+        for name, unit in (("usd", 1), ("tokens", 100)):
+            (pair,) = axis(report, name).pairs
+            assert (pair.cost_x, pair.end_x) == (usd * unit, 6 * unit)
+
+
+LOST = "X: a model turn was not recorded"
+
+
+@pytest.mark.parametrize("ports", [1, 2])
+@pytest.mark.parametrize("number", [None, True, -1, 0, "float", "same", "skip"])
+def test_port_turns_must_continue_the_numbering(study: Study, ports: int, number: object) -> None:
+    folder, events = ported(study, ports)
+    # The totals stay right, so only the number shows the damage.
+    named = {"float": float(ports), "same": ports - 1, "skip": ports + 1}
+    events[port_turn(events)].payload["turn"] = named.get(str(number), number)
+    write_events(folder, events)
+    report = analyze(study.root, PLAN)
+    assert {a.axis: a.exclusions for a in report.axes if a.exclusions} == {
+        "usd": {LOST: 1},
+        "tokens": {LOST: 1},
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(stale_port_attempted=1, stale_port_succeeded=1),  # One turn too many.
+        dict(stale_port_attempted=0, stale_port_succeeded=0),
+        dict(stale_port_attempted=3),  # One port has no turn, so its call may have failed.
+        dict(stale_port_succeeded=3),
+        *(
+            {f"stale_{name}": value}
+            for name in ("port_attempted", "port_succeeded", "rebase_merged")
+            for value in (None, -1, 2.0, True, "2")
+        ),
+    ],
+    ids=str,
+)
+def test_port_turns_need_sound_counters(study: Study, change: dict[str, object]) -> None:
+    folder, events = ported(study, 2)
+    leg = next(e for e in events if "stale_port_attempted" in e.payload)
+    for null in (False, True):
+        leg.payload.update(change)
+        if not null:  # First without the field, then with null in it.
+            for key in [key for key, value in change.items() if value is None]:
+                del leg.payload[key]
+        write_events(folder, events)
+        report = analyze(study.root, PLAN)
+        for name in ("usd", "tokens"):
+            assert axis(report, name).exclusions == {ORDER: 1}
+        assert axis(report, "wall_s").usable_pairs == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("lost completion", ORDER),
+        ("another episode's counters", ORDER),
+        ("no session turn", ORDER),
+        ("tool after port", ORDER),
+        ("after start", AFTER),
+        ("after screen", AFTER),
+    ],
+)
+def test_port_turns_out_of_place_hide_cost(study: Study, case: str, reason: str) -> None:
+    session = case != "no session turn"
+    folder, events = ported(study, session=session, number=int(session))
+    port = port_turn(events)
+    leg = next(i for i, e in enumerate(events) if "stale_port_attempted" in e.payload)
+    if case == "lost completion":
+        del events[leg]
+    elif case == "another episode's counters":
+        own, other = events[leg].payload, events[leg + 1].payload
+        for key in [key for key in own if key.startswith("stale_")]:
+            other[key] = own.pop(key)
+    elif case == "tool after port":
+        bound = {key: events[port].payload[key] for key in ("rollout_id", "problem_id")}
+        tool = dict(kind=EventKind.TOOL_EXEC, payload=bound | dict(event="tool.exec", tool="run"))
+        events.insert(port + 1, events[port].model_copy(update=tool))
+    elif case.startswith("after"):
+        if case == "after screen":
+            events[port + 1].payload.update(
+                event="witness.screen", node="w1", vm_wall_ms=1.0, passed=True, reference=None
+            )
+        events[port : port + 2] = [events[port + 1], events[port]]
+    write_events(folder, events)
+    report = analyze(study.root, PLAN)
+    for name in ("usd", "tokens"):
+        assert axis(report, name).exclusions == {reason: 1}
+    assert axis(report, "wall_s").usable_pairs == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["before the port", "during refinement", "during refinement, port failed", "the port itself"],
+)
+def test_a_failed_call_hides_cost_with_a_port_too(study: Study, case: str) -> None:
+    """The failed call has a number but no event, and no record gives its price."""
+    if case == "the port itself":
+        folder, events = ported(study, 0, failed=True)
+        for event in events:
+            for leg in [event.payload, *event.payload.get("summary", {}).get("legs", [])]:
+                if str(leg.get("leg_id")).endswith("-000001"):
+                    leg["stop_reason"] = "llm_error"
+            if "stale_port_attempted" in event.payload:
+                event.payload["stale_port_attempted"] = 1
+        write_events(folder, events)
+        path = folder / "status.json"
+        status = json.loads(path.read_text()) | dict(summary=events[-1].payload["summary"])
+        path.write_text(json.dumps(status))
+    else:
+        # After a saved refinement the attempt says "submitted", so only the numbers show it.
+        failure = dict(run_status="llm_error") if case == "before the port" else {}
+        # If the port gives no patch, no attempt stores a total either.
+        ported(study, failed="port failed" in case, number=2, metadata=dict(turns="3") | failure)
+    report = analyze(study.root, PLAN)
+    assert {a.axis for a in report.axes if a.exclusions} == {"usd", "tokens"}
+    failed = "X: a model call failed and its price is not recorded"
+    assert axis(report).exclusions == {failed if case == "the port itself" else LOST: 1}
+
+
 @pytest.mark.parametrize(("source", "usd"), [("free", 1.0), ("provider", 0.0)])
 def test_turn_price_must_fit_its_source(study: Study, source: str, usd: float) -> None:
     study.run("x", 0, [Try(usd=usd, source=source), Try(score=80)])

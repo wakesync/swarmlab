@@ -33,6 +33,18 @@ verification start, screen, verdict. A verdict cannot be stamped before its rece
 sends at most one frontier update per verdict, after it, so there can never be more updates than
 verdicts so far.
 
+Only a stale-patch port calls the model after VM end. Such late turns count when they happened. They
+must follow a turn of the session, continue its numbers without a gap, call no tool and precede the
+episode's verification start and screen. If there are any, there must be exactly as many as the
+``stale_port_attempted`` of the episode's own ``leg.completed``: a port without a turn may be a
+failed call of unknown price. If that event is lost, or its ``stale_port_attempted``,
+``stale_port_succeeded`` or ``stale_rebase_merged`` is missing or not a count, or more ports
+succeeded than were attempted, no late turn is allowed. The counters are compared with nothing else.
+So if a port has no turn, because its call failed or did not fit the budget, a session turn that
+slipped behind VM end can pass for it unnoticed, unless a tool event follows that turn. If no late
+turn is recorded at all, a port without a turn is not noticed here either; only the episode's status
+or the budget meter can then show a failed call.
+
 Three records limit how the events of different episodes interleave. A screen whose ``reference`` is
 not the baseline must follow the screen of an attempt that was published with that score, and cannot
 be stamped before the receipts of that attempt. For a published screen attempt, only sources earlier
@@ -748,6 +760,8 @@ class _Episode:
     # Tool calls that the latest turn may still make, and whether the research VM is gone.
     tools_left: int = 0
     vm_gone: bool = False
+    # Model turns after that. Only a stale-patch port makes any.
+    late_turns: int = 0
     # Sequence numbers of its latest model turn, and of its latest event before the verdict.
     last_turn: int = 0
     last_seen: int = 0
@@ -1252,11 +1266,15 @@ def _add_turn(run: _Run, episode: _Episode, data: Mapping[str, object]) -> None:
         raise _Unusable("cost totals are out of range")
     if type(data.get("turn")) is not int or data["turn"] != episode.turns:
         run.lack("a model turn was not recorded", "usd", "tokens")
-    if episode.vm_gone:
-        run.lack(_TURN_ORDER, "usd", "tokens")
     # A call that the model wrote as text is not listed, but there is at most one of those.
     calls = data.get("tool_calls")
     episode.tools_left = max(1, len(cast(list[object], calls))) if isinstance(calls, list) else 1
+    if episode.vm_gone:
+        # A port runs no tools. _settle() holds the number of these turns to the leg's counters.
+        episode.late_turns += 1
+        episode.tools_left = 0
+        if not episode.turns:
+            run.lack(_TURN_ORDER, "usd", "tokens")
     episode.turns += 1
     episode.prompt += prompt
     episode.completion += completion
@@ -1293,6 +1311,17 @@ def _check_turns(run: _Run, episode: _Episode, attempt: Attempt) -> None:
         spent, episode.usd, episode.turns
     ):
         run.lack("model turns do not match the totals stored with the attempt", "usd", "tokens")
+
+
+def _ports(report: Mapping[str, object]) -> int:
+    """How many model turns may follow VM end, by the episode's own ``leg.completed``."""
+    attempted, succeeded, merged = (
+        _count(report.get(key))
+        for key in ("stale_port_attempted", "stale_port_succeeded", "stale_rebase_merged")
+    )
+    if attempted is None or succeeded is None or merged is None or succeeded > attempted:
+        return 0
+    return attempted
 
 
 def _leg(value: object) -> tuple[str, _Leg]:
@@ -1366,8 +1395,11 @@ def _settle(
         raise _Unusable("receipts support a score that the runner did not record")
     if stop in _PLANNED_STOPS or (stop == _NO_CALL_FITS and run.total["usd"] > 0):
         run.stop = "planned"
+    ports = {key: _ports(report) for (key, _), report in zip(reported, reports, strict=True)}
     for key, leg in legs.items():
         episode = run.episodes.get(key) or _Episode(key, None)
+        if episode.late_turns not in (0, ports.get(key, 0)):
+            run.lack(_TURN_ORDER, "usd", "tokens")
         if not episode.turns and leg.stop_reason not in _TURNLESS:
             run.lack("a model turn was not recorded", "usd", "tokens")
         if leg.stop_reason == "llm_error":
