@@ -2376,3 +2376,154 @@ def test_inline_lane_not_needed(study: Row, tmp_path: Path, case: str) -> None:
     assert out and out.attempt and out.attempt.patch_diff == patch_text
     assert out.verdict == live.Verdict.REJECTED_HOSTILE
     assert runner.summary.rejected == 1 and runner.summary.stale_patches_saved == 1
+
+
+@pytest.mark.parametrize("end", ["rejoin", "cancel", "budget", "worker", "stop", "force"])
+def test_salvage_keeps_the_place_in_the_witness_queue(study: Row, tmp_path: Path, end: str) -> None:
+    """Three real episodes: the first one yields the lane, and keeps its place.
+
+    If it ends during the salvage instead, or the run stops, nothing of it stays behind.
+    """
+    study["fleet"].update({"worker": ["http://work", "http://wit"], "witness-host": ["wit"]})
+    problem, jobs, _ = a.plan(a.Study.model_validate(study), tmp_path)
+    job = next(j for j in jobs if j.arm == "PScNMP")
+    cfg = config_from_args(build_parser().parse_args(job.argv[4:]))
+    path, quorum = "verifier/src/a.rs", cfg.min_witness_replicates
+
+    def factory(_: int) -> ScriptedChatClient:
+        return ScriptedChatClient([_tool_turn("finish", {"summary": "done"})])
+
+    cfg = replace(
+        cfg,
+        tasks=(replace(cfg.tasks[0], gate=_PassGate()),),
+        llm_factory=factory,
+        board=None,
+        require_note_delivery=False,
+        referee_hook_factory=None,
+    )
+    clients = {
+        "http://work": StubWorker("work", "d1", problem.base_sha, fp2_patch(path, "mine")),
+        "http://wit": SigningWitness("wit", "d2", problem.base_sha),
+    }
+    pool = NodePool(
+        list(clients),
+        witness_host="wit",
+        client_factory=lambda u: cast(RemoteWorkerClient, clients[u]),
+    )
+    runner = FleetRunner(cfg, pool=pool)
+    runner._account(problem, _make_outcome(runner, path, 1.9, replicates=quorum))
+    pair = pool.acquire_pair(timeout_s=5)
+    assert pair and pair[1]
+    held = pair[1]
+    parked = {n: threading.Event() for n in ("ep1", "ep2", "ep3")}
+    salvaging, resume = threading.Event(), threading.Event()
+    grants: list[str] = []
+    first: str | None = None
+    # Who looks at the lane first after each release. The third time it is ep3,
+    # which came before ep1 rejoined but after ep1 first arrived.
+    looks = iter(("ep1", "ep2", "ep3"))
+    wait, wait_for_lane, release = pool._cond.wait, pool.wait_for_lane, pool.release
+
+    def scripted_release(node: Any, *, failed: bool = False, witness: bool = False) -> None:
+        nonlocal first
+        with pool._lock:
+            if witness:
+                first = next(looks, None)
+            release(node, failed=failed, witness=witness)
+
+    def me() -> str:
+        return threading.current_thread().name
+
+    def ordered_wait(timeout: float | None = None) -> bool:
+        nonlocal first
+        if me() in parked:
+            parked[me()].set()
+        woken = wait(timeout)
+        while me() in parked and first not in (None, me()):
+            woken = wait(timeout)
+        if first == me():
+            first = None
+            pool._cond.notify_all()
+        return woken
+
+    def traced_lane(*args: Any, **kwargs: Any) -> Any:
+        parked[me()].clear()
+        lane = wait_for_lane(*args, **kwargs)
+        grants.append(me())
+        if grants.count(me()) == 1 or me() != "ep1":
+            holding[me()].set()
+            assert go[me()].wait(20)
+        return lane
+
+    def salvage(*_: Any) -> str:
+        assert me() == "ep1"
+        salvaging.set()
+        assert resume.wait(20)
+        if end in errors:
+            raise errors[end]
+        return "original"
+
+    errors: dict[str, Exception] = {
+        "cancel": live.ReplayDeferred(),
+        "budget": live.BudgetExceededError("budget"),
+        "worker": live.WorkerError("unavailable"),
+    }
+    holding = {n: threading.Event() for n in parked}
+    go = {n: threading.Event() for n in parked}
+    results: dict[str, Any] = {}
+
+    def episode(name: str, index: int) -> None:
+        results[name] = runner.run_episode(index, f"slot-0{index}")
+
+    threads = [
+        threading.Thread(target=episode, args=(n, i), name=n, daemon=True)
+        for i, n in enumerate(parked, 1)
+    ]
+    with (
+        patch.object(pool._cond, "wait", ordered_wait),
+        patch.object(pool, "wait_for_lane", traced_lane),
+        patch.object(pool, "release", scripted_release),
+        patch.object(live.LiveMicroVMAgent, "_salvage", side_effect=salvage),
+    ):
+        try:
+            for thread in threads:
+                thread.start()
+                assert parked[thread.name].wait(20)
+                if thread is threads[0]:
+                    # Only ep1 started from the old best. No screen here beats the new one.
+                    winner = _make_outcome(runner, path, 1.4, replicates=quorum)
+                    runner._account(problem, winner)
+            pool.release(held, witness=True)
+            assert holding["ep1"].wait(20)
+            go["ep1"].set()
+            assert salvaging.wait(20) and holding["ep2"].wait(20)
+            parked["ep1"].clear()
+            if end in ("stop", "force"):
+                # ep2 has the lane, ep3 waits for it and ep1 salvages.
+                runner.stop("signal", cancel_replays=end == "force")
+                threads[2].join(20)
+                assert not threads[2].is_alive() and pool.lane_busy()
+            resume.set()
+            if end == "rejoin":
+                assert parked["ep1"].wait(20)
+            else:
+                threads[0].join(20)
+                assert not threads[0].is_alive() and pool.lane_busy()
+            go["ep2"].set()
+            go["ep3"].set()
+            for thread in threads:
+                thread.join(20)
+        finally:
+            runner.stop("test over", cancel_replays=True)
+            resume.set()
+            for event in go.values():
+                event.set()
+            pool.release(pair[0])
+    assert not any(t.is_alive() for t in threads)
+    waited = {"rejoin": ["ep1", "ep3"], "stop": [], "force": []}.get(end, ["ep3"])
+    assert grants == ["ep1", "ep2", *waited]
+    # Every grant that was used ended in a real screen on the Witness.
+    screened = {n for n in parked if results[n].status == "screen_rejected"}
+    assert screened == {*waited, *(() if end == "force" else ("ep2",))}
+    assert not pool._line and not pool.lane_busy()
+    assert not any(n.inflight or n.bookings for n in pool.nodes)

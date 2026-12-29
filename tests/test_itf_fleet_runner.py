@@ -17,7 +17,7 @@ def expected(s: Fleet) -> set[Fleet]:
     pending = cancellable or s.work == "uncertain"
     ordinary = s.reason in {"signal", "budget"}
     assert s.receipts <= 1
-    assert s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
+    assert s.work not in {"cancelled", "ended"} or (s.receipts == 0 and s.usage == 1)
     assert s.visible == (2 if s.receipts else 0)
     assert s.held == (s.work in {"committing", "uncertain"})
     assert not s.fatal or (s.reason == "strict_jail_error" and s.code == 2)
@@ -40,7 +40,7 @@ def expected(s: Fleet) -> set[Fleet]:
     if s.work == "waiting_admission":
         result.update(replace(s, work=w) for w in ("verifying_async", "infrastructure_timeout"))
     if verifying:
-        result.add(replace(s, work="waiting_admission"))
+        result.update(replace(s, work=w) for w in ("waiting_admission", "ended"))
         result.add(replace(s, work="committing", held=True))
     if s.work == "committing":
         landed = replace(s, visible=2, receipts=s.receipts + 1, grace=ordinary)
@@ -156,6 +156,7 @@ def test_replay(tmp_path: Path) -> None:
     assert any(s.phase == "escalated" and s.work == "cancelled" for s in seen)
     assert any(s.work == "uncertain" for s in seen)
     assert any(s.work == "infrastructure_error" for s in seen)
+    assert any(s.work == "ended" and s.phase == "stopped" for s in seen)
     assert any(s.overridden for s in seen)
     assert any(s.reader_owner == "cleanup" and not s.pipe_open for s in seen)
 

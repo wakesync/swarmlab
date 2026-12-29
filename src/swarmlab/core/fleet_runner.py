@@ -84,7 +84,7 @@ class Lifecycle:
         if state.work == "queued":
             yield "start"
         elif state.work in ("verifying_async", "verifying_sync"):
-            yield from ("waiting_admission", "committing")
+            yield from ("waiting_admission", "ended", "committing")
         elif state.work == "waiting_admission":
             yield from ("admit", "infrastructure_timeout")
         elif state.work == "committing":
@@ -105,7 +105,7 @@ class Lifecycle:
                 return state
             case "queued" | "verifying_sync":
                 return replace(state, work=action, usage=1)
-            case "waiting_admission" | "infrastructure_timeout":
+            case "waiting_admission" | "ended" | "infrastructure_timeout":
                 return replace(state, work=action)
             case "start" | "admit":
                 return replace(state, work="verifying_async")
