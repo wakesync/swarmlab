@@ -33,6 +33,8 @@ from pathlib import Path
 from types import FrameType
 from typing import NoReturn, cast
 
+from swarmlab.sandbox import _bounded as bounds
+
 from .firecracker import (
     DEFAULT_CGROUP_ROOT,
     CommandResult,
@@ -56,6 +58,8 @@ SLOT_DIR = Path("/run/swarmlab-ticket-verifier")
 KVM = Path("/dev/kvm")
 # Apart from the worker daemon's 60000-60255 and from systemd's dynamic users (61184 up).
 UID_BASE = 61000
+MAX_SPEC_BYTES = 1 << 20
+MAX_SLOT_BYTES = 65536
 MAX_SLOTS = 64
 MAX_TIMEOUT_SECONDS = 3600
 DEFAULT_WORK_MIB = 4096
@@ -167,7 +171,7 @@ def resolve_binary(name: str, search_path: str = HOST_PATH) -> Path:
 
 
 def _load_env(path: Path) -> dict[str, str]:
-    parsed: object = json.loads(path.read_text(encoding="utf-8"))
+    parsed: object = bounds.loads(bounds.read(path).decode())
     if not isinstance(parsed, dict):
         raise VerifierError("the environment file must hold a JSON object")
     env: dict[str, str] = {}
@@ -179,9 +183,20 @@ def _load_env(path: Path) -> dict[str, str]:
 
 
 def _check_spec(path: Path, cpus: int, memory_mib: int) -> None:
-    spec: dict[str, object] = tomllib.loads(path.read_text(encoding="utf-8"))
+    try:
+        spec: dict[str, object] = tomllib.loads(bounds.read(path, MAX_SPEC_BYTES).decode())
+    except RecursionError as exc:
+        raise VerifierError("spec too deep") from exc
     expected = {"kind": "firecracker", "cpus": cpus, "memory_mib": memory_mib}
-    if spec.get("sandbox") != expected:
+    sandbox = spec.get("sandbox")
+    if (
+        sandbox != expected
+        or not isinstance(sandbox, dict)
+        or any(
+            type(cast(dict[str, object], sandbox).get(key)) is not int
+            for key in ("cpus", "memory_mib")
+        )
+    ):
         raise VerifierError("the spec and the arguments describe different sandboxes")
 
 
@@ -259,16 +274,22 @@ class JailSlot:
         self._write(b"")
 
     def _write(self, data: bytes) -> None:
+        if len(data) > MAX_SLOT_BYTES:
+            raise VerifierError("oversized slot")
         os.ftruncate(self.fd, 0)
-        os.pwrite(self.fd, data, 0)
+        if os.pwrite(self.fd, data, 0) != len(data):
+            raise VerifierError("short slot write")
+        os.fsync(self.fd)
 
     def reclaim(self) -> bool:
         """Remove the recorded VM and its jail. False if anything of it may remain."""
-        raw = os.pread(self.fd, 65536, 0)
+        raw = os.pread(self.fd, MAX_SLOT_BYTES + 1, 0)
+        if len(raw) > MAX_SLOT_BYTES:
+            return False
         if not raw:
             return True
         try:
-            record = cast(dict[str, str], json.loads(raw))
+            record = cast(dict[str, str], bounds.loads(raw))
             vm_id, jail = record["vm_id"], Path(record["jail"])
         except (ValueError, KeyError, TypeError):
             return False
@@ -293,9 +314,12 @@ def jail_slot(slot_dir: Path, cgroup_root: Path) -> Generator[JailSlot]:
     if not stat.S_ISDIR(info.st_mode) or not _trusted(info):
         raise VerifierError(f"{slot_dir}: not a trusted directory")
     for index in range(MAX_SLOTS):
-        fd = os.open(slot_dir / str(index), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = bounds.open_file(slot_dir / str(index), os.O_RDWR | os.O_CREAT)
         try:
             try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not _trusted(opened):
+                    continue
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue

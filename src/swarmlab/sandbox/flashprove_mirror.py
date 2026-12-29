@@ -20,6 +20,7 @@ from pathlib import Path
 
 from swarmlab.contracts.fp2 import BASE_SHA
 from swarmlab.contracts.fp2 import TREES as FP2_TREES
+from swarmlab.sandbox import _bounded as bounds
 
 REF = "research/performance/real/results/differential-final"
 SCRIPT = "scripts/verify_cpu_hotpath.py"
@@ -173,11 +174,15 @@ class MirrorBudget:
     def __post_init__(self) -> None:
         if self.profile not in ("legacy", CPU, FORMAL):
             raise FlashProveMirrorError("unknown mirror profile")
+        if (type(self.max_file_count) is int and self.max_file_count > bounds.MAX_ENTRIES) or (
+            type(self.max_total_bytes) is int and self.max_total_bytes > bounds.MAX_PIPE_BYTES
+        ):
+            raise FlashProveMirrorError("mirror budget exceeds maximum")
         for limit in (self.max_file_count, self.max_total_bytes):
             if type(limit) is not int or limit <= 0:
                 raise FlashProveMirrorError("expected positive integer budget")
         seconds = self.max_stage_seconds
-        if type(seconds) not in (int, float) or not 0 < seconds < math.inf:
+        if type(seconds) not in (int, float) or not 0 < seconds <= bounds.MAX_TIMEOUT_S:
             raise FlashProveMirrorError("invalid staging deadline")
         if type(self.forbidden_prefixes) is not tuple or any(
             type(p) is not str
@@ -267,7 +272,7 @@ def _pin(sha: object) -> None:
 
 def _file_digest(path: Path, info: os.stat_result) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+    with os.fdopen(bounds.open_file(path, flags), "rb", buffering=0) as stream:
         opened = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(opened.st_mode)
@@ -299,14 +304,14 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
         mode = parent.lstat().st_mode
         if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o755:
             raise FlashProveMirrorError("unsafe directory mode")
-        for path in parent.iterdir():
+        for path in bounds.entries(parent):
             name = path.relative_to(root).as_posix()
             info = path.lstat()
             directory = stat.S_ISDIR(info.st_mode)
             if not _allowed(name, directory, budget):
                 raise FlashProveMirrorError(f"excluded path {name}")
             if directory:
-                if not any(path.iterdir()):
+                if not any(bounds.entries(path)):
                     raise FlashProveMirrorError("empty directory")
                 pending.append(path)
                 continue
@@ -334,7 +339,7 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
         )
         if "FILES" in records:
             seen: set[str] = set()
-            for line in (root / "FILES").read_text().splitlines():
+            for line in bounds.read(root / "FILES").decode().splitlines():
                 checksum, _, filename = line.partition("  ")
                 if not filename or filename in seen or not re.fullmatch("[0-9a-f]{64}", checksum):
                     raise FlashProveMirrorError("invalid FILES entry")
@@ -388,6 +393,9 @@ def verify_narrow_mirror(
         raise FlashProveMirrorError("manifest mismatch")
 
 
+_DEFAULT_RUN = subprocess.run
+
+
 def build_narrow_mirror(
     repo: Path, destination: Path, *, base_sha: str, budget: MirrorBudget = MirrorBudget()
 ) -> MirrorManifest:
@@ -397,7 +405,12 @@ def build_narrow_mirror(
     budget.check(0, 0, 0)
 
     def git(*args: str, data: bytes = b"") -> bytes:
-        return subprocess.run(
+        remaining = budget.max_stage_seconds - (time.monotonic() - start)
+        if remaining <= 0:
+            raise FlashProveMirrorError("staging deadline exceeded")
+        # Respect injected Git runners; bound the native subprocess implementation.
+        runner = bounds.run if subprocess.run is _DEFAULT_RUN else subprocess.run
+        return runner(
             ["git", "--no-replace-objects", *args],
             cwd=repo,
             env={
@@ -408,7 +421,7 @@ def build_narrow_mirror(
             input=data,
             capture_output=True,
             check=True,
-            timeout=budget.max_stage_seconds - (time.monotonic() - start),
+            timeout=remaining,
         ).stdout
 
     reserved = False
@@ -470,9 +483,7 @@ def build_narrow_mirror(
                         parent.mkdir(mode=0o755)
                         parent.chmod(0o755)
                         directories.add(parent)
-                with path.open("xb") as output:
-                    output.write(memoryview(blobs)[offset:end])
-                path.chmod(permissions)
+                bounds.publish(path, blobs[offset:end], permissions)
                 offset = end + 1
                 budget.check(len(entries), total, time.monotonic() - start)
             receipt = _audit(root, base_sha, budget, start)

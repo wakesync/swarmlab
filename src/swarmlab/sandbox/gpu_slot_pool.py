@@ -16,6 +16,8 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 
+from swarmlab.sandbox import _bounded as bounds
+
 
 class GpuDiscoveryError(RuntimeError):
     pass
@@ -25,8 +27,13 @@ class GpuPoolExhausted(RuntimeError):
     pass
 
 
+MAX_GPU_ENTRIES = 4096
+MAX_GPU_BYTES = 1 << 20
+MAX_GPU_NUMBER = 2**31 - 1
+
+
 def _natural(value: int, minimum: int = 0) -> None:
-    if type(value) is not int or value < minimum:
+    if type(value) is not int or not minimum <= value <= MAX_GPU_NUMBER:
         raise ValueError(f"expected integer >= {minimum}")
 
 
@@ -66,6 +73,7 @@ class GpuDeviceSpec:
 def _validated(devices: Sequence[GpuDeviceSpec]) -> tuple[GpuDeviceSpec, ...]:
     if (
         not devices
+        or len(devices) > MAX_GPU_ENTRIES
         or len({d.index for d in devices}) != len(devices)
         or len({d.uuid.lower() for d in devices}) != len(devices)
     ):
@@ -82,11 +90,15 @@ def _number(text: str) -> int:
 def parse_nvidia_smi_csv(stdout: str) -> tuple[GpuDeviceSpec, ...]:
     devices: list[GpuDeviceSpec] = []
     try:
+        if len(stdout) > MAX_GPU_BYTES or len(stdout.encode()) > MAX_GPU_BYTES:
+            raise ValueError("inventory too large")
         for row in csv.reader(io.StringIO(stdout), skipinitialspace=True, strict=True):
             index, uid, name, mem, cap, bus = (v.strip(" ") for v in row)
             device = GpuDeviceSpec(_number(index), uid, name, _number(mem), cap, bus)
             if device.selector != uid or not uid.startswith("GPU-") or not cap or not bus:
                 raise ValueError("incomplete GPU inventory")
+            if len(devices) >= MAX_GPU_ENTRIES:
+                raise ValueError("too many GPUs")
             devices.append(device)
         return _validated(devices)
     except (ValueError, csv.Error, TypeError) as exc:
@@ -94,7 +106,7 @@ def parse_nvidia_smi_csv(stdout: str) -> tuple[GpuDeviceSpec, ...]:
 
 
 def discover_nvidia_gpus(
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = bounds.run,
 ) -> tuple[GpuDeviceSpec, ...]:
     try:
         result = runner(
@@ -115,6 +127,8 @@ def discover_nvidia_gpus(
 
 
 def parse_gpu_device_specs(raw_specs: Sequence[str]) -> tuple[GpuDeviceSpec, ...]:
+    if len(raw_specs) > MAX_GPU_ENTRIES or any(len(s) > MAX_GPU_BYTES for s in raw_specs):
+        raise ValueError("oversized inventory")
     """Bare indices use a conservative 1 MiB placeholder, not an inferred capacity."""
     devices: list[GpuDeviceSpec] = []
     for raw in raw_specs:

@@ -28,13 +28,19 @@ class ScanError(RuntimeError):
     pass
 
 
+MAX_SCAN_BYTES = 32 << 20
+MAX_SCAN_TIMEOUT_S = 120
+
+
 def bounded[T, **P](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Private pipes carry trusted Python objects; patch text is only a string field."""
     try:
         seconds = float(os.environ.get("SWARMLAB_SCAN_SECONDS", "10"))
-        if not 0 < seconds <= 120:
+        if not 0 < seconds <= MAX_SCAN_TIMEOUT_S:
             raise ValueError
         payload = pickle.dumps((fn, args, kwargs))
+        if len(payload) > MAX_SCAN_BYTES:
+            raise ScanError(SCAN_FAILED)
         deadline = time.monotonic() + seconds
         with subprocess.Popen(
             [sys.executable, "-B", "-P", __file__, str(os.getpid()), str(deadline)],
@@ -90,7 +96,10 @@ def _worker(seconds: float) -> None:
         response = (True, function(*arguments, **options))
     except Exception as error:
         response = (False, error)
-    pickle.dump(response, sys.stdout.buffer)
+    encoded = pickle.dumps(response)
+    if len(encoded) > MAX_SCAN_BYTES:
+        raise ValueError("oversized scan response")
+    sys.stdout.buffer.write(encoded)
     sys.stdout.buffer.flush()
 
 
