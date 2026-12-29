@@ -15,8 +15,9 @@ Commands:
 - ``inbox`` prints the decisions that wait for a person, from a bundle or straight from the runs.
 
 ``export`` replaces an existing bundle in one atomic exchange, after the new one was read back
-from disk and verified. It never replaces a directory that holds anything else. Decisions are not
-carried over from the old bundle: pass its ``decision-inbox.json`` as ``--inbox-decisions``.
+from disk and verified. The directory that is there must pass ``verify`` itself: an empty, partial,
+edited or foreign one is refused and left alone. Decisions are not carried over from the old
+bundle: pass its ``decision-inbox.json`` as ``--inbox-decisions``.
 
 ``verify`` shows that a bundle is consistent, not who made it. Witness signatures are checked
 during ``export``, where the receipts are at hand.
@@ -49,7 +50,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 from pydantic import ValidationError
 
@@ -189,6 +190,8 @@ class _Page(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         names = {name for name, _ in attrs}
+        # A browser takes the first of two equal attributes, dict() the last.
+        self.safe &= len(names) == len(attrs)
         if tag == "meta" and "http-equiv" in names:
             self.policies.append(dict(attrs).get("content"))
             # A policy only covers what follows it.
@@ -310,17 +313,21 @@ def _lock(parent: int) -> None:
     raise BundleError("output: another export is running in the same parent directory")
 
 
-def _present_mode(parent: int, name: str) -> int | None:
-    """Permissions of the bundle that is there now, or None. Refuses anything else."""
+def _present(parent: int, name: str) -> tuple[int, Files] | None:
+    """Permissions and files of the bundle that is there now, or None. Refuses anything else."""
     try:
         found = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(found.st_mode):
         raise BundleError("output: exists and is a symlink or not a directory")
-    with _child(parent, name, "output") as folder:
-        _check_entries(folder, "output")
-    return stat.S_IMODE(found.st_mode) & 0o777 | 0o700
+    try:
+        with _child(parent, name, "output") as folder:
+            files = _read_files(folder)
+        check_bundle(files)
+    except (ValueError, RuntimeError):  # A leak in the old bundle is not one in the new.
+        raise BundleError("output: exists and is not a complete, verified bundle") from None
+    return stat.S_IMODE(found.st_mode) & 0o777 | 0o700, files
 
 
 def _write_files(folder: int, files: Files) -> None:
@@ -332,26 +339,34 @@ def _write_files(folder: int, files: Files) -> None:
             os.fsync(handle.fileno())
 
 
-def _discard(parent: int, name: str) -> None:
-    """Remove a bundle directory. Anything else inside keeps it in place."""
+def _discard(parent: int, name: str, expected: Files | None) -> None:
+    """Remove a staging directory, or keep all of it if it holds anything unexpected.
+
+    ``expected`` is the old bundle after an exchange, and None for files written by this export.
+    """
     with suppress(OSError, BundleError):
         with _child(parent, name, "staging") as folder:
+            _check_entries(folder, "staging")
+            if expected is not None and _read_files(folder) != expected:
+                return
             for file in FILE_LIMITS:
                 with suppress(FileNotFoundError):
                     os.unlink(file, dir_fd=folder)
         os.rmdir(name, dir_fd=parent)
 
 
-def _place(parent: int, staging: str, name: str, files: Files, *, exchange: bool) -> None:
-    """Publish the staged directory, and take it back if what is there now is not as expected."""
+def _place(parent: int, staging: str, name: str, files: Files, old: Files | None) -> None:
+    """Publish the staged directory, and take it back if either side is not as expected."""
+    exchange = old is not None
     _rename(parent, staging, name, exchange=exchange)
     try:
         with _child(parent, name, "output") as folder:
             if _read_files(folder) != files:
                 raise BundleError("output: changed during the export")
-        if exchange:  # Something may have been added after the first look.
+        if exchange:  # The old bundle may have changed after it was verified.
             with _child(parent, staging, "output") as folder:
-                _check_entries(folder, "output")
+                if _read_files(folder) != old:
+                    raise BundleError("output: changed during the export")
         os.fsync(parent)
     except BaseException:
         try:
@@ -371,16 +386,18 @@ def publish_bundle(files: Files, output: Path) -> LossCurveDashboard:
         raise BundleError("output: needs a directory name without parent traversal")
     with _folder(full.parent, "output parent") as parent:
         staging, keep = f".loss-curve-{secrets.token_hex(8)}", False
+        swapped: Files | None = None
         try:
             _lock(parent)
-            mode = _present_mode(parent, full.name)
+            mode, old = _present(parent, full.name) or (0o755, None)
             os.mkdir(staging, 0o700, dir_fd=parent)
             with _child(parent, staging, "staging") as folder:
                 _write_files(folder, files)
                 board = check_bundle(_read_files(folder))
-                os.fchmod(folder, 0o755 if mode is None else mode)
+                os.fchmod(folder, mode)
                 os.fsync(folder)
-            _place(parent, staging, full.name, files, exchange=mode is not None)
+            _place(parent, staging, full.name, files, old)
+            swapped = old
         except RollbackError:
             keep = True
             raise
@@ -388,7 +405,7 @@ def publish_bundle(files: Files, output: Path) -> LossCurveDashboard:
             raise BundleError("output: cannot be written") from None
         finally:
             if not keep:
-                _discard(parent, staging)
+                _discard(parent, staging, swapped)
     return board
 
 
@@ -678,6 +695,9 @@ def _check_source(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         if (options[f"{prefix}run_dir"] is None) != (options[f"{prefix}target"] is None):
             flag = prefix.replace("_", "-")
             parser.error(f"--{flag}run-dir and --{flag}target need each other")
+        if options[f"{prefix}run_dir"] is None and given([f"{prefix}{name}" for name in _GOAL]):
+            flag = prefix.replace("_", "-")
+            parser.error(f"--{flag}baseline and the like need --{flag}run-dir")
 
 
 def _parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
@@ -727,9 +747,10 @@ def _json_line(payload: Mapping[str, object]) -> str:
     return json.dumps(payload, sort_keys=True, allow_nan=False).replace("\x7f", "\\u007f")
 
 
-def _print(line: str) -> None:
-    encoding = sys.stdout.encoding or "utf-8"
-    print(safe_text(line).encode(encoding, "backslashreplace").decode(encoding))
+def _print(line: str, stream: TextIO | None = None) -> None:
+    out: TextIO = stream or sys.stdout
+    encoding = out.encoding or "utf-8"
+    print(safe_text(line).encode(encoding, "backslashreplace").decode(encoding), file=out)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -743,7 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reason = safe_text(_refusal(error))
         if args.json:
             _print(_json_line({"error": reason, "ok": False}))
-        print(f"error: {reason}", file=sys.stderr)
+        _print(f"error: {reason}", sys.stderr)
         return EXIT_LEAK if isinstance(error, DashboardLeakError) else EXIT_REFUSED
     for line in [_json_line(report.payload)] if args.json else report.lines:
         _print(line)

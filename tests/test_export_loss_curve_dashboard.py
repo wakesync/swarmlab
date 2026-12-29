@@ -2,6 +2,7 @@
 
 import fcntl
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -248,6 +249,16 @@ def test_input_count_is_bounded(tmp_path: Path, cli: Cli) -> None:
         ("export", "--target", "0", "--artifact-dir", "a", "--out-dir", "o"),
         ("export", "--run-dir", "r", "--target", "0", "--artifact-dir", "a", "--out-dir", "o"),
         ("export", "--run-dir", "r", "--target", "0", "--transfer-target", "0", "--out-dir", "o"),
+        *(
+            ("export", f"--{used}run-dir", "r", f"--{used}target", "0", *extra, "--out-dir", "o")
+            for used, idle in (("", "transfer-"), ("transfer-", ""))
+            for extra in (
+                (f"--{idle}baseline", "1"),
+                (f"--{idle}metric-name", "loss"),
+                (f"--{idle}direction", "minimize"),
+                (f"--{idle}unit", ""),
+            )
+        ),
         ("export", "--artifact-dir", "a", "--ledger-only", "--out-dir", "o"),
         ("export", "--artifact-dir", "a"),
         ("export", "--artifact-dir", "", "--out-dir", "o"),
@@ -294,13 +305,33 @@ def test_only_a_bundle_is_replaced(tmp_path: Path) -> None:
     (tmp_path / "other" / "notes.txt").write_text("keep")
     (tmp_path / "linked").mkdir()
     (tmp_path / "linked" / "index.html").symlink_to(tmp_path / "file")
-    for name in ("link", "file", "other", "linked", "link/new", "missing/new", "real/../new"):
+    # Only names that a bundle has, but not a complete bundle that passes verify.
+    foreign: dict[str, dict[str, bytes]] = {
+        "empty": {},
+        "site": {"index.html": b"<p>my page</p>"},
+        "partial": {n: data for n, data in before.items() if n != "index.html"},
+        "arbitrary": {n: b"keep " + n.encode() for n in NAMES},
+        "edited": {**before, "index.html": before["index.html"] + b"<!-- note -->"},
+    }
+    for name, files in foreign.items():
+        (tmp_path / name).mkdir()
+        for file, data in files.items():
+            (tmp_path / name / file).write_bytes(data)
+    inodes = {name: (tmp_path / name).stat().st_ino for name in foreign}
+    present = {p.name for p in tmp_path.iterdir()}
+    paths = ("link", "file", "other", "linked", "link/new", "missing/new", "real/../new")
+    for name in (*paths, *foreign):
         with pytest.raises(m.BundleError, match="output"):
             publish(tmp_path, item("new"), name=name)
+    assert {name: content(tmp_path / name) for name in foreign} == foreign
+    assert {name: (tmp_path / name).stat().st_ino for name in foreign} == inodes
     assert content(real) == before
     assert (tmp_path / "file").read_text() == "keep"
     assert (tmp_path / "other" / "notes.txt").read_text() == "keep"
-    assert {p.name for p in tmp_path.iterdir()} == {"real", "link", "file", "other", "linked"}
+    assert {p.name for p in tmp_path.iterdir()} == present
+    publish(tmp_path, item("new"), name="real")
+    assert m.read_bundle(real)[0].inbox.items[0].item_id == "new"
+    assert {p.name for p in tmp_path.iterdir()} == present
 
 
 @pytest.mark.parametrize("existing", [True, False])
@@ -380,6 +411,42 @@ def test_file_added_to_the_old_bundle_meanwhile_survives(
     assert (out / "notes.txt").read_text() == "keep"
     assert b'"old"' in (out / "decision-inbox.json").read_bytes()
     assert not leftovers(tmp_path)
+
+
+def test_old_bundle_edited_after_its_check_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, rename = publish(tmp_path, item("old")), m._rename
+
+    def change(parent: int, source: str, target: str, *, exchange: bool) -> None:
+        if target == "bundle":
+            (out / "index.html").write_bytes(b"mine")
+        rename(parent, source, target, exchange=exchange)
+
+    monkeypatch.setattr(m, "_rename", change)
+    with pytest.raises(m.BundleError, match="changed during the export"):
+        publish(tmp_path, item("new"))
+    assert (out / "index.html").read_bytes() == b"mine"
+    assert b'"old"' in (out / "decision-inbox.json").read_bytes()
+    assert not leftovers(tmp_path)
+
+
+@pytest.mark.parametrize("changed", ["index.html", "notes.txt"])
+def test_old_bundle_changed_before_cleanup_is_kept_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    out, place = publish(tmp_path, item("old")), m._place
+    before = content(out)
+
+    def late(parent: int, staging: str, *rest: Any) -> None:
+        place(parent, staging, *rest)
+        (tmp_path / staging / changed).write_bytes(b"mine")
+
+    monkeypatch.setattr(m, "_place", late)
+    publish(tmp_path, item("new"))
+    assert m.read_bundle(out)[0].inbox.items[0].item_id == "new"
+    (kept,) = leftovers(tmp_path)
+    assert content(tmp_path / kept) == {**before, changed: b"mine"}
 
 
 def test_old_bundle_is_kept_when_rollback_fails(
@@ -544,6 +611,8 @@ def test_symlinked_bundle_directory_is_refused(tmp_path: Path, cli: Cli) -> None
         ("default-src 'none'", "default-src *"),
         ("script-src 'sha256-", "script-src 'unsafe-inline' 'sha256-"),
         ("Content-Security-Policy", "refresh"),
+        ('Policy" content=', 'Policy" content="default-src *" content='),
+        ("<meta http-equiv=", '<meta http-equiv="refresh" http-equiv='),
         ("</header>", '</header><img src="https://example.com/x">'),
         ("</header>", '</header><p onclick="x()">'),
         ("</header>", "</header><script>x()</script>"),
@@ -628,6 +697,17 @@ def test_terminal_controls_are_escaped(
     assert m.main(["verify", "--bundle-dir", "unused", "--json"]) == 0
     shown = capsys.readouterr().out
     assert shown.strip().isprintable() and json.loads(shown)["items"][0]["title"] == title
+
+
+def test_errors_print_in_any_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(_: object) -> object:
+        raise m.BundleError("caf\u00e9\x1b")
+
+    raw = io.BytesIO()
+    monkeypatch.setitem(m._COMMANDS, "verify", refuse)
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(raw, "ascii", "strict", write_through=True))
+    assert m.main(["verify", "--bundle-dir", "unused"]) == 2
+    assert raw.getvalue() == b"error: caf\\xe9\\x1b\n"
 
 
 # Process -------------------------------------------------------------------
