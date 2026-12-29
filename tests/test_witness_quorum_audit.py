@@ -847,6 +847,7 @@ def test_legacy_daemon_failure_is_not_a_rejection(registry: Callable[..., wq.Reg
         assert m.command_sha256 == sha256_text("false")
         assert m.stdout_sha256 == m.stderr_sha256 == sha256_text("")
         assert r.hostile_set_sha256 == hostile_set_digest([m.command_sha256])
+        assert r.command_sha256 is not None
         assert r.command_sha256 == sha256_text("check")
         assert r.stdout_sha256 == sha256_text('{"score": 3}') and r.stderr_sha256 == sha256_text("")
         assert r.daemon_id == DAEMONS[n] and r.patch_sha256 == sha256_text("p")
