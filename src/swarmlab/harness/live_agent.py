@@ -8231,18 +8231,23 @@ class LiveMicroVMAgent:
                 raise ReplayDeferred
             return "original"
 
-        if (
-            problem.problem_id not in (FP2_INDEX, FP2_FAST)
-            or not self._gate.inspect(problem, diff.diff).ok
-        ):
+        if problem.problem_id not in (FP2_INDEX, FP2_FAST):
             return None
+        gate = self._gate.inspect(problem, diff.diff)
+        if not gate.ok:
+            return keep_original() if gate.verdict == Verdict.ERROR else None
         if (
             not best
             or not latest.best_attempt_id
             or latest.best_attempt_id != latest.seed_attempt_id
-            or not self._verified_niche_seed_patch(latest.best_attempt_id, best)
         ):
-            # Never apply an unverified seed. The submission still has its own parent.
+            return keep_original()
+        try:
+            verified = self._verified_niche_seed_patch(latest.best_attempt_id, best)
+        except LedgerUnavailableError:
+            # A busy ledger prevents comparison, not submission on the original parent.
+            return keep_original()
+        if not verified:
             return keep_original()
         guest = self._worker.create_session(
             self._source,

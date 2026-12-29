@@ -3245,10 +3245,12 @@ class FleetRunner:
                 # board finalization and accounting can run on this slot.
                 try:
                     self._refresh_after_publish(problem, outcome, before_release=True)
-                except Exception:
+                except Exception as exc:
                     # This is only a hint for the next holder. Always finish and
                     # let the normal accounting refresh surface persistent errors.
-                    logging.getLogger(__name__).exception("Early frontier refresh failed")
+                    logging.getLogger(__name__).warning(
+                        "Early frontier refresh failed: %s", type(exc).__name__
+                    )
         finally:
             self._release_owned(own, failed=failed)
         outcome.leg_id = rollout_id

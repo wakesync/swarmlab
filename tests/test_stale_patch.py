@@ -208,6 +208,13 @@ class TestAgentStub(live.LiveMicroVMAgent):
         "success",
         "fallback",
         "cancel_fallback",
+        "seed_busy",
+        "cancel_seed",
+        "corrupt_seed",
+        "seed_io",
+        "gate_rejected",
+        "gate_error",
+        "comparison_worker",
         "slower",
         "advance",
         "prose",
@@ -283,6 +290,8 @@ def test_episode(tmp_path: Path, case: str) -> None:
                 expected = (0, "DROP") if case == "empty_delta" else (2, "")
                 assert (proc.returncode, proc.stdout.strip()) == expected, proc.stderr
                 return live.ExecResult(proc.returncode, proc.stdout, proc.stderr, 1)
+            if len(self.exec_calls) == 3 and case == "comparison_worker":
+                raise live.WorkerError("comparison failed")
             if len(self.exec_calls) == 3 and case in ("reference_failure", "cancel_comparison"):
                 comparison_failed = True
                 return live.ExecResult(1, "", "reference failed", 1)
@@ -327,8 +336,13 @@ def test_episode(tmp_path: Path, case: str) -> None:
         "w", "wid", problem.base_sha, verify_handler=lambda cmd, patch: (1, "", False, True)
     )
 
+    if case == "gate_rejected":
+        original = _sample_patch(path="forbidden.py")
+
     class FixtureGate(PatchGuardGate):
         def inspect(self, problem: Any, patch_diff: str) -> Any:
+            if case == "gate_error":
+                return live.GateDecision(False, live.Verdict.ERROR, "scan timeout")
             return PatchGuardGate().inspect(
                 _make_problem().model_copy(update={"allowed_paths": ("app.py", "added.py")}),
                 patch_diff,
@@ -366,14 +380,51 @@ def test_episode(tmp_path: Path, case: str) -> None:
         stale_threshold=0.05 if case in ("fallback", "slower") else 0,
         replay_cancelled=lambda: (
             (case == "cancel_fallback" and chat.calls == 2)
-            or (case == "cancel_comparison" and comparison_failed)
+            or (case in ("cancel_comparison", "cancel_seed") and comparison_failed)
         ),
         current_frontier=lambda: frontier[0],
         on_event=lambda kind, payload: events.append(dict(kind=kind, payload=payload)),
         parent_attempt_id=parent if case == "niche" else None,
     )
     agent.defer_submission = True
+    if case in ("seed_busy", "cancel_seed", "corrupt_seed", "seed_io"):
+
+        def fail_seed(attempt_id: str, expected_patch: str) -> str:
+            nonlocal comparison_failed
+            comparison_failed = True
+            if case == "corrupt_seed":
+                raise live.LedgerIntegrityError("damaged")
+            if case == "seed_io":
+                raise OSError("other I/O")
+            raise live.LedgerUnavailableError("busy")
+
+        agent._verified_niche_seed_patch = fail_seed
+    if case == "corrupt_seed":
+        with pytest.raises(live.LedgerIntegrityError):
+            agent.run()
+        return
     out = agent.run(replace(latest, best_attempt_id="other") if case == "niche" else None)
+    if case in (
+        "gate_rejected",
+        "comparison_worker",
+        "seed_io",
+        "cancel_seed",
+        "gate_error",
+        "seed_busy",
+    ):
+        assert out.stale_counts == dict(dict.fromkeys(stale.COUNTERS, 0), stale_patches_saved=1)
+        if case in ("seed_busy", "gate_error"):
+            assert not guest.exec_calls and agent.pending_submission
+            agent.pending_submission()
+            assert (
+                out.attempt
+                and out.attempt.patch_diff == original
+                and out.attempt.parent_attempt_id is None
+            )
+        else:
+            assert not agent.pending_submission
+            assert out.status == ("worker_error" if case == "comparison_worker" else "no_patch")
+        return
     if case in ("medium", "large", "nested"):
         runner = RecordingRunner(_make_config(tmp_path / "account", niche_archive=False))
         runner._account(problem, out)

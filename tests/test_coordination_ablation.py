@@ -2034,9 +2034,16 @@ def test_real_fleet_failover_live_to_export(
         "worker",
         "busy",
         "refresh_error",
+        "seed_busy",
     ],
 )
-def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: str) -> None:
+def test_inline_salvage_after_witness_queue(
+    study: Row,
+    tmp_path: Path,
+    case: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = case in {"port", "drop", "failed_port", "model", "budget"}
     arm = "PScNMP" if port else "PScNMR"
     study.update(arms=["PScNM", arm], replicates=3 if case in ("rebase", "port") else 1)
@@ -2081,6 +2088,7 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
         "budget",
         "slow_merge",
         "reference_failure",
+        "seed_busy",
     }
     first = 0.9 if fallback or case in ("cancel", "worker") else 1.04
     conflict = port or case in ("conflict", "slower")
@@ -2163,6 +2171,15 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
         return other.attempt.attempt_id
 
     seed = publish(1.9)
+    if case == "seed_busy":
+        verify = live.LiveMicroVMAgent._verified_niche_seed_patch
+
+        def busy(agent: live.LiveMicroVMAgent, attempt_id: str, expected_patch: str) -> str | None:
+            if attempt_id != seed:
+                raise live.LedgerUnavailableError("busy")
+            return verify(agent, attempt_id, expected_patch)
+
+        monkeypatch.setattr(live.LiveMicroVMAgent, "_verified_niche_seed_patch", busy)
     pair = pool.acquire_pair(timeout_s=5)
     assert pair and pair[1]
     waiting = threading.Event()
@@ -2199,7 +2216,7 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
                     return refresh(*args, **kwargs)
             early_failed = case == "refresh_error"
         if early_failed:
-            raise RuntimeError("refresh failed")
+            raise RuntimeError("refresh failed: stored text")
         return refresh(*args, **kwargs)
 
     with (
@@ -2226,6 +2243,8 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
     assert all(not n.inflight and not n.witness_retry_at for n in pool.nodes)
     assert releases[0] == ("wit", "d2", None, 1.7)
     if case == "refresh_error":
+        assert "Early frontier refresh failed: RuntimeError" in caplog.text
+        assert "stored text" not in caplog.text and "Traceback" not in caplog.text
         # As before inline salvage, accounting precedes the raising refresh;
         # the third leg would only be recorded after it.
         assert runner.summary.episodes_finished == runner.summary.submitted == 3
@@ -2248,8 +2267,12 @@ def test_inline_salvage_after_witness_queue(study: Row, tmp_path: Path, case: st
         assert len(releases) == 1 and not out.attempt
         assert out.status == ("worker_error" if case == "worker" else "no_patch")
         return
-    assert len(releases) == len(rounds) + 1
-    assert releases[-1] == ("wit", "d3", WITNESS_KEY.public_key_hex, 1.5)
+    if case == "seed_busy":
+        assert not rounds and len(releases) == 2 and releases[-1] == ("wit", "d2", None, 1.5)
+        assert runner._relay[problem.problem_id].stalls == 0
+    else:
+        assert len(releases) == len(rounds) + 1
+        assert releases[-1] == ("wit", "d3", WITNESS_KEY.public_key_hex, 1.5)
     assert out.attempt and out.verdict and out.verdict.value == "pass", out.error
     assert out.leg_hint
     if case == "round_two_incomparable":
