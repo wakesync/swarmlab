@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import stat
@@ -68,9 +69,10 @@ def _open_fds() -> int:
 
 @pytest.fixture(autouse=True)
 def no_descriptor_leak() -> Generator[None]:
+    gc.collect()
     before = _open_fds()
     yield
-    assert _open_fds() == before
+    assert _open_fds() <= before
 
 
 def _fail(*_args: object, **_kwargs: object) -> None:
