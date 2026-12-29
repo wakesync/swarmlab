@@ -635,9 +635,9 @@ def _rust_shebang_end(source: str, start: int) -> int | None:
     """End of a Rust file shebang at ``start`` (matching ``rustc_lexer::strip_shebang``).
 
     ``#!`` followed by optional Rust whitespace and ordinary (non-doc) comments
-    and then ``[`` is an inner attribute (returns None); anything else —
+    and then ``[`` is an inner attribute (returns None); anything else,
     including any doc comment (``///``, ``//!``, ``/** ... */``, ``/*! ... */``)
-    before ``[`` — strips up to ``\\n`` or EOF.
+    before ``[``, strips up to ``\\n`` or EOF.
     """
     n = len(source)
     k = start + 2
