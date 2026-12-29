@@ -233,10 +233,12 @@ _SENSITIVE_ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-# Standard ignored env/build/cache directories skipped when scanning gitignored
-# files for Python/pytest-affecting artifacts.
+# Minimal trusted ignored env/cache directories skipped when scanning gitignored
+# files for Python/pytest-affecting artifacts. build/, dist/, *.egg-info, and
+# *.dist-info are intentionally NOT exempted; only direct __pycache__/*.py[co]
+# bytecode files are exempt inside __pycache__.
 MAX_IGNORED_SCAN_ENTRIES: Final[int] = 200_000
-_IGNORED_STANDARD_DIRS: Final[frozenset[str]] = frozenset(
+_IGNORED_TRUSTED_DIRS: Final[frozenset[str]] = frozenset(
     {
         ".venv",
         "venv",
@@ -246,17 +248,15 @@ _IGNORED_STANDARD_DIRS: Final[frozenset[str]] = frozenset(
         ".pytest_cache",
         ".ruff_cache",
         ".mypy_cache",
-        "__pycache__",
         ".tox",
         ".nox",
-        "dist",
-        "build",
     }
 )
 _IGNORED_PYTHON_AFFECTING_NAMES: Final[frozenset[str]] = frozenset(
     {
         "conftest.py",
         "pytest.ini",
+        ".pytest.ini",
         "pyproject.toml",
         "setup.cfg",
         "tox.ini",
@@ -264,7 +264,18 @@ _IGNORED_PYTHON_AFFECTING_NAMES: Final[frozenset[str]] = frozenset(
         "usercustomize.py",
     }
 )
-_IGNORED_PYTHON_AFFECTING_SUFFIXES: Final[tuple[str, ...]] = (".py", ".pth")
+_IGNORED_PYTHON_AFFECTING_SUFFIXES: Final[tuple[str, ...]] = (
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".so",
+    ".pth",
+)
+_IGNORED_PACKAGE_METADATA_SUFFIXES: Final[tuple[str, ...]] = (
+    ".egg-info",
+    ".dist-info",
+)
 _IGNORED_GIT_PATHSPEC_EXCLUDES: Final[tuple[str, ...]] = (
     ":(exclude).venv",
     ":(exclude)venv",
@@ -274,11 +285,8 @@ _IGNORED_GIT_PATHSPEC_EXCLUDES: Final[tuple[str, ...]] = (
     ":(exclude).pytest_cache",
     ":(exclude).ruff_cache",
     ":(exclude).mypy_cache",
-    ":(exclude)__pycache__",
     ":(exclude).tox",
     ":(exclude).nox",
-    ":(exclude)dist",
-    ":(exclude)build",
     ":(exclude,glob)**/.venv/**",
     ":(exclude,glob)**/venv/**",
     ":(exclude,glob)**/.git/**",
@@ -287,13 +295,8 @@ _IGNORED_GIT_PATHSPEC_EXCLUDES: Final[tuple[str, ...]] = (
     ":(exclude,glob)**/.pytest_cache/**",
     ":(exclude,glob)**/.ruff_cache/**",
     ":(exclude,glob)**/.mypy_cache/**",
-    ":(exclude,glob)**/__pycache__/**",
     ":(exclude,glob)**/.tox/**",
     ":(exclude,glob)**/.nox/**",
-    ":(exclude,glob)**/dist/**",
-    ":(exclude,glob)**/build/**",
-    ":(exclude,glob)*.egg-info/**",
-    ":(exclude,glob)**/*.egg-info/**",
 )
 
 # Canonical static gate commands aligned with scripts/gate.py (immutable mapping).
@@ -916,18 +919,61 @@ def _safe_git_env() -> dict[str, str]:
     return env
 
 
+def _count_nul_entries_chunk(chunk: bytes, *, in_entry: bool, count: int) -> tuple[int, bool]:
+    """Count non-empty NUL-delimited entries incrementally across arbitrary read chunks."""
+    parts = chunk.split(b"\x00")
+    if parts[0] and not in_entry:
+        count += 1
+        in_entry = True
+    if len(parts) == 1:
+        return count, in_entry
+    for mid in parts[1:-1]:
+        if mid:
+            count += 1
+    if parts[-1]:
+        count += 1
+        in_entry = True
+    else:
+        in_entry = False
+    return count, in_entry
+
+
 def _run_git(
     args: Sequence[str],
     *,
     repo_dir: Path,
     timeout_s: float,
+    max_bytes: int | None = None,
+    max_nul_entries: int | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    """Execute a read-only git command with stream-bounded stdout/stderr and entry caps.
+
+    Reads stdout/stderr incrementally via ``Popen`` and ``selectors.DefaultSelector``
+    so peak memory never exceeds ``max_bytes + 1`` per stream and oversized output
+    or excessive NUL-delimited entries terminate and reap the git child immediately.
+    """
     clean_timeout = _require_finite_float(
         timeout_s,
         "git_timeout_s",
         min_val=metal_receipt.MIN_GIT_TIMEOUT_S,
         max_val=metal_receipt.MAX_GIT_TIMEOUT_S,
     )
+    effective_max_bytes = metal_receipt.MAX_GIT_OUTPUT_BYTES if max_bytes is None else max_bytes
+    clean_max_bytes = _require_strict_int(
+        effective_max_bytes,
+        "max_bytes",
+        min_val=1,
+        max_val=MAX_OUTPUT_BYTES_LIMIT,
+    )
+    clean_max_entries: int | None = None
+    if max_nul_entries is not None:
+        clean_max_entries = _require_strict_int(
+            max_nul_entries,
+            "max_nul_entries",
+            min_val=1,
+            max_val=MAX_IGNORED_SCAN_ENTRIES,
+        )
+
     metal_receipt.refuse_symlinks(repo_dir)
     try:
         st = os.lstat(repo_dir)
@@ -942,35 +988,139 @@ def _run_git(
     if not stat.S_ISDIR(st.st_mode):
         raise SwarmCIRunnerError("invalid_repo_dir", f"repo path is not a directory: {repo_dir}")
 
+    cmd = ["git", *_SAFE_GIT_GLOBAL_ARGS, *args]
+    cmd_label = " ".join(args[:3])
+    sel = selectors.DefaultSelector()
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.run(
-            ["git", *_SAFE_GIT_GLOBAL_ARGS, *args],
-            cwd=repo_dir,
-            env=_safe_git_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=clean_timeout,
-            check=False,
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=repo_dir,
+                env=_safe_git_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+            )
+        except FileNotFoundError as exc:
+            raise SwarmCIRunnerError("git_not_found", "git executable not found in PATH") from exc
+        except OSError as exc:
+            raise SwarmCIRunnerError(
+                "io_error", f"unable to execute git {cmd_label}: {exc.strerror or exc}"
+            ) from exc
+
+        assert proc.stdout is not None and proc.stderr is not None
+        out_fd = proc.stdout.fileno()
+        err_fd = proc.stderr.fileno()
+        if os.name != "nt":
+            os.set_blocking(out_fd, False)
+            os.set_blocking(err_fd, False)
+        sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        nul_entries = 0
+        in_entry = False
+        open_streams = 2
+        deadline = time.monotonic() + clean_timeout
+
+        def _abort_git_child() -> None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        sel.unregister(stream)
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            _terminate_process_group(proc)
+
+        while open_streams > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _abort_git_child()
+                raise SwarmCIRunnerError(
+                    "git_timeout", f"git {cmd_label} timed out after {clean_timeout}s"
+                )
+            events = sel.select(timeout=min(POLL_INTERVAL_S, remaining))
+            for key, _mask in events:
+                stream_name = cast(str, key.data)
+                target_buf = stdout_buf if stream_name == "stdout" else stderr_buf
+                read_size = min(_PIPE_READ_CHUNK_BYTES, (clean_max_bytes + 1) - len(target_buf))
+                try:
+                    chunk = os.read(key.fd, max(1, read_size))
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        continue
+                    chunk = b""
+
+                if not chunk:
+                    with contextlib.suppress(Exception):
+                        sel.unregister(key.fileobj)
+                    with contextlib.suppress(OSError):
+                        if stream_name == "stdout":
+                            proc.stdout.close()
+                        else:
+                            proc.stderr.close()
+                    open_streams -= 1
+                    continue
+
+                target_buf.extend(chunk)
+                if len(target_buf) > clean_max_bytes:
+                    _abort_git_child()
+                    raise SwarmCIRunnerError(
+                        "git_output_too_large",
+                        f"git output exceeded maximum of {clean_max_bytes} bytes",
+                    )
+                if stream_name == "stdout" and clean_max_entries is not None:
+                    nul_entries, in_entry = _count_nul_entries_chunk(
+                        chunk, in_entry=in_entry, count=nul_entries
+                    )
+                    if nul_entries > clean_max_entries:
+                        _abort_git_child()
+                        raise SwarmCIRunnerError(
+                            "git_output_too_large",
+                            f"git output exceeded maximum of {clean_max_entries} entries",
+                        )
+
+        remaining_wait = deadline - time.monotonic()
+        if remaining_wait <= 0.0 and proc.poll() is None:
+            _abort_git_child()
+            raise SwarmCIRunnerError(
+                "git_timeout", f"git {cmd_label} timed out after {clean_timeout}s"
+            )
+        try:
+            rc = proc.wait(timeout=max(0.05, remaining_wait))
+        except subprocess.TimeoutExpired as exc:
+            _abort_git_child()
+            raise SwarmCIRunnerError(
+                "git_timeout", f"git {cmd_label} timed out after {clean_timeout}s"
+            ) from exc
+
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=rc,
+            stdout=bytes(stdout_buf),
+            stderr=bytes(stderr_buf),
         )
-    except FileNotFoundError as exc:
-        raise SwarmCIRunnerError("git_not_found", "git executable not found in PATH") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise SwarmCIRunnerError(
-            "git_timeout", f"git {' '.join(args[:3])} timed out after {clean_timeout}s"
-        ) from exc
-    except OSError as exc:
-        raise SwarmCIRunnerError(
-            "io_error", f"unable to execute git {' '.join(args[:3])}: {exc.strerror or exc}"
-        ) from exc
-    if (
-        len(proc.stdout) > metal_receipt.MAX_GIT_OUTPUT_BYTES
-        or len(proc.stderr) > metal_receipt.MAX_GIT_OUTPUT_BYTES
-    ):
-        raise SwarmCIRunnerError(
-            "git_output_too_large",
-            f"git output exceeded maximum of {metal_receipt.MAX_GIT_OUTPUT_BYTES} bytes",
-        )
-    return proc
+    finally:
+        if proc is not None:
+            if proc.stdout is not None:
+                with contextlib.suppress(Exception):
+                    sel.unregister(proc.stdout)
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            if proc.stderr is not None:
+                with contextlib.suppress(Exception):
+                    sel.unregister(proc.stderr)
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+        with contextlib.suppress(OSError):
+            sel.close()
 
 
 def _is_ignored_python_affecting_path(rel_path: str) -> bool:
@@ -979,13 +1129,81 @@ def _is_ignored_python_affecting_path(rel_path: str) -> bool:
     if not normalized:
         return False
     parts = normalized.split("/")
-    for dir_part in parts[:-1]:
-        if dir_part in _IGNORED_STANDARD_DIRS or dir_part.endswith(".egg-info"):
-            return False
+    if any(part in _IGNORED_TRUSTED_DIRS for part in parts[:-1]):
+        return False
+    if any(part.lower().endswith(_IGNORED_PACKAGE_METADATA_SUFFIXES) for part in parts):
+        return True
     basename = parts[-1].lower()
     if basename in _IGNORED_PYTHON_AFFECTING_NAMES:
         return True
-    return basename.endswith(_IGNORED_PYTHON_AFFECTING_SUFFIXES)
+    if basename.endswith(_IGNORED_PYTHON_AFFECTING_SUFFIXES):
+        return not (
+            len(parts) >= 2 and parts[-2] == "__pycache__" and basename.endswith((".pyc", ".pyo"))
+        )
+    return False
+
+
+def _classify_ignored_entry(repo_dir: Path, raw_entry: str) -> str | None:
+    """Classify one gitignored repo-relative entry; return dirty tag if unsafe, else None.
+
+    Rejects:
+    - Any ignored symlink outside minimal trusted env/cache directories,
+    - Any ignored nested git repository (directory containing ``.git``),
+    - Any ignored ``*.egg-info`` or ``*.dist-info`` directory or file,
+    - Any ignored pytest/Python config or import-hijack file (including ``.pytest.ini``),
+    - Any ignored standalone ``.py``, ``.pyc``, ``.pyo``, ``.pyd``, ``.so``, or
+      ``.pth`` file outside ``__pycache__`` (only direct ``__pycache__/*.py[co]``
+      entries are exempt) and outside minimal trusted env/cache directories.
+    """
+    is_dir_entry = raw_entry.endswith("/")
+    normalized = raw_entry.replace("\\", "/").strip("/")
+    if not normalized:
+        return None
+    parts = normalized.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return f"ignored_unsafe_path:{raw_entry}"
+
+    if any(part in _IGNORED_TRUSTED_DIRS for part in parts[:-1]):
+        return None
+    if is_dir_entry and parts[-1] in _IGNORED_TRUSTED_DIRS:
+        candidate_dir = repo_dir.joinpath(*parts)
+        try:
+            trusted_st = os.lstat(candidate_dir)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return f"ignored_unreadable:{normalized}/"
+        if stat.S_ISLNK(trusted_st.st_mode):
+            return f"ignored_symlink:{normalized}"
+        return None
+
+    candidate = repo_dir.joinpath(*parts)
+    st: os.stat_result | None
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return f"ignored_unreadable:{normalized}"
+
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        return f"ignored_symlink:{normalized}"
+
+    if any(part.lower().endswith(_IGNORED_PACKAGE_METADATA_SUFFIXES) for part in parts):
+        return f"ignored_python_artifact:{normalized}"
+
+    if is_dir_entry or (st is not None and stat.S_ISDIR(st.st_mode)):
+        try:
+            os.lstat(candidate / ".git")
+            return f"ignored_nested_git_repo:{normalized}/"
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return f"ignored_unreadable:{normalized}/"
+
+    if _is_ignored_python_affecting_path(normalized):
+        return f"ignored_python_artifact:{normalized}"
+    return None
 
 
 def inspect_git_state(
@@ -995,7 +1213,11 @@ def inspect_git_state(
     base_sha: str | None = None,
     timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
 ) -> GitRepoState:
-    """Resolve HEAD SHA, base SHA, and working-tree cleanliness fail-closed."""
+    """Resolve HEAD SHA, base SHA, and working-tree cleanliness fail-closed.
+
+    Requires ``repo_dir`` to resolve strictly to ``git rev-parse --show-toplevel``
+    so subdirectories of a repository can never masquerade as canonical repo roots.
+    """
     if base_ref is not None and base_sha is not None:
         raise SwarmCIRunnerError("invalid_argument", "base_ref and base_sha are mutually exclusive")
 
@@ -1006,6 +1228,30 @@ def inspect_git_state(
         detail = inside.stderr.decode("utf-8", errors="replace").strip()
         raise SwarmCIRunnerError(
             "not_a_git_repo", f"{repo_dir} is not a git worktree: {detail or 'rev-parse failed'}"
+        )
+
+    toplevel_proc = _run_git(
+        ["rev-parse", "--show-toplevel"], repo_dir=repo_dir, timeout_s=timeout_s
+    )
+    if toplevel_proc.returncode != 0:
+        detail = toplevel_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError(
+            "not_a_git_repo",
+            f"unable to resolve git toplevel for {repo_dir}: {detail or 'rev-parse failed'}",
+        )
+    raw_toplevel = toplevel_proc.stdout.decode("utf-8", errors="replace").strip()
+    if not raw_toplevel:
+        raise SwarmCIRunnerError(
+            "not_a_git_repo",
+            f"git rev-parse --show-toplevel returned empty output for {repo_dir}",
+        )
+    resolved_toplevel = Path(raw_toplevel).resolve()
+    resolved_repo = repo_dir.resolve()
+    if resolved_toplevel != resolved_repo:
+        raise SwarmCIRunnerError(
+            "non_canonical_repo_root_refused",
+            f"refusing non-canonical repository root {resolved_repo}; "
+            f"git toplevel is {resolved_toplevel}",
         )
 
     head_proc = _run_git(
@@ -1044,12 +1290,21 @@ def inspect_git_state(
         ["status", "--porcelain=v1", "--untracked-files=normal", "-z"],
         repo_dir=repo_dir,
         timeout_s=timeout_s,
+        max_nul_entries=MAX_IGNORED_SCAN_ENTRIES,
     )
     if status_proc.returncode != 0:
         detail = status_proc.stderr.decode("utf-8", errors="replace").strip()
         raise SwarmCIRunnerError("git_error", f"git status failed: {detail}")
 
     dirty_items: list[str] = []
+    seen_dirty: set[str] = set()
+
+    def _record_dirty(item: str) -> None:
+        if item not in seen_dirty:
+            seen_dirty.add(item)
+            if len(dirty_items) < MAX_DIRTY_PREVIEW:
+                dirty_items.append(item)
+
     if status_proc.stdout:
         tokens = status_proc.stdout.split(b"\x00")
         idx = 0
@@ -1062,8 +1317,7 @@ def inspect_git_state(
             # Rename/copy entries consume an extra NUL-separated path token.
             if len(entry) >= 2 and ("R" in entry[:2] or "C" in entry[:2]):
                 idx += 1
-            if len(dirty_items) < MAX_DIRTY_PREVIEW:
-                dirty_items.append(entry)
+            _record_dirty(entry)
 
     # Also detect assume-unchanged (lowercase tag) and skip-worktree ('S') index flags
     # which git status --porcelain suppresses by design.
@@ -1071,6 +1325,7 @@ def inspect_git_state(
         ["ls-files", "-v", "-z"],
         repo_dir=repo_dir,
         timeout_s=timeout_s,
+        max_nul_entries=MAX_IGNORED_SCAN_ENTRIES,
     )
     if ls_proc.returncode != 0:
         detail = ls_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -1089,13 +1344,16 @@ def inspect_git_state(
             tag = entry[0]
             if tag.islower() or tag == "S":
                 has_hidden_index_flag = True
-                if len(dirty_items) < MAX_DIRTY_PREVIEW:
-                    dirty_items.append(f"index-flag:{entry}")
+                _record_dirty(f"index-flag:{entry}")
 
-    # Also detect gitignored Python/pytest-affecting files (e.g., conftest.py,
-    # sitecustomize.py, *.py, *.pth, pytest.ini, pyproject.toml, setup.cfg,
-    # tox.ini) outside standard env/build/cache directories.
-    ignored_proc = _run_git(
+    # Also detect gitignored Python/pytest-affecting files, package metadata
+    # (*.egg-info / *.dist-info), ignored symlinks, and ignored nested git
+    # repositories outside the minimal trusted env/cache directories. Run both:
+    # 1. File-level scan (inspects inside build/ and dist/, finds symlinks, and
+    #    reports nested git repos with a trailing '/'), and
+    # 2. Directory-level scan (--directory, catches empty *.egg-info/*.dist-info
+    #    directories and top-level nested git repositories).
+    ignored_file_proc = _run_git(
         [
             "ls-files",
             "--others",
@@ -1108,28 +1366,46 @@ def inspect_git_state(
         ],
         repo_dir=repo_dir,
         timeout_s=timeout_s,
+        max_nul_entries=MAX_IGNORED_SCAN_ENTRIES,
     )
-    if ignored_proc.returncode != 0:
-        detail = ignored_proc.stderr.decode("utf-8", errors="replace").strip()
+    if ignored_file_proc.returncode != 0:
+        detail = ignored_file_proc.stderr.decode("utf-8", errors="replace").strip()
         raise SwarmCIRunnerError("git_error", f"git ls-files --ignored failed: {detail}")
 
+    ignored_dir_proc = _run_git(
+        [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+            "--",
+            ".",
+            *_IGNORED_GIT_PATHSPEC_EXCLUDES,
+        ],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+        max_nul_entries=MAX_IGNORED_SCAN_ENTRIES,
+    )
+    if ignored_dir_proc.returncode != 0:
+        detail = ignored_dir_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SwarmCIRunnerError(
+            "git_error", f"git ls-files --ignored --directory failed: {detail}"
+        )
+
     has_ignored_python_artifact = False
-    if ignored_proc.stdout:
-        scanned_ignored = 0
-        for raw_tok in ignored_proc.stdout.split(b"\x00"):
+    for scan_stdout in (ignored_file_proc.stdout, ignored_dir_proc.stdout):
+        if not scan_stdout:
+            continue
+        for raw_tok in scan_stdout.split(b"\x00"):
             if not raw_tok:
                 continue
-            scanned_ignored += 1
-            if scanned_ignored > MAX_IGNORED_SCAN_ENTRIES:
-                raise SwarmCIRunnerError(
-                    "git_output_too_large",
-                    f"gitignored file scan exceeded maximum of {MAX_IGNORED_SCAN_ENTRIES} entries",
-                )
             entry = raw_tok.decode("utf-8", errors="replace")
-            if _is_ignored_python_affecting_path(entry):
+            dirty_tag = _classify_ignored_entry(repo_dir, entry)
+            if dirty_tag is not None:
                 has_ignored_python_artifact = True
-                if len(dirty_items) < MAX_DIRTY_PREVIEW:
-                    dirty_items.append(f"ignored_python_artifact:{entry}")
+                _record_dirty(dirty_tag)
 
     tree_dirty = bool(status_proc.stdout) or has_hidden_index_flag or has_ignored_python_artifact
     return GitRepoState(
@@ -1729,6 +2005,7 @@ def run_command_bounded(
     spawn_cmd = (
         [
             sys.executable,
+            "-P",
             "-B",
             "-c",
             _SUBREAPER_SHIM_CODE,
@@ -2583,8 +2860,51 @@ class ShardRunReport:
         return out
 
 
-def _default_pytest_command() -> tuple[str, ...]:
-    return (sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider")
+def _is_tracked_regular_file(
+    repo_dir: Path,
+    rel_path: str,
+    *,
+    timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+) -> Path | None:
+    """Return resolved path if ``repo_dir / rel_path`` is a regular, non-symlink, git-tracked file."""
+    candidate = repo_dir / rel_path
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    proc = _run_git(
+        ["ls-files", "--error-unmatch", "--", rel_path],
+        repo_dir=repo_dir,
+        timeout_s=timeout_s,
+    )
+    if proc.returncode != 0:
+        return None
+    return candidate.resolve()
+
+
+def _default_pytest_command(
+    repo_dir: Path | None = None,
+    *,
+    git_timeout_s: float = metal_receipt.DEFAULT_GIT_TIMEOUT_S,
+) -> tuple[str, ...]:
+    """Return the hardened canonical pytest command prefix.
+
+    Passes ``-P`` (``safe_path``) so the repository working directory is never
+    prepended to ``sys.path[0]`` before ``-m pytest`` resolves, ``-B`` to avoid
+    writing bytecode, and ``-c <repo_dir>/pyproject.toml`` whenever the repo has
+    a regular, git-tracked ``pyproject.toml`` so ignored config files cannot
+    override pytest options.
+    """
+    cmd: list[str] = [sys.executable, "-P", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if repo_dir is not None:
+        tracked_pyproject = _is_tracked_regular_file(
+            repo_dir, "pyproject.toml", timeout_s=git_timeout_s
+        )
+        if tracked_pyproject is not None:
+            cmd.extend(["-c", str(tracked_pyproject)])
+    return tuple(cmd)
 
 
 def _execute_static_gates(
@@ -2800,8 +3120,8 @@ def run_shards(
                 "use a verified --static-receipt or canonical --run-static-gates",
             )
 
-    cmd_prefix = (
-        _default_pytest_command()
+    validated_custom_cmd = (
+        None
         if command_prefix is None
         else _validate_command_tokens(command_prefix, "command_prefix")
     )
@@ -2834,6 +3154,12 @@ def run_shards(
         base_ref=base_ref,
         base_sha=base_sha,
         timeout_s=git_timeout_s,
+    )
+
+    cmd_prefix = (
+        _default_pytest_command(repo_dir, git_timeout_s=git_timeout_s)
+        if validated_custom_cmd is None
+        else validated_custom_cmd
     )
 
     if not clean_plan_only:
@@ -3795,6 +4121,18 @@ def _print_json(payload: Mapping[str, object]) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    """Execute the ``run`` subcommand after CLI argument parsing succeeds.
+
+    Stale-receipt boundary: ``argparse.ArgumentParser.parse_args`` exits
+    immediately with ``EXIT_USAGE`` (2) on malformed CLI syntax or invalid flag
+    types before ``_cmd_run`` is entered, so pre-existing receipt files are NOT
+    unlinked on exit-2 usage errors. Once parsing succeeds, this handler unlinks
+    any pre-existing regular receipt files at ``--receipt-out``,
+    ``--shard-receipt-out``, and ``--shard-receipts-dir`` up front before any
+    semantic validation, discovery, or test execution can fail closed (exit 1).
+    Callers must check the process exit code and never consume a receipt path
+    after a non-zero exit (including exit 2).
+    """
     receipt_out = Path(cast(str, args.receipt_out)) if args.receipt_out is not None else None
     shard_receipt_out = (
         Path(cast(str, args.shard_receipt_out)) if args.shard_receipt_out is not None else None
@@ -3864,6 +4202,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_aggregate(args: argparse.Namespace) -> int:
+    """Execute the ``aggregate`` subcommand after CLI argument parsing succeeds.
+
+    Stale-receipt boundary: ``argparse.ArgumentParser.parse_args`` exits
+    immediately with ``EXIT_USAGE`` (2) on malformed CLI syntax or invalid flag
+    types before ``_cmd_aggregate`` is entered, so pre-existing files at
+    ``--output`` are NOT unlinked on exit-2 usage errors. Once parsing succeeds,
+    this handler unlinks any pre-existing regular file at ``--output`` up front
+    before flag validation, ``--shard-receipts-dir`` discovery, or aggregation
+    can fail closed (exit 1). Callers must check the process exit code and never
+    consume ``--output`` after a non-zero exit (including exit 2).
+    """
     output_path = Path(cast(str, args.output))
     # Unlink any stale prior passing receipt at --output BEFORE validating flags
     # or discovering --shard-receipts-dir so early errors never leave a stale
@@ -4223,6 +4572,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``run``, ``aggregate``, and ``gate-check``.
+
+    Stale-receipt boundary: ``argparse.ArgumentParser.parse_args`` validates
+    command-line syntax and argument types before subcommand dispatch and exits
+    with ``EXIT_USAGE`` (2) on parse errors without touching the filesystem
+    (pre-existing receipt output paths are NOT unlinked on exit-2 usage errors).
+    After parsing succeeds, ``_cmd_run`` and ``_cmd_aggregate`` immediately
+    unlink pre-existing regular receipt output files before semantic validation,
+    discovery, or execution can fail closed with ``EXIT_FAIL`` (1). Callers must
+    always inspect the exit status and treat any non-zero exit (1 or 2) as
+    unverified.
+    """
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

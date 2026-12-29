@@ -2895,7 +2895,7 @@ def test_behavioral_python_env_vars_stripped_and_cannot_hijack_pytest(tmp_path: 
 def test_cleanliness_rejects_gitignored_python_and_pytest_artifacts(tmp_path: Path) -> None:
     """[Opus P2-1] inspect_git_state must detect gitignored Python/pytest artifacts outside std caches."""
     repo, _ = _init_git_repo(tmp_path, test_files=("tests/test_only.py",))
-    (repo / ".gitignore").write_text(".venv/\nbuild/\n*.log\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".venv/\n__pycache__/\n*.log\n", encoding="utf-8")
     (repo / "tests" / "test_only.py").write_text(
         "def test_should_fail() -> None:\n    assert False\n",
         encoding="utf-8",
@@ -2904,13 +2904,14 @@ def test_cleanliness_rejects_gitignored_python_and_pytest_artifacts(tmp_path: Pa
     _git(repo, "commit", "-m", "add gitignore and failing test")
     head_sha = _git(repo, "rev-parse", "HEAD")
 
-    # 1. Ignored files inside standard env/build/cache dirs and non-Python ignored files stay clean.
+    # 1. Ignored files inside minimal trusted env/cache dirs, direct __pycache__/*.pyc,
+    #    and non-Python ignored files stay clean.
     venv_py = repo / ".venv" / "lib" / "python3.12" / "site-packages" / "helper.py"
     venv_py.parent.mkdir(parents=True, exist_ok=True)
     venv_py.write_text("X = 1\n", encoding="utf-8")
-    build_py = repo / "build" / "gen.py"
-    build_py.parent.mkdir(parents=True, exist_ok=True)
-    build_py.write_text("Y = 2\n", encoding="utf-8")
+    cache_pyc = repo / "tests" / "__pycache__" / "test_only.cpython-312.pyc"
+    cache_pyc.parent.mkdir(parents=True, exist_ok=True)
+    cache_pyc.write_bytes(b"\x00\x00\x00\x00")
     (repo / "debug.log").write_text("benign log\n", encoding="utf-8")
 
     clean_state = runner.inspect_git_state(repo)
@@ -3402,3 +3403,497 @@ def test_selector_failure_leaks_nothing_and_default_static_commands_immutable(
     assert started_procs[0].stdout.closed
     assert started_procs[0].stderr.closed
     assert not ctx._active_procs
+
+
+# ---------------------------------------------------------------------------
+# Round 3 blind review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_round3_default_pytest_command_safe_path_and_tracked_pyproject_pin(
+    tmp_path: Path,
+) -> None:
+    """[Opus P1-1 + Astra P2 #1] Default pytest command uses -P and pins -c tracked pyproject.toml."""
+    # 1. Without repo_dir: includes -P and -B, no -c.
+    base_cmd = runner._default_pytest_command()
+    assert "-P" in base_cmd
+    assert "-B" in base_cmd
+    assert "-c" not in base_cmd
+
+    # 2. Repo without pyproject.toml: no -c flag, runs cleanly.
+    repo_no_pp, head_no_pp = _init_git_repo(
+        tmp_path, name="no_pp", test_files=("tests/test_ok.py",)
+    )
+    cmd_no_pp = runner._default_pytest_command(repo_no_pp)
+    assert "-P" in cmd_no_pp
+    assert "-c" not in cmd_no_pp
+    static_no_pp = _write_fast_static_receipt(
+        tmp_path / "fast_no_pp.json", head_sha=head_no_pp, base_sha=head_no_pp
+    )
+    rec_no_pp = tmp_path / "rec_no_pp.json"
+    c_no_pp, o_no_pp = _run_cli(
+        "run",
+        "--repo",
+        str(repo_no_pp),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_no_pp),
+        "--receipt-out",
+        str(rec_no_pp),
+    )
+    assert c_no_pp == 0, o_no_pp
+    assert o_no_pp["receipt_emitted"] is True
+
+    # 3. Untracked or symlinked pyproject.toml is NOT pinned with -c.
+    (repo_no_pp / "pyproject.toml").write_text("[project]\nname = 'untracked'\n", encoding="utf-8")
+    assert "-c" not in runner._default_pytest_command(repo_no_pp)
+    (repo_no_pp / "pyproject.toml").unlink()
+
+    ext_pp = tmp_path / "ext_pyproject.toml"
+    ext_pp.write_text("[project]\nname = 'symlinked'\n", encoding="utf-8")
+    (repo_no_pp / "pyproject.toml").symlink_to(ext_pp)
+    assert "-c" not in runner._default_pytest_command(repo_no_pp)
+    (repo_no_pp / "pyproject.toml").unlink()
+
+    # 4. Tracked regular pyproject.toml IS pinned with -c <resolved pyproject.toml>,
+    #    and prevents an ignored .pytest.ini (addopts = --collect-only) from hijacking
+    #    even an unverified --allow-dirty local run.
+    repo_pp, _ = _init_git_repo(tmp_path, name="with_pp", test_files=("tests/test_fail.py",))
+    (repo_pp / "pyproject.toml").write_text(
+        "[project]\nname = 'pinned'\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        encoding="utf-8",
+    )
+    (repo_pp / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    (repo_pp / "tests" / "test_fail.py").write_text(
+        "def test_must_fail() -> None:\n    assert False, 'real failure'\n",
+        encoding="utf-8",
+    )
+    _git(repo_pp, "add", "pyproject.toml", ".gitignore", "tests/test_fail.py")
+    _git(repo_pp, "commit", "-m", "add tracked pyproject and failing test")
+
+    cmd_pp = runner._default_pytest_command(repo_pp)
+    assert "-P" in cmd_pp
+    assert "-c" in cmd_pp
+    c_idx = cmd_pp.index("-c")
+    assert cmd_pp[c_idx + 1] == str((repo_pp / "pyproject.toml").resolve())
+
+    # Plant ignored .pytest.ini with --collect-only; even with --allow-dirty, pinned -c
+    # prevents pytest from reading .pytest.ini so the failing test still fails!
+    (repo_pp / ".pytest.ini").write_text("[pytest]\naddopts = --collect-only\n", encoding="utf-8")
+    c_dirty, o_dirty = _run_cli(
+        "run",
+        "--repo",
+        str(repo_pp),
+        "--shards",
+        "1",
+        "--allow-dirty",
+    )
+    assert c_dirty == 1
+    assert o_dirty["ok"] is False
+    assert o_dirty["receipt_emitted"] is False
+    assert o_dirty["shard_results"][0]["exit_code"] != 0
+
+
+def test_round3_ignored_artifact_and_pytest_hijack_bypasses_all_rejected(
+    tmp_path: Path,
+) -> None:
+    """[Opus P1-1 + Astra P2 #1] All 5 ignored-artifact/pytest-hijack bypasses are rejected."""
+    repo, _ = _init_git_repo(tmp_path, name="hijack_repo", test_files=("tests/test_real.py",))
+    (repo / ".gitignore").write_text(
+        "*.py[cod]\n.pytest.ini\npytest\npytest/\n*.egg-info\n*.dist-info\nbuild/\ndist/\n__pycache__/\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_real.py").write_text(
+        "def test_real_failure() -> None:\n    assert False, 'must never pass'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitignore", "tests/test_real.py")
+    _git(repo, "commit", "-m", "setup failing test and gitignore")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast_hijack.json", head_sha=head_sha, base_sha=head_sha
+    )
+
+    def _assert_rejected_no_receipt(label: str, expected_tag_substr: str) -> None:
+        assert _git(repo, "status", "--porcelain") == "", (
+            f"{label}: expected git status --porcelain to be empty (hidden via .gitignore)"
+        )
+        state = runner.inspect_git_state(repo)
+        assert state.tree_dirty is True, f"{label}: inspect_git_state failed to flag dirty"
+        assert any(expected_tag_substr in item for item in state.dirty_entries), (
+            f"{label}: expected {expected_tag_substr!r} in {state.dirty_entries}"
+        )
+
+        receipt_out = tmp_path / f"receipt_{label}.json"
+        c1, o1 = _run_cli(
+            "run",
+            "--repo",
+            str(repo),
+            "--shards",
+            "1",
+            "--static-receipt",
+            str(static_receipt),
+            "--receipt-out",
+            str(receipt_out),
+        )
+        assert c1 == 1, f"{label}: expected exit 1, got {c1}: {o1}"
+        assert o1["reason"] == "dirty_worktree", f"{label}: {o1}"
+        assert not receipt_out.exists(), f"{label}: receipt was emitted!"
+
+        c2, o2 = _run_cli(
+            "run",
+            "--repo",
+            str(repo),
+            "--shards",
+            "1",
+            "--allow-dirty",
+            "--static-receipt",
+            str(static_receipt),
+            "--receipt-out",
+            str(receipt_out),
+        )
+        assert c2 == 1, f"{label}: expected exit 1 with --allow-dirty, got {c2}: {o2}"
+        assert o2["reason"] == "dirty_worktree_receipt_refused", f"{label}: {o2}"
+        assert not receipt_out.exists(), f"{label}: receipt was emitted with --allow-dirty!"
+
+    # Sanity: clean repo starts clean (direct __pycache__/*.pyc stays allowed).
+    pycache_pyc = repo / "pkg" / "__pycache__" / "mod.cpython-312.pyc"
+    pycache_pyc.parent.mkdir(parents=True, exist_ok=True)
+    pycache_pyc.write_bytes(b"\x00\x00\x00\x00")
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (1) Root pytest.pyc (matching .gitignore *.py[cod])
+    root_pyc = repo / "pytest.pyc"
+    root_pyc.write_bytes(b"\x00\x00\x00\x00")
+    try:
+        _assert_rejected_no_receipt("root_pytest_pyc", "ignored_python_artifact:pytest.pyc")
+    finally:
+        root_pyc.unlink()
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (2) Root .pytest.ini with addopts = --collect-only
+    dot_pytest_ini = repo / ".pytest.ini"
+    dot_pytest_ini.write_text("[pytest]\naddopts = --collect-only\n", encoding="utf-8")
+    try:
+        _assert_rejected_no_receipt("root_dot_pytest_ini", "ignored_python_artifact:.pytest.ini")
+    finally:
+        dot_pytest_ini.unlink()
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (3) Ignored symlink named `pytest` pointing to an external package directory
+    ext_pkg = tmp_path / "evil_pytest_pkg"
+    ext_pkg.mkdir()
+    (ext_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (ext_pkg / "__main__.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    pytest_symlink = repo / "pytest"
+    pytest_symlink.symlink_to(ext_pkg)
+    try:
+        _assert_rejected_no_receipt("ignored_pytest_symlink", "ignored_symlink:pytest")
+    finally:
+        pytest_symlink.unlink()
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (4) Ignored nested git repo named `pytest/`
+    nested_repo = repo / "pytest"
+    nested_repo.mkdir()
+    _git(nested_repo, "init", "-b", "main")
+    _git(nested_repo, "config", "user.name", "Test Bot")
+    _git(nested_repo, "config", "user.email", "test@example.com")
+    (nested_repo / "__init__.py").write_text("", encoding="utf-8")
+    (nested_repo / "__main__.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(nested_repo, "add", ".")
+    _git(nested_repo, "commit", "-m", "nested hijack package")
+    try:
+        _assert_rejected_no_receipt("ignored_nested_git_repo", "ignored_nested_git_repo:pytest/")
+    finally:
+        runner._safe_cleanup_dir(nested_repo)
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (5a) Root evil.egg-info directory (with entry_points.txt AND empty dist-info dir)
+    egg_info_dir = repo / "evil.egg-info"
+    egg_info_dir.mkdir()
+    (egg_info_dir / "entry_points.txt").write_text(
+        "[pytest11]\nevil = evil_plugin\n", encoding="utf-8"
+    )
+    try:
+        _assert_rejected_no_receipt(
+            "root_evil_egg_info_dir", "ignored_python_artifact:evil.egg-info"
+        )
+    finally:
+        runner._safe_cleanup_dir(egg_info_dir)
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (5b) Root empty evil.dist-info directory (caught via --directory scan)
+    empty_dist_info = repo / "evil.dist-info"
+    empty_dist_info.mkdir()
+    try:
+        _assert_rejected_no_receipt(
+            "root_empty_dist_info_dir", "ignored_python_artifact:evil.dist-info"
+        )
+    finally:
+        empty_dist_info.rmdir()
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (5c) Ignored build/evil.py and dist/evil.py (build/ and dist/ are no longer exempted)
+    build_evil = repo / "build" / "evil.py"
+    build_evil.parent.mkdir(parents=True, exist_ok=True)
+    build_evil.write_text("EVIL = True\n", encoding="utf-8")
+    try:
+        _assert_rejected_no_receipt("build_evil_py", "ignored_python_artifact:build/evil.py")
+    finally:
+        runner._safe_cleanup_dir(repo / "build")
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    dist_evil = repo / "dist" / "evil.py"
+    dist_evil.parent.mkdir(parents=True, exist_ok=True)
+    dist_evil.write_text("EVIL = True\n", encoding="utf-8")
+    try:
+        _assert_rejected_no_receipt("dist_evil_py", "ignored_python_artifact:dist/evil.py")
+    finally:
+        runner._safe_cleanup_dir(repo / "dist")
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+    # (5d) Root evil.egg-info as a regular file
+    egg_info_file = repo / "evil.egg-info"
+    egg_info_file.write_text("Metadata-Version: 2.1\n", encoding="utf-8")
+    try:
+        _assert_rejected_no_receipt(
+            "root_evil_egg_info_file", "ignored_python_artifact:evil.egg-info"
+        )
+    finally:
+        egg_info_file.unlink()
+    assert runner.inspect_git_state(repo).tree_dirty is False
+
+
+def test_round3_non_canonical_repo_root_subdirectory_refused(tmp_path: Path) -> None:
+    """[Opus P1-2] Subdirectory of a git repo must be refused for inspect_git_state, run, and aggregate."""
+    repo, _ = _init_git_repo(
+        tmp_path,
+        name="canonical_root",
+        test_files=("tests/test_real.py", "sub/tests/test_ok.py"),
+    )
+    (repo / "tests" / "test_real.py").write_text(
+        "def test_real_fail() -> None:\n    assert False, 'root test fails'\n",
+        encoding="utf-8",
+    )
+    (repo / "sub" / "tests" / "test_ok.py").write_text(
+        "def test_sub_pass() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_real.py", "sub/tests/test_ok.py")
+    _git(repo, "commit", "-m", "root failing test and sub passing test")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    sub_dir = repo / "sub"
+    static_receipt = _write_fast_static_receipt(
+        tmp_path / "fast_sub.json", head_sha=head_sha, base_sha=head_sha
+    )
+
+    # 1. inspect_git_state refuses subdirectory directly.
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_inspect:
+        runner.inspect_git_state(sub_dir)
+    assert exc_inspect.value.reason == "non_canonical_repo_root_refused"
+
+    # 2. `run --repo sub --receipt-out ...` fails closed and writes NO receipt.
+    run_receipt_out = tmp_path / "sub_run_receipt.json"
+    c_run, o_run = _run_cli(
+        "run",
+        "--repo",
+        str(sub_dir),
+        "--shards",
+        "1",
+        "--static-receipt",
+        str(static_receipt),
+        "--receipt-out",
+        str(run_receipt_out),
+    )
+    assert c_run == 1
+    assert o_run["reason"] == "non_canonical_repo_root_refused"
+    assert not run_receipt_out.exists()
+
+    # 3. `run --repo sub --shard-receipt-out ...` also fails closed.
+    shard_receipt_out = tmp_path / "sub_shard_receipt.json"
+    c_sr, o_sr = _run_cli(
+        "run",
+        "--repo",
+        str(sub_dir),
+        "--shards",
+        "1",
+        "--shard-index",
+        "1",
+        "--shard-receipt-out",
+        str(shard_receipt_out),
+    )
+    assert c_sr == 1
+    assert o_sr["reason"] == "non_canonical_repo_root_refused"
+    assert not shard_receipt_out.exists()
+
+    # 4. Craft a passing shard receipt matching sub/tests/test_ok.py at head_sha,
+    #    then invoke `aggregate --repo sub ...` -> refused with non_canonical_repo_root_refused!
+    sub_plan = mr.plan_shards(["tests/test_ok.py"], shards=1, tests_dir_label="tests")
+    now = datetime.now(UTC)
+    forged_sub_shard = runner.build_shard_receipt(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        tree_dirty=False,
+        host="node0",
+        shard_index=1,
+        total_shards=1,
+        plan_digest=sub_plan.plan_digest,
+        files=("tests/test_ok.py",),
+        started_at=(now - timedelta(seconds=1)).isoformat(),
+        finished_at=now.isoformat(),
+        duration_s=1.0,
+        exit_code=0,
+        timed_out=False,
+        output_digest=mr.digest_stage_output("1 passed", ""),
+        stdout_truncated=False,
+        stderr_truncated=False,
+    )
+    forged_shard_path = runner.write_shard_receipt_atomic(
+        tmp_path / "forged_sub_shard.json", forged_sub_shard
+    )
+    agg_out = tmp_path / "sub_agg_receipt.json"
+    c_agg, o_agg = _run_cli(
+        "aggregate",
+        "--repo",
+        str(sub_dir),
+        "--shard-receipts",
+        str(forged_shard_path),
+        "--static-receipt",
+        str(static_receipt),
+        "--output",
+        str(agg_out),
+    )
+    assert c_agg == 1
+    assert o_agg["reason"] == "non_canonical_repo_root_refused"
+    assert not agg_out.exists()
+
+
+def test_round3_git_inspection_streams_and_aborts_early_on_oversized_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Astra P2 #2] _run_git must stream-bound stdout/stderr and abort early without buffering."""
+    repo, _ = _init_git_repo(tmp_path, name="stream_repo", test_files=("tests/test_ok.py",))
+    real_popen = runner.subprocess.Popen
+
+    # 1. Byte cap: producer tries to emit 64 MiB; _run_git with max_bytes=4096 must abort
+    #    immediately, reap the child, and never buffer unbounded bytes.
+    bytes_written_file = tmp_path / "bytes_written.txt"
+    flood_producer = _write_helper_script(
+        tmp_path / "git_byte_flood.py",
+        f"""
+import signal, sys
+from pathlib import Path
+
+written = 0
+chunk = b"X" * 65536
+out_file = Path({str(bytes_written_file)!r})
+
+def _record_and_exit(_sig=None, _frame=None):
+    out_file.write_text(str(written), encoding="utf-8")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _record_and_exit)
+try:
+    for _ in range(1024):  # 64 MiB total if not aborted early
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+        written += len(chunk)
+except (BrokenPipeError, OSError):
+    pass
+out_file.write_text(str(written), encoding="utf-8")
+""",
+    )
+
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+
+    def _spawn_byte_flood(_cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen([sys.executable, "-B", str(flood_producer)], **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_byte_flood)
+    t0 = time.monotonic()
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_bytes:
+        runner._run_git(["status"], repo_dir=repo, timeout_s=5.0, max_bytes=4096)
+    elapsed = time.monotonic() - t0
+    assert exc_bytes.value.reason == "git_output_too_large"
+    assert elapsed < 3.0, f"_run_git did not abort early ({elapsed:.2f}s)"
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].poll() is not None, "oversized git child was not reaped"
+    if bytes_written_file.is_file():
+        written_total = int(bytes_written_file.read_text(encoding="utf-8").strip())
+        assert written_total < 4 * 1024 * 1024, (
+            f"child wrote {written_total} bytes; expected early abort well below 64 MiB"
+        )
+
+    # 2. Entry cap: producer streams 50,000 tiny NUL-delimited entries (~100 KiB, well under
+    #    max_bytes=1 MiB); max_nul_entries=25 must abort immediately while reading!
+    entry_producer = _write_helper_script(
+        tmp_path / "git_entry_flood.py",
+        """
+import sys
+chunk = b"a\\x00" * 500
+for _ in range(100):
+    try:
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    except (BrokenPipeError, OSError):
+        break
+""",
+    )
+    entry_procs: list[subprocess.Popen[bytes]] = []
+
+    def _spawn_entry_flood(_cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen([sys.executable, "-B", str(entry_producer)], **kwargs)
+        entry_procs.append(p)
+        return p
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_entry_flood)
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_entries:
+        runner._run_git(
+            ["ls-files", "-z"],
+            repo_dir=repo,
+            timeout_s=5.0,
+            max_bytes=1024 * 1024,
+            max_nul_entries=25,
+        )
+    assert exc_entries.value.reason == "git_output_too_large"
+    assert "entries" in exc_entries.value.message
+    assert len(entry_procs) == 1
+    assert entry_procs[0].poll() is not None, "entry-flood git child was not reaped"
+
+    # 3. Exact boundary check: max_bytes succeeds, max_bytes + 1 fails closed.
+    exact_producer = _write_helper_script(
+        tmp_path / "git_exact.py",
+        "import sys; sys.stdout.buffer.write(b'Z' * int(sys.argv[1])); sys.stdout.buffer.flush()\n",
+    )
+
+    def _spawn_exact(size: int) -> Any:
+        def _factory(_cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+            return real_popen([sys.executable, "-B", str(exact_producer), str(size)], **kwargs)
+
+        return _factory
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_exact(1024))
+    ok_proc = runner._run_git(["status"], repo_dir=repo, timeout_s=5.0, max_bytes=1024)
+    assert ok_proc.returncode == 0
+    assert len(ok_proc.stdout) == 1024
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _spawn_exact(1025))
+    with pytest.raises(runner.SwarmCIRunnerError) as exc_over_one:
+        runner._run_git(["status"], repo_dir=repo, timeout_s=5.0, max_bytes=1024)
+    assert exc_over_one.value.reason == "git_output_too_large"
+
+    # 4. Unit test chunk-boundary NUL entry counting.
+    count, in_entry = runner._count_nul_entries_chunk(b"alpha", in_entry=False, count=0)
+    assert (count, in_entry) == (1, True)
+    count, in_entry = runner._count_nul_entries_chunk(
+        b"_cont\x00beta\x00\x00gam", in_entry=in_entry, count=count
+    )
+    assert (count, in_entry) == (3, True)
+    count, in_entry = runner._count_nul_entries_chunk(b"ma\x00", in_entry=in_entry, count=count)
+    assert (count, in_entry) == (3, False)
