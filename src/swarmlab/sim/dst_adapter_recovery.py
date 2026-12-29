@@ -218,6 +218,11 @@ class Simulation:
         self.require(mismatch.verdict == "error" and mismatch.phase == "done", "patch binding")
         s = witness.attempt_step(s, "ok", "patch")
         s = witness.attempt_step(s, self.execution(False, 0), "strong")
+        self.refuse(
+            "raw mutant exit",
+            lambda: witness.attempt_step(s, "nonzero", "strong"),
+            "unexpected nonzero strong in mutant",
+        )
         # This core-only simulator supplies the judge observation, not its parser.
         # Equal raw exit classes can represent different judgments. Check the raw
         # execution separately so a broken run_observation cannot hide behind one.
