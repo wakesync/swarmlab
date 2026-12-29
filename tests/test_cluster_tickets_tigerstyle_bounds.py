@@ -8,7 +8,9 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from dataclasses import replace
+import threading
+import time
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -51,13 +53,16 @@ from swarmlab.cluster.ticket_publisher import GhPullRequests, PublishError, Tick
 from swarmlab.cluster.ticket_review import (
     ApprovalError,
     FamilyCheckedClient,
+    ReviewApproval,
     Reviewer,
+    ReviewStatus,
     TicketReviewer,
     _file_exists,
     _parse_review,
     approved_candidate,
     is_strong,
     model_family,
+    recheck,
     submit_candidate,
 )
 from swarmlab.cluster.ticket_session import (
@@ -84,6 +89,7 @@ from swarmlab.harness.live_agent import (
     ModelPricing,
     RepoSource,
     ToolResult,
+    sha256_utf8,
 )
 from swarmlab.sandbox.ticket_checker import TicketCheckResult, TicketCheckStatus
 
@@ -307,16 +313,28 @@ def test_ticket_git_option_injection_and_bounds(
     with pytest.raises(GitError, match="path count"):
         landed_in(repo, head, head, head, ["file.py"] * (ticket_git.MAX_LANDED_PATHS + 1))
 
-    # Bounded rev-list commit scan in landed_in.
+    # Bounded path-filtered rev-list commit scan in landed_in:
+    # unrelated commits beyond MAX_LANDED_SCAN_COMMITS do not wedge settlement,
+    # and path-touching history beyond the bound returns False cleanly.
     (repo / "file.py").write_text("x = 2\n", encoding="utf-8")
     subprocess.run(("git", "commit", "-qam", "c2"), cwd=repo, check=True)
     head2 = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "other.py"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "other1"), cwd=repo, check=True)
+    (repo / "other.py").write_text("y = 2\n", encoding="utf-8")
+    subprocess.run(("git", "commit", "-qam", "other2"), cwd=repo, check=True)
+    head_after_unrelated = subprocess.check_output(
+        ("git", "rev-parse", "HEAD"), cwd=repo, text=True
+    ).strip()
+    monkeypatch.setattr(ticket_git, "MAX_LANDED_SCAN_COMMITS", 1)
+    assert landed_in(repo, head, head2, head_after_unrelated, ["file.py"]) is True
+
     (repo / "file.py").write_text("x = 3\n", encoding="utf-8")
     subprocess.run(("git", "commit", "-qam", "c3"), cwd=repo, check=True)
     head3 = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
-    monkeypatch.setattr(ticket_git, "MAX_LANDED_SCAN_COMMITS", 1)
-    with pytest.raises(GitError, match="exceeds 1 commits"):
-        landed_in(repo, head, head2, head3, ["file.py"])
+    assert landed_in(repo, head, head2, head3, ["file.py"]) is False
+    assert landed_in(repo, head, head3, head3, ["file.py"]) is True
 
     # commit_patches batch & size caps.
     with pytest.raises(GitError, match="exceeds"):
@@ -328,6 +346,38 @@ def test_ticket_git_option_injection_and_bounds(
     monkeypatch.setattr(ticket_git, "MAX_GIT_STDOUT_BYTES", 8)
     with pytest.raises(GitError, match="output exceeded limit"):
         run_git(repo, "rev-parse", "HEAD")
+
+
+def test_ticket_git_landed_in_chunked_paths_boundary(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _git_init_repo(repo)
+    paths_504 = [f"p/f{i:04d}.py" for i in range(504)]
+    (repo / "p").mkdir()
+    for rel in paths_504:
+        (repo / rel).write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "p"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "add-504"), cwd=repo, check=True)
+    base_504 = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    (repo / paths_504[-1]).write_text("v = 2\n", encoding="utf-8")
+    subprocess.run(("git", "commit", "-qam", "edit-last"), cwd=repo, check=True)
+    head_504 = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    (repo / "unrelated.py").write_text("u = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "unrelated.py"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "unrelated"), cwd=repo, check=True)
+    main_head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=repo, text=True).strip()
+
+    # 504 paths exceeds single-argv 512 cap (503 slots after git + ls-tree wrapper) and must succeed via chunking.
+    assert landed_in(repo, base_504, head_504, main_head, paths_504) is True
+    assert landed_in(repo, base, base_504, main_head, paths_504) is True
+
+    # Exact 1,024 path ceiling succeeds; 1,025 is rejected with GitError.
+    paths_1024 = [*paths_504, *(f"missing/m{i:04d}.py" for i in range(1024 - len(paths_504)))]
+    assert len(paths_1024) == ticket_git.MAX_LANDED_PATHS
+    assert landed_in(repo, base_504, head_504, main_head, paths_1024) is True
+    with pytest.raises(GitError, match="path count"):
+        landed_in(repo, base_504, head_504, main_head, [*paths_1024, "extra.py"])
 
 
 # ---------------------------------------------------------------------------
@@ -370,11 +420,75 @@ def test_ticket_batch_bounds_and_corrupted_records(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="corrupted batch journal record"):
         ticket_batch.current_batches(store)
 
-    # Malformed verifier verdict fails closed to UNVERIFIED.
-    builder = BatchBuilder(store, repo, verifier, lambda: head)
+    # Malformed verifier verdict fails closed to UNVERIFIED on build().
+    store2 = TicketStore(tmp_path / "run2.sqlite")
+    ticket2 = replace(TICKETS[0], base_sha=head, owned_files=(*TICKETS[0].owned_files, "file.py"))
+    patch_text = (
+        "diff --git a/file.py b/file.py\n"
+        "--- a/file.py\n"
+        "+++ b/file.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+    patch_sha = sha256_utf8(patch_text)
+    store2.seed((ticket2,))
+    store2.advance(store2.entries()[0], State.READY)
+    claimed2 = store2.claim()
+    assert claimed2 is not None
+    store2.advance(claimed2, State.CHECKING, patch=patch_sha)
+    checking2 = store2.entries()[0]
+    ok_check = TicketCheckResult(
+        status=TicketCheckStatus.OK,
+        reason="ok",
+        base_sha=head,
+        runs=(),
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=True,
+        request_sha256=SHA_B,
+        test_patch_sha256=patch_sha,
+        mutations_sha256=None,
+    )
+    candidate = submit_candidate(
+        store2, repo, checking2, patch_text, ok_check, writer_model="deepseek-r1"
+    )
+    store2.advance(store2.entries()[0], State.REVIEW)
+    review2 = store2.entries()[0]
+    approval = ReviewApproval(
+        candidate.ticket_id,
+        candidate.base_sha,
+        candidate.patch_sha256,
+        candidate.verdict_digest,
+        "opus",
+        "claude-opus-5-6",
+        1,
+        candidate.generation,
+    )
+    store2.append(
+        review2,
+        "review",
+        {"verdict": "approve", "approval": asdict(approval), "digest": approval.digest},
+    )
+    store2.advance(store2.entries()[0], State.MERGE_READY)
+
+    builder = BatchBuilder(store2, repo, verifier, lambda: head)
     assert builder._max == 4
-    verdict_bad = BatchVerdict(ok="yes", detail="bad")  # type: ignore[arg-type]
-    verifier.verify.return_value = verdict_bad
+    verifier.verify.return_value = BatchVerdict(ok="yes", detail="bad")  # type: ignore[arg-type]
+    built = builder.build()
+    assert built.status is ticket_batch.BatchStatus.UNVERIFIED
+    assert "malformed verdict" in built.detail
+    assert store2.entries()[0].state is State.MERGE_READY
+
+    verifier.verify.return_value = BatchVerdict(
+        ok=False,
+        infrastructure="no",  # type: ignore[arg-type]
+        detail="bad",
+    )
+    built2 = builder.build()
+    assert built2.status is ticket_batch.BatchStatus.UNVERIFIED
+    assert "malformed verdict" in built2.detail
+    assert store2.entries()[0].state is State.MERGE_READY
+
     with pytest.raises(ValueError, match="exceeds"):
         ticket_batch.batch_commits(store, [store.entries()[0]] * (ticket_batch.MAX_BATCH_SIZE + 1))
 
@@ -504,25 +618,54 @@ def test_ticket_publisher_bounds_and_injection_guards(
     with pytest.raises(PublishError, match="exceeds"):
         gh.create("batch/1", "title", "b" * (ticket_publisher.MAX_PR_BODY_BYTES + 1))
 
-    # Strict JSON parsing in GhPullRequests.find (reject duplicate keys / NaN / oversized).
+    # Real run_bounded execution path via a fake `gh` executable in PATH (no subprocess.run patching).
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "mode = os.environ.get('FAKE_GH_MODE', 'ok')\n"
+        "if mode == 'stderr_fail':\n"
+        "    sys.stderr.write('boom error detail\\n')\n"
+        "    sys.exit(1)\n"
+        "if mode == 'huge':\n"
+        "    sys.stdout.write('x' * int(os.environ['FAKE_GH_BYTES']))\n"
+        "    sys.exit(0)\n"
+        "if mode == 'raw':\n"
+        "    sys.stdout.write(os.environ['FAKE_GH_OUT'])\n"
+        "    sys.exit(0)\n"
+        "if 'create' in sys.argv:\n"
+        "    _ = sys.stdin.read()\n"
+        "    sys.stdout.write('https://example.com/pr/2\\n')\n"
+        "else:\n"
+        '    sys.stdout.write(\'[{"url":"https://example.com/pr/1"}]\')\n',
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    monkeypatch.setenv("FAKE_GH_MODE", "ok")
+    assert gh.find("batch/1") == "https://example.com/pr/1"
+    assert gh.create("batch/1", "title", "body") == "https://example.com/pr/2"
+
+    # Strict JSON parsing in GhPullRequests.find (reject duplicate keys / NaN / wrong shape).
+    monkeypatch.setenv("FAKE_GH_MODE", "raw")
     for bad_json in ('[{"url":"https://x","url":"https://y"}]', '[{"url":NaN}]', "[1]"):
-
-        def _fake_bad_run(
-            argv: tuple[str, ...], _out: str = bad_json, **_kw: object
-        ) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, _out, "")
-
-        monkeypatch.setattr(ticket_publisher.subprocess, "run", _fake_bad_run)
+        monkeypatch.setenv("FAKE_GH_OUT", bad_json)
         with pytest.raises(PublishError, match="unexpected gh output"):
             gh.find("batch/1")
 
-    def _fake_huge_run(argv: tuple[str, ...], **_kw: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 0, "x" * (ticket_publisher.MAX_GH_STDOUT_BYTES + 1), ""
-        )
+    # Real run_bounded SubprocessOutputLimitError enforcement on oversized gh stdout.
+    monkeypatch.setattr(ticket_publisher, "MAX_GH_STDOUT_BYTES", 128)
+    monkeypatch.setenv("FAKE_GH_MODE", "huge")
+    monkeypatch.setenv("FAKE_GH_BYTES", "256")
+    with pytest.raises(PublishError, match="output limit or encoding"):
+        gh.find("batch/1")
 
-    monkeypatch.setattr(ticket_publisher.subprocess, "run", _fake_huge_run)
-    with pytest.raises(PublishError, match="output exceeded limit"):
+    # Non-zero exit code scrubs stderr and raises PublishError.
+    monkeypatch.setenv("FAKE_GH_MODE", "stderr_fail")
+    with pytest.raises(PublishError, match="boom error detail"):
         gh.find("batch/1")
 
 
@@ -565,6 +708,10 @@ def test_ticket_review_bounds_and_strict_json(
     deep = '{"verdict":"approve","findings":' + "[" * 20 + "]" * 20 + "}"
     assert _parse_review(deep, repo, ticket) is None
     assert _parse_review('{"verdict":"approve","findings":[]}', repo, ticket) == (True, ())
+    # Lone surrogate in reviewer reply degrades cleanly to None (never raises UnicodeEncodeError).
+    assert (
+        _parse_review('{"verdict":"approve","findings":[],"note":"\ud800"}', repo, ticket) is None
+    )
 
     # _file_exists fails closed on option-injection sha or bad paths.
     assert _file_exists(repo, "--all", "file.py") is False
@@ -685,6 +832,8 @@ def test_ticket_session_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "bash", {"cmd": "x" * (ticket_session.MAX_BASH_COMMAND_BYTES + 1)}, turn=0
     )
     assert res.ok is False and "exceeds" in res.observation
+    surrogate_res = scoped.execute_tool("bash", {"cmd": "echo \ud800"}, turn=0)
+    assert surrogate_res.ok is False and "invalid UTF-8" in surrogate_res.observation
 
     # creates_check_target rejects non-SHA base_sha even on unvalidated ticket stubs.
     bad_ticket = cast(WorkTicket, SimpleNamespace(base_sha="--all"))
@@ -735,9 +884,10 @@ def test_ticket_store_sqlite_and_cap_bounds(
             assert db.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) == ticket_store.MAX_SQLITE_LENGTH
 
     # Numeric/bool/NaN/Inf cap and parameter validation.
-    for bad_usd in (True, -1.0, float("nan"), float("inf")):
+    for bad_usd in (True, -1.0, float("nan"), float("inf"), ticket_store.MAX_SPEND_USD + 0.01):
         with pytest.raises(ValueError):
             model_cents(bad_usd)  # type: ignore[arg-type]
+    assert model_cents(ticket_store.MAX_SPEND_USD) == ticket_store.MAX_CAP_VALUE
 
     for bad_cap in (True, 0, -1, ticket_store.MAX_CAP_VALUE + 1):
         with pytest.raises(ValueError):
@@ -834,6 +984,43 @@ def test_ticket_swarm_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(RuntimeError, match="exceeded 2 steps"):
         coord.run()
 
+    # Wave poll limit must exit promptly without blocking on hung worker threads.
+    poll_store = TicketStore(tmp_path / "poll.sqlite")
+    poll_ticket = replace(TICKETS[0], base_sha=head)
+    poll_store.seed((poll_ticket,))
+    poll_store.advance(poll_store.entries()[0], State.READY)
+    poll_sessions = Mock()
+    poll_sessions.cleanup.return_value = ()
+    poll_coord = TicketSwarmCoordinator(
+        poll_store,
+        repo,
+        poll_sessions,
+        backend,
+        writer,
+        (),
+        prs,
+    )
+    monkeypatch.setattr(poll_coord, "main", lambda: head)
+    release_worker = threading.Event()
+    started_worker = threading.Event()
+
+    def _hung_write(_entry: ticket_store.Entry) -> None:
+        started_worker.set()
+        release_worker.wait(timeout=30.0)
+
+    monkeypatch.setattr(ticket_swarm, "MAX_WAIT_POLLS", 1)
+    monkeypatch.setattr(poll_coord, "_write", _hung_write)
+    try:
+        t0 = time.monotonic()
+        progressed = poll_coord.step()
+        elapsed = time.monotonic() - t0
+        assert started_worker.is_set()
+        assert progressed is False
+        assert poll_store.is_stopped() is True
+        assert elapsed < 2.0
+    finally:
+        release_worker.set()
+
 
 # ---------------------------------------------------------------------------
 # 10. ticket_wave_planner.py
@@ -913,3 +1100,234 @@ def test_ticket_wave_planner_depth_line_and_output_bounds(
     with pytest.raises(Refusal, match="byte limit"):
         write_plan(plan, out_dir)
     assert list(out_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 1 regressions: NUL/surrogate feedback, reviewer surrogate, cost cap
+# ---------------------------------------------------------------------------
+
+
+def _stage_patch_to_review(
+    store: TicketStore, repo: Path, ticket: WorkTicket, patch_text: str
+) -> ticket_store.Entry:
+    patch_sha = sha256_utf8(patch_text)
+    claimed = store.claim()
+    assert claimed is not None
+    store.advance(claimed, State.CHECKING, patch=patch_sha)
+    checking = next(e for e in store.entries() if e.ticket.id == ticket.id)
+    ok_check = TicketCheckResult(
+        status=TicketCheckStatus.OK,
+        reason="ok",
+        base_sha=ticket.base_sha,
+        runs=(),
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=True,
+        request_sha256=SHA_B,
+        test_patch_sha256=patch_sha,
+        mutations_sha256=None,
+    )
+    submit_candidate(store, repo, checking, patch_text, ok_check, writer_model="deepseek-r1")
+    store.advance(checking, State.REVIEW)
+    return next(e for e in store.entries() if e.ticket.id == ticket.id)
+
+
+def test_nul_and_surrogate_feedback_sanitization_all_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = _git_init_repo(repo)
+    patch_text = (
+        "diff --git a/file.py b/file.py\n"
+        "--- a/file.py\n"
+        "+++ b/file.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+    ticket = replace(TICKETS[0], base_sha=head, owned_files=(*TICKETS[0].owned_files, "file.py"))
+
+    # Path 1: direct admit(), hold(), and retry() with NUL bytes and lone surrogates.
+    direct_store = TicketStore(tmp_path / "direct.sqlite")
+    direct_store.admit((ticket,), {ticket.id: "bad\x00admit\ud800reason"})
+    admitted = direct_store.entries()[0]
+    assert admitted.state is State.HELD
+    assert "\x00" not in admitted.feedback
+    assert "\\x00" in admitted.feedback and "\\ud800" in admitted.feedback
+
+    direct_store2 = TicketStore(tmp_path / "direct2.sqlite")
+    direct_store2.seed((ticket,))
+    direct_store2.advance(direct_store2.entries()[0], State.READY)
+    claimed = direct_store2.claim()
+    assert claimed is not None
+    direct_store2.retry(claimed, "retry\x00with\ud800surrogate")
+    retried = direct_store2.entries()[0]
+    assert retried.state is State.READY
+    assert "\x00" not in retried.feedback
+    assert "\\x00" in retried.feedback and "\\ud800" in retried.feedback
+
+    direct_store2.hold(retried, "hold\x00with\ud800surrogate")
+    held = direct_store2.entries()[0]
+    assert held.state is State.HELD
+    assert "\x00" not in held.feedback
+    assert "\\x00" in held.feedback and "\\ud800" in held.feedback
+
+    # UTF-8 byte cap is preserved after escaping, and strict NUL rejection stays on identifiers.
+    with pytest.raises(ValueError, match="exceeds"):
+        direct_store2.hold(held, "x" * (ticket_store.MAX_FEEDBACK_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        direct_store2.hold(held, "\x00" * (ticket_store.MAX_FEEDBACK_BYTES // 4 + 1))
+    with pytest.raises(ValueError, match="NUL"):
+        direct_store2.cleaned("vm/T01/1/bad\x00key")
+    with pytest.raises(ValueError, match="NUL"):
+        direct_store2.append(held, "bad\x00kind", {})
+
+    # Path 2: reviewer finding summary with NUL byte, reload store, and run a second review cleanly.
+    review_db = tmp_path / "review_nul.sqlite"
+    review_store = TicketStore(review_db)
+    review_store.seed((ticket,))
+    review_store.advance(review_store.entries()[0], State.READY)
+    in_review = _stage_patch_to_review(review_store, repo, ticket, patch_text)
+
+    reject_client = Mock()
+    reject_client.model_info = ModelInfo(family="opus", model_name="claude-opus-5-6")
+    reject_client.complete.return_value = ChatCompletion(
+        content=json.dumps(
+            {
+                "verdict": "request_changes",
+                "findings": [{"summary": "found\x00nul bug", "path": "file.py"}],
+            }
+        ),
+        tool_calls=(),
+        usage=LLMUsage(10, 10, 20, 0.01, "provider"),
+        finish_reason="stop",
+        model="claude-opus-5-6",
+        latency_ms=1,
+    )
+    reviewer = Reviewer(reject_client, pricing=ModelPricing(4.0, 20.0))
+    outcome1 = TicketReviewer(review_store, repo, [reviewer]).review(in_review)
+    assert outcome1.status is ReviewStatus.CHANGES_REQUESTED
+    after_r1 = review_store.entries()[0]
+    assert after_r1.state is State.READY
+    assert "\x00" not in after_r1.feedback and "\\x00" in after_r1.feedback
+
+    # Reload TicketStore from disk and complete a second review cleanly.
+    reloaded_store = TicketStore(review_db)
+    in_review_2 = _stage_patch_to_review(reloaded_store, repo, ticket, patch_text)
+    approve_client = Mock()
+    approve_client.model_info = ModelInfo(family="opus", model_name="claude-opus-5-6")
+    approve_client.complete.return_value = ChatCompletion(
+        content='{"verdict":"approve","findings":[]}',
+        tool_calls=(),
+        usage=LLMUsage(10, 10, 20, 0.01, "provider"),
+        finish_reason="stop",
+        model="claude-opus-5-6",
+        latency_ms=1,
+    )
+    outcome2 = TicketReviewer(
+        reloaded_store, repo, [Reviewer(approve_client, pricing=ModelPricing(4.0, 20.0))]
+    ).review(in_review_2)
+    assert outcome2.status is ReviewStatus.APPROVED
+    assert reloaded_store.entries()[0].state is State.MERGE_READY
+
+    # Path 3: failing batch gate output containing NUL byte ejects cleanly without crashing.
+    verifier = Mock()
+    verifier.verify.return_value = BatchVerdict(ok=False, detail="pytest failed\x00with nul")
+    built = BatchBuilder(reloaded_store, repo, verifier, lambda: head).build()
+    assert built.status is ticket_batch.BatchStatus.EMPTY
+    assert built.ejected == (ticket.id,)
+    after_gate = reloaded_store.entries()[0]
+    assert after_gate.state is State.READY
+    assert "\x00" not in after_gate.feedback and "\\x00" in after_gate.feedback
+
+    # Path 4: recheck() reason containing NUL byte retries cleanly without crashing.
+    recheck_store = TicketStore(tmp_path / "recheck_nul.sqlite")
+    recheck_store.seed((ticket,))
+    recheck_store.advance(recheck_store.entries()[0], State.READY)
+    claimed_rc = recheck_store.claim()
+    assert claimed_rc is not None
+    patch_sha = sha256_utf8(patch_text)
+    recheck_store.advance(claimed_rc, State.CHECKING, patch=patch_sha)
+    checking_rc = recheck_store.entries()[0]
+    ok_check = TicketCheckResult(
+        status=TicketCheckStatus.OK,
+        reason="ok",
+        base_sha=head,
+        runs=(),
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=True,
+        request_sha256=SHA_B,
+        test_patch_sha256=patch_sha,
+        mutations_sha256=None,
+    )
+    submit_candidate(
+        recheck_store, repo, checking_rc, patch_text, ok_check, writer_model="deepseek-r1"
+    )
+    failing_check = TicketCheckResult(
+        status=TicketCheckStatus.CHECK_FAILED,
+        reason="test\x00output\ud800failed",
+        base_sha=head,
+        runs=(),
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=True,
+        request_sha256=SHA_B,
+        test_patch_sha256=patch_sha,
+        mutations_sha256=None,
+    )
+    new_state = recheck(recheck_store, repo, checking_rc, lambda _t, _p: failing_check)
+    assert new_state is State.READY
+    after_recheck = recheck_store.entries()[0]
+    assert "\x00" not in after_recheck.feedback and "\\x00" in after_recheck.feedback
+
+
+def test_reviewer_lone_surrogate_and_max_cost_cap_boundary(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = _git_init_repo(repo)
+    patch_text = (
+        "diff --git a/file.py b/file.py\n"
+        "--- a/file.py\n"
+        "+++ b/file.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+    ticket = replace(TICKETS[0], base_sha=head, owned_files=(*TICKETS[0].owned_files, "file.py"))
+
+    # Lone surrogate in reviewer reply JSON returns UNAVAILABLE instead of raising UnicodeEncodeError.
+    sur_store = TicketStore(tmp_path / "surrogate_review.sqlite")
+    sur_store.seed((ticket,))
+    sur_store.advance(sur_store.entries()[0], State.READY)
+    sur_entry = _stage_patch_to_review(sur_store, repo, ticket, patch_text)
+    sur_client = Mock()
+    sur_client.model_info = ModelInfo(family="opus", model_name="claude-opus-5-6")
+    sur_client.complete.return_value = ChatCompletion(
+        content='{"verdict":"approve","findings":[],"note":"\ud800"}',
+        tool_calls=(),
+        usage=LLMUsage(10, 10, 20, 0.01, "provider"),
+        finish_reason="stop",
+        model="claude-opus-5-6",
+        latency_ms=1,
+    )
+    sur_outcome = TicketReviewer(
+        sur_store, repo, [Reviewer(sur_client, pricing=ModelPricing(4.0, 20.0))]
+    ).review(sur_entry)
+    assert sur_outcome.status is ReviewStatus.UNAVAILABLE
+    assert sur_store.entries()[0].state is State.REVIEW
+
+    # Aligned MAX_SPEND_USD / MAX_CAP_VALUE: max accepted cost holds cleanly instead of raising twice.
+    cap_store = TicketStore(tmp_path / "cap_review.sqlite")
+    cap_store.seed((ticket,))
+    cap_store.advance(cap_store.entries()[0], State.READY)
+    cap_entry = _stage_patch_to_review(cap_store, repo, ticket, patch_text)
+    cap_client = Mock()
+    cap_client.model_info = ModelInfo(family="opus", model_name="claude-opus-5-6")
+    cap_client.complete.return_value = ChatCompletion(
+        content='{"verdict":"approve","findings":[]}',
+        tool_calls=(),
+        usage=LLMUsage(10, 10, 20, ticket_store.MAX_SPEND_USD, "provider"),
+        finish_reason="stop",
+        model="claude-opus-5-6",
+        latency_ms=1,
+    )
+    cap_outcome = TicketReviewer(
+        cap_store, repo, [Reviewer(cap_client, pricing=ModelPricing(4.0, 20.0))]
+    ).review(cap_entry)
+    assert cap_outcome.status is ReviewStatus.HELD
+    assert cap_store.entries()[0].state is State.HELD

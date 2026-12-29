@@ -756,8 +756,13 @@ def _parse_review(
     Findings that name neither a real file nor a command are dropped. A rejection left
     with none is unusable, and so is an approval that lists problems.
     """
-    if text is not None and len(text.encode("utf-8")) > MAX_REVIEW_REPLY_BYTES:
-        return None
+    if text is not None:
+        try:
+            encoded_len = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            return None
+        if encoded_len > MAX_REVIEW_REPLY_BYTES:
+            return None
     raw = (text or "").strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL):
         raw = fenced[1]

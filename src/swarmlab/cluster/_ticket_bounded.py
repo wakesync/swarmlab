@@ -123,6 +123,24 @@ def require_bounded_str(
     return value
 
 
+def sanitize_bounded_text(
+    value: object,
+    name: str,
+    *,
+    max_bytes: int,
+    allow_empty: bool = False,
+) -> str:
+    """Sanitize untrusted text (escaping NUL bytes and lone surrogates) within a UTF-8 byte cap."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if not allow_empty and not value:
+        raise ValueError(f"{name} must not be empty")
+    sanitized = value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
+    if len(sanitized.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{name} exceeds {max_bytes} bytes")
+    return sanitized
+
+
 def _reject_nonfinite(_token: str) -> Never:
     raise ValueError("non-finite JSON constant")
 

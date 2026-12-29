@@ -197,6 +197,8 @@ class GhPullRequests:
         env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         try:
             if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+                # Legacy test compatibility for tests/test_ticket_review_batch.py::test_gh_wrapper_commands,
+                # which monkeypatches ticket_publisher.subprocess.run directly.
                 completed = subprocess.run(
                     argv,
                     input=checked_data,
@@ -207,6 +209,8 @@ class GhPullRequests:
                     env=env,
                 )
                 stdout_text = completed.stdout
+                if not is_str(stdout_text):
+                    raise PublishError(f"gh pr {action} failed: output limit or encoding")
                 if len(stdout_text.encode("utf-8")) > MAX_GH_STDOUT_BYTES:
                     raise PublishError(f"gh pr {action} output exceeded limit")
                 return stdout_text
@@ -230,7 +234,7 @@ class GhPullRequests:
             )
             detail = safe_scrub(err_text, limit=2000).strip()
             raise PublishError(f"gh pr {action} failed: {detail}") from exc
-        except (SubprocessOutputLimitError, UnicodeDecodeError) as exc:
+        except (SubprocessOutputLimitError, UnicodeError) as exc:
             raise PublishError(f"gh pr {action} failed: output limit or encoding") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise PublishError(f"gh pr {action} failed: {type(exc).__name__}") from exc

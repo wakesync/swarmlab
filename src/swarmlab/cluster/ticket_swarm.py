@@ -409,7 +409,9 @@ class TicketSwarmCoordinator:
             wave: list[Entry] = []
             while main and len(wave) < self.max_agents and (e := store.claim(base_sha=main)):
                 wave.append(e)
-            with ThreadPoolExecutor(self.max_agents) as pool:
+            pool = ThreadPoolExecutor(self.max_agents)
+            timed_out = False
+            try:
                 jobs: list[Future[None]] = [pool.submit(self._write, e) for e in wave]
                 for _ in range(MAX_WAIT_POLLS):
                     if not wait(jobs, timeout=0.1).not_done:
@@ -417,10 +419,13 @@ class TicketSwarmCoordinator:
                     if store.is_stopped():
                         self.sessions.cleanup(store.stop_all().sessions, live=True)
                 else:
+                    timed_out = True
                     self.sessions.cleanup(store.stop_all().sessions, live=True)
                     raise RuntimeError("wave wait poll limit exceeded")
                 for job in jobs:
                     job.result()
+            finally:
+                pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
             for e in store.entries():
                 if store.is_stopped():
                     return False

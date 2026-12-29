@@ -40,6 +40,7 @@ __all__ = [
     "MAX_GIT_STDOUT_BYTES",
     "MAX_GIT_TIMEOUT_S",
     "MAX_LANDED_PATHS",
+    "MAX_LANDED_PATH_BATCH",
     "MAX_LANDED_PATH_BYTES",
     "MAX_LANDED_SCAN_COMMITS",
     "MAX_PATCH_BYTES",
@@ -58,12 +59,13 @@ MAX_GIT_TIMEOUT_S = MAX_SUBPROCESS_TIMEOUT_S
 MAX_GIT_STDOUT_BYTES = MAX_SUBPROCESS_STDOUT_BYTES
 MAX_GIT_STDERR_BYTES = MAX_SUBPROCESS_STDERR_BYTES
 MAX_GIT_STDIN_BYTES = MAX_SUBPROCESS_STDIN_BYTES
-MAX_GIT_ARGS = MAX_SUBPROCESS_ARGS
+MAX_GIT_ARGS = MAX_SUBPROCESS_ARGS - 3
 MAX_COMMIT_BATCH_ITEMS = 64
 MAX_COMMIT_MESSAGE_BYTES = 64 * 1024
 MAX_PATCH_BYTES = 4 * 1024 * 1024
 MAX_BRANCH_LEN = 256
 MAX_LANDED_PATHS = 1024
+MAX_LANDED_PATH_BATCH = 256
 MAX_LANDED_PATH_BYTES = 4096
 MAX_LANDED_SCAN_COMMITS = 2048
 
@@ -314,13 +316,31 @@ def _validate_paths(paths: Sequence[str]) -> tuple[str, ...]:
     return tuple(validated)
 
 
+def _path_chunks(paths: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    unique = tuple(dict.fromkeys(paths))
+    return tuple(
+        unique[i : i + MAX_LANDED_PATH_BATCH] for i in range(0, len(unique), MAX_LANDED_PATH_BATCH)
+    )
+
+
 def _blobs(repo: Path, sha: str, paths: Sequence[str]) -> bytes:
     if not is_commit_sha(sha):
         raise GitError("a full commit SHA is required")
     checked = _validate_paths(paths)
     if not checked:
         raise GitError("at least one path is required")
-    return run_git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z", sha, "--", *checked)
+    records: set[bytes] = set()
+    total_bytes = 0
+    for chunk in _path_chunks(checked):
+        out = run_git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z", sha, "--", *chunk)
+        for rec in out.split(b"\0"):
+            if not rec or rec in records:
+                continue
+            total_bytes += len(rec) + 1
+            if total_bytes > MAX_GIT_STDOUT_BYTES:
+                raise GitError("git ls-tree output exceeded limit")
+            records.add(rec)
+    return b"\0".join(sorted(records))
 
 
 def landed_in(
@@ -329,6 +349,9 @@ def landed_in(
     """True if some main commit after ``base_sha`` holds ``paths`` exactly as ``head_sha`` does.
 
     Comparing content rather than ancestry also recognizes squash and rebase merges.
+    History lookup filters to commits touching ``paths`` (chunked under the argv cap)
+    and inspects at most ``MAX_LANDED_SCAN_COMMITS`` recent matching commits so long
+    unrelated history never wedges settlement while keeping git I/O strictly bounded.
     """
     if not (is_commit_sha(base_sha) and is_commit_sha(head_sha) and is_commit_sha(main_sha)):
         raise GitError("full commit SHAs are required")
@@ -338,18 +361,40 @@ def landed_in(
     wanted = _blobs(repo, head_sha, checked)
     if wanted == _blobs(repo, base_sha, checked):
         return False
-    commits_raw = run_git(
-        repo,
-        "rev-list",
-        "--first-parent",
-        "--max-count",
-        str(MAX_LANDED_SCAN_COMMITS + 1),
-        f"{base_sha}..{main_sha}",
-    )
-    commits = commits_raw.decode().split()
-    if len(commits) > MAX_LANDED_SCAN_COMMITS:
-        raise GitError(f"main history range exceeds {MAX_LANDED_SCAN_COMMITS} commits")
-    for sha in commits:
-        if not is_commit_sha(sha):
-            raise GitError("unexpected commit SHA from rev-list")
+    per_chunk: list[list[str]] = []
+    for chunk in _path_chunks(checked):
+        commits_raw = run_git(
+            repo,
+            "--literal-pathspecs",
+            "rev-list",
+            "--first-parent",
+            "--max-count",
+            str(MAX_LANDED_SCAN_COMMITS),
+            f"{base_sha}..{main_sha}",
+            "--",
+            *chunk,
+        )
+        chunk_commits = commits_raw.decode().split()
+        for sha in chunk_commits:
+            if not is_commit_sha(sha):
+                raise GitError("unexpected commit SHA from rev-list")
+        if chunk_commits:
+            per_chunk.append(chunk_commits)
+    commits: list[str] = []
+    seen: set[str] = set()
+    for depth in range(MAX_LANDED_SCAN_COMMITS):
+        if len(commits) >= MAX_LANDED_SCAN_COMMITS:
+            break
+        added = False
+        for chunk_commits in per_chunk:
+            if depth < len(chunk_commits):
+                added = True
+                sha = chunk_commits[depth]
+                if sha not in seen:
+                    seen.add(sha)
+                    commits.append(sha)
+                    if len(commits) >= MAX_LANDED_SCAN_COMMITS:
+                        break
+        if not added:
+            break
     return any(_blobs(repo, sha, checked) == wanted for sha in commits)

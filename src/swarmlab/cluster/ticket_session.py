@@ -124,7 +124,13 @@ class _ScopedSession:
             if isinstance(command, str):
                 if "\0" in command:
                     return ToolResult(name, False, "error: bash command contains NUL byte", None, 0)
-                if len(command.encode("utf-8")) > MAX_BASH_COMMAND_BYTES:
+                try:
+                    cmd_bytes = len(command.encode("utf-8"))
+                except UnicodeEncodeError:
+                    return ToolResult(
+                        name, False, "error: bash command contains invalid UTF-8", None, 0
+                    )
+                if cmd_bytes > MAX_BASH_COMMAND_BYTES:
                     return ToolResult(
                         name,
                         False,

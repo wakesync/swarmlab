@@ -29,6 +29,7 @@ from swarmlab.cluster._ticket_bounded import (
     require_bounded_str,
     require_finite_float,
     require_int,
+    sanitize_bounded_text,
     strict_json_loads,
 )
 from swarmlab.contracts.hashing import canonical_json
@@ -56,7 +57,7 @@ MAX_OPEN_PR_FILES = 10_000
 MAX_FROZEN_PATHS = 4096
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 MAX_INIT_LOCK_RETRIES = 10
-MAX_SPEND_USD = 1_000_000_000.0
+MAX_SPEND_USD = MAX_CAP_VALUE / 100.0
 
 
 class State(StrEnum):
@@ -405,8 +406,12 @@ class TicketStore:
 
         Takes over identical drafts left by an interrupted ``seed``.
         """
-        for refusal in refusals.values():
-            require_bounded_str(refusal, "refusal", max_bytes=MAX_FEEDBACK_BYTES, allow_empty=True)
+        sanitized_refusals = {
+            ticket_id: sanitize_bounded_text(
+                refusal, "refusal", max_bytes=MAX_FEEDBACK_BYTES, allow_empty=True
+            )
+            for ticket_id, refusal in refusals.items()
+        }
         ids = {t.id for t in tickets}
         with self._changing() as db:
             entries = self._entries(db)
@@ -417,7 +422,7 @@ class TicketStore:
             self._seed(db, kept, tickets, open_pr_files, frozen)
             for e in self._entries(db):
                 if e.ticket.id in ids:
-                    refusal = refusals.get(e.ticket.id, "")
+                    refusal = sanitized_refusals.get(e.ticket.id, "")
                     self._move(db, e, State.HELD if refusal else State.READY)
                     db.execute("UPDATE tickets SET feedback=? WHERE id=?", (refusal, e.ticket.id))
 
@@ -561,12 +566,12 @@ class TicketStore:
 
     def hold(self, e: Entry, feedback: str) -> None:
         """Stop automatic work and record why, so the planner can split or requeue."""
-        require_bounded_str(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
+        clean_feedback = sanitize_bounded_text(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
         with self._changing(e) as db:
             if self._pending(db, e):
                 raise ValueError("reconcile push first")
             self._move(db, e, State.HELD)
-            db.execute("UPDATE tickets SET feedback=? WHERE id=?", (feedback, e.ticket.id))
+            db.execute("UPDATE tickets SET feedback=? WHERE id=?", (clean_feedback, e.ticket.id))
 
     def batch(self, entries: Sequence[Entry], body: Mapping[str, object]) -> None:
         """Put every entry in one batch, or none. Batched entries may move to a new batch."""
@@ -741,7 +746,7 @@ class TicketStore:
         infrastructure: bool = False,
         record: tuple[str, Mapping[str, object]] | None = None,
     ) -> None:
-        require_bounded_str(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
+        clean_feedback = sanitize_bounded_text(feedback, "feedback", max_bytes=MAX_FEEDBACK_BYTES)
         if e.state not in (*ACTIVE[:3], State.BATCHED):
             raise ValueError("not retryable")
         if record is not None:
@@ -754,7 +759,7 @@ class TicketStore:
                 raise ValueError("reconcile push first")
             if record is not None:
                 self._log(db, e.ticket.id, e.generation, record[0], record[1])
-            self._retry(db, e, feedback, infrastructure)
+            self._retry(db, e, clean_feedback, infrastructure)
 
     def extend_lease(self, e: Entry, min_expires: float) -> Entry:
         """Extend an active LEASED entry's lease expiry under strict fencing."""
