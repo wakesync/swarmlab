@@ -67,6 +67,7 @@ from swarmlab.mcp.witness import (
     sample_witness,
 )
 from swarmlab.mcp.witness import main as witness_main
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 GOLOMB = SAMPLE_BOUNTIES[0]
 SIDON = SAMPLE_BOUNTIES[1]
@@ -76,6 +77,7 @@ RULER_70 = "0 1 4 13 28 33 47 54 64 70\n"
 RULER_55 = "0 1 6 10 23 26 34 41 53 55\n"
 NONCE = "n" * 32
 FAKE_SECRET = "gh" + "p_" + "A1b2C3d4" * 5
+type Edit = Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt]
 
 
 class Clock:
@@ -533,6 +535,135 @@ def test_untrustworthy_witness_receipt_earns_nothing(
     result = submit(service, ruler_patch(RULER_55))
     assert obj(result["receipt"])["verdict"] == Verdict.ERROR.value
     assert list_bounties(service)[0]["current_best"] == 80.0
+
+
+def jailed(level: EvidenceLevel, edit: Edit) -> WitnessBackend:
+    """A backend that reports an accepted jail and ``level``. ``edit`` signs, or does not."""
+
+    def verify(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        draft = sample_witness()(problem, attempt).model_copy(
+            update={
+                "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+                "security_acceptance": True,
+                "allow_unsandboxed_reason": None,
+                "evidence_level": level,
+            }
+        )
+        return seal(edit(draft, problem, attempt))
+
+    return verify
+
+
+def honest_proof(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return sign_receipt(r, p, a, hostile=(REJECT_CMD,))
+
+
+def no_proof(r: VerificationReceipt, _p: ProblemSpec, _a: Attempt) -> VerificationReceipt:
+    return r
+
+
+def legacy_proof(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return sign_receipt(r, p, a, hostile=(REJECT_CMD,), legacy=True)
+
+
+def raised_label(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    limited = r.model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
+    signed = sign_receipt(limited, p, a, hostile=())
+    return signed.model_copy(update={"evidence_level": r.evidence_level})
+
+
+def broken_signature(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return honest_proof(r, p, a).model_copy(update={"signature_hex": "1" * 128})
+
+
+def other_patch(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return honest_proof(r, p, a.model_copy(update={"patch_diff": "another patch"}))
+
+
+def other_command(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    verifier = p.verifier.model_copy(update={"command": ("true",)})
+    return honest_proof(r, p.model_copy(update={"verifier": verifier}), a)
+
+
+UNPROVEN: list[tuple[Edit, str]] = [
+    (no_proof, "no valid proof"),
+    (legacy_proof, "no valid proof"),
+    (raised_label, "no valid proof"),
+    (broken_signature, "no valid proof"),
+    (other_patch, "another patch"),
+    (other_command, "another patch"),
+]
+HIGH_LEVELS = [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+def test_service_signs_a_high_level_only_with_proof(
+    tmp_path: Path, clock: Clock, level: EvidenceLevel
+) -> None:
+    good = make_service(tmp_path / "good", clock, jailed(level, honest_proof))
+    receipt = obj(submit(good, ruler_patch(RULER_55))["receipt"])
+    assert (receipt["verdict"], receipt["evidence_level"]) == ("pass", int(level))
+    assert list_bounties(good)[0]["current_best"] == 55.0
+    good.close()
+    for index, (edit, reason) in enumerate(UNPROVEN):
+        bad = make_service(tmp_path / str(index), clock, jailed(level, edit))
+        receipt = obj(submit(bad, ruler_patch(RULER_55))["receipt"])
+        assert (receipt["verdict"], receipt["evidence_level"]) == ("error", 0)
+        assert receipt["witness_receipt_id"] is None and reason in str(receipt["failure_reason"])
+        assert list_bounties(bad)[0]["current_best"] == 80.0
+        assert bad.leaderboard(LeaderboardArgs(track="open_arena"))["rows"] == []
+        bad.close()
+
+
+def test_limited_witness_needs_no_signature(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, jailed(EvidenceLevel.LIMITED, no_proof))
+    receipt = obj(submit(svc, ruler_patch(RULER_55))["receipt"])
+    assert (receipt["verdict"], receipt["evidence_level"]) == ("pass", 2)
+    svc.close()
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+@pytest.mark.parametrize("edit", [honest_proof, no_proof, other_patch])
+def test_waiting_receipt_is_checked_again_before_it_counts(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, level: EvidenceLevel, edit: Edit
+) -> None:
+    svc = make_service(tmp_path, clock, jailed(level, edit))
+    with monkeypatch.context() as old:
+        # A server without the check accepted this receipt and parked it.
+        old.setattr(svc, "_witness_problem", lambda *_: None)
+        commit(svc, claim(svc), ruler_patch(RULER_70))
+        waiting = submit(svc, ruler_patch(RULER_55), "bob")
+        assert state_of(svc, waiting) == "pending"
+    clock.now += 61
+    svc.expire()
+    proven = edit is honest_proof
+    assert state_of(svc, waiting) == ("verified" if proven else "rejected")
+    assert list_bounties(svc)[0]["current_best"] == (55.0 if proven else 80.0)
+    svc.close()
+
+
+def test_every_quorum_sample_needs_its_proof(tmp_path: Path, clock: Clock) -> None:
+    spec = GOLOMB.model_copy(update={"timed": True, "min_replicates": 3, "noise_floor_ratio": 0.02})
+    for bad_call in (None, 0, 2):
+        calls = 0
+
+        def edit(
+            r: VerificationReceipt, p: ProblemSpec, a: Attempt, bad: int | None = bad_call
+        ) -> VerificationReceipt:
+            nonlocal calls
+            calls += 1
+            return (no_proof if calls - 1 == bad else honest_proof)(r, p, a)
+
+        svc = BountyService(
+            tmp_path / str(bad_call),
+            [spec],
+            jailed(EvidenceLevel.VERIFIED_ORACLE, edit),
+            principal=None,
+            clock=clock,
+        )
+        result = submit(svc, ruler_patch(RULER_55), "alice", spec)
+        assert result["status"] == ("verified" if bad_call is None else "rejected")
+        svc.close()
 
 
 def test_receipts_do_not_overstate_the_sandbox(service: BountyService) -> None:
@@ -1474,7 +1605,7 @@ def test_p2_2_unaccepted_sandbox_blocked_at_service_and_store_boundaries(
                 ),
             }
         )
-        return updated.model_copy(update={"receipt_id": compute_receipt_id(updated)})
+        return sign_receipt(updated, problem, attempt, hostile=(REJECT_CMD,))
 
     svc3 = BountyService(
         tmp_path / "accepted", [code_spec], accepted_witness, principal=None, clock=clock

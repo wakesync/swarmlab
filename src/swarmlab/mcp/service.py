@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import secrets
+import shlex
 import sqlite3
 import threading
 import time
@@ -28,7 +29,9 @@ from swarmlab.contracts import (
     compute_marginal_delta,
     compute_receipt_id,
     max_evidence_level,
+    sha256_text,
 )
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp.attested import AttestedEval, attested_ok
 from swarmlab.mcp.models import (
@@ -679,7 +682,12 @@ class BountyService:
                 if bounty is None:
                     continue
                 witnessed = VerificationReceipt.model_validate_json(raw)
-                if bounty.executes_code and not witnessed.security_acceptance:
+                assert sub.attempt_json is not None
+                attempt = Attempt.model_validate_json(sub.attempt_json)
+                # The row can be older than the current rules for evidence.
+                if reason := self._witness_problem(witnessed, attempt, bounty):
+                    self._finalize(sub, "pending", Verdict.ERROR, None, reason)
+                elif bounty.executes_code and not witnessed.security_acceptance:
                     self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
                 else:
                     self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
@@ -812,6 +820,15 @@ class BountyService:
             witnessed.verdict, witnessed.sandbox_kind, witnessed.security_acceptance
         ):
             return "the Witness receipt claims too much evidence"
+        # attempt_id is not signed. A proof belongs to the patch and command that it names.
+        command = sha256_text(shlex.join(bounty.problem.verifier.command))
+        if witnessed.patch_sha256 not in (
+            None,
+            sha256_text(attempt.patch_diff),
+        ) or witnessed.command_sha256 not in (None, command):
+            return "the Witness receipt is for another patch or verifier command"
+        if not receipt_evidence_supported(witnessed):
+            return "the Witness receipt has no valid proof for its evidence level"
         if witnessed.verdict is Verdict.PASS and (metric is None or metric <= 0.0):
             return "the Witness metric cannot be scored"
         return None
