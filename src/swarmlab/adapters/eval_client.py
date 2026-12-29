@@ -14,11 +14,17 @@ import time
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
 from multiprocessing.connection import Connection
-from typing import Protocol, Self, cast
+from typing import Any, NoReturn, Protocol, Self, cast
 from urllib.parse import urlsplit
 from urllib.request import Request
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_RECORD_JSON_BYTES = 64 * 1024 * 1024
+MAX_COMPLETION_TOKENS = 1_000_000
+_MAX_COUNT = 2**53 - 1
 
 
 class _KeylogControl(Protocol):
@@ -30,16 +36,67 @@ class EvalClientError(ValueError):
     """Value-free error suitable for publication."""
 
 
-class EvalEndpointConfig(BaseModel):
+def unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _reject_constant(_name: str) -> NoReturn:
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def strict_json_loads(
+    data: str | bytes | bytearray,
+    *,
+    max_bytes: int,
+    parse_float: Callable[[str], object] = _finite_float,
+) -> object:
+    """Parse UTF-8 JSON, refusing oversize input, duplicate keys and non-finite numbers."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    if len(raw) > max_bytes:
+        raise ValueError("oversize JSON")
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            parse_float=parse_float,
+            parse_constant=_reject_constant,
+            object_pairs_hook=unique_json_object,
+        )
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
+class StrictRecord(BaseModel):
+    """Immutable evaluation record whose JSON loader refuses ambiguous documents."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any) -> Self:
+        # Pydantic alone keeps the last of several duplicate keys.
+        strict_json_loads(json_data, max_bytes=MAX_RECORD_JSON_BYTES)
+        return super().model_validate_json(json_data, **kwargs)
+
+
+class EvalEndpointConfig(StrictRecord):
     model_config = ConfigDict(
         strict=True, frozen=True, extra="forbid", allow_inf_nan=False, hide_input_in_errors=True
     )
-    base_url: str = Field(repr=False)
-    model: str = Field(min_length=1)
-    api_key: str = Field(default="", exclude=True, repr=False)
+    base_url: str = Field(max_length=2048, repr=False)
+    model: str = Field(min_length=1, max_length=256)
+    api_key: str = Field(default="", max_length=16384, exclude=True, repr=False)
     allow_http_localhost: bool = False
     timeout_s: float = 60
-    max_response_bytes: int = Field(default=2097152, ge=1, le=8388608)
+    max_response_bytes: int = Field(default=2097152, ge=1, le=MAX_RESPONSE_BYTES)
     # Operator-guaranteed upper bound including all provider fees; required for capped runs.
     max_request_cost_usd: Decimal | None = Field(
         default=None, ge=0, max_digits=18, decimal_places=6
@@ -151,7 +208,15 @@ def _exchange(req: Request, timeout: float, limit: int, allow_local: bool) -> by
                 response = conn.getresponse()
                 if response.status != 200:
                     raise ValueError("unexpected status")
-                return response.read(limit + 1)
+                if response.length is not None and response.length > limit:
+                    raise ValueError("oversize response")
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError("oversize response")
+                # A bounded read returns a short body without raising IncompleteRead.
+                if response.length:
+                    raise ValueError("truncated response")
+                return body
             finally:
                 conn.close()
     raise OSError("no validated address reachable")
@@ -196,9 +261,9 @@ class _Choice(BaseModel):
 
 
 class _Usage(BaseModel):
-    prompt_tokens: int = Field(ge=0, strict=True)
-    completion_tokens: int = Field(ge=0, strict=True)
-    total_tokens: int = Field(ge=0, strict=True)
+    prompt_tokens: int = Field(ge=0, le=_MAX_COUNT, strict=True)
+    completion_tokens: int = Field(ge=0, le=_MAX_COUNT, strict=True)
+    total_tokens: int = Field(ge=0, le=_MAX_COUNT, strict=True)
     cost: Decimal | None = None
 
     @field_validator("cost")
@@ -238,13 +303,6 @@ class EvalCompletion(BaseModel):
     latency_ms: float
 
 
-def unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return obj
-
-
 def call_chat_completion(
     cfg: EvalEndpointConfig,
     *,
@@ -258,7 +316,20 @@ def call_chat_completion(
 ) -> EvalCompletion:
     """Report end-to-end latency_ms, including worker spawn for the default transport."""
     try:
-        if not math.isfinite(temperature) or not math.isfinite(timeout_s):
+        if any(
+            isinstance(v, bool) or not math.isfinite(v)
+            for v in (temperature, timeout_s, cfg.timeout_s)
+        ):
+            raise ValueError
+        # model_copy skips validation, so check the response bound again before use.
+        limit = cfg.max_response_bytes
+        if any(type(v) is not int for v in (max_tokens, seed, limit)):
+            raise ValueError
+        if (
+            not 1 <= max_tokens <= MAX_COMPLETION_TOKENS
+            or not 1 <= limit <= MAX_RESPONSE_BYTES
+            or seed.bit_length() > 63
+        ):
             raise ValueError
         base = cfg.base_url.rstrip("/")
         if not urlsplit(base).path:
@@ -277,9 +348,12 @@ def call_chat_completion(
         headers = {"Content-Type": "application/json"}
         if cfg.api_key:
             headers["Authorization"] = "Bearer " + cfg.api_key
+        body = json.dumps(payload, allow_nan=False).encode()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise ValueError("oversize request")
         req = Request(
             base if base.endswith("/chat/completions") else base + "/chat/completions",
-            data=json.dumps(payload, allow_nan=False).encode(),
+            data=body,
             headers=headers,
         )
         start = time.perf_counter_ns()
@@ -287,16 +361,14 @@ def call_chat_completion(
         if not 0 < timeout <= 180:
             raise ValueError
         data = (
-            transport(req, timeout, cfg.max_response_bytes)
+            transport(req, timeout, limit)
             if transport
-            else _transport(req, timeout, cfg.max_response_bytes, cfg.allow_http_localhost)
+            else _transport(req, timeout, limit, cfg.allow_http_localhost)
         )
         latency = (time.perf_counter_ns() - start) / 1e6
-        if latency > timeout * 1000 or len(data) > cfg.max_response_bytes:
+        if latency > timeout * 1000 or len(data) > limit:
             raise ValueError("oversize")
-        wire = _Wire.model_validate(
-            json.loads(data, parse_float=Decimal, object_pairs_hook=unique_json_object)
-        )
+        wire = _Wire.model_validate(strict_json_loads(data, max_bytes=limit, parse_float=Decimal))
         choice = wire.choices[0]
         content = choice.message.content or ""
         content.encode("utf-8")
