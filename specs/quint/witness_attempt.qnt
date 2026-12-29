@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/sandbox_witness.py, src/swarmlab/sandbox/witness.py
-// last_checked_digest: cad037e0280c126f7e08c339c0e0ad1b2a875f6a48329da179782129a564315a
+// last_checked_digest: 82fe30ce3a06a509213e4af62d0589311c27b30de49df268c92feefb8462a138
 // One in-process verify_attempt. Git, scanners, hashing and the verifier are observations.
 // Token "a" is the patch of the attempt, "b" any other bytes. Up to two hostile mutants.
 module witness_attempt {

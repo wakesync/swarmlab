@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from itertools import batched
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import pytest
 
@@ -17,6 +17,8 @@ from swarmlab.core.sandbox_witness import RUNS, Attempt, Run, attempt_step, exec
 
 SPECS = Path(__file__).resolve().parents[1] / "specs/quint"
 type Event = tuple[str, str]
+# Whether the event was accepted, and the state after it. An accepted event may change nothing.
+type Outcome[S] = tuple[bool, S]
 
 
 def plain(*ops: str) -> list[Event]:
@@ -37,11 +39,14 @@ class AttemptMachine:
     def actions(self, state: Attempt) -> Iterable[Event]:
         return self.events
 
-    def step(self, state: Attempt, action: Event) -> Attempt:
+    def outcome(self, state: Attempt, action: Event) -> Outcome[Attempt]:
         try:
-            return attempt_step(state, *action)
+            return True, attempt_step(state, *action)
         except ValueError:
-            return state
+            return False, state
+
+    def step(self, state: Attempt, action: Event) -> Attempt:
+        return self.outcome(state, action)[1]
 
     def project(self, state: Attempt) -> dict[str, object]:
         return {"s": asdict(state)}
@@ -111,6 +116,9 @@ class ExecutionMachine:
         return self.events
 
     def step(self, state: Scene, action: Event) -> Scene:
+        return self.outcome(state, action)[1]
+
+    def outcome(self, state: Scene, action: Event) -> Outcome[Scene]:
         op, value = action
         run, w = state.host, state.world
         around = {
@@ -120,13 +128,14 @@ class ExecutionMachine:
         }
         if op in around:
             possible, change = around[op]
-            return replace(state, world=replace(w, **change)) if possible else state
+            return possible, replace(state, world=replace(w, **change)) if possible else state
         if op == "choose":
-            return Scene(Run(docker=value == "docker"), w) if run.todo == "choose" else state
+            possible = run.todo == "choose"
+            return possible, Scene(Run(docker=value == "docker"), w) if possible else state
         try:
             after = execution_step(run, op, value)
         except ValueError:
-            return state
+            return False, state
         w = replace(
             w,
             hit=w.hit or op == "raised",
@@ -148,7 +157,7 @@ class ExecutionMachine:
             )
         elif op == "removed":
             w = replace(w, box=False)
-        return Scene(after, w)
+        return True, Scene(after, w)
 
     def project(self, state: Scene) -> dict[str, object]:
         return {"s": asdict(state)}
@@ -173,12 +182,16 @@ class ExecutionMachine:
 MACHINES = {"witness_attempt": AttemptMachine(), "sandbox_execution": ExecutionMachine()}
 
 
-def machine_of(model: str) -> StateMachine[object, Event]:
-    return cast(StateMachine[object, Event], MACHINES[model])
+class Machine(StateMachine[object, Event], Protocol):
+    def outcome(self, state: object, action: Event) -> Outcome[object]: ...
+    def invariants(self, s: object) -> dict[str, bool]: ...
 
 
-def invariants_of(model: str) -> Callable[[object], dict[str, bool]]:
-    return cast(Callable[[object], dict[str, bool]], MACHINES[model].invariants)
+type Edges = dict[object, dict[Event, Outcome[object]]]
+
+
+def machine_of(model: str) -> Machine:
+    return cast(Machine, MACHINES[model])
 
 
 def simulate(spec: Path, *args: str, steps: int = 40) -> int:
@@ -197,30 +210,29 @@ def literal(value: object) -> str:
     return json.dumps(value)
 
 
-def explore[S](machine: StateMachine[S, Event]) -> dict[S, dict[Event, S]]:
-    edges: dict[S, dict[Event, S]] = {}
+def edges_of(machine: Machine, state: object) -> dict[Event, Outcome[object]]:
+    return {event: machine.outcome(state, event) for event in machine.actions(state)}
+
+
+def explore(machine: Machine) -> Edges:
+    edges: Edges = {}
     pending = [machine.initial()]
     while pending:
         state = pending.pop()
-        if state in edges:
-            continue
-        edges[state] = {event: machine.step(state, event) for event in machine.actions(state)}
-        pending.extend(edges[state].values())
+        if state not in edges:
+            edges[state] = edges_of(machine, state)
+            pending.extend(post for _, post in edges[state].values())
     return edges
 
 
-@pytest.mark.parametrize("model", MACHINES)
-def test_relation_parity(tmp_path: Path, model: str) -> None:
+def mismatches(tmp_path: Path, model: str, edges: Edges) -> list[tuple[object, Event]]:
+    """Events whose acceptance or post-state differs from the model's own relation."""
     machine = machine_of(model)
-    edges = explore(machine)
-    for state in edges:
-        checks = invariants_of(model)(state)
-        assert all(checks.values()), (state, checks)
-    print(f"{model}: {len(edges)} states, {sum(map(len, edges.values()))} edges")
     spec = SPECS / f"{model}.qnt"
     head, tail = spec.read_text().rsplit("}", 1)
     state_type = "Attempt" if model == "witness_attempt" else "State"
-    # Evaluate the model's own relation on every reachable state, in small chunks.
+    found: list[tuple[object, Event]] = []
+    # Evaluate in small chunks to keep Quint small.
     for index, chunk in enumerate(batched(edges.items(), 100)):
         sources = ",".join(literal(machine.project(state)["s"]) for state, _ in chunk)
         oracle = tmp_path / spec.name
@@ -243,10 +255,87 @@ def test_relation_parity(tmp_path: Path, model: str) -> None:
         for (state, targets), row in zip(chunk, rows, strict=True):
             actual = {(r["event"]["op"], r["event"]["v"]): r["result"] for r in row["#set"]}
             assert len(actual) == len(row["#set"])
-            assert actual == {
-                event: {"accepted": after != state, "post": machine.project(after)["s"]}
-                for event, after in targets.items()
-            }, state
+            assert actual.keys() == targets.keys()
+            found.extend(
+                (state, event)
+                for event, (accepted, post) in targets.items()
+                if actual[event] != {"accepted": accepted, "post": machine.project(post)["s"]}
+            )
+    return found
+
+
+def reachable(tmp_path: Path, spec: Path, bug: str) -> list[object]:
+    """Every state that the model reaches with ``bug``, computed by Quint."""
+    head, tail = spec.read_text().rsplit("}", 1)
+    state_type = "Attempt" if spec.stem == "witness_attempt" else "State"
+    oracle = tmp_path / spec.name
+    oracle.write_text(
+        f"""{head}
+  type Search = {{ seen: Set[{state_type}], next: Set[{state_type}] }}
+  var found: Search
+  pure def widen(x: Search): Search = {{
+    val more = x.next.map(a => events.map(e => outcome(a, e, "{bug}").post)).flatten().exclude(x.seen)
+    {{ seen: x.seen.union(more), next: more }}
+  }}
+  action search = all {{
+    s' = empty,
+    found' = range(0, 40).foldl({{ seen: Set(empty), next: Set(empty) }}, (x, i) => widen(x))
+  }}
+  action hold = all {{ s' = s, found' = found }}
+}}{tail}"""
+    )
+    path = tmp_path / "found.json"
+    export = ("--init=search", "--step=hold", "--max-samples=1", f"--out-itf={path}")
+    assert simulate(oracle, *export, steps=1) == 0
+    found = json.loads(
+        path.read_text(), object_hook=lambda d: int(d["#bigint"]) if "#bigint" in d else d
+    )["states"][0]["found"]
+    assert found["next"] == {"#set": []}  # nothing new: the search is complete
+    if spec.stem == "witness_attempt":
+        return [Attempt(**x) for x in found["seen"]["#set"]]
+    return [Scene(Run(**x["host"]), World(**x["world"])) for x in found["seen"]["#set"]]
+
+
+@pytest.mark.parametrize("model", MACHINES)
+def test_relation_parity(tmp_path: Path, model: str) -> None:
+    machine = machine_of(model)
+    edges = explore(machine)
+    for state in edges:
+        checks = machine.invariants(state)
+        assert all(checks.values()), (state, checks)
+    print(f"{model}: {len(edges)} states, {sum(map(len, edges.values()))} edges")
+    assert mismatches(tmp_path, model, edges) == []
+    assert set(reachable(tmp_path, SPECS / f"{model}.qnt", "none")) == set(edges)
+
+
+@pytest.mark.parametrize(
+    ("model", "name", "event", "end"),
+    [
+        ("witness_attempt", "attempt_step", "scan", "phase='done'"),
+        ("sandbox_execution", "execution_step", "cut", "todo='return'"),
+    ],
+)
+def test_parity_sees_an_accepted_event_that_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, name: str, event: str, end: str
+) -> None:
+    machine = machine_of(model)
+    state = next(state for state in explore(machine) if end in repr(state))
+    good = edges_of(machine, state)
+    real = cast(Callable[..., object], globals()[name])
+
+    def lenient(source: object, op: str, value: str = "") -> object:
+        try:
+            return real(source, op, value)
+        except ValueError:
+            if op != event:
+                raise
+            return source
+
+    monkeypatch.setitem(globals(), name, lenient)
+    bad = edges_of(machine, state)
+    assert {e: post for e, (_, post) in bad.items()} == {e: post for e, (_, post) in good.items()}
+    assert mismatches(tmp_path, model, {state: good}) == []
+    assert mismatches(tmp_path, model, {state: bad}) == [(state, (event, ""))]
 
 
 @pytest.mark.parametrize("model", MACHINES)
@@ -289,10 +378,22 @@ FAULTS = {
 @pytest.mark.parametrize(
     ("model", "fault"), [(model, fault) for model, faults in FAULTS.items() for fault in faults]
 )
-def test_fault_is_rejected_by_the_reducer(tmp_path: Path, model: str, fault: str) -> None:
+def test_fault_breaks_only_its_invariant_and_is_rejected_by_the_reducer(
+    tmp_path: Path, model: str, fault: str
+) -> None:
     path = tmp_path / "fault.json"
-    args = ("--max-samples=2000", f"--step={fault}", f"--invariant={FAULTS[model][fault]}")
-    assert simulate(SPECS / f"{model}.qnt", *args, f"--out-itf={path}") == 1
+    args = ("--max-samples=2000", f"--step={fault}")
+    target = FAULTS[model][fault]
+    spec = SPECS / f"{model}.qnt"
+    assert simulate(spec, *args, f"--invariant={target}", f"--out-itf={path}") == 1
+    # Also beyond the first violation, the fault breaks nothing but its own invariant.
+    broken = {
+        name
+        for state in reachable(tmp_path, spec, fault)
+        for name, holds in machine_of(model).invariants(state).items()
+        if not holds
+    }
+    assert broken == {target}
     valid: list[object] = []
     machine = machine_of(model)
     with pytest.raises(ValueError, match=r"step \d+: "):
@@ -307,7 +408,8 @@ def test_every_fault_and_invariant_is_covered() -> None:
         assert actions == set(faults)
         invariants = set(re.findall(r"^  val (inv_\w+)", text, re.MULTILINE))
         assert invariants == set(faults.values())
-        assert invariants == set(invariants_of(model)(machine_of(model).initial()))
+        machine = machine_of(model)
+        assert invariants == set(machine.invariants(machine.initial()))
 
 
 def test_unexpected_events_raise() -> None:

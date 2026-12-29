@@ -133,11 +133,17 @@ def execute(
     *,
     remove: Callable[[], bool] | None = None,
 ) -> ExecutionOutput:
-    """Run ``command`` in its own process group and stop the whole group on every way out.
+    """Run ``command`` in its own process group and stop that group before returning.
 
     ``core.sandbox_witness`` decides each next step. ``remove`` is for a docker client: it
     removes the container and returns True only if the container is certainly gone. An
     uncertain cleanup raises instead of returning.
+
+    An exception while the command runs also stops the group and then comes out. Limits:
+    an interrupt between the process start and storing its handle leaves the process alone,
+    and a further interrupt during that recovery can skip the rest of it. Nothing else may
+    reap the leader. Without ``os.waitid`` a normal exit reaps the leader first, and its
+    group is then not signalled.
     """
     digest = hashlib.sha256(
         json.dumps([kind.value, identity, environment(request)], sort_keys=True).encode()
@@ -145,8 +151,10 @@ def execute(
     leader = _Leader(command, request)
     run = Run(docker=remove is not None)
     failure: BaseException | None = None
+    gone = remove is None
 
     def act() -> tuple[str, str]:
+        nonlocal gone
         match run.todo:
             case "spawn":
                 return leader.spawn(), ""
@@ -157,7 +165,8 @@ def execute(
             case "reap":
                 return "reaped", exit_class(leader.reap(), docker=run.docker)
             case _:
-                return "removed" if remove is not None and remove() else "kept", ""
+                gone = remove is not None and remove()
+                return "removed" if gone else "kept", ""
 
     try:
         while True:
@@ -174,6 +183,8 @@ def execute(
                 run = execution_step(run, "raised")
     finally:
         leader.close()
+    if failure is not None and leader.proc is not None and not gone:
+        failure.add_note("container removal not confirmed")
     if run.todo == "raise" or leader.proc is None:
         raise failure or RuntimeError("the end of the docker run is not confirmed")
     return ExecutionOutput(

@@ -222,13 +222,16 @@ def _apply_checks(
     return hashlib.sha256(patch).hexdigest()
 
 
-def _checkout(problem: ProblemSpec, attempt: Attempt, repo_path: Path, root: Path) -> None:
+def _check_identity(problem: ProblemSpec, attempt: Attempt) -> None:
     if (
         attempt.problem_id != problem.problem_id
         or attempt.base_sha != problem.base_sha
         or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", problem.base_sha)
     ):
         raise ValueError("attempt base mismatch")
+
+
+def _checkout(problem: ProblemSpec, repo_path: Path, root: Path) -> None:
     if problem.problem_id in FP2_IDS:
         if not fp2_bound(problem):
             raise ValueError("unreviewed FP2 pin")
@@ -343,6 +346,7 @@ def verify_attempt(
         s = attempt_step(s, "ok")
     try:
         if s.phase == "bind":
+            _check_identity(problem, attempt)
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp) / "work"
 
@@ -353,7 +357,7 @@ def verify_attempt(
                 while s.phase not in ("judge", "done"):
                     match s.phase:
                         case "bind":
-                            _checkout(problem, attempt, repo_path, root)
+                            _checkout(problem, repo_path, root)
                             s = attempt_step(s, "ok")
                         case "apply":
                             originals = {

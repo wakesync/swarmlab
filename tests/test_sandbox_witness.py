@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -311,6 +311,10 @@ def test_missing_metric_drops_the_others(pinned: tuple[Path, ProblemSpec, Attemp
 
 # Process groups ---------------------------------------------------------------
 
+# Without waitid a normal exit reaps the leader first, and then nobody signals its group.
+# test_platform_without_waitid covers what holds there.
+needs_waitid = pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs os.waitid")
+
 # The leader and a child share the write end of a FIFO, so end of file proves both are gone.
 SPAWN = """import os, subprocess, sys, time
 fd = os.open({fifo!r}, os.O_WRONLY)
@@ -360,7 +364,9 @@ class Stop(Exception):
 
 
 @contextlib.contextmanager
-def interrupted(family: Family, error: type[BaseException]) -> Iterator[None]:
+def interrupted(
+    family: Family, error: type[BaseException], notes: list[str] | None = None
+) -> Generator[None]:
     """Raise ``error`` in this thread by a real signal once the family has started."""
 
     def handler(_sig: int, _frame: object) -> None:
@@ -375,9 +381,10 @@ def interrupted(family: Family, error: type[BaseException]) -> Iterator[None]:
     before = signal.signal(signal.SIGUSR1, handler)
     sender = threading.Thread(target=send)
     try:
-        with pytest.raises(error):
+        with pytest.raises(error) as caught:
             sender.start()
             yield
+        assert getattr(caught.value, "__notes__", []) == (notes or [])
     finally:
         sender.join()
         signal.signal(signal.SIGUSR1, before)
@@ -389,6 +396,7 @@ def local(root: Path, command: tuple[str, ...], timeout: int = 30) -> ExecutionO
 
 @pytest.mark.slow
 @pytest.mark.parametrize("code", [0, 3])
+@needs_waitid
 def test_survivor_of_a_normal_exit_is_killed(tmp_path: Path, family: Family, code: int) -> None:
     out = local(tmp_path, family.script(f"sys.exit({code})"))
     assert (out.returncode, out.timed_out) == (code, False)
@@ -420,6 +428,7 @@ def test_interrupt_kills_the_group(
 
 
 @pytest.mark.slow
+@needs_waitid
 def test_group_is_never_signalled_after_the_leader_was_reaped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,7 +448,9 @@ def test_group_is_never_signalled_after_the_leader_was_reaped(
 
 
 @pytest.mark.slow
-def test_platform_without_waitid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_platform_without_waitid(
+    tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
     real = os.killpg
     signalled: list[int] = []
 
@@ -448,11 +459,22 @@ def test_platform_without_waitid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         real(pid, sig)
 
     monkeypatch.setattr(os, "killpg", record)
-    monkeypatch.delattr(os, "waitid")
-    assert local(tmp_path, ("true",)).returncode == 0
+    monkeypatch.delattr(os, "waitid", raising=False)
+    assert local(tmp_path, family.script()).returncode == 0
     assert signalled == []  # the leader was reaped, so its group ID is off limits
+    assert not family.gone(0)  # the documented limit; the fixture kills the survivor
     assert local(tmp_path, ("sleep", "60"), 1).timed_out
     assert len(signalled) == 1
+
+
+@pytest.mark.slow
+def test_interrupt_without_waitid_kills_the_group(
+    tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "waitid", raising=False)
+    with interrupted(family, KeyboardInterrupt):
+        local(tmp_path, family.script("time.sleep(60)"))
+    assert family.gone()
 
 
 # Docker with a fake client -----------------------------------------------------
@@ -553,7 +575,8 @@ def test_docker_interrupt_removes_the_container_once(
 ) -> None:
     run = f"echo $$ $$ > {family.fifo}; exec sleep 60 3> {family.fifo}"
     backend = docker.answer(run, rm, "exit 1")
-    with interrupted(family, KeyboardInterrupt):
+    notes = ["container removal not confirmed"] if rm == "exit 1" else []
+    with interrupted(family, KeyboardInterrupt, notes):
         backend.run(ExecutionRequest(tmp_path, ("true",), 30, {}))
     assert family.gone()
     assert docker.calls().count("rm") == 1
@@ -658,6 +681,7 @@ def test_primary_timeout_and_cut_are_not_passes(
 
 
 @pytest.mark.slow
+@needs_waitid
 def test_interrupt_during_cleanup_still_stops_the_group(
     tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -681,7 +705,7 @@ def test_leader_that_cannot_be_reaped_gives_no_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started: list[subprocess.Popen[bytes]] = []
-    real = subprocess.Popen.wait
+    real = subprocess.Popen[bytes].wait
     tries: list[int] = []
 
     def stuck(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
@@ -743,6 +767,7 @@ def test_interrupt_between_two_steps_still_stops_the_group(
 
 @pytest.mark.slow
 @pytest.mark.parametrize("lost", ["exit", "signalled", "reaped", "removed"])
+@needs_waitid
 def test_interrupt_after_each_step_cleans_up_and_comes_out(
     tmp_path: Path,
     docker: FakeDocker,
@@ -770,6 +795,7 @@ def test_interrupt_after_each_step_cleans_up_and_comes_out(
 
 
 @pytest.mark.slow
+@needs_waitid
 def test_refused_execution_events_end_in_an_error(
     tmp_path: Path, family: Family, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -849,3 +875,52 @@ def test_unusable_primary_output_wins_over_a_refused_mutant(
         assert receipt.verdict is Verdict.ERROR
         assert receipt.failure_reason == "replay error: ValueError"
     assert len(backend.commands) == 2  # the accepted mutant did run
+
+
+def test_local_backend_runs_every_mutant(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
+    receipt = challenge(pinned, LocalProcessBackend("fixture"), FAILS, SCORE)
+    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.failure_reason == "anti-vacuity: hostile mutant #1 was accepted (exit 0)"
+
+
+def test_exit_code_failure_scores_zero(pinned: tuple[Path, ProblemSpec, Attempt]) -> None:
+    repo, problem, attempt = pinned
+    update = {"command": FAILS, "parse_mode": "exit_code"}
+    verifier = problem.verifier.model_copy(update=update)
+    receipt = verify_attempt(
+        problem.model_copy(update={"verifier": verifier}), attempt, repo, Jailed()
+    )
+    assert receipt.verdict is Verdict.FAIL
+    assert receipt.metric_value == 0.0 and receipt.metrics == {}
+
+
+def test_receipt_carries_the_environment_of_the_primary(
+    pinned: tuple[Path, ProblemSpec, Attempt],
+) -> None:
+    def label(index: int, out: ExecutionOutput) -> ExecutionOutput:
+        return replace(out, environment_digest=str(index) * 64)
+
+    receipt = challenge(pinned, Jailed(label), FAILS)
+    assert receipt.verdict is Verdict.PASS and receipt.environment_digest == "1" * 64
+
+
+@pytest.mark.parametrize("change", [{"base_sha": "1" * 40}, {"problem_id": "other"}])
+def test_wrong_identity_is_refused_before_a_work_tree_exists(
+    pinned: tuple[Path, ProblemSpec, Attempt],
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, str],
+) -> None:
+    repo, problem, attempt = pinned
+    created: list[object] = []
+
+    def refuse(*args: object, **_kwargs: object) -> None:
+        created.append(args)
+        raise OSError("no space")
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", operator.call)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", refuse)
+    backend = Jailed()
+    receipt = verify_attempt(problem, attempt.model_copy(update=change), repo, backend)
+    assert (receipt.verdict, receipt.failure_reason) == (Verdict.ERROR, "replay error: ValueError")
+    assert created == [] and backend.commands == []
+    assert receipt.environment_digest == hashlib.sha256(b"not executed").hexdigest()

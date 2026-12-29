@@ -1,8 +1,12 @@
 // covered_files: src/swarmlab/core/sandbox_witness.py, src/swarmlab/sandbox/local.py, src/swarmlab/sandbox/docker.py, src/swarmlab/sandbox/protocol.py
-// last_checked_digest: da22e9d3bd5ae63a31e068eeb4f817fa7c83fc8856e2d550d24dfa6cc8e0b479
+// last_checked_digest: ea07f4b028a6ae09e08667cd77c4e80ccf84dd5a9b24da11d0367696cdabc41a
 // One local or docker run. host is what the host knows, world is what is really there; the
 // host learns of the world only through events. A group signal reaches a child in the group
-// and never an escaped one. Assumes waitid: the leader stays unreaped until the reap step.
+// and never an escaped one.
+// Assumptions, not proved: waitid exists and nothing else reaps the leader, so it stays
+// unreaped until the reap step. Every step and the handling of its exception are atomic.
+// The code is weaker: an interrupt between the process start and storing its handle leaves
+// the process alone, and a further interrupt during the recovery itself can skip cleanup.
 module sandbox_execution {
   type Run = { docker: bool, todo: str, cut: bool, cause: str, fault: bool, code: str, outcome: str }
   // late: the deadline passed first. hit: an exception. stray: a signal to a free group ID.
@@ -74,7 +78,7 @@ module sandbox_execution {
     else if (e.op == "escape") { ...w, child: false, escaped: true }
     else if (e.op == "boxEnds") { ...w, box: false }
     else if (e.op == "spawned") { ...now, leader: "running", box: r.docker }
-    else if (e.op == "exit") { ...now, leader: if (bug == "reapFirst") "reaped" else "zombie" }
+    else if (e.op == "exit") { ...now, leader: if (bug == "reapFirst" and not(w.child)) "reaped" else "zombie" }
     else if (e.op == "signalled") (if (w.leader == "reaped") { ...now, stray: true }
       else { ...now, leader: "zombie", child: w.child and bug == "leaderOnly" })
     else if (e.op == "reaped") { ...now, leader: "reaped",
