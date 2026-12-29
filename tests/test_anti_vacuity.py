@@ -445,6 +445,22 @@ def test_workspace_check_requires_spec_somewhere() -> None:
     assert not report.ok and "'b.dfy'" in report.diagnostics
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("python3", "legacy.py"),
+        ("false", "--swarmlab-hostile-v1"),
+        ("bash", "-c", "check || exit 42 --swarmlab-hostile-v1"),
+        ("bash", "-c", "check --swarmlab-hostile-v1 ; false"),
+        ("bash", "-c", "'bad quote"),
+        ("check", "--swarmlab-hostile-v1", "trailing"),
+    ],
+)
+def test_legacy_checker_refused_at_startup(command: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="hostile command #1 requires --swarmlab-hostile-v1"):
+        AntiVacuityConfig(hostile_commands=(REJECT, command))
+
+
 def test_config_validation() -> None:
     with pytest.raises(ValueError, match="max_diagnostic_bytes"):
         AntiVacuityConfig(max_diagnostic_bytes=8)

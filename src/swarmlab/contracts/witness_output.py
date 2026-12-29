@@ -42,6 +42,14 @@ def declared_hostile_command(command: Sequence[str] | str) -> bool:
     )
 
 
+def require_hostile_command(command: Sequence[str] | str, index: int) -> None:
+    if not declared_hostile_command(command):
+        raise ValueError(
+            f"hostile command #{index} requires {HOSTILE_FLAG} and a trusted verdict checker; "
+            "a stub or legacy nonzero exit is not proof"
+        )
+
+
 def hostile_observation(
     command: Sequence[str] | str,
     stdout: str,

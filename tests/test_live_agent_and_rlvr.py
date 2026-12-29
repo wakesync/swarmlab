@@ -6093,3 +6093,53 @@ def test_hostile_suite_cannot_downgrade_bad_proof(
     assert len(worker.verifies) == (4 if fault == "reused-run" else 3)
     if fault == "reused-run":
         assert r.failure_reason == "invalid signed hostile proof"
+
+
+def test_inconclusive_replicate_blocks_candidate(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.core.relay import Policy
+
+    witness = workers[1]
+    witness.signed = True
+    execute = witness._bash
+    replays = 0
+
+    def evaluate(cwd: Path, cmd: str, timeout: int) -> tuple[int, str, str, bool]:
+        nonlocal replays
+        if cmd == REJECT_CMD:
+            replays += 1
+            if replays == 2:
+                return 1, "", "missing dependency", False
+        return execute(cwd, cmd, timeout)
+
+    monkeypatch.setattr(witness, "_bash", evaluate)
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
+    outcome = _live(
+        problem, tmp_path, workers[0], witness, gate=gate, policy=Policy(quorum=2)
+    ).run()
+    assert outcome.replicates == replays == 2 and len(witness.verifies) == 4
+    assert outcome.receipt and outcome.receipt.verdict is Verdict.ERROR
+    assert outcome.candidate is None and not outcome.promoted
+    assert learning_reward(problem, outcome.receipt) is None
+
+
+def test_inconclusive_checker_stops_fleet(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(checker("import no_such_module"),)))
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate=gate),),
+        worker_urls=tuple(w.url for w in workers),
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=3,
+        llm_factory=lambda i: ScriptedChat(i + 3),
+    )
+    assert config.max_consecutive_errors == 20
+    summary = FleetRunner(dataclasses.replace(config, max_consecutive_errors=1)).run()
+    assert summary.errors == 1 and summary.passed == summary.rejected == 0
+    assert summary.stop_reason == "too many consecutive errors"
+    assert len(workers[1].verifies) == 2

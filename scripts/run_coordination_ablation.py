@@ -54,7 +54,6 @@ import math
 import os
 import posixpath
 import random
-import re
 import shlex
 import signal
 import subprocess
@@ -84,6 +83,7 @@ from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX, fp2_bound, fp2_screen_co
 from swarmlab.contracts.hashing import sha256_text
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.models import hostile_set_digest, verify_receipt_signature
+from swarmlab.contracts.witness_output import require_hostile_command
 from swarmlab.rsi import bakeoff
 from swarmlab.rsi.bakeoff import Job, Pack, Row
 from swarmlab.rsi.controlled_ab import sign_test
@@ -199,9 +199,8 @@ class Study(bakeoff.Config):
     @property
     def hostile_mutants(self) -> list[str]:
         commands = self.fleet.get("hostile-cmd", ())
-        for cmd in commands:
-            if not cmd.strip() or re.fullmatch(r"(?:false|exit\s+[+-]?\d+)\s*;?", cmd.strip()):
-                raise ValueError("hostile-cmd must be a real domain check, not a stub")
+        for index, cmd in enumerate(commands):
+            require_hostile_command(("bash", "-c", cmd), index)
         return [sha256_text(shlex.join(("bash", "-c", cmd))) for cmd in commands]
 
     @property
