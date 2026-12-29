@@ -65,6 +65,7 @@ class View:
     mark: str = "none"
     pub: Disk = Disk()
     rel: str = "none"
+    source: str = "log"
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,7 @@ def summary(d: Disk) -> tuple[object, ...]:
 
 def relation(v: View, b: Bounds) -> dict[Label, View]:
     """Transcribed from the spec by hand. It must not use the core."""
+    v = replace(v, source="log")  # Only a restore comes from a bundle.
     d, out = v.disk, dict[Label, View]()
     moved = {"none": "none", "equal": "ahead", "restored": "ahead", "ahead": "ahead"}
 
@@ -141,9 +143,9 @@ def relation(v: View, b: Bounds) -> dict[Label, View]:
         out["export", "", 0] = replace(v, mark="good", pub=d, rel="equal")
     if b.bundles and not v.up and v.mark == "good":
         restored = replace(v, up=True, sealing=False, rel="restored")
-        out["restore", "", 0] = replace(restored, disk=v.pub)
+        out["restore", "", 0] = replace(restored, disk=v.pub, source="latest")
         rel = "restored" if v.pub == Disk() else "behind"
-        out["older", "", 0] = replace(restored, disk=Disk(), rel=rel)
+        out["older", "", 0] = replace(restored, disk=Disk(), rel=rel, source="older")
         out["damage", "", 0] = replace(v, mark="damaged")
         if summary(v.pub) != summary(Disk()):
             out["cut", "", 0] = replace(v, mark="cut")
@@ -205,9 +207,11 @@ class Live:
     mark: str = "none"
     pub: Log = ()
     rel: str = "none"
+    source: str = "log"
 
     def view(self) -> View:
-        return View(read(self.log), self.up, self.sealing, self.mark, read(self.pub), self.rel)
+        disk, pub = read(self.log), read(self.pub)
+        return View(disk, self.up, self.sealing, self.mark, pub, self.rel, self.source)
 
 
 class Machine:
@@ -237,6 +241,7 @@ class Machine:
 
     def attempt(self, x: Live, label: Label) -> Live | None:
         op, agent, n = label
+        x = replace(x, source={"restore": "latest", "older": "older"}.get(op, "log"))
         r = x.state
         requests: dict[str, core.Request] = {
             "reserve": core.Reserve(r.index, agent, n),
@@ -313,8 +318,8 @@ def snapshot(v: View) -> dict[str, object]:
         "sealing": v.sealing,
         "pub": {"mark": v.mark, "disk": shown(v.pub), "truth": truth(v.pub)},
         "rel": v.rel,
+        "source": v.source,
         "lost": False,
-        "alien": False,
     }
 
 
@@ -322,6 +327,7 @@ def snapshot(v: View) -> dict[str, object]:
 KINDS = ("none", "reserved", "staged", "terminal")
 MARKS = ("none", "good", "damaged", "cut")
 RELS = ("none", "equal", "restored", "ahead", "behind", "forked")
+SOURCES = ("log", "latest", "older")
 # One BFS layer per ITF row, with each state packed into integers.
 EXPORT = """
   pure def ix(v: str, l: List[str]): int = l.indices().filter(i => l[i] == v).fold(0, (n, i) => n + i)
@@ -334,7 +340,8 @@ EXPORT = """
   pure def ct(t: Truth): int = ((cs(t.slots.get("a")) * 64 + cs(t.slots.get("b"))) * 8 + t.turns) * 2 + bit(t.moved)
   pure def code(x: State): List[int] = [cd(x.disk), cc(x.cache), ct(x.truth),
     ((((bit(x.up) * 2 + bit(x.sealing)) * 4 + ix(x.pub.mark, ["none", "good", "damaged", "cut"])) * 6
-      + ix(x.rel, ["none", "equal", "restored", "ahead", "behind", "forked"])) * 2 + bit(x.lost)) * 2 + bit(x.alien),
+      + ix(x.rel, ["none", "equal", "restored", "ahead", "behind", "forked"])) * 3
+      + ix(x.source, ["log", "latest", "older"])) * 2 + bit(x.lost),
     cd(x.pub.disk), ct(x.pub.truth)]
   type Row = { at: List[int], to: Set[List[int]] }
   var todo: Set[State]
@@ -383,7 +390,8 @@ def encode(v: View) -> tuple[int, ...]:
         (int(v.sealing), 2),
         (MARKS.index(v.mark), 4),
         (RELS.index(v.rel), 6),
-        (0, 4),
+        (SOURCES.index(v.source), 3),
+        (0, 2),
     )
     return disk(v.disk), cache(v.disk), truth(v.disk), mode, disk(v.pub), truth(v.pub)
 
@@ -416,7 +424,7 @@ def explore(bounds: Bounds, visit: Callable[[View], None]) -> tuple[int, int]:
 
 SMALL = [
     (Bounds(cap=1, rounds=1, bundles=False), 804),
-    (Bounds(cap=0, rounds=1, pauses=0), 3280),
+    (Bounds(cap=0, rounds=1, pauses=0), 3318),
 ]
 
 
@@ -464,6 +472,8 @@ def test_core_matches_every_edge(bounds: Bounds, states: int) -> None:
         x = todo.pop()
         v = x.view()
         assert live_totals(x.state) == totals(v.disk)
+        assert v.source != "latest" or (v.mark == "good" and v.disk == v.pub)
+        assert v.source != "older" or v.disk == Disk()
         after = dict(machine.successors(x))
         assert {label: y.view() for label, y in after.items()} == relation(v, bounds)
         for y in after.values():
@@ -487,6 +497,7 @@ def test_replay(tmp_path: Path) -> None:
     assert any(v.disk.round == 2 for v in seen)
     assert any(v.rel == "restored" and v.disk != Disk() for v in seen)
     assert {v.mark for v in seen} == set(MARKS) and {v.rel for v in seen} == set(RELS)
+    assert {v.source for v in seen} == set(SOURCES)
 
 
 def test_faults_are_rejected(tmp_path: Path) -> None:

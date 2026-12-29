@@ -14,6 +14,8 @@
 // "damaged" is any bundle whose hashes do not fit. "cut" has hashes made to fit the first event,
 // with the summary digest of the whole log. That digest names who is pending and the totals, so a
 // reservation of zero does not show in it: a cut that loses only those is accepted, and is no edge here.
+// source is where the last action loaded the journal from: "latest" or "older" for a restore from
+// that manifest, "log" for a reopen and everything else. It follows from the request alone.
 module durable_recovery {
   type Slot = { kind: str, ceiling: int, cost: int }
   // Disk: the last barrier (round, spent, losses, posts), the rows on the board and the open tail.
@@ -24,7 +26,7 @@ module durable_recovery {
   type Truth = { slots: str -> Slot, turns: int, moved: bool }
   type Bundle = { mark: str, disk: Disk, truth: Truth }
   type State = { disk: Disk, cache: Cache, truth: Truth, up: bool, sealing: bool, pub: Bundle,
-    rel: str, lost: bool, alien: bool }
+    rel: str, source: str, lost: bool }
   type Bounds = { cap: int, rounds: int, pauses: int, bundles: bool }
   pure val AG = Set("a", "b")
   pure val NONE = { kind: "none", ceiling: 0, cost: 0 }
@@ -71,7 +73,11 @@ module durable_recovery {
     { ...x, disk: d, cache: rebuild(d), truth: t, up: true, sealing: false, rel: rel }
   pure val OPS = Set("reserve", "stage", "terminal", "begin", "commit", "abort", "pause", "resume",
     "mixed", "crash", "reopen", "export", "restore", "older", "damage", "cut")
-  pure def edges(x: State, op: str, b: Bounds, bug: str): Set[State] = {
+  // What a reader finds in the latest bundle. pub.disk stays what was exported.
+  pure def content(p: Bundle): { disk: Disk, truth: Truth } =
+    if (p.mark == "cut") { disk: GEN, truth: FRESH } else { disk: p.disk, truth: p.truth }
+  pure def edges(before: State, op: str, b: Bounds, bug: str): Set[State] = {
+    val x = { ...before, source: if (op == "restore") "latest" else if (op == "older") "older" else "log" }
     val d = x.disk
     val live = x.up and not(x.sealing)
     val open = live and d.round < b.rounds and not(d.paused)
@@ -106,8 +112,8 @@ module durable_recovery {
     else if (not(b.bundles)) Set()
     else if (op == "export" and live and Set("none", "good").contains(x.pub.mark) and (bug == "rewind" or not(Set("behind", "forked").contains(x.rel))))
       Set({ ...x, pub: { mark: "good", disk: d, truth: x.truth }, rel: "equal", lost: x.lost or Set("behind", "forked").contains(x.rel) })
-    else if (op == "restore" and not(x.up) and x.pub.mark == "good") Set(load(x, x.pub.disk, x.pub.truth, "restored"))
-    else if (op == "restore" and not(x.up) and x.pub.mark == "cut" and bug == "trust") Set({ ...load(x, GEN, FRESH, "behind"), alien: true })
+    else if (op == "restore" and not(x.up) and (x.pub.mark == "good" or (bug == "trust" and x.pub.mark == "cut")))
+      Set(load(x, content(x.pub).disk, content(x.pub).truth, "restored"))
     else if (op == "older" and not(x.up) and x.pub.mark == "good") Set(load(x, GEN, FRESH, if (x.pub.disk == GEN) "restored" else "behind"))
     else if (op == "damage" and not(x.up) and x.pub.mark == "good") Set({ ...x, pub: { ...x.pub, mark: "damaged" } })
     // Consistent hashes over a prefix, with the summary digest of the whole log.
@@ -117,7 +123,7 @@ module durable_recovery {
   pure def succ(x: State, b: Bounds): Set[State] = OPS.map(o => edges(x, o, b, "none")).flatten()
   var s: State
   pure val START = { disk: GEN, cache: rebuild(GEN), truth: FRESH, up: true, sealing: false,
-    pub: { mark: "none", disk: GEN, truth: FRESH }, rel: "none", lost: false, alien: false }
+    pub: { mark: "none", disk: GEN, truth: FRESH }, rel: "none", source: "log", lost: false }
   action init = s' = START
   action protocol(bug: str): bool = {
     nondet op = OPS.filter(o => edges(s, o, FULL, bug) != Set()).oneOf()
@@ -133,7 +139,10 @@ module durable_recovery {
   val inv_budget_cap = rebuild(s.disk).spent + rebuild(s.disk).reserved <= FULL.cap
   val inv_cost_within = AG.forall(a => s.disk.slots.get(a).cost <= s.disk.slots.get(a).ceiling)
   val inv_no_rewind = not(s.lost)
-  val inv_bundle_exact = not(s.alien)
+  val inv_bundle_exact = and {
+    s.source == "latest" implies s.pub.mark == "good" and s.disk == s.pub.disk and s.truth == s.pub.truth,
+    s.source == "older" implies s.disk == GEN and s.truth == FRESH,
+  }
   val inv_terminal_final = AG.forall(a => s.truth.slots.get(a).kind == "terminal" implies s.disk.slots.get(a) == s.truth.slots.get(a))
   val inv_pause_bound = s.disk.pauses <= FULL.pauses
   val inv_tier = s.disk.mixed == s.truth.moved
@@ -141,8 +150,8 @@ module durable_recovery {
   val twoRounds = s.disk.round == 2
   val crashedInSeal = not(s.up) and s.sealing
   val crashedMidRound = not(s.up) and kinds == Set("reserved", "staged")
-  val restoredPaused = s.up and s.rel == "restored" and s.disk.paused
-  val restoredTail = s.up and s.rel == "restored" and kinds.contains("reserved")
+  val restoredPaused = s.source == "latest" and s.disk.paused
+  val restoredTail = s.source == "latest" and kinds.contains("reserved")
   val exportedAhead = s.rel == "ahead" and s.disk.round > s.pub.disk.round
   val forkRefused = s.up and s.rel == "forked"
   val rewindRefused = s.up and s.rel == "behind"

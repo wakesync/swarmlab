@@ -592,6 +592,75 @@ def test_refusals_keep_their_messages_and_the_log(tmp_path: Path) -> None:
         j.close()
 
 
+def test_default_tier_takes_another_sku_and_stays_mixed(tmp_path: Path) -> None:
+    changes = {"reproducibility_tier": "execution_exact"}
+    j = RoundJournal(tmp_path / "live", config().model_copy(update=changes))
+    try:
+        j.pause("old", "lost")
+        assert j.replace("new", "B", digest(b"m"))
+        assert [e.payload.get("phase") for e in j.events()][-2:] == [
+            "sku_transition",
+            "resumed_checkpoint",
+        ]
+        for agent in j.config.agents:
+            j.terminal(0, agent, "refused")
+        j.seal()
+        live = j.summary()
+        assert live["tier"] == "execution_exact_mixed_sku" and live["gpu_sku"] == "B"
+        j.close()
+        j = RoundJournal(tmp_path / "live")
+        assert j.summary() == live
+    finally:
+        j.close()
+
+
+def test_turn_of_a_future_round_cannot_use_the_reservation(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        j.reserve(0, "agent-0", 3)
+        t, patch = prepare(j, "agent-0")
+        seed = turn_seed(j.config.run_seed, "agent-0", 1)
+        key = turn_key(j.config.run_id, "agent-0", 1, 0, t.prompt_sha256, seed)
+        future = t.model_copy(update={"round_idx": 1, "turn_seed": seed, "turn_key": key})
+        before = j.events(), j.summary()
+        with pytest.raises(ValueError, match="does not match active reservation"):
+            j.stage(future, patch)
+        assert (j.events(), j.summary()) == before and j.workspace("agent-0") == {}
+        j.stage(t, patch)
+        assert j.summary()["spent_micro"] == 3
+    finally:
+        j.close()
+
+
+@pytest.mark.parametrize("status", ["refused", "budget_exhausted", "agent_failed"])
+def test_repeated_terminal_adds_nothing(tmp_path: Path, status: resume.Terminal) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        j.reserve(0, "agent-0", 3)
+        j.terminal(0, "agent-0", status, 2)
+        before = j.events(), j.summary()
+        j.terminal(0, "agent-0", status, 2)
+        assert (j.events(), j.summary()) == before
+    finally:
+        j.close()
+
+
+def test_cut_of_only_a_zero_reservation_is_accepted(tmp_path: Path) -> None:
+    """A known limit: the summary digest does not show a reservation of zero."""
+    j = RoundJournal(tmp_path / "live", config())
+    bundle = tmp_path / "bundle"
+    try:
+        j.reserve(0, "agent-0", 0)
+        summary = export_checkpoint(j, bundle).summary_sha256
+        assert recover(bundle)["events_verified"] == 2
+        forge(bundle, j.events()[:1], summary)
+        cut = recover(bundle)
+        assert cut["events_verified"] == 1
+        assert {name: cut[name] for name in j.summary()} == j.summary()
+    finally:
+        j.close()
+
+
 def test_forged_history_with_valid_hashes_is_refused(tmp_path: Path) -> None:
     j = RoundJournal(tmp_path / "live", config().model_copy(update={"agents": ("agent-0",)}))
     bundle = tmp_path / "bundle"
