@@ -152,9 +152,9 @@ def signature_ok(public: bytes, message: bytes, signature: bytes) -> bool:
     return all((left[i] * right[2] - right[i] * left[2]) % _P == 0 for i in (0, 1))
 
 
-def query(path: Path, sql: str) -> list[Row]:
+def query(path: Path, sql: str, **options: Any) -> list[Row]:
     """Rows as committed, read without any production code."""
-    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, **options)) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute(sql)]
 
@@ -408,6 +408,7 @@ COMMIT = -1
 
 class Hooks:
     plan = Plan()
+    commits = 0  # Of this process, on any database.
     now = 0.0
     pipe: Any = None
 
@@ -427,6 +428,7 @@ class HookedConnection(sqlite3.Connection):
             die()
         cursor = super().execute(sql, parameters)
         plan.commits += sql == "COMMIT"
+        Hooks.commits += sql == "COMMIT"
         if (mine, "after") == (plan.kill_at, plan.edge):
             die()
         return cursor
@@ -443,7 +445,7 @@ def hook_connections() -> None:
 
 
 def die() -> None:
-    Hooks.pipe.send(("killed", Hooks.plan.commits, None))
+    Hooks.pipe.send(("killed", Hooks.plan.commits, Hooks.commits))
     os.kill(os.getpid(), signal.SIGKILL)
 
 

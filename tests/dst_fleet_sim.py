@@ -8,22 +8,24 @@ Two things are fake, both at the HTTP transport (``urllib`` opener) of a real cl
 ``InProcessGate`` runs the real patch guard without its subprocess. Everything else is
 production code on real SQLite files. Slots hand a baton to each other at every model or
 worker request, so a seed fixes the interleaving. The ``meter`` campaign also switches between
-the lines of ``BudgetMeter``. A crash is a SIGKILL at a chosen SQL statement.
+the lines of ``FleetBudget``. A crash is a SIGKILL at a chosen SQL statement.
 
 ``Books`` is the money oracle: what the endpoint billed, plus the most it could still bill for
-the open requests. It never asks the meter. Budget is checked for each process on its own,
-because a restarted run begins at zero again. ``ONE_BUDGET_PER_RUN`` turns on the check over
-all processes of a run; set it when P2-BUG-01 is merged.
+the open requests. It never asks the meter. All processes of a run share one, because they share
+one budget: a call that a killed process left open stays charged at its ceiling.
+
+A process killed while it registers its budget leaves a run ID that is refused on purpose.
+``crash_campaign`` accepts that end only if no money can have been spent, see ``never_enrolled``.
+The bill above a reservation is lost if the process is killed before it is saved. That is the only
+allowance for missing money, see ``Books.killed_before_settlement``. There is no other tolerance:
+the durable totals have to be exact after each process, and a new one may not change them.
+``saved`` is ``crash`` with the kill right after the commit that saves such a bill.
 
 Known gap, P2-BUG-03: a replaced runner that is still alive leases free slots again, which can
 stop its successor. ``ONE_RUNNER_PER_RUN`` in ``dst_board_sim`` turns on the rule here as well: it
 starts no episode and no model call any more, but the bill of a call that was open has to be booked.
-Each runner has its own meter until P2-BUG-01 is merged. Then set ``ONE_BUDGET_PER_RUN`` too, so
-that such a late booking is judged on the budget that both runners share. To be added then: a
-process killed while it first registers its budget leaves a run ID that P2-BUG-01 refuses on
-purpose (seen at crash seed 24), which ``crash_campaign`` must accept as an end of the run.
 
-    python -B tests/dst_fleet_sim.py fleet|crash|meter FIRST_SEED [LAST_SEED]
+    python -B tests/dst_fleet_sim.py fleet|crash|saved|meter FIRST_SEED [LAST_SEED]
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ import json
 import random
 import re
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -42,11 +45,13 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from email.message import Message
+from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
 from dst_board_sim import (
+    COMMIT,
     FORK,
     KEY,
     ONE_RUNNER_PER_RUN,
@@ -67,6 +72,7 @@ from dst_board_sim import (
 )
 from swarmlab.cluster.config import InferenceGatewayConfig
 from swarmlab.cluster.fleet_board import FleetBoardConfig
+from swarmlab.cluster.fleet_budget import FleetBudgetError
 from swarmlab.cluster.fleet_runner import FleetConfig, FleetRunner, FleetTask, NodePool
 from swarmlab.cluster.gateway_lease import GatewayRoute, GatewaySlotLease, GatewaySlotPool
 from swarmlab.cluster.inference_gateway import InferenceGatewayServer
@@ -83,14 +89,12 @@ from swarmlab.harness.live_agent import (
     RepoSource,
 )
 
-ONE_BUDGET_PER_RUN = False
 RUN_ID = "dst-run"
 PRICE = ModelPricing(1.0, 5.0)  # For the client only. The oracle uses ``price``.
 MAX_TOKENS = 64
 BASE_SHA = "a" * 40
 BASELINE = 1.0
 EPS = 1e-9
-MOST_PER_CALL = 0.01  # USD, more than any call of these short episodes can cost.
 PROBLEM = ProblemSpec(
     problem_id="dst-toy",
     title="toy",
@@ -160,56 +164,120 @@ class Baton:
 # ---------------------------------------------------------------------------
 
 
+type Totals = tuple[float, float, float]  # Spent, held and overrun, in USD.
+
+
 @dataclass
 class Books:
-    """What the model endpoint really charged. ``worst`` is the most a request can cost."""
+    """What the model endpoint really charged, and from that what the budget has to show.
 
-    billed: float = 0.0
-    lost: int = 0  # Billed or possibly billed, but the client got no usable price.
-    lost_worst: float = 0.0
-    lost_billed: float = 0.0
-    calls: int = 0
-    overrun: bool = False
-    kills: int = 0  # Processes that died and left this budget to a successor.
-    open: dict[int, float] = field(default_factory=dict[int, float])
+    A call costs its ceiling, which is what it has to reserve, until its bill is ``booked``.
+    """
 
-    def start(self, worst: float, cap: float) -> int:
-        self.calls += 1
-        self.open[self.calls] = worst
+    ceilings: dict[int, float] = field(default_factory=dict[int, float])
+    open: set[int] = field(default_factory=set[int])
+    bills: dict[int, float] = field(default_factory=dict[int, float])
+    booked: dict[int, float] = field(default_factory=dict[int, float])
+    asked: float | None = None  # The reservation that is being made and has no request yet.
+    unrequested: list[float] = field(default_factory=list[float])  # Killed at that point.
+    overrun_known: bool = False
+
+    def start(self, ceiling: float, cap: float) -> int:
+        if self.asked is not None:
+            exact = abs(self.asked - ceiling) <= EPS
+            require(exact, "budget", f"reserved {self.asked:.6f} for a call of {ceiling:.6f}")
+        self.asked = None
+        call = len(self.ceilings) + 1
+        self.ceilings[call] = ceiling
+        self.open.add(call)
         self.check(cap)
-        return self.calls
+        return call
 
     def finish(self, call: int, bill: float, *, known: bool) -> None:
-        worst = self.open.pop(call)
-        self.billed += bill
-        self.overrun |= bill > worst * 2
-        if not known:
-            self.lost += 1
-            self.lost_worst += worst
-            self.lost_billed += bill
+        self.open.remove(call)
+        self.bills[call] = bill
+        if known:
+            self.booked[call] = bill
+
+    def killed_in_reservation(self, cap: float) -> None:
+        """The reservation was committed, unless it was refused. Its request was never sent."""
+        if self.asked is not None and not self.overruns and self.totals[0] + self.asked <= cap:
+            self.unrequested.append(self.asked)
+
+    def killed_before_settlement(self, call: int) -> None:
+        """The process was killed before the settlement of ``call`` was committed.
+
+        The call stays charged at its ceiling. If the provider billed less, that is a refund
+        nobody gets. If it billed more, this is the one accepted loss, a known limit of P2-BUG-01:
+        the budget may show that call at its reserved amount and without an overrun, and a later
+        runner may go on. The allowance is the unsaved excess of this call and nothing else.
+        """
+        self.booked.pop(call, None)
+
+    def _above(self, bills: dict[int, float]) -> dict[int, float]:
+        over = {call: bill - self.ceilings[call] for call, bill in bills.items()}
+        return {call: excess for call, excess in over.items() if excess > EPS}
+
+    @property
+    def overruns(self) -> dict[int, float]:
+        """The part of each bill above its ceiling, as far as the budget has to know it."""
+        return self._above(self.booked)
+
+    @property
+    def unsaved(self) -> dict[int, float]:
+        lost = {call: bill for call, bill in self.bills.items() if call not in self.booked}
+        return self._above(lost)
+
+    @property
+    def totals(self) -> Totals:
+        """Exactly what the budget has to show when no call is running."""
+        held = sum(c for call, c in self.ceilings.items() if call not in self.booked)
+        held += sum(self.unrequested)
+        return sum(self.booked.values()) + held, held, sum(self.overruns.values())
 
     def check(self, cap: float) -> None:
-        exposed = self.billed + sum(self.open.values())
-        if not self.overrun:
+        """The real money: every bill, and the most that the open requests can still cost."""
+        exposed = sum(self.bills.values()) - sum(self.unsaved.values())
+        exposed += sum(self.ceilings[call] for call in self.open)
+        if not self.overruns:
             require(exposed <= cap + EPS, "budget", f"up to {exposed:.6f} of {cap:.6f} USD")
+
+    def check_totals(self, totals: Totals) -> None:
+        for name, shown, really in zip(
+            ("metered", "held", "overrun"), totals, self.totals, strict=True
+        ):
+            exact = abs(shown - really) <= EPS
+            require(exact, "budget", f"{name} {shown:.6f}, really {really:.6f}")
 
     def check_meter(self, meter: BudgetMeter, cap: float, *, final: bool) -> None:
         spent, reserved = meter.spent_usd, meter.reserved_usd
-        if not self.overrun:
-            require(spent + reserved <= cap + EPS, "budget", f"{spent} + {reserved} > {cap}")
-        # A lost reply is charged at its ceiling: the worst case plus a small framing margin.
-        least = self.billed - self.lost_billed + self.lost_worst
-        unclear = sum(self.open.values())  # Of another process. One that was killed never ends.
-        most = least + unclear + (self.lost + len(self.open)) * price(256 + 16 * 40, 0)
-        # A process can die between its charge and its request, or before its refund.
-        most += self.kills * MOST_PER_CALL
-        if final or not self.overrun:
-            # A reply that is still on its way is covered by its reservation.
-            covered = spent + reserved
-            require(covered >= least - EPS, "budget", f"metered {covered}, really {least}")
         if final:
-            require(spent <= most + EPS, "budget", f"metered {spent}, really at most {most}")
-            require(reserved <= EPS, "budget", f"{reserved} USD still reserved")
+            require(reserved <= EPS, "budget", f"{reserved:.6f} USD still reserved")
+            self.check_totals((spent, meter.held_usd, meter.overrun_usd))
+        if not self.overruns:
+            covered, least = spent + reserved, self.totals[0]
+            require(covered <= cap + EPS, "budget", f"{spent:.6f} + {reserved:.6f} > {cap}")
+            require(covered >= least - EPS, "budget", f"metered {covered:.6f}, really {least:.6f}")
+
+
+def _budget_rows(root: Path) -> list[list[Fraction]]:
+    """Cap, spent, held, calls and overrun as committed. Its statements are never kill points."""
+    rows: list[list[Fraction]] = []
+    for path in (root / "ledger").glob("ledger.sqlite3.fleet-budget-*.sqlite3"):
+        plain: Row = {"factory": sqlite3.Connection}
+        if query(path, "SELECT 1 FROM sqlite_master WHERE name = 'budget'", **plain):
+            found = query(path, "SELECT body FROM budget", **plain)
+            rows += [[Fraction(x) for x in r["body"].split()] for r in found]
+    return rows
+
+
+def durable_totals(root: Path) -> Totals:
+    rows = _budget_rows(root)
+    require(len(rows) < 2, "budget", "one run has two budgets")
+    if not rows:
+        return 0.0, 0.0, 0.0
+    _cap, spent, held, _calls, overrun = rows[0]
+    return float(spent), float(held), float(overrun)
 
 
 # ---------------------------------------------------------------------------
@@ -359,10 +427,13 @@ class Models:
         body = json.loads(data)
         # No tokenizer makes more than one token out of one byte.
         most, ceiling = len(data), body["max_tokens"]
-        call = fleet.start_call(price(most, ceiling))
+        # A call also reserves 256 tokens, and 16 for each message, for the framing.
+        call = fleet.start_call(price(most + 256 + 16 * len(body["messages"]), ceiling))
+        # Counted by runner: the books number the calls of all of them.
+        overrun = fleet.overrun_at == fleet.calls
         fleet.handover()
         kind = rng.choices(("ok", "refused", "lost", "garbage"), (80, 6, 10, 4))[0]
-        if fleet.overrun_at == call:
+        if overrun:
             kind = "overrun"
         fleet.counts[f"model_{kind}"] += 1
         usage: Row = {
@@ -381,7 +452,7 @@ class Models:
         fleet.finish_call(call, bill, known=bool(usage) and kind not in ("lost", "garbage"))
         fleet.handover()
         # Nobody else runs until this client has booked the reply.
-        fleet.overrun_known |= kind == "overrun"
+        fleet.books.overrun_known |= kind == "overrun"
         fleet.trace("call", index, kind, round(bill, 9))
         if kind == "refused":
             raise _http_error(url, 422)
@@ -427,7 +498,7 @@ class Fleet:
         self.name, self.root, self.rng, self.cap = name, root, rng, cap
         self.baton, self.report = baton, report
         self.books = books
-        self.overrun_known = False
+        self.calls = 0
         self.counts: Counter[str] = Counter()
         self.events: list[Any] = []
         self.failures: list[BaseException] = []
@@ -437,6 +508,7 @@ class Fleet:
         self.replaced = False
         self.on_call: Callable[[int], None] = lambda _call: None
         self.on_episode: Callable[[], None] = lambda: None
+        self.on_overrun: Callable[[], None] = lambda: None
         self.overrun_at = rng.randint(1, 6) if rng.random() < 0.15 else 0
         self.local = threading.local()
         self.scripts = [self._script() for _ in range(episodes)]
@@ -467,7 +539,12 @@ class Fleet:
             gateway=route,
         )
         pool = NodePool(config.worker_urls, client_factory=workers.client)
+        before = durable_totals(root)
         self.runner = FleetRunner(config, pool=pool)
+        after = durable_totals(root)
+        require(before == after, "budget", f"a new runner changed {before} to {after}")
+        self._reserve = self.runner.budget.reserve
+        vars(self.runner.budget)["reserve"] = self.reserve
         self._run_episode, self._loop = self.runner.run_episode, self.runner._worker_loop
         vars(self.runner).update(run_episode=self.episode, _worker_loop=self.loop)
 
@@ -491,21 +568,33 @@ class Fleet:
         index = self.inside.get(getattr(self.local, "slot", ""))
         return index is not None and self.scripts[index][0] == kind
 
-    def start_call(self, worst: float) -> int:
-        self._tell("start", worst)
-        require(not self.overrun_known, "budget", "a request was sent after an overrun")
+    def reserve(self, amount_usd: float) -> bool:
+        """Around the real method, to know when a charge can exist without a request."""
+        self._tell("reserving", (amount_usd, Hooks.commits))
+        self.books.asked = amount_usd
+        admitted = self._reserve(amount_usd)
+        if not admitted:
+            self._tell("not reserved", None)
+            self.books.asked = None
+        return admitted
+
+    def start_call(self, ceiling: float) -> int:
+        self._tell("start", ceiling)
+        require(not self.books.overrun_known, "budget", "a request was sent after an overrun")
         if ONE_RUNNER_PER_RUN:  # Nobody else runs between the reservation and this request.
             require(not self.replaced, "lease", "a replaced runner started a model call")
-        assert worst + price(256 + 16 * 40, 0) < MOST_PER_CALL
-        call = self.books.start(worst, self.cap)
+        self.calls += 1
+        call = self.books.start(ceiling, self.cap)
         self.on_call(call)
         return call
 
     def finish_call(self, call: int, bill: float, *, known: bool) -> None:
-        self._tell("finish", (call, bill, known))
+        self._tell("finish", (call, bill, known, Hooks.commits))
         # Open when its runner was replaced, or started later. ``settle`` checks the booking.
         self.counts["finished_late"] += self.replaced
         self.books.finish(call, bill, known=known)
+        if call in self.books.overruns:
+            self.on_overrun()
 
     def next_message(self, index: int) -> Row:
         kind, value = self.scripts[index]
@@ -690,8 +779,7 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 
     def second() -> None:
         try:
-            own = books if ONE_BUDGET_PER_RUN else Books()
-            late = Fleet("b", root, random.Random(f"b:{seed}"), books=own, **size)
+            late = Fleet("b", root, random.Random(f"b:{seed}"), books=books, **size)
             fleets.append(late)
             late.run()
         except BaseException as exc:
@@ -730,9 +818,12 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 
 
 def _doomed(
-    pipe: Any, seed: int, name: str, root: Path, size: Row, episode: int, kill: Plan
+    pipe: Any, seed: int, name: str, root: Path, size: Row, episode: int, kill: Plan, saved: bool
 ) -> None:
-    """Die at a statement counted from the start of an episode, or of the process if 0."""
+    """Die at a statement counted from the start of an episode, or of the process if 0.
+
+    With ``saved``, die instead right after the commit that settles a bill above its ceiling.
+    """
     hook_connections()
     Hooks.pipe = pipe
     Hooks.plan = kill if episode == 0 else Plan()
@@ -744,9 +835,17 @@ def _doomed(
         if begun == episode:
             Hooks.plan = kill
 
+    def on_overrun() -> None:
+        if saved:  # The settlement is the first thing that is committed after the reply.
+            Hooks.plan = Plan(COMMIT, "after")
+
     try:
-        fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=pipe.send, **size)
-        fleet.on_episode = on_episode
+        try:
+            fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=pipe.send, **size)
+        except FleetBudgetError as exc:
+            pipe.send(("refused", str(exc)))
+            return
+        fleet.on_episode, fleet.on_overrun = on_episode, on_overrun
         fleet.run()
         fleet.settle()
     except Violation as exc:
@@ -755,7 +854,7 @@ def _doomed(
         pipe.send(("survived", None))
 
 
-def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
+def crash_campaign(seed: int, root: Path, *, saved: bool = False) -> tuple[list[Any], Counter[str]]:
     """One or two processes die at a SQL statement of any database. The last one ends normally.
 
     A process that ends before its statement comes is counted as ``survived``, never as a crash.
@@ -768,13 +867,15 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     books = Books()
     deaths = rng.randint(1, 2)
     recovered = 0  # Results reported by a process that was then killed.
+    orphaned = False  # Killed after its budget file was made and before the ledger knew it.
     for number in range(deaths):
         episode = rng.randint(0, size["episodes"])
         kill = Plan(rng.randint(1, 45), rng.choice(("before", "after")))
         reported = len(finished)
-        books = books if ONE_BUDGET_PER_RUN else Books()
+        asked_at = 0  # Commits before the last reservation.
+        replied: tuple[int, int] | None = None  # The last call, and the commits before its reply.
         pipe, child = FORK.Pipe()
-        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill)
+        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill, saved)
         process = start(_doomed, args)
         child.close()
         try:
@@ -782,15 +883,34 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
                 assert pipe.poll(WAIT_S), "a runner is silent"
                 message = pipe.recv()
                 match message[0]:
+                    case "reserving":
+                        books.asked, asked_at = message[1]
+                    case "not reserved":
+                        books.asked = None
                     case "start":
+                        replied = None
                         books.start(message[1], size["cap"])
                     case "finish":
-                        call, bill, known = message[1]
+                        call, bill, known, commits = message[1]
                         books.finish(call, bill, known=known)
+                        replied = call, commits
+                    case "killed":
+                        events.append([number, "killed"])
+                        if message[2] > asked_at:
+                            books.killed_in_reservation(size["cap"])
+                        books.asked = None
+                        # No commit at all since the reply, so its settlement is not committed.
+                        if replied is not None and replied[1] == message[2]:
+                            books.killed_before_settlement(replied[0])
+                        elif replied is not None and replied[0] in books.overruns:
+                            counts["killed_after_saved_overrun"] += 1
                     case "finished":
                         finished.append(message[1])
                     case "trace":
                         events.append(message[1])
+                    case "refused":
+                        fair = orphaned and never_enrolled(root, books)
+                        require(fair, "crash", f"refused: {message[1]}")
                     case "violation":
                         raise Violation(*message[1])
                     case other:
@@ -805,20 +925,42 @@ def crash_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         want = -signal.SIGKILL if announced else 0
         assert process.exitcode == want, (process.exitcode, events[-3:])
         counts["killed"] += announced
-        books.kills += announced
+        # Seen before a successor can touch anything. No other refusal of this run is accepted.
+        orphaned |= announced and never_enrolled(root, books)
+        books.check_totals(durable_totals(root))
+        books.overrun_known = bool(books.overruns)  # Whoever comes next has to stop at once.
         check_evidence_if_any(root, finished, counts["killed"])
         if announced:
             recovered += sum(f.attempt is not None for f in finished[reported:])
-    books = books if ONE_BUDGET_PER_RUN else Books()
-    last = Fleet("last", root, random.Random(f"last:{seed}"), books=books, **size)
+    try:
+        last = Fleet("last", root, random.Random(f"last:{seed}"), books=books, **size)
+    except FleetBudgetError as exc:
+        fair = orphaned and never_enrolled(root, books)
+        require(fair, "crash", f"the run was refused: {exc}")
+        counts["refused_run"] += 1
+        return [events, "refused"], counts
     last.run()
     last.settle()
+    counts["unsaved_overrun"] += len(books.unsaved)
+    counts["saved_overrun"] += len(books.overruns)
+    counts["unrequested"] += len(books.unrequested)
     states = query(root / "board.sqlite3", "SELECT * FROM slot_leases WHERE state = 'active'")
     require(not states, "lease", f"{len(states)} leases survived their process")
     decisions = check_evidence(root, finished + last.finished, counts["killed"])
     counts += last.counts
     counts["recovered_results"] += recovered
     return [events, last.events, decisions], counts
+
+
+def never_enrolled(root: Path, books: Books) -> bool:
+    """Died after its budget file was made and before the ledger knew it, so before any call."""
+    ledger = root / "ledger" / "ledger.sqlite3"
+    files = list(ledger.parent.glob("ledger.sqlite3.fleet-budget-*.sqlite3"))
+    if len(files) != 1 or books.ceilings:
+        return False
+    if any(r["key"].startswith("fleet-budget") for r in query(ledger, "SELECT * FROM meta")):
+        return False
+    return not any(any(row[1:]) for row in _budget_rows(root))
 
 
 def check_evidence_if_any(root: Path, finished: list[Finished], kills: int) -> None:
@@ -877,7 +1019,7 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     trace: list[Any] = []
     counts: Counter[str] = Counter()
     errors: list[BaseException] = []
-    methods = {"reserve", "settle", "hold", "release"}
+    methods = {"reserve", "settle", "hold", "release", "_book"}
 
     def on_line(_frame: FrameType, event: str, _arg: Any) -> Any:
         if event == "line" and local.rng.random() < 0.4:
@@ -931,7 +1073,8 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
         raise errors[0]
     assert not any(thread.is_alive() for thread in threads), "a thread never ended"
     spent, reserved = meter.spent_usd, meter.reserved_usd
-    require(spent == books.billed and reserved == 0, "budget", f"{spent} is not {books.billed}")
+    require(reserved == 0, "budget", f"{reserved} still reserved")
+    require(spent == books.totals[0], "budget", f"{spent} is not {books.totals[0]}")
     trace.append(["spent", spent])
     return trace, counts
 
@@ -939,6 +1082,7 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 CAMPAIGNS: dict[str, Campaign] = {
     "fleet": fleet_campaign,
     "crash": crash_campaign,
+    "saved": lambda seed, root: crash_campaign(seed, root, saved=True),
     "meter": meter_campaign,
 }
 

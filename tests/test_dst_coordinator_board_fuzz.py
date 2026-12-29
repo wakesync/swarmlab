@@ -14,14 +14,16 @@ import inspect
 import itertools
 import json
 import os
+import random
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ import dst_board_sim
 import dst_fleet_sim
 from swarmlab.cluster.board import BoardStore
 from swarmlab.cluster.coordinator import CoordinatorStateStore
+from swarmlab.harness.live_agent import BudgetMeter
 
 pytestmark = pytest.mark.slow
 
@@ -126,6 +129,94 @@ def test_only_the_current_owner_writes(seed: int, tmp_path: Path) -> None:
     assert counts[f"{kind}_refused"] == int(dst_board_sim.ONE_RUNNER_PER_RUN)
 
 
+def test_a_refused_run_is_accepted_only_if_it_never_spent(tmp_path: Path) -> None:
+    """No identity in the ledger, one budget file, no charge and no call. Else it is a violation."""
+    fleet = dst_fleet_sim.Fleet(
+        "a", tmp_path, random.Random(0), slots=1, episodes=1, cap=1.0, books=dst_fleet_sim.Books()
+    )
+    unused, used = fleet.books, dst_fleet_sim.Books(ceilings={1: 0.1})
+
+    def accepted(books: dst_fleet_sim.Books = unused) -> bool:
+        return dst_fleet_sim.never_enrolled(tmp_path, books)
+
+    assert not accepted()  # The ledger knows this run.
+    with closing(sqlite3.connect(tmp_path / "ledger" / "ledger.sqlite3")) as db, db:
+        assert db.execute("DELETE FROM meta WHERE key LIKE 'fleet-budget%'").rowcount == 1
+    assert accepted() and not accepted(used)
+    (budget,) = (tmp_path / "ledger").glob("ledger.sqlite3.fleet-budget-*.sqlite3")
+    with closing(sqlite3.connect(budget)) as db, db:
+        db.execute("UPDATE budget SET body = '1 1/8 1/8 1 0'")
+    assert not accepted()  # A reservation was admitted.
+    budget.unlink()
+    assert not accepted()
+
+
+def test_an_unsaved_overrun_is_the_only_allowance(tmp_path: Path) -> None:
+    """In this seed a process dies in the settlement of a bill above its reservation."""
+    counts = run_seeds("crash", range(232, 233), tmp_path)
+    assert (counts["killed"], counts["unsaved_overrun"], counts["saved_overrun"]) == (2, 1, 0)
+    assert counts["model_ok"]  # The successor goes on.
+
+
+def test_a_saved_overrun_gets_no_allowance(tmp_path: Path) -> None:
+    """The same seed, killed right after the commit of that settlement instead of before it."""
+    counts = run_seeds("saved", range(232, 233), tmp_path)
+    assert (counts["killed"], counts["unsaved_overrun"], counts["saved_overrun"]) == (2, 0, 1)
+    assert counts["killed_after_saved_overrun"] == 1
+    assert counts["stop: cluster budget overrun"] == 1
+    assert not [event for event in counts if event.startswith("model_")]  # Of the successor.
+
+
+HELD = -1
+
+
+@pytest.mark.parametrize(
+    ("killed_in", "shown", "error"),
+    [
+        # What the budget shows: one (reserved, settled) pair for each call.
+        (2, ((4, 3), (5, HELD), (4, 4)), ""),
+        (0, ((4, 3), (5, 50), (4, 4)), ""),
+        # Settled, then lost.
+        (0, ((4, 3), (5, HELD), (4, 4)), "metered 0.012000, really 0.057000"),
+        # The reservation is missing.
+        (2, ((4, 3), (4, 4)), "metered 0.007000, really 0.012000"),
+        # More is missing than the excess.
+        (2, ((4, 3), (5, 4), (4, 4)), "metered 0.011000, really 0.012000"),
+        # Killed in another call.
+        (1, ((4, HELD), (5, HELD), (4, 4)), "metered 0.013000, really 0.058000"),
+        # Saved after all.
+        (2, ((4, 3), (5, 50), (4, 4)), "metered 0.057000, really 0.012000"),
+        # Moved to another call.
+        (2, ((4, 3), (5, HELD), (3, 4)), "overrun 0.001000, really 0.000000"),
+        # A charge that belongs to no call.
+        (2, ((4, 3), (5, HELD), (4, 4), (1, 1)), "metered 0.013000, really 0.012000"),
+        # The right sum, but the open question is hidden.
+        (2, ((4, 3), (5, 5), (4, 4)), "held 0.000000, really 0.005000"),
+    ],
+)
+def test_nothing_else_may_differ(
+    killed_in: int, shown: tuple[tuple[int, int], ...], error: str
+) -> None:
+    """Three calls, in thousandths of a dollar. The second one is billed far above its ceiling."""
+    books, meter = dst_fleet_sim.Books(), BudgetMeter(1.0)
+    for number, (ceiling, bill) in enumerate(((4, 3), (5, 50), (4, 4)), 1):
+        books.finish(books.start(ceiling / 1000, 1.0), bill / 1000, known=True)
+        if number == killed_in:
+            books.killed_before_settlement(number)
+    for reserved, settled in shown:
+        meter.reserve(reserved / 1000)
+        if settled == HELD:
+            meter.hold(reserved / 1000)
+        else:
+            meter.settle(reserved / 1000, settled / 1000)
+    if not error:
+        books.check_meter(meter, 1.0, final=True)
+        return
+    with pytest.raises(dst_board_sim.Violation, match="property=budget") as caught:
+        books.check_meter(meter, 1.0, final=True)
+    assert error in str(caught.value)
+
+
 def test_every_write_of_the_stores_is_judged() -> None:
     """A new write, for example a lease renewal, must be added to ``OWNER_ONLY`` or named here."""
     judged = {
@@ -160,13 +251,14 @@ def test_kill_at_every_statement(seed: int, tmp_path: Path) -> None:
 def simulate(
     name: str, first: int, last: int, *, source: Path = ROOT / "src", hash_seed: int = 0
 ) -> subprocess.CompletedProcess[str]:
-    """Run seeds in a fresh interpreter, against ``source`` instead of the imported package."""
+    """Run seeds in a fresh interpreter, with ``source`` and the simulations next to it."""
+    tests = source.parent / "tests"
     env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
-    env["PYTHONPATH"] = os.pathsep.join((str(source), str(ROOT / "tests")))
+    env["PYTHONPATH"] = os.pathsep.join((str(source), str(tests)))
     env["PYTHONHASHSEED"] = str(hash_seed)
     env["PYTHONPYCACHEPREFIX"] = str(BYTECODE.name)  # Never in the repository.
     return subprocess.run(
-        [sys.executable, str(ROOT / "tests" / MODULES[name]), name, str(first), str(last)],
+        [sys.executable, str(tests / MODULES[name]), name, str(first), str(last)],
         env=env,
         capture_output=True,
         text=True,
@@ -219,6 +311,8 @@ class Fault:
     new: str
 
 
+BUDGET = "cluster/fleet_budget.py"
+SIMULATION = "../../tests/dst_fleet_sim.py"  # From the package: the oracle itself is broken.
 CORE = "core/cluster_coordinator.py"
 BOARD = "cluster/board.py"
 AGENT = "harness/live_agent.py"
@@ -366,29 +460,97 @@ FAULTS: dict[str, Fault] = {
         "    spent = old.spent if old is not None else 0\n",
         "    spent = 0\n",
     ),
+    "restart begins at zero": Fault(
+        "budget",
+        "crash",
+        1,
+        BUDGET,
+        "                    balance.cap = Fraction(str(cap))\n",
+        "                    balance.cap, balance.spent = Fraction(str(cap)), Fraction()\n",
+    ),
+    # Nobody is killed in this seed: a runner saves its overrun and ends, the next one loses it.
+    "restart loses a settled overrun": Fault(
+        "budget",
+        "crash",
+        44,
+        BUDGET,
+        "                    balance.cap = Fraction(str(cap))\n",
+        """\
+                    balance.cap = Fraction(str(cap))
+                    balance.spent, balance.overrun = balance.spent - balance.overrun, Fraction()
+""",
+    ),
+    "restart refunds open calls": Fault(
+        "budget",
+        "crash",
+        2,
+        BUDGET,
+        "                    balance.cap = Fraction(str(cap))\n",
+        """\
+                    balance.cap = Fraction(str(cap))
+                    balance.spent -= balance.held
+""",
+    ),
+    "restart adds a charge": Fault(
+        "budget",
+        "crash",
+        0,
+        BUDGET,
+        "                    balance.cap = Fraction(str(cap))\n",
+        """\
+                    balance.cap = Fraction(str(cap))
+                    if row is not None:
+                        balance.spent += Fraction(1, 1000)
+""",
+    ),
+    "allowance for a saved overrun": Fault(
+        "budget",
+        "saved",
+        232,
+        SIMULATION,
+        "                        if replied is not None and replied[1] == message[2]:\n",
+        "                        if replied is not None:\n",
+    ),
+    # Nobody was killed at that point, so this refusal has no excuse.
+    "startup fails after its budget file": Fault(
+        "crash",
+        "crash",
+        0,
+        BUDGET,
+        "                    self._path.touch(exist_ok=False)\n",
+        """\
+                    self._path.touch(exist_ok=False)
+                    raise FleetBudgetError("normal startup broken")
+""",
+    ),
     "open reservations ignored": Fault(
         "budget",
         "meter",
-        1,
-        AGENT,
-        "self._spent + self._reserved + amount_usd > self._cap",
-        "self._spent + amount_usd > self._cap",
+        0,
+        BUDGET,
+        "state.spent + amount > state.cap",
+        "state.spent - self._pending + amount > state.cap",
     ),
     "admission outside the lock": Fault(
         "budget",
         "meter",
-        0,
-        AGENT,
+        1,
+        BUDGET,
         """\
-            )
-            if admitted:
-                self._reserved += amount_usd
+        with self._mutex:
+            if self._unconfirmed:
+                return False
+            with self._balance(write=True) as state:
+                if state.overrun or state.spent + amount > state.cap:
+                    return False
 """,
         """\
-            )
-        if admitted:
-            with self._lock:
-                self._reserved += amount_usd
+        if self.exhausted or amount_usd > self.remaining_usd:
+            return False
+        with self._mutex:
+            if self._unconfirmed:
+                return False
+            with self._balance(write=True) as state:
 """,
     ),
     "lost reply is free": Fault(
@@ -485,9 +647,12 @@ FAULTS: dict[str, Fault] = {
 
 @pytest.fixture(scope="module")
 def source(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    copy = tmp_path_factory.mktemp("broken") / "src"
-    shutil.copytree(ROOT / "src", copy, ignore=shutil.ignore_patterns("__pycache__"))
-    return copy
+    copy = tmp_path_factory.mktemp("broken")
+    shutil.copytree(ROOT / "src", copy / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "tests").mkdir()
+    for module in set(MODULES.values()):
+        shutil.copy(ROOT / "tests" / module, copy / "tests")
+    return copy / "src"
 
 
 @contextmanager
