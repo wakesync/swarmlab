@@ -1,5 +1,12 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 8e321300ad36e4fd34ec0000ded3d751da45b5855738266246bcbe9285dbb904
+// last_checked_digest: 580b3b1cd2659e528f86e56aa0d14df146af5a92eb8bc339eb3b2abba501f8a8
+// Both exhaustion and overrun drain as budget stops. code is the lifecycle
+// jail check; after it passes, the CLI reports overrun or unavailable final
+// budget state separately (exit 1). The final budget read follows the drain;
+// it cannot admit work or change publication evidence. reason identifies
+// the drain trigger, not the final report: after the drain, a provider
+// overrun supersedes ordinary reasons in that report, never a jail error.
+// The best-effort shared status mirror does not affect this lifecycle.
 // verifying_sync includes pre-screen work. Inline lane waits, yields and
 // salvage rounds stutter there: one accepted episode, still cancellable, no
 // publication evidence yet. Waiting episodes, also dispatched async replays, take
