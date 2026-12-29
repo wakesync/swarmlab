@@ -433,7 +433,7 @@ def test_timeout_child(repo: Path) -> None:
         try:
             if status.read_text().split()[2] == "Z":
                 return
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return
         time.sleep(0.01)
     pytest.fail("child still running")
