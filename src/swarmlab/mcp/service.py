@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import ClassVar, Literal, Protocol
 
 from pydantic import ValidationError
 
@@ -64,6 +64,10 @@ COMMIT_RULE = (
     "contributor_id). Encode as UTF-8, use LF line endings and end the patch with a newline. "
     "Use a fresh random nonce of 32 to 128 characters from A-Z a-z 0-9 _ -."
 )
+
+# Why a call ends without a result of its own: no free Witness place, all workers are busy, or
+# another call has moved the submission on, so its attempt count is not the one this call saw.
+Deferral = Literal["no_place", "busy", "stale"]
 
 
 class DepositLedger(Protocol):
@@ -131,6 +135,11 @@ class BountyService:
         # peer/reclaim advances the row.
         self._sync_failed: dict[str, int] = {}
         self._closed = False
+        # A thread cannot be killed, so a Witness call that ignores its deadline keeps its
+        # place until it returns. Both sets hold worker IDs. Nothing blocks under this lock.
+        self._checking: set[str] = set()
+        self._calls: set[str] = set()
+        self._calls_lock = threading.Lock()
         self._schedule_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self._limits.workers)
 
@@ -139,23 +148,63 @@ class BountyService:
             self._closed = True
         self._pool.shutdown(wait=True)
 
+    def _full(self) -> bool:
+        """Whether all Witness places are taken. Needs ``_calls_lock``."""
+        return len(self._checking | self._calls) >= self._limits.max_witness_checks
+
+    def _take_place(self, worker: str) -> bool:
+        with self._calls_lock:
+            if self._full():
+                return False
+            # close() waits for the pool. Do not start checks that will probably hang too.
+            if self._closed and self._calls - self._checking:
+                return False
+            self._checking.add(worker)
+            return True
+
+    def _end_check(self, worker: str) -> None:
+        with self._calls_lock:
+            self._checking.discard(worker)
+
+    def _place_free(self) -> bool:
+        """Whether to try again after a deferral for lack of a place.
+
+        A request that came while the submission still counted as scheduled or in flight
+        skipped it. So ask only after that mark is removed.
+        """
+        # _workers_lock hides the short-lived place of a job that finds all workers busy.
+        with self._workers_lock, self._calls_lock:
+            return not self._closed and not self._full()
+
     @property
     def public_key_hex(self) -> str:
         return self._key.public_key_hex
 
     def _schedule_locked(self, submission: Submission) -> None:
-        if self._closed or submission.submission_id in self._scheduled:
+        if self._closed:
             return
-        self._sync_failed.pop(submission.submission_id, None)
+        # Also if a job for an older attempt is scheduled: it starts this one when it ends.
+        self._forget_failure(submission)
+        if submission.submission_id in self._scheduled:
+            return
         self._pool.submit(self._process, submission)
         self._scheduled.add(submission.submission_id)
+
+    def _forget_failure(self, seen: Submission) -> None:
+        """Allow retries of the attempt the caller saw, not of a later synchronous failure.
+
+        Needs ``_schedule_lock``.
+        """
+        if self._sync_failed.get(seen.submission_id, 0) <= seen.witness_attempts:
+            self._sync_failed.pop(seen.submission_id, None)
 
     def _schedule(self, submission: Submission) -> None:
         # Retries must not multiply executor entries or bypass backoff.
         with self._schedule_lock:
             self._schedule_locked(submission)
 
-    def _dispatch_queued(self) -> None:
+    def _dispatch_queued(self, only: str | None = None) -> None:
+        """Schedule the queued submissions that may start now, or just the one with this ID."""
         exhausted: list[Submission] = []
         with self._schedule_lock:
             if self._closed:
@@ -175,7 +224,7 @@ class BountyService:
                 if queued_attempts.get(sid) != failed_attempts:
                     self._sync_failed.pop(sid, None)
             for sub in queued:
-                if sub.bounty_id not in self._bounties:
+                if sub.bounty_id not in self._bounties or only not in (None, sub.submission_id):
                     continue
                 if sub.submission_id in in_flight:
                     continue
@@ -219,9 +268,11 @@ class BountyService:
         pending = [s for s in self.store.queued() if s.bounty_id in self._bounties]
         with self._schedule_lock:
             for submission in pending:
-                self._sync_failed.pop(submission.submission_id, None)
+                self._forget_failure(submission)
         for submission in pending:
-            self._run_witness_once(submission)
+            # Not through the pool: its jobs also retry the checks that failed here.
+            while self._run_witness_once(submission)[1] == "no_place" and self._place_free():
+                pass
         self._settle()
         return len(pending)
 
@@ -346,6 +397,7 @@ class BountyService:
                 self._schedule(submission)
             return self._status(submission)
 
+        deferral: Deferral | None = None
         with self._workers_lock:
             self._in_flight_submissions[submission.submission_id] = (
                 self._in_flight_submissions.get(submission.submission_id, 0) + 1
@@ -366,19 +418,13 @@ class BountyService:
                 )
                 submission = self._reload(submission)
             if submission.state == "queued":
-                submission, busy = self._run_witness_once(submission)
-                with self._schedule_lock:
-                    if (
-                        not busy
-                        and submission.state == "queued"
-                        and submission.witness_attempts > 0
-                    ):
-                        prev = self._sync_failed.get(submission.submission_id, 0)
-                        self._sync_failed[submission.submission_id] = max(
-                            prev, submission.witness_attempts
-                        )
-                    elif busy or submission.state != "running":
-                        self._sync_failed.pop(submission.submission_id, None)
+                seen = submission
+                submission, deferral = self._run_witness_once(seen, caller_retries=True)
+                if deferral in ("no_place", "busy"):
+                    # The retry is accepted for later. After an error it is not: the mark stays,
+                    # and the caller has to ask again. A check that starts clears it itself.
+                    with self._schedule_lock:
+                        self._forget_failure(seen)
             return self._status(submission)
         finally:
             with self._workers_lock:
@@ -387,6 +433,8 @@ class BountyService:
                     self._in_flight_submissions.pop(submission.submission_id, None)
                 else:
                     self._in_flight_submissions[submission.submission_id] = remaining
+            if deferral == "no_place" and self._place_free():
+                self._dispatch_queued(submission.submission_id)
 
     def get_receipt(self, args: GetReceiptArgs) -> dict[str, object]:
         self.expire()
@@ -426,7 +474,14 @@ class BountyService:
 
     def _status(self, submission: Submission) -> dict[str, object]:
         receipt = submission.receipt
-        return {
+        with self._calls_lock:
+            full = self._full()
+        waiting: dict[str, object] = {}
+        if full and submission.state == "queued":
+            waiting["waiting_reason"] = (
+                "all Witness places are taken; ask again to start the check once one is free"
+            )
+        return waiting | {
             "submission_id": submission.submission_id,
             "status": submission.state,
             "receipt": None if receipt is None else receipt.model_dump(mode="json"),
@@ -451,45 +506,51 @@ class BountyService:
         return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
 
     def _process(self, submission: Submission) -> None:
-        ran = False
         try:
-            ran = self._retry(submission)
+            deferral = self._retry(submission)
         finally:
             with self._schedule_lock:
                 self._scheduled.discard(submission.submission_id)
-        if ran:
+        if deferral in (None, "stale"):
             self._dispatch_queued()
+        elif deferral == "no_place" and self._place_free():
+            self._dispatch_queued(submission.submission_id)
 
-    def _retry(self, submission: Submission) -> bool:
+    def _retry(self, submission: Submission) -> Deferral | None:
         attempts = 0
         while attempts < self._limits.max_witness_attempts:
             if attempts:
                 time.sleep(
                     min(10.0, self._limits.retry_delay_ms / 1000 * 2 ** min(attempts - 1, 16))
                 )
-            submission, busy = self._run_witness_once(submission)
-            if busy:
-                return False
+            submission, deferral = self._run_witness_once(submission)
+            if deferral is not None:
+                return deferral
             if submission.state != "queued":
-                return True
+                return None
             attempts += 1
-        return True
+        return None
 
     def _run_witness(self, submission: Submission) -> Submission:
         result, _ = self._run_witness_once(submission)
         return result
 
-    def _run_witness_once(self, submission: Submission) -> tuple[Submission, bool]:
-        """Verify a queued submission. Returns ``(submission, deferred_busy)``."""
+    def _run_witness_once(
+        self, submission: Submission, *, caller_retries: bool = False
+    ) -> tuple[Submission, Deferral | None]:
+        """Verify a queued submission, or return why there is no result for this attempt.
+
+        With ``caller_retries``, a failed attempt waits for its caller (``_sync_failed``).
+        """
         worker = f"{os.getpid()}:{secrets.token_hex(16)}"
         if submission.bounty_id not in self._bounties:
-            return self._reload(submission), False
+            return self._reload(submission), None
         if submission.witness_attempts >= self._limits.max_witness_attempts:
             return (
                 self._finalize(
                     submission, "queued", Verdict.ERROR, None, "Witness crash limit reached"
                 ),
-                False,
+                None,
             )
         spec = self._bounties[submission.bounty_id]
         ttl = spec.verification_seconds
@@ -500,6 +561,10 @@ class BountyService:
         try:
             while True:
                 with self._workers_lock:
+                    # Stay queued instead of failing: the submission is not at fault. Do not
+                    # wait here: a stuck call may never return.
+                    if not self._take_place(worker):
+                        return self._reload(submission), "no_place"
                     self._active_workers.add(worker)
                     outcome = self.store.claim_submission(
                         submission, worker, self._clock(), ttl, max_running=self._limits.workers
@@ -507,15 +572,25 @@ class BountyService:
                     if outcome == "started":
                         break
                     self._active_workers.discard(worker)
+                    self._end_check(worker)
                     if outcome == "not_queued":
-                        return self._reload(submission), False
-                    if not self._active_workers:
-                        return self._reload(submission), True
+                        return self._reload(submission), "stale"
+                    # Wait only for a worker of this process in this database. If one has just
+                    # finished, fewer are running than allowed: then try again.
+                    running = self.store.running_workers()
+                    if self._closed or (
+                        len(running) >= self._limits.workers and not running & self._active_workers
+                    ):
+                        return self._reload(submission), "busy"
                     self._slot_cond.wait(timeout=0.05)
             with self._schedule_lock:
-                self._sync_failed.pop(submission.submission_id, None)
-            return self._run_registered(submission, spec, worker, ttl), False
+                self._forget_failure(submission)
+            after = self._run_registered(submission, spec, worker, ttl, caller_retries)
+            # A failure of this check adds one attempt. More are from checks that came later.
+            overtaken = after.witness_attempts > submission.witness_attempts + 1
+            return after, "stale" if overtaken else None
         finally:
+            self._end_check(worker)
             with self._workers_lock:
                 self._active_workers.discard(worker)
                 remaining = self._in_flight_submissions.get(submission.submission_id, 1) - 1
@@ -526,7 +601,12 @@ class BountyService:
                 self._slot_cond.notify_all()
 
     def _run_registered(
-        self, submission: Submission, spec: BountySpec, worker: str, ttl: int
+        self,
+        submission: Submission,
+        spec: BountySpec,
+        worker: str,
+        ttl: int,
+        caller_retries: bool,
     ) -> Submission:
         submission = self._reload(submission)
         if submission.worker_id != worker:
@@ -578,7 +658,7 @@ class BountyService:
         thread = threading.Thread(target=beat, daemon=True)
         thread.start()
         try:
-            outcome = self._verify(submission, spec, deadline, fenced)
+            outcome = self._verify(submission, spec, worker, deadline, fenced, caller_retries)
         finally:
             stop.set()
             thread.join()
@@ -588,22 +668,30 @@ class BountyService:
         return outcome
 
     def _settle(self) -> None:
-        for sub, raw in self.store.pending():
-            bounty = self._bounties.get(sub.bounty_id)
-            if bounty is None:
-                continue
-            witnessed = VerificationReceipt.model_validate_json(raw)
-            if bounty.executes_code and not witnessed.security_acceptance:
-                self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
-            else:
-                self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
+        position = 0
+        # Later commitments wait for the next pass, or steady traffic could keep this one going.
+        last = self.store.last_commitment()
+        # Always move on, so rows that stay pending cannot hide the ones behind them.
+        while batch := self.store.pending(position, last):
+            position = batch[-1][0]
+            for _, sub, raw in batch:
+                bounty = self._bounties.get(sub.bounty_id)
+                if bounty is None:
+                    continue
+                witnessed = VerificationReceipt.model_validate_json(raw)
+                if bounty.executes_code and not witnessed.security_acceptance:
+                    self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
+                else:
+                    self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
 
     def _verify(
         self,
         submission: Submission,
         bounty: BountySpec,
+        worker: str,
         deadline: float,
         fenced: threading.Event,
+        caller_retries: bool,
     ) -> Submission:
         assert submission.attempt_json is not None
         attempt = Attempt.model_validate_json(submission.attempt_json)
@@ -624,9 +712,15 @@ class BountyService:
                 except Exception as exc:
                     target.set_exception(exc)
                 finally:
+                    # Before the event: the next replicate uses the same worker ID.
+                    with self._calls_lock:
+                        self._calls.discard(worker)
                     finished.set()
 
-            threading.Thread(target=invoke, daemon=True).start()
+            # The call cannot end before it is counted, and a failed start is not counted.
+            with self._calls_lock:
+                threading.Thread(target=invoke, daemon=True).start()
+                self._calls.add(worker)
             while not done.is_set():
                 if fenced.is_set():
                     return self._reload(submission)
@@ -661,7 +755,10 @@ class BountyService:
                     )
                 tries = self.store.note_witness_failure(submission)
                 if tries < self._limits.max_witness_attempts:
-                    self.store.requeue(submission)
+                    # One step: whoever sees the queued attempt can clear its mark, for good.
+                    with self._schedule_lock:
+                        if self.store.requeue(submission) and caller_retries:
+                            self._sync_failed[submission.submission_id] = tries
                     return self._reload(submission)
                 return self._finalize(
                     submission, "running", Verdict.ERROR, None, "the Witness failed repeatedly"

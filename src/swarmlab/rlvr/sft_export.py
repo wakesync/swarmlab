@@ -15,12 +15,10 @@ output directory retains the private staging permissions (0700).
 
 import hashlib
 import json
-import os
 import random
 import re
-import stat
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +26,13 @@ from typing import Any, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.harness._secret_guard import detect_in_object
+from swarmlab.rlvr._bounded import (
+    fsync_dir_nofollow,
+    loads_strict_json,
+    read_bounded_bytes,
+    scandir_bounded_paths,
+    write_new_file_nofollow,
+)
 from swarmlab.rlvr.distill import Row, canonical_problem_id, classify_data_rights, validate_splits
 
 _BASE = "arm_base.jsonl"
@@ -40,6 +45,8 @@ _HARNESS = "held_out_harness.jsonl"
 _FILES = (_BASE, *_TRAIN, _REPO, _HARNESS)
 _MAX_BYTES = 64 << 20
 _MAX_ROWS = 50_000
+_MAX_DIR_ENTRIES = 1_024
+_MAX_SEEDS = 64
 
 
 class _Invalid(ValueError):
@@ -71,7 +78,7 @@ def _object(value: object) -> Row:
 
 def _parse(data: bytes, where: str) -> Row:
     try:
-        row = _object(json.loads(data.decode(), object_pairs_hook=_unique))
+        row = _object(loads_strict_json(data.decode(), object_pairs_hook=_unique))
         _encode(row)  # Reject non-finite numbers (including overflow) and lone surrogates.
         return row
     except _Invalid as exc:
@@ -83,20 +90,29 @@ def _parse(data: bytes, where: str) -> Row:
 def _read(path: Path) -> bytes:
     if path.is_symlink():
         raise _Invalid("symlink refused")
-    with open(
-        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-    ) as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
-            raise _Invalid(f"{path.name}: not a bounded regular file")
-        data = stream.read(_MAX_BYTES + 1)
-        if len(data) > _MAX_BYTES:
-            raise _Invalid(f"{path.name}: file too large")
-        return data
+    try:
+        return read_bounded_bytes(path, max_bytes=_MAX_BYTES, refuse_ancestor_symlinks=False)
+    except ValueError as exc:
+        msg = str(exc)
+        if "symlink" in msg:
+            raise _Invalid("symlink refused") from None
+        if "exceeds maximum read size" in msg:
+            raise _Invalid(f"{path.name}: file too large") from None
+        raise _Invalid(f"{path.name}: not a bounded regular file") from None
 
 
 def _load(source: Path) -> tuple[dict[str, list[Row]], int]:
-    if {p.name for p in source.iterdir() if p.name.endswith(".jsonl")} != set(_FILES):
+    try:
+        jsonl_paths = scandir_bounded_paths(
+            source,
+            max_entries=_MAX_DIR_ENTRIES,
+            suffix=".jsonl",
+            refuse_dir_symlinks=False,
+            refuse_entry_symlinks=False,
+        )
+    except ValueError as exc:
+        raise _Invalid(str(exc)) from None
+    if {p.name for p in jsonl_paths} != set(_FILES):
         raise _Invalid("missing or unexpected JSONL files")
     manifest = _parse(_read(source / "manifest.json"), "manifest.json")
     if manifest.pop("sha256", None) != _digest(_encode(manifest)):
@@ -259,6 +275,7 @@ def export_gym_sft(
         raise _Invalid("invalid reasoning mode")
     if (
         not seeds
+        or len(seeds) > _MAX_SEEDS
         or any(type(s) is not int or s < 0 for s in seeds)
         or len(set(seeds)) != len(seeds)
     ):
@@ -290,7 +307,7 @@ def export_gym_sft(
                 digest = _digest(blob)
                 shards[filename] = dict(**stats, sha256=digest, seed=seed)
                 if staging is not None:
-                    (Path(staging) / filename).write_bytes(blob)
+                    write_new_file_nofollow(Path(staging), filename, blob, mode=0o644)
         report["totals"] = {
             k: sum(s[k] for s in shards.values()) for k in ("rows", "chars", "input_token_count")
         }
@@ -298,6 +315,11 @@ def export_gym_sft(
         if detect_in_object(report):
             raise _Invalid("secret in report")
         if staging is not None:
-            (Path(staging) / "export_manifest.json").write_bytes(_encode(report) + b"\n")
+            write_new_file_nofollow(
+                Path(staging), "export_manifest.json", _encode(report) + b"\n", mode=0o644
+            )
+            fsync_dir_nofollow(Path(staging))
             atomic_place_new(Path(staging), out_dir)
+            with suppress(OSError):
+                fsync_dir_nofollow(out_dir.parent)
     return report

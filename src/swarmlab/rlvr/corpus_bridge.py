@@ -80,20 +80,23 @@ import json
 import math
 import os
 import re
-import stat
 import sys
-import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import BinaryIO, Final, Literal, cast
 
 from swarmlab.contracts import MetricDirection, Verdict
 from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.harness.live_agent import openai_tool_schemas
 from swarmlab.harness.reasoning import request_messages, safe_reasoning
 from swarmlab.harness.scrub import scrub_pii
+from swarmlab.rlvr._bounded import (
+    open_bounded_regular_stream,
+    parse_finite_json_float,
+    write_file_atomic,
+)
 from swarmlab.rlvr._secret_guard import (
     REDACTED as _REDACTED,
 )
@@ -142,6 +145,11 @@ DEFAULT_VAL_RATIO: Final[float] = 0.1
 DEFAULT_MAX_PAIRS_PER_PROBLEM: Final[int] = 64
 DEFAULT_MAX_FILE_BYTES: Final[int] = 128 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
+MAX_INPUT_FILES: Final[int] = 1_024
+MAX_TOTAL_RECORDS: Final[int] = 500_000
+MAX_CONFIG_FILE_BYTES: Final[int] = 256 * 1024 * 1024
+MAX_CONFIG_PAIRS_PER_PROBLEM: Final[int] = 10_000
+MAX_CONFIG_REPLICATES: Final[int] = 10_000
 _DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = sys.maxsize
 
 type DatasetSplit = Literal["train", "val"]
@@ -205,6 +213,7 @@ def _loads_strict_json(raw: str) -> object:
         return json.loads(
             raw,
             parse_constant=_reject_non_finite_constant,
+            parse_float=parse_finite_json_float,
             object_pairs_hook=_strict_object_pairs_hook,
         )
     except RecursionError as exc:
@@ -284,81 +293,18 @@ def _paths_collide(left: Path, right: Path) -> bool:
     return False
 
 
-def _read_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
+def _open_input_stream_nofollow(path: Path, *, max_bytes: int) -> BinaryIO:
     _refuse_symlinks_in_path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        return open_bounded_regular_stream(
+            path, max_bytes=max_bytes, refuse_ancestor_symlinks=False
+        )
     except OSError as exc:
         raise ValueError(f"unable to open input file {path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"input path is not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise ValueError(
-                f"input file exceeds maximum size ({st.st_size} > {max_bytes} bytes): {path}"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(
-                    f"input file exceeds maximum read size ({max_bytes} bytes): {path}"
-                )
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> str:
-    _refuse_symlinks_in_path(target)
-    if target.exists() and target.is_dir():
-        raise ValueError(f"output path is a directory: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _refuse_symlinks_in_path(target.parent)
-
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        tmp_path = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-    try:
-        if target.is_symlink():
-            raise ValueError(f"refusing to replace symlink output path: {target}")
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(target.parent, dir_flags)
-    except OSError:
-        return hashlib.sha256(data).hexdigest()
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-    return hashlib.sha256(data).hexdigest()
+    return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
 
 
 @dataclass(frozen=True)
@@ -381,24 +327,32 @@ class BridgeConfig:
     def __post_init__(self) -> None:
         if not _is_finite_number(self.val_ratio) or not (0.0 <= self.val_ratio <= 0.5):
             raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {self.val_ratio!r}")
-        if type(self.min_replicates) is not int or self.min_replicates < 1:
-            raise ValueError("min_replicates must be an integer >= 1")
+        if type(self.min_replicates) is not int or not (
+            1 <= self.min_replicates <= MAX_CONFIG_REPLICATES
+        ):
+            raise ValueError(f"min_replicates must be an integer in 1..{MAX_CONFIG_REPLICATES}")
         if type(self.min_evidence_level) is not int or not (0 <= self.min_evidence_level <= 4):
             raise ValueError("min_evidence_level must be an integer in 0..4")
         if not _is_finite_number(self.min_improvement_ratio) or self.min_improvement_ratio < 0.0:
             raise ValueError("min_improvement_ratio must be finite and >= 0.0")
         if type(self.include_dpo) is not bool:
             raise ValueError("include_dpo must be a bool")
-        if type(self.max_pairs_per_problem) is not int or self.max_pairs_per_problem < 1:
-            raise ValueError("max_pairs_per_problem must be an integer >= 1")
+        if type(self.max_pairs_per_problem) is not int or not (
+            1 <= self.max_pairs_per_problem <= MAX_CONFIG_PAIRS_PER_PROBLEM
+        ):
+            raise ValueError(
+                f"max_pairs_per_problem must be an integer in 1..{MAX_CONFIG_PAIRS_PER_PROBLEM}"
+            )
         if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
             raise ValueError(
                 f"direction must be None or one of {sorted(_VALID_DIRECTIONS)}, got {self.direction!r}"
             )
         if type(self.strict) is not bool:
             raise ValueError("strict must be a bool")
-        if type(self.max_file_bytes) is not int or self.max_file_bytes < 1024:
-            raise ValueError("max_file_bytes must be an integer >= 1024")
+        if type(self.max_file_bytes) is not int or not (
+            1024 <= self.max_file_bytes <= MAX_CONFIG_FILE_BYTES
+        ):
+            raise ValueError(f"max_file_bytes must be an integer in 1024..{MAX_CONFIG_FILE_BYTES}")
         if type(self.max_line_bytes) is not int or self.max_line_bytes < 256:
             raise ValueError("max_line_bytes must be an integer >= 256")
         if self.max_line_bytes > self.max_file_bytes:
@@ -1791,6 +1745,13 @@ def _decode_corpus_row(
         nonlocal error
         error = "non-finite JSON constant rejected"
 
+    def strict_float(token: str) -> float:
+        nonlocal error
+        value = float(token)
+        if not math.isfinite(value):
+            error = "non-finite JSON float rejected"
+        return value
+
     def pairs(fields: list[tuple[str, object]]) -> dict[str, object]:
         nonlocal error
         obj = dict(fields)
@@ -1804,7 +1765,9 @@ def _decode_corpus_row(
                     obj[key] = items
         return obj
 
-    parsed: object = json.loads(raw, parse_constant=invalid_number, object_pairs_hook=pairs)
+    parsed: object = json.loads(
+        raw, parse_constant=invalid_number, parse_float=strict_float, object_pairs_hook=pairs
+    )
     obj = _as_dict(parsed)
     if obj is not None:
         # Even a malformed intermediate can carry the only link to a seed.
@@ -1887,6 +1850,8 @@ def build_corpus(
 
     if not input_paths:
         raise ValueError("at least one input JSONL file is required")
+    if len(input_paths) > MAX_INPUT_FILES:
+        raise ValueError(f"too many input JSONL files ({len(input_paths)} > {MAX_INPUT_FILES})")
     for input_path in input_paths:
         _refuse_symlinks_in_path(input_path)
     effective_extras = (
@@ -1908,96 +1873,119 @@ def build_corpus(
     quarantined_descendants = 0
     losses: dict[str, int] = {}
     records_read = 0
+    total_lines = 0
     skipped_invalid = 0
     duplicates_skipped = 0
 
     for input_path in input_paths:
-        raw_bytes = _read_bytes_nofollow(input_path, max_bytes=cfg.max_file_bytes)
-        input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        hasher = hashlib.sha256()
+        file_bytes = 0
+        inspect_max_line = (
+            cfg.max_line_bytes if cfg.strict else max(cfg.max_line_bytes, DEFAULT_MAX_LINE_BYTES)
+        )
+        read_cap = inspect_max_line + 2
+
+        with _open_input_stream_nofollow(input_path, max_bytes=cfg.max_file_bytes) as stream:
+            line_no = 0
+            while chunk := stream.readline(read_cap):
+                file_bytes += len(chunk)
+                if file_bytes > cfg.max_file_bytes:
+                    raise ValueError(f"file exceeds maximum read size ({cfg.max_file_bytes} bytes)")
+                hasher.update(chunk)
+                line_no += 1
+                total_lines += 1
+                raw_line = chunk[:-1] if chunk.endswith(b"\n") else chunk
+                oversized = len(raw_line) > cfg.max_line_bytes
+                # Enforce physical line-byte limits BEFORE skipping whitespace-only lines.
+                # Never decode arbitrarily large lines just to recover an identity.
+                if oversized and (
+                    cfg.strict or len(raw_line) > DEFAULT_MAX_LINE_BYTES or not raw_line.strip()
+                ):
+                    raise ValueError(
+                        f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                    )
+                if total_lines > MAX_TOTAL_RECORDS:
+                    raise ValueError(
+                        f"corpus exceeds maximum record limit ({MAX_TOTAL_RECORDS} records)"
+                    )
+                if not raw_line.strip():
+                    continue
+                records_read += 1
+                try:
+                    parsed_json, marked = _decode_corpus_row(
+                        raw_line.decode("utf-8"),
+                        lineage,
+                        effective_extras,
+                        f"{input_path.name}:{line_no}",
+                    )
+                    if marked is not None:
+                        if cfg.strict:
+                            raise ValueError("quarantined Gym record (rights_class or marker)")
+                        # Multiple receipts can describe one restricted episode. Match
+                        # against the same exported identities as validated traces.
+                        for key, blocked in (
+                            ("record_id", blocked_ids),
+                            ("attempt_id", blocked_attempts),
+                        ):
+                            raw_id = marked.get(key)
+                            for value in _as_list(raw_id) or [raw_id]:
+                                if isinstance(value, str) and value.strip():
+                                    blocked.add(_defensive_redact(value, effective_extras))
+                                    if value != value.strip():
+                                        blocked.add(
+                                            _defensive_redact(value.strip(), effective_extras)
+                                        )
+                        quarantined += 1
+                        if not oversized:
+                            with contextlib.suppress(ValueError, OverflowError, RecursionError):
+                                split_traces.append(
+                                    _parse_and_validate_record(
+                                        marked, extra_secrets=effective_extras, strict=False
+                                    )
+                                )
+                        continue
+                    if oversized:
+                        skipped_invalid += 1
+                        continue
+                    trace = _parse_and_validate_record(
+                        parsed_json, extra_secrets=effective_extras, strict=cfg.strict
+                    )
+                except QuarantineLimitError:
+                    raise
+                except RecursionError as exc:
+                    # No reliable identity remains if the decoder itself ran out of depth.
+                    raise ValueError(
+                        f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
+                    ) from exc
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{input_path.name}:{line_no}: invalid UTF-8") from exc
+                except (ValueError, OverflowError) as exc:
+                    if cfg.strict:
+                        raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
+                    skipped_invalid += 1
+                    continue
+
+                split_traces.append(trace)
+                valid_copies[trace.record_id] = valid_copies.get(trace.record_id, 0) + 1
+                kept_index = index_by_record_id.get(trace.record_id)
+                if kept_index is not None:
+                    # An older copy may lack the lineage that a fresh harvest carries.
+                    parsed_traces[kept_index] = _merge_duplicate_lineage(
+                        parsed_traces[kept_index], trace
+                    )
+                    duplicates_skipped += 1
+                    continue
+                index_by_record_id[trace.record_id] = len(parsed_traces)
+                parsed_traces.append(trace)
+
         # Store sanitized basename + digest only; never persist raw host filesystem paths.
         input_provenance.append(
             {
                 "filename": _defensive_redact(input_path.name, effective_extras),
-                "sha256": input_sha256,
-                "bytes": len(raw_bytes),
+                "sha256": hasher.hexdigest(),
+                "bytes": file_bytes,
             }
         )
-
-        for line_no, raw_line in enumerate(raw_bytes.split(b"\n"), 1):
-            if not raw_line.strip():
-                continue
-            records_read += 1
-            oversized = len(raw_line) > cfg.max_line_bytes
-            # Never decode arbitrarily large lines just to recover an identity.
-            # Refuse the build if even the normal inspection ceiling is exceeded.
-            if oversized and (cfg.strict or len(raw_line) > DEFAULT_MAX_LINE_BYTES):
-                raise ValueError(
-                    f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
-                )
-            try:
-                parsed_json, marked = _decode_corpus_row(
-                    raw_line.decode("utf-8"),
-                    lineage,
-                    effective_extras,
-                    f"{input_path.name}:{line_no}",
-                )
-                if marked is not None:
-                    if cfg.strict:
-                        raise ValueError("quarantined Gym record (rights_class or marker)")
-                    # Multiple receipts can describe one restricted episode. Match
-                    # against the same exported identities as validated traces.
-                    for key, blocked in (
-                        ("record_id", blocked_ids),
-                        ("attempt_id", blocked_attempts),
-                    ):
-                        raw_id = marked.get(key)
-                        for value in _as_list(raw_id) or [raw_id]:
-                            if isinstance(value, str) and value.strip():
-                                blocked.add(_defensive_redact(value, effective_extras))
-                                if value != value.strip():
-                                    blocked.add(_defensive_redact(value.strip(), effective_extras))
-                    quarantined += 1
-                    if not oversized:
-                        with contextlib.suppress(ValueError, OverflowError, RecursionError):
-                            split_traces.append(
-                                _parse_and_validate_record(
-                                    marked, extra_secrets=effective_extras, strict=False
-                                )
-                            )
-                    continue
-                if oversized:
-                    skipped_invalid += 1
-                    continue
-                trace = _parse_and_validate_record(
-                    parsed_json, extra_secrets=effective_extras, strict=cfg.strict
-                )
-            except QuarantineLimitError:
-                raise
-            except RecursionError as exc:
-                # No reliable identity remains if the decoder itself ran out of depth.
-                raise ValueError(
-                    f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
-                ) from exc
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"{input_path.name}:{line_no}: invalid UTF-8") from exc
-            except (ValueError, OverflowError) as exc:
-                if cfg.strict:
-                    raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
-                skipped_invalid += 1
-                continue
-
-            split_traces.append(trace)
-            valid_copies[trace.record_id] = valid_copies.get(trace.record_id, 0) + 1
-            kept_index = index_by_record_id.get(trace.record_id)
-            if kept_index is not None:
-                # An older copy may lack the lineage that a fresh harvest carries.
-                parsed_traces[kept_index] = _merge_duplicate_lineage(
-                    parsed_traces[kept_index], trace
-                )
-                duplicates_skipped += 1
-                continue
-            index_by_record_id[trace.record_id] = len(parsed_traces)
-            parsed_traces.append(trace)
 
     unknown_parents = len(lineage.children.keys() - lineage.present)
     blocked_attempts.update(lineage.recover_owners())

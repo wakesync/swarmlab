@@ -25,8 +25,9 @@ never repo-path. The mirror is verified before the study and before every launch
 The tool cannot check that repo_url serves what the mirror holds. Verify a fresh
 mirror clone of repo_url yourself (docs/playbooks/asr_turn_taking_runs.md, section 4).
 Before spending, obtain a signed baseline receipt with the same hostile-cmd list.
-Check that each command fails for the intended reason: any nonzero exit, even
-command not found, counts as a rejection. An exit of zero rejects every patch.
+A trusted checker reports SWARMLAB-HOSTILE-V1 REJECT with exit 42 or
+SWARMLAB-HOSTILE-V1 ACCEPT with exit 0 (patch rejected as vacuous). Require exactly
+one LF-terminated record, empty stderr and clean completion. Anything else is ERROR.
 Without hostile-cmd, live use requires --allow-non-exportable and cannot export.
 Time to best is elapsed to the last improving verdict, null if no improvement over baseline.
 --report --router-events events.jsonl reconciles a shared router log (run_id from
@@ -54,7 +55,6 @@ import math
 import os
 import posixpath
 import random
-import re
 import shlex
 import signal
 import subprocess
@@ -84,6 +84,7 @@ from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX, fp2_bound, fp2_screen_co
 from swarmlab.contracts.hashing import sha256_text
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.models import hostile_set_digest, verify_receipt_signature
+from swarmlab.contracts.witness_output import require_hostile_command
 from swarmlab.rsi import bakeoff
 from swarmlab.rsi.bakeoff import Job, Pack, Row
 from swarmlab.rsi.controlled_ab import sign_test
@@ -199,9 +200,8 @@ class Study(bakeoff.Config):
     @property
     def hostile_mutants(self) -> list[str]:
         commands = self.fleet.get("hostile-cmd", ())
-        for cmd in commands:
-            if not cmd.strip() or re.fullmatch(r"(?:false|exit\s+[+-]?\d+)\s*;?", cmd.strip()):
-                raise ValueError("hostile-cmd must be a real domain check, not a stub")
+        for index, cmd in enumerate(commands):
+            require_hostile_command(("bash", "-c", cmd), index)
         return [sha256_text(shlex.join(("bash", "-c", cmd))) for cmd in commands]
 
     @property

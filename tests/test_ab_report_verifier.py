@@ -582,7 +582,9 @@ class ToyGate(PatchGuardGate):
 
     @property
     def hostile_commands(self) -> tuple[str, ...]:
-        return ("false",)
+        from witness_signing import REJECT_CMD
+
+        return (REJECT_CMD,)
 
 
 class SplitChat(fleet_test.NoteChat):
@@ -611,6 +613,8 @@ def _fleet(
     residue: bool = False,
     tail: bool = False,
 ) -> list[Path]:
+    for worker in workers:
+        worker.signed = True
     blocks: list[Path] = []
     for i in range(6):
         block = root / str(i)

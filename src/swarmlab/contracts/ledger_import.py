@@ -10,16 +10,28 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
+import stat
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from typing import Final, cast
 
 from pydantic import TypeAdapter
 
+from swarmlab.contracts._bounded import (
+    MAX_FILE_BYTES,
+    open_nofollow,
+    read_exact,
+    regular_stream,
+    scan,
+    sync_directory,
+    write_new,
+)
 from swarmlab.contracts.frontier import receipt_replay_key
 from swarmlab.contracts.ledger import (
     ATTEMPTS_DIR,
@@ -47,26 +59,58 @@ from swarmlab.contracts.models import Attempt, ProblemSpec, VerificationReceipt
 
 RELAY_DIR = "relay"
 ARTIFACT_DIRS = ("trajectories", "transcripts")
+# Per directory on import, per table on export.
+MAX_ENTRIES: Final[int] = 1_000_000
+MAX_RECORD_BYTES: Final[int] = 64 * 1024 * 1024
+# An import and an export both hold the whole ledger in memory.
+MAX_LEDGER_BYTES: Final[int] = 4 * 1024 * 1024 * 1024
+MAX_ARTIFACT_DEPTH: Final[int] = 16
+MAX_TIMEOUT_S: Final[float] = 86_400.0
 _BATCHES = TypeAdapter(list[list[str]])
+_RECEIPT_IDS = TypeAdapter(list[str])
 # Import manifest rows in ``meta``: relative path of an imported file -> content hash.
 _MANIFEST = "import:"
 _OLDER_RUNNERS = "stop all older runners and see docs/LEDGER_TRANSACTIONS.md"
 
 
+def _has_directory(path: Path) -> bool:
+    """False if ``path`` is absent. Anything but a real directory is refused."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise LedgerIntegrityError(f"ledger path is not a directory: {path}")
+    return True
+
+
 def _old_files(root: Path) -> dict[str, Path]:
-    """Every file the import covers, keyed by its path relative to the ledger."""
-    return {
-        f"{kind}/{path.name}": path
-        for kind in (*DB_KINDS, RELAY_DIR)
-        if (root / kind).is_dir()
-        for path in sorted((root / kind).glob("*.json"))
-        if path.is_file() and not path.name.startswith(".")
-    }
+    """Every file the import covers, keyed by its path relative to the ledger.
+
+    A symlink, FIFO or directory under a record name is refused, not skipped, so
+    evidence cannot silently go missing. So is a record directory that is not one.
+    """
+    found: dict[str, Path] = {}
+    for kind in (*DB_KINDS, RELAY_DIR):
+        if not _has_directory(root / kind):
+            continue
+        try:
+            entries = scan(root / kind, MAX_ENTRIES)
+        except ValueError as exc:
+            raise LedgerIntegrityError(str(exc)) from exc
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                continue
+            name = f"{kind}/{entry.name}"
+            if not entry.is_file(follow_symlinks=False):
+                raise LedgerIntegrityError(f"record {name} is not a regular file")
+            found[name] = root / kind / entry.name
+    return found
 
 
 def _stamps(root: Path) -> dict[str, tuple[int, int, int, int]]:
     """Cheap change detector that never reads file contents."""
-    stats = {name: path.stat() for name, path in _old_files(root).items()}
+    stats = {name: path.lstat() for name, path in _old_files(root).items()}
     return {
         name: (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         for name, info in stats.items()
@@ -75,6 +119,27 @@ def _stamps(root: Path) -> dict[str, tuple[int, int, int, int]]:
 
 def _digest(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
+
+
+def _read_record(path: Path) -> bytes:
+    try:
+        return read_exact(path, MAX_RECORD_BYTES)
+    except ValueError as exc:
+        raise LedgerIntegrityError(str(exc)) from exc
+
+
+def _capture(root: Path, stamps: Mapping[str, tuple[int, int, int, int]]) -> dict[str, bytes]:
+    """Read every old file, after checking the total size without reading any."""
+    if sum(size for _, size, _, _ in stamps.values()) > MAX_LEDGER_BYTES:
+        raise LedgerIntegrityError(f"old ledger files exceed {MAX_LEDGER_BYTES} bytes")
+    bodies: dict[str, bytes] = {}
+    total = 0
+    for name, path in _old_files(root).items():
+        bodies[name] = _read_record(path)
+        total += len(bodies[name])
+        if total > MAX_LEDGER_BYTES:
+            raise LedgerIntegrityError(f"old ledger files exceed {MAX_LEDGER_BYTES} bytes")
+    return bodies
 
 
 def _decode(
@@ -133,7 +198,7 @@ def _manifest(db: sqlite3.Connection) -> dict[str, str]:
 
 def _check_old_layout(root: Path, manifest: Mapping[str, str]) -> None:
     """Refuse a ledger whose old files were added, edited or deleted after the import."""
-    current = {name: _digest(path.read_bytes()) for name, path in _old_files(root).items()}
+    current = {name: _digest(_read_record(path)) for name, path in _old_files(root).items()}
     changed = sorted(
         name for name in manifest.keys() | current.keys() if manifest.get(name) != current.get(name)
     )
@@ -154,6 +219,14 @@ def ensure_ledger(
     audit: bool = False,
 ) -> None:
     """Import the file ledger once. ``audit`` also compares the old files with the import."""
+    # A NaN deadline never expires, so it would wait forever. NaN fails this comparison.
+    seconds = cast(object, timeout)
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, int | float)
+        or not 0 <= seconds <= MAX_TIMEOUT_S
+    ):
+        raise ValueError(f"timeout must be a number of seconds in [0, {MAX_TIMEOUT_S}]")
     if (root / DB_NAME).exists():
         try:
             with transaction(root, timeout=timeout, check=check) as db:
@@ -166,16 +239,20 @@ def ensure_ledger(
     # Read and validate everything once, before taking the write lock. The captured
     # bytes are what gets validated, stored and hashed.
     stamps = _stamps(root)
-    bodies = {name: path.read_bytes() for name, path in _old_files(root).items()}
+    bodies = _capture(root, stamps)
     attempts, receipts, relay = _decode(bodies)
+    # Grouped once, so the work does not grow with problems times records.
+    receipts_of: dict[str, dict[str, VerificationReceipt]] = {}
+    for receipt in receipts:
+        receipts_of.setdefault(receipt.problem_id, {})[receipt.receipt_id] = receipt
+    attempts_of: dict[str, set[str]] = {}
+    for attempt in attempts:
+        attempts_of.setdefault(attempt.problem_id, set()).add(attempt.attempt_id)
     batches = {
         pid: _ordered_batches(
-            pid,
-            relay.get(pid),
-            {r.receipt_id: r for r in receipts if r.problem_id == pid},
-            {a.attempt_id for a in attempts if a.problem_id == pid},
+            pid, relay.get(pid), receipts_of.get(pid, {}), attempts_of.get(pid, set())
         )
-        for pid in sorted({r.problem_id for r in receipts} | set(relay))
+        for pid in sorted(receipts_of.keys() | relay.keys())
     }
     owner = {r.receipt_id: r.attempt_id for r in receipts}
     manifest = {name: _digest(raw) for name, raw in bodies.items()}
@@ -238,7 +315,7 @@ def _niche_conflict(name: str, names: Collection[str]) -> str | None:
     return None
 
 
-def _write_new(out: Path, name: str, body: bytes) -> None:
+def _write_new(out: Path, name: str, body: bytes, *, durable: bool = True) -> None:
     """Create ``out/name`` without following a symlink or replacing a file."""
     parent = out
     for part in PurePosixPath(name).parts[:-1]:
@@ -246,8 +323,57 @@ def _write_new(out: Path, name: str, body: bytes) -> None:
         if parent.is_symlink():
             raise ValueError(f"export path must not contain a symlink: {parent}")
         parent.mkdir(exist_ok=True)
-    with (out / name).open("xb") as handle:
-        handle.write(body)
+    write_new(out / name, body, durable=durable)
+
+
+def _check_table_sizes(db: sqlite3.Connection) -> None:
+    """Bound every row and the total an export loads, before loading any of them."""
+    total = 0
+    for table, column in (("records", "body"), ("batches", "receipt_ids"), ("niches", "body")):
+        # ``length`` counts characters of text, but never reads the content of a blob.
+        count, size, largest = db.execute(
+            "SELECT count(*), coalesce(sum(size), 0), coalesce(max(size), 0) FROM ("
+            f"SELECT CASE typeof({column}) WHEN 'blob' THEN length({column}) "
+            f"ELSE length(CAST({column} AS BLOB)) END AS size FROM {table})"
+        ).fetchone()
+        if largest > MAX_RECORD_BYTES:
+            raise ValueError(f"a row in {table} exceeds {MAX_RECORD_BYTES} bytes")
+        total += int(size)
+        if count > MAX_ENTRIES or total > MAX_LEDGER_BYTES:
+            raise ValueError(
+                f"ledger exceeds {MAX_ENTRIES} rows in {table} or {MAX_LEDGER_BYTES} bytes"
+            )
+
+
+def _blob(value: object, label: str) -> bytes:
+    # SQLite columns are untyped, and ``bytes(n)`` would allocate ``n`` zero bytes.
+    if not isinstance(value, bytes):
+        raise LedgerIntegrityError(f"{label} is not stored as bytes")
+    return value
+
+
+@contextmanager
+def _staged(out: Path, *, durable: bool) -> Generator[Path]:
+    """Yield a sibling directory that becomes ``out`` only if the block succeeds.
+
+    The rename replaces nothing but an empty directory, so an interrupted export
+    is never mistaken for a complete ledger.
+    """
+    out = out.absolute()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = out.parent / f".{secrets.token_hex(16)}.export"
+    stage.mkdir()
+    try:
+        yield stage
+        if durable:
+            for folder, _, _ in os.walk(stage):
+                sync_directory(Path(folder))
+        os.rename(stage, out)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    if durable:
+        sync_directory(out.parent.resolve())
 
 
 @dataclass(frozen=True)
@@ -266,9 +392,16 @@ def _stopped(db: sqlite3.Connection) -> list[str]:
 
 
 def export_ledger(
-    root: Path, out: Path, *, skip_unsafe_niches: bool = False, drop_stops: bool = False
+    root: Path,
+    out: Path,
+    *,
+    skip_unsafe_niches: bool = False,
+    drop_stops: bool = False,
+    durable: bool = True,
 ) -> ExportResult:
     """Write the one-file-per-record layout to ``out``, which must be new or empty.
+
+    ``out`` appears complete or not at all. ``durable`` also syncs it to disk.
 
     Niche archives keep their path relative to the ledger. A key that is unsafe or
     collides, such as the absolute path of an archive outside the ledger, raises
@@ -281,9 +414,14 @@ def export_ledger(
     """
     if out.is_symlink():
         raise ValueError(f"export directory must not be a symlink: {out}")
-    if out.exists() and any(out.iterdir()):
-        raise ValueError(f"export directory is not empty: {out}")
+    if out.exists():
+        if any(out.iterdir()):
+            raise ValueError(f"export directory is not empty: {out}")
+        if out.samefile(Path.cwd()):
+            # Replacing it would leave the caller's shell in a deleted directory.
+            raise ValueError("export directory must not be the current directory")
     with transaction(root) as db:
+        _check_table_sizes(db)
         records = db.execute("SELECT kind, id, body FROM records").fetchall()
         batches = db.execute("SELECT problem_id, receipt_ids FROM batches ORDER BY seq").fetchall()
         rows = db.execute("SELECT name, body FROM niches ORDER BY name").fetchall()
@@ -293,46 +431,94 @@ def export_ledger(
             f"cannot export {len(stopped)} stopped quorums: the file layout would let those "
             "patches be measured again (accept with --drop-stops)"
         )
-    niches = {str(name): bytes(body) for name, body in rows}
+    niches = {str(name): _blob(body, f"niche archive {name!r}") for name, body in rows}
     skipped: list[str] = []
     for name in niches:
         if (reason := _niche_conflict(name, niches)) is not None:
             if not skip_unsafe_niches:
                 raise ValueError(f"cannot export niche archive {name!r}: it {reason}")
             skipped.append(name)
-    out.mkdir(parents=True, exist_ok=True)
-    store = LedgerStore(out)
-    paths = {
-        "problems": store.problem_path,
-        "attempts": store.attempt_path,
-        "receipts": store.receipt_path,
-    }
+    # Every stored name is checked before anything is written.
+    files: dict[str, bytes] = {}
     for kind, record_id, body in records:
-        path = paths[kind](record_id)
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(body)
-    relay: dict[str, list[list[str]]] = {}
+        if kind not in DB_KINDS:
+            raise LedgerIntegrityError(f"unknown record kind {kind!r}")
+        name = f"{kind}/{validate_record_id(str(record_id))}.json"
+        files[name] = _blob(body, f"record {name}")
+    relay: dict[str, list[str]] = {}
+    relay_bytes: dict[str, int] = {}
     for problem_id, receipt_ids in batches:
-        relay.setdefault(problem_id, []).append(json.loads(receipt_ids))
-    for problem_id, published in relay.items():
-        path = out / RELAY_DIR / f"{problem_id}.json"
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(json.dumps(published), encoding="utf-8")
-    for name, body in niches.items():
-        if name not in skipped:
-            _write_new(out, name, body)
-    for kind in ARTIFACT_DIRS:
-        if (root / kind).is_dir():
-            # Artifacts are immutable, so a view can share them.
-            shutil.copytree(root / kind, out / kind, copy_function=_link_or_copy)
+        try:
+            published = _RECEIPT_IDS.validate_json(receipt_ids, strict=True)
+        except ValueError as exc:
+            raise LedgerIntegrityError(f"corrupt batch of problem {problem_id!r}") from exc
+        name = f"{RELAY_DIR}/{validate_record_id(str(problem_id))}.json"
+        batch = json.dumps(published)  # ASCII, so characters are bytes.
+        # Two bytes for the separator, or for the outer brackets of the first batch.
+        relay_bytes[name] = relay_bytes.get(name, 0) + len(batch) + 2
+        if relay_bytes[name] > MAX_RECORD_BYTES:
+            raise ValueError(f"relay file {name} exceeds {MAX_RECORD_BYTES} bytes")
+        relay.setdefault(name, []).append(batch)
+    files.update((name, f"[{', '.join(parts)}]".encode()) for name, parts in relay.items())
+    files.update((name, body) for name, body in niches.items() if name not in skipped)
+    # Everything assembled here counts: records, relay separators and niche archives.
+    if sum(map(len, files.values())) > MAX_LEDGER_BYTES:
+        raise LedgerIntegrityError(f"exported ledger files exceed {MAX_LEDGER_BYTES} bytes")
+    with _staged(out, durable=durable) as stage:
+        for name, body in files.items():
+            _write_new(stage, name, body, durable=durable)
+        for kind in ARTIFACT_DIRS:
+            if _has_directory(root / kind):
+                _share_tree(root / kind, stage / kind, durable=durable)
     return ExportResult(skipped, stopped)
 
 
-def _link_or_copy(src: str, dst: str) -> None:
+def _share_tree(source: Path, target: Path, *, durable: bool) -> None:
+    """Share a tree of regular files. A symlink or special file inside it is refused."""
+    left = MAX_ENTRIES
+    pending = [(source, target, 1)]
+    while pending:
+        folder, out, depth = pending.pop()
+        if depth > MAX_ARTIFACT_DEPTH:
+            raise ValueError(f"artifact directory is nested too deeply: {folder}")
+        out.mkdir()
+        entries = scan(folder, left)
+        left -= len(entries)
+        for entry in entries:
+            path = folder / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                pending.append((path, out / entry.name, depth + 1))
+            elif entry.is_file(follow_symlinks=False):
+                _link_or_copy(path, out / entry.name, durable=durable)
+            else:
+                raise ValueError(f"artifact is not a regular file: {path}")
+
+
+def _link_or_copy(src: Path, dst: Path, *, durable: bool) -> None:
+    # Artifacts are immutable, so a view can share them.
     try:
         os.link(src, dst, follow_symlinks=False)
+    except FileExistsError:
+        raise
     except OSError:
-        shutil.copy2(src, dst, follow_symlinks=False)
+        with (
+            regular_stream(open_nofollow(src), src, MAX_FILE_BYTES) as (stream, size),
+            dst.open("xb") as handle,
+        ):
+            # One byte past the size is enough to see a file that is still growing.
+            left = size + 1
+            while left and (chunk := stream.read(min(left, 1 << 20))):
+                handle.write(chunk)
+                left -= len(chunk)
+            if left != 1:
+                raise ValueError(f"file changed while it was read: {src}") from None
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        shutil.copystat(src, dst, follow_symlinks=False)
+    else:
+        if not stat.S_ISREG(dst.lstat().st_mode):
+            raise ValueError(f"artifact is not a regular file: {src}")
 
 
 @contextmanager
@@ -346,7 +532,7 @@ def file_view(root: Path) -> Generator[Path]:
         try:
             # File readers never open niche archives, so one outside the ledger is no error.
             # They also never decide whether a patch may be measured again.
-            export_ledger(root, view, skip_unsafe_niches=True, drop_stops=True)
+            export_ledger(root, view, skip_unsafe_niches=True, drop_stops=True, durable=False)
         except LedgerNotMigratedError:
             view = root
         yield view

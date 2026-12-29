@@ -133,7 +133,7 @@ proc = subprocess.run(['bash', '-c', args[-1]], cwd=work, capture_output=True,
                       env={{'PATH': os.defpath, 'HOME': work, 'GIT_CONFIG_NOSYSTEM': '1',
                            'GIT_CONFIG_GLOBAL': os.devnull}})
 rc = proc.returncode
-print(json.dumps(dict(run_id='fc-int', node='mock', network_mode='none', guest_uid=1000,
+print(json.dumps(dict(run_id='fc-int-' + os.urandom(8).hex(), node='mock', network_mode='none', guest_uid=1000,
                       rootfs_read_only=True, network_interfaces=0, firecracker_rc=0,
                       exit_code=rc, stdout=proc.stdout.decode(errors='replace'),
                       stderr=proc.stderr.decode(errors='replace'),
@@ -376,7 +376,9 @@ def test_live_agent_intended_new_file_verified_on_independent_daemon(
         ("write_file", {"path": "notes/plan.txt", "content": "raised to nine\n"}),
         ("finish", {"summary": "nine"}),
     ]
-    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    from witness_signing import REJECT
+
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,)))
     outcome = _agent(cluster, tmp_path, script, gate).run()
     assert outcome.status == "submitted", outcome.error
     assert outcome.attempt is not None and outcome.receipt is not None

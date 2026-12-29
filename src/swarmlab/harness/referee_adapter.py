@@ -9,7 +9,6 @@ unexpected error inside the adapter fails safe to ``CONTINUE`` with
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -19,6 +18,7 @@ from typing import TypeGuard, cast
 from swarmlab.contracts import MetricDirection, ToolStep
 from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.core.referee import BenchSample, RefereeConfig, RefereeDecision
+from swarmlab.harness._bounded import loads
 from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
@@ -82,10 +82,6 @@ def _finite_float(value: object) -> float | None:
     return None
 
 
-def _reject_json_constant(name: str) -> object:
-    raise ValueError(f"non-finite constant {name}")
-
-
 def _truncate_field(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -136,7 +132,7 @@ def _parse_json_bench_output(
             candidates.append(line_stripped)
     for candidate in candidates:
         try:
-            parsed: object = json.loads(candidate, parse_constant=_reject_json_constant)
+            parsed: object = loads(candidate)
         except (ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
@@ -151,7 +147,7 @@ def _parse_json_bench_output(
 def _parse_bench_output(
     text: str, *, fallback_baseline: float | None
 ) -> tuple[float, float | None] | None:
-    if type(text) is not str or not text.strip():
+    if type(text) is not str or len(text) > 1048576 or not text.strip():
         return None
     current, baseline = parse_reference_bench_output(text)
     if current is not None:
@@ -161,7 +157,7 @@ def _parse_bench_output(
     if _BENCH_LINE_HINT.search(text):
         return None
     json_parsed = _parse_json_bench_output(text, fallback_baseline=fallback_baseline)
-    if json_parsed is not None:
+    if json_parsed is not None or re.search(r'\{\s*"', text):
         return json_parsed
     match = _DELTA_PCT_RE.search(text)
     if match is not None:
@@ -186,6 +182,8 @@ def extract_bench_samples(
     require_paired_baseline: bool = False,
 ) -> tuple[BenchSample, ...]:
     """Extract valid advisory :class:`BenchSample` records from episode ``ToolStep``s."""
+    if type(current_turn) is not int or not 0 <= current_turn <= 1000000 or len(steps) > 100000:
+        raise ValueError("invalid episode bounds")
     max_turn = max(0, current_turn) if type(current_turn) is int else 0
     fallback = None if require_paired_baseline else baseline_metric
     llm_turns_seen = 0
@@ -229,6 +227,13 @@ def steps_to_recent_dicts(
     max_field_chars: int = _MAX_STEP_FIELD_CHARS,
 ) -> tuple[dict[str, object], ...]:
     """Convert the most recent ``ToolStep`` entries to bounded JSON-safe dicts."""
+    if (
+        type(max_steps) is not int
+        or not 0 <= max_steps <= 4096
+        or type(max_field_chars) is not int
+        or not 1 <= max_field_chars <= 1048576
+    ):
+        raise ValueError("invalid excerpt limits")
     if max_steps <= 0:
         return ()
     tail = steps[-max_steps:]

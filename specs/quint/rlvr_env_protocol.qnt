@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/rlvr_env.py, src/swarmlab/rlvr/env_server.py
-// last_checked_digest: aee43f56265fab5cc994055934d7f9b965b78e393fde74485d7c5006529c69be
+// last_checked_digest: 51c5b6131c9fbaf61275b15a2e44d5dac751507087e5802da118ea67ef94fccf
 // One registered environment, two turns. The registry lock serializes events; remote calls
 // run outside it. Capacity, reset and server shutdown are in rlvr_session_lifecycle.
 module rlvr_env_protocol {

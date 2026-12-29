@@ -29,6 +29,7 @@ from swarmlab.contracts.models import (
     Verdict,
     VerificationReceipt,
 )
+from swarmlab.contracts.witness_output import hostile_observation
 from swarmlab.core.sandbox_witness import Attempt as State
 from swarmlab.core.sandbox_witness import attempt_step, run_observation
 
@@ -61,13 +62,13 @@ _SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
 _EVIDENCE = {
     "untested": EvidenceLevel.UNTESTED,
     "limited": EvidenceLevel.LIMITED,
-    "oracle": EvidenceLevel.VERIFIED_ORACLE,
 }
 _MUTANT_REASONS = {
     "weaker": "ran without the primary run's security acceptance (failing closed)",
     "timeout": "timed out (inconclusive, failing closed)",
     "cut": "output was cut (inconclusive, failing closed)",
-    "zero": "was accepted (exit 0)",
+    "accepted": "was accepted (exit 0)",
+    "inconclusive": "inconclusive",
     "killed": "was killed (inconclusive, failing closed)",
 }
 
@@ -154,7 +155,11 @@ def _check_label(output: ExecutionOutput, backend: ExecutionBackend) -> None:
 
 
 def _report(
-    s: State, output: ExecutionOutput, problem: ProblemSpec, backend: ExecutionBackend
+    s: State,
+    output: ExecutionOutput,
+    problem: ProblemSpec,
+    backend: ExecutionBackend,
+    command: tuple[str, ...],
 ) -> State:
     """Report how the primary verifier or a hostile mutant ended.
 
@@ -166,6 +171,17 @@ def _report(
     seen = run_observation(
         returncode=output.returncode, timed_out=output.timed_out, truncated=output.is_truncated
     )
+    if s.phase == "mutant" and seen in ("zero", "nonzero"):
+        # Preserve the specific cut, timeout and killed observations for diagnostics.
+        seen = hostile_observation(
+            command,
+            output.stdout,
+            stderr=output.stderr,
+            exit_code=output.returncode,
+            timed_out=output.timed_out,
+            truncated=output.is_truncated,
+            clean=True,
+        )
     if (
         s.phase == "primary"
         and problem.problem_id in FP2_IDS
@@ -301,11 +317,9 @@ def verify_attempt(
     With ``anti_vacuity`` set, the Witness also rejects the candidate as
     ``REJECTED_VACUOUS`` when Surface B static checks fail on the patch or the
     post-patch Dafny sources, when an expected target is not reported as
-    passed, or when any Surface C hostile command exits 0 after the primary
-    verifier passed. ``evidence_level`` is always capped by
-    :func:`swarmlab.contracts.invariants.max_evidence_level`, and
-    ``VERIFIED_ORACLE`` is only stamped when ``anti_vacuity`` ran at least one
-    hostile command.
+    passed, or when a Surface C judge explicitly admits a mutant. Inconclusive
+    checks give ERROR. These unsigned receipts never exceed LIMITED, even when
+    every configured mutant was proven rejected inside a security-accepted jail.
     """
     if problem.problem_id in FP2_IDS:
         from dataclasses import replace
@@ -322,6 +336,7 @@ def verify_attempt(
     s = attempt_step(State(_sha(attempt.patch_diff)), "begin", str(len(hostile)))
     output: ExecutionOutput | None = None
     metric = None
+    mutant_exit: int | None = None
     metrics: dict[str, float] = {}
     failure = None
     try:
@@ -381,9 +396,12 @@ def verify_attempt(
                                 failure = "replay error: another patch was applied"
                         case "primary":
                             output = run(problem.verifier.command)
-                            s = _report(s, output, problem, backend)
+                            s = _report(s, output, problem, backend, problem.verifier.command)
                         case _:
-                            s = _report(s, run(hostile[s.held]), problem, backend)
+                            command = hostile[s.held]
+                            mutant = run(command)
+                            mutant_exit = mutant.returncode
+                            s = _report(s, mutant, problem, backend, command)
         if s.phase == "judge":
             assert output is not None
             passing = _judge(problem, output, anti_vacuity) if s.primary == "zero" else {}
@@ -391,6 +409,10 @@ def verify_attempt(
             if s.verdict == "pass":
                 metrics = passing
                 metric = metrics[problem.verifier.metric_key]
+            elif s.verdict == "error":
+                failure = (
+                    f"hostile mutant #{s.held} {_MUTANT_REASONS[s.mutant]} (exit {mutant_exit})"
+                )
             elif s.verdict == "timeout":
                 failure = "verifier timed out"
             elif s.verdict == "fail":

@@ -23,6 +23,7 @@ from swarmlab.core.referee import (
     combine_gates,
     evaluate_gate1,
 )
+from swarmlab.harness._bounded import loads
 from swarmlab.harness.freehand import neutralize_prompt_labels
 from swarmlab.harness.scrub import scrub_text
 
@@ -69,7 +70,7 @@ def parse_reference_bench_output(text: str) -> tuple[float | None, float | None]
     nonnegative number yields ``None`` for that side; on any malformed side both are
     ``None`` so callers never compare a half-parsed pair.
     """
-    if type(text) is not str:
+    if type(text) is not str or len(text) > 1048576:
         return None, None
     found: dict[str, float | None] = {}
     for match in _BENCH_LINE.finditer(text):
@@ -85,14 +86,14 @@ def parse_reference_bench_output(text: str) -> tuple[float | None, float | None]
 
 def parse_gate2_response(raw: str) -> Gate2Verdict:
     """Strict single-JSON-object parser. Anything else is an invalid verdict."""
-    if type(raw) is not str or not raw.strip() or len(raw) > _MAX_RAW_RESPONSE:
+    if type(raw) is not str or len(raw) > _MAX_RAW_RESPONSE or not raw.strip():
         return _INVALID
     text = raw.strip()
     fence = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", text, re.DOTALL)
     if fence:
         text = fence.group(1).strip()
     try:
-        data: object = json.loads(text, parse_constant=_reject_constant)
+        data: object = loads(text)
     except (ValueError, RecursionError):
         return _INVALID
     if not isinstance(data, dict):
@@ -109,10 +110,6 @@ def parse_gate2_response(raw: str) -> Gate2Verdict:
         return _INVALID
     clean, _ = scrub_text(reason)
     return Gate2Verdict(_ACTIONS[action], confidence, clean[:_MAX_REASON_CHARS])
-
-
-def _reject_constant(name: str) -> object:
-    raise ValueError(f"non-finite constant {name}")
 
 
 def _bounded(text: str, limit: int) -> str:
@@ -157,6 +154,16 @@ class TwoGateReferee:
             raise ValueError("judge must be callable")
 
     def gate1(self, snapshot: EpisodeSnapshot) -> Gate1Signal:
+        counters = (snapshot.turn, snapshot.tool_calls, snapshot.turns_without_edit)
+        if (
+            any(type(n) is not int or not 0 <= n <= 1000000 for n in counters)
+            or any(
+                type(n) is not int or not 1 <= n <= 1000000
+                for n in (snapshot.max_turns, snapshot.stall_min_samples)
+            )
+            or len(snapshot.bench_samples) > 100000
+        ):
+            raise ValueError("invalid episode bounds")
         return evaluate_gate1(
             self.config,
             turn=snapshot.turn,
