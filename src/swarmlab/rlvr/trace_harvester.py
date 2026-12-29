@@ -297,7 +297,7 @@ def compute_record_id(attempt_id: str, receipt_id: str | None) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-KeyCheck = Literal["unsigned", "unpinned", "pinned"]
+type KeyCheck = Literal["unsigned", "unpinned", "pinned"]
 # Weakest first. A summary shows the weakest value among its positive records.
 KEY_CHECKS: Final[tuple[KeyCheck, ...]] = ("unsigned", "unpinned", "pinned")
 KEY_CHECK_NOTES: Final[dict[KeyCheck, str]] = {
@@ -330,7 +330,10 @@ def require_witness_keys(keys: object) -> None:
 
 def weakest_key_check(checks: Iterable[KeyCheck]) -> KeyCheck:
     present = set(checks)
-    return next((check for check in KEY_CHECKS if check in present), "unsigned")
+    for check in KEY_CHECKS:
+        if check in present:
+            return check
+    return "unsigned"
 
 
 def _support(
@@ -1306,7 +1309,8 @@ class HarvestedTrace:
 
 def key_check_summary(counts: Mapping[KeyCheck, int]) -> dict[str, object]:
     """The weakest key check among positive records, what it means, and the counts."""
-    weakest = next((check for check in KEY_CHECKS if counts.get(check)), None)
+    present: list[KeyCheck] = [check for check in KEY_CHECKS if counts.get(check)]
+    weakest = present[0] if present else None
     return {
         "witness_key_check": weakest,
         "witness_key_check_note": KEY_CHECK_NOTES[weakest] if weakest else "No positive records.",
