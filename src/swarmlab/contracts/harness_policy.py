@@ -10,6 +10,7 @@ replacement puts back both the file and its ``.bak``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import tempfile
@@ -19,6 +20,7 @@ from typing import Final, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from swarmlab.contracts._bounded import MAX_FILE_BYTES, open_nofollow, regular_stream
 from swarmlab.contracts.hashing import canonical_sha256
 
 __all__ = [
@@ -38,6 +40,7 @@ __all__ = [
 ]
 
 MAX_POLICY_BYTES: Final[int] = 64 * 1024
+_MAX_WRITE_BYTES: Final[int] = 64 * 1024 * 1024
 
 type PlanningMode = Literal["none", "structured_hypothesis", "profile_first", "plan_then_edit"]
 type FeedbackStyle = Literal[
@@ -49,7 +52,8 @@ type ReasoningEffort = Literal["none", "low", "medium", "high"]
 class HarnessPolicy(BaseModel):
     """One complete, content-addressed configuration of the agent loop."""
 
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+    # Strict, so ``True`` is not a turn count and ``"no"`` is not a flag.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True, strict=True)
 
     schema_version: Literal["swarmlab.harness-policy.v1"] = "swarmlab.harness-policy.v1"
     system_strategy: str = Field(default="", max_length=2000)
@@ -132,6 +136,14 @@ def _reject_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant rejected: {token!r}")
 
 
+def _finite_float(token: str) -> float:
+    # ``1e999`` is valid JSON syntax but parses to infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON number overflows the finite float range")
+    return value
+
+
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
@@ -141,10 +153,21 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def loads_strict_json(raw: str) -> object:
-    """Parse JSON, refusing duplicate keys, NaN/Infinity and excessive nesting."""
+def loads_strict_json(raw: str, *, finite: bool = False) -> object:
+    """Parse JSON, refusing duplicate keys, NaN/Infinity, deep nesting and huge text.
+
+    ``finite`` also refuses numbers such as ``1e999`` that overflow to infinity. It is
+    off by default because some callers classify those numbers themselves.
+    """
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError(f"JSON text exceeds {MAX_FILE_BYTES} characters")
     try:
-        return json.loads(raw, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs)
+        return json.loads(
+            raw,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float if finite else None,
+            object_pairs_hook=_unique_pairs,
+        )
     except RecursionError as exc:
         raise ValueError("JSON nesting depth exceeded") from exc
 
@@ -159,26 +182,18 @@ def refuse_symlinks(path: Path) -> None:
 def read_regular_file(path: Path, *, max_bytes: int) -> bytes:
     """Read a bounded regular file. Raises ``FileNotFoundError`` only when it is absent."""
     refuse_symlinks(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_nofollow(path)
     except FileNotFoundError:
         raise
     except OSError as exc:
         raise ValueError(f"unable to open file {path}: {exc.strerror}") from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"path is not a regular file: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(fd, 65_536):
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"file exceeds {max_bytes} bytes: {path}")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
+    with regular_stream(fd, path, max_bytes) as (stream, _):
+        # An append-only file may grow after fstat, so the limit applies to the read too.
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"file exceeds {max_bytes} bytes: {path}")
+    return data
 
 
 def fsync_dir(directory: Path) -> None:
@@ -192,18 +207,27 @@ def fsync_dir(directory: Path) -> None:
 
 
 def write_file_atomic(path: Path, data: bytes) -> None:
-    """Replace ``path`` atomically and fsync both the file and its directory."""
+    """Replace ``path`` atomically (mode 0644) and fsync both the file and its directory."""
+    if len(data) > _MAX_WRITE_BYTES:
+        raise ValueError(f"output exceeds {_MAX_WRITE_BYTES} bytes: {path}")
     refuse_symlinks(path)
-    if path.exists() and not path.is_file():
+    try:
+        regular = stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        regular = True
+    if not regular:
         raise ValueError(f"path is not a regular file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(data)
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         refuse_symlinks(path)
         os.replace(tmp, path)
     finally:
@@ -255,7 +279,7 @@ def load_harness_policy(path: Path | str) -> HarnessPolicy:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"harness policy is not valid UTF-8: {file_path}") from exc
-    parsed = loads_strict_json(text)
+    parsed = loads_strict_json(text, finite=True)
     if not isinstance(parsed, dict):
         raise ValueError(f"harness policy must be a JSON object: {file_path}")
     return HarnessPolicy.model_validate(cast(dict[str, object], parsed), strict=True)

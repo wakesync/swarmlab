@@ -78,10 +78,12 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Final
 
+from swarmlab.contracts._bounded import require_int, require_len
 from swarmlab.contracts.ledger import LedgerIntegrityError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
@@ -106,13 +108,37 @@ __all__ = [
 ]
 
 
+MAX_FRONTIER_RECORDS: Final[int] = 1_000_000
+MAX_PERMUTATIONS: Final[int] = 1024
+# Any practical integer seed is valid. This only bounds the work to hash it.
+_MAX_SEED_BITS: Final[int] = 1024
+
+
 class FrontierDeterminismError(AssertionError):
     """Raised when permuted inputs produce a different frontier snapshot."""
 
 
-def _require_finite(name: str, value: float) -> None:
-    if not math.isfinite(value):
+def _require_finite(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a number")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite, got an integer beyond float range") from exc
+    if not finite:
         raise ValueError(f"{name} must be finite, got {value!r}")
+
+
+def _require_direction(direction: object) -> None:
+    # A plain string would otherwise fall through to MAXIMIZE and invert a ranking.
+    if not isinstance(direction, MetricDirection):
+        raise ValueError("direction must be a MetricDirection")
+
+
+def _require_replay_bounds(permutations: object, seed: object) -> None:
+    require_int("permutations", permutations, 0, MAX_PERMUTATIONS)
+    if type(seed) is not int or seed.bit_length() > _MAX_SEED_BITS:
+        raise ValueError(f"seed must be an integer of at most {_MAX_SEED_BITS} bits")
 
 
 def compute_marginal_delta(
@@ -132,6 +158,7 @@ def compute_marginal_delta(
     A genuine improvement whose delta overflows to infinity raises
     :class:`ValueError` (fail closed) instead of crediting a non-finite value.
     """
+    _require_direction(direction)
     _require_finite("candidate", candidate)
     if current_best is None:
         return 0.0
@@ -206,6 +233,14 @@ def _dedupe_receipts(
     return by_id
 
 
+def _total_credit(deltas: Sequence[float]) -> float:
+    """Sum finite deltas. Fail closed when the total leaves the float range."""
+    try:
+        return math.fsum(deltas)
+    except OverflowError as exc:
+        raise ValueError("total marginal delta overflowed; metrics are out of range") from exc
+
+
 def compute_frontier(
     problem: ProblemSpec,
     attempts: Sequence[Attempt],
@@ -220,7 +255,10 @@ def compute_frontier(
     checks but before selecting a winner for each attempt. Excluded receipts
     earn no passes or credit; their attempts still count toward totals.
     """
+    require_len("attempts", attempts, MAX_FRONTIER_RECORDS)
+    require_len("receipts", receipts, MAX_FRONTIER_RECORDS)
     direction = problem.verifier.direction
+    _require_direction(direction)
     baseline = problem.baseline_metric
     if baseline is not None:
         _require_finite("baseline_metric", baseline)
@@ -285,7 +323,7 @@ def compute_frontier(
             total_attempts=tally.total_attempts,
             passed_attempts=tally.passed_attempts,
             frontier_advances=len(tally.deltas),
-            total_marginal_delta=math.fsum(tally.deltas),
+            total_marginal_delta=_total_credit(tally.deltas),
         )
         for contributor_id, tally in sorted(tallies.items())
     )
@@ -319,8 +357,7 @@ def verify_frontier_determinism(
     seeded shuffles. Returns the snapshot on success and raises
     :class:`FrontierDeterminismError` on any mismatch.
     """
-    if permutations < 0:
-        raise ValueError("permutations must be >= 0")
+    _require_replay_bounds(permutations, seed)
 
     def replay(
         ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]
@@ -334,17 +371,19 @@ def verify_frontier_determinism(
         )
 
     reference = replay(attempts, receipts)
-    rng = random.Random(seed)
-    orders: list[tuple[list[Attempt], list[VerificationReceipt]]] = [
-        (list(reversed(attempts)), list(reversed(receipts)))
-    ]
-    for _ in range(permutations):
-        shuffled_attempts = list(attempts)
-        shuffled_receipts = list(receipts)
-        rng.shuffle(shuffled_attempts)
-        rng.shuffle(shuffled_receipts)
-        orders.append((shuffled_attempts, shuffled_receipts))
-    for index, (ordered_attempts, ordered_receipts) in enumerate(orders):
+
+    def orders() -> Iterator[tuple[list[Attempt], list[VerificationReceipt]]]:
+        # One order at a time, so memory does not grow with ``permutations``.
+        yield list(reversed(attempts)), list(reversed(receipts))
+        rng = random.Random(seed)
+        for _ in range(permutations):
+            shuffled_attempts = list(attempts)
+            shuffled_receipts = list(receipts)
+            rng.shuffle(shuffled_attempts)
+            rng.shuffle(shuffled_receipts)
+            yield shuffled_attempts, shuffled_receipts
+
+    for index, (ordered_attempts, ordered_receipts) in enumerate(orders()):
         candidate = replay(ordered_attempts, ordered_receipts)
         if candidate != reference:
             raise FrontierDeterminismError(
@@ -369,6 +408,7 @@ def replay_frontier(
     :func:`verify_frontier_determinism`. Any integrity, lineage, or
     order-dependence failure raises instead of returning a snapshot.
     """
+    _require_replay_bounds(permutations, seed)
     problem = store.load_problem(problem_id)
     attempts = store.list_attempts(problem_id)
     receipts = store.list_receipts(problem_id=problem_id)

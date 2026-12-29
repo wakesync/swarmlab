@@ -2,6 +2,8 @@
 
 import re
 
+# Larger than any artifact that callers screen as one text.
+_MAX_SCREEN_CHARS = 16 * 1024 * 1024
 _CLOSED = re.compile(
     r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|(?<!olm)o[1-9]|"
     r"openai|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
@@ -42,7 +44,9 @@ def _normalize(value: object) -> str:
 
 
 def is_closed_model(value: object) -> bool:
-    return bool(_CLOSED.search(_normalize(value)))
+    """Text too large to screen counts as closed."""
+    text = value if isinstance(value, str) else str(value)
+    return len(text) > _MAX_SCREEN_CHARS or bool(_CLOSED.search(_normalize(text)))
 
 
 def open_identity(value: object) -> str | None:

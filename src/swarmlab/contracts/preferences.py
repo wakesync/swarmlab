@@ -4,14 +4,23 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from typing import Final, cast
 
+from swarmlab.contracts._bounded import require_len
 from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.contracts.models import MetricDirection, TrajectoryRecord, Verdict
+
+MAX_PREFERENCE_RECORDS: Final[int] = 50_000
+# Pairs grow with the square of a group, so they are counted before any is built.
+MAX_PREFERENCE_PAIRS: Final[int] = 1_000_000
+MAX_PREFERENCE_CHARS: Final[int] = 512 * 1024 * 1024
 
 
 def preference_lines(
     prepared: Sequence[TrajectoryRecord], direction: MetricDirection | Mapping[str, MetricDirection]
 ) -> list[str]:
+    require_len("trajectories", prepared, MAX_PREFERENCE_RECORDS)
+    considered = 0
     grouped: dict[tuple[str, str, str], list[TrajectoryRecord]] = defaultdict(list)
     for rec in prepared:
         grouped[(rec.problem_id, rec.base_sha, rec.prompt_sha256)].append(rec)
@@ -25,6 +34,9 @@ def preference_lines(
             if metric is not None:
                 passes.append((rec, metric))
         non_passes = [rec for rec in ordered if rec.verdict is not Verdict.PASS]
+        considered += len(passes) * len(non_passes) + len(passes) * (len(passes) - 1) // 2
+        if considered > MAX_PREFERENCE_PAIRS:
+            raise ValueError(f"preference pairs exceed {MAX_PREFERENCE_PAIRS}")
         candidates: list[tuple[TrajectoryRecord, TrajectoryRecord, str, float | None]] = []
         for winner, w_metric in passes:
             for loser in non_passes:
@@ -32,6 +44,8 @@ def preference_lines(
             for other, o_metric in passes:
                 if _metric_beats(w_metric, o_metric, problem_direction):
                     margin = round(abs(w_metric - o_metric), 12)
+                    if not math.isfinite(margin):
+                        raise ValueError("metric margin overflowed; metrics are out of range")
                     candidates.append((winner, other, "metric", margin))
         for winner, loser, kind, margin in candidates:
             if winner.patch_diff == loser.patch_diff:
@@ -73,7 +87,15 @@ def preference_lines(
             )
             pairs.append((sort_key, pair_payload))
     pairs.sort(key=lambda item: item[0])
-    return [json.dumps(item[1], sort_keys=True) for item in pairs]
+    lines: list[str] = []
+    total = 0
+    for _, payload in pairs:
+        line = json.dumps(payload, sort_keys=True, allow_nan=False)
+        total += len(line)
+        if total > MAX_PREFERENCE_CHARS:
+            raise ValueError(f"preference output exceeds {MAX_PREFERENCE_CHARS} characters")
+        lines.append(line)
+    return lines
 
 
 def _resolve_direction(
@@ -82,9 +104,12 @@ def _resolve_direction(
 ) -> MetricDirection:
     if isinstance(direction, MetricDirection):
         return direction
-    resolved = direction.get(problem_id)
+    resolved = cast(object, direction.get(problem_id))
     if resolved is None:
         raise ValueError(f"No metric direction supplied for problem {problem_id!r}")
+    # A plain string would otherwise rank as MINIMIZE.
+    if not isinstance(resolved, MetricDirection):
+        raise ValueError(f"Invalid metric direction for problem {problem_id!r}")
     return resolved
 
 
