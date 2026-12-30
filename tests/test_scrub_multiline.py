@@ -11,13 +11,13 @@ import hashlib
 import json
 import random
 import re
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from cpu_scaling import assert_scales, best_cpu
 from swarmlab.cli import _datasets, main
 from swarmlab.contracts import (
     LedgerStore,
@@ -549,13 +549,18 @@ def test_trace_publish_scrubs_multiline_secrets_and_rejects_unscrubbed_bundle(
     assert not transport.calls
 
 
-def _cpu(fn: Callable[[str], object], text: str) -> float:
-    best = float("inf")
-    for _ in range(2):
-        t0 = time.process_time()
-        fn(text)
-        best = min(best, time.process_time() - t0)
-    return max(best, 0.002)
+def _assert_scrub_scales(
+    fn: Callable[[str], object],
+    small: str,
+    large: str,
+    *,
+    ratio: float,
+    floor: float,
+    label: object,
+) -> float:
+    return assert_scales(
+        lambda: fn(small), lambda: fn(large), ratio=ratio, floor=floor, label=label
+    )
 
 
 _SCALING_SHAPES: dict[str, tuple[str, str, str]] = {
@@ -597,10 +602,9 @@ def test_multiline_scrubbers_scale_linearly_to_one_mebibyte(shape: str) -> None:
         small = prefix + unit * (32_768 // len(unit)) + suffix
         large = prefix + unit * (1_048_576 // len(unit)) + suffix
         # 32x input: linear is ~32x, quadratic is ~1024x.
-        t_small = _cpu(fn, small)
-        t_large = _cpu(fn, large)
-        assert t_large < 2.5, f"{shape} {fn.__name__}: 1 MiB took {t_large:.2f}s"
-        assert t_large / t_small < 96, f"{shape} {fn.__name__}: {t_small:.4f}s -> {t_large:.4f}s"
+        label = f"{shape} {fn.__name__}"
+        t_large = _assert_scrub_scales(fn, small, large, ratio=96, floor=0.192, label=label)
+        assert t_large < 2.5, f"{label}: 1 MiB took {t_large:.2f}s"
 
 
 def test_p0_1_typed_assign_does_not_eat_trailing_kv_pairs() -> None:
@@ -986,27 +990,15 @@ def test_r7_p0_3_python_function_signatures_preserved_and_secrets_preserve_close
     assert find_leaks(tel_b) == 0
 
 
-def _best_seconds(fn: Callable[[str], object], text: str) -> float:
-    """Fastest of three runs. A pause on a shared runner slows one run, not the algorithm."""
-    samples: list[float] = []
-    for _ in range(3):
-        start = time.perf_counter()
-        fn(text)
-        samples.append(time.perf_counter() - start)
-    return min(samples)
-
-
 def test_r7_p1_pct_format_parser_is_linear_without_backtracking() -> None:
     """Deterministic % format parser handles adversarial zero runs in < 10 ms."""
     evil = "password=%" + ("0" * 2000) + "!"
-    t0 = time.perf_counter()
     har, hcount = scrub_text(evil)
-    t1 = time.perf_counter()
     tel, tcount = scrub_telemetry_text(evil)
-    t2 = time.perf_counter()
 
-    assert (t1 - t0) < 0.01, f"scrub_text took {(t1 - t0) * 1000:.2f}ms"
-    assert (t2 - t1) < 0.01, f"scrub_telemetry_text took {(t2 - t1) * 1000:.2f}ms"
+    for fn in (scrub_text, scrub_telemetry_text):
+        seconds = best_cpu(lambda fn=fn: fn(evil))
+        assert seconds < 0.01, f"{fn.__name__} took {seconds * 1000:.2f}ms"
     assert hcount == 1 and "0000" not in har
     assert tcount == 1 and "0000" not in tel
     assert find_leaks(tel) == 0
@@ -1230,13 +1222,8 @@ def test_r8_p1_repeated_non_secret_headers_in_unbroken_token_scale_linearly() ->
     )
     for pat in patterns:
         payload_32k = pat * (32_768 // len(pat))
-        t0 = time.perf_counter()
-        scrub_text(payload_32k)
-        t1 = time.perf_counter()
-        scrub_telemetry_text(payload_32k)
-        t2 = time.perf_counter()
-        har_ms = (t1 - t0) * 1000.0
-        tel_ms = (t2 - t1) * 1000.0
+        har_ms = best_cpu(lambda text=payload_32k: scrub_text(text)) * 1000.0
+        tel_ms = best_cpu(lambda text=payload_32k: scrub_telemetry_text(text)) * 1000.0
         assert har_ms < 200.0, f"scrub_text({pat!r} x 32KB) took {har_ms:.1f}ms"
         assert tel_ms < 200.0, f"scrub_telemetry_text({pat!r} x 32KB) took {tel_ms:.1f}ms"
 
@@ -1244,14 +1231,8 @@ def test_r8_p1_repeated_non_secret_headers_in_unbroken_token_scale_linearly() ->
     pat = "password=a::"
     s_32k = pat * (32_768 // len(pat))
     s_128k = pat * (131_072 // len(pat))
-    t0 = time.perf_counter()
-    scrub_text(s_32k)
-    d_32k = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    scrub_text(s_128k)
-    d_128k = time.perf_counter() - t1
     # 4x input size must scale linearly (~4x), never quadratically (~16x).
-    assert d_128k < max(0.5, d_32k * 8.0), f"non-linear: 32KB={d_32k:.3f}s 128KB={d_128k:.3f}s"
+    _assert_scrub_scales(scrub_text, s_32k, s_128k, ratio=8.0, floor=0.5, label=pat)
 
     # Nested secret assignments inside unbroken/delimited non-secret spans are still caught.
     sec = "s9Km2Pq7" + "xK8wd"
@@ -1378,12 +1359,10 @@ def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
-            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
-            assert d_8k < max(0.25, d_2k * 7.0), (
-                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
-                f"k=8000={d_8k * 1000:.1f}ms"
+            d_8k = _assert_scrub_scales(
+                fn, s_2k, s_8k, ratio=7.0, floor=0.25, label=f"{fn_name}({label})"
             )
+            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
 
 
 def test_r10_p0_different_quote_and_escaped_quote_nesting() -> None:
@@ -1549,12 +1528,10 @@ def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
-            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
-            assert d_8k < max(0.25, d_2k * 7.0), (
-                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
-                f"k=8000={d_8k * 1000:.1f}ms"
+            d_8k = _assert_scrub_scales(
+                fn, s_2k, s_8k, ratio=7.0, floor=0.25, label=f"{fn_name}({label})"
             )
+            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
 
 
 def test_r11_json_integrity_no_corruption_or_dropped_elements() -> None:
@@ -2260,12 +2237,10 @@ def test_issue198_nested_quotes_and_jsonl_scale_linearly() -> None:
             ("scrub_text", scrub_text),
             ("scrub_telemetry_text", scrub_telemetry_text),
         ):
-            d_2k, d_8k = _best_seconds(fn, s_2k), _best_seconds(fn, s_8k)
-            assert d_8k < 1.0, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
-            assert d_8k < max(0.25, d_2k * 7.0), (
-                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
-                f"k=8000={d_8k * 1000:.1f}ms"
+            d_8k = _assert_scrub_scales(
+                fn, s_2k, s_8k, ratio=7.0, floor=0.25, label=f"{fn_name}({label})"
             )
+            assert d_8k < 1.0, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
 
 
 def test_issue198_json_roundtrip_fuzz_deterministic() -> None:
@@ -2584,18 +2559,13 @@ def test_issue198_review_long_unclosed_interpolations_scale_linearly(
 ) -> None:
     """160KB single lines of unclosed openers stay O(N) without a hard lookahead cap."""
 
-    def best(fn: Callable[[str], tuple[str, int]], size: int) -> float:
-        text = unit * (size // len(unit)) + suffix
-        samples: list[float] = []
-        for _ in range(2):
-            start = time.perf_counter()
-            fn(text)
-            samples.append(time.perf_counter() - start)
-        return min(samples)
+    def text(size: int) -> str:
+        return unit * (size // len(unit)) + suffix
 
     for name, fn, _ in _R198_FNS:
-        small, large = best(fn, 40_000), best(fn, 160_000)
-        assert large < max(0.25, small * 8.0), (name, unit, small, large)
+        large = _assert_scrub_scales(
+            fn, text(40_000), text(160_000), ratio=8.0, floor=0.25, label=(name, unit)
+        )
         assert large < 3.0, (name, unit, large)
 
 
@@ -2610,19 +2580,14 @@ def test_issue198_review_long_unclosed_interpolations_scale_linearly(
 def test_issue198_r3_ucs4_unclosed_openers_scale_linearly(head: str, unit: str, tail: str) -> None:
     """Delimiter lookups stay amortized O(1) when the delimiter is absent or out of bounds."""
 
-    def best(fn: Callable[[str], tuple[str, int]], size: int) -> float:
-        text = head + unit * (size // len(unit)) + tail
-        samples: list[float] = []
-        for _ in range(2):
-            start = time.perf_counter()
-            fn(text)
-            samples.append(time.perf_counter() - start)
-        return min(samples)
+    def text(size: int) -> str:
+        return head + unit * (size // len(unit)) + tail
 
     for name, fn, _ in _R198_FNS:
-        t40, t160, t640 = best(fn, 40_000), best(fn, 160_000), best(fn, 640_000)
-        assert t160 < max(0.25, t40 * 7.0), (name, unit, t40, t160)
-        assert t640 < max(0.25, t160 * 7.0), (name, unit, t160, t640)
+        for size in (40_000, 160_000):
+            _assert_scrub_scales(
+                fn, text(size), text(4 * size), ratio=7.0, floor=0.25, label=(name, unit, size)
+            )
 
 
 @pytest.mark.parametrize("sep", ["\n", " ; "])

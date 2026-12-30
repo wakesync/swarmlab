@@ -68,6 +68,8 @@ executionEnvironments = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Test this checkout, even in a worktree that shares another checkout's editable install.
+pythonpath = ["src"]
 addopts = "-q -ra -p no:cacheprovider"
 # Speed markers are assigned in tests/conftest.py. `pytest -m fast` runs the quick
 # subset; the gate still runs everything.

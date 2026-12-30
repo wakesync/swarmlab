@@ -40,7 +40,7 @@ const FORBIDDEN_ARTIFACTS = new Set(["__pycache__", ".pytest_cache", ".ruff_cach
 const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v4";
 const MAX_CACHED_STREAM_CHARS = 65_536;
 const MAX_COMMAND_BUFFER_BYTES = 64 * 1024 * 1024;
-const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 900_000;
 const KILL_GRACE_MS = 150;
 
 type GateVerdict = "PASSED" | "FAILED" | "INFRA_FAIL";

@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from cpu_scaling import assert_scales
 from swarmlab.adapters.flashprove import ImportedEvidence
 from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
 from swarmlab.adapters.flashprove_mirror import (
@@ -2362,16 +2363,6 @@ def test_rust_lexer_confusion_real_flashprove_targets() -> None:
         assert not gate.inspect(p_fast, udiff("proved/fast/simd.rs", simd_rs, after_simd)).ok
 
 
-def _scan_cpu(check: Callable[[], None]) -> float:
-    # Compare the best of three checker CPU samples, independent of host scheduling.
-    best = float("inf")
-    for _ in range(3):
-        start = time.thread_time()
-        check()
-        best = min(best, time.thread_time() - start)
-    return best
-
-
 def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
     for sample in (
         (
@@ -2386,7 +2377,7 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
             expected = frozenset(o for o, c in view.spans if o < pos <= c)
             assert view.opens(pos) == expected, (sample, pos)
 
-    def wide_cost(n: int) -> float:
+    def wide_check(n: int) -> Callable[[], None]:
         wide = "\n".join(f"mod m{i} {{ fn f{i}() {{ let x = {i}; }} }}" for i in range(n))
         wide += "\n#[test] fn t() { assert!(true); }\n"
 
@@ -2396,11 +2387,11 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
             for o, _ in big.spans:
                 _ = big.opens(o)
 
-        return _scan_cpu(check)
+        return check
 
     base_test = "#[test]\nfn t() { my_mac!(); }\n"
 
-    def nested_cost(n: int, *, deep: bool) -> float:
+    def nested_check(n: int, *, deep: bool) -> Callable[[], None]:
         # Closed towers must skip closed spans; excessive nesting must fail closed.
         braces = ("{" * (200 * n) + "}" * (200 * n)) if deep else ("{" * 200 + "}" * 200) * n
         body = braces + "\n" + ("use a::*;\n" * (8 * n)) + base_test
@@ -2408,12 +2399,12 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
         def check() -> None:
             assert rust_tests_preserved(base_test, body) == (not deep)
 
-        return _scan_cpu(check)
+        return check
 
     # Five times the input should cost much less than 25 times the CPU.
-    assert wide_cost(4000) < 12 * wide_cost(800)
+    assert_scales(wide_check(800), wide_check(4000), ratio=12)
     for deep in (False, True):
-        assert nested_cost(250, deep=deep) < 12 * nested_cost(50, deep=deep)
+        assert_scales(nested_check(50, deep=deep), nested_check(250, deep=deep), ratio=12)
 
 
 def test_rust_substantive_token_change_inside_string_with_slashes() -> None:
@@ -2765,7 +2756,7 @@ def test_rust_in_lean_shebang_limit_boundary_and_scaling(
 
     check(large_diff)  # Exercise the real scan deadline before measuring checker CPU.
     monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
-    assert _scan_cpu(lambda: check(large_diff)) < 25 * _scan_cpu(lambda: check(small_diff))
+    assert_scales(lambda: check(small_diff), lambda: check(large_diff), ratio=25)
 
 
 def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
@@ -2865,7 +2856,7 @@ def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
 
     check(d_large)  # Exercise the real scan deadline before measuring checker CPU.
     monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
-    assert _scan_cpu(lambda: check(d_large)) < 20 * _scan_cpu(lambda: check(d_small))
+    assert_scales(lambda: check(d_small), lambda: check(d_large), ratio=20)
 
     # At-limit D=256 scaling check (8x items -> linear, well below 64x).
     s_at = (
@@ -2888,7 +2879,7 @@ def test_rust_delimiter_depth_boundary_pinned_base_and_scaling(
     def preserved(body: str) -> None:
         assert rust_tests_preserved(base_test, body)
 
-    assert _scan_cpu(lambda: preserved(l_at)) < 16 * _scan_cpu(lambda: preserved(s_at))
+    assert_scales(lambda: preserved(s_at), lambda: preserved(l_at), ratio=16)
 
 
 def test_repeated_macro_use_gate_and_scaling(
@@ -2911,10 +2902,10 @@ def test_repeated_macro_use_gate_and_scaling(
     rejected(large)  # Keep the real subprocess check, but do not time interpreter startup.
     monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
     # Six times the attributes should cost about 6x, not 36x, on each path independently.
-    assert _scan_cpu(lambda: rejected(large)) < 12 * _scan_cpu(lambda: rejected(small))
+    assert_scales(lambda: rejected(small), lambda: rejected(large), ratio=12)
     body_s = "#[macro_use]\n" * 500 + "mod a {}\n"
     body_l = "#[macro_use]\n" * 3000 + "mod a {}\n"
-    assert _scan_cpu(lambda: preserved(body_l)) < 9 * _scan_cpu(lambda: preserved(body_s))
+    assert_scales(lambda: preserved(body_s), lambda: preserved(body_l), ratio=9)
 
 
 def _slow_item_start(code: str, pos: int) -> int:

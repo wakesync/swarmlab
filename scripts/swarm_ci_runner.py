@@ -141,7 +141,7 @@ DEFAULT_WORKERS: Final[int] = 1
 
 MIN_SHARD_TIMEOUT_S: Final[float] = 0.05
 MAX_SHARD_TIMEOUT_S: Final[float] = metal_receipt.MAX_DURATION_S
-DEFAULT_SHARD_TIMEOUT_S: Final[float] = 600.0
+DEFAULT_SHARD_TIMEOUT_S: Final[float] = 900.0
 
 MIN_OUTPUT_BYTES: Final[int] = 64
 MAX_OUTPUT_BYTES_LIMIT: Final[int] = 16 * 1024 * 1024

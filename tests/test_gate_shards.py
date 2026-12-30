@@ -120,7 +120,7 @@ def test_slow_files_that_once_overloaded_shards_are_measured() -> None:
     assert min(costs.values()) > 10 * gate.DEFAULT_TEST_SECONDS, costs
 
 
-@pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1"])
+@pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1", "inf", "-inf", "nan", "1e308"])
 def test_default_timeout_fires_before_the_ci_job_limit(
     monkeypatch: pytest.MonkeyPatch, raw: str | None
 ) -> None:
@@ -134,6 +134,14 @@ def test_default_timeout_fires_before_the_ci_job_limit(
     )
     # Setup and the receipt upload need the rest of the job.
     assert workflow["jobs"]["gate"]["timeout-minutes"] * 60 - gate._gate_timeout_seconds() >= 300
+
+
+def test_every_runner_has_the_same_default_timeout() -> None:
+    runner = (ROOT / "scripts/swarm_ci_runner.py").read_text("utf-8")
+    sidecar = (ROOT / ".smithers/gate-runner.ts").read_text("utf-8")
+    assert gate.DEFAULT_GATE_TIMEOUT_SECONDS == 900.0
+    assert "\nDEFAULT_SHARD_TIMEOUT_S: Final[float] = 900.0\n" in runner
+    assert "\nconst DEFAULT_COMMAND_TIMEOUT_MS = 900_000;\n" in sidecar
 
 
 def test_discovery_matches_pytest_patterns(tmp_path: Path) -> None:
