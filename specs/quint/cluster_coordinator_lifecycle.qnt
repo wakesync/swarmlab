@@ -211,11 +211,26 @@ module cluster_coordinator_lifecycle {
     val all_events = events(s)
     val candidates = if (bug == "unchecked" or bug == "cleanup")
       all_events.filter(e => not(previous(s, e)) or outcome(s, e, bug).outcome == "ok")
+      // A dropped check can expose a *different refusal* before the actual
+      // violation (e.g. a revoked duplicate). Keep the good and broken traces
+      // identical up to the first illegal acceptance, as the store replay requires.
+      else if (bug == "revoked" or bug == "burst") all_events.filter(e =>
+        not(Set("finding", "dead_end").contains(e.op)) or
+        outcome(s, e, bug).outcome == "ok" or outcome(s, e, bug).outcome == outcome(s, e, "none").outcome)
       else all_events
     nondet dice = 1.to(4).oneOf()
     val calm = candidates.filter(e => not(previous(s, e)) and e.op != "takeover" and
       (s.a.start != 0 or s.b.start != 0 or not(Set("place", "spend", "release", "revoke").contains(e.op))))
-    val pool = if (dice > 1 and calm != Set()) calm else candidates
+    // Exercise the wildcard restart while both scoped leases are still live.
+    // The unrestricted draw (dice == 1) preserves every enabled event.
+    val paired = if (bug == "none" and dice == 4 and s.a.epoch == 0 and s.b.epoch == 0)
+      candidates.filter(e => if (s.a.start != 0 or s.b.start != 0)
+        e.op == "place" and e.id == 0 and getRun(s, e.who).start != 0
+        else if (runs.forall(r => someLease(s.leases, l => l.rid == r and live(l, s.now))))
+          e.op == "restart" and e.who == "*"
+        else e.op == "acquire" and e.key == "scoped" and not(someLease(s.leases, l => l.rid == e.who and live(l, s.now))))
+      else Set()
+    val pool = if (paired != Set()) paired else if (dice > 1 and calm != Set()) calm else candidates
     nondet op = pool.map(e => e.op).oneOf()
     nondet e = pool.filter(e => e.op == op).oneOf()
     s' = outcome(s, e, bug).post
