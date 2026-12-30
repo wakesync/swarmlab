@@ -21,6 +21,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from swarmlab.sandbox import _bounded as bounds
+
 SPACE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
 TRANSIENT_ERRNOS = frozenset(
     {
@@ -56,6 +58,9 @@ class CrossTenantAccessError(CheckpointError):
 
 class StorageSpaceError(CheckpointError):
     pass
+
+
+MAX_QUOTA_BYTES = (1 << 63) - 1
 
 
 class Tier(StrEnum):
@@ -110,14 +115,10 @@ def secure_dir(path: Path) -> None:
 
 def _open(path: Path, flags: int) -> int:
     secure_dir(path.parent)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-    try:
-        return os.open(path.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    finally:
-        os.close(directory)
+    return bounds.open_file(path, flags)
 
 
-def read(path: Path) -> bytes:
+def read(path: Path, limit: int = bounds.MAX_FILE_BYTES) -> bytes:
     with os.fdopen(_open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
         s = os.fstat(f.fileno())
         if (
@@ -127,14 +128,17 @@ def read(path: Path) -> bytes:
             or stat.S_IMODE(s.st_mode) != 0o600
         ):
             raise IntegrityError("unsafe file")
-        return f.read()
+        if s.st_size > limit:
+            raise IntegrityError("oversized snapshot")
+        data = f.read(s.st_size + 1)
+        if len(data) != s.st_size:
+            raise IntegrityError("snapshot size changed")
+        return data
 
 
 def write(path: Path, data: bytes) -> None:
-    with os.fdopen(_open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+    secure_dir(path.parent)
+    bounds.publish(path, data, 0o600, durable=True)
 
 
 def sync(path: Path) -> None:
@@ -165,7 +169,9 @@ class SnapshotStore:
         secure_dir(root)
         if not verify_volatile(root):
             raise IntegrityError("unverified volatile store")
-        if len(key) < 32 or min(asdict(limits).values()) <= 0:
+        if len(key) < 32 or any(
+            type(v) is not int or not 0 < v <= MAX_QUOTA_BYTES for v in asdict(limits).values()
+        ):
             raise ValueError("invalid key or limits")
         self.root = root
         self.limits = limits
@@ -181,7 +187,7 @@ class SnapshotStore:
         self.ledger = root / "ledger"
         self.tmp = root / "ledger.new"
         if initialize:
-            if any(root.iterdir()):
+            if any(bounds.entries(root)):
                 raise IntegrityError("not empty")
             for p in self.roots.values():
                 p.mkdir(0o700)
@@ -197,21 +203,37 @@ class SnapshotStore:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 for path in self.roots.values():
                     secure_dir(path)
-                raw = read(self.ledger)
+                raw = read(self.ledger, bounds.MAX_JSON_BYTES + 32)
                 if not hmac.compare_digest(raw[:32], hmac.digest(self.key, raw[32:], "sha256")):
                     raise IntegrityError("ledger authentication")
-                data: dict[str, Any] = json.loads(raw[32:])
+                data: dict[str, Any] = bounds.loads(raw[32:])
+                if len(data) > bounds.MAX_ENTRIES:
+                    raise IntegrityError("ledger entry limit")
                 self.entries = {k: Entry(**v) for k, v in data.items()}
                 for k, e in self.entries.items():
                     if (
                         not re.fullmatch("[a-f0-9]{64}", k)
+                        or type(e.mappings) is not int
+                        or type(e.charge) is not int
+                        or type(e.touched) is not int
                         or e.mappings < 0
                         or e.charge <= 0
                         or e.tier not in self.roots
                         or (e.parent and e.parent not in self.entries)
                     ):
                         raise IntegrityError("ledger invariant")
+                for entry in self.entries.values():
+                    ancestor = entry
+                    for _ in range(bounds.MAX_DEPTH):
+                        if not ancestor.parent:
+                            break
+                        ancestor = self.entries[ancestor.parent]
+                    else:
+                        raise IntegrityError("invalid snapshot ancestry")
                 self.tmp.unlink(missing_ok=True)
+                for orphan in bounds.entries(self.root):
+                    if orphan.name.startswith(".pending-") and orphan.is_file():
+                        orphan.unlink()
                 yield
             finally:
                 os.close(fd)
@@ -226,6 +248,8 @@ class SnapshotStore:
 
     def save(self) -> None:
         payload = encode({k: asdict(e) for k, e in self.entries.items()})
+        if len(payload) > bounds.MAX_JSON_BYTES or len(self.entries) > bounds.MAX_ENTRIES:
+            raise IntegrityError("ledger limit")
         write(self.tmp, hmac.digest(self.key, payload, "sha256") + payload)
         os.replace(self.tmp, self.ledger)
         sync(self.root)
@@ -415,7 +439,7 @@ class SnapshotStore:
                 self.fault("mid-write")
                 if digest(read(stage / name)) != digest(data):
                     raise IntegrityError("copy")
-            if sum(p.stat().st_blocks * 512 for p in stage.iterdir()) > entry.charge:
+            if sum(p.lstat().st_blocks * 512 for p in bounds.entries(stage)) > entry.charge:
                 raise QuotaExceededError("allocation exceeded")
             sync(stage)
             self.fault("pre-rename")
@@ -458,7 +482,7 @@ class SnapshotStore:
         release_lease: tuple[str, str] | None = None,
     ) -> None:
         # Caller holds a shared operation guard until rollback/commit.
-        self.prepare(k, entry, json.loads(files["manifest"])["base"], release_lease=release_lease)
+        self.prepare(k, entry, bounds.loads(files["manifest"])["base"], release_lease=release_lease)
         try:
             self.publish(k, entry, files)
         except BaseException:
@@ -491,7 +515,7 @@ class SnapshotStore:
     def sweep(self) -> None:
         live = {self.path(k) for k in self.entries}
         for root in self.roots.values():
-            for path in root.iterdir():
+            for path in bounds.entries(root):
                 if path not in live:
                     if not re.fullmatch("(?:stage-)?[a-f0-9]{64}", path.name):
                         raise IntegrityError("unexpected artifact")

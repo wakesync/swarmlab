@@ -25,13 +25,16 @@ from typing import Annotated, Literal, Self, final
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.frontier import compute_frontier, receipt_replay_key
+from swarmlab.contracts.invariants import TrustedPubkeys, receipt_binding_matches
 from swarmlab.contracts.ledger import validate_lineage
 from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
     ProblemSpec,
+    SandboxKind,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 from swarmlab.rlvr._secret_guard import refuse_symlinks_in_path
 
@@ -392,7 +395,9 @@ class ShadowTriageScorer(_Strict):
         receipts: Sequence[VerificationReceipt],
         *,
         min_frontier_positives: int = _FLOOR,
+        trusted_pubkeys: TrustedPubkeys | None = None,
     ) -> Self:
+        """Fit on eligible receipts only. ``trusted_pubkeys`` pins the Witness keys."""
         if type(min_frontier_positives) is not int or min_frontier_positives < _FLOOR:
             raise ValueError("min_frontier_positives must be >= 60")
         if max(len(attempts), len(receipts)) > _MAX_ROWS:
@@ -406,16 +411,25 @@ class ShadowTriageScorer(_Strict):
             if r.metric_value is not None and not math.isfinite(r.metric_value):
                 raise ValueError("nonfinite metric")
         validate_lineage(attempts)
+        # As in live_agent.is_eligible_receipt, and bound to the attempt that each receipt names.
+        # The rest still count as excluded passes.
+        supported = [
+            r
+            for r in receipts
+            if r.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+            and receipt_binding_matches(r, problem, by_id[r.attempt_id])
+            and receipt_evidence_supported(r, trusted_pubkeys=trusted_pubkeys)
+        ]
         snapshot = compute_frontier(
             problem,
             attempts,
-            receipts,
+            supported,
             require_security_acceptance=True,
             min_evidence_level=_EVIDENCE,
         )
         advanced = {entry.attempt_id for entry in snapshot.frontier_history}
         first: dict[str, VerificationReceipt] = {}
-        for r in sorted(receipts, key=receipt_replay_key):
+        for r in sorted(supported, key=receipt_replay_key):
             if (
                 r.verdict is Verdict.PASS
                 and r.security_acceptance

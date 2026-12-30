@@ -14,6 +14,7 @@ from types import TracebackType
 from typing import Self
 
 from swarmlab.contracts.models import HostTelemetry
+from swarmlab.sandbox import _bounded as bounds
 
 logger = logging.getLogger(__name__)
 
@@ -63,12 +64,11 @@ def _control(fd: int, op: int) -> None:
 
 
 def _read(directory: int, name: str) -> str:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
-        data = stream.read(65537)
-    if len(data) > 65536:
-        raise ValueError("oversized observation")
-    return data.decode(errors="replace")
+    fd = os.open(name, bounds.READ, dir_fd=directory)
+    try:
+        return bounds.read_fd(fd, 65536).decode(errors="replace")
+    finally:
+        os.close(fd)
 
 
 def _snapshot(directory: int) -> dict[str, int]:
@@ -209,14 +209,13 @@ class HostTelemetryCollector:
             raise ValueError("invalid target")
         directory = None
         for component in (root, parent, vm):
-            directory = os.open(component, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            directory = os.open(component, bounds.DIR, dir_fd=directory)
             self.stack.callback(os.close, directory)
         assert directory is not None
         process = self.proc / str(pid)
 
         def validate(cg: int) -> None:
-            with (process / "stat").open("rb") as stat:
-                observed = int(stat.read(4096).rsplit(b")", 1)[1].split()[19])
+            observed = int(bounds.read(process / "stat", 4096).rsplit(b")", 1)[1].split()[19])
             if observed != start or str(pid) not in _read(cg, "cgroup.procs").split():
                 raise ProcessLookupError(errno.ESRCH, "stale VMM")
 
@@ -226,9 +225,11 @@ class HostTelemetryCollector:
             return
         tasks = process / "task"
         threads: list[Path] = []
-        for task in tasks.iterdir():
+        for task in bounds.entries(tasks):
             try:
-                if task.name.isdecimal() and (task / "comm").read_bytes().startswith(b"fc_vcpu"):
+                if task.name.isdecimal() and bounds.read(task / "comm", 4096).startswith(
+                    b"fc_vcpu"
+                ):
                     threads.append(task)
             except OSError as exc:
                 logger.debug("skipping unreadable vCPU task entry %s: %s", task, exc)
@@ -242,7 +243,7 @@ class HostTelemetryCollector:
                     fd = _open_event(int(task.name), *event)
                     opened.callback(os.close, fd)
                     pending.append((name, fd))
-                if not (task / "comm").read_bytes().startswith(b"fc_vcpu"):
+                if not bounds.read(task / "comm", 4096).startswith(b"fc_vcpu"):
                     raise ProcessLookupError(errno.ESRCH, "stale thread")
             validate(directory)  # All FDs still disabled until identity is reconfirmed.
             self.stack.enter_context(opened.pop_all())

@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import json
 import math
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise, permutations
 from pathlib import Path
 from statistics import median
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -37,6 +38,8 @@ from swarmlab.rlvr.trace_harvester import (
     SCHEMA_VERSION,
     HarvestConfig,
     HarvestedTrace,
+    _load_telemetry,
+    _MutableCounters,
     compute_record_id,
     harvest_run,
     harvest_runs,
@@ -4987,3 +4990,102 @@ def test_evidence_prior_update_refuses_non_finite(tmp_path: Path, value: float) 
     with pytest.raises(ValueError, match="JSON compliant"):
         harvest_to_jsonl([run], out, cfg, append_dedup=True)
     assert out.read_bytes() == before
+
+
+# Lost telemetry: a lost event may have named a model that must not be trained on.
+
+LIFE = "run.lifecycle"
+
+
+def _stream(path: Path, run: str | None, numbers: Sequence[int], *phases: str) -> None:
+    """Rows of one run. A phase that is no lifecycle phase is a model turn."""
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)"
+        )
+        for seq, phase in zip(numbers, phases, strict=True):
+            life = phase in ("started", "finished", "marked")
+            payload: dict[str, object] = {"phase": phase} if life else {}
+            if phase == "marked":
+                payload = {"phase": "started", "gap_tracking": 1}
+            event = {"payload": payload} | ({"run_id": run} if run else {})
+            kind = LIFE if life else "llm.turn"
+            db.execute("INSERT INTO events VALUES (?,?,?,?)", (run, seq, kind, json.dumps(event)))
+
+
+@pytest.mark.parametrize(
+    ("wanted", "a", "b", "fault"),
+    [
+        ("a", ([1], "started"), ([1, 2], "started", "finished"), "no finish"),
+        ("a", ([1, 2], "started", "finished"), ([1], "started"), ""),
+        ("a", ([1, 2], "started", "finished"), ([1, 3], "started", "finished"), ""),
+        ("a", ([1, 3], "started", "finished"), ([1, 2], "started", "finished"), "missing"),
+        ("a", ([2, 3], "started", "finished"), ([1], "turn"), "missing"),
+        ("a", ([1, 2, 3], "started", "started", "finished"), ([1], "turn"), "restarted"),
+        ("a", ([1, 2, 3], "started", "finished", "turn"), ([1], "turn"), "no finish"),
+        (None, ([1, 2], "started", "finished"), ([1], "started"), "no finish"),
+        # Without a start or a finish it claims nothing, but a gap is still a gap.
+        ("a", ([1, 2], "turn", "turn"), ([1], "turn"), ""),
+        ("a", ([1, 3], "turn", "turn"), ([1], "turn"), "missing"),
+    ],
+)
+def test_each_wanted_run_must_be_whole(
+    tmp_path: Path, wanted: str | None, a: Any, b: Any, fault: str
+) -> None:
+    for run, (numbers, *phases) in (("a", a), ("b", b)):
+        _stream(tmp_path / "telemetry.sqlite", run, numbers, *phases)
+    if fault:
+        with pytest.raises(ValueError, match=f"telemetry_incomplete: .*{fault}"):
+            _load_telemetry(tmp_path, _MutableCounters(), expected_run_id=wanted)
+    else:
+        assert not _load_telemetry(tmp_path, _MutableCounters(), expected_run_id=wanted).tracked
+
+
+@pytest.mark.parametrize("numbers", [[1, 2], [1, 3]])
+def test_rows_without_a_run_id_are_one_stream(tmp_path: Path, numbers: list[int]) -> None:
+    _stream(tmp_path / "telemetry.sqlite", "a", [1, 2], "marked", "finished")
+    _stream(tmp_path / "telemetry.sqlite", None, numbers, "turn", "turn")
+    if numbers == [1, 2]:
+        assert not _load_telemetry(tmp_path, _MutableCounters(), expected_run_id="a").tracked
+    else:
+        with pytest.raises(ValueError, match="events are missing"):
+            _load_telemetry(tmp_path, _MutableCounters(), expected_run_id="a")
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_lost_closed_model_turn_releases_no_training_data(tmp_path: Path, lost: bool) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    turn: dict[str, Any] = {"rollout_id": "shared", "provider_model": "claude-3"}
+    with TelemetryStore(run / "telemetry.sqlite") as store:
+        for seq, (kind, payload) in enumerate(
+            [(LIFE, {"phase": "started"}), ("llm.turn", turn), (LIFE, {"phase": "finished"})], 1
+        ):
+            if not (lost and seq == 2):
+                store.append(
+                    "run",
+                    kind=kind,
+                    tick=0,
+                    ts_ms=seq,
+                    payload=payload,
+                    lost=int(lost and seq == 3),
+                )
+    if lost:
+        with pytest.raises(ValueError, match="telemetry_incomplete"):
+            harvest_run(run, HarvestConfig(min_replicates=1))
+    else:
+        traces, report = harvest_run(run, HarvestConfig(min_replicates=1))
+        assert not traces and report.quarantined == 1
+
+
+@pytest.mark.parametrize(("phase", "old"), [("marked", 0), ("started", 1), (None, 1)])
+def test_the_report_counts_runs_without_gap_tracking(
+    tmp_path: Path, phase: str | None, old: int
+) -> None:
+    run = tmp_path / "run"
+    _quarantine_run(run)
+    if phase:
+        _stream(run / "telemetry.sqlite", "run", [1, 2], phase, "finished")
+    _, report = harvest_run(run, HarvestConfig(min_replicates=1))
+    assert report.runs_without_gap_tracking == old
+    assert report.to_dict()["runs_without_gap_tracking"] == old

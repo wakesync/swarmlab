@@ -184,6 +184,10 @@ for _,k in ipairs(remove) do r:remove(k) end
     }
 
 
+MAX_PORT = 65535
+MAX_ADDRESS_BYTES = 4096
+
+
 def bootstrap(
     explicit: bool = False,
     *,
@@ -191,6 +195,18 @@ def bootstrap(
     bind_address: str = "0.0.0.0",
     ports: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
+    if any(
+        len(s.encode()) > MAX_ADDRESS_BYTES or "\0" in s for s in (runtime_dir, bind_address)
+    ) or (
+        ports is not None
+        and (
+            len(ports) > MAX_PORT
+            or any(
+                type(p) is not int or not 1 <= p <= MAX_PORT for item in ports.items() for p in item
+            )
+        )
+    ):
+        raise ValueError("invalid listener configuration")
     root = runtime_dir.rstrip("/") + "/"
     proto = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
     clusters = [

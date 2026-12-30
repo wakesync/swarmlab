@@ -21,10 +21,12 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from swarmlab.contracts._bounded import read_exact
 from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import MetricDirection
@@ -38,17 +40,19 @@ from swarmlab.contracts.pack_spec import (
 from swarmlab.sandbox.openswarm import OpenSwarmJailedRunner, OpenSwarmRunnerConfig
 from swarmlab.sandbox.rep_isolation import isolated_rep_env
 from swarmlab.science import benchmark_worker as workers
+from swarmlab.science._science_bounded import PACK_TIMEOUT_SECONDS as PACK_TIMEOUT_SECONDS
+from swarmlab.science._science_bounded import check_tree, run_worker
 
 RECEIPT_KIND: Final[Literal["swarmlab.paper_claim_receipt.v1"]] = "swarmlab.paper_claim_receipt.v1"
 MANIFEST_SCHEMA: Final = "swarmlab.firecracker-manifest/v1"
 CONFIG_FILE: Final = "vm-config.json"
 INTERPRETER: Final = "python3"
 RUN_TIMEOUT_SECONDS: Final = 10
-PACK_TIMEOUT_SECONDS: Final = 60
 MAX_STDOUT_BYTES: Final = workers.MAX_OUTPUT_BYTES
 MAX_WORKER_SOURCE_BYTES: Final = 65536
 MAX_GUEST_CONFIG_BYTES: Final = 16384
 MAX_EXIT_CODE: Final = 1024
+OVERFLOW_EXIT_CODE: Final = -9  # Normalize the SIGKILL race; None is reserved for timeout.
 REPO_PIN: Final = PackRepoPin(
     repo_url="https://github.com/wakesync/swarmlab.git",
     base_sha="0f5c760ddaa67cc1a228107537c882ad8ef4752c",
@@ -65,6 +69,8 @@ type Verdict = Literal["VERIFIED", "CONTRADICTED", "INCONCLUSIVE", "EXECUTION_ER
 
 def digest(record: str, value: object) -> str:
     """Hash canonical JSON under a domain, so records of different kinds never share a digest."""
+    # Up to 32 repeated worker commands including escaping.
+    check_tree([record, value], nodes=8192, size=5 * 1024 * 1024)
     return canonical_sha256([f"swarmlab:paper_claim_{record}:v1", value])
 
 
@@ -224,6 +230,18 @@ class GuestPlan(Frozen):
     manifest: dict[str, JsonValue]
     config_json: str = Field(min_length=2, max_length=MAX_GUEST_CONFIG_BYTES)
 
+    @model_validator(mode="before")
+    @classmethod
+    def bounded(cls, data: object) -> object:
+        check_tree(data, nodes=1024, size=2 * MAX_GUEST_CONFIG_BYTES)
+        return data
+
+    @model_validator(mode="after")
+    def config_bytes(self) -> Self:
+        if len(self.config_json.encode()) > MAX_GUEST_CONFIG_BYTES:
+            raise ValueError("guest config too large")
+        return self
+
 
 class ExecutionPlan(Frozen):
     claim: PaperClaim
@@ -279,8 +297,13 @@ def compile_claim_to_pack_spec(paper: PaperSpec, claim: PaperClaim) -> Execution
     claim = PaperClaim.model_validate(claim)
     if claim not in paper.claims:
         raise ValueError("claim not registered")
-    source = Path(workers.__file__).read_text(encoding="utf8")
-    if not 0 < len(source.encode("utf8")) <= MAX_WORKER_SOURCE_BYTES:
+    path = Path(workers.__file__)
+    if path.name in ("", ".", ".."):
+        raise ValueError("invalid worker path")
+    source = (
+        read_exact(path, MAX_WORKER_SOURCE_BYTES).decode().replace("\r\n", "\n").replace("\r", "\n")
+    )
+    if "\0" in source or not 0 < len(source.encode("utf8")) <= MAX_WORKER_SOURCE_BYTES:
         raise ValueError("worker source size out of bounds")
     worker = (INTERPRETER, "-I", "-S", "-c", f"exec({source!r})")
     runs = tuple(
@@ -362,7 +385,8 @@ def parse_evidence(
     if case not in workers.CASES or arm not in workers.ARMS:
         raise ValueError("unknown case or arm")
     text = stdout.decode()
-    payload = loads_strict_json(text)
+    payload = loads_strict_json(text, finite=True)
+    check_tree(payload, nodes=workers.MAX_RESULT_LEN + 16, size=MAX_STDOUT_BYTES)
     if not isinstance(payload, dict):
         raise PackSpecError("worker output must be a JSON object")
     spec.validate_output_payload(cast("dict[str, object]", payload))
@@ -467,25 +491,29 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
             return receipt("EXECUTION_ERROR", "missing guest plan")
         return receipt("INCONCLUSIVE", workers.GUEST_ERROR)
     try:
-        with TemporaryDirectory() as base:
+        deadline = monotonic() + PACK_TIMEOUT_SECONDS
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve(strict=True)
             for index, spec in enumerate(plan.runs):
                 with isolated_rep_env(base, base_env={}) as rep:
-                    run = subprocess.run(
+                    run = run_worker(
                         (sys.executable, *spec.command[1:]),
-                        cwd=rep.root,
-                        env=rep.env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=spec.timeout_seconds,
-                        check=False,
+                        rep.root,
+                        dict(rep.env),
+                        min(deadline, monotonic() + spec.timeout_seconds),
+                        MAX_STDOUT_BYTES,
                     )
+                if len(run.stdout) > MAX_STDOUT_BYTES:
+                    record(OVERFLOW_EXIT_CODE, run.stdout, run.stderr)
+                    return receipt("EXECUTION_ERROR", "worker stdout too large")
+                if len(run.stderr) > MAX_STDOUT_BYTES:
+                    record(OVERFLOW_EXIT_CODE, run.stdout, run.stderr)
+                    return receipt("EXECUTION_ERROR", "worker stderr too large")
                 record(run.returncode, run.stdout, run.stderr)
                 if run.returncode:
                     return receipt("EXECUTION_ERROR", "worker exit code")
                 if run.stderr:
                     return receipt("EXECUTION_ERROR", "worker stderr")
-                if len(run.stdout) > MAX_STDOUT_BYTES:
-                    return receipt("EXECUTION_ERROR", "worker stdout too large")
                 arm = (claim.baseline, claim.proposed)[index % 2]
                 evidence.append(
                     parse_evidence(run.stdout, spec, claim.check.metric, arm, index // 2)

@@ -227,10 +227,13 @@ def test_sqlite_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         db.commit()
     assert len(list(bakeoff.pool_events(job))) == 2
-    exported = tmp_path / "events.jsonl"
+    exported, stored = tmp_path / "events.jsonl", tmp_path / "telemetry.sqlite"
     exported.write_bytes(b"{}\n" * 50_001)
+    assert len(list(bakeoff.pool_events(job))) == 2  # The database decides.
+    stored.rename(tmp_path / "kept")
     assert sum(1 for _ in bakeoff.pool_events(job)) == 50_001
     exported.unlink()
+    (tmp_path / "kept").rename(stored)
     for suffix in ("wal", "shm", "journal"):
         sidecar = tmp_path / f"telemetry.sqlite-{suffix}"
         sidecar.touch()
@@ -240,7 +243,8 @@ def test_sqlite_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bakeoff, "MAX_ROWS", 1)
     with pytest.raises(ValueError, match="limit"):
         list(bakeoff.pool_events(job))
-    (tmp_path / "events.jsonl").write_bytes(b'{}\n{"torn":')
+    stored.unlink()
+    exported.write_bytes(b'{}\n{"torn":')
     with pytest.raises(ValueError):
         list(bakeoff.pool_events(job))
 

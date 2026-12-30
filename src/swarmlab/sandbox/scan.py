@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, cast
 # Keep application imports out of the supervisor.
 if TYPE_CHECKING or __name__ != "__main__":
     from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
+    from swarmlab.sandbox import _bounded as bounds
 
 
 class ScanRejection(Exception):
@@ -28,39 +29,35 @@ class ScanError(RuntimeError):
     pass
 
 
+MAX_SCAN_BYTES = 32 << 20
+MAX_SCAN_TIMEOUT_S = 120
+
+
 def bounded[T, **P](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Private pipes carry trusted Python objects; patch text is only a string field."""
     try:
         seconds = float(os.environ.get("SWARMLAB_SCAN_SECONDS", "10"))
-        if not 0 < seconds <= 120:
+        if not 0 < seconds <= MAX_SCAN_TIMEOUT_S:
             raise ValueError
         payload = pickle.dumps((fn, args, kwargs))
+        if len(payload) > MAX_SCAN_BYTES:
+            raise ScanError(SCAN_FAILED)
         deadline = time.monotonic() + seconds
-        with subprocess.Popen(
+        child = bounds.run(
             [sys.executable, "-B", "-P", __file__, str(os.getpid()), str(deadline)],
             env=dict(os.environ, PYTHONPATH=str(Path(__file__).parents[2])),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        ) as child:
-            try:
-                data, _ = child.communicate(payload, timeout=seconds)
-            finally:
-                if child.returncode is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
-            if child.returncode == 124:
-                raise ScanError(SCAN_TIMEOUT)
-            if child.returncode:
-                raise ScanError(SCAN_FAILED)
-            success, result = pickle.loads(data)
-            if type(success) is not bool:
-                raise ValueError
+            input=payload,
+            timeout=seconds,
+            max_pipe_bytes=MAX_SCAN_BYTES,
+            graceful_stop=True,
+        )
+        if child.returncode == 124:
+            raise ScanError(SCAN_TIMEOUT)
+        if child.returncode:
+            raise ScanError(SCAN_FAILED)
+        success, result = pickle.loads(child.stdout)
+        if type(success) is not bool:
+            raise ValueError
     except subprocess.TimeoutExpired as exc:
         raise ScanError(SCAN_TIMEOUT) from exc
     except ScanError:
@@ -90,7 +87,10 @@ def _worker(seconds: float) -> None:
         response = (True, function(*arguments, **options))
     except Exception as error:
         response = (False, error)
-    pickle.dump(response, sys.stdout.buffer)
+    encoded = pickle.dumps(response)
+    if len(encoded) > MAX_SCAN_BYTES:
+        raise ValueError("oversized scan response")
+    sys.stdout.buffer.write(encoded)
     sys.stdout.buffer.flush()
 
 

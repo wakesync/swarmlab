@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable
 from typing import Any
 
+from redemption_reference import snapshot as journal_snapshot
 from swarmlab.cluster.evidence_outbox import Outbox, ProtocolError
 from swarmlab.contracts.ticket import (
     canonical_bytes,
@@ -748,14 +749,14 @@ class Evidence(Fixture):
         commits = [self.commit(), *self.arrive(0x100)]
         calls: list[list[str]] = []
         send = self.holding(set(commits), calls)
-        head, snapshot = self.s.head(), self.s.snapshot()
+        head, snapshot = self.s.head(), journal_snapshot(self.s)
         self.assertFalse(any(table == "outbox_queue" for table, _ in snapshot))
         self.assertEqual(self.client.step(send), set())
         self.assertEqual(self.queued(), [commits[16], *commits[:16]])
         self.assertEqual(self.client.step(send), set())
         self.assertEqual(self.queued(), [commits[15], commits[16], *commits[:15]])
         self.assertEqual(self.s.head(), head)
-        self.assertEqual(self.s.snapshot(), snapshot)
+        self.assertEqual(journal_snapshot(self.s), snapshot)
         self.assertEqual(self.outbox_wires(), commits)
 
     def mixed(self, replay: bool, batch_flag: bool = True):

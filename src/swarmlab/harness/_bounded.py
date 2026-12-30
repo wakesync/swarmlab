@@ -4,6 +4,7 @@ import json
 import math
 import os
 import secrets
+import stat
 from contextlib import suppress
 
 
@@ -38,20 +39,39 @@ def loads(text: str | bytes) -> object:
     return json.loads(text, parse_constant=_number, parse_float=_number, object_pairs_hook=_unique)
 
 
-def publish(directory: int, name: str, data: bytes, *, mode: int = 0o644) -> None:
+def publish(
+    directory: int, name: str, data: bytes, *, mode: int | None = None, durable: bool = True
+) -> None:
+    if name in ("", ".", "..") or "/" in name or "\x00" in name:
+        raise ValueError("invalid publication name")
+    with suppress(FileNotFoundError):
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid publication target")
+        if mode is None:
+            mode = info.st_mode & 0o777
     tmp = ".pending-" + secrets.token_hex(16)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o666 if mode is None else 0o600,
+        dir_fd=directory,
+    )
     try:
         try:
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(data)
                 stream.flush()
-                os.fchmod(fd, mode)
-                os.fsync(fd)
+                if mode is not None:
+                    os.fchmod(fd, mode)
+                if durable:
+                    os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
+        if durable:
+            with suppress(OSError):
+                os.fsync(directory)
     except BaseException:
         with suppress(FileNotFoundError):
             os.unlink(tmp, dir_fd=directory)
@@ -126,7 +146,7 @@ def read_file(path, limit=4194304):
             data = stream.read(limit+1)
         if len(data) != info.st_size:
             raise ValueError('worker file changed')
-        return data.decode()
+        return data.decode().replace('\r\n', '\n').replace('\r', '\n')
     finally:
         os.close(fd)
 

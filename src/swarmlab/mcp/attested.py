@@ -12,6 +12,7 @@ import base64
 import contextlib
 import sqlite3
 from collections.abc import Iterable
+from itertools import islice
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,7 +28,9 @@ ATTESTED_DOMAIN = b"swarmlab:mcp-attested-eval:v1"
 class AttestedEval(BaseModel):
     """One model evaluation, signed by the SwarmLab runner that executed it."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", allow_inf_nan=False, strict=True, revalidate_instances="always"
+    )
 
     record_version: Literal[1] = 1
     record_id: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -37,11 +40,12 @@ class AttestedEval(BaseModel):
     log_improvement_score: float = Field(ge=0.0)
     evaluated_at_utc: str = Field(min_length=1, max_length=40)
     runner_public_key_hex: str = Field(pattern=r"^[0-9a-f]{64}$")
-    signature_b64: str
+    signature_b64: str = Field(max_length=88)
 
 
 def seal_attested_eval(draft: AttestedEval, runner_key: Ed25519KeyPair) -> AttestedEval:
     """Runner side: fill in the ID, public key and signature."""
+    draft = AttestedEval.model_validate(draft)
     keyed = draft.model_copy(update={"runner_public_key_hex": runner_key.public_key_hex})
     named = keyed.model_copy(update={"record_id": content_id(ATTESTED_DOMAIN, keyed, "record_id")})
     signature = runner_key.sign(signing_bytes(ATTESTED_DOMAIN, named, "signature_b64"))
@@ -49,15 +53,19 @@ def seal_attested_eval(draft: AttestedEval, runner_key: Ed25519KeyPair) -> Attes
 
 
 def attested_ok(record: AttestedEval, runner_keys: frozenset[str]) -> bool:
-    return (
-        record.runner_public_key_hex in runner_keys
-        and record.record_id == content_id(ATTESTED_DOMAIN, record, "record_id")
-        and signature_ok(
-            record.runner_public_key_hex,
-            signing_bytes(ATTESTED_DOMAIN, record, "signature_b64"),
-            record.signature_b64,
+    try:
+        AttestedEval.model_validate(record)
+        return (
+            record.runner_public_key_hex in runner_keys
+            and record.record_id == content_id(ATTESTED_DOMAIN, record, "record_id")
+            and signature_ok(
+                record.runner_public_key_hex,
+                signing_bytes(ATTESTED_DOMAIN, record, "signature_b64"),
+                record.signature_b64,
+            )
         )
-    )
+    except (ValueError, UnicodeError):
+        return False
 
 
 class AttestedEvalImporter:
@@ -65,7 +73,10 @@ class AttestedEvalImporter:
 
     def __init__(self, store: McpStore, runner_keys: Iterable[str]) -> None:
         self._path = store.path
-        self._keys = frozenset(runner_keys)
+        keys = list(islice(runner_keys, 1025))
+        if len(keys) > 1024 or any(len(key) != 64 for key in keys):
+            raise ValueError("invalid runner key list")
+        self._keys = frozenset(keys)
         if store.receipt_public_key_hex in self._keys:
             raise ValueError("the MCP receipt key cannot also be a runner key")
 

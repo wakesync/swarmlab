@@ -59,6 +59,9 @@ ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = (
     "XDG_STATE_HOME",
 )
 DEFAULT_MAX_SIDECAR_BYTES: Final[int] = 64 * 1024 * 1024
+MAX_CLEANUP_ENTRIES = 1000000
+MAX_SIDECAR_ENTRIES = 256
+MAX_SIDECAR_BYTES = 256 << 20
 _MAX_CLEANUP_OPEN_FDS: Final[int] = 64
 _PROCESS_ENV_LOCK: Final[threading.Lock] = threading.Lock()
 _DIR_OPEN_FLAGS: Final[int] = (
@@ -295,7 +298,13 @@ def _validate_prefix(prefix: str) -> str:
 
 def _list_entries_fd(dir_fd: int, display: Path) -> list[str]:
     try:
-        return sorted(os.listdir(dir_fd))
+        names: list[str] = []
+        with os.scandir(dir_fd) as scan:
+            for entry in scan:
+                if len(names) >= MAX_CLEANUP_ENTRIES:
+                    raise RepIsolationError("directory entry limit exceeded")
+                names.append(entry.name)
+        return sorted(names)
     except OSError as exc:
         raise RepIsolationError(f"unable to inspect directory {display}: {exc}") from exc
 
@@ -542,13 +551,17 @@ def _remove_tree_nofollow(
             frame = stack[idx]
             cur_fd = _ensure_frame_fd(idx)
 
-            if not frame.scanned:
+            if not frame.scanned and not frame.pending_subdirs:
                 try:
                     st = os.fstat(cur_fd)
                     if (st.st_mode & 0o700) != 0o700:
                         os.fchmod(cur_fd, (st.st_mode & 0o7777) | 0o700)
                     with os.scandir(cur_fd) as it:
-                        entries = list(it)
+                        entries: list[os.DirEntry[str]] = []
+                        for item in it:
+                            if len(entries) >= MAX_CLEANUP_ENTRIES:
+                                break
+                            entries.append(item)
                 except OSError as exc:
                     raise RepIsolationError(f"cleanup scan failed inside {root}: {exc}") from exc
 
@@ -570,7 +583,9 @@ def _remove_tree_nofollow(
                                 f"cleanup unlink failed for {entry.name!r} inside {root}: {exc}"
                             ) from exc
                 frame.pending_subdirs = subdirs
-                frame.scanned = True
+                frame.scanned = len(entries) < MAX_CLEANUP_ENTRIES
+                if not frame.scanned and not subdirs:
+                    continue
 
             if frame.pending_subdirs:
                 child_name = frame.pending_subdirs.pop()
@@ -979,6 +994,8 @@ def _read_regular_bytes_fd(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RepIsolationError(f"{label} is not a regular file: {display}")
+        if st.st_size > max_bytes:
+            raise RepIsolationError(f"{label} exceeds {max_bytes} bytes: {display}")
         chunks: list[bytes] = []
         total = 0
         while chunk := os.read(fd, 65_536):
@@ -1075,6 +1092,7 @@ def _write_new_confined_file_fd(
             handle_entered = True
             handle.write(data)
             handle.flush()
+            os.fsync(handle.fileno())
     except BaseException as exc:
         if fd is not None:
             with contextlib.suppress(OSError):
@@ -1120,7 +1138,7 @@ def stage_mutated_artifact(
     """
     if isinstance(sidecar_suffixes, str | bytes):
         raise RepIsolationError("sidecar_suffixes must be a sequence of suffixes, not a string")
-    if type(max_sidecar_bytes) is not int or max_sidecar_bytes < 1:
+    if type(max_sidecar_bytes) is not int or not 1 <= max_sidecar_bytes <= MAX_SIDECAR_BYTES:
         raise RepIsolationError("max_sidecar_bytes must be a positive integer")
     content_obj = cast(object, content)
     if isinstance(content_obj, bytes):
@@ -1133,6 +1151,8 @@ def stage_mutated_artifact(
     else:
         raise RepIsolationError("content must be bytes or str")
 
+    if len(payload) > MAX_SIDECAR_BYTES or len(sidecar_suffixes) > MAX_SIDECAR_ENTRIES:
+        raise RepIsolationError("staging budget exceeded")
     raw_scratch = _validate_path_input(scratch_dir, "scratch_dir")
     raw_target = _validate_path_input(target_path, "target_path")
     raw_source_root = (

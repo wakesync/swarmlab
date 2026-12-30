@@ -628,8 +628,10 @@ def test_import_and_export_round_trip(tmp_path: Path) -> None:
     (tmp_path / "real").mkdir()
     (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
     out = tmp_path / "alias" / "out"
-    out.mkdir()  # An empty directory is accepted.
+    out.mkdir(mode=0o700)
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
     export_ledger(root, out)
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
     for kind in ("problems", "attempts", "receipts", "trajectories"):
         assert {p.name: p.read_bytes() for p in (out / kind).iterdir()} == {
             p.name: p.read_bytes() for p in (root / kind).iterdir()
@@ -898,3 +900,55 @@ def test_artifacts_are_copied_when_they_cannot_be_linked(
     export_ledger(root, tmp_path / "out")
     source, copy = (tmp_path / d / "trajectories" / "t.jsonl" for d in ("ledger", "out"))
     assert copy.read_bytes() == source.read_bytes() and not copy.samefile(source)
+
+
+def test_policy_private_create_and_replace(tmp_path: Path) -> None:
+    path = tmp_path / "private"
+    old = os.umask(0o077)
+    try:
+        write_file_atomic(path, b"old")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    write_file_atomic(path, b"new")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_private_policy_backup(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    save_harness_policy_atomic(path, HarnessPolicy())
+    path.chmod(0o600)
+    old = os.umask(0o022)
+    try:
+        backup = save_harness_policy_atomic(path, HarnessPolicy(max_turns=9))
+    finally:
+        os.umask(old)
+    assert backup is not None
+    assert backup == tmp_path / "policy.json.bak"
+    assert {stat.S_IMODE(p.stat().st_mode) for p in (path, backup)} == {0o600}
+
+
+def test_export_special_bits(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    out.chmod(0o3770)
+    with ledger_import._staged(out, durable=False):
+        pass
+    assert stat.S_IMODE(out.stat().st_mode) == 0o3770
+
+
+def test_readonly_export_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    out.mkdir(mode=0o500)
+
+    def fail(src: Path, dst: Path) -> None:
+        assert stat.S_IMODE(src.stat().st_mode) == 0o500
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(os, "rename", fail)
+    with (
+        pytest.raises(OSError, match="rename failed"),
+        ledger_import._staged(out, durable=False) as stage,
+    ):
+        (stage / "file").touch()
+    assert list(tmp_path.iterdir()) == [out]

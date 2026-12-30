@@ -7,7 +7,6 @@ mapping only AFTER unmap. Large shapes require a separate CoW adapter.
 """
 
 import errno
-import json
 import os
 import shutil
 import threading
@@ -17,6 +16,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from secrets import token_hex
 from typing import Any, Protocol
+
+from swarmlab.sandbox import _bounded as bounds
 
 from .snapshot_tiers import (
     SPACE_ERRNOS,
@@ -111,6 +112,9 @@ class CheckpointEngine(Protocol):
 
 
 _PAGE = 4096
+MAX_CHAIN_DEPTH = 4
+MAX_EPOCH = (1 << 63) - 1
+MAX_PROC_BYTES = 65536
 _NAMES = ("mem", "vmstate", "work", "manifest")
 _CORRUPTION_ERRNOS = frozenset(
     {
@@ -140,13 +144,15 @@ class FencedCapture(IntegrityError):
 
 
 def _boot_id() -> str:
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return bounds.read(Path("/proc/sys/kernel/random/boot_id"), MAX_PROC_BYTES).decode().strip()
 
 
 def _owner(pid: int) -> str:
     # Linux start ticks distinguish PID reuse within a boot.
     boot = _boot_id()
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    fields = (
+        bounds.read(Path(f"/proc/{pid}/stat"), MAX_PROC_BYTES).decode().rsplit(") ", 1)[1].split()
+    )
     return f"{pid}:{boot}:{fields[19]}"
 
 
@@ -165,7 +171,11 @@ def _alive(owner: str) -> bool:
         return False
     proc_dir = Path(f"/proc/{pid}")
     try:
-        fields = (proc_dir / "stat").read_text().rsplit(") ", 1)[1].split()
+        if proc_dir.stat().st_uid != os.geteuid():
+            return False
+        fields = (
+            bounds.read((proc_dir / "stat"), MAX_PROC_BYTES).decode().rsplit(") ", 1)[1].split()
+        )
     except (FileNotFoundError, ProcessLookupError):
         return False
     except PermissionError:
@@ -271,16 +281,24 @@ class LocalCheckpointEngine:
     def _files(self, k: str, e: Entry) -> dict[str, bytes]:
         path = self.store.roots[Tier(e.tier)] / k
         secure_dir(path)
-        return {name: read(path / name) for name in _NAMES}
+        return {
+            name: read(
+                path / name,
+                min(
+                    e.charge, bounds.MAX_JSON_BYTES if name == "manifest" else bounds.MAX_FILE_BYTES
+                ),
+            )
+            for name in _NAMES
+        }
 
     def _load(self, k: str, entries: dict[str, Entry], depth: int = 0) -> tuple[Image, int]:
-        if depth > 4:
+        if depth > MAX_CHAIN_DEPTH:
             raise IntegrityError("chain too long")
         e = entries[k]
         files = self._files(k, e)
         if digest(files["manifest"]) != e.digest or e.charge != _charge(files):
             raise IntegrityError("manifest")
-        m: dict[str, Any] = json.loads(files.pop("manifest"))
+        m: dict[str, Any] = bounds.loads(files.pop("manifest"))
         if (
             (m["id"], m["tenant"], m["attempt"], m["parent"]) != (k, e.tenant, e.attempt, e.parent)
             or m["epoch"] != m["disk_epoch"]
@@ -306,6 +324,8 @@ class LocalCheckpointEngine:
             merged = bytearray(prior.memory)
             offset = 0
             for start in m["pages"]:
+                if type(start) is not int:
+                    raise IntegrityError("invalid dirty offset")
                 count = min(_PAGE, len(merged) - start)
                 if start < 0 or start % _PAGE or count <= 0 or offset + count > len(memory):
                     raise IntegrityError("dirty range")
@@ -325,7 +345,9 @@ class LocalCheckpointEngine:
     def _shape(self, image: Image, *, admission: bool = True) -> None:
         if (
             not image.layout
-            or image.epoch < 0
+            or type(image.epoch) is not int
+            or type(image.disk_epoch) is not int
+            or not 0 <= image.epoch <= MAX_EPOCH
             or image.epoch != image.disk_epoch
             or not image.memory
             or not image.vmstate
@@ -659,7 +681,7 @@ class LocalCheckpointEngine:
                     target = replace(e, tier=target_tier)
                 self._load(handle.id, snapshot)
                 files = self._files(handle.id, snapshot[handle.id])
-                if digest(files["manifest"]) != target.digest or json.loads(files["manifest"])[
+                if digest(files["manifest"]) != target.digest or bounds.loads(files["manifest"])[
                     "hashes"
                 ] != {n: digest(files[n]) for n in _NAMES[:-1]}:
                     raise IntegrityError("source changed")

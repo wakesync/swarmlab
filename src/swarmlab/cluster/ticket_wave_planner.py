@@ -17,6 +17,7 @@ miss a directory named like a file (foo.d); freeze such directories explicitly.
 Dotfiles, extensionless names and numeric suffixes remain possible directories.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Never, cast
 
+from swarmlab.cluster._ticket_bounded import best_effort_fsync_dir, check_json_depth, is_str
 from swarmlab.cluster.ticket_store import overlap
 from swarmlab.cluster.ticket_swarm import MAX_AGENTS
 from swarmlab.contracts.work_ticket import (
@@ -40,6 +42,22 @@ from swarmlab.contracts.work_ticket import (
 )
 from swarmlab.telemetry.limits import directory_fd, read_artifact
 from swarmlab.telemetry.scrubber import find_leaks
+
+MAX_INPUT_BYTES = 1 << 20
+MAX_OUTPUT_BYTES = 4 << 20
+MAX_JSON_DEPTH = 64
+MAX_INT_DIGITS = 18
+MAX_FLOAT_TOKEN_LEN = 64
+MAX_LISTING_ENTRIES = 2048
+MAX_LISTING_LINES = 8192
+MAX_LISTING_LINE_BYTES = 4096
+MAX_FROZEN_PATTERNS = 128
+MAX_PATTERN_CHARS = 512
+MAX_PATTERN_COMPONENTS = 32
+MAX_TICKETS = 60
+MAX_EXPANSION_BYTES = 64 << 20
+MAX_WAVE_ITERATIONS = MAX_TICKETS
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 _NOTICE = (
     "Advice only, not admission. Each ticket still needs its own base check. "
@@ -58,7 +76,7 @@ def _read(path: Path) -> str:
     if ".." in path.parts:
         raise Refusal("input paths cannot contain parent traversal")
     root = Path(path.anchor or ".")
-    return read_artifact(root, path.relative_to(root), 1 << 20).decode("utf-8")
+    return read_artifact(root, path.relative_to(root), MAX_INPUT_BYTES).decode("utf-8")
 
 
 def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -69,7 +87,7 @@ def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _integer(raw: str) -> int:
-    if len(raw) > 18:
+    if len(raw) > MAX_INT_DIGITS:
         raise Refusal("oversized integer")
     return int(raw)
 
@@ -81,7 +99,10 @@ def _constant(raw: str) -> Never:
 def _number(raw: str) -> float:
     # parse_ticket_text and decode_ticket use floats. Never silently round a
     # submitted decimal into a cheaper ticket (or underflow one to zero).
-    if len(raw) > 64 or not -18 <= Decimal(raw).adjusted() <= 18:
+    if (
+        len(raw) > MAX_FLOAT_TOKEN_LEN
+        or not -MAX_INT_DIGITS <= Decimal(raw).adjusted() <= MAX_INT_DIGITS
+    ):
         raise Refusal("number outside supported range")
     value = float(raw)
     if Decimal(str(value)) != Decimal(raw):
@@ -91,13 +112,15 @@ def _number(raw: str) -> float:
 
 def _strict(text: str) -> object:
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_pairs,
             parse_int=_integer,
             parse_constant=_constant,
             parse_float=_number,
         )
+        check_json_depth(parsed, MAX_JSON_DEPTH)
+        return parsed
     except (ValueError, ArithmeticError, RecursionError) as exc:
         raise Refusal("invalid or out-of-range JSON") from exc
 
@@ -105,15 +128,25 @@ def _strict(text: str) -> object:
 def _listing(path: Path | None) -> tuple[str, ...]:
     if path is None:
         return ()
-    text = _read(path).strip()
+    raw_text = _read(path)
+    text = raw_text.strip()
     if not text:
         raise Refusal("empty listing; use [] for none")
     if text[0] not in "[{" and path.suffix.lower() != ".json":
-        items = [line.strip() for line in text.splitlines() if line.strip()]
+        physical_lines = raw_text.splitlines(keepends=True)
+        if len(physical_lines) > MAX_LISTING_LINES:
+            raise Refusal("invalid listing")
+        items: list[str] = []
+        for raw_line in physical_lines:
+            if len(raw_line.encode("utf-8")) > MAX_LISTING_LINE_BYTES:
+                raise Refusal("invalid listing")
+            cleaned = raw_line.strip()
+            if cleaned:
+                items.append(cleaned)
     else:
         data = _strict(text)
         groups = cast(dict[str, object], data).values() if isinstance(data, dict) else [data]
-        items: list[str] = []
+        items = []
         for group in groups:
             if not isinstance(group, list):
                 raise Refusal("expected path lists")
@@ -121,7 +154,7 @@ def _listing(path: Path | None) -> tuple[str, ...]:
                 if not isinstance(item, str):
                     raise Refusal("expected path strings")
                 items.append(item.strip())
-    if len(items) > 2048 or any(not item for item in items):
+    if len(items) > MAX_LISTING_ENTRIES or any(not item for item in items):
         raise Refusal("invalid listing")
     return tuple(items)
 
@@ -132,8 +165,8 @@ def _pattern(raw: str) -> tuple[str, ...]:
     if (
         not raw.isascii()
         or ".." in path
-        or len(path) > 512
-        or len(parts) > 32
+        or len(path) > MAX_PATTERN_CHARS
+        or len(parts) > MAX_PATTERN_COMPONENTS
         or not is_repository_path(path.replace("*", "x").replace("?", "x"))
         or any("**" in part and part != "**" for part in parts)
     ):
@@ -178,7 +211,7 @@ def _tickets(path: Path) -> list[WorkTicket]:
         payloads = parse_ticket_text(text, "tickets")
     except ValueError:
         raise Refusal("invalid ticket document") from None
-    if len(payloads) > 60:
+    if len(payloads) > MAX_TICKETS:
         raise Refusal("too many tickets")
     tickets: list[WorkTicket] = []
     for index, (_, payload) in enumerate(payloads):
@@ -257,7 +290,11 @@ class Plan:
 
 
 def _cap(raw: str) -> Decimal:
-    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,18})?", raw) or Decimal(raw) <= 0:
+    if (
+        not is_str(raw)
+        or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,18})?", raw)
+        or Decimal(raw) <= 0
+    ):
         raise Refusal("expected positive decimal USD cap")
     return Decimal(raw)
 
@@ -287,13 +324,13 @@ def plan_ticket_wave(
     prs, lanes = _listing(open_pr_files), _listing(active_lane_files)
     external = (*prs, *lanes)
     patterns = tuple(map(_pattern, _listing(frozen_paths)))
-    if len(patterns) > 128:
+    if len(patterns) > MAX_FROZEN_PATTERNS:
         raise Refusal("too many frozen patterns")
     # lint_tickets collects a diagnostic for every overlapping pair. Bound
     # that expansion even for thousands of files under one owned directory.
     owned = [path for ticket in ordered for path in ticket.owned_files]
     expansion = len(owned) * sum(len(path) + 128 for path in external)
-    if expansion + len(external) * sum(map(len, owned)) > 64 << 20:
+    if expansion + len(external) * sum(map(len, owned)) > MAX_EXPANSION_BYTES:
         raise Refusal("external comparison limit exceeded")
     report = _lint(ordered, prs, "open PR")
     messages: list[str] = []
@@ -332,7 +369,9 @@ def plan_ticket_wave(
     # (17 significant float digits with adjusted exponent as small as -18).
     with localcontext(Context(prec=40)):
         reserved = sum(costs.values(), Decimal(0))
-        while len(done) < len(ordered):
+        for _ in range(MAX_WAVE_ITERATIONS):
+            if len(done) >= len(ordered):
+                break
             selected: list[str] = []
             total = Decimal(0)
             for ticket in ordered:
@@ -351,6 +390,8 @@ def plan_ticket_wave(
                 raise Refusal("no schedulable ticket")
             waves.append(Wave(f"wave_{len(waves)}", tuple(selected), format(total, "f")))
             done.update(selected)
+        if len(done) < len(ordered):
+            raise Refusal("wave iteration limit exceeded")
     sequence = [name for wave in waves for name in wave.tickets]
     moves = tuple(pair for pair in combinations(sequence, 2) if frozenset(pair) in conflicts)
     checks = {
@@ -377,26 +418,37 @@ def write_plan(plan: Plan, directory: Path) -> None:
     """Publish each complete file without replacement, in an existing directory."""
     root = Path(directory.anchor or ".")
     outputs = {
-        "plan.json": json.dumps(asdict(plan), sort_keys=True, indent=2) + "\n",
+        "plan.json": json.dumps(asdict(plan), sort_keys=True, indent=2, allow_nan=False) + "\n",
         "plan.md": plan.markdown(),
     }
+    encoded_outputs: dict[str, bytes] = {}
+    for name, text in outputs.items():
+        data = text.encode("ascii")
+        if len(data) > MAX_OUTPUT_BYTES:
+            raise Refusal("plan output exceeds byte limit")
+        encoded_outputs[name] = data
     with directory_fd(root, directory.relative_to(root)) as parent:
-        for name in outputs:
+        for name in encoded_outputs:
             try:
                 os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             raise Refusal("output already exists; retry in a new empty directory")
-        for name, text in outputs.items():
+        for name, data in encoded_outputs.items():
             temp = ".wave-" + secrets.token_hex(16)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
             fd = os.open(temp, flags, 0o600, dir_fd=parent)
             try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(text.encode("ascii"))
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
                     stream.flush()
                     os.fsync(fd)
+                os.close(fd)
+                fd = -1
                 os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
             finally:
-                os.unlink(temp, dir_fd=parent)
-        os.fsync(parent)
+                if fd >= 0:
+                    os.close(fd)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=parent)
+        best_effort_fsync_dir(parent)

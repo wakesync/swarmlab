@@ -8,15 +8,18 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import sqlite3
+import stat
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
@@ -28,6 +31,7 @@ from swarmlab.adapters import (
     parse_flashprove_results_yaml,
     verify_problem_lock,
 )
+from swarmlab.adapters.flashprove import MAX_RESULTS_BYTES
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
@@ -128,16 +132,164 @@ class _CliError(ValueError):
     """Domain or input validation error surfaced cleanly to stderr."""
 
 
+# The CLI layer cannot depend on MCP. Keep local input limits at this boundary.
+_MAX_BYTES = 8 << 20
+_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _validate_tree(value: object) -> None:
+    remaining = 100_000
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 48:
+            raise ValueError("JSON complexity limit exceeded")
+        if isinstance(item, str):
+            item.encode()
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("non-finite number")
+        elif isinstance(item, dict):
+            for key, child in cast(dict[str, object], item).items():
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        elif isinstance(item, (list, tuple)):
+            for child in cast(list[object], item):
+                visit(child, depth + 1)
+
+    visit(value, 0)
+
+
+@contextmanager
+def _parent_fd(path: Path, *, create: bool = False) -> Generator[int]:
+    if path.name in ("", ".", "..") or ".." in path.parts or len(path.parts) > 256:
+        raise OSError("invalid path")
+    root = Path(path.anchor or ".")
+    if tempfile.tempdir and path.parent.is_relative_to(Path(os.fsdecode(tempfile.tempdir))):
+        root = Path(os.fsdecode(tempfile.tempdir))
+    flags = _FLAGS | os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY)
+    fd = os.open(root.resolve(strict=True), flags)
+    try:
+        for part in path.parent.relative_to(root).parts:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            old, fd = fd, child
+            os.close(old)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_file(path: Path, limit: int = _MAX_BYTES) -> bytes:
+    if type(limit) is not int or not 0 <= limit <= _MAX_BYTES:
+        raise ValueError("invalid read limit")
+    with _parent_fd(path) as parent:
+        fd = os.open(path.name, _FLAGS | os.O_RDONLY, dir_fd=parent)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("regular file required")
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("input too large")
+            return data
+
+
+def _read_input(path: Path, limit: int = _MAX_BYTES) -> bytes:
+    if type(limit) is not int or not 0 <= limit <= _MAX_BYTES:
+        raise ValueError("invalid read limit")
+    return _read_operator_file(path, limit)
+
+
+def _read_operator_file(path: Path, limit: int) -> bytes:
+    if type(limit) is not int or not 0 <= limit <= max(_MAX_BYTES, MAX_RESULTS_BYTES):
+        raise ValueError("invalid read limit")
+    # Operator inputs follow normal filesystem semantics, including /dev/stdin.
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("input too large")
+    return data
+
+
+def _owned_text(fd: int, mode: str) -> IO[str]:
+    try:
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_file(path: Path, text: str) -> None:
+    data = text.encode()
+    if len(data) > _MAX_BYTES:
+        raise ValueError("output too large")
+    with _parent_fd(path, create=True) as parent:
+        mode = None
+        try:
+            existing = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode):
+                raise OSError("regular file required")
+            mode = existing.st_mode & 0o777
+        except FileNotFoundError:
+            pass
+        name = ".out-" + secrets.token_hex(16)
+        fd = os.open(
+            name,
+            _FLAGS | os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o666 if mode is None else 0o600,
+            dir_fd=parent,
+        )
+        try:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle as stream:
+                stream.write(data)
+                stream.flush()
+                if mode is not None:
+                    os.fchmod(fd, mode)
+            os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
+            raise
+
+
 def _print_json(payload: object) -> None:
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    encoded = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+    if len(encoded) > _MAX_BYTES:
+        raise _CliError("output too large")
+    print(encoded)
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
 
 
 def _load_json_object(path: Path | None, *, allow_stdin: bool = False) -> dict[str, object]:
     try:
         if path is not None:
-            raw_text = path.read_text(encoding="utf-8")
+            raw_text = _read_input(path).decode()
         elif allow_stdin:
-            raw_text = sys.stdin.read()
+            raw_text = sys.stdin.read(_MAX_BYTES + 1)
+            if len(raw_text.encode()) > _MAX_BYTES:
+                raise _CliError("input too large")
         else:
             raise _CliError("missing JSON input path")
     except OSError as exc:
@@ -147,8 +299,9 @@ def _load_json_object(path: Path | None, *, allow_stdin: bool = False) -> dict[s
         raise _CliError("JSON input is empty")
 
     try:
-        parsed: object = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        parsed: object = json.loads(raw_text, object_pairs_hook=_unique_fields)
+        _validate_tree(parsed)
+    except (ValueError, RecursionError) as exc:
         raise _CliError(f"malformed JSON input: {exc}") from exc
     if not isinstance(parsed, dict):
         raise _CliError("JSON input must be an object")
@@ -196,12 +349,18 @@ def _parse_cmd_tuples(raw: object) -> tuple[tuple[str, ...], ...]:
         return ()
     if not isinstance(raw, list):
         raise _CliError("AntiVacuityConfig.hostile_commands must be a list of argv lists")
+    if len(cast(list[object], raw)) > 128:
+        raise _CliError("too many hostile commands")
     commands: list[tuple[str, ...]] = []
     for item in cast(list[object], raw):
         if not isinstance(item, list) or not all(
             isinstance(tok, str) for tok in cast(list[object], item)
         ):
             raise _CliError("AntiVacuityConfig.hostile_commands entries must be lists of strings")
+        if len(cast(list[str], item)) > 256 or any(
+            len(token) > 32768 for token in cast(list[str], item)
+        ):
+            raise _CliError("hostile command too large")
         commands.append(tuple(cast(list[str], item)))
     return tuple(commands)
 
@@ -386,11 +545,17 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
+    if len(args.worker) + len(args.root) + len(args.path) > 128:
+        raise _CliError("too many collection targets")
+    if args.min_age_s is not None and not (0 <= args.min_age_s <= 1e12):
+        raise _CliError("min_age_s must be a finite nonnegative number")
     dry_run = not args.apply
     if args.worker:
         if args.root or args.path or args.thin_pool:
             raise _CliError("--worker cannot be combined with --root, --path or --thin-pool")
         token = os.environ.get(args.worker_token_env, "")
+        if len(token) > 16384 or any(len(url) > 8192 for url in args.worker):
+            raise _CliError("worker configuration too large")
         if not token:
             raise _CliError(f"{args.worker_token_env} must hold the worker token")
         from swarmlab.cluster.storage_gc import collect_workers
@@ -624,7 +789,7 @@ def _usd_cents(text: str) -> int:
         amount = Decimal(text)
     except InvalidOperation as exc:
         raise argparse.ArgumentTypeError(f"invalid dollar amount: {text!r}") from exc
-    if not amount.is_finite() or amount < Decimal("0.01"):
+    if not amount.is_finite() or amount > Decimal(10**12) or amount < Decimal("0.01"):
         raise argparse.ArgumentTypeError("expected at least 0.01 dollars")
     return int(amount * 100)
 
@@ -632,7 +797,20 @@ def _usd_cents(text: str) -> int:
 def _ticket_stop_file(run_dir: Path) -> Path | None:
     """The STOP path this run was bound to, or None for the default one."""
     binding = run_dir / "ticket-owner.json"
-    return Path(json.loads(binding.read_text())[2]) if binding.exists() else None
+    try:
+        raw: object = json.loads(_read_file(binding, 65536).decode())
+        _validate_tree(raw)
+    except FileNotFoundError:
+        return None
+    except RecursionError as exc:
+        raise ValueError("invalid owner binding") from exc
+    if (
+        not isinstance(raw, list)
+        or len(cast(list[object], raw)) != 3
+        or not all(isinstance(x, str) for x in cast(list[object], raw))
+    ):
+        raise ValueError("invalid owner binding")
+    return Path(cast(list[str], raw)[2])
 
 
 def _cmd_ticket_inspect(args: argparse.Namespace) -> int:
@@ -641,6 +819,7 @@ def _cmd_ticket_inspect(args: argparse.Namespace) -> int:
     from swarmlab.cluster.ticket_store import TicketStore
     from swarmlab.cluster.ticket_swarm import report_for
 
+    args.run_dir = Path(os.path.realpath(args.run_dir))
     db = args.run_dir / "tickets.sqlite"
     if not db.is_file():
         raise ValueError("missing ticket store")
@@ -684,6 +863,8 @@ def _ticket_env(*names: str) -> str:
     """First of these ``SWARMLAB_TICKET_`` variables that is set."""
     for name in names:
         if value := os.getenv("SWARMLAB_TICKET_" + name, "").strip():
+            if len(value) > 16384:
+                raise ValueError("ticket setting too large")
             return value
     raise ValueError("missing " + " or ".join("SWARMLAB_TICKET_" + name for name in names))
 
@@ -708,6 +889,8 @@ def _ticket_client(
         or shared_url
         or _TICKET_ROUTER_URL
     )
+    if len(url) > 8192:
+        raise ValueError("ticket URL too large")
     model = _ticket_env(role)
     # The pool chat shim can echo a GPT model while actually serving Sonnet.
     path = urlsplit(url.strip()).path.lower().rstrip("/")
@@ -716,9 +899,10 @@ def _ticket_client(
     ) not in (Family.OPUS, Family.NEON):
         raise ValueError(f"{role}: unsafe /openai/v1 chat shim; use a verified router")
     try:
-        pricing = ModelPricing(
-            float(_ticket_env(role + "_INPUT")), float(_ticket_env(role + "_OUTPUT"))
-        )
+        prices = (float(_ticket_env(role + "_INPUT")), float(_ticket_env(role + "_OUTPUT")))
+        if not all(0 <= price <= 1e12 for price in prices):
+            raise ValueError("invalid ticket pricing")
+        pricing = ModelPricing(*prices)
         return FamilyCheckedClient(
             url,
             model,
@@ -835,8 +1019,18 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
     prs = GhPullRequests(args.repository) if action == "run" else None
     reviewers = [Reviewer(clients[r]) for r in ("OPUS", "NEON", "ASTRA") if r in clients]
 
-    args.run_dir.mkdir(parents=True, exist_ok=True)
-    with (args.run_dir / "owner.lock").open("a") as lock:
+    args.run_dir = Path(os.path.realpath(args.run_dir))
+    with (
+        _parent_fd(args.run_dir / "owner.lock", create=True) as parent,
+        _owned_text(
+            os.open(
+                "owner.lock", _FLAGS | os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600, dir_fd=parent
+            ),
+            "a",
+        ) as lock,
+    ):
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("regular lock required")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -858,10 +1052,21 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
             [args.worker_host, str(args.repo.resolve()), str(store.stop_file.absolute())]
         )
         if binding.exists():
-            if binding.read_text() != identity:
+            if _read_file(binding, 65536).decode() != identity:
                 raise ValueError("worker, repo or STOP path changed")
         else:
-            with binding.open("x") as owner:
+            with (
+                _parent_fd(binding) as parent,
+                _owned_text(
+                    os.open(
+                        binding.name,
+                        _FLAGS | os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                        dir_fd=parent,
+                    ),
+                    "w",
+                ) as owner,
+            ):
                 owner.write(identity)
                 owner.flush()
                 os.fsync(owner.fileno())
@@ -991,7 +1196,9 @@ def _cmd_export_trajectories(args: argparse.Namespace) -> int:
 
 def _cmd_import_flashprove(args: argparse.Namespace) -> int:
     results_path = Path(args.results_yaml)
-    parsed = parse_flashprove_results_yaml(results_path)
+    parsed = parse_flashprove_results_yaml(
+        _read_operator_file(results_path, MAX_RESULTS_BYTES).decode()
+    )
     baseline = extract_cpu_verifier_baseline(
         parsed,
         result_id=args.result_id,
@@ -1005,19 +1212,24 @@ def _cmd_import_flashprove(args: argparse.Namespace) -> int:
 
     lock_verified = False
     if args.lock:
-        verify_problem_lock(problem, Path(args.lock))
+        lock_path = Path(args.lock)
+        try:
+            # The adapter reads at most MAX_LOCK_BYTES + 1, including streams.
+            verify_problem_lock(problem, lock_path)
+        except RecursionError as exc:
+            raise _CliError("problem lock too deep") from exc
         lock_verified = True
+
+    out_path = Path(os.path.realpath(args.out)) if args.out else None
 
     if args.ledger:
         store = LedgerStore(Path(args.ledger), verify_content_ids=True)
         store.save_problem(problem)
 
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
+    if out_path is not None:
+        _write_file(
+            out_path,
             json.dumps(problem.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
         )
 
     _print_json(
@@ -1081,7 +1293,8 @@ def _cmd_step_propose(args: argparse.Namespace) -> int:
     else:
         if args.patch_file:
             try:
-                patch_diff = Path(args.patch_file).read_text(encoding="utf-8")
+                patch_diff = _read_input(Path(args.patch_file), _MAX_BYTES).decode("utf-8")
+                patch_diff = patch_diff.replace("\r\n", "\n").replace("\r", "\n")
             except OSError as exc:
                 raise _CliError(f"cannot read --patch-file: {exc}") from exc
         elif args.patch is not None:
@@ -1621,6 +1834,20 @@ def _cmd_telemetry_import_openswarm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _nonnegative(text: str | bool) -> float:
+    value = float(text)
+    if type(text) is bool or not 0 <= value <= 1e12:
+        raise argparse.ArgumentTypeError("expected a finite nonnegative number")
+    return value
+
+
+def _positive(text: str | bool) -> int:
+    value = int(text)
+    if type(text) is bool or not 1 <= value <= 1_000_000:
+        raise argparse.ArgumentTypeError("expected a positive bounded integer")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swarmlab",
@@ -1654,8 +1881,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gc.add_argument("--thin-pool", help="LVM thin pool to measure, as VG/LV.")
     p_gc.add_argument("--min-age-s", type=float, help="Idle time before a directory is stale.")
-    p_gc.add_argument("--warning-pct", type=float, default=DEFAULT_WARNING_PCT)
-    p_gc.add_argument("--critical-pct", type=float, default=DEFAULT_CRITICAL_PCT)
+    p_gc.add_argument("--warning-pct", type=_nonnegative, default=DEFAULT_WARNING_PCT)
+    p_gc.add_argument("--critical-pct", type=_nonnegative, default=DEFAULT_CRITICAL_PCT)
     p_gc.add_argument(
         "--worker",
         action="append",
@@ -1815,7 +2042,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--stop-file", type=Path, help="File that stops the run (default: RUN_DIR/STOP)."
         )
         pipeline.add_argument(
-            "--max-checks", type=int, default=2, help="Local check VMs at once, 1 to 5."
+            "--max-checks", type=_positive, default=2, help="Local check VMs at once, 1 to 5."
         )
         pipeline.add_argument(
             "--run-usd", type=_usd_cents, default="40", help="Dollar cap per run, at most 40."
@@ -1854,17 +2081,17 @@ def build_parser() -> argparse.ArgumentParser:
             pipeline.add_argument("ticket_id", nargs="+", help="Ticket ID.")
         else:
             pipeline.add_argument(
-                "--max-agents", type=int, default=5, help="Writers at once, 1 to 8."
+                "--max-agents", type=_positive, default=5, help="Writers at once, 1 to 8."
             )
             pipeline.add_argument(
                 "--gate-timeout-seconds",
-                type=int,
+                type=_positive,
                 default=3600,
                 help="Time limit for the full gate on one batch, at most 3600.",
             )
             pipeline.add_argument(
                 "--gate-cpus",
-                type=int,
+                type=_positive,
                 default=4,
                 help="vCPUs and parallel jobs for the full gate, 1 to 16. It gets 2 GiB per "
                 "vCPU, at least 4 GiB.",
@@ -2036,7 +2263,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tf.add_argument("--run-id", required=True, help="Run identifier.")
     p_tf.add_argument("--out", required=True, help="Bundle output root directory.")
     p_tf.add_argument("--detail-level", choices=detail_choices, default="summary_only")
-    p_tf.add_argument("--chunk-size", type=int, default=5000, help="Max events per chunk.")
+    p_tf.add_argument("--chunk-size", type=_positive, default=5000, help="Max events per chunk.")
     p_tf.set_defaults(handler=_cmd_telemetry_flush)
 
     p_tv = tel_sub.add_parser("verify", help="Verify every digest in a telemetry bundle.")
@@ -2059,7 +2286,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        tokens = sys.argv[1:] if argv is None else argv
+        if len(tokens) > 4096 or any(type(t) is not str or len(t) > 131072 for t in tokens):
+            parser.error("invalid or oversized arguments")
+        try:
+            if sum(len(t.encode()) for t in tokens) > _MAX_BYTES:
+                parser.error("oversized arguments")
+        except UnicodeError:
+            parser.error("invalid Unicode argument")
+        args = parser.parse_args(list(tokens))
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else 1
@@ -2103,7 +2338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TelemetryScrubError,
         TelemetryStoreError,
         LedgerUnavailableError,
-        FileNotFoundError,
+        OSError,
         ValueError,
     ) as exc:
         message = (

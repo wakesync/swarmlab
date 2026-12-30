@@ -1,12 +1,15 @@
 """Serial scout and analyst. Only the runner can fetch, attest or publish."""
 
 import csv
+import errno
 import hashlib
 import html
 import json
 import os
 import re
+import stat
 import sys
+import time
 import unicodedata
 import uuid
 from array import array
@@ -29,6 +32,7 @@ from swarmlab.adapters.osint.citation_oracle import (
     EvidenceClaim,
     EvidenceGraphOracle,
 )
+from swarmlab.cluster._ops_bounded import check_tree, read_file, write_file
 from swarmlab.cluster.ed25519 import generate_keypair
 from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig
 from swarmlab.contracts.hashing import canonical_json, canonical_sha256
@@ -43,6 +47,16 @@ from swarmlab.harness.live_agent import BudgetExceededError, BudgetMeter, ChatCl
 _LIMIT = 16_000
 _PAGE_BYTES = 1_048_576
 _RIGHT_CONTEXT = 16
+MAX_REPLY_CHARS = 4 * 1024 * 1024
+MAX_REPLY_NODES = 100_000
+MAX_UNESCAPE_PASSES = 64
+MAX_URL_CHARS = 4096
+MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_PATH_PARTS = 256
+MAX_JOB_BUDGET_USD = 10_000.0
+MAX_JOB_AGENTS = 1024
+# Checked between steps. The chat client and the egress policy bound each call.
+MAX_JOB_S = 86_400.0
 
 
 class ResearchChat(ChatClient, Protocol):
@@ -75,7 +89,7 @@ class _Claim(_Quote):
 
 
 class _Record(_Reply):
-    fields: dict[str, Text]
+    fields: dict[str, Text] = Field(max_length=64)
     citations: tuple[_Quote, ...] = Field(min_length=1, max_length=10)
 
 
@@ -102,10 +116,18 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _refuse_constant(token: str) -> object:
+    raise JobError("non_finite_number")
+
+
 def ticket_policy(ticket: ResearchTicket) -> proxy.EgressPolicy:
     lint = lint_research_ticket(ticket)
     if not lint.ok:
         raise JobError(",".join(lint.errors))
+    if ticket.max_budget_usd > MAX_JOB_BUDGET_USD:
+        raise JobError("budget_limit")
+    if ticket.max_agents > MAX_JOB_AGENTS:
+        raise JobError("agent_limit")
     hosts = tuple(urlsplit(url).hostname or "" for url in ticket.allowed_urls)
     # Check each hop ourselves: the host of a start URL does not authorize other paths.
     policy = proxy.EgressPolicy(
@@ -469,32 +491,71 @@ def _echoed(raw: str, key: str) -> bool:
     # Check escaped strings even in malformed replies, before saving diagnostics.
     if len(key) < 8:
         return False
-    while key not in raw:
+    for _ in range(MAX_UNESCAPE_PASSES):
+        if key in raw:
+            return True
         decoded = re.sub(
             r'(?:\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt]))+', lambda m: json.loads('"' + m[0] + '"'), raw
         )
         if decoded == raw:
             return False
         raw = decoded
+    # Each pass may remove a single escape. Refuse what is nested deeper than we look.
     return True
 
 
 def write_private(path: Path, data: str | bytes, *, append: bool = False) -> None:
-    """Write an owner-only file whatever the umask is."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
-    with os.fdopen(os.open(path, flags, 0o600), "ab" if append else "wb") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        stream.write(data.encode() if isinstance(data, str) else data)
+    """Write a bounded owner-only file whatever the umask is. Only appends are not atomic.
+
+    A replaced file keeps an owner mode that is stricter than 0600.
+    """
+    raw = data.encode() if isinstance(data, str) else data
+    if not append:
+        mode = 0o600
+        with suppress(FileNotFoundError):
+            old = os.stat(path, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(old):
+                raise OSError(errno.ELOOP, "refusing symlink", str(path))
+            mode = old & 0o600
+        # write_file would create a missing parent with the default mode.
+        if not path.parent.is_dir():
+            raise FileNotFoundError(errno.ENOENT, "missing directory", str(path.parent))
+        write_file(path, raw, max_bytes=MAX_FILE_BYTES, what="job", mode=mode)
+        return
+    # Before the open, which would leave an empty file behind.
+    if len(raw) > MAX_FILE_BYTES:
+        raise OSError(errno.EFBIG, "file too large", str(path))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "regular file required", str(path))
+        if info.st_size + len(raw) > MAX_FILE_BYTES:
+            raise OSError(errno.EFBIG, "file too large", str(path))
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
 
 
 def private_directory(path: Path, *, parents: bool = False) -> None:
+    if len(path.parts) > MAX_PATH_PARTS:
+        raise JobError("path_too_deep")
     # Path.mkdir(parents=True) applies mode only to the leaf directory.
     if parents and not path.parent.exists():
         # Another job may create the same parent first.
         with suppress(FileExistsError):
             private_directory(path.parent, parents=True)
     path.mkdir(mode=0o700)
-    path.chmod(0o700)
+    # Not chmod, which would follow a symlink that replaced the new directory.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 class _JobLog(proxy.ProxyReceiptLog):
@@ -553,6 +614,11 @@ class _Job:
         self.drafts: tuple[ResearchTicket, ...] = ()
         self.log_path = root / "fetch_log.jsonl"
         self.blobs = root / "blobs"
+        self.deadline = time.monotonic() + MAX_JOB_S
+
+    def check_deadline(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise JobError("job_deadline")
 
     def ask[T: _Reply](self, role: str, output: type[T], data: object) -> T:
         prompt = (
@@ -566,6 +632,7 @@ class _Job:
             prompt += "\nSummarize. Use links as suggestions only, not evidence. Suggest only new absolute URLs in allowed_domains within remaining fetches. cut=true means truncated."
         else:
             prompt += "\nQuote a whole row or line from the visible text (12+ characters, 2+ words), with its receipt id. For a short row include a neighbouring row. Copy literal field values including signs. Whitespace runs in quotes may differ. cut=true means truncated. No followups unless allowed."
+        self.check_deadline()
         before = self.meter.spent_usd
         answer = self.chat.complete(
             [
@@ -574,6 +641,8 @@ class _Job:
             ],
             budget=self.meter,
         )
+        if answer.content and len(answer.content) > MAX_REPLY_CHARS:
+            raise JobError("reply_too_large")
         if answer.content and self.refuse_key and _echoed(answer.content, self.refuse_key):
             raise JobError("credential_echo")
         if self.meter.exhausted or self.meter.reserved_usd > 0:
@@ -587,9 +656,18 @@ class _Job:
             r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", answer.content.strip(), re.I | re.S
         )
         try:
-            parsed: object = json.loads(
-                fenced[1] if fenced else answer.content, object_pairs_hook=_unique
-            )
+            try:
+                parsed: object = json.loads(
+                    fenced[1] if fenced else answer.content,
+                    object_pairs_hook=_unique,
+                    parse_constant=_refuse_constant,
+                )
+            except RecursionError as exc:
+                raise JobError("reply_limits") from exc
+            try:
+                check_tree(parsed, max_nodes=MAX_REPLY_NODES)
+            except ValueError as exc:
+                raise JobError("reply_limits") from exc
             if role == "scout" and isinstance(parsed, dict):
                 obj = cast(dict[str, object], parsed)
                 links = obj.get("urls")
@@ -619,11 +697,13 @@ class _Job:
         key = SkippedLink(url_sha256=hashlib.sha256(url.encode()).hexdigest(), reason=reason)
         self.skip_keys.add(key)
         if len(self.skipped) < 100:
-            self.skipped[key] = url[:4096]
+            self.skipped[key] = url[:MAX_URL_CHARS]
 
     def target(self, client: proxy.SafeEgressClient, url: str) -> str:
         if not url.lower().startswith(("http://", "https://")):
             raise JobError("relative_url")
+        if len(url) > MAX_URL_CHARS:
+            raise JobError("url_too_long")
         try:
             target = proxy.validate_url(url, client.policy)
         except proxy.EgressPolicyViolation as exc:
@@ -635,6 +715,7 @@ class _Job:
     def fetch(self, client: proxy.SafeEgressClient, url: str) -> proxy.FetchResult | None:
         visited: set[str] = set()
         while True:
+            self.check_deadline()
             if url in visited or len(visited) > client.policy.max_redirects:
                 raise JobError("redirect_limit")
             self.queue.pop(url, None)
@@ -697,12 +778,15 @@ class _Job:
         self.fetched: set[str] = set()
         while self.queue:
             url = next(iter(self.queue))
+            # Before anything can fail: a URL that stays queued would be tried forever.
+            del self.queue[url]
             try:
                 page = self.fetch(client, url)
             except proxy.ReceiptLogTamperedError:
                 raise
             except (proxy.EgressError, JobError) as exc:
-                if url in self.starts:
+                # The deadline ends the job, not just this link.
+                if url in self.starts or str(exc) == "job_deadline":
                     raise
                 self.skip(url, str(exc) if isinstance(exc, JobError) else type(exc).__name__)
                 continue
@@ -752,13 +836,19 @@ class _Job:
         else:
             self.log.verify_chain_or_raise(expected_head_sha256=self.head)
         rows = self.log.receipts
-        if self.log_path.read_bytes() != "".join(r.model_dump_json() + "\n" for r in rows).encode():
+        expected = "".join(r.model_dump_json() + "\n" for r in rows).encode()
+        try:
+            saved = read_file(self.log_path, max_bytes=len(expected), what="log")
+        except ValueError as exc:
+            raise JobError("log_mismatch") from exc
+        if saved != expected:
             raise JobError("log_mismatch")
         for r in rows:
-            if (
-                hashlib.sha256((self.blobs / r.body_sha256).read_bytes()).hexdigest()
-                != r.body_sha256
-            ):
+            try:
+                body = read_file(self.blobs / r.body_sha256, max_bytes=_PAGE_BYTES, what="blob")
+            except ValueError as exc:
+                raise JobError("blob_mismatch") from exc
+            if hashlib.sha256(body).hexdigest() != r.body_sha256:
                 raise JobError("blob_mismatch")
 
     def entry(self, receipt_id: str) -> proxy.VerifiedReceiptEntry:
@@ -819,6 +909,7 @@ class _Job:
         choices: list[dict[frozenset[str], _Span]] = []
         seen: set[tuple[str, str]] = set()
         for q in quotes:
+            self.check_deadline()
             key = (q.receipt_id, " ".join(q.quote.split()))
             if key in seen:
                 continue

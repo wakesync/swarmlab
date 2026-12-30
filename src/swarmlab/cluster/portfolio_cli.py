@@ -18,17 +18,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import hmac
 import io
 import ipaddress
 import json
 import logging
-import math
 import os
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -45,7 +42,17 @@ from typing import Any, BinaryIO, cast
 from urllib.parse import urlsplit
 
 from swarmlab.cluster import fleet_runner
+from swarmlab.cluster._ops_bounded import loads_json, read_file
 from swarmlab.cluster.portfolio_daemon import (
+    MAX_ERROR_CHARS,
+    MAX_HILLS,
+    MAX_NAME_CHARS,
+    MAX_STATE_BYTES,
+    MAX_TIMEOUT_S,
+    MAX_URL_CHARS,
+    MAX_WIRE_INT,
+    MAX_WIRE_SLOTS,
+    STATE_SPARE_BYTES,
     DispatchedSlot,
     PortfolioSupervisor,
     RouterHeadroomProbe,
@@ -53,8 +60,18 @@ from swarmlab.cluster.portfolio_daemon import (
     SupervisorTickResult,
     WorkerHealthPoller,
 )
-from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
-from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
+from swarmlab.cluster.registry import (
+    MAX_METADATA_ENTRIES,
+    MAX_TAGS,
+    MAX_WORKERS,
+    WorkerRecord,
+    WorkerRegistry,
+)
+from swarmlab.cluster.service_guard import (
+    MAX_CONNECTIONS,
+    BoundedThreadingHTTPServer,
+    require_safe_bind,
+)
 from swarmlab.cluster.witness_admission import (
     DEFAULT_WITNESS_ADMISSION_LIMIT,
     DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
@@ -93,7 +110,30 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_CONTROL_BODY_BYTES = 64 * 1024
 MAX_CHILD_STDOUT_BYTES = 64 * 1024
 MAX_CHILD_STDERR_BYTES = 8 * 1024
+# A child writes to temporary files. Past this size on either stream it is stopped.
+MAX_CHILD_OUTPUT_BYTES = 256 * 1024 * 1024
+MAX_PATH_CHARS = 4096
+MAX_TEXT_CHARS = 64 * 1024
+MAX_EXTRA_ARGS = 1024
+MAX_ARGV_ITEMS = 4096
+MAX_BUDGET_USD = 1_000_000.0
+MAX_WITNESS_ADMISSION_LIMIT = 1024
+MAX_DRY_RUN_RECORDS = 65_536
+# Worker mutations share the state file with hills and reservations. Registrations stop first,
+# so that a drain, which stops new work, can still be saved.
+MAX_REGISTER_STATE_BYTES = 1024 * 1024
+MAX_DRAIN_STATE_BYTES = 2 * 1024 * 1024
+# The same order for the whole file, hills and reservations included. What a drain leaves free
+# is for counters and daemon ids that grow before the next save.
+MAX_REGISTER_TOTAL_BYTES = MAX_STATE_BYTES - STATE_SPARE_BYTES
+MAX_DRAIN_TOTAL_BYTES = MAX_STATE_BYTES - 64 * 1024
 DEFAULT_DRAIN_TIMEOUT_S = 30.0
+DEFAULT_EPISODE_TIMEOUT_S = MAX_TIMEOUT_S
+# The socket timeout restarts on every byte, so the whole request needs its own limit.
+CONTROL_REQUEST_TIMEOUT_S = 30.0
+CHILD_POLL_S = 1.0
+CHILD_TERM_GRACE_S = 10.0
+CHILD_KILL_WAIT_S = 2.0
 DEFAULT_CONTROL_MAX_CONNECTIONS = 32
 DEFAULT_WORKER_TOKEN_ENV = "SWARMLAB_WORKER_TOKEN"
 DEFAULT_CONTROL_TOKEN_ENV = "SWARMLAB_CONTROL_TOKEN"
@@ -156,27 +196,6 @@ class ControlConflictError(Exception):
     """Raised when a control-plane mutation conflicts with active reservation state."""
 
 
-def _reject_nonfinite(token: str) -> object:
-    raise ValueError(f"non-finite JSON constant not permitted: {token!r}")
-
-
-def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key not permitted: {key!r}")
-        out[key] = value
-    return out
-
-
-def _loads_strict_json(text: str) -> object:
-    return json.loads(
-        text,
-        parse_constant=_reject_nonfinite,
-        object_pairs_hook=_no_duplicate_keys_hook,
-    )
-
-
 def _require_mapping(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{name} must be a JSON object")
@@ -192,9 +211,11 @@ def _check_allowed_keys(obj: Mapping[str, object], allowed: frozenset[str], name
         raise ValueError(f"{name} contains unsupported keys: {sorted(extra)}")
 
 
-def _require_nonempty_str(value: object, name: str) -> str:
+def _require_nonempty_str(value: object, name: str, *, max_chars: int = MAX_NAME_CHARS) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
+    if len(value) > max_chars:
+        raise ValueError(f"{name} must be at most {max_chars} characters")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f"{name} must not contain control characters")
     return value
@@ -203,12 +224,14 @@ def _require_nonempty_str(value: object, name: str) -> str:
 def _require_optional_path_str(value: object, name: str) -> str | None:
     if value is None:
         return None
-    return _require_nonempty_str(value, name)
+    return _require_nonempty_str(value, name, max_chars=MAX_PATH_CHARS)
 
 
 def _require_str_no_nul(value: object, name: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
+    if len(value) > MAX_TEXT_CHARS:
+        raise ValueError(f"{name} must be at most {MAX_TEXT_CHARS} characters")
     if "\x00" in value:
         raise ValueError(f"{name} must not contain NUL bytes")
     return value
@@ -219,13 +242,13 @@ def _require_int(
     name: str,
     *,
     minimum: int = 0,
-    maximum: int | None = None,
+    maximum: int = MAX_WIRE_INT,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer (not bool)")
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
-    if maximum is not None and value > maximum:
+    if value > maximum:
         raise ValueError(f"{name} must be <= {maximum}, got {value}")
     return value
 
@@ -236,13 +259,13 @@ def _require_bool(value: object, name: str) -> bool:
     return value
 
 
-def _require_positive_float(value: object, name: str) -> float:
+def _require_positive_float(value: object, name: str, *, maximum: float = MAX_TIMEOUT_S) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite positive number")
-    result = float(value)
-    if not math.isfinite(result) or result <= 0.0:
-        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
-    return result
+    # Compare first: float() overflows on a huge int. NaN fails every comparison.
+    if not 0 < value <= maximum:
+        raise ValueError(f"{name} must be finite, > 0 and <= {maximum:.0f}")
+    return float(value)
 
 
 def _require_tags(value: object, name: str) -> frozenset[str]:
@@ -252,6 +275,8 @@ def _require_tags(value: object, name: str) -> frozenset[str]:
         items = cast(Sequence[object], value)
     else:
         raise ValueError(f"{name} must be a list of strings")
+    if len(items) > MAX_TAGS:
+        raise ValueError(f"{name} must have at most {MAX_TAGS} entries")
     tags: set[str] = set()
     for item in items:
         tags.add(_require_nonempty_str(item, f"{name} item"))
@@ -261,17 +286,22 @@ def _require_tags(value: object, name: str) -> frozenset[str]:
 def _require_extra_args(value: object, name: str) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"{name} must be a list of strings")
-    return tuple(
-        _require_str_no_nul(item, f"{name} item") for item in cast(Sequence[object], value)
-    )
+    items = cast(Sequence[object], value)
+    if len(items) > MAX_EXTRA_ARGS:
+        raise ValueError(f"{name} must have at most {MAX_EXTRA_ARGS} entries")
+    return tuple(_require_str_no_nul(item, f"{name} item") for item in items)
 
 
 def _require_metadata(value: object, name: str) -> dict[str, str]:
     mapping = _require_mapping(value, name)
+    if len(mapping) > MAX_METADATA_ENTRIES:
+        raise ValueError(f"{name} must have at most {MAX_METADATA_ENTRIES} entries")
     clean: dict[str, str] = {}
     for k, v in mapping.items():
         if not isinstance(v, str):
             raise ValueError(f"{name} values must be strings")
+        if max(len(k), len(v)) > MAX_TEXT_CHARS:
+            raise ValueError(f"{name} text must be at most {MAX_TEXT_CHARS} characters")
         clean[k] = v
     return clean
 
@@ -285,6 +315,8 @@ def _require_inference_tier(value: object, name: str) -> InferenceTier:
 def _validate_http_url(value: object, name: str = "url") -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} must be a non-empty http or https URL")
+    if len(value) > MAX_URL_CHARS:
+        raise ValueError(f"{name} must be at most {MAX_URL_CHARS} characters")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value) or "\\" in value:
         raise ValueError(f"{name} must not contain whitespace, control characters, or backslashes")
     parts = urlsplit(value)
@@ -349,8 +381,8 @@ class HillConfig:
         tags = _require_tags(self.required_tags, "required_tags")
         object.__setattr__(self, "required_tags", tags)
         _require_inference_tier(self.inference_tier, "inference_tier")
-        min_slots = _require_int(self.min_slots, "min_slots", minimum=0)
-        max_slots = _require_int(self.max_slots, "max_slots", minimum=0)
+        min_slots = _require_int(self.min_slots, "min_slots", maximum=MAX_WIRE_SLOTS)
+        max_slots = _require_int(self.max_slots, "max_slots", maximum=MAX_WIRE_SLOTS)
         if max_slots < min_slots:
             raise ValueError(f"max_slots ({max_slots}) must be >= min_slots ({min_slots})")
         _require_int(self.priority, "priority", minimum=1, maximum=100)
@@ -365,7 +397,9 @@ class HillConfig:
             object.__setattr__(
                 self,
                 "max_budget_usd",
-                _require_positive_float(self.max_budget_usd, "max_budget_usd"),
+                _require_positive_float(
+                    self.max_budget_usd, "max_budget_usd", maximum=MAX_BUDGET_USD
+                ),
             )
         args = _require_extra_args(self.extra_args, "extra_args")
         object.__setattr__(self, "extra_args", args)
@@ -394,23 +428,36 @@ def _validate_metadata_pairs(value: object) -> tuple[tuple[str, str], ...]:
         meta_dict = _require_metadata(cast(object, value), "metadata")
         return tuple(sorted(meta_dict.items()))
     if isinstance(value, tuple):
-        pairs: list[tuple[str, str]] = []
-        for item in cast(tuple[object, ...], value):
+        entries = cast(tuple[object, ...], value)
+        _check_count(entries, "metadata", MAX_METADATA_ENTRIES)
+        pairs: dict[str, str] = {}
+        for item in entries:
             if not isinstance(item, tuple):
                 raise ValueError("metadata entries must be (str, str) pairs")
             pair = cast(tuple[object, ...], item)
             if len(pair) != 2 or not isinstance(pair[0], str) or not isinstance(pair[1], str):
                 raise ValueError("metadata entries must be (str, str) pairs")
-            pairs.append((pair[0], pair[1]))
-        return tuple(sorted(pairs))
+            if pair[0] in pairs:
+                raise ValueError("metadata has a duplicate key")
+            pairs[pair[0]] = pair[1]
+        return tuple(sorted(_require_metadata(pairs, "metadata").items()))
     raise ValueError("metadata must be a mapping or tuple of (str, str) pairs")
 
 
-def _validate_tuple_of[T](value: object, item_type: type[T], name: str) -> tuple[T, ...]:
+def _check_count(items: Sequence[object], name: str, max_items: int) -> None:
+    if len(items) > max_items:
+        raise ValueError(f"{name} must have at most {max_items} entries")
+
+
+def _validate_tuple_of[T](
+    value: object, item_type: type[T], name: str, max_items: int
+) -> tuple[T, ...]:
     if not isinstance(value, tuple):
         raise ValueError(f"{name} must be a tuple of {item_type.__name__}")
+    entries = cast(tuple[object, ...], value)
+    _check_count(entries, name, max_items)
     items: list[T] = []
-    for entry in cast(tuple[object, ...], value):
+    for entry in entries:
         if not isinstance(entry, item_type):
             raise ValueError(f"{name} entries must be {item_type.__name__} instances")
         items.append(entry)
@@ -435,7 +482,7 @@ class WorkerBootstrap:
         _require_nonempty_str(self.hardware, "hardware")
         tags = _require_tags(self.tags, "tags")
         object.__setattr__(self, "tags", tags)
-        _require_int(self.max_slots, "max_slots", minimum=0)
+        _require_int(self.max_slots, "max_slots", maximum=MAX_WIRE_SLOTS)
         _require_bool(self.witness_only, "witness_only")
         object.__setattr__(self, "metadata", _validate_metadata_pairs(self.metadata))
         self.to_worker_record()
@@ -472,14 +519,14 @@ class PortfolioManifest:
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
 
     def __post_init__(self) -> None:
-        hills = _validate_tuple_of(self.hills, HillConfig, "hills")
+        hills = _validate_tuple_of(self.hills, HillConfig, "hills", MAX_HILLS)
         seen_hills: set[str] = set()
         for hill in hills:
             if hill.hill_id in seen_hills:
                 raise ValueError(f"duplicate hill_id in manifest: {hill.hill_id!r}")
             seen_hills.add(hill.hill_id)
 
-        workers = _validate_tuple_of(self.workers, WorkerBootstrap, "workers")
+        workers = _validate_tuple_of(self.workers, WorkerBootstrap, "workers", MAX_WORKERS)
         seen_workers: set[str] = set()
         for worker in workers:
             if worker.worker_id in seen_workers:
@@ -501,48 +548,25 @@ class PortfolioManifest:
             "tick_interval_s",
             _require_positive_float(self.tick_interval_s, "tick_interval_s"),
         )
-        _require_int(self.safety_margin, "safety_margin", minimum=0)
+        _require_int(self.safety_margin, "safety_margin", maximum=MAX_WIRE_SLOTS)
         object.__setattr__(
             self,
             "witness_admission_dir",
             _require_optional_path_str(self.witness_admission_dir, "witness_admission_dir"),
         )
-        _require_int(self.witness_admission_limit, "witness_admission_limit", minimum=1)
-        timeout_val = _require_positive_float(
-            self.witness_admission_timeout_s, "witness_admission_timeout_s"
+        _require_int(
+            self.witness_admission_limit,
+            "witness_admission_limit",
+            minimum=1,
+            maximum=MAX_WITNESS_ADMISSION_LIMIT,
         )
-        if timeout_val > 86400.0:
-            raise ValueError("witness_admission_timeout_s must be <= 86400")
-        object.__setattr__(self, "witness_admission_timeout_s", timeout_val)
-
-
-def _read_bounded_regular_file(path: Path | str, *, max_bytes: int, label: str) -> bytes:
-    source = Path(path)
-    if source.is_symlink():
-        raise ValueError(f"refusing symlink {label} path: {source}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(source, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"refusing symlink {label} path: {source}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{label} path must be a regular file: {source}")
-        if st.st_size > max_bytes:
-            raise ValueError(f"{label} file exceeds maximum size ({max_bytes} bytes)")
-        handle = os.fdopen(fd, "rb")
-        fd = -1
-        with handle:
-            raw = handle.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > max_bytes:
-        raise ValueError(f"{label} file exceeds maximum size ({max_bytes} bytes)")
-    return raw
+        object.__setattr__(
+            self,
+            "witness_admission_timeout_s",
+            _require_positive_float(
+                self.witness_admission_timeout_s, "witness_admission_timeout_s"
+            ),
+        )
 
 
 def _parse_hill_config(entry: object, index: int) -> HillConfig:
@@ -588,7 +612,9 @@ def _parse_hill_config(entry: object, index: int) -> HillConfig:
             None
             if data.get("max_budget_usd") is None
             else _require_positive_float(
-                data.get("max_budget_usd"), f"hills[{index}].max_budget_usd"
+                data.get("max_budget_usd"),
+                f"hills[{index}].max_budget_usd",
+                maximum=MAX_BUDGET_USD,
             )
         ),
         extra_args=_require_extra_args(data.get("extra_args", ()), f"hills[{index}].extra_args"),
@@ -618,10 +644,10 @@ def _parse_worker_bootstrap(entry: object, index: int) -> WorkerBootstrap:
 
 def load_manifest(path: Path | str) -> PortfolioManifest:
     """Strictly load and validate a bounded JSON portfolio manifest."""
-    raw = _read_bounded_regular_file(path, max_bytes=MAX_MANIFEST_BYTES, label="manifest")
+    raw = read_file(Path(path), max_bytes=MAX_MANIFEST_BYTES, what="manifest")
     try:
-        decoded: object = _loads_strict_json(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        decoded = loads_json(raw)
+    except ValueError as exc:
         raise ValueError(f"malformed manifest JSON: {exc}") from exc
 
     root = _require_mapping(decoded, "manifest")
@@ -630,12 +656,14 @@ def load_manifest(path: Path | str) -> PortfolioManifest:
     if "hills" not in root or not isinstance(root["hills"], list):
         raise ValueError("manifest must contain a 'hills' list")
     raw_hills = cast(list[object], root["hills"])
+    _check_count(raw_hills, "manifest 'hills'", MAX_HILLS)
     hills = tuple(_parse_hill_config(entry, idx) for idx, entry in enumerate(raw_hills))
 
     raw_workers_obj = root.get("workers", [])
     if not isinstance(raw_workers_obj, list):
         raise ValueError("manifest 'workers' must be a list")
     raw_workers = cast(list[object], raw_workers_obj)
+    _check_count(raw_workers, "manifest 'workers'", MAX_WORKERS)
     workers = tuple(_parse_worker_bootstrap(entry, idx) for idx, entry in enumerate(raw_workers))
 
     raw_router = root.get("router_url")
@@ -712,7 +740,10 @@ class DispatchExecutor(ABC):
 
 
 class DryRunDispatchRunner(DispatchExecutor):
-    """Records dispatches in memory without launching external processes."""
+    """Records dispatches in memory without launching external processes.
+
+    Between ticks only the newest ``MAX_DRY_RUN_RECORDS`` records are kept.
+    """
 
     def __init__(self, *, epoch_resolver: Callable[[str], int | None] | None = None) -> None:
         self._lock = threading.Lock()
@@ -727,6 +758,8 @@ class DryRunDispatchRunner(DispatchExecutor):
 
     def begin_tick(self) -> None:
         with self._lock:
+            # Only here: pending indices point into the list during a tick.
+            del self._records[:-MAX_DRY_RUN_RECORDS]
             self._pending_indices = []
 
     def dispatch(self, hill_id: str, worker_id: str, url: str) -> None:
@@ -740,6 +773,8 @@ class DryRunDispatchRunner(DispatchExecutor):
             self._records.append(DispatchedSlot(hill_id, worker_id, url, worker_epoch=epoch))
             if self._pending_indices is not None:
                 self._pending_indices.append(idx)
+            else:
+                del self._records[:-MAX_DRY_RUN_RECORDS]
 
     def bind_tick_slots(self, slots: Sequence[DispatchedSlot]) -> None:
         with self._lock:
@@ -975,14 +1010,14 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     """
     if returncode != 0:
         return False
-    text = stdout_tail.decode("utf-8", errors="replace")
+    text = stdout_tail[-MAX_CHILD_STDOUT_BYTES:].decode("utf-8", errors="replace")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     for line in reversed(lines):
         if not line.startswith("{"):
             continue
         try:
-            parsed: object = json.loads(line, parse_constant=_reject_nonfinite)
-        except (json.JSONDecodeError, ValueError, RecursionError):
+            parsed = loads_json(line.encode("utf-8"))
+        except ValueError:
             continue
         if isinstance(parsed, dict):
             marker = _extract_outcome_marker(cast(Mapping[str, object], parsed))
@@ -991,8 +1026,8 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
-            parsed_whole: object = json.loads(stripped, parse_constant=_reject_nonfinite)
-        except (json.JSONDecodeError, ValueError, RecursionError):
+            parsed_whole = loads_json(stripped.encode("utf-8"))
+        except ValueError:
             return False
         if isinstance(parsed_whole, dict):
             marker = _extract_outcome_marker(cast(Mapping[str, object], parsed_whole))
@@ -1010,8 +1045,9 @@ def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None
     if returncode != 0:
         return f"subprocess exited with rc={returncode}"
     try:
-        summary = _loads_strict_json(stdout_tail.rstrip().rpartition(b"\n")[2].decode())
-    except (ValueError, RecursionError):
+        tail = stdout_tail[-MAX_CHILD_STDOUT_BYTES:]
+        summary = loads_json(tail.rstrip().rpartition(b"\n")[2])
+    except ValueError:
         return None
     if isinstance(summary, dict):
         obj = cast(dict[str, object], summary)
@@ -1023,18 +1059,83 @@ def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None
     return None
 
 
-def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
+def _group_of(proc: subprocess.Popen[bytes]) -> int | None:
+    """The process group of a child that was started in its own session."""
+    pid: object = getattr(proc, "pid", None)
+    return pid if type(pid) is int and pid > 1 else None
+
+
+def _has_exited(proc: subprocess.Popen[bytes]) -> bool:
+    """Like ``poll()``, but without reaping, so that the pid still names the child's group."""
+    pid = _group_of(proc)
+    if pid is None or proc.returncode is not None:
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        # Reaped elsewhere. poll() records that, so the pid is never signaled again.
+        return proc.poll() is not None
+
+
+def _wait_exit(
+    proc: subprocess.Popen[bytes], timeout_s: float, stop: Callable[[], bool] | None = None
+) -> bool:
+    """Wait for an exit without reaping. Give up early once ``stop`` returns True."""
+    deadline = time.monotonic() + timeout_s
+    delay = 0.001
+    while not _has_exited(proc):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (stop is not None and stop()):
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+    return True
+
+
+def _wait_group_gone(
+    proc: subprocess.Popen[bytes], timeout_s: float, stop: Callable[[], bool]
+) -> None:
+    """After the child is reaped, wait for the killed rest of its group to disappear."""
+    pid = _group_of(proc)
+    if pid is None:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not stop():
+        try:
+            # Signal 0 only asks whether the group exists, so even a reused pid is safe.
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.005)
+
+
+def _signal_group(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    """Signal a child and its descendants. After the child is reaped this does nothing."""
+    pid = _group_of(proc)
+    if pid is not None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
     if proc.poll() is None:
         with contextlib.suppress(OSError):
-            proc.terminate()
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
+            if sig == signal.SIGKILL:
                 proc.kill()
-            with contextlib.suppress(OSError):
-                proc.wait(timeout=2.0)
+            else:
+                proc.terminate()
+
+
+def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
+    _signal_group(proc, signal.SIGTERM)
+    _wait_exit(proc, timeout_s)
+    # Even if the child has exited: its descendants may have ignored SIGTERM.
+    _signal_group(proc, signal.SIGKILL)
+    # A child stuck in the kernel can outlive SIGKILL. Do not wait for it forever.
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=CHILD_KILL_WAIT_S)
 
 
 class SubprocessDispatchRunner(DispatchExecutor):
@@ -1051,6 +1152,16 @@ class SubprocessDispatchRunner(DispatchExecutor):
     ``on_error`` when configured, otherwise they report ``improved=False``.
     Exit code 0 requires an explicit structured JSON summary
     marker (``"improved": true`` or integer ``"promoted" > 0``).
+
+    A child that runs longer than ``episode_timeout_s`` is stopped and reported as
+    an infrastructure error, whatever its exit code. So is one that has more than
+    ``MAX_CHILD_OUTPUT_BYTES`` in one stream, which is checked every ``CHILD_POLL_S``
+    and once more after it exits and its process group is stopped.
+
+    Each child leads its own process group. When it exits or is stopped, every
+    descendant still in that group is stopped before the child is reaped. Once
+    ``shutdown`` has claimed a child, only ``shutdown`` signals or reaps it, so a
+    signal can never reach a reused pid.
     """
 
     def __init__(
@@ -1066,7 +1177,9 @@ class SubprocessDispatchRunner(DispatchExecutor):
         witness_admission_dir: str | None = None,
         witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT,
         witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+        episode_timeout_s: float = DEFAULT_EPISODE_TIMEOUT_S,
     ) -> None:
+        self._episode_timeout_s = _require_positive_float(episode_timeout_s, "episode_timeout_s")
         if witness_admission_dir and (command_builder is not None or command_template is not None):
             raise ValueError("Witness admission requires default fleet dispatch")
         if command_builder is not None and command_template is not None:
@@ -1074,19 +1187,19 @@ class SubprocessDispatchRunner(DispatchExecutor):
         if command_template is not None:
             if not command_template:
                 raise ValueError("command_template must be non-empty")
-            for token in command_template:
-                _require_str_no_nul(token, "command_template item")
+            command_template = _require_extra_args(tuple(command_template), "command_template")
         self._witness_admission_dir = _require_optional_path_str(
             witness_admission_dir, "witness_admission_dir"
         )
         self._witness_admission_limit = _require_int(
-            witness_admission_limit, "witness_admission_limit", minimum=1
+            witness_admission_limit,
+            "witness_admission_limit",
+            minimum=1,
+            maximum=MAX_WITNESS_ADMISSION_LIMIT,
         )
         self._witness_admission_timeout_s = _require_positive_float(
             witness_admission_timeout_s, "witness_admission_timeout_s"
         )
-        if self._witness_admission_timeout_s > 86400.0:
-            raise ValueError("witness_admission_timeout_s must be <= 86400")
         self._hills: dict[str, HillConfig] = dict(hills)
         if command_builder is None and command_template is None:
             for hill in self._hills.values():
@@ -1138,6 +1251,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
             )
         if not raw_argv:
             raise ValueError("dispatch command argv must be non-empty")
+        _check_count(raw_argv, "dispatch command argv", MAX_ARGV_ITEMS)
         return [_require_str_no_nul(arg, "argv item") for arg in raw_argv]
 
     def begin_tick(self) -> None:
@@ -1166,6 +1280,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 stderr=stderr_file,
                 shell=False,
                 env=child_env,
+                start_new_session=True,
             )
             handle = _TrackedSubprocess(
                 hill_id=hill_id,
@@ -1242,12 +1357,68 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 handle.worker_epoch = self._epoch_resolver(handle.worker_id)
             handle.bound.set()
 
+    def _signal_unclaimed(self, handle: _TrackedSubprocess, sig: signal.Signals) -> None:
+        with self._lock:
+            if not handle.terminated_by_shutdown:
+                _signal_group(handle.proc, sig)
+
+    def _await_child(self, handle: _TrackedSubprocess) -> tuple[int, str | None]:
+        """Return the exit code, and the limit that the child exceeded if there was one.
+
+        Returns at once, without the real exit code, when ``shutdown`` claims the child.
+        """
+
+        def claimed() -> bool:
+            with self._lock:
+                return handle.terminated_by_shutdown
+
+        def over_cap() -> bool:
+            files = (handle.stdout_file, handle.stderr_file)
+            return any(os.fstat(f.fileno()).st_size > MAX_CHILD_OUTPUT_BYTES for f in files)
+
+        proc = handle.proc
+        deadline = time.monotonic() + self._episode_timeout_s
+        limit: str | None = None
+        while limit is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                limit = "episode_timeout"
+                break
+            exited = _wait_exit(proc, min(CHILD_POLL_S, remaining), claimed)
+            # Also after an exit: a fast child can write any amount between two checks.
+            if over_cap():
+                limit = "episode_output_limit"
+            elif exited or claimed():
+                break
+        # Also after a normal exit: descendants may still hold the output files. The child is
+        # not reaped yet, so its pid still names the group.
+        self._signal_unclaimed(handle, signal.SIGTERM)
+        _wait_exit(proc, CHILD_TERM_GRACE_S, claimed)
+        # Even if the child has exited: its descendants may have ignored SIGTERM.
+        self._signal_unclaimed(handle, signal.SIGKILL)
+        _wait_exit(proc, CHILD_KILL_WAIT_S, claimed)
+        with self._lock:
+            rc = None if handle.terminated_by_shutdown else proc.poll()
+        if rc is not None:
+            _wait_group_gone(proc, CHILD_KILL_WAIT_S, claimed)
+            # A descendant can write between the last check and its end.
+            if limit is None and over_cap():
+                limit = "episode_output_limit"
+        return -signal.SIGKILL if rc is None else rc, limit
+
     def _reap(self, handle: _TrackedSubprocess) -> None:
         stdout_tail = b""
         stderr_tail_text = ""
         rc = -1
         try:
-            rc = handle.proc.wait()
+            rc, limit = self._await_child(handle)
+            if limit is not None:
+                _LOGGER.warning(
+                    "episode subprocess stopped hill=%s worker=%s reason=%s",
+                    handle.hill_id,
+                    handle.worker_id,
+                    limit,
+                )
             with contextlib.suppress(OSError):
                 stdout_tail = _read_bounded_tail(handle.stdout_file, MAX_CHILD_STDOUT_BYTES)
             if rc != 0:
@@ -1281,8 +1452,15 @@ class SubprocessDispatchRunner(DispatchExecutor):
                     handle.reporting = True
                     should_report = True
             if should_report:
-                improved = parse_episode_improved(rc, stdout_tail)
-                infra_reason = parse_episode_infra_error(rc, stdout_tail)
+                if limit is None:
+                    improved = parse_episode_improved(rc, stdout_tail)
+                    infra_reason = parse_episode_infra_error(rc, stdout_tail)
+                    if infra_reason is not None and rc != 0:
+                        infra_reason = stderr_tail_text or infra_reason
+                else:
+                    improved = False
+                    # Last, because operators see only the end of a long text.
+                    infra_reason = f"{stderr_tail_text}\n{limit}".strip()
                 try:
                     if infra_reason is not None and self._on_error is not None:
                         self._on_error(
@@ -1290,7 +1468,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
                             handle.worker_id,
                             handle.worker_epoch,
                             handle.dispatch_id,
-                            infra_reason if rc == 0 else stderr_tail_text or infra_reason,
+                            infra_reason,
                         )
                     else:
                         self._on_complete(
@@ -1350,23 +1528,24 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 if not handle.reporting and not handle.outcome_reported:
                     handle.terminated_by_shutdown = True
                     handle.bound.set()
+            # The reaper of any other child has already stopped it.
+            claimed = [handle for handle in active if handle.terminated_by_shutdown]
 
-        for handle in active:
-            if handle.terminated_by_shutdown and handle.proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    handle.proc.terminate()
+        for handle in claimed:
+            _signal_group(handle.proc, signal.SIGTERM)
 
         deadline = time.monotonic() + timeout
-        for handle in active:
-            remaining = max(0.0, deadline - time.monotonic())
-            if handle.proc.poll() is None:
-                try:
-                    handle.proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(OSError):
-                        handle.proc.kill()
-                    with contextlib.suppress(OSError):
-                        handle.proc.wait(timeout=2.0)
+        for handle in claimed:
+            _wait_exit(handle.proc, max(0.0, deadline - time.monotonic()))
+        # Kill all of them before waiting, so that they share one wait. This includes children
+        # that have exited: their descendants may have ignored SIGTERM.
+        for handle in claimed:
+            _signal_group(handle.proc, signal.SIGKILL)
+        kill_deadline = time.monotonic() + CHILD_KILL_WAIT_S
+        for handle in claimed:
+            # An unkillable child must not stop the caller from releasing slots and saving.
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                handle.proc.wait(timeout=max(0.0, kill_deadline - time.monotonic()))
 
         for handle in active:
             if handle.reaper is not None and handle.reaper is not threading.current_thread():
@@ -1449,7 +1628,9 @@ class PortfolioControlServer:
         self._host = clean_host
         self._requested_port = clean_port
         self._token_bytes = token_bytes
-        self._max_connections = _require_int(max_connections, "max_connections", minimum=1)
+        self._max_connections = _require_int(
+            max_connections, "max_connections", minimum=1, maximum=MAX_CONNECTIONS
+        )
         self._httpd: _DualStackControlHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -1498,6 +1679,20 @@ class PortfolioControlServer:
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 10
+
+            def _cut(self) -> None:
+                with contextlib.suppress(OSError):
+                    self.connection.shutdown(socket.SHUT_RDWR)
+
+            def handle(self) -> None:
+                cutoff = threading.Timer(CONTROL_REQUEST_TIMEOUT_S, self._cut)
+                cutoff.daemon = True
+                cutoff.start()
+                try:
+                    with contextlib.suppress(ConnectionError):
+                        super().handle()
+                finally:
+                    cutoff.cancel()
 
             def log_message(self, format: str, *args: object) -> None:
                 return
@@ -1554,13 +1749,8 @@ class PortfolioControlServer:
                 if len(raw) != size:
                     raise _HTTPError(400, "truncated request body")
                 try:
-                    parsed: object = _loads_strict_json(raw.decode("utf-8"))
-                except (
-                    UnicodeDecodeError,
-                    json.JSONDecodeError,
-                    ValueError,
-                    RecursionError,
-                ) as exc:
+                    parsed = loads_json(raw)
+                except ValueError as exc:
                     raise _HTTPError(400, f"malformed JSON body: {exc}") from exc
                 try:
                     return _require_mapping(parsed, "body")
@@ -1604,7 +1794,7 @@ class PortfolioControlServer:
                         raise _HTTPError(405, "method not allowed", headers={"Allow": "POST"})
                     self._require_auth()
                     return 200, app.control_complete_episode(self._read_json_body())
-                raise _HTTPError(404, f"unknown route: {path}")
+                raise _HTTPError(404, f"unknown route: {path[:MAX_NAME_CHARS]}")
 
             def _handle(self, method: str) -> None:
                 try:
@@ -1659,9 +1849,14 @@ class PortfolioControlServer:
                 name="swarmlab-portfolio-control",
                 daemon=True,
             )
+            try:
+                thread.start()
+            except BaseException:
+                # Without a serving thread, stop() would wait forever in shutdown().
+                httpd.server_close()
+                raise
             self._httpd = httpd
             self._thread = thread
-            thread.start()
 
     def stop(self) -> None:
         with self._lock:
@@ -1688,10 +1883,10 @@ class PortfolioControlServer:
 def _parse_worker_mutations_from_state(
     path: Path,
 ) -> tuple[dict[str, WorkerRecord], dict[str, str], set[str]]:
-    raw = _read_bounded_regular_file(path, max_bytes=MAX_MANIFEST_BYTES, label="state")
+    raw = read_file(path, max_bytes=MAX_STATE_BYTES, what="state")
     try:
-        decoded = _loads_strict_json(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        decoded = loads_json(raw)
+    except ValueError as exc:
         raise ValueError(f"malformed state JSON: {exc}") from exc
     root = _require_mapping(decoded, "state")
     raw_muts = root.get("worker_mutations")
@@ -1707,6 +1902,7 @@ def _parse_worker_mutations_from_state(
     raw_reg = muts.get("registered", [])
     if not isinstance(raw_reg, list):
         raise ValueError("state.worker_mutations.registered must be a list")
+    _check_count(cast(list[object], raw_reg), "state.worker_mutations.registered", MAX_WORKERS)
     for idx, entry in enumerate(cast(list[object], raw_reg)):
         wb = _parse_worker_bootstrap(entry, idx)
         if wb.worker_id in registered:
@@ -1729,6 +1925,27 @@ def _parse_worker_mutations_from_state(
         deregistered.add(_require_nonempty_str(item, "deregistered worker_id"))
 
     return registered, drained, deregistered
+
+
+def _worker_mutations(
+    registered: Mapping[str, WorkerRecord], drained: Mapping[str, str], deregistered: set[str]
+) -> dict[str, object]:
+    return {
+        "registered": [
+            {
+                "worker_id": rec.worker_id,
+                "url": rec.url,
+                "hardware": rec.hardware,
+                "tags": sorted(rec.tags),
+                "max_slots": rec.max_slots,
+                "witness_only": rec.witness_only,
+                "metadata": dict(sorted(rec.metadata.items())),
+            }
+            for _, rec in sorted(registered.items())
+        ],
+        "drained": dict(sorted(drained.items())),
+        "deregistered": sorted(deregistered),
+    }
 
 
 class PortfolioDaemonApp:
@@ -1799,6 +2016,7 @@ class PortfolioDaemonApp:
             else witness_admission_limit,
             "witness_admission_limit",
             minimum=1,
+            maximum=MAX_WITNESS_ADMISSION_LIMIT,
         )
         self.witness_admission_timeout_s = _require_positive_float(
             manifest.witness_admission_timeout_s
@@ -1815,8 +2033,6 @@ class PortfolioDaemonApp:
                 ).preflight()
             except OSError as exc:
                 raise ValueError(f"Witness admission directory unusable: {exc}") from exc
-        if self.witness_admission_timeout_s > 86400.0:
-            raise ValueError("witness_admission_timeout_s must be <= 86400")
         self.dry_run = _require_bool(dry_run, "dry_run")
         self._clock = time.time if clock is None else clock
         self._monotonic = time.monotonic if monotonic_clock is None else monotonic_clock
@@ -1824,6 +2040,8 @@ class PortfolioDaemonApp:
 
         self._tick_lock = threading.Lock()
         self._meta_lock = threading.Lock()
+        # Serializes worker mutations, so that the size check of one covers what it stores.
+        self._mutation_lock = threading.Lock()
         self._ticks = 0
         self._tick_errors = 0
         self._last_tick_error: str | None = None
@@ -1952,23 +2170,38 @@ class PortfolioDaemonApp:
     def _worker_mutations_extra(self) -> dict[str, object]:
         with self._meta_lock:
             return {
-                "worker_mutations": {
-                    "registered": [
-                        {
-                            "worker_id": rec.worker_id,
-                            "url": rec.url,
-                            "hardware": rec.hardware,
-                            "tags": sorted(rec.tags),
-                            "max_slots": rec.max_slots,
-                            "witness_only": rec.witness_only,
-                            "metadata": dict(sorted(rec.metadata.items())),
-                        }
-                        for _, rec in sorted(self._registered_workers.items())
-                    ],
-                    "drained": dict(sorted(self._drained_workers.items())),
-                    "deregistered": sorted(self._deregistered_workers),
-                }
+                "worker_mutations": _worker_mutations(
+                    self._registered_workers, self._drained_workers, self._deregistered_workers
+                )
             }
+
+    def _check_mutation_room(
+        self,
+        registered: Mapping[str, WorkerRecord],
+        drained: Mapping[str, str],
+        *,
+        deregistered: set[str] | None = None,
+        max_bytes: int,
+        max_total_bytes: int,
+    ) -> None:
+        """Refuse growth that could make every later state save fail."""
+        with self._meta_lock:
+            gone = set(self._deregistered_workers)
+            before = _worker_mutations(self._registered_workers, self._drained_workers, gone)
+        after = _worker_mutations(
+            registered, drained, gone if deregistered is None else deregistered
+        )
+        size = len(json.dumps(after))
+        if size > max_bytes and size > len(json.dumps(before)):
+            raise ControlConflictError(f"saved worker changes exceed {max_bytes} bytes")
+        if self.state_path is None or self.dry_run:
+            return
+        if not self.supervisor.admit_extra(
+            {"worker_mutations": after},
+            previous={"worker_mutations": before},
+            max_bytes=max_total_bytes,
+        ):
+            raise ControlConflictError("the state file has no room for this worker change")
 
     def _persist_state_if_needed(self, *, force: bool = False) -> None:
         if self.state_path is None or self.dry_run:
@@ -1977,7 +2210,9 @@ class PortfolioDaemonApp:
             target_version = self._state_version
             if not force and target_version <= self._saved_version:
                 return
-        self.supervisor.save_state(self.state_path, extra=self._worker_mutations_extra())
+        # A mutation between these two steps would lose the room it was charged for.
+        with self._mutation_lock:
+            self.supervisor.save_state(self.state_path, extra=self._worker_mutations_extra())
         with self._meta_lock:
             self._saved_version = max(self._saved_version, target_version)
 
@@ -2139,7 +2374,7 @@ class PortfolioDaemonApp:
                     _LOGGER.warning("portfolio tick failed (will retry): %s", exc, exc_info=True)
                     with self._meta_lock:
                         self._tick_errors += 1
-                        self._last_tick_error = repr(exc)
+                        self._last_tick_error = repr(exc)[:MAX_ERROR_CHARS]
                 completed += 1
                 if max_ticks is not None and completed >= max_ticks:
                     break
@@ -2292,22 +2527,30 @@ class PortfolioDaemonApp:
             url=_validate_http_url(body["url"], "url"),
             hardware=_require_nonempty_str(body.get("hardware", "cpu"), "hardware"),
             tags=_require_tags(body.get("tags", []), "tags"),
-            max_slots=_require_int(body.get("max_slots", 1), "max_slots", minimum=0),
+            max_slots=_require_int(body.get("max_slots", 1), "max_slots", maximum=MAX_WIRE_SLOTS),
             witness_only=_require_bool(body.get("witness_only", False), "witness_only"),
             metadata=_require_metadata(body.get("metadata", {}), "metadata"),
         )
-        prev_epoch = self.registry.epoch(record.worker_id)
-        # Register with now=0.0 so HTTP-registered workers must pass a health probe
-        # before becoming eligible for dispatch, matching manifest and restored workers.
-        stored = self.registry.register(record, now=0.0)
-        epoch = self.registry.epoch(stored.worker_id)
-        if prev_epoch is not None and epoch != prev_epoch:
-            self.supervisor.release_worker(stored.worker_id)
-        with self._meta_lock:
-            self._deregistered_workers.discard(stored.worker_id)
-            self._drained_workers.pop(stored.worker_id, None)
-            self._registered_workers[stored.worker_id] = stored
-            self._poll_requested = True
+        with self._mutation_lock:
+            self._check_mutation_room(
+                {**self._registered_workers, record.worker_id: record},
+                {w: r for w, r in self._drained_workers.items() if w != record.worker_id},
+                deregistered=self._deregistered_workers - {record.worker_id},
+                max_bytes=MAX_REGISTER_STATE_BYTES,
+                max_total_bytes=MAX_REGISTER_TOTAL_BYTES,
+            )
+            prev_epoch = self.registry.epoch(record.worker_id)
+            # Register with now=0.0 so HTTP-registered workers must pass a health probe
+            # before becoming eligible for dispatch, matching manifest and restored workers.
+            stored = self.registry.register(record, now=0.0)
+            epoch = self.registry.epoch(stored.worker_id)
+            if prev_epoch is not None and epoch != prev_epoch:
+                self.supervisor.release_worker(stored.worker_id)
+            with self._meta_lock:
+                self._deregistered_workers.discard(stored.worker_id)
+                self._drained_workers.pop(stored.worker_id, None)
+                self._registered_workers[stored.worker_id] = stored
+                self._poll_requested = True
         self._mark_dirty()
         return {"ok": True, "worker_id": stored.worker_id, "epoch": epoch}
 
@@ -2320,11 +2563,24 @@ class PortfolioDaemonApp:
         raw_reason = body.get("reason", "")
         if not isinstance(raw_reason, str):
             raise ValueError("reason must be a string")
+        with self._mutation_lock:
+            self._set_draining(worker_id, draining, raw_reason)
+        self._mark_dirty()
+        return {"ok": True, "worker_id": worker_id, "draining": draining}
+
+    def _set_draining(self, worker_id: str, draining: bool, reason: str) -> None:
         if draining:
-            if not self.registry.mark_draining(worker_id, reason=raw_reason):
+            if self.registry.get(worker_id) is not None:
+                self._check_mutation_room(
+                    self._registered_workers,
+                    {**self._drained_workers, worker_id: reason},
+                    max_bytes=MAX_DRAIN_STATE_BYTES,
+                    max_total_bytes=MAX_DRAIN_TOTAL_BYTES,
+                )
+            if not self.registry.mark_draining(worker_id, reason=reason):
                 raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
             with self._meta_lock:
-                self._drained_workers[worker_id] = raw_reason
+                self._drained_workers[worker_id] = reason
         else:
             updated = False
             for _ in range(3):
@@ -2344,23 +2600,30 @@ class PortfolioDaemonApp:
                 raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
             with self._meta_lock:
                 self._drained_workers.pop(worker_id, None)
-        self._mark_dirty()
-        return {"ok": True, "worker_id": worker_id, "draining": draining}
 
     def control_deregister_worker(self, body: Mapping[str, object]) -> dict[str, object]:
         _check_allowed_keys(body, frozenset({"worker_id"}), "deregister body")
         if "worker_id" not in body:
             raise ValueError("worker_id is required")
         worker_id = _require_nonempty_str(body["worker_id"], "worker_id")
-        removed = self.registry.deregister(worker_id)
-        released = self.supervisor.release_worker(worker_id)
-        if not removed and released == 0:
-            raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
-        with self._meta_lock:
-            self._registered_workers.pop(worker_id, None)
-            self._drained_workers.pop(worker_id, None)
+        with self._mutation_lock:
             if worker_id in self._manifest_worker_ids:
-                self._deregistered_workers.add(worker_id)
+                self._check_mutation_room(
+                    {w: r for w, r in self._registered_workers.items() if w != worker_id},
+                    {w: r for w, r in self._drained_workers.items() if w != worker_id},
+                    deregistered=self._deregistered_workers | {worker_id},
+                    max_bytes=MAX_DRAIN_STATE_BYTES,
+                    max_total_bytes=MAX_DRAIN_TOTAL_BYTES,
+                )
+            removed = self.registry.deregister(worker_id)
+            released = self.supervisor.release_worker(worker_id)
+            if not removed and released == 0:
+                raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
+            with self._meta_lock:
+                self._registered_workers.pop(worker_id, None)
+                self._drained_workers.pop(worker_id, None)
+                if worker_id in self._manifest_worker_ids:
+                    self._deregistered_workers.add(worker_id)
         self._mark_dirty()
         return {
             "ok": True,
@@ -2586,12 +2849,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     max_ticks = cast(int | None, args.max_ticks)
     drain_timeout_s = cast(float, args.drain_timeout_s)
 
-    if max_ticks is not None and max_ticks < 1:
-        sys.stderr.write("error: --max-ticks must be >= 1\n")
-        return 2
-
     stop_event = threading.Event()
     try:
+        if max_ticks is not None:
+            _require_int(max_ticks, "--max-ticks", minimum=1)
         manifest = load_manifest(manifest_path)
         app = PortfolioDaemonApp(
             manifest,

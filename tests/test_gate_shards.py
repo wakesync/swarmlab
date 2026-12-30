@@ -100,8 +100,40 @@ def test_ci_shards_are_balanced_by_recorded_seconds() -> None:
         sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
         for shard in gate._partition_tests(gate._discover_test_files(), CI_SHARDS)
     ]
-    assert max(loads) < 300, loads  # Leave half the 600s timeout free.
+    # Leave half the timeout free: hosted runners vary, and new tests start unmeasured.
+    assert max(loads) < gate.DEFAULT_GATE_TIMEOUT_SECONDS / 2, loads
     assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
+
+
+def test_slow_files_that_once_overloaded_shards_are_measured() -> None:
+    """Counted at the default cost, these files pushed CI shards past the gate timeout."""
+    slow = {
+        "tests/test_coordination_ablation.py",
+        "tests/test_itf_durable_recovery.py",
+        "tests/test_itf_rlvr_env.py",
+        "tests/test_itf_sandbox_witness.py",
+        "tests/test_replay_fp2_patches.py",
+        "tests/test_swarm_ci_runner.py",
+    }
+    assert slow <= set(gate._discover_test_files())
+    costs = {name: gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in slow}
+    assert min(costs.values()) > 10 * gate.DEFAULT_TEST_SECONDS, costs
+
+
+@pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1", "nan", "inf", "-inf", "1e999"])
+def test_default_timeout_fires_before_the_ci_job_limit(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("SWARMLAB_GATE_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("SWARMLAB_GATE_TIMEOUT_SECONDS", raw)
+    assert gate._gate_timeout_seconds() == 900.0
+    workflow = cast(
+        dict[str, Any], yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
+    )
+    # Setup and the receipt upload need the rest of the job.
+    assert workflow["jobs"]["gate"]["timeout-minutes"] * 60 - gate._gate_timeout_seconds() >= 300
 
 
 def test_discovery_matches_pytest_patterns(tmp_path: Path) -> None:

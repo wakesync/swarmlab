@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import stat
-import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Final, Literal, Self, cast
@@ -206,25 +206,34 @@ def fsync_dir(directory: Path) -> None:
     sync_directory(directory)
 
 
-def write_file_atomic(path: Path, data: bytes) -> None:
-    """Replace ``path`` atomically (mode 0644) and fsync both the file and its directory."""
+def write_file_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Replace ``path`` atomically (preserving existing permissions) and fsync both the file and its directory."""
+    if path.name in ("", ".", ".."):
+        raise ValueError("invalid policy path")
     if len(data) > _MAX_WRITE_BYTES:
         raise ValueError(f"output exceeds {_MAX_WRITE_BYTES} bytes: {path}")
     refuse_symlinks(path)
     try:
-        regular = stat.S_ISREG(path.lstat().st_mode)
+        existing = path.lstat()
     except FileNotFoundError:
-        regular = True
-    if not regular:
+        existing = None
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
         raise ValueError(f"path is not a regular file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp = Path(name)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+    fd = os.open(
+        tmp,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+        0o644 if existing is None and mode is None else 0o600,
+    )
     try:
         try:
             with os.fdopen(fd, "wb", closefd=False) as handle:
                 handle.write(data)
-            os.fchmod(fd, 0o644)
+            if mode is not None:
+                os.fchmod(fd, mode)
+            elif existing is not None:
+                os.fchmod(fd, existing.st_mode & 0o777)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -302,7 +311,7 @@ def save_harness_policy_atomic(path: Path | str, policy: HarnessPolicy) -> Path 
         return None
     try:
         if previous is not None:
-            write_file_atomic(backup, previous)
+            write_file_atomic(backup, previous, mode=file_path.lstat().st_mode & 0o777)
         write_file_atomic(file_path, data)
     except BaseException as exc:
         try:

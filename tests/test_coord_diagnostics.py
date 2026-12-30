@@ -74,6 +74,7 @@ from test_two_stage_witness import (
     _sample_patch,
     _tool_turn,
 )
+from witness_signing import REJECT_CMD, WITNESS_KEY, sign_receipt
 
 ARMS = ("solo", "swarm", "swarm-notes")
 START = 1_800_000_000.0
@@ -106,6 +107,8 @@ class Episode:
     # Flags the runner also counts when the verdict alone would not show a broken episode.
     errored: bool = False
     scan_timeout: bool = False
+    # An E4 receipt with a signed hostile proof, instead of an unsigned E2 one.
+    signed: bool = False
 
 
 @dataclass
@@ -160,6 +163,9 @@ def _submit(
         failure_reason=item.reason,
     )
     receipt = raw.model_copy(update={"receipt_id": compute_receipt_id(raw)})
+    if item.signed:
+        oracle = raw.model_copy(update={"evidence_level": EvidenceLevel.VERIFIED_ORACLE})
+        receipt = sign_receipt(oracle, problem, attempt, hostile=(REJECT_CMD,))
     additional = [receipt] * (item.replicates - 1)
     for number, score in enumerate(item.others, 1):
         moment = datetime.fromtimestamp(first + number * item.gap, UTC)
@@ -207,7 +213,14 @@ def write_run(path: Path, plan: Plan) -> Path:
         def emit_leg(kind: str, at: float, leg: str, **payload: object) -> None:
             emit(kind, at, rollout_id=leg, problem_id=pid, **payload)
 
-        emit("run.lifecycle", 0, phase="started", max_budget_usd=plan.cap, problems=[pid])
+        emit(
+            "run.lifecycle",
+            0,
+            phase="started",
+            max_budget_usd=plan.cap,
+            problems=[pid],
+            gap_tracking=1,
+        )
         for index, item in enumerate(plan.episodes):
             summary.episodes_started += 1
             summary.episodes_finished += 1
@@ -361,6 +374,23 @@ def tree(root: Path) -> dict[str, tuple[str, int]]:
         )
         for p in sorted(root.rglob("*"))
     }
+
+
+def test_signed_scores_under_unpinned_keys_are_reported(tmp_path: Path) -> None:
+    def plans(arm: str, block: int) -> Plan:
+        score = 0.5 if _make_problem().verifier.direction is MetricDirection.MINIMIZE else 1.5
+        return Plan([Episode(score, replicates=1, signed=arm == "solo")])
+
+    inputs = study(tmp_path, plans)
+    report = analyze(inputs)
+    assert run_of(report, "solo").promotions == 1
+    assert [w for w in report.warnings if "not pinned: 1 scored receipts" in w]
+    pinned = analyze(inputs, trusted_pubkeys=(WITNESS_KEY.public_key_hex,))
+    assert run_of(pinned, "solo").promotions == 1
+    assert not [w for w in pinned.warnings if "not pinned" in w]
+    # Neither a foreign key nor an unsigned receipt supports a promotion once keys are pinned.
+    assert run_of(pinned, "swarm").promotions is None
+    assert run_of(analyze(inputs, trusted_pubkeys=("ab" * 32,)), "solo").promotions is None
 
 
 # ---------------------------------------------------------------------------
@@ -3663,3 +3693,15 @@ def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
     assert swarm.usable and not swarm.score_vs_budget
     assert "out of order" in (swarm.score_vs_budget_reason or "")
     assert swarm.metrics["score_at_matched_spend"].value is None
+
+
+def test_a_run_without_gap_tracking_is_used_with_a_warning(tmp_path: Path) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan([Episode(0.5)]))
+    _rewrite_telemetry(
+        inputs[0].path,
+        lambda event: {"payload": {k: v for k, v in event.payload.items() if k != "gap_tracking"}},
+    )
+    report = analyze(inputs)
+    assert all(run.usable for run in report.runs)
+    warned = [run.arm for run in report.runs if any("gap tracking" in w for w in run.warnings)]
+    assert warned == [inputs[0].arm]

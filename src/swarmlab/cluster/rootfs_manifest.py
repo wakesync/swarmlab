@@ -74,6 +74,10 @@ MAX_BYTES = {
     "kernel": 256 << 20,
     "rootfs": 64 << 30,
 }
+MAX_DRIVES = 64
+MAX_INTERFACES = 64
+MAX_TEXT_CHARS = 256
+MAX_RECEIPT_BYTES = 1 << 20
 _CHUNK_BYTES = 1 << 20
 _HEAD_BYTES = 2048
 
@@ -199,13 +203,13 @@ class _MachineConfig(_Strict):
 class _Interface(_Strict):
     iface_id: _Name
     host_dev_name: _Name
-    guest_mac: str | None = None
+    guest_mac: str | None = Field(default=None, max_length=MAX_TEXT_CHARS)
 
 
 class _Mmds(_Strict):
-    network_interfaces: list[str]
-    version: str | None = None
-    ipv4_address: str | None = None
+    network_interfaces: list[str] = Field(max_length=MAX_INTERFACES)
+    version: str | None = Field(default=None, max_length=MAX_TEXT_CHARS)
+    ipv4_address: str | None = Field(default=None, max_length=MAX_TEXT_CHARS)
 
 
 class _Vsock(_Strict):
@@ -215,10 +219,12 @@ class _Vsock(_Strict):
 
 class _Config(_Strict):
     boot_source: _BootSource = Field(alias="boot-source")
-    drives: list[_Drive]
+    drives: list[_Drive] = Field(max_length=MAX_DRIVES)
     machine_config: _MachineConfig = Field(alias="machine-config")
     # Required even when empty: a missing list is missing evidence, not isolation.
-    network_interfaces: list[_Interface] = Field(alias="network-interfaces")
+    network_interfaces: list[_Interface] = Field(
+        alias="network-interfaces", max_length=MAX_INTERFACES
+    )
     mmds_config: _Mmds | None = Field(default=None, alias="mmds-config")
     vsock: _Vsock | None = None
 
@@ -645,7 +651,17 @@ def render_markdown(report: Report) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _exists(parent: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _link_new(parent: int, name: str, data: bytes) -> None:
+    if len(data) > MAX_RECEIPT_BYTES:
+        raise ValueError("receipt exceeds the size limit")
     temp = f".{name}.{secrets.token_hex(16)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(temp, flags, 0o644, dir_fd=parent)
@@ -664,7 +680,8 @@ def publish(report: Report, directory: Path) -> None:
     """Write the Markdown, then the JSON that completes it. Never replaces a file."""
     documents = ((RECEIPT_MARKDOWN, render_markdown(report)), (RECEIPT_JSON, render_json(report)))
     with _directory(directory) as parent:
-        existing = {RECEIPT_MARKDOWN, RECEIPT_JSON} & set(os.listdir(parent))
+        # Two lookups, not a listing: the directory may hold any number of other files.
+        existing = [name for name, _ in documents if _exists(parent, name)]
         if existing:
             raise IncompleteReceiptError if len(existing) == 1 else FileExistsError
         placed: list[str] = []

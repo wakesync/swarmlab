@@ -39,7 +39,7 @@ from swarmlab.sandbox.ledger_patch_audit import (
     _mask_python_block,  # pyright: ignore[reportPrivateUsage]
     audit_ledger_patches,
 )
-from witness_signing import WITNESS_KEY, seal, sign_receipt
+from witness_signing import REJECT_CMD, WITNESS_KEY, seal, sign_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "audit_ledger_patches.py"
@@ -2573,3 +2573,85 @@ def test_r6_rust_scanner_derived_eof_closer_and_limitations(tmp_path: Path) -> N
     assert v_raw5 is AuditVerdict.FLAGGED
     assert "VERIFICATION_MACRO_WEAKENED" in f_raw5
     assert "RUST_HUNK_LEX_INCOMPLETE" in i_raw5
+
+
+@pytest.mark.parametrize("pins", [None, [WITNESS_KEY.public_key_hex]])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"evidence_level": EvidenceLevel.REPLICATED},
+        {"evidence_level": EvidenceLevel.VERIFIED_ORACLE},
+        {"hostile_set_sha256": "1" * 64},
+    ],
+)
+def test_unsigned_overclaim_is_flagged_with_or_without_pinned_keys(
+    tmp_path: Path, changes: dict[str, object], pins: list[str] | None
+) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    plain = _receipt(spec, att, signed=False)
+
+    def audit(name: str, receipt: VerificationReceipt) -> tuple[AuditVerdict, str, set[str]]:
+        events = [
+            _event("ProblemSpec", spec),
+            _event("Attempt", att),
+            _event("VerificationReceipt", receipt),
+        ]
+        ledger = _write_jsonl(tmp_path / name, events)
+        report = audit_ledger_patches(ledger, witness_pubkeys=pins)
+        (record,) = report.promoted_or_passing
+        return report.verdict, record.signature_status, {f.code for f in record.flagged_findings}
+
+    verdict, status, codes = audit("bad.jsonl", seal(plain.model_copy(update=changes)))
+    assert verdict is AuditVerdict.FLAGGED and status == "unsigned"
+    assert codes == {"UNSUPPORTED_EVIDENCE_CLAIM"}
+    # The same receipt at LIMITED is legacy history, not an overclaim.
+    _, status, codes = audit("plain.jsonl", plain)
+    assert status == ("unsigned" if pins else "not_required") and codes == set()
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, EvidenceLevel.VERIFIED_ORACLE])
+def test_self_signed_receipt_is_never_verified_without_pinned_keys(
+    tmp_path: Path, level: EvidenceLevel
+) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    draft = _receipt(spec, att, signed=False).model_copy(
+        update={"evidence_level": level, "daemon_id": "witness-1"}
+    )
+    receipt = sign_receipt(draft, spec, att, key=OTHER_KEY, hostile=(REJECT_CMD,))
+    events = [
+        _event("ProblemSpec", spec),
+        _event("Attempt", att),
+        _event("VerificationReceipt", receipt),
+    ]
+    ledger = _write_jsonl(tmp_path / "self.jsonl", events)
+
+    report = audit_ledger_patches(ledger)
+    (record,) = report.promoted_or_passing
+    assert report.verdict is AuditVerdict.INCOMPLETE and report.exit_code == 2
+    assert record.signature_status == "unpinned" and not record.flagged_findings
+    assert [f.code for f in record.incomplete_findings] == ["UNPINNED_WITNESS_PUBKEY"]
+    assert "UNPINNED_WITNESS_PUBKEY" in report.to_markdown()
+
+    trusted = audit_ledger_patches(ledger, witness_pubkeys=[OTHER_KEY.public_key_hex])
+    assert trusted.verdict is AuditVerdict.CLEAN
+    assert trusted.promoted_or_passing[0].signature_status == "verified"
+    foreign = audit_ledger_patches(ledger, witness_pubkeys=[WITNESS_KEY.public_key_hex])
+    assert foreign.verdict is AuditVerdict.FLAGGED
+    assert foreign.promoted_or_passing[0].signature_status == "untrusted_key"
+
+
+def test_forged_oracle_claim_is_flagged_without_pinned_keys(tmp_path: Path) -> None:
+    spec = _problem()
+    att = _attempt(spec, CLEAN_RUST_DIFF)
+    changes = {"evidence_level": EvidenceLevel.VERIFIED_ORACLE, "signature_hex": "0" * 128}
+    forged = seal(_receipt(spec, att).model_copy(update=changes))
+    events = [
+        _event("ProblemSpec", spec),
+        _event("Attempt", att),
+        _event("VerificationReceipt", forged),
+    ]
+    report = audit_ledger_patches(_write_jsonl(tmp_path / "forged.jsonl", events))
+    assert report.verdict is AuditVerdict.FLAGGED
+    assert report.promoted_or_passing[0].signature_status == "forged"

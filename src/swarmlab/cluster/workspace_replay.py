@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
@@ -16,12 +18,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
-from swarmlab.telemetry.checkpoint import RecoveryFiles, digest
-from swarmlab.telemetry.limits import directory_fd
+from swarmlab.telemetry.checkpoint import PATCH_BYTES, RecoveryFiles, digest
+from swarmlab.telemetry.limits import MAX_PATH_DEPTH, directory_fd
 from swarmlab.telemetry.schema import Digest
 
 PATH_RE = re.compile(r"work/(?:[a-zA-Z0-9_+-][a-zA-Z0-9_.+-]*/)*[a-zA-Z0-9_+-][a-zA-Z0-9_.+-]*")
 MAX_WORKSPACE = 8 << 20
+MAX_WORKSPACE_FILES = 4096
+MAX_WORKSPACE_PATH_CHARS = 4095
+MAX_WORKSPACE_NAME_CHARS = 255
+# The no-follow writer refuses deeper paths, so such a tree could never be materialized.
+MAX_WORKSPACE_DEPTH = MAX_PATH_DEPTH
+MAX_DELTA_BYTES = PATCH_BYTES
 
 
 class WorkspaceOracle(BaseModel):
@@ -33,9 +41,9 @@ class WorkspaceOracle(BaseModel):
 
     @model_validator(mode="after")
     def _validate_tree(self) -> WorkspaceOracle:
-        if not PATH_RE.fullmatch(self.path):
+        if not _valid_path(self.path):
             raise ValueError("invalid oracle path")
-        workspace_digest(self.base_files)
+        _check_tree(self.base_files)
         return self
 
     def verdict(self, tree: dict[str, str]) -> Literal["pass", "fail"]:
@@ -45,32 +53,61 @@ class WorkspaceOracle(BaseModel):
         )
 
 
-def workspace_digest(tree: dict[str, str]) -> str:
-    if len(tree) > 4096 or sum(len(s.encode()) for s in tree.values()) > MAX_WORKSPACE:
+def _valid_path(path: str) -> bool:
+    # Lengths first, so the pattern and the parent walk only see short input.
+    return (
+        len(path) <= MAX_WORKSPACE_PATH_CHARS
+        and path.count("/") < MAX_WORKSPACE_DEPTH
+        and PATH_RE.fullmatch(path) is not None
+        and all(len(part) <= MAX_WORKSPACE_NAME_CHARS for part in path.split("/"))
+    )
+
+
+def _check_tree(tree: dict[str, str]) -> None:
+    if len(tree) > MAX_WORKSPACE_FILES:
         raise ValueError("workspace size limit exceeded")
-    for path in tree:
-        if (
-            len(path) >= 4096
-            or not PATH_RE.fullmatch(path)
-            or any(len(part) > 255 for part in Path(path).parts)
-            or any(str(parent) in tree for parent in Path(path).parents)
-        ):
+    total = 0
+    for path, text in tree.items():
+        if not _valid_path(path) or any(str(parent) in tree for parent in Path(path).parents):
             raise ValueError("invalid workspace tree")
+        total += len(text.encode())
+        if total > MAX_WORKSPACE:
+            raise ValueError("workspace size limit exceeded")
+
+
+def workspace_digest(tree: dict[str, str]) -> str:
+    _check_tree(tree)
     return canonical_sha256(tree)
 
 
 def materialize(tree: dict[str, str], scratch: Path) -> None:
-    """Write only into a new isolated scratch directory."""
-    workspace_digest(tree)
+    """Write only into a new isolated scratch directory. A failure removes it again."""
+    _check_tree(tree)
     files = RecoveryFiles(scratch)
+    root_depth = len(files.relative.parts)
+    if any(root_depth + path.count("/") + 1 > MAX_PATH_DEPTH for path in tree):
+        raise ValueError("workspace path is too deep below the scratch directory")
+    name = files.relative.name
     with directory_fd(files.anchor, files.relative.parent) as parent:
-        os.mkdir(files.relative.name, mode=0o700, dir_fd=parent)
-    for path, content in tree.items():
-        files.write(Path(path), content.encode())
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        try:
+            for path, content in tree.items():
+                files.write(Path(path), content.encode())
+        except BaseException:
+            with suppress(OSError):
+                found = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                # Only the directory made above. With dir_fd, rmtree never follows a symlink.
+                if (found.st_dev, found.st_ino) == (created.st_dev, created.st_ino):
+                    shutil.rmtree(name, dir_fd=parent)
+            raise
 
 
 def apply_delta(base: dict[str, str], raw: bytes) -> dict[str, str]:
     """Apply the guarded LF-terminated unified-text subset, with no offset/fuzz."""
+    if len(raw) > MAX_DELTA_BYTES:
+        raise ValueError("workspace patch size limit exceeded")
+    _check_tree(base)
     if not raw:
         return base.copy()
     patch = raw.decode("utf-8")
@@ -134,5 +171,5 @@ def apply_delta(base: dict[str, str], raw: bytes) -> dict[str, str]:
             del tree[path]
         else:
             tree[path] = "".join(out)
-    workspace_digest(tree)
+    _check_tree(tree)
     return tree

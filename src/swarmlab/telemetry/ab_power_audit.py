@@ -32,11 +32,6 @@ exchangeable pooled labels, respectively. Only the declared design decides.
 from __future__ import annotations
 
 import json
-import os
-import secrets
-import stat
-from collections.abc import Generator
-from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from functools import lru_cache
@@ -48,8 +43,22 @@ from typing import Any, cast
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.harness_policy import loads_strict_json
 
+from ._support_bounded import (
+    check_json_shape,
+    check_relative,
+    is_int,
+    is_utf8,
+    open_directory,
+    publish_directory,
+    read_at,
+    split_trusted,
+)
+
 MAX_N = 128
 MAX_BYTES = 512 * 1024
+MAX_JSON_DEPTH = 16
+MAX_JSON_NODES = 16384
+MAX_REPORT_BYTES = 4 << 20
 GRID = 10000
 ARMS = dict(
     zip(
@@ -89,6 +98,7 @@ NOTES = (
 
 
 def paired_floor(nonzero: int) -> Fraction:
+    _require(is_int(nonzero, 0, MAX_N))
     return min(Fraction(1), Fraction(2, 1 << nonzero))
 
 
@@ -113,6 +123,7 @@ def _projected_floor(n: int, tails: tuple[int, int], k: int) -> Fraction:
 
 def rank_floor(pool: list[Fraction]) -> Fraction:
     """Exact balanced two-sided minimum p for mean and rank permutations."""
+    _require(2 <= len(pool) <= 2 * MAX_N and len(pool) % 2 == 0)
     n = len(pool) // 2
     return _projected_floor(n, _central_tie(pool), n)
 
@@ -144,6 +155,8 @@ def _rejections(n: int, level: Fraction, paired: bool) -> tuple[int, ...]:
 
 
 def power(n: int, level: Fraction, paired: bool, q: int) -> Fraction:
+    _require(is_int(n, 0, MAX_N) and is_int(q, 0, GRID))
+    _require(type(level) is Fraction and 0 < level < 1)
     coefficients = _rejections(n, level, paired)
     trials = len(coefficients) - 1
     hits = sum(w * q**i * (GRID - q) ** (trials - i) for i, w in enumerate(coefficients) if w)
@@ -337,6 +350,7 @@ def audit(raw: bytes) -> Row:
     """Decode an untrusted pilot. Return exact fractions (serialized as strings)."""
     _require(len(raw) <= MAX_BYTES)
     text = raw.decode("utf-8")
+    check_json_shape(text, depth=MAX_JSON_DEPTH, nodes=MAX_JSON_NODES)
     loads_strict_json(text)  # duplicate keys and nonstandard constants
     # Reparse numeric tokens exactly, never round-trip through binary floats.
     try:
@@ -441,7 +455,15 @@ def audit(raw: bytes) -> Row:
                 episodes = episodes or count
                 if count and episodes != count:
                     refused.add("unmatched_episodes")
-            _require(arm.get("spend_basis") is None or isinstance(arm["spend_basis"], str))
+            spend_basis = arm.get("spend_basis")
+            _require(
+                spend_basis is None
+                or (
+                    isinstance(spend_basis, str)
+                    and len(spend_basis) <= 128
+                    and is_utf8(spend_basis)
+                )
+            )
             if arm.get("spend_basis") in ("not_recorded", "router_total_pending"):
                 missing.add("missing_router_total")
             elif arm.get("spend_basis") not in (
@@ -543,52 +565,17 @@ def render(report: Row) -> dict[str, bytes]:
     return {"POWER.md": "\n".join(lines).encode(), "power.json": data.encode()}
 
 
-@contextmanager
-def _parent(path: Path) -> Generator[int]:
-    _require(bool(path.name) and ".." not in path.parts)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(path.anchor or ".", flags)
-    try:
-        for part in path.parts[bool(path.anchor) : -1]:
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def run(source: Path, output: Path) -> str:
-    """Publish a new directory atomically on Linux. Never unlink on failure."""
-    with _parent(source) as parent:
-        fd = os.open(source.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(fd)
-            _require(stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BYTES)
-            raw = handle.read(MAX_BYTES + 1)
-            _require(len(raw) == info.st_size and os.fstat(fd).st_mtime_ns == info.st_mtime_ns)
+    """Publish a new directory atomically on Linux. Only our own staging is removed on failure."""
+    for path in (source, output):
+        # Before the path is made absolute, which would give "." a name.
+        _require(path.name not in ("", ".", ".."))
+        check_relative(split_trusted(path)[1])
+    root, relative = split_trusted(source)
+    with open_directory(root, relative.parent) as parent:
+        raw = read_at(parent, relative.name, MAX_BYTES, stable=True)
     report = audit(raw)
-    with _parent(output) as parent:
-        try:
-            os.stat(output.name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise FileExistsError("existing output")
-        stage = ".power-" + secrets.token_hex(16)
-        os.mkdir(stage, 0o700, dir_fd=parent)
-        folder = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
-        try:
-            for name, data in render(report).items():
-                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, 0o644, dir_fd=folder), "wb") as dest:
-                    dest.write(data)
-                    dest.flush()
-                    os.fsync(dest.fileno())
-            os.fsync(folder)
-            base = Path(f"/proc/self/fd/{parent}")
-            atomic_place_new(base / stage, base / output.name)
-            os.fsync(parent)
-        finally:
-            os.close(folder)
+    files = render(report)
+    _require(sum(map(len, files.values())) <= MAX_REPORT_BYTES)
+    publish_directory(output, files, prefix=".power-", mode=0o644, place=atomic_place_new)
     return report["verdict"]

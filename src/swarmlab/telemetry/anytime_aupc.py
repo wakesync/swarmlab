@@ -113,10 +113,12 @@ What the events can supply, per axis:
   recorded one by one, so not counted.
 - ``wall_s``: event time since the run started. A writer thread stamps it slightly late.
 
-The runner drops an event without a trace when its queue is full. Turn numbers must therefore start
-at 0 without gaps in every episode, and match the totals stored with each submitted attempt. What
-remains invisible is the loss of the last free turns of an episode that submitted nothing, of a free
-referee's only event, or of every screen event in a run.
+The runner leaves a gap in the event numbers where it lost events, and a run with a gap is refused.
+Older runs show no gap, which the report says. Turn numbers must therefore also start at 0 without
+gaps in every episode, and match the totals stored with each submitted attempt. What remains
+invisible in an older run is the loss of the last free turns of an episode that submitted nothing,
+of a free referee's only event, or of every screen event. ``contracts/telemetry_stream.py`` lists
+the losses that leave no mark in newer runs either.
 
 Costs count every attempt, passed or not. Progress counts only attempts whose receipts pass. With
 more than one replicate, each receipt must name its own Witness run, or the attempt is unverified. A
@@ -129,7 +131,8 @@ outcome and ``security_acceptance``. Among the fields it does not cover are ``at
 receipt by its patch digest. ``verified_at`` only serves to refuse a verdict that precedes it, or a
 screen that refers to its score too early.
 An unsigned receipt only shows that its content still matches its identifier: anyone who can write
-the ledger could have made it. Costs, event order and launch records are never signed.
+the ledger could have made it. It therefore supports at most ``LIMITED`` evidence, and none at all
+once the caller names trusted keys. Costs, event order and launch records are never signed.
 
 Statistics: one run is one observation, and runs pair by problem and seed. Progress is the best
 verified score so far, as a fraction of the way from the baseline to the target, held within 0
@@ -189,7 +192,8 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.contracts.telemetry_stream import UNTRACKED, check_stream
 from swarmlab.telemetry.limits import confined, read_artifact
 from swarmlab.telemetry.schema import EventKind, SwarmEvent
 
@@ -277,6 +281,7 @@ _UNATTESTED: Final = sha256_text("swarmlab:remote-witness:unattested:v1")
 _TURNLESS: Final = ("worker_error", "budget_exhausted", "llm_error")
 _LOW_EVIDENCE: Final = "evidence below the floor"
 _BAD_SIGNATURE: Final = "signature is invalid or its key is not trusted"
+_NO_PROOF: Final = "evidence has no signed proof"
 _TURN_ORDER: Final = "a model turn is missing or out of order within its own episode"
 _LATE_VERDICT: Final = "a frontier update precedes the verdict that caused it"
 _NOT_SEPARATE: Final = "replicates are not shown to be separate Witness runs"
@@ -341,6 +346,11 @@ class Plan:
             raise ComparisonRefused("a trusted key must be 64 lowercase hex digits")
         if self.require_signed and not self.trusted_keys:
             raise ComparisonRefused("requiring signatures needs at least one trusted key")
+
+    @property
+    def signatures_required(self) -> bool:
+        """Naming trusted keys is enough: an unsigned receipt matches none of them."""
+        return self.require_signed or bool(self.trusted_keys)
 
 
 @dataclass(frozen=True)
@@ -812,6 +822,7 @@ class _Run:
     # Evidence of attempts whose receipts support a score that the runner did not record.
     unrecorded: list[EvidenceLevel] = field(default_factory=list[EvidenceLevel])
     referee_stops: set[str] = field(default_factory=set[str])
+    tracked: bool = False
 
     def lack(self, reason: str, *axes: Axis) -> None:
         for axis in axes:
@@ -865,8 +876,9 @@ def _supported(
             return None, "Witness environment or evidence changed between replicates"
         if r.signature_hex and problem.verifier.parse_mode == "exit_code" and r.metric_value != 1:
             return None, "a nonzero exit was signed, so this is not a pass"
-        if r.signature_hex and not verify_receipt_signature(r):
-            return None, _BAD_SIGNATURE
+        if not receipt_evidence_supported(r):
+            partly_signed = r.signature_hex or r.signer_pubkey_hex
+            return None, _BAD_SIGNATURE if partly_signed else _NO_PROOF
         values.append(r.metric_value)
     for ids in ([_replay_id(r) for r in samples], [r.request_nonce for r in samples]):
         known = [i for i in ids if i is not None]
@@ -887,12 +899,13 @@ def _judge(
         return None, why
     if samples[0].evidence_level < plan.evidence_floor:
         return None, _LOW_EVIDENCE
-    if plan.require_signed and not all(r.signature_hex for r in samples):
+    if plan.signatures_required and not all(r.signature_hex for r in samples):
         return None, "not signed"
-    if plan.trusted_keys and not all(
-        verify_receipt_signature(r, trusted_pubkeys=plan.trusted_keys, require_signed=True)
+    if not all(
+        receipt_evidence_supported(
+            r, trusted_pubkeys=plan.trusted_keys or None, require_signed=plan.require_signed
+        )
         for r in samples
-        if r.signature_hex
     ):
         return None, _BAD_SIGNATURE
     if len(samples) < plan.min_replicates:
@@ -952,6 +965,7 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
     if _amount(first.payload.get("max_budget_usd")) != launch.budget:
         raise ComparisonRefused("a run's real budget cap differs from its launch record")
     run = _Run(launch, ledger.problem, attempts=len(ledger.batches))
+    run.tracked = check_stream((e.seq, e.kind.value, e.payload) for e in events).tracked
     verdicts = [e.payload for e in events if e.kind is EventKind.ORACLE_VERDICT]
     if len({str(data.get("attempt_id")) for data in verdicts}) != len(verdicts):
         raise ComparisonRefused("an attempt has two verdicts in one run")
@@ -1785,7 +1799,7 @@ def analyze(root: Path, plan: Plan) -> Report:
         seed=plan.seed,
         evidence_floor=plan.evidence_floor.name.lower(),
         min_replicates=plan.min_replicates,
-        signatures_required=plan.require_signed,
+        signatures_required=plan.signatures_required,
         axes=axes,
         notices=tuple(_notices(launches, paired, primary_axis, problems, (x, y))),
     )
@@ -1813,6 +1827,9 @@ def _notices(
             "Some verified scores have no signature checked against a trusted key. They are only "
             "as trustworthy as whoever can write the ledger."
         )
+    loaded = [side for pair in paired.values() for side in pair if isinstance(side, _Run)]
+    if old := sum(not run.tracked for run in loaded):
+        out.append(f"{old} of {len(loaded)} runs: {UNTRACKED}")
     for pack in sorted({launch.pack for launch in launches if launch.lock_sha256 is None}):
         out.append(
             f"No pack lock digest is recorded for {pack}. Only its problem digest was compared."
