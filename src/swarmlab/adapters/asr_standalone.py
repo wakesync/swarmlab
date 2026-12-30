@@ -9,11 +9,13 @@ import os
 import re
 import selectors
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from swarmlab.adapters import asr_turn_taking_pack as pack
@@ -22,6 +24,7 @@ from swarmlab.contracts.witness_output import HOSTILE_FLAG
 
 PREFIX = "asr-turn-taking-standalone-v1"
 MAX_GIT_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_GIT_ADDRESS_BYTES = 256 * 1024 * 1024
 MAX_BENCH_OUTPUT_BYTES = 64 * 1024
 MAX_COMMIT_BYTES = 64 * 1024
 MAX_REFS = 1024
@@ -199,16 +202,18 @@ def _bounded_output(
 ) -> bytes:
     deadline = time.monotonic() + pack.DEFAULT_TIMEOUT_SECONDS
     output = bytearray()
-    with subprocess.Popen(
+    proc = subprocess.Popen(
         command,
+        start_new_session=True,
         cwd=repo,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-    ) as proc:
+    )
+    assert proc.stdout is not None
+    with proc.stdout:
         try:
-            assert proc.stdout is not None
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
                 while True:
@@ -226,8 +231,14 @@ def _bounded_output(
         except subprocess.TimeoutExpired as exc:
             raise ValueError(f"{label} timed out") from exc
         finally:
-            if proc.poll() is None:
-                proc.kill()
+            # Do not poll first: an exited leader can leave pipe holders behind.
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(f"{label} cleanup timed out") from exc
     return bytes(output)
 
 
@@ -249,7 +260,16 @@ def _git(repo: Path, *args: str) -> bytes:
         env[f"GIT_{role}_EMAIL"] = "benchmark@example.org"
         env[f"GIT_{role}_DATE"] = "2000-01-01T00:00:00Z"
     command = ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", *args]
-    return _bounded_output(command, repo, env, MAX_GIT_OUTPUT_BYTES, f"git {args[0]}")
+    # Git can buffer the entire object or ref enumeration before emitting output.
+    # Set hard and soft limits in an isolated launcher, not a threaded preexec_fn.
+    launcher = (
+        "import os,resource,sys;"
+        f"limit={MAX_GIT_ADDRESS_BYTES};"
+        "resource.setrlimit(resource.RLIMIT_AS,(limit,limit));"
+        "os.execvp('git',sys.argv[1:])"
+    )
+    limited = [sys.executable, "-I", "-S", "-B", "-c", launcher, *command]
+    return _bounded_output(limited, repo, env, MAX_GIT_OUTPUT_BYTES, f"git {args[0]}")
 
 
 def _check_baselines(repo: Path) -> None:
@@ -436,7 +456,9 @@ def hostile_command(problem: ProblemSpec) -> str:
             ood,
         ) if all(re.fullmatch("[0-9]{1,19}", seed) for seed in (jitter, ood)):
             pack.validate_replay_seeds((int(jitter), int(ood)))
-            if problem.problem_id != f"{PREFIX}.{pack.load_task(task_id).task_id}":
+            if task_id != pack.load_task(task_id).task_id:
+                raise ValueError("expected short standalone task id")
+            if problem.problem_id != f"{PREFIX}.{task_id}":
                 raise ValueError("standalone problem id differs from its task")
         case _:
             raise ValueError("not a standalone verifier command")

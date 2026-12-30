@@ -423,6 +423,15 @@ def test_small_classes_are_scored_with_a_warning(ended: int, other: int, small: 
     assert ("too_few_per_class" in warned(report)) == small
 
 
+def test_out_of_range_on_one_class() -> None:
+    rows = data(12, 0)
+    report = judge(
+        rows, [dict(example_id=r["example_id"], score=i % 3) for i, r in enumerate(rows)]
+    )
+    assert codes(report) == {"one_class_only", "score_out_of_range"}
+    assert report["metrics"] is None
+
+
 def test_constant_on_one_class_is_refused_not_incomplete() -> None:
     rows = data(12, 0)
     report = judge(rows, [dict(example_id=r["example_id"], score=1) for r in rows])

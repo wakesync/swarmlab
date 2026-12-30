@@ -1,9 +1,11 @@
 """Input bounds and fail-closed behavior of the ASR pack and its standalone export.
 
-No test here starts a process: git is replaced by recorded answers.
+Git tests use recorded answers or local fake executables.
 """
 
 import os
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -202,6 +204,31 @@ def test_git_output_and_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         standalone._git(tmp_path, "status")
 
 
+def test_git_memory_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = tmp_path / "git"
+    git.write_text(
+        f"#!{sys.executable} -I\nimport resource\nprint(resource.getrlimit(resource.RLIMIT_AS)[1])\n"
+    )
+    git.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert int(standalone._git(tmp_path, "status")) == standalone.MAX_GIT_ADDRESS_BYTES
+
+
+@pytest.mark.parametrize("script", ["(sleep 0.6; touch escaped) & exit 0", "exec 1>&-; sleep 5"])
+def test_timeout_with_open_or_closed_pipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    monkeypatch.setattr(pack, "DEFAULT_TIMEOUT_SECONDS", 0.2)
+    start = time.monotonic()
+    with pytest.raises(ValueError, match="timed out"):
+        standalone._bounded_output(
+            ["/bin/sh", "-c", script], tmp_path, {"PATH": os.defpath}, 8, "test"
+        )
+    assert time.monotonic() - start < 2
+    time.sleep(0.7)
+    assert not (tmp_path / "escaped").exists()
+
+
 def test_worktree_bounds(tmp_path: Path) -> None:
     (tmp_path / ".git").mkdir()
     file = tmp_path / "file"
@@ -222,6 +249,7 @@ def test_hostile_command_shape() -> None:
     command = spec.verifier.command
     for bad in (
         command[:-1],
+        (*command[:6], pack.load_task(command[6]).canonical_id, *command[7:]),
         (*command, "--allow-held-out"),
         (*command[:-1], "-1"),
         (*command[:-1], "\u0663"),

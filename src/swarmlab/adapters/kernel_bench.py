@@ -592,6 +592,9 @@ def verify_kernel_submission(
             and 0 < timeout <= 300
         ) or task != get_kernel_task(task.task_id):
             return KernelBenchResult(verdict="fail", audit_flags=("invalid_configuration",))
+    except ValueError:
+        return KernelBenchResult(verdict="fail", audit_flags=("invalid_configuration",))
+    try:
         data = _verify(
             repo_root, task.model_dump_json(), inspect.getsource(_worker), warmup, reps, timeout
         )

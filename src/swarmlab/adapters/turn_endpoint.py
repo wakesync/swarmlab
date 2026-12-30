@@ -544,9 +544,10 @@ def score_raw(
             found.add("predictions", "extra_prediction", count=extra)
             if not wanted:
                 found.add("dataset", "no_evaluated_rows")
-        if not missing and not extra and "score_out_of_range" not in found.codes():
+        if not missing and not extra:
             labels = [e.label for e in evaluated]
-            metrics = _judge(labels, [scores[e.example_id] for e in evaluated], found, "score")
+            if len(set(labels)) < 2 or "score_out_of_range" not in found.codes():
+                metrics = _judge(labels, [scores[e.example_id] for e in evaluated], found, "score")
     self_test = verify_hostile_mutants()
     if not self_test["passed"]:
         found.add("scorer", "self_test_failed")
@@ -667,6 +668,8 @@ def _flip(rows: Sequence[Example]) -> tuple[list[Example], list[Example], list[E
 
 
 def _exact_score(value: object) -> Fraction:
+    if isinstance(value, float):
+        value = float.__float__(value)
     if type(value) not in (int, float, Decimal, Fraction):
         raise ValueError("not a number")
     if isinstance(value, Decimal):
@@ -708,6 +711,8 @@ def probe_predictor(examples: Sequence[Example], predictor: Predictor) -> Row:
     and ``PROBE_CANNOT``. Exact equality is required, so the callable must be deterministic,
     and it must find its features by digest, because the probe replaces the example ids.
     A weak or inverted ranking is a warning here too, not a failure.
+    Decimal scores allow up to 64 coefficient digits, exponent -400 to 64,
+    and adjusted exponent -400 to 0 for nonzero values.
     Pure Python in this process: run only a predictor you trust to execute.
     """
     rows = list(islice(examples, MAX_ROWS + 1))

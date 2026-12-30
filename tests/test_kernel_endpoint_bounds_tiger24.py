@@ -1,6 +1,7 @@
 from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -9,7 +10,20 @@ from swarmlab.adapters import kernel_bench as kb
 from swarmlab.adapters import turn_endpoint as endpoint
 
 
-def test_kernel_revalidates_copied_tasks_before_hashing() -> None:
+def test_plain_float_subclass_predictor() -> None:
+    class Score(float):
+        pass
+
+    rows, _ = endpoint.synthetic_examples()
+    scores = {r.feature_digest_sha256: Score(r.label) for r in rows}
+    report = endpoint.probe_predictor(
+        rows, lambda batch: [scores[r.feature_digest_sha256] for r in batch]
+    )
+    assert report["verdict"] == "NO_SHORTCUT_FOUND"
+    assert report["metrics"] is not None
+
+
+def test_kernel_revalidates_copied_tasks_before_hashing(tmp_path: Path) -> None:
     task = kb.list_kernel_tasks()[0]
     for bad in (
         task.model_copy(update={"shapes": task.shapes * 12}),
@@ -19,6 +33,7 @@ def test_kernel_revalidates_copied_tasks_before_hashing() -> None:
     ):
         with pytest.raises(ValueError):
             kb.build_kernel_pack_lock((bad,))
+        assert kb.verify_kernel_submission(bad, tmp_path).audit_flags == ("invalid_configuration",)
     assert kb.build_kernel_pack_lock((task,)).task_digests[0][0] == task.task_id
 
 
