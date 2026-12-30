@@ -125,7 +125,7 @@ endpoint of every difference, even a tie: replacing a small loss with zero
 could reduce p. A flip of a subset reaches the observed sum iff that subset sums
 to <= 0, so lowering differences conservatively includes borderline subsets.
 One-sided paired sign flips on the sum,
-Bonferroni 1/40 each against A and B. Require better mean final verified scores
+Bonferroni 1/40 each against A and B. Require better mean final scores
 too. Exact tied-rank Mann-Whitney tails are descriptive only (ignore pairing).
 At least six blocks even for TIE (overlapping areas and equal final scores
 in every block with comparable model evidence). A TIE does not show that the
@@ -233,7 +233,7 @@ NOTE = (
 )
 RULE = (
     "UNVERIFIED_WIN and UNVERIFIED_TIE both require clear, identical model evidence as described in scope. "
-    "C needs a better mean verified best and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
+    "C needs a better mean best score and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
     "Block independence is assumed, not verified. Paired differences must be symmetric about zero under the null. "
     "A win does not establish a better population mean under skew. "
     "Shifted copies of one-leg blocks are not detected. AUPC radius is 1e-7 USD times absolute improvement divided by cap. "
