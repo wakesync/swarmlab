@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -263,33 +264,62 @@ def test_assert_gone_accepts_a_process_that_disappears_between_its_checks(
     assert not alive
 
 
+def _deliver(*signums: signal.Signals) -> None:
+    """Calls the installed handlers like the interpreter would. No signal is sent."""
+    for signum in signums:
+        handler = signal.getsignal(signum)
+        assert callable(handler)
+        handler(signum, None)
+
+
+@pytest.mark.parametrize(
+    "signums",
+    [
+        (signal.SIGTERM,),
+        (signal.SIGINT,),
+        (signal.SIGINT, signal.SIGINT),
+        (signal.SIGINT, signal.SIGTERM),
+        (signal.SIGTERM, signal.SIGINT),
+    ],
+)
 @pytest.mark.parametrize(
     "moments",
-    [("start",), ("failed start",), ("wait",), ("cleanup",), ("start", "cleanup"), ("reap",)],
+    [
+        ("start",),
+        ("failed start",),
+        ("wait",),
+        ("cleanup",),
+        ("reap",),
+        ("start", "cleanup", "reap"),
+        ("wait", "cleanup", "reap"),
+    ],
 )
-def test_sigterm_at_any_moment_never_skips_the_cleanup(
-    lane: Lane, monkeypatch: pytest.MonkeyPatch, moments: tuple[str, ...]
+def test_signals_at_any_moment_never_skip_the_cleanup(
+    lane: Lane,
+    monkeypatch: pytest.MonkeyPatch,
+    moments: tuple[str, ...],
+    signums: tuple[signal.Signals, ...],
 ) -> None:
-    """Calls the installed handler at exact points. No process and no signal is real."""
+    """Calls the installed handlers at exact points. No process and no signal is real."""
     events: list[str] = []
     storage: list[Path] = []
-    before = signal.getsignal(signal.SIGTERM)
+    before = [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)]
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
 
     def reach(moment: str) -> None:
         events.append(moment)
         if moment in moments:
-            handler = signal.getsignal(signal.SIGTERM)
-            assert callable(handler)
-            handler(signal.SIGTERM, None)
+            _deliver(*signums)
 
     class FakePopen:
         pid = 12345
+        locked = False
 
         def __init__(self, *_args: object, env: dict[str, str], **_kwargs: object) -> None:
             storage.append(Path(env["HYPOTHESIS_STORAGE_DIRECTORY"]))
             # A child inherits blocked and ignored signals, but not a handler.
             assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == mask
+            assert callable(signal.getsignal(signal.SIGINT))
             assert callable(signal.getsignal(signal.SIGTERM))
             if "failed start" in moments:
                 reach("failed start")
@@ -297,7 +327,14 @@ def test_sigterm_at_any_moment_never_skips_the_cleanup(
             reach("start")
 
         def wait(self, timeout: float | None = None) -> int:
+            # CPython 3.12 can be interrupted between taking _waitpid_lock and the try that
+            # releases it. An exception from the handler would leave the lock held.
+            assert not self.locked, "the real wait would hang here"
+            self.locked = True
             reach("reap" if timeout is None else "wait")
+            self.locked = False
+            if timeout is not None and "wait" in moments:
+                raise subprocess.TimeoutExpired("fake", timeout)
             return 0
 
     def killpg(pid: int, signum: int) -> None:
@@ -308,7 +345,8 @@ def test_sigterm_at_any_moment_never_skips_the_cleanup(
     monkeypatch.setattr(os, "killpg", killpg)
     with pytest.raises(SystemExit) as exc:
         lane.run("--skip-shadow-stack")
-    assert exc.value.code == 128 + signal.SIGTERM
+    # The first signal decides.
+    assert exc.value.code == 128 + signums[0]
     expected = {
         "start": ["start", "cleanup", "reap"],
         "failed start": ["failed start"],
@@ -316,26 +354,130 @@ def test_sigterm_at_any_moment_never_skips_the_cleanup(
     # Exactly one step was started, and its process group was killed and reaped.
     assert events == expected.get(moments[0], ["start", "wait", "cleanup", "reap"])
     assert not storage[0].exists()
-    assert signal.getsignal(signal.SIGTERM) == before
+    assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
 
 
-def test_sigterm_during_the_last_step_is_not_lost(
-    lane: Lane, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("finishes_after", [None, 0.25])
+def test_short_waits_keep_the_timeout_of_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finishes_after: float | None
+) -> None:
+    """Runs on a fake clock that only advances inside the waits."""
+    now = 1000.0
+    waits: list[float] = []
+    events: list[str] = []
+
+    def monotonic() -> float:
+        return now
+
+    class FakePopen:
+        pid = 12345
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            nonlocal now
+            if timeout is None:
+                events.append("reap")
+                return -signal.SIGKILL
+            waits.append(timeout)
+            now += timeout
+            if finishes_after is not None and now >= 1000.0 + finishes_after:
+                return 0
+            raise subprocess.TimeoutExpired("fake", timeout)
+
+    def killpg(_pid: int, _signum: int) -> None:
+        events.append("cleanup")
+
+    monkeypatch.setattr(lane_check, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    step = lane_check.Step("only", ("only",), timeout=1.05)
+    result = lane_check._run(step, tmp_path, {}, lane_check._Termination())
+    if finishes_after is None:
+        assert result == "FAILED (timed out after 1.05s)"
+        assert abs(sum(waits) - 1.05) < 1e-6
+    else:
+        assert result == "PASSED"
+        assert len(waits) == 3
+    assert max(waits) <= lane_check.WAIT_SLICE_SECONDS
+    assert events == ["cleanup", "reap"]
+
+
+def _prior_handler(_signum: int, _frame: object) -> None:
+    pytest.fail("the prior handler must not be called during the run")
+
+
+@pytest.mark.parametrize("prior", [_prior_handler, signal.SIG_DFL, signal.SIG_IGN])
+@pytest.mark.parametrize("outcome", ["passed", "cancelled", "crashed"])
+def test_prior_handlers_come_back_and_ignored_sigint_stays_ignored(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, prior: Any, outcome: str
+) -> None:
+    during: list[Any] = []
+    changed: list[int] = []
+    install = signal.signal
+
+    def plan(*_args: object, **_kwargs: object) -> list[Any]:
+        return [lane_check.Step("only", ("only",))]
+
+    def run(*_args: object) -> str:
+        during.append(signal.getsignal(signal.SIGINT))
+        if outcome == "cancelled":
+            _deliver(signal.SIGTERM)
+        if outcome == "crashed":
+            raise RuntimeError
+        return "PASSED"
+
+    def record(signum: int, handler: Any) -> Any:
+        changed.append(signum)
+        return install(signum, handler)
+
+    monkeypatch.setattr(lane_check, "_plan", plan)
+    monkeypatch.setattr(lane_check, "_run", run)
+    before = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        install(signal.SIGINT, prior)
+        install(signal.SIGTERM, _prior_handler)
+        monkeypatch.setattr(signal, "signal", record)
+        if outcome == "passed":
+            assert lane.run() == 0
+        else:
+            with pytest.raises(SystemExit if outcome == "cancelled" else RuntimeError):
+                lane.run()
+        assert signal.getsignal(signal.SIGINT) == prior
+        assert signal.getsignal(signal.SIGTERM) == _prior_handler
+    finally:
+        for signum, handler in before.items():
+            install(signum, handler)
+    term, interrupt = signal.SIGTERM, signal.SIGINT
+    if prior == signal.SIG_IGN:
+        assert during == [signal.SIG_IGN]
+        assert changed == [term, term]
+    else:
+        assert callable(during[0]) and during[0] != prior
+        # SIGINT last: its restored handler may raise and must not skip the other one.
+        assert changed == [interrupt, term, term, interrupt]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_during_the_last_step_is_not_lost(
+    lane: Lane,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    signum: signal.Signals,
 ) -> None:
     def plan(*_args: object, **_kwargs: object) -> list[Any]:
         return [lane_check.Step("only", ("only",))]
 
     def run(*_args: object) -> str:
-        handler = signal.getsignal(signal.SIGTERM)
-        assert callable(handler)
-        handler(signal.SIGTERM, None)
+        _deliver(signum)
         return "PASSED"
 
     monkeypatch.setattr(lane_check, "_plan", plan)
     monkeypatch.setattr(lane_check, "_run", run)
     with pytest.raises(SystemExit) as exc:
         lane.run()
-    assert exc.value.code == 128 + signal.SIGTERM
+    assert exc.value.code == 128 + signum
     assert "lane check: PASSED" not in capsys.readouterr().out
 
 

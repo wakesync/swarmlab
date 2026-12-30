@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -33,6 +33,10 @@ ROOT = Path(__file__).resolve().parent.parent
 STATIC_TIMEOUT_SECONDS = 180.0
 PYRIGHT_TIMEOUT_SECONDS = 600.0
 PYTEST_TIMEOUT_SECONDS = 1800.0
+# How long one wait may last, and so how late a signal may be noticed.
+WAIT_SLICE_SECONDS = 0.1
+
+_Handler = Callable[[int, FrameType | None], object] | int | None
 
 
 @dataclass(frozen=True)
@@ -149,21 +153,20 @@ def _child_env(root: Path, hypothesis_dir: str) -> dict[str, str]:
 
 
 class _Termination:
-    """Turns SIGTERM into SystemExit, but only where that cannot skip any cleanup.
+    """Records the first SIGINT or SIGTERM. Only check() turns it into SystemExit.
 
-    The signal is recorded, not blocked: children would inherit a blocked signal.
+    The handler must never raise. An exception inside Popen.wait can leave its internal lock
+    held, and the wait of the cleanup would then hang. One during the start or the cleanup of
+    a step could leave its process group alive.
+    The signals are not blocked: children would inherit a blocked signal.
     """
 
     def __init__(self) -> None:
-        self.interruptible = False
         self._signum: int | None = None
 
     def handle(self, signum: int, _frame: FrameType | None) -> None:
-        self._signum = signum
-        if self.interruptible:
-            # Raise only once, so that another SIGTERM cannot interrupt the cleanup.
-            self.interruptible = False
-            self.check()
+        if self._signum is None:
+            self._signum = signum
 
     def check(self) -> None:
         if self._signum is not None:
@@ -182,17 +185,18 @@ def _run(step: Step, root: Path, env: dict[str, str], termination: _Termination)
     except OSError as exc:
         return f"FAILED (cannot start: {exc.strerror})"
     try:
-        # The inner finally may itself be interrupted, the outer one may not.
-        try:
-            termination.interruptible = True
-            termination.check()  # SIGTERM may have arrived while the process was starting.
-            code = proc.wait(timeout=step.timeout)
-        finally:
-            termination.interruptible = False
-    except subprocess.TimeoutExpired:
-        return f"FAILED (timed out after {step.timeout:g}s)"
+        deadline = time.monotonic() + step.timeout
+        while True:
+            termination.check()  # Also covers a signal that arrived during the start.
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                code = proc.wait(timeout=min(WAIT_SLICE_SECONDS, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    return f"FAILED (timed out after {step.timeout:g}s)"
     finally:
-        # Also on success or Ctrl-C. Only reaches the step's original process group.
+        # Also on success or cancellation. Only reaches the step's original process group.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
@@ -234,8 +238,14 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
 
     results: list[tuple[str, str, float]] = []
     termination = _Termination()
-    previous = signal.signal(signal.SIGTERM, termination.handle)
+    previous: dict[signal.Signals, _Handler] = {}
     try:
+        # SIGINT is installed first and restored last: its usual handler raises
+        # KeyboardInterrupt, which could skip the restoration of the other one. If it is
+        # ignored, as in a background job, it stays ignored here and in the children.
+        if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+            previous[signal.SIGINT] = signal.signal(signal.SIGINT, termination.handle)
+        previous[signal.SIGTERM] = signal.signal(signal.SIGTERM, termination.handle)
         with tempfile.TemporaryDirectory(prefix="lane-check-") as hypothesis_dir:
             env = _child_env(root, hypothesis_dir)
             for step in _plan(root, venv, files, tests, shadow_stack=not args.skip_shadow_stack):
@@ -248,7 +258,8 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
                 result = _run(step, root, env, termination)
                 results.append((step.name, result, time.monotonic() - start))
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in reversed(previous.items()):
+            signal.signal(signum, handler)
     termination.check()
 
     print("\nlane check summary")
