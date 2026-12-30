@@ -182,29 +182,40 @@ def verify_yukon_consensus_fast_pack(pack_dir: Path, lock_path: Path) -> None:
         or lock_path != pack_dir / "lock.json"
     ):
         raise YukonConsensusFastError("pack is not a real directory with its own lock.json")
-    with os.scandir(pack_dir) as entries:
-        unexpected = any(entry.name not in expected for entry in entries)
+    try:
+        with os.scandir(pack_dir) as entries:
+            unexpected = any(entry.name not in expected for entry in entries)
+    except OSError as exc:
+        raise YukonConsensusFastError("cannot list pack") from exc
     if unexpected:
         raise YukonConsensusFastError(f"{PACK_ID} must contain exactly {sorted(expected)}")
     for name, digest in expected.items():
-        path = pack_dir / name
-        if path.is_symlink() or not path.is_file():
-            raise YukonConsensusFastError(f"not a regular file: {name}")
-        info = path.lstat()
-        if (
-            info.st_nlink != 1
-            or info.st_size > MAX_PACK_FILE_BYTES
-            or not stat.S_ISREG(info.st_mode)
-        ):
-            raise YukonConsensusFastError(f"linked or oversized file: {name}")
-        with open(
-            path,
-            "rb",
-            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-        ) as stream:
-            if not os.path.samestat(info, os.fstat(stream.fileno())):
-                raise YukonConsensusFastError("file changed during verification")
-            data = stream.read(MAX_PACK_FILE_BYTES + 1)
+        try:
+            path = pack_dir / name
+            if path.is_symlink() or not path.is_file():
+                raise YukonConsensusFastError(f"not a regular file: {name}")
+            info = path.lstat()
+            if (
+                info.st_nlink != 1
+                or info.st_size > MAX_PACK_FILE_BYTES
+                or not stat.S_ISREG(info.st_mode)
+            ):
+                raise YukonConsensusFastError(f"linked or oversized file: {name}")
+            with open(
+                path,
+                "rb",
+                opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+            ) as stream:
+                opened = os.fstat(stream.fileno())
+                if (
+                    not os.path.samestat(info, opened)
+                    or opened.st_nlink != 1
+                    or not stat.S_ISREG(opened.st_mode)
+                ):
+                    raise YukonConsensusFastError("file changed during verification")
+                data = stream.read(MAX_PACK_FILE_BYTES + 1)
+        except OSError as exc:
+            raise YukonConsensusFastError(f"cannot read {name}") from exc
         if (
             len(data) > MAX_PACK_FILE_BYTES
             or data.count(b"\n") > 65536

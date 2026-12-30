@@ -139,16 +139,16 @@ def _directory(path: Path) -> None:
         raise ValueError("missing or linked directory")
 
 
-def _regular(path: Path, limit: int) -> int:
+def _regular(path: Path, limit: int) -> os.stat_result:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
         raise ValueError("linked, special or oversized file")
-    return info.st_size
+    return info
 
 
 def _read(path: Path, limit: int) -> bytes:
-    _regular(path, limit)
     _directory(path.parent)
+    pre_st = _regular(path, limit)
     with open(
         path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     ) as stream:
@@ -156,7 +156,7 @@ def _read(path: Path, limit: int) -> bytes:
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
-            or not os.path.samestat(info, path.lstat())
+            or not os.path.samestat(pre_st, info)
         ):
             raise ValueError("changed or linked file")
         data = stream.read(limit + 1)
@@ -309,7 +309,7 @@ def validate_submission_tree(
             if count > 4096:
                 raise ValueError("too many artifacts")
             _artifact(path.name, track)
-            remaining -= _regular(path, min(remaining, MAX_BYTES))
+            remaining -= _regular(path, min(remaining, MAX_BYTES)).st_size
     _regular(root / "Solution.lean", MAX_BYTES)
     score = _read(root / "score.txt", 128).decode("ascii").removesuffix("\n")
     claim = _read(root / track.claim_file, 128).decode("ascii").removesuffix("\n")

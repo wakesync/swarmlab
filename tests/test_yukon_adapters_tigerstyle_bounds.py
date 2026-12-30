@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import os
+import shutil
 from itertools import repeat
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -90,3 +93,94 @@ def test_missing_base_does_not_fall_back_to_added_lines(tmp_path: Path) -> None:
 def test_oversized_security_parameter() -> None:
     with pytest.raises(golf.YukonCommitGolfError, match="binding security"):
         golf.parse_and_validate_score_json("{}", observed_binding_bits=65537)
+
+
+def test_insertion_after_comment(tmp_path: Path) -> None:
+    path = f"{golf.get_track().submission_dir}/Solution.lean"
+    header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -2,0 +3 @@\n"
+    base = {path: "/- doc\n-/\n"}
+    safe = header + "+-- safe\n"
+    assert golf.validate_candidate_patch(safe, base_files=base).ok
+    result = golf.validate_candidate_patch(header + "+axiom bad : False\n", base_files=base)
+    assert not result.ok and result.reason and "axiom" in result.reason
+    result = golf.validate_candidate_patch(safe, base_files={}, repo_root=None)
+    assert not result.ok and result.reason and "missing" in result.reason
+    target = tmp_path / path
+    target.parent.mkdir()
+    real = tmp_path / "real"
+    real.write_text(base[path])
+    target.symlink_to(real)
+    result = golf.validate_candidate_patch(safe, repo_root=tmp_path)
+    assert not result.ok and result.reason and "symlink" in result.reason
+
+
+def test_linked_readme(tmp_path: Path) -> None:
+    root = tmp_path / "submission"
+    root.mkdir()
+    (root / "Solution.lean").touch()
+    source = tmp_path / "external"
+    source.touch()
+    (root / "README.md").hardlink_to(source)
+    with pytest.raises(golf.YukonCommitGolfError, match=r"README\.md: hardlink"):
+        golf.validate_submission_tree(root)
+
+
+def test_prize_replacement(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    replacement = tmp_path / "replacement"
+    path.touch()
+    replacement.touch()
+    original = os.open
+
+    def swap(name: str, flags: int) -> int:
+        replacement.replace(path)
+        return original(name, flags)
+
+    with (
+        mock_patch.object(os, "open", side_effect=swap),
+        pytest.raises(ValueError, match="changed"),
+    ):
+        prize._read(path, 10)
+
+
+def test_consensus_open_checks(tmp_path: Path) -> None:
+    root = shutil.copytree(consensus.PACK_DIR, tmp_path / "pack")
+    lock = root / "lock.json"
+    consensus.verify_yukon_consensus_fast_pack(root, lock)
+    original = os.fstat
+
+    def link(fd: int) -> os.stat_result:
+        (tmp_path / "alias").hardlink_to(root / next(iter(consensus.FILE_SHA256)))
+        return original(fd)
+
+    with (
+        mock_patch.object(os, "fstat", side_effect=PermissionError),
+        pytest.raises(consensus.YukonConsensusFastError, match="cannot read"),
+    ):
+        consensus.verify_yukon_consensus_fast_pack(root, lock)
+    with (
+        mock_patch.object(os, "fstat", side_effect=link),
+        pytest.raises(consensus.YukonConsensusFastError, match="changed"),
+    ):
+        consensus.verify_yukon_consensus_fast_pack(root, lock)
+    with pytest.raises(consensus.YukonConsensusFastError, match="linked"):
+        consensus.verify_yukon_consensus_fast_pack(root, lock)
+
+
+def test_directory_limits(tmp_path: Path) -> None:
+    deep = tmp_path.joinpath(*(["d"] * 32))
+    deep.mkdir(parents=True)
+    assert len(golf._entries(tmp_path, 32)) == 32
+    with pytest.raises(golf.YukonCommitGolfError, match="entry or depth"):
+        golf._entries(tmp_path, 31)
+    (deep / "file").touch()
+    with pytest.raises(golf.YukonCommitGolfError, match="entry or depth"):
+        golf._entries(tmp_path, 33)
+
+
+def test_json_budgets() -> None:
+    golf._check_json([0] * 4095)
+    with pytest.raises(golf.YukonCommitGolfError, match="node limit"):
+        golf._check_json([0] * 4096 + [float("inf")])
+    with pytest.raises(ValueError, match="key limit"):
+        prize._unique([(str(i), i) for i in range(33)])
