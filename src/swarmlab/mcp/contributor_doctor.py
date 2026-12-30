@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import stat
 import tempfile
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
@@ -19,41 +16,12 @@ from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp import board_signer as boards
 from swarmlab.mcp import prescreen
+from swarmlab.mcp._mcp_bounded import parent_fd as _parent
+from swarmlab.mcp._mcp_bounded import read_file as _read
 from swarmlab.mcp.join_cli import _is_known_repo_held_out  # pyright: ignore[reportPrivateUsage]
 from swarmlab.mcp.models import ContributorId, LeaseId, Limits, Nonce
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig, check_static_anti_vacuity
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
-
-_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-
-
-@contextmanager
-def _parent(path: Path) -> Generator[int]:
-    if not path.name or ".." in path.parts:
-        raise OSError("invalid path")
-    fd = os.open(path.anchor or ".", _FLAGS | os.O_DIRECTORY)
-    try:
-        for part in path.parent.parts:
-            if part != path.anchor:
-                child = os.open(part, _FLAGS | os.O_DIRECTORY, dir_fd=fd)
-                os.close(fd)
-                fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
-def _read(path: Path, limit: int) -> bytes:
-    with (
-        _parent(path) as parent,
-        os.fdopen(os.open(path.name, _FLAGS, dir_fd=parent), "rb") as stream,
-    ):
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise OSError("regular file required")
-        data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("input too large")
-        return data
 
 
 @dataclass(frozen=True)
@@ -160,8 +128,16 @@ def diagnose_submission(
     contributor_id: str | None = None,
 ) -> Report:
     """Check supplied policy only. An omitted allowlist permits any guard-safe path."""
-    if not 1 <= max_patch_bytes <= 1_048_576:
+    if type(max_patch_bytes) is not int or not 1 <= max_patch_bytes <= 1_048_576:
         raise ValueError("invalid size limit")
+    for paths in (allowed_paths or (), frozen_paths):
+        if len(paths) > 1024 or any(len(part) > 4096 for part in paths):
+            raise ValueError("path policy too large")
+    if any(
+        value is not None and len(value) > 4096
+        for value in (problem_id, board_pubkey, base_sha, salt, lease_id, contributor_id)
+    ):
+        raise ValueError("submission metadata too large")
     try:
         text = prescreen.canonical_patch(_read(patch, max_patch_bytes).decode())
     except ValueError:
