@@ -103,10 +103,10 @@ def git(
         "core.fsmonitor=false",
         *args,
     ]
-    # An ignored SIGCHLD discards the exit status, and Popen then reports 0 even for a conflict.
+    # Ignoring SIGCHLD or reaping Git in a handler can make Popen report 0 for a conflict.
     require(
-        signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN,
-        "SIGCHLD is ignored, so git exit status would be lost; restore SIG_DFL",
+        signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL,
+        "SIGCHLD must be SIG_DFL to reliably collect git exit status",
     )
     end = time.monotonic() + timeout
     data = bytearray()

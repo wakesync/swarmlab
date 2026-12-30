@@ -526,11 +526,11 @@ class FakeGit:
 
 
 def fake_git(
-    monkeypatch: pytest.MonkeyPatch, disposition: signal.Handlers, output: bytes, code: int
+    monkeypatch: pytest.MonkeyPatch, disposition: object, output: bytes, code: int
 ) -> FakeGit:
     fake = FakeGit(output, code)
 
-    def getsignal(signum: int) -> signal.Handlers:
+    def getsignal(signum: int) -> object:
         assert signum == signal.SIGCHLD
         return disposition
 
@@ -551,19 +551,58 @@ def simulation(tmp_path: Path) -> Any:
     return sim
 
 
-def test_ignored_sigchld_refuses_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "disposition",
+    [signal.SIG_IGN, None, signal.default_int_handler],
+    ids=["ignored", "unknown", "custom"],
+)
+def test_nondefault_sigchld_refuses_before_launch(
+    disposition: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # With SIGCHLD ignored, Popen would report this conflict as exit status 0.
-    fake = fake_git(monkeypatch, signal.SIG_IGN, b"a" * 40 + b"\n", 0)
-    with pytest.raises(ValueError, match="SIGCHLD is ignored"):
+    fake = fake_git(monkeypatch, disposition, b"a" * 40 + b"\n", 0)
+    with pytest.raises(ValueError, match="SIGCHLD must be SIG_DFL"):
         simulation(tmp_path).merge("a", "b")
     args = ["plan", "--repo", str(tmp_path), "--base", "start", "--candidate", "a=a"]
     assert train.main(args) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "error: SIGCHLD is ignored" in captured.err
+    assert "error: SIGCHLD must be SIG_DFL" in captured.err
     assert fake.commands == []
+
+
+def test_real_sigchld_reaper_is_preserved() -> None:
+    # Install a real reaper only in a separate interpreter, never in pytest.
+    code = """
+import os
+import signal
+from pathlib import Path
+from scripts import swarm_merge_train as train
+
+def reap(*_):
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+signal.signal(signal.SIGCHLD, reap)
+try:
+    train.git(Path.cwd(), "--version")
+except ValueError as exc:
+    assert "SIGCHLD must be SIG_DFL" in str(exc)
+else:
+    raise AssertionError("Git ran with a custom child reaper")
+assert signal.getsignal(signal.SIGCHLD) is reap
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        timeout=10,
+    )
 
 
 def test_default_sigchld_reports_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
