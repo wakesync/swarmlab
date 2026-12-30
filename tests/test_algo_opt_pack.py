@@ -9,6 +9,7 @@ import runpy
 import shutil
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -880,6 +881,72 @@ def test_rust_timings_are_strict_and_bounded(line: str) -> None:
     assert rust._score("\n".join(good), 1, True).speedup == 2.0
     with pytest.raises(ValueError):
         rust._score("\n".join([*good[:3], line]), 1, True)
+
+
+class _Endless(Sequence[str]):
+    """Claim ``size`` items, never stop yielding ``text``, and count what was taken."""
+
+    def __init__(self, size: int, text: str) -> None:
+        self.size, self.text, self.taken = size, text, 0
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: Any) -> Any:
+        self.taken += 1
+        return self.text
+
+
+def test_corpus_text_shares_one_utf8_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields: dict[str, Any] = {
+        "problem_id": "p",
+        "repo": "https://example.invalid/repo.git",
+        "base_sha": "a" * 40,
+        "verify_command": ["true"],
+        "allowed_paths": ["src/"],
+    }
+
+    def load(**changes: Any) -> None:
+        merged: dict[str, Any] = {**fields, **changes}
+        corpora.load_git_repo_task(**merged)
+
+    # Each entry is within its own limit and only the sum is not. Bytes count, not characters.
+    for text in ("x" * 65_000, "\u20ac" * 21_000):
+        for name in ("verify_command", "allowed_paths", "frozen_paths", "tags"):
+            values = _Endless(1024, text)
+            with pytest.raises(corpora.RealCorpusError, match="in total"):
+                load(**{name: values})
+            assert values.taken < 20
+    half = ["x" * 60_000] * 9
+    load(frozen_paths=half)
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        load(frozen_paths=half, verify_command=half)
+    for text in ("\u20ac" * 22_000, "\ud800"):
+        for command in ([text], text):
+            with pytest.raises(corpora.RealCorpusError, match="sequence entry"):
+                load(verify_command=command)
+    with pytest.raises(corpora.RealCorpusError, match="inconsistent"):
+        load(tags=_Endless(3, "t"))
+
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"id": "a", "hints_removed": "method M() ensures true {}"}))
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        corpora.load_dafnybench_jsonl(rows, verifier_command=_Endless(1024, "x" * 65_000))
+    entry = corpora.load_dafnybench_jsonl(rows)[0]
+    build = corpora.build_dafnybench_anti_vacuity
+    checker = ["checker", *half, "--swarmlab-hostile-v1"]
+    assert build(entry, hostile_commands=[checker]).hostile_commands == (tuple(checker),)
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, hostile_commands=[checker, checker])
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, hostile_commands=[checker], expected_targets=half)
+    # Each entry costs one more byte, so many tiny arguments are bounded as well.
+    monkeypatch.setattr(corpora, "_MAX_TEXT_TOTAL_BYTES", 10)
+    assert build(entry, expected_targets=list("abcde")).expected_targets == tuple("abcde")
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, expected_targets=list("abcdef"))
 
 
 def test_corpus_arguments_and_lines_are_bounded(

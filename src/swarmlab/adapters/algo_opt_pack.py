@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -30,6 +30,7 @@ _MAX_FILE_BYTES = 1024 * 1024
 _MAX_REPORT_BYTES = 1024 * 1024
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 65_536
+_REAP_TIMEOUT_S = 5.0
 _SEED_LIMIT = 1 << 63
 
 Split = Literal["train", "held_out"]
@@ -361,19 +362,97 @@ def _source(text: str, base: str) -> str:
     return "".join(out + old[pos:])
 
 
-def _owns_group(pid: int) -> bool:
-    """True only if ``pid`` is our unreaped child and leads a group other than ours.
+class _CleanupError(subprocess.SubprocessError):
+    """The child or its group could not be verified, killed or reaped."""
 
-    ``killpg(1)`` signals every process we may signal and ``killpg(0)`` signals our own group.
-    An unreaped child keeps its PID reserved, so the group ID cannot have been recycled.
-    """
+
+def _owns_child(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child, so the PID cannot have been recycled."""
     if type(pid) is not int or pid <= 1:
         return False
     try:
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-        return os.getpgid(pid) == pid and os.getpgrp() != pid
     except OSError:
         return False
+    return True
+
+
+def _owns_group(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child and leads a group other than ours.
+
+    ``killpg(1)`` signals every process we may signal and ``killpg(0)`` signals our own group.
+    """
+    try:
+        return _owns_child(pid) and os.getpgid(pid) == pid and os.getpgrp() != pid
+    except OSError:
+        return False
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> str | None:
+    """Reap our child within ``_REAP_TIMEOUT_S`` and return what went wrong, if anything.
+
+    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not.
+    """
+    deadline = time.monotonic() + _REAP_TIMEOUT_S
+    while proc.returncode is None:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except OSError:
+            return "child exit status was lost"
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        elif time.monotonic() >= deadline:
+            return "child could not be reaped"
+        else:
+            time.sleep(0.001)
+    return None
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> str | None:
+    """Kill the verified group, then reap its leader. Return the first failure, if any.
+
+    Without a verified group, or if its kill fails, only our own unreaped child is killed.
+    """
+    error = None
+    if _owns_group(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError as exc:
+            error = f"group kill failed: {type(exc).__name__}"
+    else:
+        error = "unverified child process group"
+    if error and _owns_child(proc.pid):
+        with contextlib.suppress(OSError):
+            proc.kill()
+    for stream in (proc.stdin, proc.stdout):
+        if stream:
+            with contextlib.suppress(OSError):
+                stream.close()
+    unreaped = _reap(proc)
+    return error or unreaped
+
+
+@contextlib.contextmanager
+def _supervised(proc: subprocess.Popen[bytes]) -> Generator[None]:
+    """Leave no child behind, in bounded time. ``Popen.__exit__`` would wait without limit.
+
+    A failed cleanup replaces the result and any ordinary error, because a surviving process
+    is a verifier failure and not a property of the submission.
+    """
+    # Checked before any wait or signal: ``waitpid(-1)`` would reap an unrelated child.
+    if type(proc.pid) is not int or proc.pid <= 1:
+        raise ValueError("invalid child process group")
+    try:
+        yield
+    except Exception as exc:
+        if error := _terminate(proc):
+            raise _CleanupError(error) from exc
+        raise
+    except BaseException:
+        _terminate(proc)
+        raise
+    if error := _terminate(proc):
+        raise _CleanupError(error)
 
 
 def _run_bench(
@@ -381,28 +460,21 @@ def _run_bench(
 ) -> str:
     """Run the worker with bounded output and kill its group before reaping its leader.
 
-    The group is signalled only after ``_owns_group`` verifies it. Otherwise no group is
-    signalled and the call raises, whatever the worker reported.
+    If the group cannot be verified or killed, the call raises, whatever the worker reported.
     """
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(source.encode())
-    with (
-        selectors.DefaultSelector() as selector,
-        subprocess.Popen(
+    with selectors.DefaultSelector() as selector:
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
             start_new_session=True,
-        ) as proc,
-    ):
-        pid = proc.pid
-        if type(pid) is not int or pid <= 1:
-            raise ValueError("invalid child process group")
-        owned = False
-        try:
+        )
+        with _supervised(proc):
             assert proc.stdin and proc.stdout
             for stream, event in (
                 (proc.stdin, selectors.EVENT_WRITE),
@@ -435,21 +507,10 @@ def _run_bench(
                     out += chunk
                     if len(out) > _MAX_REPORT_BYTES:
                         raise subprocess.SubprocessError("child output exceeds its limit")
-            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
                 time.sleep(0.001)
-        finally:
-            owned = _owns_group(pid)
-            if owned:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(pid, signal.SIGKILL)
-            else:
-                # Popen.kill polls first, so it never signals a child that is already reaped.
-                with contextlib.suppress(OSError):
-                    proc.kill()
-    if not owned:
-        raise ValueError("unverified child process group")
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
     return out.decode()

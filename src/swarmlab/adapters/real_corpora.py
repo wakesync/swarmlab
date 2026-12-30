@@ -65,6 +65,10 @@ _MAX_DATASET_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_BYTES = 1024 * 1024
 _MAX_GIT_OUTPUT_BYTES = 1024 * 1024
 _GIT_TIMEOUT_S = 60
+_MAX_SEQUENCE_ITEMS = 1024
+_MAX_TEXT_BYTES = 65536
+# Below the usual 2 MiB execve limit for argv and environment together.
+_MAX_TEXT_TOTAL_BYTES = 1024 * 1024
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -140,21 +144,47 @@ def _check_finite_number(value: object, what: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _bounded[T](values: Sequence[T]) -> tuple[T, ...]:
-    if isinstance(values, (str, bytes)) or len(values) > 1024:
+class _TextBudget:
+    """UTF-8 bytes left for all texts of one definition, one terminator per text included."""
+
+    def __init__(self) -> None:
+        self._remaining = _MAX_TEXT_TOTAL_BYTES
+
+    def take(self, text: object) -> str:
+        # A character takes one to four bytes, so the character count is a cheap first check.
+        if type(text) is not str or not text or len(text) > _MAX_TEXT_BYTES or "\0" in text:
+            raise RealCorpusError("invalid sequence entry")
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise RealCorpusError("sequence entry is not valid Unicode") from None
+        if size > _MAX_TEXT_BYTES:
+            raise RealCorpusError("oversize sequence entry")
+        self._remaining -= size + 1
+        if self._remaining < 0:
+            raise RealCorpusError(f"sequences exceed {_MAX_TEXT_TOTAL_BYTES} bytes in total")
+        return text
+
+
+def _items[T](values: Sequence[T]) -> Generator[T]:
+    """Yield one item at a time, so the consumer can stop a hostile sequence early."""
+    if isinstance(values, (str, bytes)):
         raise RealCorpusError("invalid sequence size")
     size = len(values)
-    result = tuple(islice(values, size + 1))
-    if len(result) != size:
+    if size > _MAX_SEQUENCE_ITEMS:
+        raise RealCorpusError("invalid sequence size")
+    count = 0
+    for item in islice(values, size + 1):
+        count += 1
+        if count > size:
+            break
+        yield item
+    if count != size:
         raise RealCorpusError("inconsistent sequence size")
-    return result
 
 
-def _strings(values: Sequence[str]) -> tuple[str, ...]:
-    result = _bounded(values)
-    if any(type(s) is not str or not s or len(s) > 65536 or "\0" in s for s in result):
-        raise RealCorpusError("invalid sequence entry")
-    return result
+def _strings(values: Sequence[str], budget: _TextBudget) -> tuple[str, ...]:
+    return tuple(budget.take(value) for value in _items(values))
 
 
 def load_git_repo_task(
@@ -199,19 +229,20 @@ def load_git_repo_task(
     if not _SHA_RE.fullmatch(sha):
         raise RealCorpusError("base_sha must resolve to a full 40 or 64 hex commit id")
     if isinstance(verify_command, str):
-        if len(verify_command) > 65536:
+        if len(verify_command) > _MAX_TEXT_BYTES:
             raise RealCorpusError("oversize verify_command")
         try:
             verify_command = shlex.split(verify_command)
         except ValueError as exc:
             raise RealCorpusError("invalid verify_command") from exc
-    command = _strings(verify_command)
-    if not command or not all(arg for arg in command):
+    budget = _TextBudget()
+    command = _strings(verify_command, budget)
+    if not command:
         raise RealCorpusError("verify_command must be a non-empty command")
-    allowed = tuple(_check_rel_pattern(p, "allowed_paths") for p in _strings(allowed_paths))
+    allowed = tuple(_check_rel_pattern(p, "allowed_paths") for p in _strings(allowed_paths, budget))
     if not allowed:
         raise RealCorpusError("allowed_paths must list at least one editable path")
-    frozen = tuple(_check_rel_pattern(p, "frozen_paths") for p in _strings(frozen_paths))
+    frozen = tuple(_check_rel_pattern(p, "frozen_paths") for p in _strings(frozen_paths, budget))
     try:
         resolved_direction = MetricDirection(direction)
     except ValueError:
@@ -239,7 +270,7 @@ def load_git_repo_task(
                 parse_mode=parse_mode,
             ),
             baseline_metric=baseline_metric,
-            tags=tuple(sorted({"git-repo-task", *_strings(tags)})),
+            tags=tuple(sorted({"git-repo-task", *_strings(tags, budget)})),
         )
     except ValueError as exc:
         raise RealCorpusError(f"invalid task definition: {exc}") from None
@@ -667,7 +698,7 @@ def load_dafnybench_jsonl(
     skipped = 0
     entries: list[DafnyBenchEntry] = []
     seen: set[str] = set()
-    command = _strings(verifier_command) if verifier_command is not None else None
+    command = None if verifier_command is None else _strings(verifier_command, _TextBudget())
     if command == ():
         raise RealCorpusError("empty verifier command")
     total = 0
@@ -740,11 +771,12 @@ def build_dafnybench_anti_vacuity(
     expected_targets: Sequence[str] = (),
 ) -> AntiVacuityConfig:
     """Surface B policy: forbid Dafny cheats and keep ground-truth ``ensures`` intact."""
+    budget = _TextBudget()
     return AntiVacuityConfig(
         forbid_dafny_cheats=True,
         required_ensures=entry.required_ensures,
-        hostile_commands=tuple(_strings(c) for c in _bounded(hostile_commands)),
-        expected_targets=_strings(expected_targets),
+        hostile_commands=tuple(_strings(c, budget) for c in _items(hostile_commands)),
+        expected_targets=_strings(expected_targets, budget),
     )
 
 
