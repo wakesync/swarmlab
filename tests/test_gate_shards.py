@@ -120,7 +120,7 @@ def test_slow_files_that_once_overloaded_shards_are_measured() -> None:
     assert min(costs.values()) > 10 * gate.DEFAULT_TEST_SECONDS, costs
 
 
-@pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1"])
+@pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1", "nan", "inf", "-inf", "1e999"])
 def test_default_timeout_fires_before_the_ci_job_limit(
     monkeypatch: pytest.MonkeyPatch, raw: str | None
 ) -> None:
