@@ -45,14 +45,19 @@ WORST = {
 SCORE = 124_000_001  # ceil(0.4 * 120000001 + 0.2 * 380000000)
 # The file .cache/mode holds space-separated words that select the behaviour.
 FAKE_HARNESS = """\
-import json, os, pathlib, shutil, sys, time
+import json, os, pathlib, shutil, signal, sys, time
 root = pathlib.Path.cwd()
 candidate = pathlib.Path(sys.argv[sys.argv.index("--submission") + 1])
 control = root / ".cache"
 mode = (control / "mode").read_text().split()
+# Overflow can trigger stop() during the writes, before we start waiting.
+# Queue SIGINT before producing any output, even if pytest inherited SIG_IGN.
+if "wait-for-sigint" in mode:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGALRM})
 def hang():
-    (control / "started").write_text("x")
     try:
+        (control / "started").write_text("x")
         time.sleep(60)
     finally:
         (control / "cleaned").write_text("x")
@@ -62,6 +67,11 @@ for word, stream in (("noisy-stderr", sys.stderr), ("noisy-stdout", sys.stdout))
             stream.write("x" * 2**20)
         stream.write("the end")
         stream.flush()
+if "wait-for-sigint" in mode:
+    signal.alarm(60)
+    if signal.sigwait({signal.SIGINT, signal.SIGALRM}) == signal.SIGINT:
+        (control / "interrupted").touch()
+    sys.exit(1)
 if "close-pipes" in mode:
     os.close(1)
     os.close(2)
@@ -533,11 +543,12 @@ def test_harness_output_stays_off_disk_and_out_of_memory(
 
 def test_stdout_limit_stops_a_harness_that_is_still_running(checkouts: tuple[Path, Path]) -> None:
     repo, baked = checkouts
-    (baked / ".cache/mode").write_text("noisy-stdout hang")
+    (baked / ".cache/mode").write_text("noisy-stdout wait-for-sigint")
     start = time.monotonic()
     with pytest.raises(wrapper.VerificationError, match="stdout exceeds"):
         wrapper.verify(repo, baked)
     assert time.monotonic() - start < 30
+    assert (baked / ".cache/interrupted").exists()
 
 
 @pytest.mark.parametrize("name", ["verification", "simulation", "score"])
