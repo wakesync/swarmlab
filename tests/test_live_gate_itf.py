@@ -397,6 +397,26 @@ def test_host_incomplete_inspection() -> None:
     assert not result.ok and result.verdict is Verdict.ERROR
 
 
+def test_host_refused_event() -> None:
+    """A core that decides nothing must neither pass a bad patch nor clear an output."""
+    problem, hostile = _make_problem(), _sample_patch("verify_full.py")
+    passing = '{"targets":{"x":"passed"}}'
+    checker = gate.PatchGuardGate(AntiVacuityConfig(expected_targets=("x",)))
+    assert checker._inspect(problem, hostile).verdict is Verdict.REJECTED_HOSTILE
+    assert checker.check_verifier_output(passing) is None
+
+    def refuse(state: core.State, event: str) -> core.State:
+        return state
+
+    # inspect() runs in a child process, which would not see this patch.
+    with patch.object(core, "transition", refuse):
+        result = checker._inspect(problem, hostile)
+        output = checker.check_verifier_output(passing)
+    assert not result.ok and result.verdict is Verdict.ERROR
+    assert result.reason == "incomplete patch inspection"
+    assert output is not None
+
+
 def test_host_result_windows() -> None:
     checker = gate.PatchGuardGate(AntiVacuityConfig(expected_targets=("x",)))
     with patch.object(core, "transition", wraps=core.transition) as advance:
