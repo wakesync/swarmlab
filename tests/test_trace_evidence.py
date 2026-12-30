@@ -626,6 +626,8 @@ def test_append_checks_the_metric_with_its_direction(
     out, report = tmp_path / "out.jsonl", tmp_path / "report.json"
     config = HarvestConfig(trusted_keys=KEY)
     known, wrong = (replace(config, direction=d) for d in (direction.value, other))
+    empty = tmp_path / "empty"
+    empty.mkdir()
 
     def build(name: str, level: EvidenceLevel, count: int) -> tuple[Path, Row]:
         edits = [proof] * count
@@ -659,8 +661,10 @@ def test_append_checks_the_metric_with_its_direction(
         append(run, shown, known, error)
         append(run, silent, known, error)
         append(run, {**silent, "direction": direction.value}, config, error)
-        # Nothing says which middle value is right, so a high level cannot stay.
-        append(run, silent, config, "--direction")
+        # The problem record of the input knows the direction as well.
+        append(run, silent, config, error)
+        # Without it nothing says which middle value is right, so a high level cannot stay.
+        append(empty, silent, config, "--direction")
         # The value has to be right for the row and for the current direction.
         append(run, shown, wrong, "metric")
     # An odd quorum has one middle value, and LIMITED claims nothing about the choice.
@@ -767,12 +771,16 @@ def test_append_accepts_its_own_untouched_rows(
     assert (row["evidence_level"], row["direction"]) == (4, direction.value)
     found = harvest_to_jsonl([run], out, config, append_dedup=True).to_dict()
     assert out.read_bytes() == before and found["witness_key_check"] == "pinned"
-    # Without the stored direction such a row is ambiguous, and still refused.
+    # Without any stated direction such a row is ambiguous, and still refused.
     if baseline in (None, 0.0, 0.8200001 if direction is MetricDirection.MINIMIZE else 0.8100001):
         del row["direction"]
         out.write_text(json.dumps(row) + "\n")
+        empty = tmp_path / "empty"
+        empty.mkdir()
         with pytest.raises(ValueError, match="--direction"):
-            harvest_to_jsonl([run], out, config, append_dedup=True)
+            harvest_to_jsonl([empty], out, config, append_dedup=True)
+        # The input run states the direction of its problem, so with it the row can stay.
+        harvest_to_jsonl([run], out, config, append_dedup=True)
 
 
 def test_an_unstated_direction_is_not_stored_as_known(tmp_path: Path) -> None:
@@ -812,10 +820,33 @@ LOOSER_APPEND = {"patch_diff", "baseline_metric", "delta_pct"}
 STRICTER_APPEND = {"evidence_level", "witness_key_check", "witness_receipts", "split"}
 
 
+# Fields that a row can state at the top level, in witness_meta, or in both.
+OPTIONAL = ("security_acceptance", "direction", *trace_harvester.METADATA_KEYS)
+PAIRS: list[tuple[str, Any, Any]] = [
+    ("security_acceptance", True, False),
+    ("security_acceptance", False, False),
+    ("direction", "minimize", "maximize"),
+    ("direction", "maximize", "maximize"),
+    ("provider_model", "m1", "m2"),
+    ("served_model", "m1", " m1 "),
+    ("served_model", "", "m1"),
+    ("rights_class", "open_weight_oss", "unverified_quarantined"),
+    ("provenance", "a", "b"),
+    ("tools", [], [{}]),
+    ("tool_manifest", "a", "b"),
+]
+
+
 @pytest.mark.parametrize("kind", ["pinned", "unpinned", "unsigned", "empty", "old"])
 def test_append_counts_no_positive_row_that_the_bridge_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
+    """Change one field at a time, or the two places of one field, and compare both readers.
+
+    Covers each top-level and witness_meta field of a fresh positive row and ``OPTIONAL``.
+    Not covered: fields inside receipts and tool steps, changes to several fields at once,
+    negative rows, duplicates and strict mode. "used" means that no gate refused the row.
+    """
 
     def no_sync(_fd: int) -> None:
         """Hundreds of small files, none to keep."""
@@ -848,13 +879,19 @@ def test_append_counts_no_positive_row_that_the_bridge_refuses(
     assert appended(row) == 1 and bridged(row) == "used"
     values: list[Any] = [None, "", "x", 0, 4, 99, True, False, [], {}, "maximize", "rlvr_negative"]
     changes: list[tuple[str, Row]] = []
-    for name in {**row, "security_acceptance": None, "direction": None}:
+    for name in row:
         changes.append((name, {k: v for k, v in row.items() if k != name}))
         changes += [(name, {**row, name: value}) for value in values]
-    for name in row["witness_meta"]:
+    for name in OPTIONAL:
+        if name not in row:
+            changes += [(name, {**row, name: value}) for value in values]
+    for name in {**row["witness_meta"], **dict.fromkeys(OPTIONAL)}:
         meta = {k: v for k, v in row["witness_meta"].items() if k != name}
         changes.append((name, {**row, "witness_meta": meta}))
         changes += [(name, {**row, "witness_meta": {**meta, name: v}}) for v in values]
+    for name, top, nested in PAIRS:
+        meta = {**row["witness_meta"], name: nested}
+        changes.append((name, {**row, name: top, "witness_meta": meta}))
     stricter: set[str] = set()
     looser: set[str] = set()
     for name, changed in changes:
@@ -868,6 +905,62 @@ def test_append_counts_no_positive_row_that_the_bridge_refuses(
     assert looser <= LOOSER_APPEND, looser
     if kind == "old":
         assert not stricter  # Rows from before both fields always stay.
+
+
+@pytest.mark.parametrize("direction", MetricDirection)
+def test_append_compares_the_direction_with_the_problem(
+    tmp_path: Path, direction: MetricDirection
+) -> None:
+    minimize = direction is MetricDirection.MINIMIZE
+    baseline, other = (1.0, "maximize") if minimize else (0.5, "minimize")
+    out, config = tmp_path / "out.jsonl", HarvestConfig(trusted_keys=KEY)
+    for count in (3, 4):  # One middle value fits both directions, or each has its own.
+        run = ledger(
+            tmp_path / str(count),
+            EvidenceLevel.VERIFIED_ORACLE,
+            *[proof] * count,
+            direction=direction,
+            baseline=baseline,
+        )
+        row = with_chat(harvest(run, trusted_keys=KEY)[0][0])
+        values = sorted(r["metric_value"] for r in row["witness_receipts"])
+        metric = values[(count - 1) // 2 if minimize else count // 2]
+        gain = (metric - baseline) / baseline * (1 if minimize else -1)
+        flipped = {
+            **row,
+            "metric": metric,
+            "delta_pct": 100 * gain,
+            "direction": other,
+            "split": "rlvr_positive",
+            "reward": 0.0,
+        }
+        meta = {**row["witness_meta"], "direction": other}
+        for changed, error in (
+            (flipped, "direction|metric"),
+            ({**row, "witness_meta": meta}, "contradictory direction"),
+        ):
+            out.write_text(json.dumps(changed) + "\n")
+            before = out.read_bytes()
+            with pytest.raises(ValueError, match=error):
+                harvest_to_jsonl([run], out, config, append_dedup=True)
+            assert out.read_bytes() == before
+        assert corpus(tmp_path / "two", {**row, "witness_meta": meta})[0]["skipped_invalid"] == 1
+        # The bridge has no problem record. Only --direction fixes what the row states.
+        for fixed, refused in ((None, 0), (direction.value, 1)):
+            summary, _, _ = corpus(tmp_path / "one", flipped, trusted_keys=KEY, direction=fixed)
+            assert summary["rejected_gate"] == refused
+
+
+def test_a_pinned_row_that_lost_its_steps_is_refused(tmp_path: Path) -> None:
+    row, keys = _kinds(tmp_path)["pinned"]
+    empty, out = tmp_path / "empty", tmp_path / "out.jsonl"
+    empty.mkdir()
+    del row["tool_trace"]
+    out.write_text(json.dumps(row) + "\n")
+    before = out.read_bytes()
+    with pytest.raises(ValueError, match="lost its tool_trace"):
+        harvest_to_jsonl([empty], out, HarvestConfig(trusted_keys=keys), append_dedup=True)
+    assert out.read_bytes() == before
 
 
 @pytest.mark.parametrize("pins", [(), KEY])
@@ -889,6 +982,42 @@ def test_row_with_a_lost_part_stays_uncounted(tmp_path: Path, pins: tuple[str, .
             else:
                 with pytest.raises(ValueError, match="existing record"):
                     harvest_to_jsonl([empty], out, config, append_dedup=True)
+
+
+def test_a_proof_needs_the_base_of_all_three_records(tmp_path: Path) -> None:
+    fields = {
+        "problems": "base_sha",
+        "attempts": "base_sha",
+        "receipts": "replayed_from_base_sha",
+    }
+    high = EvidenceLevel.VERIFIED_ORACLE
+    kinds: dict[str, tuple[EvidenceLevel, Edit]] = {
+        "signed": (high, proof),
+        "signed-limited": (LIMITED, proof),
+        "partly": (LIMITED, lambda r, p, a: seal(r.model_copy(update={"run_id": None}))),
+        "claimed": (high, unsigned),
+        "plain": (LIMITED, unsigned),
+    }
+    for kind, (level, edit) in kinds.items():
+        for places in ((), *((place,) for place in fields), tuple(fields)):
+            for null in (True, False):
+                root = ledger(tmp_path / f"{kind}{places}{null}", level, edit, edit, edit)
+                for place in places:
+                    for path in (root / "ledger" / place).glob("*.json"):
+                        record = json.loads(path.read_text())
+                        del record[fields[place]]
+                        _write_json(path, {**record, fields[place]: None} if null else record)
+                if kind == "partly":
+                    for path in (root / "ledger" / "receipts").glob("*.json"):
+                        record = json.loads(path.read_text())
+                        _write_json(path, {**record, "signer_pubkey_hex": KEY[0]})
+                found = [(t.evidence_level, t.witness_key_check) for t in harvest(root)[0]]
+                if not places:
+                    want = {"signed": [(4, "unpinned")], "signed-limited": [(2, "unpinned")]}
+                    assert found == want.get(kind, [] if kind == "partly" else [(2, "unsigned")])
+                else:
+                    kept = kind == "plain" and not null
+                    assert found == ([(2, "unsigned")] if kept else []), (kind, places, null)
 
 
 @pytest.mark.parametrize("blank", [" " * 7, ""])

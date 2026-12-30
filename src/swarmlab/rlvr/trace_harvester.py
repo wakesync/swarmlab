@@ -412,6 +412,35 @@ def _infer_direction_and_ratio(
     return explicit_direction, None, True
 
 
+PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
+# Optional fields that a row can state at the top level, in witness_meta, or in both.
+METADATA_KEYS = (*PROVENANCE_KEYS, "tools", "tool_manifest")
+
+
+def merge_metadata(
+    meta: dict[str, object], other: Mapping[str, object], keys: tuple[str, ...]
+) -> None:
+    """Merge ``keys`` of ``other`` into ``meta``. Refuse invalid and contradictory values."""
+    for key in keys:
+        selected: object = None
+        for value in (meta.pop(key, None), other.get(key)):
+            if value is None:
+                continue
+            if key in PROVENANCE_KEYS:
+                if not isinstance(value, str):
+                    raise ValueError(f"invalid {key}")
+                value = value.strip()
+                if not value:
+                    if key == "served_model" and meta.get("provider_model"):
+                        continue
+                    raise ValueError(f"invalid {key}")
+            if selected is not None and selected != value:
+                raise ValueError(f"contradictory {key}")
+            selected = value
+        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
+            meta[key] = selected
+
+
 def check_trace_row(
     row: Mapping[str, object], *, strict: bool = False, lost: Collection[str] = ()
 ) -> None:
@@ -499,6 +528,7 @@ def check_trace_row(
         raise ValueError("witness_meta.security_acceptance must be bool")
     if "security_acceptance" in row and row["security_acceptance"] is not accepted:
         raise ValueError("contradictory or invalid top-level security_acceptance vs witness_meta")
+    merge_metadata(dict(meta), row, METADATA_KEYS)
 
 
 def _check_positive_fields(row: Mapping[str, object]) -> None:
@@ -579,9 +609,15 @@ def trace_evidence(
             raise ValueError(f"{key} must be finite or null")
     metric, baseline, delta_pct = numbers
     meta = _as_dict(row.get("witness_meta")) or {}
-    stated = row.get("direction", meta.get("direction"))  # Rows from before have neither.
-    if stated is not None and stated not in ("minimize", "maximize"):
-        raise ValueError("invalid direction")
+    stated: DirectionKind | None = None  # Rows from before state none.
+    for value in (row.get("direction"), meta.get("direction")):
+        if value is None:
+            continue
+        if value not in ("minimize", "maximize"):
+            raise ValueError("invalid direction")
+        if stated is not None and stated != value:
+            raise ValueError("contradictory direction")
+        stated = value
     shown, ratio, consistent = _infer_direction_and_ratio(
         metric=metric,
         baseline_metric=baseline,
@@ -1623,6 +1659,8 @@ class _MutableCounters:
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
     key_checks: Counter[KeyCheck] = field(default_factory=Counter[KeyCheck])
+    # What the problem records of the input state, by the problem_id as it is exported.
+    directions: dict[str, set[DirectionKind]] = field(default_factory=dict[str, set[DirectionKind]])
 
     def freeze(self) -> HarvestReport:
         # A restriction discovered in a later run supersedes earlier gate
@@ -1680,6 +1718,13 @@ class _ParsedReceipt:
         if malformed or any(self.proof[key] is not None for key in _PROOF_FIELDS[4:]):
             return None
         return min(self.evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
+
+    @property
+    def plain(self) -> bool:
+        """An unsigned development record, without any proof field or higher claim."""
+        return self.evidence_level <= EvidenceLevel.LIMITED and all(
+            self.proof[key] is None for key in _PROOF_FIELDS[4:]
+        )
 
     def evidence_signature(self) -> tuple[object, ...]:
         return (
@@ -1886,7 +1931,7 @@ def _load_problems(
                 continue
 
         base_sha = _as_nonempty_str(obj.get("base_sha"))
-        if base_sha is None and obj.get("base_sha") is not None:  # Blank is not absent.
+        if base_sha is None and "base_sha" in obj:  # Blank or null is not absent.
             counters.skipped_corrupt += 1
             corrupt_problems.add(problem_id)
             problems.pop(problem_id, None)
@@ -1955,7 +2000,7 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             counters.skipped_corrupt += 1
             continue
         base_sha = _as_nonempty_str(obj.get("base_sha"))
-        if base_sha is None and obj.get("base_sha") is not None:  # Blank is not absent.
+        if base_sha is None and "base_sha" in obj:  # Blank or null is not absent.
             counters.skipped_corrupt += 1
             continue
         model_obj = _as_dict(obj.get("model"))
@@ -2063,7 +2108,7 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
         replayed_from_base_sha = (
             _as_nonempty_str(raw_replayed) if raw_replayed is not None else None
         )
-        replayed_invalid = raw_replayed is not None and replayed_from_base_sha is None
+        replayed_invalid = "replayed_from_base_sha" in obj and replayed_from_base_sha is None
 
         raw_env = obj.get("environment_digest")
         environment_digest = _as_nonempty_str(raw_env) if raw_env is not None else None
@@ -3813,13 +3858,23 @@ def _resolve_relay_batch_for_attempt(
 
 
 def _check_batch_provenance_consistency(
-    samples: Sequence[_ParsedReceipt], base_sha: str | None
+    samples: Sequence[_ParsedReceipt], attempt_base: str | None, problem_base: str | None
 ) -> bool:
-    """Verify ``replayed_from_base_sha`` and ``environment_digest`` consistency."""
+    """Verify ``replayed_from_base_sha`` and ``environment_digest`` consistency.
+
+    A receipt with a signature, any part of one or a level above ``LIMITED`` needs the same
+    base in the receipt, the attempt and the problem. Only for a plain development record
+    can one that is absent stay unknown.
+    """
+    if not all(r.plain for r in samples) and (attempt_base is None or problem_base is None):
+        return False
+    base_sha = attempt_base or problem_base
     replayed_shas = {r.replayed_from_base_sha for r in samples}
     if len(replayed_shas) > 1:
         return False
     sole_replayed = next(iter(replayed_shas))
+    if sole_replayed is None and not all(r.plain for r in samples):
+        return False
     if sole_replayed is not None and base_sha is not None and sole_replayed != base_sha:
         return False
 
@@ -3917,6 +3972,10 @@ def _harvest_single_run(
         raise ValueError("symlinked ledger")
     with file_view(ledger_root) as ledger_dir:
         problems, corrupt_problems = _load_problems(ledger_dir, counters)
+        for problem_id, problem_meta in problems.items():
+            if problem_meta.direction_stated:
+                exported = redact_secrets(problem_id, effective_extras)
+                counters.directions.setdefault(exported, set()).add(problem_meta.direction)
         attempts = _load_attempts(ledger_dir, counters)
         receipt_index = _load_receipts(ledger_dir, counters)
         relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
@@ -3968,11 +4027,11 @@ def _harvest_single_run(
 
         problem_meta = problems.get(attempt.problem_id)
         # An attempt on another base than its problem has no valid baseline or proof here.
-        base_sha = problem_meta.base_sha if problem_meta is not None else None
-        if None not in (base_sha, attempt.base_sha) and base_sha != attempt.base_sha:
+        problem_base = problem_meta.base_sha if problem_meta is not None else None
+        if None not in (problem_base, attempt.base_sha) and problem_base != attempt.base_sha:
             counters.rejected_unverified[attempt_id] += 1
             continue
-        base_sha = attempt.base_sha or base_sha
+        base_sha = attempt.base_sha or problem_base
         direction: DirectionKind = (
             config.direction
             if config.direction is not None
@@ -4261,9 +4320,9 @@ def _harvest_single_run(
                 continue
 
             # Compare first. A signature is expensive, and one record can stand for many replays.
-            if not _check_batch_provenance_consistency(samples, base_sha) or not _receipts_fit(
-                samples, attempt, problem_meta
-            ):
+            if not _check_batch_provenance_consistency(
+                samples, attempt.base_sha, problem_base
+            ) or not _receipts_fit(samples, attempt, problem_meta):
                 counters.rejected_unverified[attempt_id] += 1
                 continue
 
@@ -4793,15 +4852,18 @@ def _atomic_write_text(target: Path, payload: str) -> None:
     write_file_atomic(target, payload.encode("utf-8"), mode=0o644, refuse_ancestor_symlinks=True)
 
 
-def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyCheck | None:
+def _check_retained_row(
+    row: Mapping[str, object], cfg: HarvestConfig, directions: Mapping[str, set[DirectionKind]]
+) -> KeyCheck | None:
     """Check a row that an append keeps. Return its key check if it counts as positive.
 
     Rows are never rewritten. A row must be valid and confirm what it says under the current
-    keys and direction, as in the bridge. Otherwise the append is refused. Three kinds stay
+    keys and direction, as in the bridge. Otherwise the append is refused. The direction is
+    that of the config, else the one that the input states for the problem. Three kinds stay
     without counting if the bridge cannot use them: a row from before ``witness_receipts``
     and ``witness_key_check``, with neither, a row without receipts whose ``attempt_id`` was
     lost or masked, and a row that lost its ``tool_trace``, which is marked as a loss. With
-    pinned keys every positive row must be pinned.
+    pinned keys every positive row must be pinned and complete.
     """
     record = f"existing record {row.get('record_id')}"
     positive = row.get("split") in ("sft_positive", "rlvr_positive")
@@ -4814,13 +4876,19 @@ def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyChe
         and row.get("record_id") != compute_record_id(owner, _as_str(row.get("receipt_id")))
     ):
         lost.add("attempt_id")
+    known: set[DirectionKind] = directions.get(_as_str(row.get("problem_id")) or "", set())
+    if cfg.direction is not None:
+        known = {cfg.direction}
+    direction: DirectionKind | None = next(iter(known)) if len(known) == 1 else None
     key_check: KeyCheck = "unsigned"
     counts = positive and not lost
     try:
         check_trace_row(row, lost=lost)
         if positive:
             _check_positive_fields(row)
-        found = trace_evidence(row, cfg.trusted_keys, cfg.direction)
+        found = trace_evidence(row, cfg.trusted_keys, direction)
+        if found.direction is not None and known - {found.direction}:
+            raise ValueError(f"its direction {found.direction} contradicts that of the problem")
     except ValueError as exc:
         if not old:
             raise ValueError(f"{record} cannot be kept: {exc}") from exc
@@ -4832,7 +4900,7 @@ def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyChe
                 raise ValueError(f"{record} has a split that contradicts its verdict")
             if (
                 found.level > EvidenceLevel.LIMITED
-                and found.direction is cfg.direction is None
+                and found.direction is direction is None
                 and len(found.fits) == 1
             ):
                 raise ValueError(
@@ -4846,6 +4914,11 @@ def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyChe
         raise ValueError(
             f"{record} does not fit the current Witness key check ({key_check}); append with the "
             "same --witness-pubkey values as before, or harvest all runs into a new file"
+        )
+    if positive and cfg.trusted_keys and lost:
+        raise ValueError(
+            f"{record} has lost its {', '.join(sorted(lost))} and cannot count as pinned; "
+            "harvest all runs into a new file"
         )
     return key_check if counts else None
 
@@ -4926,7 +4999,7 @@ def harvest_to_jsonl(
         # Record known losses even on legacy rows, but never backfill false.
         prior = cast(dict[str, object], loads_strict_json(line, object_pairs_hook=_unique_fields))
         aid = (_as_str(prior.get("attempt_id")) or "").strip()
-        key_check = _check_retained_row(prior, cfg)
+        key_check = _check_retained_row(prior, cfg, counters.directions)
         if key_check is not None:
             counters.key_checks[key_check] += 1
         evidence = quarantine.evidence[("record", rid)]

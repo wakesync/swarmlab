@@ -125,6 +125,8 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_NOISE_FLOOR_RATIO,
     KEY_CHECK_NOTES,
     KEY_CHECKS,
+    METADATA_KEYS,
+    PROVENANCE_KEYS,
     DirectionKind,
     KeyCheck,
     QuarantineLimitError,
@@ -133,6 +135,7 @@ from swarmlab.rlvr.trace_harvester import (
     check_trace_row,
     is_gym_quarantined,
     key_check_summary,
+    merge_metadata,
     require_witness_keys,
     trace_evidence,
     weakest_key_check,
@@ -601,32 +604,6 @@ def _is_substantive_patch_diff(patch_diff: str) -> bool:
     return False
 
 
-_PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
-
-
-def _merge_metadata(
-    meta: dict[str, object], other: dict[str, object], keys: tuple[str, ...]
-) -> None:
-    for key in keys:
-        selected: object = None
-        for value in (meta.pop(key, None), other.get(key)):
-            if value is None:
-                continue
-            if key in _PROVENANCE_KEYS:
-                if not isinstance(value, str):
-                    raise ValueError(f"invalid {key}")
-                value = value.strip()
-                if not value:
-                    if key == "served_model" and meta.get("provider_model"):
-                        continue
-                    raise ValueError(f"invalid {key}")
-            if selected is not None and selected != value:
-                raise ValueError(f"contradictory {key}")
-            selected = value
-        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
-            meta[key] = selected
-
-
 def _parse_and_validate_record(
     raw_obj: object,
     *,
@@ -693,9 +670,9 @@ def _parse_and_validate_record(
     witness_meta = _as_dict(cleaned_meta_obj)
     if witness_meta is None:
         raise ValueError("redacted witness_meta is not a JSON object")
-    keys = (*_PROVENANCE_KEYS, "tools", "tool_manifest")
-    top = {key: _defensive_redact_obj(obj[key], extra_secrets) for key in keys if key in obj}
-    _merge_metadata(witness_meta, top, keys)
+    # ``check_trace_row`` compared the raw values. Redaction can still change or drop one.
+    top = {k: _defensive_redact_obj(obj[k], extra_secrets) for k in METADATA_KEYS if k in obj}
+    merge_metadata(witness_meta, top, METADATA_KEYS)
     witness_meta["security_acceptance"] = security_acceptance
 
     evidence_level, key_check = evidence.level, evidence.key_check
@@ -1394,7 +1371,7 @@ def _normalize_substantive_patch(patch_diff: str) -> str | None:
 def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _ParsedTrace:
     """Return ``kept`` carrying the lineage of both copies, independent of input order."""
     merged = kept.witness_meta.copy()
-    _merge_metadata(merged, duplicate.witness_meta, _PROVENANCE_KEYS)
+    merge_metadata(merged, duplicate.witness_meta, PROVENANCE_KEYS)
     kept = replace(
         kept,
         witness_meta=merged,
@@ -2016,7 +1993,7 @@ def build_corpus(
                 "model_id": trace.model_id,
                 **{
                     key: value
-                    for key in _PROVENANCE_KEYS
+                    for key in PROVENANCE_KEYS
                     if isinstance(value := trace.witness_meta.get(key), str) and value.strip()
                 },
             },
