@@ -91,13 +91,16 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
             Spec.model_validate({**s.model_dump(by_alias=True), **change})
 
 
-def problem(p: Pack) -> dict[str, Any]:
+BASE = "a" * 40
+
+
+def problem(p: Pack, base: str | None = BASE) -> dict[str, Any]:
     return dict(
         problem_id=p.name,
         title="p",
         description="d",
         repo_url="test",
-        base_sha="a" * 40,
+        base_sha=base,
         baseline_metric=p.baseline,
         verifier=dict(direction=p.direction, command=["check"], metric_key="x"),
     )
@@ -114,6 +117,7 @@ def artifact(
     omit: str = "",
     edit: Edit | None = None,
     batch: Sequence[tuple[float, Edit]] = (),
+    base: str | None = BASE,
 ) -> bool:
     """Run one fake pool. ``batch`` gives each replicate its own receipt, the middle one selected."""
     d = j.directory
@@ -122,7 +126,7 @@ def artifact(
         for directory in ("attempts", "receipts", "problems", "transcripts", "relay"):
             (d / "ledger" / directory).mkdir(parents=True)
         (d / "router").mkdir()
-        (d / "ledger/problems" / f"{j.pack}.json").write_text(json.dumps(problem(p)))
+        (d / "ledger/problems" / f"{j.pack}.json").write_text(json.dumps(problem(p, base)))
         ts = "2026-01-01T00:00:00Z"
         blank = "0" * 64
         model = j.models[0]
@@ -130,7 +134,7 @@ def artifact(
             dict(
                 attempt_id=blank,
                 problem_id=j.pack,
-                base_sha="a" * 40,
+                base_sha=base,
                 contributor_id="test",
                 model=dict(family="test", model_name=model),
                 hypothesis=identity or j.run_id,
@@ -160,7 +164,7 @@ def artifact(
                 verified_at=ts,
             )
         )
-        contract = ProblemSpec.model_validate(problem(p))
+        contract = ProblemSpec.model_validate(problem(p, base))
         if edit is not None:
             r = edit(r, contract, a)
         samples = [
@@ -252,7 +256,7 @@ def artifact(
         return subprocess.CompletedProcess(j.argv, 0)
 
     with patch("swarmlab.rsi.bakeoff.subprocess.run", side_effect=fleet):
-        return execute(j, p, _problem(problem(p), p))
+        return execute(j, p, _problem(problem(p, base), p))
 
 
 @pytest.mark.parametrize("transfer", [False, True])
@@ -471,13 +475,14 @@ def gains(
     edit: Edit,
     floor: str = "limited",
     pins: tuple[str, ...] = (),
+    base: str | None = BASE,
 ) -> int:
     """Run one pool whose only receipt went through ``edit``, and count its verified gains."""
     s = spec()
     p = s.packs[0].model_copy(update=dict(evidence_floor=floor))
     extra = tuple(arg for pin in pins for arg in ("--witness-pubkey", pin))
     j = plan(s.model_copy(update=dict(packs=(p,), extra_args=extra)), tmp_path)[0]
-    assert artifact(j, p, 90, quorum=1, edit=edit)
+    assert artifact(j, p, 90, quorum=1, edit=edit, base=base)
     before = {f: f.read_bytes() for f in (j.directory / "ledger").rglob("*.json")}
     row = ingest(j, p)
     assert before == {f: f.read_bytes() for f in (j.directory / "ledger").rglob("*.json")}
@@ -573,6 +578,40 @@ def test_proof_is_bound_to_its_patch_and_command(tmp_path: Path, level: Evidence
 
     assert gains(tmp_path / "patch", other_patch) == 0
     assert gains(tmp_path / "command", other_command) == 0
+
+
+def skip_base_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load records with any base, as ``model_construct`` would."""
+    for model in (ProblemSpec, Attempt, VerificationReceipt):
+        name = "replayed_from_base_sha" if model is VerificationReceipt else "base_sha"
+        real: Callable[[object], Any] = model.model_validate
+
+        def load(raw: Any, model: Any = model, name: str = name, real: Any = real) -> Any:
+            fields = dict(raw)
+            return model.model_construct(
+                **{**dict(real({**fields, name: BASE})), name: fields[name]}
+            )
+
+        def load_json(raw: str | bytes, load: Any = load) -> Any:
+            return load(json.loads(raw))
+
+        monkeypatch.setattr(model, "model_validate", load)
+        monkeypatch.setattr(model, "model_validate_json", load_json)
+
+
+@pytest.mark.parametrize("level", (EvidenceLevel.LIMITED, *HIGH))
+def test_a_blank_base_earns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: EvidenceLevel
+) -> None:
+    edits = dict(signed=signing(level), plain=level_to(EvidenceLevel.LIMITED))
+    # Seven spaces are long enough for the models themselves.
+    for name, edit in edits.items():
+        assert gains(tmp_path / name, edit, base=" " * 7) == 0
+    skip_base_checks(monkeypatch)
+    for name, edit in edits.items():
+        assert gains(tmp_path / f"{name}-control", edit) == 1
+        for index, base in enumerate(("", None)):
+            assert gains(tmp_path / f"{name}-{index}", edit, base=base) == 0
 
 
 def test_one_signed_run_cannot_fill_a_quorum(tmp_path: Path) -> None:

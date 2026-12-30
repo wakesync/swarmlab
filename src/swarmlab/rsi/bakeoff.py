@@ -36,6 +36,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     sha256_text,
 )
+from swarmlab.contracts.frontier import is_real_base
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core.relay import SeedCandidate, can_promote_frontier, witnessed_median
@@ -608,6 +609,7 @@ def _frontier(
             and r.evidence_level >= FLOORS[p.evidence_floor]
             and r.environment_digest == selected.environment_digest
             and r.replayed_from_base_sha == a.base_sha
+            and is_real_base(a.base_sha)
             and r.metric_value is not None
             and math.isfinite(r.metric_value)
             # As in fleet: a stored level is only a claim, and a proof covers one patch.

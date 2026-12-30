@@ -28,6 +28,7 @@ from swarmlab.contracts import (
     SandboxKind,
     Verdict,
     VerificationReceipt,
+    compute_attempt_id,
     compute_receipt_id,
     max_evidence_level,
 )
@@ -613,6 +614,31 @@ def test_service_signs_a_high_level_only_with_proof(
         assert list_bounties(bad)[0]["current_best"] == 80.0
         assert bad.leaderboard(LeaderboardArgs(track="open_arena"))["rows"] == []
         bad.close()
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+def test_a_blank_base_is_no_match(tmp_path: Path, clock: Clock, level: EvidenceLevel) -> None:
+    problem = GOLOMB.problem.model_copy(update={"base_sha": " " * 7})
+    bounty = GOLOMB.model_copy(update={"problem": problem})
+
+    def witness(p: ProblemSpec, a: Attempt, /) -> VerificationReceipt:
+        # The sample backend knows only its own problem, so measure there and sign for this one.
+        real = a.model_copy(update={"base_sha": GOLOMB.problem.base_sha})
+        real = real.model_copy(update={"attempt_id": compute_attempt_id(real)})
+        measured = jailed(level, no_proof)(GOLOMB.problem, real)
+        moved = measured.model_copy(
+            update={"attempt_id": a.attempt_id, "replayed_from_base_sha": p.base_sha}
+        )
+        return seal(honest_proof(moved, p, a))
+
+    for bounties, verdict in (([GOLOMB], "pass"), ([bounty], "error")):
+        svc = BountyService(tmp_path / verdict, bounties, witness, principal=None, clock=clock)
+        receipt = obj(submit(svc, ruler_patch(RULER_55))["receipt"])
+        assert receipt["verdict"] == verdict
+        if verdict == "error":
+            assert receipt["evidence_level"] == 0
+            assert "does not match" in str(receipt["failure_reason"])
+        svc.close()
 
 
 def test_limited_witness_needs_no_signature(tmp_path: Path, clock: Clock) -> None:

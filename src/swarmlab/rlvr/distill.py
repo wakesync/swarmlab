@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 from swarmlab.contracts.atomic import atomic_place_new
+from swarmlab.contracts.frontier import is_real_base
 from swarmlab.contracts.ledger import receipt_id_matches_content
 from swarmlab.contracts.models import (
     SandboxKind,
@@ -486,7 +487,10 @@ def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
             continue
         if digest and not _answer_matches_patch(clean, binding[2]):
             continue
-        if base not in (None, r.replayed_from_base_sha):
+        if not is_real_base(r.replayed_from_base_sha) or base not in (
+            None,
+            r.replayed_from_base_sha,
+        ):
             continue
         if not receipt_evidence_supported(r):
             continue  # It claims a signature or a level above LIMITED without valid proof.
@@ -502,7 +506,9 @@ def attest_witness_receipts(
 ) -> list[Row]:
     """Only use independently trusted receipts. Content IDs do not authenticate issuers.
 
-    A signature must be valid, but no key is pinned: it does not show who signed.
+    A signature must be valid, but no key is pinned: it does not show who signed. A receipt
+    must be for the patch of its row and, if the row names one, for its base. The verifier
+    command is not compared, because a row holds no problem record.
     """
     index = _witness_index(receipts)
     return [_attest_witness(row, index) for row in rows]

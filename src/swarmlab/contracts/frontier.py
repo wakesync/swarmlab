@@ -104,6 +104,7 @@ __all__ = [
     "FrontierDeterminismError",
     "compute_frontier",
     "compute_marginal_delta",
+    "is_real_base",
     "is_strict_improvement",
     "receipt_replay_key",
     "replay_frontier",
@@ -251,6 +252,11 @@ def _total_credit(deltas: Sequence[float]) -> float:
 type _Levels = dict[str, EvidenceLevel | None]
 
 
+def is_real_base(base: object) -> bool:
+    """Whether ``base`` names a revision. Equal blank values on all records prove nothing."""
+    return isinstance(base, str) and bool(base.strip())
+
+
 def _proven_level(
     receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt, known: _Levels
 ) -> EvidenceLevel | None:
@@ -263,7 +269,8 @@ def _proven_level(
     if receipt.receipt_id not in known:
         level: EvidenceLevel | None = receipt.evidence_level
         if (
-            {receipt.replayed_from_base_sha, attempt.base_sha} != {problem.base_sha}
+            not is_real_base(problem.base_sha)
+            or {receipt.replayed_from_base_sha, attempt.base_sha} != {problem.base_sha}
             or receipt.patch_sha256 not in (None, sha256_text(attempt.patch_diff))
             or receipt.command_sha256
             not in (None, sha256_text(shlex.join(problem.verifier.command)))

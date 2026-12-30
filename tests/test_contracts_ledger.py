@@ -1195,6 +1195,54 @@ def test_proof_for_something_else_meets_no_floor(level: EvidenceLevel, moved: st
     ]
 
 
+def _with_base[M: (ProblemSpec, Attempt, VerificationReceipt)](record: M, base: object) -> M:
+    """``record`` on another base, past the checks of the model."""
+    name = "replayed_from_base_sha" if isinstance(record, VerificationReceipt) else "base_sha"
+    fields: dict[str, Any] = {**dict(record), name: base}
+    return type(record).model_construct(None, **fields)
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+@pytest.mark.parametrize("base", [" " * 7, "", None])
+def test_a_blank_base_proves_nothing(level: EvidenceLevel, base: str | None) -> None:
+    problem = _with_base(_problem(baseline=10.0), base)
+    alice = _with_base(_attempt("alice", "a", patch="a"), base)
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={
+            "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+            "security_acceptance": True,
+            "evidence_level": level,
+        }
+    )
+    draft = _with_base(draft, base)
+    if base:  # Seven spaces are long enough for the models themselves.
+        for record in (problem, alice, draft):
+            assert type(record).model_validate(record.model_dump()) == record
+    for receipt in (draft, sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,))):
+        snap = compute_frontier(problem, [alice], [receipt])
+        assert (snap.best_metric, snap.passed_attempts) == (5.0, 1)
+        assert [e.evidence_level for e in snap.frontier_history] == [EvidenceLevel.LIMITED]
+        for floor in (EvidenceLevel.EXPLORATORY, level):
+            snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
+            assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
+
+
+@pytest.mark.parametrize("field", ["hostile_set_sha256", "hostile_attestations"])
+def test_unsigned_receipt_with_a_hostile_field_is_not_a_plain_one(field: str) -> None:
+    problem, alice = _problem(baseline=10.0), _attempt("alice", "a", patch="a")
+    plain = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={"evidence_level": EvidenceLevel.LIMITED}
+    )
+    signed = sign_receipt(plain, problem, alice, hostile=(REJECT_CMD,))
+    stray = plain.model_copy(update={field: getattr(signed, field)})
+    assert (stray.patch_sha256, stray.command_sha256, stray.signature_hex) == (None, None, None)
+    for receipt, passed in ((plain, 1), (stray, 0)):
+        snap = compute_frontier(
+            problem, [alice], [receipt], min_evidence_level=EvidenceLevel.LIMITED
+        )
+        assert snap.passed_attempts == passed
+
+
 def test_level_decision_is_not_a_public_option() -> None:
     options = inspect.signature(compute_frontier).parameters
     assert not [name for name in options if name.startswith("_")]

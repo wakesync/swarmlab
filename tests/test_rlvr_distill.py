@@ -1154,6 +1154,17 @@ def test_receipt_claim_needs_its_proof(level: EvidenceLevel) -> None:
         for place in ({"base_sha": base}, {"metadata": {"base_sha": base}}):
             (result,) = d.attest_witness_receipts([{**row, **place}], [good])
             assert result["witness_verified"] is found
+    # A blank base is no base, even if both sides agree on it.
+    blank = sign_receipt(
+        draft.model_copy(update={"replayed_from_base_sha": " " * 7}),
+        problem,
+        attempt,
+        hostile=(REJECT_CMD,),
+    )
+    assert not verified(blank)
+    for base in (" " * 7, ""):
+        (result,) = d.attest_witness_receipts([{**row, "base_sha": base}], [good, blank])
+        assert not result["witness_verified"]
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,7 @@ from swarmlab.contracts import (
     max_evidence_level,
     sha256_text,
 )
+from swarmlab.contracts.frontier import is_real_base
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp.attested import AttestedEval, attested_ok
@@ -813,6 +814,7 @@ class BountyService:
             witnessed.attempt_id != attempt.attempt_id
             or witnessed.problem_id != bounty.bounty_id
             or witnessed.replayed_from_base_sha != bounty.problem.base_sha
+            or not is_real_base(bounty.problem.base_sha)
             or witnessed.receipt_id != compute_receipt_id(witnessed)
         ):
             return "the Witness receipt does not match this submission"
