@@ -671,6 +671,27 @@ def test_waiting_receipt_is_checked_again_before_it_counts(
     svc.close()
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_waiting_attempt_on_another_base_is_refused(
+    tmp_path: Path, clock: Clock, moved: bool
+) -> None:
+    svc = make_service(tmp_path, clock, jailed(EvidenceLevel.VERIFIED_ORACLE, honest_proof))
+    commit(svc, claim(svc), ruler_patch(RULER_70))
+    waiting = submit(svc, ruler_patch(RULER_55), "bob")
+    assert state_of(svc, waiting) == "pending"
+    if moved:
+        key = (str(waiting["submission_id"]),)
+        with contextlib.closing(sqlite3.connect(svc.store.path)) as conn, conn:
+            query = "SELECT attempt_json FROM submissions WHERE submission_id = ?"
+            stored = json.loads(conn.execute(query, key).fetchone()[0])
+            query = "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?"
+            conn.execute(query, (json.dumps({**stored, "base_sha": "f" * 40}), *key))
+    clock.now += 61
+    svc.expire()
+    assert state_of(svc, waiting) == ("rejected" if moved else "verified")
+    svc.close()
+
+
 def test_every_quorum_sample_needs_its_proof(tmp_path: Path, clock: Clock) -> None:
     spec = GOLOMB.model_copy(update={"timed": True, "min_replicates": 3, "noise_floor_ratio": 0.02})
     for bad_call in (None, 0, 2):

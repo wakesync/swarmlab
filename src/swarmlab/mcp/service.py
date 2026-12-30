@@ -813,7 +813,7 @@ class BountyService:
         if (
             witnessed.attempt_id != attempt.attempt_id
             or witnessed.problem_id != bounty.bounty_id
-            or witnessed.replayed_from_base_sha != bounty.problem.base_sha
+            or {witnessed.replayed_from_base_sha, attempt.base_sha} != {bounty.problem.base_sha}
             or not is_real_base(bounty.problem.base_sha)
             or witnessed.receipt_id != compute_receipt_id(witnessed)
         ):
