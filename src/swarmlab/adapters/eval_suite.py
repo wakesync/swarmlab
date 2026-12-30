@@ -3,20 +3,32 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal, Self, cast
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from swarmlab.contracts.hashing import JsonValue, canonical_json, canonical_sha256
 
-from ._eval_expression import MAX_ASSERTIONS, run_assertions, valid_assertion
+from ._eval_bounded import (
+    MAX_DECIMAL_COST_USD,
+    MAX_LATENCY_MS,
+    MAX_SEED,
+    MAX_TOKEN_COUNT,
+    MIN_SEED,
+    require_clean_text,
+    require_finite_decimal,
+    require_finite_number,
+)
+from ._eval_expression import MAX_ASSERTION_CHARS, MAX_ASSERTIONS, run_assertions, valid_assertion
 from .eval_client import (
     MAX_COMPLETION_TOKENS,
     MAX_RESPONSE_BYTES,
+    MAX_TIMEOUT_S,
     EvalClientError,
     EvalEndpointConfig,
     EvalTransport,
@@ -27,13 +39,23 @@ from .eval_client import (
 from .eval_client import StrictRecord as _Record
 
 MAX_TASKS = 10_000
+MAX_WORKERS = 128
+MAX_RUN_WALL_S = 86_400.0
+MAX_CUSTOM_VERIFIERS = 1_024
+MAX_REGEX_INPUT_CHARS = 512
+MAX_TOTAL_BUDGET_USD = MAX_DECIMAL_COST_USD
 _MAX_LABEL_CHARS = 256
 _MAX_TEXT_CHARS = 1024 * 1024
 _MAX_REGEX_CHARS = 4096
 
 type Cohort = Literal["primary", "baseline"]
 type ErrorKind = Literal[
-    "exchange", "verifier", "budget_exhausted", "unknown_cost", "cost_bound_exceeded"
+    "exchange",
+    "verifier",
+    "budget_exhausted",
+    "unknown_cost",
+    "cost_bound_exceeded",
+    "deadline_exceeded",
 ]
 type Verifiers = Mapping[str, Callable[[str], bool]]
 
@@ -54,13 +76,57 @@ class EvalTask(_Record):
 
     @model_validator(mode="after")
     def validate_task(self) -> Self:
+        if self.task_id:
+            require_clean_text(
+                "task_id",
+                self.task_id,
+                min_chars=1,
+                max_chars=_MAX_LABEL_CHARS,
+                max_bytes=_MAX_LABEL_CHARS * 4,
+                allow_nul=False,
+            )
+        require_clean_text(
+            "category",
+            self.category,
+            min_chars=1,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
+        require_clean_text(
+            "prompt",
+            self.prompt,
+            min_chars=1,
+            max_chars=_MAX_TEXT_CHARS,
+            max_bytes=_MAX_TEXT_CHARS,
+            allow_nul=False,
+        )
+        require_clean_text(
+            "expected",
+            self.expected,
+            max_chars=_MAX_TEXT_CHARS,
+            max_bytes=_MAX_TEXT_CHARS,
+            allow_nul=False,
+        )
+        for assertion in self.assertions:
+            require_clean_text(
+                "assertion",
+                assertion,
+                min_chars=1,
+                max_chars=MAX_ASSERTION_CHARS,
+                max_bytes=MAX_ASSERTION_CHARS,
+                allow_nul=False,
+            )
         if self.verifier_kind == "ast_expression":
             if not self.assertions or not all(map(valid_assertion, self.assertions)):
                 raise ValueError("expected at least one valid integer assertion")
         elif not self.expected:
             raise ValueError("verifier requires an expected value")
         elif self.verifier_kind == "regex_match":
-            if len(self.expected) > _MAX_REGEX_CHARS:
+            if (
+                len(self.expected) > _MAX_REGEX_CHARS
+                or len(self.expected.encode("utf-8")) > _MAX_REGEX_CHARS
+            ):
                 raise ValueError("oversize regex")
             try:
                 re.compile(self.expected)
@@ -84,9 +150,23 @@ class EvalSuite(_Record):
     tasks: tuple[EvalTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
     suite_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @field_validator("suite_id")
+    @classmethod
+    def validate_suite_id(cls, value: str) -> str:
+        return require_clean_text(
+            "suite_id",
+            value,
+            min_chars=1,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
+
     @classmethod
     def create(cls, *, suite_id: str, tasks: tuple[EvalTask, ...]) -> Self:
         """Mint a lock for a newly authored suite; loading always requires an existing lock."""
+        if not isinstance(cast(object, tasks), tuple) or not 1 <= len(tasks) <= MAX_TASKS:
+            return cls(suite_id=suite_id, tasks=tasks, suite_sha256="0" * 64)
         digest = canonical_sha256({"suite_id": suite_id, "tasks": tasks})
         return cls(suite_id=suite_id, tasks=tasks, suite_sha256=digest)
 
@@ -136,13 +216,36 @@ class PairedABRunConfig(_Record):
     suite: EvalSuite
     primary: EvalEndpointConfig
     baseline: EvalEndpointConfig | None = None
-    base_seed: int = 0
-    max_workers: int = Field(default=4, ge=1, le=128)
+    base_seed: int = Field(default=0, ge=MIN_SEED, le=MAX_SEED)
+    max_workers: int = Field(default=4, ge=1, le=MAX_WORKERS)
     max_tokens: int = Field(default=256, ge=1, le=MAX_COMPLETION_TOKENS)
     max_total_budget_usd: Decimal | None = Field(
-        default=None, ge=0, max_digits=18, decimal_places=12
+        default=None, ge=0, le=MAX_TOTAL_BUDGET_USD, max_digits=18, decimal_places=12
     )
-    system_prompt: str = "Return only the requested answer."
+    max_wall_s: float | None = Field(default=None, gt=0, le=MAX_RUN_WALL_S)
+    system_prompt: str = Field(
+        default="Return only the requested answer.", max_length=_MAX_TEXT_CHARS
+    )
+
+    @field_validator("system_prompt")
+    @classmethod
+    def validate_system_prompt(cls, value: str) -> str:
+        return require_clean_text(
+            "system_prompt",
+            value,
+            max_chars=_MAX_TEXT_CHARS,
+            max_bytes=_MAX_TEXT_CHARS,
+            allow_nul=False,
+        )
+
+    @field_validator("max_total_budget_usd")
+    @classmethod
+    def validate_budget(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        return require_finite_decimal(
+            "max_total_budget_usd", value, low=Decimal(0), high=MAX_TOTAL_BUDGET_USD
+        )
 
     @model_validator(mode="after")
     def require_ceilings(self) -> Self:
@@ -155,20 +258,52 @@ class PairedABRunConfig(_Record):
 
 
 class EvalTaskOutcome(_Record):
-    task_id: str
-    category: str
-    seed: int
+    task_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    category: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    seed: int = Field(ge=MIN_SEED, le=MAX_SEED)
     cohort_id: Cohort
-    model_id: str
+    model_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
     passed: bool = False
     refused: bool = False
-    refusal_rule_id: str | None = None
+    refusal_rule_id: str | None = Field(default=None, max_length=_MAX_LABEL_CHARS)
     anti_vacuity_failed: bool = False
     error_kind: ErrorKind | None = None
-    latency_ms: float | None = Field(default=None, ge=0)
-    prompt_tokens: int = Field(default=0, ge=0)
-    completion_tokens: int = Field(default=0, ge=0)
-    cost_usd: Decimal | None = Field(default=None, ge=0)
+    latency_ms: float | None = Field(default=None, ge=0, le=MAX_LATENCY_MS)
+    prompt_tokens: int = Field(default=0, ge=0, le=MAX_TOKEN_COUNT)
+    completion_tokens: int = Field(default=0, ge=0, le=MAX_TOKEN_COUNT)
+    cost_usd: Decimal | None = Field(default=None, ge=0, le=MAX_DECIMAL_COST_USD)
+
+    @field_validator("task_id", "category", "model_id")
+    @classmethod
+    def validate_labels(cls, value: str) -> str:
+        return require_clean_text(
+            "outcome label",
+            value,
+            min_chars=1,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
+
+    @field_validator("refusal_rule_id")
+    @classmethod
+    def validate_refusal_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_clean_text(
+            "refusal_rule_id",
+            value,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
+
+    @field_validator("cost_usd")
+    @classmethod
+    def validate_cost(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        return require_finite_decimal("cost_usd", value, low=Decimal(0), high=MAX_DECIMAL_COST_USD)
 
     @model_validator(mode="after")
     def validate_verdict(self) -> Self:
@@ -179,8 +314,20 @@ class EvalTaskOutcome(_Record):
 
 class CohortEvalResult(_Record):
     cohort_id: Cohort
-    model_id: str
+    model_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
     outcomes: tuple[EvalTaskOutcome, ...] = Field(min_length=1, max_length=MAX_TASKS)
+
+    @field_validator("model_id")
+    @classmethod
+    def validate_model_id(cls, value: str) -> str:
+        return require_clean_text(
+            "model_id",
+            value,
+            min_chars=1,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
 
     @model_validator(mode="after")
     def validate_members(self) -> Self:
@@ -192,18 +339,30 @@ class CohortEvalResult(_Record):
 
 
 class PairedTaskComparison(_Record):
-    task_id: str
-    seed: int
+    task_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    seed: int = Field(ge=MIN_SEED, le=MAX_SEED)
     primary_passed: bool
     baseline_passed: bool
 
 
 class PairedABEvalResult(_Record):
-    suite_id: str
-    suite_sha256: str
-    base_seed: int
+    suite_id: str = Field(min_length=1, max_length=_MAX_LABEL_CHARS)
+    suite_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_seed: int = Field(ge=MIN_SEED, le=MAX_SEED)
     primary: CohortEvalResult
     baseline: CohortEvalResult | None = None
+
+    @field_validator("suite_id")
+    @classmethod
+    def validate_suite_id(cls, value: str) -> str:
+        return require_clean_text(
+            "suite_id",
+            value,
+            min_chars=1,
+            max_chars=_MAX_LABEL_CHARS,
+            max_bytes=_MAX_LABEL_CHARS * 4,
+            allow_nul=False,
+        )
 
     @model_validator(mode="after")
     def validate_pairing(self) -> Self:
@@ -236,7 +395,11 @@ def _verify(task: EvalTask, text: str, custom: Verifiers) -> bool:
         return text == task.expected
     if task.verifier_kind == "regex_match":
         # Patterns are operator-authored. Do not feed them unbounded model output.
-        return len(text) <= 512 and re.fullmatch(task.expected, text) is not None
+        return (
+            len(text) <= MAX_REGEX_INPUT_CHARS
+            and "\0" not in text
+            and re.fullmatch(task.expected, text) is not None
+        )
     if task.verifier_kind == "ast_expression":
         return run_assertions(text, task.assertions)
     try:
@@ -252,6 +415,61 @@ class _Job:
     task: EvalTask
     endpoint: EvalEndpointConfig
     row: EvalTaskOutcome
+
+
+def _revalidate_endpoint(endpoint: EvalEndpointConfig) -> EvalEndpointConfig:
+    if not isinstance(cast(object, endpoint), EvalEndpointConfig):
+        raise ValueError("invalid endpoint config")
+    require_finite_number(
+        "endpoint.timeout_s", endpoint.timeout_s, low=0.0, high=MAX_TIMEOUT_S, exclusive_low=True
+    )
+    return EvalEndpointConfig.model_validate(
+        {
+            **endpoint.model_dump(warnings=False),
+            "api_key": endpoint.api_key,
+        }
+    )
+
+
+def _revalidate_run_config(config: PairedABRunConfig) -> PairedABRunConfig:
+    """Re-verify run config invariants that model_copy can bypass while preserving api_key."""
+    if not isinstance(cast(object, config), PairedABRunConfig):
+        raise ValueError("invalid run config")
+    return PairedABRunConfig.model_validate(
+        {
+            "suite": config.suite.model_dump(warnings=False),
+            "primary": _revalidate_endpoint(config.primary),
+            "baseline": _revalidate_endpoint(config.baseline)
+            if config.baseline is not None
+            else None,
+            "base_seed": config.base_seed,
+            "max_workers": config.max_workers,
+            "max_tokens": config.max_tokens,
+            "max_total_budget_usd": config.max_total_budget_usd,
+            "max_wall_s": config.max_wall_s,
+            "system_prompt": config.system_prompt,
+        }
+    )
+
+
+def _validate_custom_verifiers(
+    custom_verifiers: Verifiers | None,
+) -> dict[str, Callable[[str], bool]]:
+    if custom_verifiers is None:
+        return {}
+    if not isinstance(cast(object, custom_verifiers), Mapping):
+        raise ValueError("invalid custom_verifiers")
+    if len(custom_verifiers) > MAX_CUSTOM_VERIFIERS:
+        raise ValueError("too many custom verifiers")
+    validated: dict[str, Callable[[str], bool]] = {}
+    for name, fn in custom_verifiers.items():
+        key = require_clean_text(
+            "custom verifier name", name, min_chars=1, max_chars=_MAX_TEXT_CHARS, allow_nul=False
+        )
+        if not callable(fn):
+            raise ValueError("custom verifier must be callable")
+        validated[key] = fn
+    return validated
 
 
 def _jobs(config: PairedABRunConfig) -> Iterator[_Job]:
@@ -275,9 +493,20 @@ def _jobs(config: PairedABRunConfig) -> Iterator[_Job]:
 
 
 def _evaluate(
-    job: _Job, config: PairedABRunConfig, transport: EvalTransport | None, custom: Verifiers
+    job: _Job,
+    config: PairedABRunConfig,
+    transport: EvalTransport | None,
+    custom: Verifiers,
+    deadline: float | None = None,
 ) -> EvalTaskOutcome:
     row = job.row
+    request_timeout = job.endpoint.timeout_s
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            zero_cost = Decimal(0) if config.max_total_budget_usd is not None else None
+            return row.model_copy(update={"error_kind": "deadline_exceeded", "cost_usd": zero_cost})
+        request_timeout = min(request_timeout, remaining)
     try:
         reply = call_chat_completion(
             job.endpoint,
@@ -285,9 +514,12 @@ def _evaluate(
             system_prompt=config.system_prompt,
             max_tokens=config.max_tokens,
             seed=row.seed,
+            timeout_s=request_timeout,
             transport=transport,
         )
     except EvalClientError:
+        if deadline is not None and time.monotonic() >= deadline:
+            return row.model_copy(update={"error_kind": "deadline_exceeded"})
         return row.model_copy(update={"error_kind": "exchange"})
     cost = reply.reported_cost_usd
     row = row.model_copy(
@@ -332,45 +564,68 @@ def run_paired_ab(
     custom_verifiers: Verifiers | None = None,
 ) -> PairedABEvalResult:
     """Reserve before submission and settle a bounded wave before admitting more work."""
+    config = _revalidate_run_config(config)
+    custom = _validate_custom_verifiers(custom_verifiers)
     jobs = _jobs(config)
     job = next(jobs, None)
     groups: dict[Cohort, list[EvalTaskOutcome]] = {"primary": [], "baseline": []}
     remaining = config.max_total_budget_usd
+    deadline = time.monotonic() + config.max_wall_s if config.max_wall_s is not None else None
     pair_ceiling = sum(
         (ep.max_request_cost_usd or Decimal(0) for ep in (config.primary, config.baseline) if ep),
         Decimal(0),
     )
     halted = False
-    custom = dict(custom_verifiers or {})
     with ThreadPoolExecutor(max_workers=config.max_workers) as pool:
         while job is not None:
             wave: list[tuple[Decimal, Future[EvalTaskOutcome]]] = []
-            while job is not None and len(wave) < config.max_workers:
-                ceiling = job.endpoint.max_request_cost_usd or Decimal(0)
-                # Primary reserves the whole task, including a baseline in a later wave.
-                reserve = pair_ceiling if job.row.cohort_id == "primary" else Decimal(0)
-                if remaining is not None and (halted or reserve > remaining):
-                    if wave:
-                        break  # Settle pending refunds, then retry admission.
-                    halted = True  # No outstanding refund can now fund this task.
-                    groups[job.row.cohort_id].append(
-                        job.row.model_copy(
-                            update={"error_kind": "budget_exhausted", "cost_usd": Decimal(0)}
+            try:
+                while job is not None and len(wave) < config.max_workers:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        if wave:
+                            break
+                        zero_cost = Decimal(0) if remaining is not None else None
+                        groups[job.row.cohort_id].append(
+                            job.row.model_copy(
+                                update={"error_kind": "deadline_exceeded", "cost_usd": zero_cost}
+                            )
                         )
-                    )
-                else:
-                    if remaining is not None:
-                        remaining -= reserve
-                    wave.append((ceiling, pool.submit(_evaluate, job, config, transport, custom)))
-                job = next(jobs, None)
-            for ceiling, future in wave:
-                row = future.result()
-                groups[row.cohort_id].append(row)
-                if remaining is not None:
-                    if row.cost_usd is None or row.cost_usd > ceiling:
-                        halted = True
+                        job = next(jobs, None)
+                        continue
+                    ceiling = job.endpoint.max_request_cost_usd or Decimal(0)
+                    # Primary reserves the whole task, including a baseline in a later wave.
+                    reserve = pair_ceiling if job.row.cohort_id == "primary" else Decimal(0)
+                    if remaining is not None and (halted or reserve > remaining):
+                        if wave:
+                            break  # Settle pending refunds, then retry admission.
+                        halted = True  # No outstanding refund can now fund this task.
+                        groups[job.row.cohort_id].append(
+                            job.row.model_copy(
+                                update={"error_kind": "budget_exhausted", "cost_usd": Decimal(0)}
+                            )
+                        )
                     else:
-                        remaining += ceiling - row.cost_usd
+                        if remaining is not None:
+                            remaining -= reserve
+                        wave.append(
+                            (
+                                ceiling,
+                                pool.submit(_evaluate, job, config, transport, custom, deadline),
+                            )
+                        )
+                    job = next(jobs, None)
+                for ceiling, future in wave:
+                    row = future.result()
+                    groups[row.cohort_id].append(row)
+                    if remaining is not None:
+                        if row.cost_usd is None or row.cost_usd > ceiling:
+                            halted = True
+                        else:
+                            remaining += ceiling - row.cost_usd
+            except BaseException:
+                for _, future in wave:
+                    future.cancel()
+                raise
     return PairedABEvalResult(
         suite_id=config.suite.suite_id,
         suite_sha256=config.suite.suite_sha256,
