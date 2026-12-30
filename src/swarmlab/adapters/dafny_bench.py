@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import itertools
 import json
 import math
 import os
@@ -145,7 +146,7 @@ def _validate_dafny_source_text(source: str, label: str) -> str:
         raise ValueError(f"{label} contains NUL byte")
     if len(source.encode("utf-8")) > MAX_DAFNY_SOURCE_BYTES:
         raise ValueError(f"{label} exceeds {MAX_DAFNY_SOURCE_BYTES} bytes")
-    if source.count("\n") + 1 > MAX_DAFNY_SOURCE_LINES:
+    if len(source.splitlines()) > MAX_DAFNY_SOURCE_LINES:
         raise ValueError(f"{label} exceeds {MAX_DAFNY_SOURCE_LINES} lines")
     return source
 
@@ -852,7 +853,10 @@ def build_dafny_pack_lock(tasks: Sequence[DafnyRepairTask] | None = None) -> Daf
         tasks_obj = cast(object, tasks)
         if isinstance(tasks_obj, str | bytes) or not isinstance(tasks_obj, Sequence):
             raise DafnyBenchError("tasks must be a sequence of DafnyRepairTask")
-        raw_items = tuple(cast(Sequence[object], tasks_obj))
+        tasks_seq = cast(Sequence[object], tasks_obj)
+        if len(tasks_seq) > MAX_DAFNY_TASK_COUNT:
+            raise DafnyBenchError(f"Pack task count exceeds {MAX_DAFNY_TASK_COUNT}")
+        raw_items = tuple(itertools.islice(tasks_seq, MAX_DAFNY_TASK_COUNT + 1))
         if len(raw_items) > MAX_DAFNY_TASK_COUNT:
             raise DafnyBenchError(f"Pack task count exceeds {MAX_DAFNY_TASK_COUNT}")
         validated: list[DafnyRepairTask] = []
@@ -950,46 +954,30 @@ def _loads_json_bounded(
     )
 
 
-def _read_regular_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
+def _read_operator_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
     path_obj = cast(object, path)
     if not isinstance(path_obj, Path):
         raise DafnyBenchError(f"{label} path must be a Path")
     raw_path = os.fsdecode(path_obj)
-    if "\x00" in raw_path or path_obj.name in ("", ".", "..") or ".." in path_obj.parts:
+    if not raw_path or "\x00" in raw_path or path_obj.name in ("", ".", ".."):
         raise DafnyBenchError(f"Unsafe {label} path: {path_obj!r}")
     if len(path_obj.parts) > MAX_DAFNY_PATH_PARTS:
         raise DafnyBenchError(f"{label} path exceeds maximum depth")
-    base = Path(path_obj.anchor or ".")
-    temp_root = Path(tempfile.gettempdir())
-    if path_obj.parent.is_relative_to(temp_root):
-        base = temp_root
     try:
-        rel_parts = path_obj.parent.relative_to(base).parts
-    except ValueError as exc:
-        raise DafnyBenchError(f"{label} path escapes root") from exc
-    try:
-        with contextlib.ExitStack() as stack:
-            parent_fd = os.open(base.resolve(strict=True), _DIR_SEARCH_FLAGS)
-            stack.callback(os.close, parent_fd)
-            for part in rel_parts:
-                child_fd = os.open(part, _DIR_SEARCH_FLAGS, dir_fd=parent_fd)
-                stack.pop_all()
-                os.close(parent_fd)
-                parent_fd = child_fd
-                stack.callback(os.close, parent_fd)
-            fd = os.open(path_obj.name, os.O_RDONLY | _OPEN_NOFOLLOW_FLAGS, dir_fd=parent_fd)
-            try:
-                handle = os.fdopen(fd, "rb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with handle as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise DafnyBenchError(f"{label} must be a regular file")
+        fd = os.open(path_obj, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode):
                 if info.st_size > max_bytes:
                     raise DafnyBenchError(f"{label} exceeds {max_bytes} bytes")
-                raw = stream.read(max_bytes + 1)
+            elif not stat.S_ISFIFO(info.st_mode):
+                raise DafnyBenchError(f"{label} must be a regular file or stream")
+            raw = stream.read(max_bytes + 1)
     except DafnyBenchError:
         raise
     except OSError as exc:
@@ -1001,12 +989,12 @@ def _read_regular_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
 
 def load_dafny_pack_lock(path: Path) -> DafnyPackLock:
     """Load and validate a :class:`DafnyPackLock` JSON file."""
-    raw = _read_regular_file_bounded(path, MAX_DAFNY_LOCK_BYTES, "Dafny pack lock")
+    raw = _read_operator_file_bounded(path, MAX_DAFNY_LOCK_BYTES, "Dafny pack lock")
     if b"\x00" in raw:
         raise DafnyBenchError("Dafny pack lock contains NUL byte")
     try:
         text = raw.decode("utf-8")
-        if text.count("\n") + 1 > MAX_DAFNY_LOCK_LINES:
+        if len(text.splitlines()) > MAX_DAFNY_LOCK_LINES:
             raise DafnyBenchError(f"Dafny pack lock exceeds {MAX_DAFNY_LOCK_LINES} lines")
         parsed = _loads_json_bounded(
             text, max_depth=MAX_DAFNY_JSON_DEPTH, max_keys=MAX_DAFNY_JSON_KEYS
@@ -1049,7 +1037,10 @@ def _validate_command_tokens(command: Sequence[str], label: str) -> tuple[str, .
     cmd_obj = cast(object, command)
     if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, Sequence):
         raise DafnyBenchError(f"{label} must be a non-empty sequence of non-empty args")
-    tokens = tuple(cast(Sequence[object], cmd_obj))
+    cmd_seq = cast(Sequence[object], cmd_obj)
+    if len(cmd_seq) == 0 or len(cmd_seq) > MAX_DAFNY_CMD_ARGS:
+        raise DafnyBenchError(f"{label} must contain 1 to {MAX_DAFNY_CMD_ARGS} non-empty args")
+    tokens = tuple(itertools.islice(cmd_seq, MAX_DAFNY_CMD_ARGS + 1))
     if not tokens or len(tokens) > MAX_DAFNY_CMD_ARGS:
         raise DafnyBenchError(f"{label} must contain 1 to {MAX_DAFNY_CMD_ARGS} non-empty args")
     validated: list[str] = []
@@ -1158,7 +1149,12 @@ def build_dafny_anti_vacuity_config(
     hostile_obj = cast(object, hostile_commands)
     if isinstance(hostile_obj, str | bytes) or not isinstance(hostile_obj, Sequence):
         raise DafnyBenchError("hostile_commands must be a sequence of command sequences")
-    raw_hostile = tuple(cast(Sequence[object], hostile_obj))
+    hostile_seq = cast(Sequence[object], hostile_obj)
+    if len(hostile_seq) > MAX_DAFNY_HOSTILE_COMMANDS:
+        raise DafnyBenchError(
+            f"hostile_commands exceeds maximum {MAX_DAFNY_HOSTILE_COMMANDS} entries"
+        )
+    raw_hostile = tuple(itertools.islice(hostile_seq, MAX_DAFNY_HOSTILE_COMMANDS + 1))
     if len(raw_hostile) > MAX_DAFNY_HOSTILE_COMMANDS:
         raise DafnyBenchError(
             f"hostile_commands exceeds maximum {MAX_DAFNY_HOSTILE_COMMANDS} entries"
@@ -1169,7 +1165,12 @@ def build_dafny_anti_vacuity_config(
     targets_obj = cast(object, expected_targets)
     if isinstance(targets_obj, str | bytes) or not isinstance(targets_obj, Sequence):
         raise DafnyBenchError("expected_targets must be a sequence of strings")
-    raw_targets = tuple(cast(Sequence[object], targets_obj))
+    targets_seq = cast(Sequence[object], targets_obj)
+    if len(targets_seq) > MAX_DAFNY_EXPECTED_TARGETS:
+        raise DafnyBenchError(
+            f"expected_targets exceeds maximum {MAX_DAFNY_EXPECTED_TARGETS} entries"
+        )
+    raw_targets = tuple(itertools.islice(targets_seq, MAX_DAFNY_EXPECTED_TARGETS + 1))
     if len(raw_targets) > MAX_DAFNY_EXPECTED_TARGETS:
         raise DafnyBenchError(
             f"expected_targets exceeds maximum {MAX_DAFNY_EXPECTED_TARGETS} entries"
@@ -1280,8 +1281,8 @@ def _run_git(
 ) -> str:
     if (
         type(timeout_seconds) not in (int, float)
-        or not math.isfinite(timeout_seconds)
         or not 0.0 < timeout_seconds <= MAX_DAFNY_GIT_TIMEOUT_SECONDS
+        or not math.isfinite(timeout_seconds)
     ):
         raise DafnyBenchError("Invalid git timeout_seconds")
     validated_args = _validate_command_tokens(args, "git args")
@@ -1293,6 +1294,7 @@ def _run_git(
     }
     try:
         with (
+            selectors.DefaultSelector() as selector,
             subprocess.Popen(
                 ["git", *validated_args],
                 cwd=repo,
@@ -1302,11 +1304,10 @@ def _run_git(
                 stderr=subprocess.PIPE,
                 env=env,
             ) as proc,
-            selectors.DefaultSelector() as selector,
         ):
-            assert proc.stdout is not None and proc.stderr is not None
-            stdout, stderr = bytearray(), bytearray()
             try:
+                assert proc.stdout is not None and proc.stderr is not None
+                stdout, stderr = bytearray(), bytearray()
                 selector.register(proc.stdout, selectors.EVENT_READ, stdout)
                 selector.register(proc.stderr, selectors.EVENT_READ, stderr)
                 while selector.get_map():

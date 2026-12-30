@@ -106,8 +106,8 @@ def normalize_metrics(stdout: bytes, counters: Mapping[str, int]) -> dict[str, i
     wall = parsed["verify_wall_s"]
     if (
         type(wall) not in (int, float)
+        or not 0.0 < wall <= MAX_VERIFY_WALL_SECONDS
         or not math.isfinite(wall)
-        or not 0.0 < float(wall) <= MAX_VERIFY_WALL_SECONDS
     ):
         raise FlashProveMirrorError("invalid verify_wall_s metric")
     result: dict[str, int | float] = {"verify_wall_s": wall}

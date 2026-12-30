@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
+import selectors
+import signal
 import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, overload
 
 import pytest
 from pydantic import ValidationError
@@ -50,53 +58,240 @@ def _make_fake_git(tmp_path: Path, body: str) -> Path:
     return bin_dir
 
 
+def _assert_pid_terminated(pid: int, *, wait_seconds: float = 1.5) -> None:
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    pytest.fail(f"grandchild pid {pid} survived process-group timeout cleanup")
+
+
+def _write_pipe_stream(payload: bytes) -> tuple[int, threading.Thread]:
+    read_fd, write_fd = os.pipe()
+
+    def _writer() -> None:
+        try:
+            with os.fdopen(write_fd, "wb") as handle:
+                handle.write(payload)
+        except BrokenPipeError:
+            pass
+
+    thread = threading.Thread(target=_writer, daemon=True)
+    thread.start()
+    return read_fd, thread
+
+
+def _write_fifo_stream(fifo_path: Path, payload: bytes) -> threading.Thread:
+    def _writer() -> None:
+        try:
+            with fifo_path.open("wb") as handle:
+                handle.write(payload)
+        except BrokenPipeError:
+            pass
+
+    thread = threading.Thread(target=_writer, daemon=True)
+    thread.start()
+    return thread
+
+
+class _HugeLazySeq(Sequence[str]):
+    """Lazy Sequence reporting huge length; any indexing fails the test."""
+
+    def __init__(self, length: int = 10**9) -> None:
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    @overload
+    def __getitem__(self, index: int) -> str: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[str]: ...
+
+    def __getitem__(self, index: int | slice) -> str | Sequence[str]:
+        raise AssertionError(f"must reject before iterating huge sequence (index={index!r})")
+
+
+class _LyingLenSeq(Sequence[str]):
+    """Sequence whose __len__ lies (returns 1) while __iter__ yields unbounded items."""
+
+    def __init__(self, item: str = "tok") -> None:
+        self._item = item
+        self.yielded = 0
+
+    def __len__(self) -> int:
+        return 1
+
+    def __iter__(self) -> Iterator[str]:
+        while True:
+            self.yielded += 1
+            yield self._item
+
+    @overload
+    def __getitem__(self, index: int) -> str: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[str]: ...
+
+    def __getitem__(self, index: int | slice) -> str | Sequence[str]:
+        if isinstance(index, slice):
+            return (self._item,)
+        return self._item
+
+
+class _HugeLazyList(list[str]):
+    """List subclass reporting huge length; iteration fails the test."""
+
+    def __len__(self) -> int:
+        return 10**9
+
+    def __iter__(self) -> Iterator[str]:
+        raise AssertionError("must reject huge list before iterating")
+
+
 # ---------------------------------------------------------------------------
 # 1. flashprove.py
 # ---------------------------------------------------------------------------
 
 
+def test_flashprove_import_through_symlinked_checkout(tmp_path: Path) -> None:
+    symlink_checkout = tmp_path / "symlink_checkout"
+    symlink_checkout.symlink_to(ROOT)
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(symlink_checkout / "src"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import swarmlab.adapters.flashprove as fp; print(len(fp.DEFAULT_VERIFIER_COMMAND))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert int(proc.stdout.strip()) == len(fp.DEFAULT_VERIFIER_COMMAND)
+
+
 @pytest.mark.parametrize("kind", ["leaf_symlink", "dir_symlink", "fifo", "traversal", "nul"])
-def test_flashprove_read_rejects_special_files_and_escapes(tmp_path: Path, kind: str) -> None:
-    real_yaml = tmp_path / "real.yaml"
-    real_yaml.write_text(FLASHPROVE_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
-    problem = fp.build_flashprove_cpu_verifier_problem(BASE_SHA)
-    real_lock = tmp_path / "real.lock.json"
-    real_lock.write_text(fp.render_problem_lock(problem), encoding="utf-8")
+def test_flashprove_internal_read_rejects_special_files_and_escapes(
+    tmp_path: Path, kind: str
+) -> None:
+    real_gate = tmp_path / "gate.py"
+    real_gate.write_text("print('ok')\n", encoding="utf-8")
 
     if kind == "leaf_symlink":
-        yaml_target = tmp_path / "link.yaml"
-        yaml_target.symlink_to(real_yaml)
-        lock_target = tmp_path / "link.lock.json"
-        lock_target.symlink_to(real_lock)
+        target = tmp_path / "link.py"
+        target.symlink_to(real_gate)
     elif kind == "dir_symlink":
         real_dir = tmp_path / "real_dir"
         real_dir.mkdir()
-        (real_dir / "r.yaml").write_text(real_yaml.read_text(encoding="utf-8"), encoding="utf-8")
-        (real_dir / "l.json").write_text(real_lock.read_text(encoding="utf-8"), encoding="utf-8")
+        (real_dir / "gate.py").write_text("print('ok')\n", encoding="utf-8")
         sym_dir = tmp_path / "sym_dir"
         sym_dir.symlink_to(real_dir)
-        yaml_target = sym_dir / "r.yaml"
-        lock_target = sym_dir / "l.json"
+        target = sym_dir / "gate.py"
     elif kind == "fifo":
-        yaml_target = tmp_path / "fifo.yaml"
-        lock_target = tmp_path / "fifo.json"
-        os.mkfifo(yaml_target)
-        os.mkfifo(lock_target)
+        target = tmp_path / "fifo.py"
+        os.mkfifo(target)
     elif kind == "traversal":
         sub = tmp_path / "sub"
         sub.mkdir()
-        yaml_target = sub / ".." / "real.yaml"
-        lock_target = sub / ".." / "real.lock.json"
+        target = sub / ".." / "gate.py"
     else:
-        yaml_target = tmp_path / "nul.yaml"
-        yaml_target.write_bytes(b"schema_version: 1\x00\n")
-        lock_target = tmp_path / "nul.json"
-        lock_target.write_bytes(b'{"kind": "x"}\x00')
+        target = tmp_path / "nul.py"
+        target.write_bytes(b"print('ok')\x00\n")
 
     with pytest.raises(fp.FlashProveAdapterError):
-        fp.parse_flashprove_results_yaml(yaml_target)
+        fp._read_utf8_bounded(target, fp.MAX_GATE_BYTES, "stdout gate", root=tmp_path)
+
+
+def test_flashprove_operator_paths_and_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yaml_text = FLASHPROVE_FIXTURE.read_text(encoding="utf-8")
+    real_yaml = tmp_path / "real.yaml"
+    real_yaml.write_text(yaml_text, encoding="utf-8")
+    problem = fp.build_flashprove_cpu_verifier_problem(BASE_SHA)
+    lock_text = fp.render_problem_lock(problem)
+    real_lock = tmp_path / "real.lock.json"
+    real_lock.write_text(lock_text, encoding="utf-8")
+
+    # Relative ../ path
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    assert fp.parse_flashprove_results_yaml(sub / ".." / "real.yaml").schema_version == 1
+    assert fp.verify_problem_lock(problem, sub / ".." / "real.lock.json").problem_id == (
+        problem.problem_id
+    )
+    monkeypatch.chdir(sub)
+    assert fp.verify_problem_lock(problem, Path("../real.lock.json")).problem_id == (
+        problem.problem_id
+    )
+    monkeypatch.undo()
+
+    # Symlinked parent directory and leaf symlink
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "r.yaml").write_text(yaml_text, encoding="utf-8")
+    (real_dir / "l.json").write_text(lock_text, encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    assert fp.parse_flashprove_results_yaml(sym_dir / "r.yaml").schema_version == 1
+    assert fp.verify_problem_lock(problem, sym_dir / "l.json").problem_id == problem.problem_id
+
+    leaf_link = tmp_path / "leaf.lock.json"
+    leaf_link.symlink_to(real_lock)
+    assert fp.verify_problem_lock(problem, leaf_link).problem_id == problem.problem_id
+
+    # /dev/fd pipe stream (valid and oversized)
+    read_fd, writer = _write_pipe_stream(lock_text.encode("utf-8"))
+    try:
+        assert fp.verify_problem_lock(problem, Path(f"/dev/fd/{read_fd}")).problem_id == (
+            problem.problem_id
+        )
+    finally:
+        os.close(read_fd)
+        writer.join(timeout=2.0)
+
+    big_fd, big_writer = _write_pipe_stream(b" " * (fp.MAX_LOCK_BYTES + 128))
+    try:
+        with pytest.raises(fp.FlashProveAdapterError, match="too large"):
+            fp.verify_problem_lock(problem, Path(f"/dev/fd/{big_fd}"))
+    finally:
+        os.close(big_fd)
+        big_writer.join(timeout=2.0)
+
+    # Named FIFO stream
+    fifo = tmp_path / "lock.fifo"
+    os.mkfifo(fifo)
+    fifo_writer = _write_fifo_stream(fifo, lock_text.encode("utf-8"))
+    try:
+        assert fp.verify_problem_lock(problem, fifo).problem_id == problem.problem_id
+    finally:
+        fifo_writer.join(timeout=2.0)
+
+    # Directory and NUL-byte payloads remain refused
     with pytest.raises(fp.FlashProveAdapterError):
-        fp.verify_problem_lock(problem, lock_target)
+        fp.verify_problem_lock(problem, real_dir)
+    nul_lock = tmp_path / "nul.json"
+    nul_lock.write_bytes(lock_text.encode("utf-8") + b"\x00")
+    with pytest.raises(fp.FlashProveAdapterError, match="NUL"):
+        fp.verify_problem_lock(problem, nul_lock)
+    nul_yaml = tmp_path / "nul.yaml"
+    nul_yaml.write_bytes(b"schema_version: 1\x00\n")
+    with pytest.raises(fp.FlashProveAdapterError, match="NUL"):
+        fp.parse_flashprove_results_yaml(nul_yaml)
 
 
 def test_flashprove_yaml_line_event_key_and_float_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,6 +361,7 @@ def test_flashprove_numeric_and_command_bounds() -> None:
         float("nan"),
         float("inf"),
         fp.MAX_BASELINE_METRIC + 1.0,
+        10**400,
         cast(Any, True),
     ):
         with pytest.raises(fp.FlashProveAdapterError):
@@ -175,9 +371,29 @@ def test_flashprove_numeric_and_command_bounds() -> None:
         with pytest.raises(fp.FlashProveAdapterError):
             fp.build_flashprove_cpu_verifier_problem(BASE_SHA, repo_url=bad_url)
 
+    # Valid 62-token child command round-trips cleanly when already gated.
+    child_62 = tuple(f"arg{i}" for i in range(62))
+    gated = fp.build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=child_62)
+    roundtripped = fp.build_flashprove_cpu_verifier_problem(
+        BASE_SHA, verifier_command=gated.verifier.command
+    )
+    assert roundtripped.verifier.command == gated.verifier.command
+    assert len(roundtripped.verifier.command) == len(fp._GATE_COMMAND) + 62
+
+    # Gate prefix with zero child tokens or >64 child tokens is rejected.
+    with pytest.raises(fp.FlashProveAdapterError):
+        fp.build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=fp._GATE_COMMAND)
     too_many_args = tuple(f"arg{i}" for i in range(fp.MAX_VERIFIER_COMMAND_ARGS + 1))
     with pytest.raises(fp.FlashProveAdapterError):
         fp.build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=too_many_args)
+    with pytest.raises(fp.FlashProveAdapterError):
+        fp.build_flashprove_cpu_verifier_problem(
+            BASE_SHA, verifier_command=(*fp._GATE_COMMAND, *too_many_args)
+        )
+    with pytest.raises(fp.FlashProveAdapterError):
+        fp.build_flashprove_cpu_verifier_problem(
+            BASE_SHA, verifier_command=cast(Any, _HugeLazyList())
+        )
 
     with pytest.raises(fp.FlashProveAdapterError):
         fp.build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=("python3", "bad\x00"))
@@ -316,6 +532,14 @@ def test_flashprove_mirror_normalize_metrics_bounds() -> None:
     with pytest.raises(mirror.FlashProveMirrorError, match="verify_wall_s"):
         mirror.normalize_metrics((json.dumps(extreme_wall) + "\n").encode("utf-8"), {})
 
+    huge_int_wall = {
+        **_MIRROR_METRICS,
+        "verify_wall_s": 10**400,
+        "verify_wall_max_s": 10**400,
+    }
+    with pytest.raises(mirror.FlashProveMirrorError):
+        mirror.normalize_metrics((json.dumps(huge_int_wall) + "\n").encode("utf-8"), {})
+
     for bad_counters in (
         cast(Any, [("ops", 1)]),
         {"ops": 1, "instructions": 2, "extra": 3},
@@ -333,35 +557,159 @@ def test_flashprove_mirror_normalize_metrics_bounds() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["leaf_symlink", "dir_symlink", "fifo", "traversal", "nul"])
-def test_lean4_load_lock_rejects_special_files_and_escapes(tmp_path: Path, kind: str) -> None:
+def test_lean4_operator_paths_streams_and_repo_internal_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lock_text = lean4.render_lean4_pack_lock()
+    expected = lean4.build_lean4_pack_lock()
     real_lock = tmp_path / "lock.json"
     real_lock.write_text(lock_text, encoding="utf-8")
 
-    if kind == "leaf_symlink":
-        target = tmp_path / "link.json"
-        target.symlink_to(real_lock)
-    elif kind == "dir_symlink":
-        real_dir = tmp_path / "real_dir"
-        real_dir.mkdir()
-        (real_dir / "lock.json").write_text(lock_text, encoding="utf-8")
-        sym_dir = tmp_path / "sym_dir"
-        sym_dir.symlink_to(real_dir)
-        target = sym_dir / "lock.json"
-    elif kind == "fifo":
-        target = tmp_path / "fifo.json"
-        os.mkfifo(target)
-    elif kind == "traversal":
-        sub = tmp_path / "sub"
-        sub.mkdir()
-        target = sub / ".." / "lock.json"
-    else:
-        target = tmp_path / "nul.json"
-        target.write_bytes(lock_text.encode("utf-8") + b"\x00")
+    # Relative ../ lock path
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    assert lean4.load_lean4_pack_lock(sub / ".." / "lock.json") == expected
+    monkeypatch.chdir(sub)
+    assert lean4.load_lean4_pack_lock(Path("../lock.json")) == expected
+    monkeypatch.undo()
 
+    # Symlinked parent directory and leaf symlink
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "lock.json").write_text(lock_text, encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    assert lean4.load_lean4_pack_lock(sym_dir / "lock.json") == expected
+    leaf_link = tmp_path / "link.json"
+    leaf_link.symlink_to(real_lock)
+    assert lean4.load_lean4_pack_lock(leaf_link) == expected
+
+    # /dev/fd pipe stream (valid and oversized) and named FIFO
+    read_fd, writer = _write_pipe_stream(lock_text.encode("utf-8"))
+    try:
+        assert lean4.load_lean4_pack_lock(Path(f"/dev/fd/{read_fd}")) == expected
+    finally:
+        os.close(read_fd)
+        writer.join(timeout=2.0)
+
+    big_fd, big_writer = _write_pipe_stream(b" " * (lean4.MAX_LOCK_BYTES + 128))
+    try:
+        with pytest.raises(lean4.Lean4BenchError, match="oversized"):
+            lean4.load_lean4_pack_lock(Path(f"/dev/fd/{big_fd}"))
+    finally:
+        os.close(big_fd)
+        big_writer.join(timeout=2.0)
+
+    fifo = tmp_path / "lock.fifo"
+    os.mkfifo(fifo)
+    fifo_writer = _write_fifo_stream(fifo, lock_text.encode("utf-8"))
+    try:
+        assert lean4.load_lean4_pack_lock(fifo) == expected
+    finally:
+        fifo_writer.join(timeout=2.0)
+
+    # Directory and NUL-byte payload remain refused
     with pytest.raises(lean4.Lean4BenchError):
-        lean4.load_lean4_pack_lock(target)
+        lean4.load_lean4_pack_lock(real_dir)
+    nul_lock = tmp_path / "nul.json"
+    nul_lock.write_bytes(lock_text.encode("utf-8") + b"\x00")
+    with pytest.raises(lean4.Lean4BenchError, match="NUL"):
+        lean4.load_lean4_pack_lock(nul_lock)
+
+    # Operator CLI `lock --out` with ../ and symlinked parent dir
+    out_dir = tmp_path / "out_dir"
+    out_dir.mkdir()
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(out_dir)
+    assert lean4.main(["lock", "--out", str(sub / ".." / "out_dir" / "rel.lock.json")]) == 0
+    assert lean4.load_lean4_pack_lock(out_dir / "rel.lock.json") == expected
+    assert lean4.main(["lock", "--out", str(sym_out / "sym.lock.json")]) == 0
+    assert lean4.load_lean4_pack_lock(out_dir / "sym.lock.json") == expected
+
+    # Operator `--repo-root` allows ../ and symlinked parent dir, while refusing leaf symlink root
+    # and repo-internal symlinks/FIFOs.
+    task = lean4.list_lean4_proof_tasks()[0]
+    repo_container = tmp_path / "repos"
+    repo_container.mkdir()
+    repo, _ = lean4.materialize_lean4_task_repo(task, repo_container / "valid_repo")
+    (repo / task.file_path).write_text(task.reference_solution, encoding="utf-8")
+    sym_parent = tmp_path / "sym_repos"
+    sym_parent.symlink_to(repo_container)
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.symlink_to(repo)
+    assert lean4._candidate(sub / ".." / "repos" / "valid_repo", task) == task.reference_solution
+    assert lean4._candidate(sym_parent / "valid_repo", task) == task.reference_solution
+    with pytest.raises(OSError):
+        lean4._candidate(sym_repo, task)
+    assert lean4.verify_lean4_submission(task, sym_repo)["verdict"] == "fail"
+    fake_lean = tmp_path / "fake_lean.sh"
+    fake_lean.write_text(
+        f'#!/bin/sh\nprintf "\'%s\' does not depend on any axioms\\n" "{task.theorem_name}"\n',
+        encoding="utf-8",
+    )
+    fake_lean.chmod(0o700)
+    assert (
+        lean4.main(
+            [
+                "verify",
+                "--task",
+                task.task_id,
+                "--repo-root",
+                str(sub / ".." / "repos" / "valid_repo"),
+                "--lean-cmd",
+                str(fake_lean),
+            ]
+        )
+        == 0
+    )
+    assert (
+        lean4.main(
+            [
+                "verify",
+                "--task",
+                task.task_id,
+                "--repo-root",
+                str(sym_parent / "valid_repo"),
+                "--lean-cmd",
+                str(fake_lean),
+            ]
+        )
+        == 0
+    )
+
+    secret = tmp_path / "outside.lean"
+    secret.write_text(task.reference_solution, encoding="utf-8")
+
+    # Repo-internal leaf symlink refused
+    leaf_repo, _ = lean4.materialize_lean4_task_repo(task, tmp_path / "leaf_sym_repo")
+    target_file = leaf_repo / task.file_path
+    target_file.unlink()
+    target_file.symlink_to(secret)
+    with pytest.raises(OSError):
+        lean4._candidate(leaf_repo, task)
+    assert lean4.verify_lean4_submission(task, leaf_repo)["verdict"] == "fail"
+
+    # Repo-internal directory symlink refused
+    dir_repo, _ = lean4.materialize_lean4_task_repo(task, tmp_path / "dir_sym_repo")
+    ext_lean_dir = tmp_path / "ext_lean"
+    ext_lean_dir.mkdir()
+    (ext_lean_dir / Path(task.file_path).name).write_text(task.reference_solution, encoding="utf-8")
+    for item in (dir_repo / "Lean4Bench").iterdir():
+        item.unlink()
+    (dir_repo / "Lean4Bench").rmdir()
+    (dir_repo / "Lean4Bench").symlink_to(ext_lean_dir)
+    with pytest.raises(OSError):
+        lean4._candidate(dir_repo, task)
+    assert lean4.verify_lean4_submission(task, dir_repo)["verdict"] == "fail"
+
+    # Repo-internal FIFO refused
+    fifo_repo, _ = lean4.materialize_lean4_task_repo(task, tmp_path / "fifo_repo")
+    fifo_target = fifo_repo / task.file_path
+    fifo_target.unlink()
+    os.mkfifo(fifo_target)
+    with pytest.raises(lean4.Lean4BenchError, match="regular"):
+        lean4._candidate(fifo_repo, task)
+    assert lean4.verify_lean4_submission(task, fifo_repo)["verdict"] == "fail"
 
 
 def test_lean4_lock_json_and_source_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -412,11 +760,20 @@ def test_lean4_command_timeout_and_write_cleanup(
     assert stat.S_IMODE((repo / task.file_path).stat().st_mode) == 0o600
     assert stat.S_IMODE((repo / "lakefile.toml").stat().st_mode) == 0o600
 
+    # Round-tripping Lean's own default verifier command (~14-16 KiB -c script) succeeds.
+    default_spec = lean4.build_lean4_problem_spec(task)
+    assert len(default_spec.verifier.command[-1]) > 4_096
+    roundtripped = lean4.build_lean4_problem_spec(
+        task, verifier_command=default_spec.verifier.command
+    )
+    assert roundtripped.verifier.command == default_spec.verifier.command
+
     for bad_cmd in (
         cast(Any, "lean"),
         (),
         ("",),
         ("lean", "a\x00b"),
+        ("lean", "x" * (lean4.MAX_CMD_ARG_CHARS + 1)),
         tuple(f"a{i}" for i in range(lean4.MAX_CMD_ARGS + 1)),
     ):
         with pytest.raises(lean4.Lean4BenchError):
@@ -432,10 +789,13 @@ def test_lean4_command_timeout_and_write_cleanup(
         float("nan"),
         float("inf"),
         lean4.MAX_TIMEOUT_SECONDS + 1.0,
+        10**400,
         cast(Any, True),
     ):
         with pytest.raises(lean4.Lean4BenchError):
             lean4.verify_lean4_submission(task, repo, timeout_seconds=bad_timeout)
+        with pytest.raises(lean4.Lean4BenchError):
+            lean4._run(("true",), repo, bad_timeout)
 
     assert (
         lean4.main(
@@ -481,12 +841,37 @@ def test_lean4_materialize_symlink_escape_and_git_bounds(
         lean4.materialize_lean4_task_repo(task, escape / "nested" / "repo")
     assert list(victim.iterdir()) == []
 
-    # Bounded git timeout and output cap with process-group cleanup.
-    slow_bin = _make_fake_git(tmp_path / "slow", "sleep 20 & wait")
+    # Bounded git timeout and output cap with verified grandchild process-group cleanup.
+    for bad_git_timeout in (0.0, -1.0, float("nan"), float("inf"), 10**400, cast(Any, True)):
+        with pytest.raises(lean4.Lean4BenchError, match="timeout"):
+            lean4._run_git(tmp_path, ("status",), timeout_seconds=bad_git_timeout)
+
+    pid_file = tmp_path / "lean4_grandchild.pid"
+    slow_bin = _make_fake_git(
+        tmp_path / "slow",
+        f'sleep 30 </dev/null >/dev/null 2>&1 &\nprintf "%s\\n" "$!" > "{pid_file}.tmp"\nmv "{pid_file}.tmp" "{pid_file}"\nwait',
+    )
     monkeypatch.setenv("PATH", f"{slow_bin}:{os.defpath}")
-    monkeypatch.setattr(lean4, "MAX_GIT_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(lean4, "MAX_GIT_TIMEOUT_SECONDS", 1.0)
     with pytest.raises(lean4.Lean4BenchError, match="timeout"):
-        lean4._run_git(tmp_path, ("status",), timeout_seconds=0.1)
+        lean4._run_git(tmp_path, ("status",), timeout_seconds=0.35)
+    assert pid_file.exists(), "grandchild sleep process did not start before timeout"
+    _assert_pid_terminated(int(pid_file.read_text(encoding="utf-8").strip()))
+    monkeypatch.undo()
+
+    # Simultaneous 200 KiB stdout + 200 KiB stderr drains cleanly without pipe deadlock.
+    dual_bin = _make_fake_git(
+        tmp_path / "dual_lean4",
+        (
+            "dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\\0' 'a'\n"
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'e' >&2\n"
+            "dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\\0' 'a'"
+        ),
+    )
+    monkeypatch.setenv("PATH", f"{dual_bin}:{os.defpath}")
+    drained = lean4._run_git(tmp_path, ("status",), timeout_seconds=5.0)
+    assert len(drained) == 200 * 1024
+    assert drained == "a" * (200 * 1024)
     monkeypatch.undo()
 
     noisy_bin = _make_fake_git(tmp_path / "noisy", "yes x")
@@ -501,35 +886,62 @@ def test_lean4_materialize_symlink_escape_and_git_bounds(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["leaf_symlink", "dir_symlink", "fifo", "traversal", "nul"])
-def test_dafny_load_lock_rejects_special_files_and_escapes(tmp_path: Path, kind: str) -> None:
-    lock_text = dafny.render_dafny_pack_lock(dafny.build_dafny_pack_lock())
+def test_dafny_operator_paths_and_streams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = dafny.build_dafny_pack_lock()
+    lock_text = dafny.render_dafny_pack_lock(expected)
     real_lock = tmp_path / "lock.json"
     real_lock.write_text(lock_text, encoding="utf-8")
 
-    if kind == "leaf_symlink":
-        target = tmp_path / "link.json"
-        target.symlink_to(real_lock)
-    elif kind == "dir_symlink":
-        real_dir = tmp_path / "real_dir"
-        real_dir.mkdir()
-        (real_dir / "lock.json").write_text(lock_text, encoding="utf-8")
-        sym_dir = tmp_path / "sym_dir"
-        sym_dir.symlink_to(real_dir)
-        target = sym_dir / "lock.json"
-    elif kind == "fifo":
-        target = tmp_path / "fifo.json"
-        os.mkfifo(target)
-    elif kind == "traversal":
-        sub = tmp_path / "sub"
-        sub.mkdir()
-        target = sub / ".." / "lock.json"
-    else:
-        target = tmp_path / "nul.json"
-        target.write_bytes(lock_text.encode("utf-8") + b"\x00")
+    # Relative ../ lock path
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    assert dafny.load_dafny_pack_lock(sub / ".." / "lock.json") == expected
+    monkeypatch.chdir(sub)
+    assert dafny.load_dafny_pack_lock(Path("../lock.json")) == expected
+    monkeypatch.undo()
 
+    # Symlinked parent directory and leaf symlink
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "lock.json").write_text(lock_text, encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    assert dafny.load_dafny_pack_lock(sym_dir / "lock.json") == expected
+    leaf_link = tmp_path / "link.json"
+    leaf_link.symlink_to(real_lock)
+    assert dafny.load_dafny_pack_lock(leaf_link) == expected
+
+    # /dev/fd pipe stream (valid and oversized) and named FIFO
+    read_fd, writer = _write_pipe_stream(lock_text.encode("utf-8"))
+    try:
+        assert dafny.load_dafny_pack_lock(Path(f"/dev/fd/{read_fd}")) == expected
+    finally:
+        os.close(read_fd)
+        writer.join(timeout=2.0)
+
+    big_fd, big_writer = _write_pipe_stream(b" " * (dafny.MAX_DAFNY_LOCK_BYTES + 128))
+    try:
+        with pytest.raises(dafny.DafnyBenchError, match="exceeds"):
+            dafny.load_dafny_pack_lock(Path(f"/dev/fd/{big_fd}"))
+    finally:
+        os.close(big_fd)
+        big_writer.join(timeout=2.0)
+
+    fifo = tmp_path / "lock.fifo"
+    os.mkfifo(fifo)
+    fifo_writer = _write_fifo_stream(fifo, lock_text.encode("utf-8"))
+    try:
+        assert dafny.load_dafny_pack_lock(fifo) == expected
+    finally:
+        fifo_writer.join(timeout=2.0)
+
+    # Directory and NUL-byte payload remain refused
     with pytest.raises(dafny.DafnyBenchError):
-        dafny.load_dafny_pack_lock(target)
+        dafny.load_dafny_pack_lock(real_dir)
+    nul_lock = tmp_path / "nul.json"
+    nul_lock.write_bytes(lock_text.encode("utf-8") + b"\x00")
+    with pytest.raises(dafny.DafnyBenchError, match="NUL"):
+        dafny.load_dafny_pack_lock(nul_lock)
 
 
 def test_dafny_lock_json_and_spec_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -634,23 +1046,45 @@ def test_dafny_materialize_symlink_atomic_and_git_bounds(
         os.close(dir_fd)
     monkeypatch.undo()
 
-    # Bounded git timeout and output cap with process-group cleanup.
+    # Bounded git timeout and output cap with verified grandchild process-group cleanup.
     for bad_timeout in (
         0.0,
         -1.0,
         float("nan"),
         float("inf"),
         dafny.MAX_DAFNY_GIT_TIMEOUT_SECONDS + 1.0,
+        10**400,
         cast(Any, True),
     ):
         with pytest.raises(dafny.DafnyBenchError, match="timeout"):
             dafny._run_git(tmp_path, ("status",), timeout_seconds=bad_timeout)
 
-    slow_bin = _make_fake_git(tmp_path / "slow_dafny", "sleep 20 & wait")
+    pid_file = tmp_path / "dafny_grandchild.pid"
+    slow_bin = _make_fake_git(
+        tmp_path / "slow_dafny",
+        f'sleep 30 </dev/null >/dev/null 2>&1 &\nprintf "%s\\n" "$!" > "{pid_file}.tmp"\nmv "{pid_file}.tmp" "{pid_file}"\nwait',
+    )
     monkeypatch.setenv("PATH", f"{slow_bin}:{os.defpath}")
-    monkeypatch.setattr(dafny, "MAX_DAFNY_GIT_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(dafny, "MAX_DAFNY_GIT_TIMEOUT_SECONDS", 1.0)
     with pytest.raises(dafny.DafnyBenchError, match="timed out"):
-        dafny._run_git(tmp_path, ("status",), timeout_seconds=0.1)
+        dafny._run_git(tmp_path, ("status",), timeout_seconds=0.35)
+    assert pid_file.exists(), "grandchild sleep process did not start before timeout"
+    _assert_pid_terminated(int(pid_file.read_text(encoding="utf-8").strip()))
+    monkeypatch.undo()
+
+    # Simultaneous 200 KiB stdout + 200 KiB stderr drains cleanly without pipe deadlock.
+    dual_bin = _make_fake_git(
+        tmp_path / "dual_dafny",
+        (
+            "dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\\0' 'a'\n"
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'e' >&2\n"
+            "dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\\0' 'a'"
+        ),
+    )
+    monkeypatch.setenv("PATH", f"{dual_bin}:{os.defpath}")
+    drained = dafny._run_git(tmp_path, ("status",), timeout_seconds=5.0)
+    assert len(drained) == 200 * 1024
+    assert drained == "a" * (200 * 1024)
     monkeypatch.undo()
 
     noisy_bin = _make_fake_git(tmp_path / "noisy_dafny", "yes x")
@@ -658,3 +1092,225 @@ def test_dafny_materialize_symlink_atomic_and_git_bounds(
     monkeypatch.setattr(dafny, "MAX_DAFNY_GIT_OUTPUT_BYTES", 256)
     with pytest.raises(dafny.DafnyBenchError, match="output limit"):
         dafny._run_git(tmp_path, ("status",), timeout_seconds=2.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-adapter parser, cardinality, selector-order, and line-count bounds
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("loader", "max_depth"),
+    [
+        (fp._loads_json_bounded, fp.MAX_JSON_DEPTH),
+        (lean4._loads_json_bounded, lean4.MAX_JSON_DEPTH),
+        (dafny._loads_json_bounded, dafny.MAX_DAFNY_JSON_DEPTH),
+    ],
+)
+def test_loads_json_bounded_direct_guards(loader: Callable[..., object], max_depth: int) -> None:
+    # (a) Finite float check on overflowed literals that stdlib json.loads would accept as inf
+    for payload in ('{"x": 1e999}', '{"x": -1e999}'):
+        with pytest.raises(ValueError, match="non-finite JSON float"):
+            loader(payload)
+
+    # (b) NaN / Infinity constants that stdlib json.loads would accept by default
+    for payload in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+        with pytest.raises(ValueError, match="non-finite JSON constant"):
+            loader(payload)
+
+    # (c) JSON depth cap (exact cap passes; cap + 1 fails with depth error; quoted brackets ignored)
+    at_limit = "[" * max_depth + "0" + "]" * max_depth
+    assert loader(at_limit) is not None
+    over_limit = "[" * (max_depth + 1) + "0" + "]" * (max_depth + 1)
+    with pytest.raises(ValueError, match="JSON depth limit exceeded"):
+        loader(over_limit)
+    quoted_brackets = '{"s": "' + "[" * (max_depth + 5) + '"}'
+    assert loader(quoted_brackets) == {"s": "[" * (max_depth + 5)}
+
+    # Duplicate key and key count caps
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        loader('{"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="JSON key limit exceeded"):
+        loader('{"a": 1, "b": 2, "c": 3}', max_keys=2)
+
+
+def test_lazy_sequence_cardinality_rejected_before_materialization() -> None:
+    task = dafny.list_dafny_repair_tasks()[0]
+
+    with pytest.raises(lean4.Lean4BenchError):
+        lean4._validate_command(_HugeLazySeq(), "cmd")
+    lying_lean = _LyingLenSeq()
+    with pytest.raises(lean4.Lean4BenchError):
+        lean4._validate_command(lying_lean, "cmd")
+    assert lying_lean.yielded <= lean4.MAX_CMD_ARGS + 2
+
+    with pytest.raises(dafny.DafnyBenchError, match="Pack task count"):
+        dafny.build_dafny_pack_lock(cast(Any, _HugeLazySeq()))
+    lying_tasks = _LyingLenSeq()
+    with pytest.raises(dafny.DafnyBenchError, match="Pack task count"):
+        dafny.build_dafny_pack_lock(cast(Any, lying_tasks))
+    assert lying_tasks.yielded <= dafny.MAX_DAFNY_TASK_COUNT + 2
+
+    with pytest.raises(dafny.DafnyBenchError):
+        dafny._validate_command_tokens(_HugeLazySeq(), "cmd")
+    lying_cmd = _LyingLenSeq()
+    with pytest.raises(dafny.DafnyBenchError):
+        dafny._validate_command_tokens(lying_cmd, "cmd")
+    assert lying_cmd.yielded <= dafny.MAX_DAFNY_CMD_ARGS + 2
+
+    with pytest.raises(dafny.DafnyBenchError, match="hostile_commands"):
+        dafny.build_dafny_anti_vacuity_config(task, hostile_commands=cast(Any, _HugeLazySeq()))
+    lying_hostile = _LyingLenSeq()
+    with pytest.raises(dafny.DafnyBenchError, match="hostile_commands"):
+        dafny.build_dafny_anti_vacuity_config(task, hostile_commands=cast(Any, lying_hostile))
+    assert lying_hostile.yielded <= dafny.MAX_DAFNY_HOSTILE_COMMANDS + 2
+
+    with pytest.raises(dafny.DafnyBenchError, match="expected_targets"):
+        dafny.build_dafny_anti_vacuity_config(task, expected_targets=_HugeLazySeq())
+    lying_targets = _LyingLenSeq()
+    with pytest.raises(dafny.DafnyBenchError, match="expected_targets"):
+        dafny.build_dafny_anti_vacuity_config(task, expected_targets=lying_targets)
+    assert lying_targets.yielded <= dafny.MAX_DAFNY_EXPECTED_TARGETS + 2
+
+
+def test_selector_creation_failure_never_spawns_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fail_selector() -> object:
+        raise OSError("too many open files")
+
+    def _forbid_popen(*args: object, **kwargs: object) -> object:
+        raise AssertionError(
+            f"subprocess.Popen must not run after selector failure: {args} {kwargs}"
+        )
+
+    monkeypatch.setattr(selectors, "DefaultSelector", _fail_selector)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_popen)
+
+    with pytest.raises(lean4.Lean4BenchError, match="git execution failed"):
+        lean4._run_git(tmp_path, ("status",))
+    with pytest.raises(OSError, match="too many open files"):
+        lean4._run(("true",), tmp_path, 1.0)
+    with pytest.raises(dafny.DafnyBenchError, match="too many open files"):
+        dafny._run_git(tmp_path, ("status",))
+
+
+def test_exact_line_count_boundaries_terminated_unterminated_and_cr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # flashprove lock lines
+    problem = fp.build_flashprove_cpu_verifier_problem(BASE_SHA)
+    fp_lock_text = fp.render_problem_lock(problem)
+    fp_lines = len(fp_lock_text.splitlines())
+    fp_terminated = tmp_path / "fp_term.json"
+    fp_terminated.write_text(fp_lock_text, encoding="utf-8")
+    fp_unterminated = tmp_path / "fp_unterm.json"
+    fp_unterminated.write_text(fp_lock_text.rstrip("\n"), encoding="utf-8")
+    fp_over_term = tmp_path / "fp_over_term.json"
+    fp_over_term.write_text(fp_lock_text + "\n", encoding="utf-8")
+    fp_over_unterm = tmp_path / "fp_over_unterm.json"
+    fp_over_unterm.write_text(fp_lock_text + " ", encoding="utf-8")
+    fp_cr_over = tmp_path / "fp_cr_over.json"
+    fp_cr_over.write_bytes(b"{\r" + (b"\r" * fp_lines) + b"}")
+
+    monkeypatch.setattr(fp, "MAX_LOCK_LINES", fp_lines)
+    assert fp.verify_problem_lock(problem, fp_terminated).problem_id == problem.problem_id
+    assert fp.verify_problem_lock(problem, fp_unterminated).problem_id == problem.problem_id
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.verify_problem_lock(problem, fp_over_term)
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.verify_problem_lock(problem, fp_over_unterm)
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.verify_problem_lock(problem, fp_cr_over)
+    monkeypatch.undo()
+
+    # flashprove YAML lines
+    yaml_text = FLASHPROVE_FIXTURE.read_text(encoding="utf-8")
+    yaml_lines = len(yaml_text.splitlines())
+    monkeypatch.setattr(fp, "MAX_YAML_LINES", yaml_lines)
+    assert fp.parse_flashprove_results_yaml(yaml_text).schema_version == 1
+    assert fp.parse_flashprove_results_yaml(yaml_text.rstrip("\n")).schema_version == 1
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.parse_flashprove_results_yaml(yaml_text + "\n")
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.parse_flashprove_results_yaml(yaml_text + "# extra")
+    with pytest.raises(fp.FlashProveAdapterError, match="lines"):
+        fp.parse_flashprove_results_yaml("\r" * (yaml_lines + 1))
+    monkeypatch.undo()
+
+    # lean4 lock lines and source lines
+    lean_lock_text = lean4.render_lean4_pack_lock()
+    lean_lock_lines = len(lean_lock_text.splitlines())
+    lean_term = tmp_path / "lean_term.json"
+    lean_term.write_text(lean_lock_text, encoding="utf-8")
+    lean_unterm = tmp_path / "lean_unterm.json"
+    lean_unterm.write_text(lean_lock_text.rstrip("\n"), encoding="utf-8")
+    lean_over = tmp_path / "lean_over.json"
+    lean_over.write_text(lean_lock_text + "\n", encoding="utf-8")
+    lean_cr = tmp_path / "lean_cr.json"
+    lean_cr.write_bytes(b"{\r" + (b"\r" * lean_lock_lines) + b"}")
+
+    monkeypatch.setattr(lean4, "MAX_LOCK_LINES", lean_lock_lines)
+    assert lean4.load_lean4_pack_lock(lean_term) == lean4.build_lean4_pack_lock()
+    assert lean4.load_lean4_pack_lock(lean_unterm) == lean4.build_lean4_pack_lock()
+    with pytest.raises(lean4.Lean4BenchError, match="line count"):
+        lean4.load_lean4_pack_lock(lean_over)
+    with pytest.raises(lean4.Lean4BenchError, match="line count"):
+        lean4.load_lean4_pack_lock(lean_cr)
+    monkeypatch.undo()
+
+    lean_task = lean4.list_lean4_proof_tasks()[0]
+    ref_lines = len(lean_task.reference_solution.splitlines())
+    monkeypatch.setattr(lean4, "MAX_SOURCE_LINES", ref_lines)
+    assert lean4.inspect_lean4_source(lean_task.reference_solution, lean_task) == ()
+    assert lean4.inspect_lean4_source(lean_task.reference_solution.rstrip("\n"), lean_task) == ()
+    assert lean4.render_lean4_unified_diff(lean_task, lean_task.reference_solution)
+    assert lean4.render_lean4_unified_diff(lean_task, lean_task.reference_solution.rstrip("\n"))
+    assert lean4.inspect_lean4_source(lean_task.reference_solution + "\n", lean_task) == (
+        "invalid source size or content",
+    )
+    assert lean4.inspect_lean4_source(lean_task.reference_solution + " ", lean_task) == (
+        "invalid source size or content",
+    )
+    assert lean4.inspect_lean4_source("\r" * (ref_lines + 1), lean_task) == (
+        "invalid source size or content",
+    )
+    with pytest.raises(lean4.Lean4BenchError, match="bounds"):
+        lean4.render_lean4_unified_diff(lean_task, lean_task.reference_solution + "\n")
+    with pytest.raises(lean4.Lean4BenchError, match="bounds"):
+        lean4.render_lean4_unified_diff(lean_task, "\r" * (ref_lines + 1))
+    monkeypatch.undo()
+
+    # dafny lock lines and source lines
+    dafny_lock = dafny.build_dafny_pack_lock()
+    dafny_lock_text = dafny.render_dafny_pack_lock(dafny_lock)
+    dafny_lock_lines = len(dafny_lock_text.splitlines())
+    dafny_term = tmp_path / "dafny_term.json"
+    dafny_term.write_text(dafny_lock_text, encoding="utf-8")
+    dafny_unterm = tmp_path / "dafny_unterm.json"
+    dafny_unterm.write_text(dafny_lock_text.rstrip("\n"), encoding="utf-8")
+    dafny_over = tmp_path / "dafny_over.json"
+    dafny_over.write_text(dafny_lock_text + "\n", encoding="utf-8")
+    dafny_cr = tmp_path / "dafny_cr.json"
+    dafny_cr.write_bytes(b"{\r" + (b"\r" * dafny_lock_lines) + b"}")
+
+    monkeypatch.setattr(dafny, "MAX_DAFNY_LOCK_LINES", dafny_lock_lines)
+    assert dafny.load_dafny_pack_lock(dafny_term) == dafny_lock
+    assert dafny.load_dafny_pack_lock(dafny_unterm) == dafny_lock
+    with pytest.raises(dafny.DafnyBenchError, match="lines"):
+        dafny.load_dafny_pack_lock(dafny_over)
+    with pytest.raises(dafny.DafnyBenchError, match="lines"):
+        dafny.load_dafny_pack_lock(dafny_cr)
+    monkeypatch.undo()
+
+    dafny_task = dafny.list_dafny_repair_tasks()[0]
+    dafny_ref_lines = len(dafny_task.reference_solution.splitlines())
+    monkeypatch.setattr(dafny, "MAX_DAFNY_SOURCE_LINES", dafny_ref_lines)
+    assert dafny.render_dafny_unified_diff(dafny_task, dafny_task.reference_solution)
+    assert dafny.render_dafny_unified_diff(dafny_task, dafny_task.reference_solution.rstrip("\n"))
+    with pytest.raises(dafny.DafnyBenchError, match="lines"):
+        dafny.render_dafny_unified_diff(dafny_task, dafny_task.reference_solution + "\n")
+    with pytest.raises(dafny.DafnyBenchError, match="lines"):
+        dafny.render_dafny_unified_diff(dafny_task, dafny_task.reference_solution + " ")
+    with pytest.raises(dafny.DafnyBenchError, match="lines"):
+        dafny.render_dafny_unified_diff(dafny_task, "\r" * (dafny_ref_lines + 1))

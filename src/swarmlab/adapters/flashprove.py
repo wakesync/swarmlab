@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import itertools
 import json
 import math
 import operator
@@ -296,13 +297,54 @@ def _read_utf8_bounded(path: Path, max_bytes: int, label: str, *, root: Path | N
         raise FlashProveAdapterError(f"{label} is not valid UTF-8") from exc
 
 
+def _read_operator_utf8_bounded(path: Path, max_bytes: int, label: str) -> str:
+    """Read at most ``max_bytes`` UTF-8 bytes from an operator-supplied file or stream."""
+    path_obj = cast(object, path)
+    if not isinstance(path_obj, Path):
+        raise FlashProveAdapterError(f"{label} path must be a Path")
+    if isinstance(max_bytes, bool) or max_bytes < 1 or max_bytes > MAX_RESULTS_BYTES:
+        raise FlashProveAdapterError(f"invalid read limit for {label}")
+    raw_path = os.fsdecode(path_obj)
+    if not raw_path or "\x00" in raw_path or path_obj.name in ("", ".", ".."):
+        raise FlashProveAdapterError(f"unsafe {label} path")
+    if len(path_obj.parts) > MAX_PATH_PARTS:
+        raise FlashProveAdapterError(f"{label} path exceeds maximum depth")
+
+    try:
+        fd = os.open(path_obj, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode):
+                if info.st_size > max_bytes:
+                    raise FlashProveAdapterError(f"{label} is too large")
+            elif not stat.S_ISFIFO(info.st_mode):
+                raise FlashProveAdapterError(f"{label} must be a regular file or stream")
+            raw = stream.read(max_bytes + 1)
+    except FlashProveAdapterError:
+        raise
+    except OSError as exc:
+        raise FlashProveAdapterError(f"cannot read {label}: {type(exc).__name__}") from exc
+    if len(raw) > max_bytes:
+        raise FlashProveAdapterError(f"{label} is too large")
+    if b"\x00" in raw:
+        raise FlashProveAdapterError(f"{label} contains NUL byte")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise FlashProveAdapterError(f"{label} is not valid UTF-8") from exc
+
+
 # The generic Witness only requires a finite metric. Lock the pack-specific
 # validator into argv so it runs before scoring, without a SwarmLab install
 # in the FlashProve guest or an upward import from the Witness.
-_GATE_PATH = Path(__file__).with_name("_flashprove_verifier.py")
-_STDOUT_GATE = _read_utf8_bounded(
-    _GATE_PATH, MAX_GATE_BYTES, "stdout gate", root=_GATE_PATH.resolve().parent
-)
+_GATE_DIR = Path(__file__).resolve().parent
+_GATE_PATH = _GATE_DIR / "_flashprove_verifier.py"
+_STDOUT_GATE = _read_utf8_bounded(_GATE_PATH, MAX_GATE_BYTES, "stdout gate", root=_GATE_DIR)
 _GATE_COMMAND = ("python3", "-I", "-B", "-c", _STDOUT_GATE)
 DEFAULT_VERIFIER_COMMAND: tuple[str, ...] = (
     *_GATE_COMMAND,
@@ -559,8 +601,11 @@ class FlashProveResultEntry(_Frozen):
     def _evidence_items(cls, value: object) -> object:
         if isinstance(value, str | bytes) or not isinstance(value, list | tuple):
             raise ValueError("evidence must be a sequence of non-empty strings")
+        raw_items = cast(list[object] | tuple[object, ...], value)
+        if len(raw_items) > MAX_EVIDENCE_ITEMS:
+            raise ValueError(f"evidence exceeds maximum {MAX_EVIDENCE_ITEMS} items")
         cleaned: list[str] = []
-        for item in cast(list[object] | tuple[object, ...], value):
+        for item in itertools.islice(raw_items, MAX_EVIDENCE_ITEMS + 1):
             cleaned.append(_reject_non_str(item, field_name="evidence item"))
         return tuple(cleaned)
 
@@ -604,6 +649,8 @@ class FlashProveResultsFile(_Frozen):
         if not isinstance(value, dict):
             raise ValueError("hardware must be a mapping")
         mapping = cast(dict[object, object], value)
+        if len(mapping) > MAX_HARDWARE_ENTRIES:
+            raise ValueError(f"hardware exceeds maximum {MAX_HARDWARE_ENTRIES} entries")
         for key in mapping:
             _reject_non_str(key, field_name="hardware key", forbid_outer_ws=True)
         return mapping
@@ -678,7 +725,7 @@ class FlashProveBaseline(_Frozen):
     @field_validator("value")
     @classmethod
     def _value_finite(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0 or value > MAX_BASELINE_METRIC:
+        if not 0 < value <= MAX_BASELINE_METRIC or not math.isfinite(value):
             raise ValueError("baseline value must be finite, positive, and within bounds")
         return value
 
@@ -827,7 +874,7 @@ def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
     try:
         raw_obj = cast(object, raw)
         if isinstance(raw_obj, Path):
-            text = _read_utf8_bounded(raw_obj, MAX_RESULTS_BYTES, "results file")
+            text = _read_operator_utf8_bounded(raw_obj, MAX_RESULTS_BYTES, "results file")
         elif isinstance(raw_obj, str):
             text = raw_obj
             if "\x00" in text:
@@ -836,7 +883,7 @@ def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
                 raise FlashProveAdapterError("results document is too large")
         else:
             raise FlashProveAdapterError("results YAML input must be a string or Path")
-        if text.count("\n") + 1 > MAX_YAML_LINES:
+        if len(text.splitlines()) > MAX_YAML_LINES:
             raise FlashProveAdapterError(f"results document exceeds maximum {MAX_YAML_LINES} lines")
         _validate_yaml_events(text)
         data: object = yaml.load(text, Loader=_StrictLoader)
@@ -945,9 +992,8 @@ def build_flashprove_cpu_verifier_problem(
     elif (
         isinstance(baseline_obj, bool)
         or not isinstance(baseline_obj, int | float)
+        or not 0 < baseline_obj <= MAX_BASELINE_METRIC
         or not math.isfinite(baseline_obj)
-        or baseline_obj <= 0
-        or baseline_obj > MAX_BASELINE_METRIC
     ):
         raise FlashProveAdapterError("baseline_metric must be a finite positive bounded number")
     else:
@@ -976,8 +1022,14 @@ def build_flashprove_cpu_verifier_problem(
         cmd_obj = cast(object, verifier_command)
         if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, tuple | list):
             raise FlashProveAdapterError("verifier_command must be a sequence of non-empty strings")
-        tokens = tuple(cast(tuple[object, ...] | list[object], cmd_obj))
-        if not tokens or len(tokens) > MAX_VERIFIER_COMMAND_ARGS:
+        raw_seq = cast(tuple[object, ...] | list[object], cmd_obj)
+        max_total = MAX_VERIFIER_COMMAND_ARGS + len(_GATE_COMMAND)
+        if not raw_seq or len(raw_seq) > max_total:
+            raise FlashProveAdapterError(
+                f"verifier_command must contain 1 to {MAX_VERIFIER_COMMAND_ARGS} tokens"
+            )
+        tokens = tuple(itertools.islice(raw_seq, max_total + 1))
+        if not tokens or len(tokens) > max_total:
             raise FlashProveAdapterError(
                 f"verifier_command must contain 1 to {MAX_VERIFIER_COMMAND_ARGS} tokens"
             )
@@ -991,12 +1043,20 @@ def build_flashprove_cpu_verifier_problem(
             raise FlashProveAdapterError(
                 "verifier_command tokens must be bounded non-empty strings"
             )
-        child = cast(tuple[str, ...], tokens)
-        command = (
-            child if child[: len(_GATE_COMMAND)] == _GATE_COMMAND else (*_GATE_COMMAND, *child)
-        )
-        if len(command) > MAX_VERIFIER_COMMAND_ARGS + len(_GATE_COMMAND):
-            raise FlashProveAdapterError("verifier_command exceeds maximum token count")
+        str_tokens = cast(tuple[str, ...], tokens)
+        if str_tokens[: len(_GATE_COMMAND)] == _GATE_COMMAND:
+            child = str_tokens[len(_GATE_COMMAND) :]
+            if not child or len(child) > MAX_VERIFIER_COMMAND_ARGS:
+                raise FlashProveAdapterError(
+                    f"verifier_command must contain 1 to {MAX_VERIFIER_COMMAND_ARGS} tokens"
+                )
+            command = str_tokens
+        else:
+            if len(str_tokens) > MAX_VERIFIER_COMMAND_ARGS:
+                raise FlashProveAdapterError(
+                    f"verifier_command must contain 1 to {MAX_VERIFIER_COMMAND_ARGS} tokens"
+                )
+            command = (*_GATE_COMMAND, *str_tokens)
     try:
         return ProblemSpec(
             problem_id=PROBLEM_ID,
@@ -1071,8 +1131,8 @@ def verify_problem_lock(problem: ProblemSpec, lock_path: Path) -> ProblemLock:
     if not isinstance(cast(object, problem), ProblemSpec):
         raise FlashProveAdapterError("problem must be a ProblemSpec")
     try:
-        text = _read_utf8_bounded(lock_path, MAX_LOCK_BYTES, "problem lock")
-        if text.count("\n") + 1 > MAX_LOCK_LINES:
+        text = _read_operator_utf8_bounded(lock_path, MAX_LOCK_BYTES, "problem lock")
+        if len(text.splitlines()) > MAX_LOCK_LINES:
             raise FlashProveAdapterError(f"problem lock exceeds maximum {MAX_LOCK_LINES} lines")
         data = _loads_json_bounded(text, max_depth=MAX_JSON_DEPTH, max_keys=MAX_JSON_KEYS)
         lock = ProblemLock.model_validate(data)
