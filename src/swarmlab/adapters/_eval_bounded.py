@@ -9,6 +9,7 @@ from typing import cast
 
 MAX_JSON_DEPTH = 64
 MAX_JSON_NODES = 1_000_000
+MAX_JSON_NODES_CEILING = 16_000_000
 MAX_JSON_OBJECT_KEYS = 65_536
 MAX_JSON_INT_DIGITS = 1024
 
@@ -17,6 +18,8 @@ MAX_SEED = (1 << 63) - 1
 MAX_TOKEN_COUNT = 2**53 - 1
 MAX_LATENCY_MS = 86_400_000.0
 MAX_DECIMAL_COST_USD = Decimal("999999.999999999999")
+MAX_REQUEST_COST_DECIMAL_PLACES = 6
+MAX_REQUEST_COST_DIGITS = 12
 MIN_COST_EXPONENT = -1000
 
 
@@ -90,6 +93,22 @@ def require_finite_decimal(
     return value
 
 
+def require_request_cost_ceiling(value: object) -> Decimal:
+    """Require a finite non-negative request cost ceiling within ``<= MAX_DECIMAL_COST_USD`` and 6 decimals."""
+    checked = require_finite_decimal(
+        "max_request_cost_usd", value, low=Decimal(0), high=MAX_DECIMAL_COST_USD
+    )
+    digits, exponent = checked.as_tuple().digits, checked.as_tuple().exponent
+    if not isinstance(exponent, int):
+        raise ValueError("invalid max_request_cost_usd")
+    if exponent < -MAX_REQUEST_COST_DECIMAL_PLACES:
+        raise ValueError("invalid max_request_cost_usd precision")
+    int_digits = max(0, len(digits) + exponent)
+    if int_digits > MAX_REQUEST_COST_DIGITS - MAX_REQUEST_COST_DECIMAL_PLACES:
+        raise ValueError("invalid max_request_cost_usd")
+    return checked
+
+
 def remaining_seconds(deadline: float | None, *, cap: float) -> float:
     """Return remaining deadline clamped to ``cap``, or raise TimeoutError."""
     if deadline is None:
@@ -128,17 +147,30 @@ def audit_json_value(
     value: object,
     *,
     max_depth: int = MAX_JSON_DEPTH,
-    max_nodes: int = MAX_JSON_NODES,
+    max_nodes: int | None = None,
     max_object_keys: int = MAX_JSON_OBJECT_KEYS,
 ) -> None:
-    """Iteratively enforce JSON depth, node count, object key count, and UTF-8 safety."""
+    """Iteratively enforce JSON depth, node count, object key count, finite numbers, and UTF-8 safety."""
+    node_limit = (
+        MAX_JSON_NODES
+        if max_nodes is None
+        else require_strict_int("max_nodes", max_nodes, 1, MAX_JSON_NODES_CEILING)
+    )
     stack: list[tuple[object, int]] = [(value, 0)]
     nodes = 0
     while stack:
         current, depth = stack.pop()
         nodes += 1
-        if nodes > max_nodes:
+        if nodes > node_limit:
             raise ValueError("JSON exceeds node limit")
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError("non-finite JSON number")
+            continue
+        if isinstance(current, Decimal):
+            if not current.is_finite():
+                raise ValueError("non-finite JSON number")
+            continue
         if isinstance(current, str):
             try:
                 current.encode("utf-8")

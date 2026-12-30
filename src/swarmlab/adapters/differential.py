@@ -138,6 +138,10 @@ def _bounded_chunks(data: bytes) -> list[bytes]:
     return [b"".join(lines[i : i + group_size]) for i in range(0, len(lines), group_size)]
 
 
+class _ShrinkBudgetExhausted(Exception):
+    """Internal signal to stop shrinking once wall-clock budget expires after initial replay."""
+
+
 @dataclass(frozen=True)
 class DifferentialOracle:
     reference: tuple[str, ...]
@@ -175,7 +179,11 @@ class DifferentialOracle:
             full_cmd = cmd + case.args
             _validate_argv("command", full_cmd)
             effective_timeout = remaining_seconds(deadline, cap=self.timeout)
-            return execute(full_cmd, case.stdin_bytes, effective_timeout, self.output_limit)
+            clamped = deadline is not None and effective_timeout < self.timeout
+            output = execute(full_cmd, case.stdin_bytes, effective_timeout, self.output_limit)
+            if clamped and output.failure == "timeout":
+                raise TimeoutError("deadline exceeded")
+            return output
 
         if reverse:
             b = run(self.candidate)
@@ -244,30 +252,37 @@ class DifferentialOracle:
             shrink_wall_s = rem if shrink_wall_s is None else min(shrink_wall_s, rem)
         shrink_deadline = time.monotonic() + shrink_wall_s if shrink_wall_s is not None else None
 
+        best_parts: tuple[bytes, ...] | None = None
+
         def fails(parts: tuple[bytes, ...]) -> bool:
-            nonlocal target
-            clamped = False
-            if shrink_deadline is not None:
-                rem = shrink_deadline - time.monotonic()
-                if rem <= 0:
-                    return False
-                clamped = rem < self.timeout
+            nonlocal target, best_parts
+            if shrink_deadline is not None and time.monotonic() >= shrink_deadline:
+                if best_parts is None:
+                    raise TimeoutError("deadline exceeded")
+                raise _ShrinkBudgetExhausted
             trial = replace(case, stdin_bytes=b"".join(parts))
             try:
                 a, b = self._pair(trial, deadline=shrink_deadline)
             except TimeoutError:
-                return False
-            if clamped and (a.failure == "timeout" or b.failure == "timeout"):
-                return False
+                if best_parts is None:
+                    raise
+                raise _ShrinkBudgetExhausted from None
             diff = self._check(trial, a, b)
             if not diff:
                 return False
             signature = self._signature(a, b, diff)
             if target is None:
                 target = signature
-            return signature == target
+            if signature != target:
+                return False
+            best_parts = parts
+            return True
 
-        parts = ddmin(lines, fails, max_evals=self.max_shrink_evals, max_wall_s=shrink_wall_s)
+        try:
+            parts = ddmin(lines, fails, max_evals=self.max_shrink_evals, max_wall_s=shrink_wall_s)
+        except _ShrinkBudgetExhausted:
+            assert best_parts is not None
+            parts = best_parts
         return replace(case, stdin_bytes=b"".join(parts))
 
     def run(

@@ -25,15 +25,18 @@ from ._eval_bounded import (
     MAX_JSON_DEPTH,
     MAX_JSON_INT_DIGITS,
     MAX_JSON_NODES,
+    MAX_JSON_NODES_CEILING,
     MAX_JSON_OBJECT_KEYS,
+    MAX_REQUEST_COST_DECIMAL_PLACES,
+    MAX_REQUEST_COST_DIGITS,
     MAX_TOKEN_COUNT,
     MIN_COST_EXPONENT,
     audit_json_value,
     check_json_depth,
     remaining_seconds,
     require_clean_text,
-    require_finite_decimal,
     require_finite_number,
+    require_request_cost_ceiling,
     require_strict_int,
 )
 
@@ -96,12 +99,19 @@ def strict_json_loads(
     max_bytes: int,
     parse_float: Callable[[str], object] = _finite_float,
     max_depth: int = MAX_JSON_DEPTH,
-    max_nodes: int = MAX_JSON_NODES,
+    max_nodes: int | None = None,
 ) -> object:
     """Parse UTF-8 JSON, refusing oversize input, deep nesting, surrogates, duplicate keys and non-finite numbers."""
     require_strict_int("max_bytes", max_bytes, 1, MAX_RECORD_JSON_BYTES)
     require_strict_int("max_depth", max_depth, 1, 1024)
-    require_strict_int("max_nodes", max_nodes, 1, MAX_JSON_NODES)
+    if max_nodes is None:
+        effective_max_nodes = (
+            MAX_JSON_NODES
+            if max_bytes <= MAX_RESPONSE_BYTES
+            else min(MAX_JSON_NODES_CEILING, max(MAX_JSON_NODES, max_bytes // 4))
+        )
+    else:
+        effective_max_nodes = require_strict_int("max_nodes", max_nodes, 1, MAX_JSON_NODES_CEILING)
     raw_data = cast(object, data)
     if isinstance(raw_data, str):
         if len(raw_data) > max_bytes:
@@ -133,7 +143,7 @@ def strict_json_loads(
         )
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
-    audit_json_value(parsed, max_depth=max_depth, max_nodes=max_nodes)
+    audit_json_value(parsed, max_depth=max_depth, max_nodes=effective_max_nodes)
     return parsed
 
 
@@ -200,8 +210,19 @@ class EvalEndpointConfig(StrictRecord):
     max_response_bytes: int = Field(default=2097152, ge=1, le=MAX_RESPONSE_BYTES)
     # Operator-guaranteed upper bound including all provider fees; required for capped runs.
     max_request_cost_usd: Decimal | None = Field(
-        default=None, ge=0, max_digits=18, decimal_places=6
+        default=None,
+        ge=0,
+        le=MAX_DECIMAL_COST_USD,
+        max_digits=MAX_REQUEST_COST_DIGITS,
+        decimal_places=MAX_REQUEST_COST_DECIMAL_PLACES,
     )
+
+    @field_validator("max_request_cost_usd")
+    @classmethod
+    def validate_max_request_cost(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        return require_request_cost_ceiling(value)
 
     @field_validator("timeout_s")
     @classmethod
@@ -251,6 +272,8 @@ class _BoundedHeaderReader:
         self._bytes = 0
 
     def readline(self, size: int = -1) -> bytes:
+        # Per-read socket timeouts bound inactivity; _transport's worker deadline enforces
+        # the hard wall-clock ceiling if a peer trickles bytes within a single readline().
         self._sock.settimeout(remaining_seconds(self._deadline, cap=self._timeout))
         cap = MAX_RESPONSE_HEADER_LINE_BYTES + 1
         read_size = cap if size < 0 or size > cap else size
@@ -381,6 +404,8 @@ def _exchange(req: Request, timeout: float, limit: int, allow_local: bool) -> by
                     raise ValueError("oversize response")
                 chunks = bytearray()
                 while len(chunks) <= limit:
+                    # Per-read socket timeouts bound inactivity; _transport's worker deadline
+                    # enforces the hard wall-clock ceiling if a peer trickles bytes within read().
                     active_sock.settimeout(remaining_seconds(deadline, cap=timeout_s))
                     want = min(_BODY_READ_CHUNK_BYTES, (limit + 1) - len(chunks))
                     chunk = response.read(want)
@@ -510,12 +535,7 @@ def _revalidate_endpoint_config(cfg: EvalEndpointConfig) -> None:
         raise ValueError("invalid API key")
     EvalEndpointConfig.validate_key(cfg.api_key)
     if cfg.max_request_cost_usd is not None:
-        require_finite_decimal(
-            "max_request_cost_usd",
-            cfg.max_request_cost_usd,
-            low=Decimal(0),
-            high=MAX_DECIMAL_COST_USD,
-        )
+        require_request_cost_ceiling(cfg.max_request_cost_usd)
     _validate_endpoint_url(cfg.base_url, allow_http_localhost=cfg.allow_http_localhost)
 
 

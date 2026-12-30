@@ -127,6 +127,12 @@ class PairedMetrics(_Score):
         )
         if not 1 <= total <= MAX_TASKS:
             raise ValueError("invalid paired task total")
+        expected_delta = (self.primary_only_passed - self.baseline_only_passed) / total
+        if not math.isclose(self.pass_rate_delta, expected_delta, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError("pass_rate_delta does not match paired counts")
+        expected_p = _mcnemar(self.primary_only_passed, self.baseline_only_passed)
+        if not math.isclose(self.mcnemar_p_value, expected_p, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError("mcnemar_p_value does not match paired counts")
         return self
 
 
@@ -243,7 +249,7 @@ def _mcnemar(primary_only: int, baseline_only: int) -> float:
     require_strict_int("primary_only", primary_only, 0, MAX_TASKS)
     require_strict_int("baseline_only", baseline_only, 0, MAX_TASKS)
     n = primary_only + baseline_only
-    if n == 0:
+    if abs(primary_only - baseline_only) <= 1:
         return 1.0
     k_max = min(primary_only, baseline_only)
     if n <= _EXACT_MCNEMAR_MAX_N:
@@ -257,8 +263,12 @@ def _mcnemar(primary_only: int, baseline_only: int) -> float:
         for k in range(k_max + 1)
     ]
     max_log = max(log_terms)
-    log_tail = max_log + math.log(sum(math.exp(term - max_log) for term in log_terms))
-    value = 2.0 * math.exp(log_tail) if log_tail < 0.0 else 1.0
+    log_two_sided = (
+        max_log + math.log(sum(math.exp(term - max_log) for term in log_terms)) + math.log(2.0)
+    )
+    if log_two_sided >= 0.0:
+        return 1.0
+    value = math.exp(log_two_sided)
     if not math.isfinite(value):
         return 1.0
     return min(1.0, max(0.0, value))

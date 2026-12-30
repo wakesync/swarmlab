@@ -28,6 +28,7 @@ from swarmlab.adapters._eval_bounded import (
     MAX_LATENCY_MS,
     MAX_SEED,
     MAX_TOKEN_COUNT,
+    audit_json_value,
 )
 from swarmlab.adapters._eval_expression import (
     MAX_ASSERTION_CHARS,
@@ -69,6 +70,7 @@ from swarmlab.adapters.eval_client import (
 )
 from swarmlab.adapters.eval_scorecard import (
     EvalScorecard,
+    PairedMetrics,
     build_eval_scorecard,
     render_scorecard_markdown,
 )
@@ -249,6 +251,31 @@ def test_strict_json_depth_nodes_int_digits_keys_and_surrogates() -> None:
     with pytest.raises(ValueError, match="invalid JSON input"):
         strict_json_loads(cast(Any, 123), max_bytes=64)
 
+    # audit_json_value rejects non-finite float/Decimal leaves even with parse_float=float.
+    with pytest.raises(ValueError, match="non-finite JSON number"):
+        strict_json_loads("1e500", max_bytes=64, parse_float=float)
+    with pytest.raises(ValueError, match="non-finite JSON number"):
+        strict_json_loads('{"x": -1e500}', max_bytes=64, parse_float=float)
+    with pytest.raises(ValueError, match="non-finite JSON number"):
+        audit_json_value({"x": Decimal("Infinity")})
+    with pytest.raises(ValueError, match="non-finite JSON number"):
+        audit_json_value([float("nan")])
+
+
+def test_strict_json_loads_scales_node_budget_for_large_corpora() -> None:
+    # A 220K-row four-field JSON array (~1.1M nodes) succeeds under the 64 MiB corpus budget.
+    row_count = 220_000
+    corpus_payload = "[" + ",".join(['{"a":1,"b":2,"c":3,"d":4}'] * row_count) + "]"
+    parsed = strict_json_loads(corpus_payload, max_bytes=64 * 1024 * 1024)
+    assert isinstance(parsed, list)
+    assert len(cast(list[object], parsed)) == row_count
+
+    # Normal <= 4 MiB response payloads remain capped at 1_000_000 nodes.
+    over_million_nodes = "[" + ",".join(["0"] * 1_000_001) + "]"
+    assert len(over_million_nodes) < 4 * 1024 * 1024
+    with pytest.raises(ValueError, match="node limit"):
+        strict_json_loads(over_million_nodes, max_bytes=4 * 1024 * 1024)
+
 
 def test_http_exchange_rejects_oversize_headers_and_ambiguous_framing() -> None:
     huge_line = (
@@ -382,6 +409,8 @@ def test_call_chat_completion_blocks_model_copy_bypasses_and_invalid_args() -> N
         {"timeout_s": math.nan},
         {"max_request_cost_usd": Decimal("-0.01")},
         {"max_request_cost_usd": Decimal("NaN")},
+        {"max_request_cost_usd": Decimal("1000000")},
+        {"max_request_cost_usd": Decimal("0.0000001")},
         {"allow_http_localhost": 1},
     ):
         forged = cfg.model_copy(update=updates)
@@ -396,6 +425,34 @@ def test_call_chat_completion_blocks_model_copy_bypasses_and_invalid_args() -> N
             )
         assert str(err.value) == "invalid endpoint exchange"
         assert err.value.__context__ is None
+
+    # Constructor and call-time cost-ceiling rules agree exactly.
+    with pytest.raises(ValidationError):
+        EvalEndpointConfig(
+            base_url="https://example.com",
+            model="m",
+            max_request_cost_usd=Decimal("1000000"),
+        )
+    with pytest.raises(ValidationError):
+        EvalEndpointConfig(
+            base_url="https://example.com",
+            model="m",
+            max_request_cost_usd=Decimal("0.0000001"),
+        )
+    max_valid_cfg = EvalEndpointConfig(
+        base_url="https://example.com",
+        model="m",
+        max_request_cost_usd=Decimal("999999.999999"),
+    )
+    ok_reply = call_chat_completion(
+        max_valid_cfg,
+        prompt="hi",
+        system_prompt="sys",
+        max_tokens=4,
+        seed=1,
+        transport=lambda _r, _t, _l: WIRE_OK,
+    )
+    assert ok_reply.content == "42"
 
     for kwargs in (
         {"temperature": -0.1},
@@ -584,9 +641,138 @@ def test_differential_shrink_clamped_timeout_is_not_false_reproduction(
     monkeypatch.setattr(diff_mod, "execute", fake_execute)
     oracle = DifferentialOracle(("/bin/ref",), ("/bin/cand",), timeout=5.0, max_shrink_wall_s=0.5)
     case = DifferentialCase("c", b"line1\nline2\n")
-    with pytest.raises(diff_mod.NonReproduction):
+    with pytest.raises(TimeoutError):
         oracle.shrink_case(case)
     assert calls >= 1
+
+
+def test_differential_run_clamped_candidate_timeout_reports_deadline_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_execute(
+        argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, output_limit: int
+    ) -> Output:
+        if argv[0] == "/bin/ref":
+            now[0] += 0.4
+            return Output(0, b"ok", b"", 1000, 10, None)
+        # Candidate received clamped timeout (< 5.0) and timed out due to max_wall_s.
+        assert timeout < 5.0
+        now[0] += timeout
+        return Output(0, b"", b"", 1000, 10, "timeout")
+
+    monkeypatch.setattr(diff_mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr("swarmlab.adapters._eval_bounded.time.monotonic", fake_monotonic)
+    monkeypatch.setattr(diff_mod, "execute", fake_execute)
+
+    oracle = DifferentialOracle(("/bin/ref",), ("/bin/cand",), timeout=5.0)
+    result = oracle.run([DifferentialCase("c1")], max_wall_s=1.0)
+    assert not result.passed
+    assert result.mismatch == "deadline_exceeded"
+
+
+def test_differential_shrink_candidate_clamped_after_reference_never_falsely_reproduces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [200.0]
+    seen: list[tuple[str, float]] = []
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_execute(
+        argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, output_limit: int
+    ) -> Output:
+        seen.append((argv[0], timeout))
+        if argv[0] == "/bin/ref":
+            # Reference gets unclamped 1.0s, consumes 0.7s, leaving 0.5s (< 1.0s) for candidate.
+            now[0] += 0.7
+            return Output(0, b"ok", b"", 1000, 10, None)
+        # Candidate is clamped to 0.5s and times out.
+        now[0] += timeout
+        return Output(0, b"", b"", 1000, 10, "timeout")
+
+    monkeypatch.setattr(diff_mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr("swarmlab.adapters._eval_bounded.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("swarmlab.sandbox._oracle.time.monotonic", fake_monotonic)
+    monkeypatch.setattr(diff_mod, "execute", fake_execute)
+
+    oracle = DifferentialOracle(("/bin/ref",), ("/bin/cand",), timeout=1.0, max_shrink_wall_s=1.2)
+    case = DifferentialCase("c", b"line1\nline2\n")
+    with pytest.raises(TimeoutError):
+        oracle.shrink_case(case)
+    assert seen == [("/bin/ref", 1.0), ("/bin/cand", pytest.approx(0.5))]
+
+
+def test_differential_shrink_budget_expiry_before_and_after_initial_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (a) Shrink budget expires before initial replay completes -> shrink_reproduced is None (inconclusive).
+    now_a = [300.0]
+    pair_calls = 0
+
+    def fake_monotonic_a() -> float:
+        return now_a[0]
+
+    def fake_execute_a(
+        argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, output_limit: int
+    ) -> Output:
+        nonlocal pair_calls
+        pair_calls += 1
+        # First pair (in run) finds stdout mismatch quickly; initial shrink replay consumes budget.
+        if pair_calls <= 2:
+            return Output(0, b"ref" if argv[0] == "/bin/ref" else b"cand", b"", 1000, 10, None)
+        now_a[0] += 1.0
+        return Output(0, b"", b"", 1000, 10, "timeout")
+
+    monkeypatch.setattr(diff_mod.time, "monotonic", fake_monotonic_a)
+    monkeypatch.setattr("swarmlab.adapters._eval_bounded.time.monotonic", fake_monotonic_a)
+    monkeypatch.setattr("swarmlab.sandbox._oracle.time.monotonic", fake_monotonic_a)
+    monkeypatch.setattr(diff_mod, "execute", fake_execute_a)
+
+    oracle_a = DifferentialOracle(("/bin/ref",), ("/bin/cand",), timeout=5.0, max_shrink_wall_s=0.5)
+    res_a = oracle_a.run([DifferentialCase("c", b"a\nb\n")], shrink=True)
+    assert not res_a.passed
+    assert res_a.mismatch == "stdout"
+    assert res_a.minimal_case is None
+    assert res_a.shrink_reproduced is None
+
+    # (b) Initial replay and one reduction succeed, then deadline expires -> returns best minimized case.
+    now_b = [400.0]
+    shrink_evals = 0
+
+    def fake_monotonic_b() -> float:
+        return now_b[0]
+
+    def fake_execute_b(
+        argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, output_limit: int
+    ) -> Output:
+        nonlocal shrink_evals
+        if argv[0] == "/bin/ref":
+            shrink_evals += 1
+            if shrink_evals >= 4:
+                now_b[0] += 5.0
+                return Output(0, b"", b"", 1000, 10, "timeout")
+            now_b[0] += 0.1
+            return Output(0, b"ok", b"", 1000, 10, None)
+        # Candidate fails whenever b"BAD\n" is present.
+        out = b"diff" if b"BAD\n" in stdin_bytes else b"ok"
+        return Output(0, out, b"", 1000, 10, None)
+
+    monkeypatch.setattr(diff_mod.time, "monotonic", fake_monotonic_b)
+    monkeypatch.setattr("swarmlab.adapters._eval_bounded.time.monotonic", fake_monotonic_b)
+    monkeypatch.setattr("swarmlab.sandbox._oracle.time.monotonic", fake_monotonic_b)
+    monkeypatch.setattr(diff_mod, "execute", fake_execute_b)
+
+    oracle_b = DifferentialOracle(("/bin/ref",), ("/bin/cand",), timeout=5.0, max_shrink_wall_s=2.0)
+    case_b = DifferentialCase("c", b"pad1\npad2\nBAD\npad3\n")
+    minimized = oracle_b.shrink_case(case_b)
+    assert b"BAD\n" in minimized.stdin_bytes
+    assert len(minimized.stdin_bytes) < len(case_b.stdin_bytes)
 
 
 def test_differential_telemetry_and_invariant_sanitization(
@@ -709,6 +895,16 @@ def test_run_paired_ab_revalidates_config_preserves_api_key_and_bounds_custom_ve
                 "primary": ep.model_copy(update={"max_request_cost_usd": None}),
             }
         ),
+        cfg.model_copy(
+            update={
+                "primary": ep.model_copy(update={"max_request_cost_usd": Decimal("1000000")}),
+            }
+        ),
+        cfg.model_copy(
+            update={
+                "primary": ep.model_copy(update={"max_request_cost_usd": Decimal("0.0000001")}),
+            }
+        ),
     ):
         with pytest.raises(ValidationError):
             run_paired_ab(forged, transport=fail_transport)
@@ -814,6 +1010,13 @@ def test_mcnemar_handles_large_discordant_counts_without_overflow() -> None:
     # Discordant total > 1022 previously raised OverflowError on float(1 << n).
     p_equal = score_mod._mcnemar(1000, 1000)
     assert p_equal == 1.0
+    # Adjacent odd totals have exact two-sided p-value 1.0 without log-space drift.
+    assert score_mod._mcnemar(511, 512) == 1.0
+    assert score_mod._mcnemar(512, 511) == 1.0
+    assert 0.9 < score_mod._mcnemar(510, 512) < 1.0
+    # Adding log(2) before exp avoids premature underflow at (1075, 0) -> 2^-1074.
+    p_1075 = score_mod._mcnemar(1075, 0)
+    assert p_1075 > 0.0 and math.isfinite(p_1075)
     p_max = score_mod._mcnemar(MAX_TASKS // 2, MAX_TASKS // 2)
     assert p_max == 1.0
     p_extreme = score_mod._mcnemar(2000, 0)
@@ -889,3 +1092,48 @@ def test_scorecard_model_invariants_url_and_markdown_revalidation(
         EvalScorecard.model_validate_json(
             card_json.replace('"suite_id":"s"', '"suite_id":"\\ud800"')
         )
+
+    # PairedMetrics rejects contradictory pass_rate_delta and mcnemar_p_value.
+    with pytest.raises(ValidationError, match="pass_rate_delta"):
+        PairedMetrics(
+            pass_rate_delta=0.9,
+            refusal_rate_delta=0.0,
+            both_passed=1,
+            primary_only_passed=6,
+            baseline_only_passed=1,
+            neither_passed=1,
+            mcnemar_p_value=0.125,
+        )
+    with pytest.raises(ValidationError, match="mcnemar_p_value"):
+        PairedMetrics(
+            pass_rate_delta=5 / 9,
+            refusal_rate_delta=0.0,
+            both_passed=1,
+            primary_only_passed=6,
+            baseline_only_passed=1,
+            neither_passed=1,
+            mcnemar_p_value=0.99,
+        )
+    paired_card = build_eval_scorecard(
+        PairedABEvalResult(
+            suite_id="s",
+            suite_sha256="a" * 64,
+            base_seed=1,
+            primary=CohortEvalResult(cohort_id="primary", model_id="m", outcomes=(outcome,)),
+            baseline=CohortEvalResult(
+                cohort_id="baseline",
+                model_id="b",
+                outcomes=(
+                    outcome.model_copy(
+                        update={"cohort_id": "baseline", "model_id": "b", "passed": False}
+                    ),
+                ),
+            ),
+        )
+    )
+    assert paired_card.paired is not None
+    forged_paired = paired_card.model_copy(
+        update={"paired": paired_card.paired.model_copy(update={"mcnemar_p_value": 0.001})}
+    )
+    with pytest.raises(ValidationError, match="mcnemar_p_value"):
+        render_scorecard_markdown(forged_paired)
