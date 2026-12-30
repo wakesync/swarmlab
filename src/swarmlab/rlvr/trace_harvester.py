@@ -90,6 +90,12 @@ from swarmlab.contracts import (
     receipt_id_matches_content,
     sha256_text,
 )
+from swarmlab.contracts.ledger import LedgerError, LedgerIntegrityError, UnsafeRecordIdError
+from swarmlab.contracts.ledger_db import (
+    LedgerDatabaseError,
+    LedgerUnavailableError,
+    SnapshotLockTimeoutError,
+)
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
@@ -817,24 +823,34 @@ def load_secret_files(paths: Sequence[Path | str]) -> tuple[str, ...]:
 def _safe_error(
     exc: Exception, secrets: Sequence[str], path_names: Collection[str] | None
 ) -> Exception:
-    """A new error of the same kind, without cause, context or configured secrets."""
+    """A new error without cause, context or configured secrets.
+
+    It keeps the errno, and the type if that is a built-in ``OSError`` or one of the types
+    listed here, the most specific first. Any other type becomes the base that is listed.
+    """
     if isinstance(exc, OSError):
         kind = type(exc) if type(exc).__module__ == "builtins" else OSError
+        for known in (SnapshotLockTimeoutError, LedgerUnavailableError):
+            if isinstance(exc, known):
+                kind = known
+                break
         if exc.errno is None:
             return kind(redact_secrets(str(exc), secrets))
         reason, path = redact_secrets(exc.strerror or "os error", secrets), exc.filename
         if path is None:
-            return OSError(exc.errno, reason)
+            return kind(exc.errno, reason)
         text = os.fsdecode(path) if isinstance(path, bytes) else str(path)
         if path_names is None:
-            return OSError(exc.errno, reason, redact_secrets(text, secrets))
+            return kind(exc.errno, reason, redact_secrets(text, secrets))
         name = Path(text).name
-        return OSError(exc.errno, reason, name if name in path_names else "<path>")
+        return kind(exc.errno, reason, name if name in path_names else "<path>")
     if isinstance(exc, UnicodeError):  # It holds the whole text.
         return ValueError("invalid Unicode")
-    kinds = (QuarantineLimitError, _DuplicateField, JSONNestingError, RecursionError)
-    fallback = RuntimeError if isinstance(exc, RuntimeError) else ValueError
-    kind = type(exc) if type(exc) in kinds else fallback
+    kinds = (
+        *(UnsafeRecordIdError, LedgerIntegrityError, LedgerError, LedgerDatabaseError),
+        *(QuarantineLimitError, _DuplicateField, JSONNestingError, RecursionError, RuntimeError),
+    )
+    kind = next((known for known in kinds if isinstance(exc, known)), ValueError)
     return kind(redact_secrets(str(exc), secrets))
 
 
@@ -845,10 +861,11 @@ def call_with_safe_errors[T](
 
     ``secrets`` is read when an error occurs, so ``run`` can add to it. Until all secrets are
     known, a path can hold one: with ``path_names`` only these file names are shown.
+    Types that no reader raises with input data, such as ``TypeError``, pass unchanged.
     """
     try:
         return run()
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, LedgerError) as exc:
         error = _safe_error(exc, secrets, path_names).with_traceback(exc.__traceback__)
     raise error  # Outside of the handler, so that the original is not its context.
 

@@ -2502,7 +2502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=cast(str, args.out_dir),
             config=config,
         )
-    except (ValueError, OSError, OverflowError, RuntimeError) as exc:
+    except (ValueError, OSError, OverflowError, RecursionError) as exc:
         parser.error(str(exc))
     if (
         config.val_ratio > 0.0

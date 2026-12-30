@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import itertools
 import json
 import os
 import re
+import sqlite3
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
@@ -23,7 +26,10 @@ from swarmlab.contracts import (
     MetricDirection,
     ProblemSpec,
     VerificationReceipt,
+    ledger_db,
+    ledger_import,
 )
+from swarmlab.contracts.ledger import LedgerIntegrityError, UnsafeRecordIdError
 from swarmlab.core.relay import witnessed_median
 from swarmlab.rlvr import corpus_bridge, decontamination, trace_harvester
 from swarmlab.rlvr.corpus_bridge import BridgeConfig, build_corpus
@@ -2198,3 +2204,133 @@ def test_a_path_that_is_no_unicode_is_in_no_error(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="invalid Unicode") as caught:
         harvest_to_jsonl([run], path, config)
     assert "918273645" not in chain(caught.value)
+
+
+# Errors of a damaged or busy ledger database ---------------------------------
+
+
+def ledger_db_run(root: Path, *rows: tuple[str, tuple[object, ...]]) -> Path:
+    """A run with a real SQLite ledger that holds only ``rows``."""
+    (root / "ledger").mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(root / "ledger" / ledger_db.DB_NAME)) as db:
+        for statement in ledger_db.SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO meta VALUES ('schema', '1')")
+        for statement, values in rows:
+            db.execute(statement, values)
+        db.commit()
+    return root
+
+
+RECORD = "INSERT INTO records VALUES (?, ?, x'7b7d')"
+BATCH = "INSERT INTO batches VALUES (1, 'publication', ?, 'attempt', ?, '{}')"
+DAMAGED: dict[str, tuple[tuple[str, tuple[object, ...]], type[Exception], str]] = {
+    "kind": ((RECORD, (f"legacy-{SECRET}", "a")), LedgerIntegrityError, "unknown record kind"),
+    # The secret is only in the ValidationError that this error had as its cause.
+    "cause": ((BATCH, ("problem", SECRET)), LedgerIntegrityError, "corrupt batch of problem 'prob"),
+    "problem": ((BATCH, (SECRET, "{")), LedgerIntegrityError, "corrupt batch of problem"),
+    "id": ((RECORD, ("attempts", f"../{SECRET}")), UnsafeRecordIdError, "path separator"),
+    "table": (("DROP TABLE records", ()), ledger_db.LedgerUnavailableError, "unavailable"),
+    "text": (
+        ("INSERT INTO records VALUES (CAST(? AS TEXT), 'a', x'')", (SECRET.encode() + b"\xff",)),
+        ledger_db.LedgerUnavailableError,
+        "unavailable",
+    ),
+    "schema": (("UPDATE meta SET value = ?", (SECRET,)), ledger_db.LedgerDatabaseError, "schema"),
+}
+
+
+def harvesters(run: Path, out: Path) -> list[Callable[[], object]]:
+    config = HarvestConfig(extra_secrets=(SECRET,))
+    return [
+        lambda: harvest_run(run, config),
+        lambda: harvest_runs([run], config),
+        lambda: harvest_to_jsonl([run], out, config),
+    ]
+
+
+@pytest.mark.parametrize("case", DAMAGED)
+def test_a_damaged_ledger_database_prints_no_secret(tmp_path: Path, case: str) -> None:
+    row, kind, message = DAMAGED[case]
+    run, out = ledger_db_run(tmp_path / f"run-{SECRET}", row), tmp_path / "out.jsonl"
+    for call in harvesters(run, out):
+        with pytest.raises(kind, match=message) as caught:
+            call()
+        assert type(caught.value) is kind and SECRET not in chain(caught.value)
+        assert caught.value.__cause__ is caught.value.__context__ is None
+    assert not out.exists()
+
+
+def test_a_corrupt_and_a_busy_ledger_stay_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, out = ledger_db_run(tmp_path / f"run-{SECRET}"), tmp_path / "out.jsonl"
+    path = run / "ledger" / ledger_db.DB_NAME
+    quick = functools.partial(ledger_db.transaction, timeout=0.01)
+    monkeypatch.setattr(ledger_import, "transaction", quick)
+
+    def refused(kind: type[Exception]) -> None:
+        for call in harvesters(run, out):
+            with pytest.raises(kind) as caught:
+                call()
+            assert type(caught.value) is kind and SECRET not in chain(caught.value)
+
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("BEGIN EXCLUSIVE")
+        refused(ledger_db.SnapshotLockTimeoutError)
+    path.write_bytes(b"x" * 4096)
+    refused(ledger_db.LedgerDatabaseError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ledger_db.LedgerUnavailableError(5, f"disk {SECRET}", f"/data/{SECRET}"),
+        ledger_db.SnapshotLockTimeoutError(11, f"busy {SECRET}"),
+        PermissionError(13, f"denied {SECRET}", f"/data/{SECRET}"),
+    ],
+)
+def test_an_errno_and_its_type_are_kept(error: OSError) -> None:
+    def fail() -> None:
+        raise error
+
+    for names in (None, ("manifest.json",)):
+        with pytest.raises(OSError, match=r"disk|busy|denied") as caught:
+            trace_harvester.call_with_safe_errors(fail, (SECRET,), names)
+        assert type(caught.value) is type(error) and caught.value.errno == error.errno
+        assert SECRET not in str(caught.value) + repr(caught.value.args)
+        assert SECRET not in str(caught.value.filename)
+
+
+def test_a_programming_error_is_not_translated() -> None:
+    error = TypeError("a bug")
+
+    def fail() -> None:
+        raise error
+
+    with pytest.raises(TypeError) as caught:
+        trace_harvester.call_with_safe_errors(fail, (SECRET,))
+    assert caught.value is error
+
+
+def test_the_bridge_cli_does_not_call_a_bug_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["--in", str(tmp_path), "--out-dir", str(tmp_path), "--extra-secret", SECRET]
+    errors: list[Exception] = [
+        RuntimeError(f"a bug with {SECRET}"),
+        RecursionError(f"too deep {SECRET}"),
+        OSError(5, f"disk {SECRET}"),
+    ]
+
+    def fail(*_: object) -> None:
+        raise errors.pop(0)
+
+    monkeypatch.setattr(corpus_bridge, "_build_corpus", fail)
+    with pytest.raises(RuntimeError, match="a bug with") as caught:
+        corpus_bridge.main(argv)
+    assert SECRET not in str(caught.value) and caught.value.__context__ is None
+    while errors:
+        with pytest.raises(SystemExit) as stopped:
+            corpus_bridge.main(argv)
+        assert stopped.value.code == 2 and SECRET not in capsys.readouterr().err
