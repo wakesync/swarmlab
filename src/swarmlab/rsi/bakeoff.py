@@ -744,9 +744,10 @@ def ingest(
         register(score["observations"])
     if canonical_sha256(score) != end["observation_digest"]:
         raise InvalidPool("coordinator observations changed")
+    # A copy: the caller's observations must still match their digest.
+    score = dict(score, warnings=[*score["warnings"]])
     if not gap_tracked(job):
-        # A new list: the caller's observations must still match their digest.
-        score = dict(score, warnings=[*score["warnings"], f"telemetry: {UNTRACKED}"])
+        score["warnings"].append(f"telemetry: {UNTRACKED}")
     equiv = cash = 0.0
     tokens = calls = unknown = fallback = 0
     retained = 0

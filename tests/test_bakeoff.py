@@ -20,6 +20,7 @@ from swarmlab.rsi.bakeoff import (
     gap_tracked,
     ingest,
     main,
+    observe_pool,
     paired_test,
     plan,
     pool_events,
@@ -428,6 +429,12 @@ def test_an_old_pool_stays_valid_with_a_warning(
     row = ingest(job, s.packs[0])
     assert row["verified_gains"] == 1
     assert any("gap tracking" in text for text in row["warnings"]) is not marked
+    # The warnings, here also one about the router, are not added to the caller's observations.
+    assert any("router rows" in text for text in row["warnings"])
+    digest = json.loads(job.manifest.read_text().splitlines()[0])["problem_digest"]
+    seen = observe_pool(job, s.packs[0], digest)
+    with patch("swarmlab.rsi.bakeoff.observe_pool", return_value=seen):
+        assert ingest(job, s.packs[0]) == ingest(job, s.packs[0]) == row
 
 
 def test_router_and_invalid_pairs(tmp_path: Path) -> None:

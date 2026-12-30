@@ -449,14 +449,15 @@ NOTES: Final = (
     "runs record problem_digest in status.json, which can contradict a spec but not replace one.",
     "Only arms that can be paired within a block set its matched spend and, unless a fixed target "
     "was given, its frontier target.",
-    "The runner can drop a telemetry event before storing it. With gap tracking that leaves a gap in "
-    "the sequence numbers, and the run is excluded. Without it a loss leaves no gap, so such a run "
-    "carries a warning. There, a lost promotion removes the spend curve, and its time if its last "
-    "check repeats an earlier receipt. A lost paid model turn removes the dollar metrics, and the "
-    "lost screen of a patch that was never submitted the duplicate rate. If every event that names "
-    "such a patch was lost and its episode ended in a worker error, the patch is left out of the "
-    "rate and nothing shows it. No metric needs a lost verdict that promoted nothing. None of these "
-    "excludes the run. A missing start or finish does.",
+    "The runner can drop a telemetry event before storing it. With gap tracking that leaves a gap "
+    "in the sequence numbers as soon as another event is stored, and the run is excluded. Without "
+    "it a loss leaves no gap, so such a run carries a warning. There, a lost promotion removes the "
+    "spend curve, and its time if its last check repeats an earlier receipt. A lost paid model "
+    "turn removes the dollar metrics, and the lost screen of a patch that was never submitted the "
+    "duplicate rate. If every event that names such a patch was lost and its episode ended in a "
+    "worker error, the patch is left out of the rate and nothing shows it. No metric needs a lost "
+    "verdict that promoted nothing. None of these excludes the run. A missing start or finish "
+    "does.",
     "A promotion is dated by the receipt of its last check. Older runs store equal receipts once, "
     "with the time of the first. If the last check repeats one, only the delivery time of the "
     "telemetry event shows when it finished, and a queue delay that left no other trace can make "
