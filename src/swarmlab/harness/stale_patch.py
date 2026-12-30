@@ -22,28 +22,54 @@ COUNTERS = (
 )
 
 
+def _archive_root(path: Path) -> Path:
+    configured = os.environ.get("TMPDIR")
+    if configured and os.path.isabs(configured):
+        root = Path(configured)
+        if path.is_relative_to(root) and path != root:
+            rel = path.relative_to(root)
+            if ".." in rel.parts:
+                raise OSError("parent traversal below TMPDIR")
+            try:
+                return root.resolve(strict=True) / rel
+            except FileNotFoundError:
+                return path
+            except RuntimeError as exc:
+                raise OSError("symlink loop in TMPDIR") from exc
+    return path
+
+
 def archive(root: Path, base: str, parent: str | None, patch: str) -> str:
+    try:
+        payload = patch.encode() if len(patch) <= 4 << 20 else b""
+    except UnicodeError as exc:
+        raise OSError("invalid patch encoding") from exc
     if (
         len(patch) > 4 << 20
-        or len(patch.encode()) > 4 << 20
+        or len(payload) > 4 << 20
         or len(base) > 256
         or (parent and len(parent) > 1024)
     ):
         raise OSError("oversized submission")
-    directory = root.absolute() / "submitted-patches"
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = _archive_root(root.absolute() / "submitted-patches")
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(directory.anchor, flags)
     try:
-        for part in directory.parts[1:]:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(part, 0o700, dir_fd=fd)
-            child = os.open(part, flags, dir_fd=fd)
+        for index, part in enumerate(directory.parts[1:], 1):
+            if index == len(directory.parts) - 1:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
             raise PermissionError("unsafe submission archive")
-        digest = hashlib.sha256(patch.encode()).hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
         name = secrets.token_hex(16)
         data = json.dumps(
             dict(base_sha=base, parent_attempt_id=parent, sha256=digest, patch_diff=patch)
