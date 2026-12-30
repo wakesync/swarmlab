@@ -1,5 +1,6 @@
+import tracemalloc
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_UP, Context, Decimal, DefaultContext, Inexact, Rounded, localcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,89 @@ def test_probe_refuses_excessive_or_invalid_numbers(bad: object) -> None:
     report = endpoint.probe_predictor(rows, lambda batch: [bad] * len(batch))
     assert report["findings"][0]["code"] == "invalid_output"
     assert report["metrics"] is None
+
+
+@pytest.mark.parametrize(
+    "digits",
+    ["1" * 769, "5" + "0" * 768, "0" * 9 + "5" + "0" * 768],
+    ids=["nonzero", "trailing_zeros", "leading_and_trailing_zeros"],
+)
+def test_decimal_digit_limit_counts_trailing_zeros(digits: str) -> None:
+    with pytest.raises(ValueError, match="too many decimal digits"):
+        endpoint._exact_score(Decimal("0." + digits))
+
+
+def test_decimal_limits_that_still_pass() -> None:
+    assert endpoint._exact_score(Decimal("0.5" + "0" * 767)) == Fraction(1, 2)
+    assert endpoint._exact_score(Decimal("1." + "0" * 767)) == 1
+    for zero in ("0e-1074", "0e64", "-0"):
+        assert endpoint._exact_score(Decimal(zero)) == 0
+    for value in (5e-324, float.fromhex("0x1.fffffffffffffp-1022"), 0.1, 1.0):
+        assert endpoint._exact_score(Decimal(value)) == Fraction(value)
+
+
+def test_long_decimal_is_refused_without_a_digit_tuple() -> None:
+    value = Decimal("0." + "1" * 1_000_000)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="too many decimal digits"):
+            endpoint._exact_score(value)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2_000_000  # a tuple of the digits alone takes 8 MB
+
+
+def test_score_bit_limit_is_checked_per_score() -> None:
+    top = 2**2048 - 1
+    assert endpoint._exact_score(Fraction(1, top)) == Fraction(1, top)
+    assert endpoint._exact_score(Fraction(top - 1, top)) == Fraction(top - 1, top)
+    for bad in (
+        Fraction(1, top + 1),
+        Fraction(top + 1),
+        top + 1,
+        Decimal("0." + "1" * 768),  # within the digit limit, but 10**768 is not
+    ):
+        with pytest.raises(ValueError, match="too many bits"):
+            endpoint._exact_score(bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [Fraction(1, 2**2048), Fraction(2**2048), 2**2048, Decimal("0.5" + "0" * 768)],
+    ids=["denominator", "numerator", "int", "decimal"],
+)
+def test_lazy_predictor_stops_at_first_oversized_score(bad: object) -> None:
+    rows, _ = endpoint.synthetic_examples()
+    consumed: list[int] = []
+
+    def lazy(batch: tuple[endpoint.Example, ...]) -> Any:
+        for i in range(len(batch)):
+            consumed.append(i)
+            yield bad if i == 2 else i % 2
+
+    report = endpoint.probe_predictor(rows, lazy)
+    assert report["verdict"] == "REFUSED"
+    assert [f["code"] for f in report["findings"]] == ["invalid_output"]
+    assert consumed == [0, 1, 2]
+
+
+def test_exact_scores_ignore_the_ambient_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = Decimal(float.fromhex("0x1.fffffffffffffp-1022"))
+    padded = Decimal("0.5" + "0" * 767)
+    long = Decimal("0.5" + "0" * 768)
+    strict = Context(prec=1, rounding=ROUND_UP, Emin=0, Emax=0, clamp=1, traps=[Inexact, Rounded])
+    loose = Context(prec=5000, traps=[])
+    for name in ("prec", "Emin", "Emax", "clamp"):
+        monkeypatch.setattr(DefaultContext, name, getattr(strict, name))
+    monkeypatch.setitem(DefaultContext.traps, Inexact, True)
+    for ambient in (strict, loose):
+        with localcontext(ambient) as active:
+            assert endpoint._exact_score(good) == Fraction(good)
+            assert endpoint._exact_score(padded) == Fraction(1, 2)
+            with pytest.raises(ValueError, match="too many decimal digits"):
+                endpoint._exact_score(long)
+            assert not any(active.flags.values())
 
 
 def test_metric_bounds_and_invalid_probe_rows() -> None:

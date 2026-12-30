@@ -51,7 +51,16 @@ from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from decimal import Context, Decimal, Inexact, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    Inexact,
+    InvalidOperation,
+    Rounded,
+)
 from fractions import Fraction
 from itertools import islice
 from math import isfinite, isqrt, lcm
@@ -71,6 +80,7 @@ MAX_ROWS: Final = 100_000
 # 10**400 and every float64 denominator fit; unrelated fractions can grow the LCM.
 MAX_SCORE_BITS: Final = 2048
 MAX_SCALE_BITS: Final = 4096
+MAX_SCORE_DIGITS: Final = 768  # every exact float64 expansion fits
 MAX_COMMAS: Final = 6 * MAX_ROWS  # six fields per row; bounds memory before parsing
 SMALL_CLASS: Final = 10  # below this a class gets a warning; 10 ended rows allow one miss
 CHANCE_LIMIT: Final = 3  # standard errors
@@ -672,6 +682,27 @@ def _flip(rows: Sequence[Example]) -> tuple[list[Example], list[Example], list[E
     return everything, first, second
 
 
+def _check_digits(value: Decimal) -> None:
+    """Refuse long coefficients, trailing zeros included, without a tuple of their digits.
+
+    Every field is explicit, so neither the caller's context nor DefaultContext matters.
+    """
+    context = Context(
+        prec=MAX_SCORE_DIGITS,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[Rounded],
+    )
+    try:
+        context.plus(value)
+    except Rounded:
+        raise ValueError("too many decimal digits") from None
+
+
 def _exact_score(value: object) -> Fraction:
     if isinstance(value, float):
         value = float.__float__(value)
@@ -680,16 +711,16 @@ def _exact_score(value: object) -> Fraction:
     if isinstance(value, Decimal):
         if not value.is_finite() or (value and not -400 <= value.adjusted() <= 0):
             raise ValueError("invalid decimal score")
-        parts = value.as_tuple()
-        if (
-            len(parts.digits) > 768
-            or not isinstance(parts.exponent, int)
-            or not -1074 <= parts.exponent <= 64
-        ):
+        _check_digits(value)
+        exponent = value.as_tuple().exponent
+        if not isinstance(exponent, int) or not -1074 <= exponent <= 64:
             raise ValueError("decimal outside limits")
     elif isinstance(value, float) and not isfinite(value):
         raise ValueError("not finite")
     score = Fraction(cast(int | float | Decimal | Fraction, value))
+    # Before the comparison, which multiplies, and before the caller keeps the score.
+    if max(score.numerator.bit_length(), score.denominator.bit_length()) > MAX_SCORE_BITS:
+        raise ValueError("score has too many bits")
     if not 0 <= score <= 1:
         raise ValueError("outside [0, 1]")
     return score
