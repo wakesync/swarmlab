@@ -24,7 +24,7 @@ the durable totals have to be exact after each process, and a new one may not ch
 With ``ONE_RUNNER_PER_RUN`` a replaced runner
 starts no episode and no model call any more, but the bill of a call that was open has to be booked.
 
-    python -B tests/dst_fleet_sim.py fleet|crash|unsaved|saved|meter FIRST_SEED [LAST_SEED]
+    python -B tests/dst_fleet_sim.py fleet|crash|unsaved|saved|reservation|meter FIRST_SEED [LAST_SEED]
 """
 
 from __future__ import annotations
@@ -831,14 +831,21 @@ def _doomed(
     size: Row,
     episode: int,
     kill: Plan,
-    settlement: str | None,
+    schedule: str | None,
 ) -> None:
     """Die at a statement counted from the start of an episode, or of the process if 0.
 
-    With ``settlement``, die at the specified edge of the commit that saves an overrun.
+    With a fixed schedule, die at the reservation commit or either edge of an overrun commit.
     """
     hook_connections()
     Hooks.pipe = pipe
+
+    def report(message: Any) -> None:
+        pipe.send(message)
+        if schedule == "reservation" and message[0] == "reserving":
+            # Kill inside reserve(), after its precharge lands but before the request.
+            Hooks.plan = Plan(COMMIT, "after")
+
     Hooks.plan = kill if episode == 0 else Plan()
     begun = 0
 
@@ -849,12 +856,13 @@ def _doomed(
             Hooks.plan = kill
 
     def on_overrun() -> None:
-        if settlement:  # The settlement is the first thing that is committed after the reply.
-            Hooks.plan = Plan(COMMIT, settlement)
+        # The first commit after this reply is its settlement.
+        if schedule in ("before", "after"):
+            Hooks.plan = Plan(COMMIT, schedule)
 
     try:
         try:
-            fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=pipe.send, **size)
+            fleet = Fleet(name, root, random.Random(f"{name}:{seed}"), report=report, **size)
         except FleetBudgetError as exc:
             pipe.send(("refused", str(exc)))
             return
@@ -868,7 +876,7 @@ def _doomed(
 
 
 def crash_campaign(
-    seed: int, root: Path, *, settlement: str | None = None
+    seed: int, root: Path, *, schedule: str | None = None
 ) -> tuple[list[Any], Counter[str]]:
     """One or two processes die at a SQL statement of any database. The last one ends normally.
 
@@ -880,17 +888,21 @@ def crash_campaign(
     finished: list[Finished] = []
     size: Row = {"slots": 1, "episodes": rng.randint(2, 4), "cap": _cap(rng)}
     books = Books()
-    deaths = rng.randint(1, 2)
+    deaths = 1 if schedule == "reservation" else rng.randint(1, 2)
     recovered = 0  # Results reported by a process that was then killed.
     orphaned = False  # Killed after its budget file was made and before the ledger knew it.
     for number in range(deaths):
         episode = rng.randint(0, size["episodes"])
-        kill = Plan(rng.randint(1, 45), rng.choice(("before", "after")))
+        kill = (
+            Plan()
+            if schedule == "reservation"
+            else Plan(rng.randint(1, 45), rng.choice(("before", "after")))
+        )
         reported = len(finished)
         asked_at = 0  # Commits before the last reservation.
         replied: tuple[int, int] | None = None  # The last call, and the commits before its reply.
         pipe, child = FORK.Pipe()
-        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill, settlement)
+        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill, schedule)
         process = start(_doomed, args)
         child.close()
         try:
@@ -1097,8 +1109,9 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 CAMPAIGNS: dict[str, Campaign] = {
     "fleet": fleet_campaign,
     "crash": crash_campaign,
-    "unsaved": lambda seed, root: crash_campaign(seed, root, settlement="before"),
-    "saved": lambda seed, root: crash_campaign(seed, root, settlement="after"),
+    "reservation": lambda seed, root: crash_campaign(seed, root, schedule="reservation"),
+    "unsaved": lambda seed, root: crash_campaign(seed, root, schedule="before"),
+    "saved": lambda seed, root: crash_campaign(seed, root, schedule="after"),
     "meter": meter_campaign,
 }
 

@@ -152,6 +152,13 @@ def test_a_refused_run_is_accepted_only_if_it_never_spent(tmp_path: Path) -> Non
     assert not accepted()
 
 
+def test_killed_after_reservation_before_request(tmp_path: Path) -> None:
+    """The committed ceiling survives even though the provider never saw this call."""
+    counts = run_seeds("reservation", range(1), tmp_path)
+    assert counts["killed"] == counts["unrequested"] == 1
+    assert counts["model_ok"]  # The successor also reconciled the old hold.
+
+
 def test_an_unsaved_overrun_is_the_only_allowance(tmp_path: Path) -> None:
     """In this seed a process dies in the settlement of a bill above its reservation."""
     counts = run_seeds("unsaved", range(48, 49), tmp_path)
