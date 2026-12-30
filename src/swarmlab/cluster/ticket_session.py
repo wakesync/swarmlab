@@ -7,6 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 from threading import BoundedSemaphore
 
+from swarmlab.cluster._ticket_bounded import (
+    is_str,
+    require_bounded_str,
+    require_finite_float,
+    require_int,
+)
 from swarmlab.cluster.ticket_agent import (
     DEFAULT_PRODUCTION_EXTRA_CHECKS,
     RemoteWorkerSessionFactory,
@@ -14,9 +20,9 @@ from swarmlab.cluster.ticket_agent import (
     safe_scrub,
     validate_write_path,
 )
-from swarmlab.cluster.ticket_git import run_git
+from swarmlab.cluster.ticket_git import is_commit_sha, run_git
 from swarmlab.cluster.ticket_store import Entry, TicketStore
-from swarmlab.contracts.work_ticket import TicketKind, WorkTicket
+from swarmlab.contracts.work_ticket import TicketKind, WorkTicket, is_repository_path
 from swarmlab.harness.live_agent import (
     RemoteWorkerClient,
     RepoSource,
@@ -34,15 +40,33 @@ from swarmlab.sandbox.ticket_checker import (
     run_patch_check,
 )
 
-_MAX_OBSERVATION = 8000
-_MAX_BASH_SECONDS = 120
-_CLEANUP_ROUNDS = 3
+MAX_OBSERVATION_CHARS = 8000
+MAX_BASH_SECONDS = 120
+MAX_BASH_COMMAND_BYTES = 256 * 1024
+MAX_CLEANUP_ROUNDS = 3
+MAX_CLEANUP_KEYS = 4096
+MAX_CLEANUP_WAIT_SECONDS = 60.0
+MAX_CHECK_CONCURRENCY = 5
+MAX_DIFF_BYTES = 4 * 1024 * 1024
+MAX_CHECK_PATHS = 256
+MAX_WORKER_TAGS = 64
+MAX_TOKEN_BYTES = 4096
+MAX_TOOL_TURNS = 10_000
+
+_MAX_OBSERVATION = MAX_OBSERVATION_CHARS
+_MAX_BASH_SECONDS = MAX_BASH_SECONDS
+_CLEANUP_ROUNDS = MAX_CLEANUP_ROUNDS
 _CLEANUP_WAIT_SECONDS = 0.5
 # Checks run in local jailed VMs that end with their call, so these are never bound.
 _LOCAL_VM = re.compile(r"vm/[^/]+/[0-9]+/(?:check|recheck/[0-9a-f]+)")
 
 
 def validate_worker(host: str, tags: Sequence[str] = ()) -> None:
+    if not is_str(host) or len(tags) > MAX_WORKER_TAGS:
+        raise ValueError("Witness or unknown worker refused")
+    for tag in tags:
+        if not is_str(tag) or "\x00" in tag:
+            raise ValueError("Witness or unknown worker refused")
     if host not in {f"robot-swarm-{i}" for i in range(1, 6)} or any(
         "witness" in t.lower() for t in tags
     ):
@@ -77,7 +101,10 @@ class _ScopedSession:
     def diff(self) -> str:
         self.guard()
         try:
-            return self.inner.diff()
+            text = self.inner.diff()
+            if not is_str(text) or len(text.encode("utf-8")) > MAX_DIFF_BYTES:
+                raise ValueError(f"diff exceeds {MAX_DIFF_BYTES} bytes")
+            return text
         except Exception:
             self.close()
             raise
@@ -86,6 +113,7 @@ class _ScopedSession:
         self, name: str, args: Mapping[str, object], *, call_id: str | None = None, turn: int = 0
     ) -> ToolResult:
         self.guard()
+        require_int(turn, "turn", min_value=0, max_value=MAX_TOOL_TURNS)
         if (
             name in {"write_file", "edit_file"}
             and validate_write_path(args.get("path"), self.owned)[1]
@@ -93,8 +121,23 @@ class _ScopedSession:
             return ToolResult(name, False, "refused: write only the ticket's files", None, 0)
         if name == "bash":
             command = args.get("cmd", args.get("command"))
-            if isinstance(command, str) and "\0" in command:
-                return ToolResult(name, False, "error: bash command contains NUL byte", None, 0)
+            if isinstance(command, str):
+                if "\0" in command:
+                    return ToolResult(name, False, "error: bash command contains NUL byte", None, 0)
+                try:
+                    cmd_bytes = len(command.encode("utf-8"))
+                except UnicodeEncodeError:
+                    return ToolResult(
+                        name, False, "error: bash command contains invalid UTF-8", None, 0
+                    )
+                if cmd_bytes > MAX_BASH_COMMAND_BYTES:
+                    return ToolResult(
+                        name,
+                        False,
+                        f"error: bash command exceeds {MAX_BASH_COMMAND_BYTES} bytes",
+                        None,
+                        0,
+                    )
             limit = args.get("timeout_s")
             if type(limit) is not int or not 1 <= limit <= _MAX_BASH_SECONDS:
                 limit = _MAX_BASH_SECONDS
@@ -120,6 +163,7 @@ class FirecrackerTicketSessionFactory:
         tags: Sequence[str] = (),
     ):
         validate_worker(host, tags)
+        require_bounded_str(token, "token", max_bytes=MAX_TOKEN_BYTES, allow_newlines=False)
         if not token.strip():
             raise ValueError("ticket daemon token required")
         self.host = host
@@ -179,6 +223,14 @@ class FirecrackerTicketSessionFactory:
         ``live`` means writers are still running: try each VM once and leave local checks alone.
         A busy VM is tried again shortly after.
         """
+        if len(keys) > MAX_CLEANUP_KEYS:
+            raise ValueError(f"cleanup key count exceeds {MAX_CLEANUP_KEYS}")
+        wait_s = require_finite_float(
+            _CLEANUP_WAIT_SECONDS,
+            "cleanup_wait_seconds",
+            min_value=0.0,
+            max_value=MAX_CLEANUP_WAIT_SECONDS,
+        )
         waiting: list[str] = []
         unbound: list[str] = []
         for key in keys:
@@ -190,7 +242,7 @@ class FirecrackerTicketSessionFactory:
                 unbound.append(key)
         for attempt in range(1 if live else _CLEANUP_ROUNDS):
             if waiting and attempt:
-                time.sleep(_CLEANUP_WAIT_SECONDS)
+                time.sleep(wait_s)
             waiting = [key for key in waiting if not self._delete(key)]
         return tuple(sorted([*waiting, *unbound]))
 
@@ -203,8 +255,7 @@ class FirecrackerTicketSessionFactory:
 
 class CheckedBackend:
     def __init__(self, backend: ExecutionBackend, store: TicketStore, limit: int):
-        if not 1 <= limit <= 5:
-            raise ValueError("expected 1..5 checks")
+        require_int(limit, "limit", min_value=1, max_value=MAX_CHECK_CONCURRENCY)
         self.backend = backend
         self.sandbox_kind = backend.sandbox_kind
         self.security_acceptance = backend.security_acceptance
@@ -223,17 +274,23 @@ class CheckedBackend:
 
 def creates_check_target(repo: Path, ticket: WorkTicket) -> bool:
     """True if the check names a test file that is absent on base and the ticket's to create."""
+    if not is_commit_sha(ticket.base_sha):
+        raise ValueError("invalid ticket base SHA")
     command = parse_check_command(ticket.check)
     if (
         ticket.kind not in (TicketKind.BUGFIX, TicketKind.NEW_TEST)
         or command.tool is not CheckTool.PYTEST
     ):
         return False
-    paths = set(command.paths)
+    paths = sorted(set(command.paths))
+    if not paths:
+        return False
+    if len(paths) > MAX_CHECK_PATHS or any(not is_repository_path(p) for p in paths):
+        raise ValueError("invalid check target paths")
     listing = run_git(
         repo, "--literal-pathspecs", "ls-tree", "-z", "--name-only", ticket.base_sha, "--", *paths
     )
-    missing = paths - set(listing.decode().split("\0"))
+    missing = set(paths) - set(listing.decode().split("\0"))
     return bool(missing) and missing.issubset(ticket.owned_files)
 
 

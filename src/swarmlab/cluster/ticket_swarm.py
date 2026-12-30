@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
 
+from swarmlab.cluster._ticket_bounded import require_int
 from swarmlab.cluster.ticket_agent import (
     TicketAgent,
     TicketAttemptResult,
@@ -22,7 +23,7 @@ from swarmlab.cluster.ticket_batch import (
     BatchVerifier,
     current_batches,
 )
-from swarmlab.cluster.ticket_git import fetch_main_head
+from swarmlab.cluster.ticket_git import fetch_main_head, is_commit_sha
 from swarmlab.cluster.ticket_metrics import MetricsReport, build_report
 from swarmlab.cluster.ticket_publisher import PublishStatus, PullRequests, TicketPublisher
 from swarmlab.cluster.ticket_review import (
@@ -52,7 +53,11 @@ BASE_CHECK_TRIES = 3
 # Also the most the guest agent accepts for one command.
 MAX_GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_CPUS = 16
-_MAX_GATE_DETAIL = 4000
+MAX_GATE_DETAIL_CHARS = 4000
+MAX_ADMIT_TICKETS = 1000
+MAX_SWARM_STEPS = 10_000
+MAX_WAIT_POLLS = 864_000
+_MAX_GATE_DETAIL = MAX_GATE_DETAIL_CHARS
 _GATE_LINE = re.compile(
     r"^\[gate:[^\]\n]+\] (?P<verdict>PASSED|FAILED|INFRA_FAIL) \([0-9.]+s\)", re.MULTILINE
 )
@@ -109,6 +114,8 @@ def lint_new_tickets(
     frozen: Sequence[str] = (),
 ) -> None:
     """Lint new tickets together with the ones already in the store."""
+    if len(tickets) > MAX_ADMIT_TICKETS:
+        raise ValueError(f"ticket batch exceeds {MAX_ADMIT_TICKETS} tickets")
     # Drafts of these tickets are left over from an interrupted admission.
     entries = [e for e in store.entries() if not (e.state == State.DRAFT and e.ticket in tickets)]
     if errors := lint_admission(entries, tickets, open_pr_files, frozen):
@@ -150,6 +157,8 @@ def requeue_ticket(
     check: Callable[[WorkTicket], TicketCheckResult],
 ) -> None:
     """Give a held or stranded draft ticket a fresh start on current main."""
+    if not is_commit_sha(main_sha):
+        raise ValueError("main_sha must be a full commit SHA")
     if entry.state not in (State.HELD, State.DRAFT):
         raise ValueError(f"{entry.ticket.id}: only held or draft tickets can be requeued")
     ticket = replace(entry.ticket, base_sha=main_sha)
@@ -177,15 +186,17 @@ class GuestGate:
         timeout_seconds: int = MAX_GATE_TIMEOUT_SECONDS,
         cpus: int = 1,
     ):
-        if not 1 <= timeout_seconds <= MAX_GATE_TIMEOUT_SECONDS:
-            raise ValueError(f"expected a gate timeout of 1..{MAX_GATE_TIMEOUT_SECONDS} seconds")
-        if not 1 <= cpus <= MAX_GATE_CPUS:
-            raise ValueError(f"expected 1..{MAX_GATE_CPUS} gate CPUs")
+        require_int(
+            timeout_seconds, "gate timeout", min_value=1, max_value=MAX_GATE_TIMEOUT_SECONDS
+        )
+        require_int(cpus, "gate CPUs", min_value=1, max_value=MAX_GATE_CPUS)
         self.cpus = cpus
         self.backend = backend
         self.timeout_seconds = timeout_seconds
 
     def verify(self, checkout: Path, head_sha: str, tickets: Sequence[WorkTicket]) -> BatchVerdict:
+        if not is_commit_sha(head_sha):
+            return self._unverified("gate head_sha is not a full commit SHA")
         # The guest's own limit per gate must not end a slow suite before this one does.
         # Runners drop unknown request variables, so the command sets it.
         limit = f"SWARMLAB_GATE_TIMEOUT_SECONDS={self.timeout_seconds}"
@@ -242,6 +253,7 @@ class TicketSwarmCoordinator:
         gate_backend: ExecutionBackend | None = None,
         gate_cpus: int = 1,
         verifier: BatchVerifier | None = None,
+        max_steps: int = MAX_SWARM_STEPS,
     ):
         """``strong_writer`` takes sensitive tickets and third attempts.
 
@@ -249,14 +261,15 @@ class TicketSwarmCoordinator:
         ``gate_backend`` runs the full gate, in VMs with ``gate_cpus`` vCPUs. By default the
         gate uses ``backend``.
         """
-        if not 1 <= max_agents <= MAX_AGENTS:
-            raise ValueError(f"expected 1..{MAX_AGENTS} agents")
+        require_int(max_agents, "max_agents", min_value=1, max_value=MAX_AGENTS)
+        require_int(max_steps, "max_steps", min_value=1, max_value=MAX_SWARM_STEPS)
         if strong_writer is not None and not is_strong(strong_writer.model_info.model_name):
             raise ValueError("the strong writer must be a strong model")
         self.store = store
         self.repo = repo
         self.sessions = sessions
         self.max_agents = max_agents
+        self.max_steps = max_steps
         self.backend = CheckedBackend(backend, store, max_checks)
         self.check = make_ticket_check_runner(repo, self.backend, store)
         self.writer = writer.model_info.model_name
@@ -396,13 +409,27 @@ class TicketSwarmCoordinator:
             wave: list[Entry] = []
             while main and len(wave) < self.max_agents and (e := store.claim(base_sha=main)):
                 wave.append(e)
-            with ThreadPoolExecutor(self.max_agents) as pool:
+            pool = ThreadPoolExecutor(self.max_agents)
+            timed_out = False
+            try:
                 jobs: list[Future[None]] = [pool.submit(self._write, e) for e in wave]
-                while wait(jobs, timeout=0.1).not_done:
+                for _ in range(MAX_WAIT_POLLS):
+                    if not wait(jobs, timeout=0.1).not_done:
+                        break
                     if store.is_stopped():
                         self.sessions.cleanup(store.stop_all().sessions, live=True)
+                else:
+                    timed_out = True
+                    logging.getLogger(__name__).error(
+                        "Wave wait poll limit exceeded (%d polls); stopping run",
+                        MAX_WAIT_POLLS,
+                    )
+                    self.sessions.cleanup(store.stop_all().sessions, live=True)
+                    raise RuntimeError("wave wait poll limit exceeded")
                 for job in jobs:
                     job.result()
+            finally:
+                pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
             for e in store.entries():
                 if store.is_stopped():
                     return False
@@ -431,9 +458,10 @@ class TicketSwarmCoordinator:
             self.uncleaned = self.sessions.cleanup(store.recover().sessions)
 
     def run(self) -> MetricsReport:
-        while self.step():
-            pass
-        return report_for(self.store)
+        for _ in range(self.max_steps):
+            if not self.step():
+                return report_for(self.store)
+        raise RuntimeError(f"swarm exceeded {self.max_steps} steps")
 
     def unfinished(self) -> tuple[str, ...]:
         """Tickets that an outage left behind. Include holds caused by infrastructure."""
