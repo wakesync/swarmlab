@@ -475,6 +475,7 @@ def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
         digest = witness_messages_sha256(clean)
     except ValueError:
         return clean
+    base = _fields(clean).get("base_sha")
     if any(value != digest for r in records for value in r.metadata.values()):
         return clean
     for r in records:
@@ -484,6 +485,8 @@ def _attest_witness(row: Row, index: _WitnessIndex) -> Row:
         if not isolated or r.allow_unsandboxed_reason is not None or r.verdict is not Verdict.PASS:
             continue
         if digest and not _answer_matches_patch(clean, binding[2]):
+            continue
+        if base not in (None, r.replayed_from_base_sha):
             continue
         if not receipt_evidence_supported(r):
             continue  # It claims a signature or a level above LIMITED without valid proof.

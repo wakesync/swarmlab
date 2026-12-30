@@ -1149,6 +1149,11 @@ def test_receipt_claim_needs_its_proof(level: EvidenceLevel) -> None:
     assert not verified(seal(good.model_copy(update={"signature_hex": "1" * 128})))
     if level is not EvidenceLevel.LIMITED:
         assert not verified(seal(limited.model_copy(update={"evidence_level": level})))
+    # A row that names its base takes no proof from another one.
+    for base, found in ((problem.base_sha, True), ("f" * 40, False)):
+        for place in ({"base_sha": base}, {"metadata": {"base_sha": base}}):
+            (result,) = d.attest_witness_receipts([{**row, **place}], [good])
+            assert result["witness_verified"] is found
 
 
 @pytest.mark.parametrize(
