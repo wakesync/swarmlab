@@ -704,6 +704,54 @@ def trace_evidence(
     )
 
 
+def _numbers(value: object) -> Iterator[int | float]:
+    if isinstance(value, Mapping):
+        value = list(cast(Mapping[str, object], value).values())
+    if isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _numbers(item)
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        yield value
+
+
+def _is_secret_number(value: int | float, extra_secrets: Sequence[str]) -> bool:
+    """Whether the text of ``value`` holds a secret, or a secret is the same number.
+
+    As in ``redact_secrets``, a secret matches anywhere in the text, however short it is.
+    The sign, an exponent and trailing zeros make no other number.
+    """
+    text = json.dumps(value)
+    if redact_secrets(text, extra_secrets) != text:
+        return True
+    number = Decimal(text)
+    plain = format(number, "f")
+    for secret in extra_secrets:
+        if secret.strip() and secret in plain:
+            return True
+        try:
+            same = Decimal(secret)
+        except InvalidOperation:
+            continue
+        if same.is_finite() and same.copy_abs() == number.copy_abs():
+            return True
+    return False
+
+
+def require_publishable_score(row: Mapping[str, object], extra_secrets: Sequence[str]) -> None:
+    """Refuse a row whose score is a configured secret. The one rule for all writers.
+
+    A score cannot be masked without changing the measurement, so the whole row stays out.
+    Only the fields that hold a score are checked, not turn numbers, exit codes or other
+    numbers. The message names the field, never the value.
+    """
+    scores = {name: row.get(name) for name in ("metric", "baseline_metric", "delta_pct")}
+    steps = _as_list(row.get("tool_trace")) or []
+    scores["tool_trace[].metric"] = [(_as_dict(step) or {}).get("metric") for step in steps]
+    for name, value in scores.items():
+        if any(_is_secret_number(number, extra_secrets) for number in _numbers(value)):
+            raise ValueError(f"its {name} holds a configured secret")
+
+
 class RedactedRow(NamedTuple):
     witness_meta: dict[str, object]
     patch_diff: str
@@ -719,6 +767,7 @@ def redact_trace_row(
     Raise ``ValueError`` if the metadata is then invalid. If the patch changes, the receipts
     are for a text that the reader does not have, so they prove nothing about it.
     """
+    require_publishable_score(row, extra_secrets)
 
     def redact(value: object) -> object:
         return _redact_obj(value, extra_secrets, max_str_chars=sys.maxsize)
@@ -3967,49 +4016,26 @@ def _receipts_fit(
     )
 
 
-_TOKEN_COUNT_RE = re.compile(r"tokens(?![a-z])", re.IGNORECASE)
+# Measurements whose names ``credential_key`` takes for a credential. Exact names only, in any
+# case and with ``-`` or camelCase. Every other name that it flags withholds the receipt.
+_SAFE_METRIC_NAMES = frozenset(
+    {
+        "completion_tokens",
+        "cost_per_token",
+        "ms_per_token",
+        "tests_pass",
+        "token_throughput",
+        "tokens_per_second",
+        "total_tokens",
+        "verified_pass",
+    }
+)
 
 
 def _is_credential_metric(name: str) -> bool:
-    """Whether a metric name is a credential field, such as ``password`` or ``api_key``.
-
-    The rule for field names decides, with two exceptions for measurements: the plural
-    ``tokens`` is a count, and ``verified_pass`` is the score of the Dafny pack.
-    """
-    return name != "verified_pass" and credential_key(_TOKEN_COUNT_RE.sub("_units_", name))
-
-
-def _numbers(value: object) -> Iterator[int | float]:
-    if isinstance(value, Mapping):
-        value = list(cast(Mapping[str, object], value).values())
-    if isinstance(value, list | tuple):
-        for item in cast(Sequence[object], value):
-            yield from _numbers(item)
-    elif isinstance(value, int | float) and not isinstance(value, bool):
-        yield value
-
-
-def _is_secret_number(value: int | float, extra_secrets: Sequence[str]) -> bool:
-    """Whether the text of ``value`` holds a secret, or a secret is the same number.
-
-    As in ``redact_secrets``, a secret matches anywhere in the text, however short it is.
-    The sign, an exponent and trailing zeros make no other number.
-    """
-    text = json.dumps(value)
-    if redact_secrets(text, extra_secrets) != text:
-        return True
-    number = Decimal(text)
-    plain = format(number, "f")
-    for secret in extra_secrets:
-        if secret.strip() and secret in plain:
-            return True
-        try:
-            same = Decimal(secret)
-        except InvalidOperation:
-            continue
-        if same.is_finite() and same.copy_abs() == number.copy_abs():
-            return True
-    return False
+    """Whether a metric name is a credential field, such as ``password`` or ``access_tokens``."""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).replace("-", "_").lower()
+    return credential_key(name) and words not in _SAFE_METRIC_NAMES
 
 
 def _is_withheld(receipt: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:
@@ -4654,6 +4680,17 @@ def _harvest_single_run(
             config=config,
             counters=counters,
         )
+        try:
+            published = {
+                "metric": final_metric,
+                "baseline_metric": baseline_metric,
+                "delta_pct": final_delta_pct,
+                "tool_trace": list(tool_trace),
+            }
+            require_publishable_score(published, effective_extras)
+        except ValueError:
+            counters.rejected_unverified[attempt_id] += 1
+            continue
         id_only = record_id in seen_record_ids and record_id not in counters.quarantine.traced_ids
         if id_only and _has_closed_turn(trajectory_steps.get((attempt_id, attempt.problem_id), ())):
             # The ID hashes the attempt and receipt, not the trajectory. A
@@ -4991,7 +5028,14 @@ def _check_retained_row(
     lost or masked, and a row that lost its ``tool_trace``, which is marked as a loss. With
     pinned keys every positive row must be pinned and complete.
     """
-    record = f"existing record {row.get('record_id')}"
+    # A record ID is a hash, but it can contain a short secret.
+    record = f"existing record {redact_secrets(str(row.get('record_id')), cfg.extra_secrets)}"
+    try:  # For every kept row, also one that does not count.
+        require_publishable_score(row, cfg.extra_secrets)
+    except ValueError as exc:
+        raise ValueError(
+            f"{record} cannot be kept: {exc}; harvest all runs into a new file"
+        ) from exc
     positive = row.get("split") in ("sft_positive", "rlvr_positive")
     old = "witness_receipts" not in row and "witness_key_check" not in row
     owner = row.get("attempt_id")
