@@ -879,19 +879,30 @@ def test_worker_token_required_and_main_refuses_missing_short(root: Path) -> Non
         with pytest.raises(ValueError, match="32 bytes"):
             ClusterWorkerDaemon("0.0.0.0", 0, token=bad, allow_insecure_wildcard=True)
 
-    # Subprocess main() must exit non-zero when SWARMLAB_WORKER_TOKEN is missing or short.
+    # Subprocess main() must refuse a missing or short SWARMLAB_WORKER_TOKEN for that reason.
+    # A rebuilt environment must name this checkout, or an editable install of another one wins.
+    source = Path(__file__).resolve().parents[1] / "src"
+    base_env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(source)}
+    probe = "import swarmlab.cluster.worker_daemon as module; print(module.__file__)"
+    loaded = subprocess.check_output(
+        [sys.executable, "-B", "-c", probe], env=base_env, text=True, timeout=30
+    )
+    assert Path(loaded.strip()).resolve().is_relative_to(source)
+    refusal = "Worker startup failed: SWARMLAB_WORKER_TOKEN must be set and at least 32 bytes."
     for extra_args in ([], ["--allow-insecure-wildcard", "--host", "0.0.0.0"]):
         for env_val in (None, "", "too-short"):
-            env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+            env = dict(base_env)
             if env_val is not None:
                 env["SWARMLAB_WORKER_TOKEN"] = env_val
             res = subprocess.run(
                 [sys.executable, "-B", "-m", "swarmlab.cluster.worker_daemon", *extra_args],
                 env=env,
                 capture_output=True,
+                text=True,
                 timeout=30,
             )
-            assert res.returncode != 0
+            assert res.returncode == 1, res.stderr
+            assert refusal in res.stderr.splitlines()
 
 
 def test_worker_http_verify_framing_errors_and_symlink_safety(

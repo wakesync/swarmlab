@@ -6,6 +6,10 @@
 Every step runs even if an earlier one fails, and any failure makes the exit code 1.
 Caches and Hypothesis data stay out of the worktree. scripts/gate.py remains the
 authoritative gate; this is the quick check for one lane.
+
+Cleanup covers only the process group each step starts in. A child that moves to another
+group or session (setsid, setpgid, start_new_session=True) is not tracked and can outlive
+the run.
 """
 
 from __future__ import annotations
@@ -105,16 +109,31 @@ def _plan(
     return steps
 
 
-def _path_problem(root: Path, name: str) -> str:
-    """Why ``name`` is not a usable path of this checkout, or an empty string if it is."""
+def _canonical_path(root: Path, name: str) -> str:
+    """The real absolute path of ``name``. Raises ValueError unless it is in this checkout.
+
+    The tools must get this path and not ``name``. Some of them collapse ".." before they
+    follow symlinks, so for ``link/../a.py`` they could open a file that was never checked.
+    """
     if not name:
-        return "empty path"
+        raise ValueError("empty path")
     try:
-        # Resolved like the tools open it, so ".." and symlinks cannot leave the checkout.
         target = (root / name).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):  # RuntimeError: a symlink loop.
-        return f"no such path in {root}: {name}"
-    return "" if target.is_relative_to(root.resolve()) else f"path is outside {root}: {name}"
+        raise ValueError(f"no such path in {root}: {name}") from None
+    if not target.is_relative_to(root.resolve()):
+        raise ValueError(f"path is outside {root}: {name}")
+    return str(target)
+
+
+def _canonical_test(root: Path, test: str) -> str:
+    """``test`` with a canonical path and an unchanged node id."""
+    name, separator, node = test.partition("::")
+    path = _canonical_path(root, name)
+    # Pytest ends the path at the first of these, so it would open a different one.
+    if "::" in path or "[" in path:
+        raise ValueError(f"pytest cannot address this path: {path}")
+    return f"{path}{separator}{node}"
 
 
 def _child_env(root: Path, hypothesis_dir: str) -> dict[str, str]:
@@ -130,7 +149,10 @@ def _child_env(root: Path, hypothesis_dir: str) -> dict[str, str]:
 
 
 def _run(step: Step, root: Path, env: dict[str, str]) -> str:
-    """Run one step in its own process group. Returns its result for the summary."""
+    """Run one step in its own process group. Returns its result for the summary.
+
+    Whatever is left in that group is killed afterwards. Children that left it are not.
+    """
     try:
         proc = subprocess.Popen(
             step.command, cwd=root, env=env, stdin=subprocess.DEVNULL, start_new_session=True
@@ -142,7 +164,7 @@ def _run(step: Step, root: Path, env: dict[str, str]) -> str:
     except subprocess.TimeoutExpired:
         return f"FAILED (timed out after {step.timeout:g}s)"
     finally:
-        # Also on success or Ctrl-C: nothing a step started may outlive it.
+        # Also on success or Ctrl-C. Only reaches the step's original process group.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
@@ -165,15 +187,16 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
     parser.add_argument("--venv", type=Path, help="Path to the environment's bin directory.")
     parser.add_argument("--skip-shadow-stack", action="store_true")
     args = parser.parse_args(argv)
-    files, tests = cast(list[str], args.files), cast(list[str], args.tests)
 
     # Do not resolve symlinks: venv/bin/python links to the interpreter outside the venv.
     venv = Path(os.path.abspath(cast(Path | None, args.venv) or _default_venv(root)))
     if not (venv / "python").exists():
         parser.error(f"no python in {venv}, pass --venv")
-    for name in (*files, *(test.split("::", 1)[0] for test in tests)):
-        if problem := _path_problem(root, name):
-            parser.error(problem)
+    try:
+        files = [_canonical_path(root, name) for name in cast(list[str], args.files)]
+        tests = [_canonical_test(root, test) for test in cast(list[str], args.tests)]
+    except ValueError as exc:
+        parser.error(str(exc))
 
     results: list[tuple[str, str, float]] = []
     previous = signal.signal(signal.SIGTERM, _on_sigterm)

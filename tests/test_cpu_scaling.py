@@ -68,9 +68,15 @@ def test_floor_ignores_timer_resolution(clock: Clock) -> None:
     assert_scales(clock.costing(0.0), clock.costing(0.01), ratio=12, floor=0.024)
 
 
-def test_real_quadratic_work_is_rejected() -> None:
-    def rescan(n: int) -> int:
-        return sum(sum(range(i)) for i in range(n))
+def test_quadratic_work_is_rejected_and_linear_work_is_not(clock: Clock) -> None:
+    # The clock counts visited items, so the result does not depend on the host.
+    def scan(n: int) -> None:
+        clock.now += n
 
+    def rescan(n: int) -> None:
+        for i in range(n):
+            scan(i)
+
+    assert_scales(lambda: scan(400), lambda: scan(3200), ratio=24)
     with pytest.raises(AssertionError, match="grows too fast"):
         assert_scales(lambda: rescan(400), lambda: rescan(3200), ratio=24)

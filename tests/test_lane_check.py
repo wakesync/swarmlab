@@ -1,4 +1,4 @@
-"""scripts/lane_check.py runs every check, fails closed and leaves nothing behind."""
+"""scripts/lane_check.py runs every check, fails closed and cleans up its process groups."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ STEPS = [
     "shadow-stack drift",
     "python -B scripts/check_spec_drift.py",
     "python -B scripts/arch_lint.py",
-    "ruff check --no-cache a.py",
-    "ruff format --check --no-cache a.py",
-    "pyright --pythonpath {venv}/python a.py",
-    "python -B -m pytest -q -o pythonpath=src -p no:cacheprovider test_a.py::test_x",
+    "ruff check --no-cache {root}/a.py",
+    "ruff format --check --no-cache {root}/a.py",
+    "pyright --pythonpath {venv}/python {root}/a.py",
+    "python -B -m pytest -q -o pythonpath=src -p no:cacheprovider {root}/test_a.py::test_x",
 ]
 ARGS = ["--files", "a.py", "notes.md", "--tests", "test_a.py::test_x"]
 
@@ -139,7 +139,7 @@ def test_runs_every_step_in_order_and_cleans_up(
 ) -> None:
     before = signal.getsignal(signal.SIGTERM)
     assert lane.run(*ARGS) == 0
-    assert lane.calls() == [step.format(venv=lane.venv) for step in STEPS]
+    assert lane.calls() == [step.format(venv=lane.venv, root=lane.root) for step in STEPS]
     assert "lane check: PASSED" in capsys.readouterr().out
     assert signal.getsignal(signal.SIGTERM) == before
 
@@ -197,7 +197,7 @@ def test_missing_tool_fails(lane: Lane, capsys: pytest.CaptureFixture[str]) -> N
     assert "FAILED (cannot start" in capsys.readouterr().out
 
 
-def test_timeout_fails_and_kills_descendants(
+def test_timeout_fails_and_kills_the_process_group(
     lane: Lane,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -209,6 +209,20 @@ def test_timeout_fails_and_kills_descendants(
     assert lane.run(*ARGS) == 1
     assert "FAILED (timed out after 1s)" in capsys.readouterr().out
     _assert_gone(int(pid_file.read_text()))
+
+
+def test_detached_child_is_outside_the_cleanup_guarantee(lane: Lane, tmp_path: Path) -> None:
+    """Pins the documented limit: a child in its own session outlives its step."""
+    pid_file = tmp_path / "pid"
+    code = "import subprocess; print(subprocess.Popen(['sleep', '60'], start_new_session=True).pid)"
+    lane.tool("ruff", f'[ -e "{pid_file}" ] || "{sys.executable}" -c "{code}" > "{pid_file}"')
+    assert lane.run("--skip-shadow-stack", "--files", "a.py") == 0
+    pid = int(pid_file.read_text())
+    try:
+        assert os.getpgid(pid) == pid
+    finally:
+        os.kill(pid, signal.SIGKILL)
+    _assert_gone(pid)
 
 
 def _assert_gone(pid: int) -> None:
@@ -308,6 +322,57 @@ def test_paths_that_stay_in_the_checkout_are_accepted(lane: Lane, tmp_path: Path
     # The checkout itself may be reached through a symlink.
     for root in (lane.root, alias):
         assert lane_check.main(args, root=root) == 0
+    assert {call for call in lane.calls() if call.startswith("ruff check")} == {
+        f"ruff check --no-cache {' '.join([str(lane.root / 'a.py')] * 3)}"
+    }
+
+
+@pytest.mark.parametrize("node", ["", "::test_x", "::TestA::test_x[a::b/../c]"])
+def test_tools_get_the_path_that_was_checked(lane: Lane, tmp_path: Path, node: str) -> None:
+    """Collapsing ".." before following the symlink would name a file outside the checkout."""
+    (lane.root / "deep" / "er").mkdir(parents=True)
+    (lane.root / "link").symlink_to("deep/er")
+    name = "link/../../test_a.py"
+    decoy = tmp_path / "test_a.py"
+    decoy.touch()
+    assert (lane.root / name).samefile(lane.root / "test_a.py")
+    assert Path(os.path.normpath(lane.root / name)) == decoy
+
+    assert lane.run("--skip-shadow-stack", "--files", name, "--tests", name + node) == 0
+    path = lane.root / "test_a.py"
+    assert lane.calls()[2:] == [
+        f"ruff check --no-cache {path}",
+        f"ruff format --check --no-cache {path}",
+        f"pyright --pythonpath {lane.venv}/python {path}",
+        f"python -B -m pytest -q -o pythonpath=src -p no:cacheprovider {path}{node}",
+    ]
+
+
+@pytest.mark.parametrize("option", ["--files", "--tests"])
+def test_path_that_only_looks_inside_the_checkout_is_rejected(
+    lane: Lane, tmp_path: Path, option: str
+) -> None:
+    """The inverse case: collapsing ".." names a file of the checkout, opening it does not."""
+    (tmp_path / "outside" / "sub").mkdir(parents=True)
+    (tmp_path / "outside" / "test_a.py").touch()
+    (lane.root / "link").symlink_to(tmp_path / "outside" / "sub")
+    name = "link/../test_a.py"
+    assert Path(os.path.normpath(lane.root / name)) == lane.root / "test_a.py"
+    assert (lane.root / name).samefile(tmp_path / "outside" / "test_a.py")
+    with pytest.raises(SystemExit) as exc:
+        lane.run(option, f"{name}::test_x" if option == "--tests" else name)
+    assert exc.value.code == 2
+    assert not lane.log.exists()
+
+
+@pytest.mark.parametrize("target", ["test_a[1].py", "test_a::b.py"])
+def test_test_paths_that_pytest_would_split_are_rejected(lane: Lane, target: str) -> None:
+    (lane.root / target).touch()
+    (lane.root / "test_link.py").symlink_to(target)
+    with pytest.raises(SystemExit) as exc:
+        lane.run("--tests", "test_link.py::test_x")
+    assert exc.value.code == 2
+    assert not lane.log.exists()
 
 
 def test_worktree_falls_back_to_the_main_checkouts_environment(tmp_path: Path) -> None:
