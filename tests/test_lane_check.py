@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -264,6 +265,19 @@ def test_assert_gone_accepts_a_process_that_disappears_between_its_checks(
     assert not alive
 
 
+@pytest.fixture
+def callable_sigint() -> Iterator[None]:
+    """Installs a callable SIGINT handler, even if pytest inherited an ignored SIGINT.
+
+    lane_check leaves an ignored SIGINT alone, so there would be no handler to call.
+    """
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
 def _deliver(*signums: signal.Signals) -> None:
     """Calls the installed handlers like the interpreter would. No signal is sent."""
     for signum in signums:
@@ -272,6 +286,7 @@ def _deliver(*signums: signal.Signals) -> None:
         handler(signum, None)
 
 
+@pytest.mark.usefixtures("callable_sigint")
 @pytest.mark.parametrize(
     "signums",
     [
@@ -459,6 +474,7 @@ def test_prior_handlers_come_back_and_ignored_sigint_stays_ignored(
         assert changed == [interrupt, term, term, interrupt]
 
 
+@pytest.mark.usefixtures("callable_sigint")
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_signal_during_the_last_step_is_not_lost(
     lane: Lane,
