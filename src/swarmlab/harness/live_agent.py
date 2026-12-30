@@ -4719,7 +4719,13 @@ def compute_trusted_frontier(
     floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
 ) -> FrontierSnapshot:
     """Frontier replay restricted to security-accepted receipts at or above ``floor``."""
-    return compute_frontier(problem, attempts, eligible_receipts(receipts, floor))
+    return compute_frontier(
+        problem,
+        attempts,
+        eligible_receipts(receipts, floor),
+        require_security_acceptance=True,
+        min_evidence_level=floor,
+    )
 
 
 # ---------------------------------------------------------------------------

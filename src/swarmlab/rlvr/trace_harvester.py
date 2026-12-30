@@ -606,9 +606,9 @@ def trace_evidence(
     """Check whether a stored row matches its own receipts. The one rule for all readers.
 
     The row is not signed, so its own ``evidence_level`` is only an upper limit, and the
-    value of its ``witness_key_check`` is left to the caller. Without receipts, or if they
-    are for another patch text, the level is at most ``LIMITED``. Receipts that contradict
-    the row or carry a broken signature raise ``ValueError``. The verifier command is not
+    value of its ``witness_key_check`` is left to the caller. Without receipts the level is at
+    most ``LIMITED``. Receipts that contradict the row, also its patch text, or carry a broken
+    signature raise ``ValueError``. The verifier command is not
     in the row, so here the receipts only have to agree on it. ``check_trace_row`` comes
     first: it checks the other fields and ``record_id``.
 
@@ -703,7 +703,8 @@ def trace_evidence(
     patch = row.get("patch_diff")
     digest = sha256_text(patch) if isinstance(patch, str) else None
     if any(r.patch_sha256 not in (None, digest) for r in receipts):
-        return capped._replace(fits=fits)
+        # A harvest that shortens or redacts the patch writes no receipts.
+        raise ValueError("witness_receipts contradict patch_diff")
     level = min(label, *(level for level, _ in proofs))
     return capped._replace(
         level=level, key_check=weakest_key_check(check for _, check in proofs), fits=fits

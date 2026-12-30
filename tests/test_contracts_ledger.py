@@ -1114,13 +1114,16 @@ def test_frontier_counts_a_high_level_only_with_proof(level: EvidenceLevel) -> N
     ]
     for receipt, proven in cases:
         stored = receipt.model_dump_json()
-        # Without a floor every PASS still counts. Only its published label is lowered.
+        # Without a floor every PASS still counts. Only its published label is lowered. That of
+        # a broken proof is UNTESTED, not the LIMITED of an honest unsigned receipt.
         for snap in (
             compute_frontier(problem, [alice], [receipt]),
             verify_frontier_determinism(problem, [alice], [receipt]),
         ):
             assert snap.best_metric == 5.0 and snap.passed_attempts == 1
-            assert [e.evidence_level for e in snap.frontier_history] == [proven or limited]
+            assert [e.evidence_level for e in snap.frontier_history] == [
+                proven or EvidenceLevel.UNTESTED
+            ]
         for floor in (EvidenceLevel.EXPLORATORY, limited, *HIGH_LEVELS):
             snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
             counted = proven is not None and proven >= floor
@@ -1172,10 +1175,9 @@ def test_proof_for_something_else_meets_no_floor(level: EvidenceLevel, moved: st
         problem = problem.model_copy(update={"base_sha": "f" * 40})
     draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(update=update)
     early = sign_receipt(draft, signed_problem, signed_attempt, hostile=(REJECT_CMD,))
-    # Without a floor the winner stays. Only the label in the history is lowered.
+    # It is no result for this attempt, so it does not count without a floor either.
     snap = verify_frontier_determinism(problem, [alice], [early])
-    assert (snap.best_metric, snap.passed_attempts) == (5.0, 1)
-    assert [e.evidence_level for e in snap.frontier_history] == [EvidenceLevel.LIMITED]
+    assert (snap.best_metric, snap.passed_attempts, snap.frontier_history) == (10.0, 0, ())
     for floor in (EvidenceLevel.LIMITED, level):
         snap = compute_frontier(problem, [alice], [early], min_evidence_level=floor)
         assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
@@ -1189,10 +1191,13 @@ def test_proof_for_something_else_meets_no_floor(level: EvidenceLevel, moved: st
         alice,
         hostile=(REJECT_CMD,),
     )
-    snap = verify_frontier_determinism(problem, [alice], [early, later], min_evidence_level=level)
-    assert [(e.receipt_id, e.evidence_level) for e in snap.frontier_history] == [
-        (later.receipt_id, level)
-    ]
+    for lowest in (None, level):  # The foreign one also does not hide the later honest one.
+        snap = verify_frontier_determinism(
+            problem, [alice], [early, later], min_evidence_level=lowest
+        )
+        assert [(e.receipt_id, e.evidence_level) for e in snap.frontier_history] == [
+            (later.receipt_id, level)
+        ]
 
 
 def _with_base[M: (ProblemSpec, Attempt, VerificationReceipt)](record: M, base: object) -> M:
@@ -1219,10 +1224,7 @@ def test_a_blank_base_proves_nothing(level: EvidenceLevel, base: str | None) -> 
         for record in (problem, alice, draft):
             assert type(record).model_validate(record.model_dump()) == record
     for receipt in (draft, sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,))):
-        snap = compute_frontier(problem, [alice], [receipt])
-        assert (snap.best_metric, snap.passed_attempts) == (5.0, 1)
-        assert [e.evidence_level for e in snap.frontier_history] == [EvidenceLevel.LIMITED]
-        for floor in (EvidenceLevel.EXPLORATORY, level):
+        for floor in (None, EvidenceLevel.EXPLORATORY, level):
             snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
             assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
 

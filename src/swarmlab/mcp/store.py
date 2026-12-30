@@ -60,6 +60,11 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS quota_events (contributor_id TEXT NOT NULL, kind TEXT NOT NULL,"
     " at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS quota_by_key ON quota_events(contributor_id, kind, at)",
+    # What all replicates of a 'pending' result support. A new table, so that older servers can
+    # still open the database. Rows that they parked have no entry.
+    "CREATE TABLE IF NOT EXISTS pending_quorums (lease_id TEXT PRIMARY KEY"
+    " REFERENCES leases(lease_id), evidence_level INTEGER NOT NULL,"
+    " security_acceptance INTEGER NOT NULL)",
 )
 _WRITE_ACTIONS = frozenset(
     {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE}
@@ -68,9 +73,10 @@ _SUBMISSION_SQL = (
     "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
     " l.pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
     " l.bounty_id, l.contributor_id, l.state, c.commit_hash, c.rowid AS position,"
-    " r.receipt_json"
+    " r.receipt_json, q.evidence_level AS quorum_level, q.security_acceptance AS quorum_accepted"
     " FROM submissions s JOIN leases l USING (lease_id)"
-    " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id) WHERE "
+    " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id)"
+    " LEFT JOIN pending_quorums q ON q.lease_id = s.lease_id WHERE "
 )
 
 
@@ -96,6 +102,14 @@ class Lease:
 
 
 @dataclass(frozen=True)
+class QuorumSummary:
+    """The weakest evidence among the replicates, not only that of the median one."""
+
+    evidence_level: int
+    security_acceptance: bool
+
+
+@dataclass(frozen=True)
 class Submission:
     submission_id: str
     lease_id: str
@@ -111,6 +125,8 @@ class Submission:
     worker_id: str | None
     heartbeat_at: float | None
     running_lease_expires_at: float | None = None
+    # Only for a 'pending' result, and None if an older server parked it.
+    quorum: QuorumSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +157,11 @@ def _submission(row: sqlite3.Row) -> Submission:
             float(row["expires_at"]) if str(row["state"]) == "running" else None
         ),
         receipt=None if raw is None else load_receipt(str(raw)),
+        quorum=(
+            None
+            if row["quorum_level"] is None
+            else QuorumSummary(row["quorum_level"], row["quorum_accepted"] == 1)
+        ),
     )
 
 
@@ -622,6 +643,7 @@ class McpStore:
         *,
         running_lease_ttl_s: int | None = None,
         allow_deadline_timeout: bool = False,
+        quorum: QuorumSummary | None = None,
     ) -> Submission:
         """Score against the frontier and store the receipt, in one transaction.
 
@@ -668,6 +690,15 @@ class McpStore:
                         " heartbeat_at=NULL WHERE lease_id=?",
                         (evidence, submission.lease_id),
                     )
+                    if quorum is not None:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO pending_quorums VALUES (?, ?, ?)",
+                            (
+                                submission.lease_id,
+                                int(quorum.evidence_level),
+                                int(quorum.security_acceptance),
+                            ),
+                        )
                     return _submission(
                         conn.execute(
                             _SUBMISSION_SQL + "s.lease_id=?", (submission.lease_id,)
@@ -739,6 +770,7 @@ class McpStore:
                     " WHERE lease_id=?",
                     (submission.lease_id,),
                 )
+                conn.execute("DELETE FROM pending_quorums WHERE lease_id=?", (submission.lease_id,))
             found = conn.execute(
                 _SUBMISSION_SQL + "s.submission_id = ?", (submission.submission_id,)
             ).fetchone()

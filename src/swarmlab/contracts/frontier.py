@@ -10,7 +10,8 @@ Replay rules:
    ignored because they cannot be attributed to a contributor.
 2. Identical duplicate records are collapsed. Two different records that share
    an ``attempt_id`` or ``receipt_id`` raise :class:`LedgerIntegrityError`.
-3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` can move the
+3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` that name no
+   other command, patch or base than their attempt and problem can move the
    frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, ``REJECTED_HOSTILE``, and
    ``REJECTED_VACUOUS`` earn ``0.0``.
 4. Only the earliest eligible PASS receipt per ``attempt_id`` counts, ordered by
@@ -249,7 +250,12 @@ def _total_credit(deltas: Sequence[float]) -> float:
         raise ValueError("total marginal delta overflowed; metrics are out of range") from exc
 
 
-type _Levels = dict[str, EvidenceLevel | None]
+@dataclass
+class _Known:
+    """Earlier answers for one problem and its attempts, by receipt ID."""
+
+    bound: dict[str, bool] = field(default_factory=dict[str, bool])
+    levels: dict[str, EvidenceLevel | None] = field(default_factory=dict[str, EvidenceLevel | None])
 
 
 def is_real_base(base: object) -> bool:
@@ -257,31 +263,33 @@ def is_real_base(base: object) -> bool:
     return isinstance(base, str) and bool(base.strip())
 
 
-def _proven_level(
-    receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt, known: _Levels
-) -> EvidenceLevel | None:
-    """The stored level if it is proven, else at most ``LIMITED``.
+def _is_bound(
+    receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt, known: _Known
+) -> bool:
+    """Whether the receipt does not name another command, patch or base.
 
-    None if a proof is broken, or if the receipt is for another command, patch or base.
     ``attempt_id`` is not signed, so a valid proof can stand next to the wrong attempt.
-    ``known`` holds earlier answers for this problem and these attempts by receipt ID.
     """
-    if receipt.receipt_id not in known:
+    if receipt.receipt_id not in known.bound:
+        known.bound[receipt.receipt_id] = (
+            is_real_base(problem.base_sha)
+            and {receipt.replayed_from_base_sha, attempt.base_sha} == {problem.base_sha}
+            and receipt.patch_sha256 in (None, sha256_text(attempt.patch_diff))
+            and receipt.command_sha256 in (None, sha256_text(shlex.join(problem.verifier.command)))
+        )
+    return known.bound[receipt.receipt_id]
+
+
+def _proven_level(receipt: VerificationReceipt, known: _Known) -> EvidenceLevel | None:
+    """The stored level if it is proven, else at most ``LIMITED``. None if a proof is broken."""
+    if receipt.receipt_id not in known.levels:
         level: EvidenceLevel | None = receipt.evidence_level
-        if (
-            not is_real_base(problem.base_sha)
-            or {receipt.replayed_from_base_sha, attempt.base_sha} != {problem.base_sha}
-            or receipt.patch_sha256 not in (None, sha256_text(attempt.patch_diff))
-            or receipt.command_sha256
-            not in (None, sha256_text(shlex.join(problem.verifier.command)))
-        ):
-            level = None
-        elif not receipt_evidence_supported(receipt):
+        if not receipt_evidence_supported(receipt):
             level = min(receipt.evidence_level, EvidenceLevel.LIMITED)
             lowered = receipt.model_copy(update={"evidence_level": level})
             level = level if receipt_evidence_supported(lowered) else None
-        known[receipt.receipt_id] = level
-    return known[receipt.receipt_id]
+        known.levels[receipt.receipt_id] = level
+    return known.levels[receipt.receipt_id]
 
 
 def compute_frontier(
@@ -298,17 +306,21 @@ def compute_frontier(
     checks but before selecting a winner for each attempt. Excluded receipts
     earn no passes or credit; their attempts still count toward totals.
 
+    A receipt that names another command, patch or base than its attempt and problem never
+    counts, and neither does one on a blank base.
+
     A stored evidence level is only a claim. Without valid proof it counts as at most
     ``LIMITED``, for ``min_evidence_level`` and in the history. A receipt with a broken
-    signature or proof, or one for another command, patch or base, meets no floor. No keys
-    are pinned here: a valid proof shows that a receipt is intact, not who signed it. A
-    caller with trusted keys filters first.
+    signature or proof meets no floor. Without a floor it still counts, but the history shows it
+    as ``UNTESTED``: ledgers from before ``hostile_rejected_v1`` hold honest results whose
+    proof no longer verifies. No keys are pinned here: a valid proof shows that a receipt is
+    intact, not who signed it. A caller with trusted keys filters first.
     """
     return _replay(
         problem,
         attempts,
         receipts,
-        {},
+        _Known(),
         require_security_acceptance=require_security_acceptance,
         min_evidence_level=min_evidence_level,
     )
@@ -318,7 +330,7 @@ def _replay(
     problem: ProblemSpec,
     attempts: Sequence[Attempt],
     receipts: Sequence[VerificationReceipt],
-    known: _Levels,
+    known: _Known,
     *,
     require_security_acceptance: bool,
     min_evidence_level: EvidenceLevel | None,
@@ -348,9 +360,10 @@ def _replay(
             continue
         if receipt.attempt_id in first_pass:
             continue
+        if not _is_bound(receipt, problem, attempts_by_id[receipt.attempt_id], known):
+            continue
         if min_evidence_level is not None:
-            attempt = attempts_by_id[receipt.attempt_id]
-            level = _proven_level(receipt, problem, attempt, known)
+            level = _proven_level(receipt, known)
             if level is None or level < min_evidence_level:
                 continue
         first_pass[receipt.attempt_id] = receipt
@@ -386,10 +399,7 @@ def _replay(
                 contributor_id=attempt.contributor_id,
                 metric_value=value,
                 marginal_delta=delta,
-                evidence_level=min(
-                    receipt.evidence_level,
-                    _proven_level(receipt, problem, attempt, known) or EvidenceLevel.LIMITED,
-                ),
+                evidence_level=_proven_level(receipt, known) or EvidenceLevel.UNTESTED,
                 verified_at=receipt.verified_at.astimezone(UTC),
             )
         )
@@ -436,7 +446,7 @@ def verify_frontier_determinism(
     """
     _require_replay_bounds(permutations, seed)
     # Shared by all orders, so that each signature is checked once, however large the ledger.
-    known: _Levels = {}
+    known = _Known()
 
     def replay(
         ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]

@@ -268,17 +268,20 @@ def test_bridge_refuses_receipts_that_contradict_the_row(tmp_path: Path) -> None
         {"problem_id": "another-problem"},
         {"replicates": 4},
         {"metric": 0.5, "delta_pct": 50.0},
+        # A harvest that changes the patch text writes no receipts, so somebody edited this row.
+        {"patch_diff": row["patch_diff"].replace("+new", "+newer")},
     ]
     for index, change in enumerate(broken):
         summary, _, sft = corpus(tmp_path / str(index), {**row, **change})
         assert summary["skipped_invalid"] == 1 and not sft, change
     with pytest.raises(ValueError, match="witness_receipts"):
         corpus(tmp_path / "strict", {**row, "replicates": 4}, strict=True)
-    # Without receipts, or with another patch text, nothing above LIMITED is shown.
-    patch = row["patch_diff"].replace("+new", "+newer")
+    with pytest.raises(ValueError, match="contradict patch_diff"):
+        corpus(tmp_path / "patch", {**row, **broken[-1]}, strict=True)
+    # Without receipts nothing above LIMITED is shown.
     capped: dict[str, Row] = {
         "none": {"witness_receipts": []},
-        "patch": {"patch_diff": patch},
+        "patch": {**broken[-1], "witness_receipts": []},
     }
     for name, change in capped.items():
         _, _, (sft,) = corpus(tmp_path / name, {**row, **change})
@@ -287,6 +290,37 @@ def test_bridge_refuses_receipts_that_contradict_the_row(tmp_path: Path) -> None
     del row["witness_receipts"], row["witness_key_check"]
     _, manifest, (sft,) = corpus(tmp_path / "old", row)
     assert sft["metadata"]["evidence_level"] == 2 and manifest["witness_key_check"] == "unsigned"
+
+
+@pytest.mark.parametrize("options", [{"extra_secrets": ("+new7",)}, {"max_patch_bytes": 128}, {}])
+def test_a_patch_changed_by_the_harvest_is_no_contradiction(tmp_path: Path, options: Row) -> None:
+    patch = PATCH + "".join(f"@@ -{i} +{i} @@\n-old{i}\n+new{i}\n" for i in range(2, 40))
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *[proof] * 3, patch=patch)
+    (trace,), _ = harvest(run, **options)
+    assert (trace.patch_diff != patch, len(trace.witness_receipts)) == (
+        (True, 0) if options else (False, 3)
+    )
+    out, empty = tmp_path / "out.jsonl", tmp_path / "empty"
+    empty.mkdir()
+    out.write_text(trace.to_json() + "\n")
+    harvest_to_jsonl([empty], out, HarvestConfig(**options), append_dedup=True)
+    summary, _, (sft,) = corpus(tmp_path / "corpus", with_chat(trace))
+    assert summary["records_valid"] == 1
+    assert sft["metadata"]["evidence_level"] == (2 if options else 4)
+    # A bridge that redacts the patch itself lowers the level, as before.
+    summary, _, (sft,) = corpus(tmp_path / "again", with_chat(trace), extra_secrets=("+new9",))
+    assert (summary["records_valid"], sft["metadata"]["evidence_level"]) == (1, 2)
+
+
+def test_append_refuses_a_row_with_another_patch(tmp_path: Path) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    row: Row = json.loads(harvest(run)[0][0].to_json())
+    out = tmp_path / "out.jsonl"
+    out.write_text(json.dumps({**row, "patch_diff": row["patch_diff"] + "\n"}) + "\n")
+    before = out.read_bytes()
+    with pytest.raises(ValueError, match="contradict patch_diff"):
+        harvest_to_jsonl([run], out, HarvestConfig(), append_dedup=True)
+    assert out.read_bytes() == before
 
 
 def test_redacted_patch_carries_no_proof(tmp_path: Path) -> None:

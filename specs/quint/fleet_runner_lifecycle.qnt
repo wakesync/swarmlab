@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 5a82e86cf0141dd6a4b88e8778a3883d8885336ee57edd5e222812821ffb8c27
+// last_checked_digest: 4daa77a4a2dfff919e99ad212891a8231b1a31639853439c0a34b8a7c4c19271
 // Both exhaustion and overrun drain as budget stops. code is the lifecycle
 // jail check; after it passes, the CLI reports overrun or unavailable final
 // budget state separately (exit 1). The final budget read follows the drain;

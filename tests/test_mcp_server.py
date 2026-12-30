@@ -692,6 +692,64 @@ def test_waiting_attempt_on_another_base_is_refused(
     svc.close()
 
 
+@pytest.mark.parametrize("verdict", [v for v in Verdict if v is not Verdict.PASS])
+def test_waiting_receipt_that_did_not_pass_earns_nothing(
+    service: BountyService, clock: Clock, verdict: Verdict
+) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    waiting = submit(service, ruler_patch(RULER_55), "bob")
+    ((_, _, raw),) = service.store.pending()
+    # The receipt keeps its improving metric, so only the verdict can refuse it.
+    parked = VerificationReceipt.model_validate_json(raw).model_copy(
+        update={
+            "verdict": verdict,
+            "evidence_level": EvidenceLevel.UNTESTED,
+            "failure_reason": "did not pass",
+        }
+    )
+    parked = parked.model_copy(update={"receipt_id": compute_receipt_id(parked)})
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE leases SET pending_json = ? WHERE state = 'pending'",
+            (parked.model_dump_json(),),
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, waiting) == "rejected"
+    receipt = receipt_of(service, waiting)
+    assert (receipt["verdict"], receipt["failure_reason"]) == (verdict.value, "did not pass")
+    assert receipt["witness_receipt_id"] == parked.receipt_id
+    assert (receipt["marginal_delta"], receipt["log_improvement_score"]) == (0, 0)
+    assert service.store.current_best()[GOLOMB.bounty_id] == 80
+    assert service.leaderboard(LeaderboardArgs(track="open_arena"))["rows"] == []
+
+
+@pytest.mark.parametrize("column", ["pending_json", "attempt_json"])
+@pytest.mark.parametrize("damage", ["{", "{}", ""])
+def test_a_damaged_waiting_result_does_not_stop_later_ones(
+    service: BountyService, clock: Clock, column: str, damage: str
+) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    damaged = submit(service, ruler_patch(RULER_55), "bob")
+    later = submit(service, ruler_patch("0 1 6 10 23 26 34 41 53 56\n"), "carol")
+    assert state_of(service, damaged) == "pending"
+    table, key = (
+        ("leases", "lease_id") if column == "pending_json" else ("submissions", "submission_id")
+    )
+    row = service.store.find(submission_id=str(damaged["submission_id"]))
+    assert row is not None
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            f"UPDATE {table} SET {column} = ? WHERE {key} = ?", (damage, getattr(row, key))
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, damaged) == "rejected"
+    assert receipt_of(service, damaged)["failure_reason"] == "unreadable stored result"
+    assert state_of(service, later) != "pending"
+    assert service.store.pending() == []
+
+
 def test_every_quorum_sample_needs_its_proof(tmp_path: Path, clock: Clock) -> None:
     spec = GOLOMB.model_copy(update={"timed": True, "min_replicates": 3, "noise_floor_ratio": 0.02})
     for bad_call in (None, 0, 2):
