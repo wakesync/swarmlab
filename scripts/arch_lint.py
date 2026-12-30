@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 import tokenize
 from collections.abc import Iterator
 from importlib.util import resolve_name
@@ -579,7 +580,7 @@ def check_layer_imports(root: Path) -> list[str]:
                 in {"open", "input", "print", "eval", "exec", "__import__", "breakpoint"}
             ):
                 violations.append(f"{relative}:{node.lineno}: {layer} cannot load {node.id}")
-            if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
+            if layer in {"common", "core", "contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot call {call}")
@@ -597,6 +598,11 @@ def check_layer_imports(root: Path) -> list[str]:
                 for other in sorted(internal - allowed - {own}):
                     reported.add(other)
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot import {other}")
+            if layer == "common":
+                modules = {target.partition(".")[0] for target in names}
+                for module in sorted(modules - sys.stdlib_module_names - {"swarmlab"}):
+                    violations.append(f"{relative}:{node.lineno}: common cannot import {module}")
+                    reported.add(module)
             if layer == "core":
                 # Review new dependencies explicitly, including third-party I/O wrappers.
                 pure = {

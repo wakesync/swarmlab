@@ -18,7 +18,6 @@ import stat
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from os import link
 from pathlib import Path
 from typing import Any, BinaryIO, Final, Literal, Never, TypeGuard, cast
 
@@ -230,16 +229,17 @@ def validate_relative_path(
     relative: Path,
     *,
     require_leaf: bool = True,
+    allow_parent: bool = False,
     max_depth: int = MAX_PATH_DEPTH,
 ) -> None:
-    """Reject absolute paths, ``..``, NUL, empty/dot leaf (when required), and excessive depth."""
+    """Reject absolute paths, NUL, invalid leaves, excess depth and (by default) ``..``."""
     require_int(max_depth, "max_depth", low=1)
     if "\x00" in str(relative):
         raise UnsafeFileError("invalid path")
     if relative.is_absolute():
         raise UnsafeFileError("path must be relative")
     parts = relative.parts
-    if ".." in parts:
+    if not allow_parent and ".." in parts:
         raise UnsafeFileError("parent traversal rejected")
     if len(parts) > max_depth:
         raise UnsafeFileError(f"path exceeds maximum depth ({max_depth})")
@@ -252,10 +252,11 @@ def split_trusted_root(
     *,
     root: Path | None = None,
     resolve_tmp_prefix: bool = True,
+    allow_parent: bool = False,
 ) -> tuple[Path, Path]:
     """Split ``path`` into ``(trusted_root, relative_remainder)`` for no-follow walking.
 
-    - Rejects NUL bytes and ``..`` traversal components upfront.
+    - Only unconfined operator paths may opt into walking literal ``..`` components.
     - If ``root`` is given, resolves ``root`` when ``resolve_tmp_prefix`` is True and ensures
       ``path`` stays beneath ``root``.
     - If ``root`` is None and ``path`` is relative, uses the resolved working directory as root.
@@ -265,7 +266,7 @@ def split_trusted_root(
     """
     if "\x00" in str(path):
         raise UnsafeFileError("invalid path")
-    if ".." in path.parts:
+    if ".." in path.parts and (not allow_parent or root is not None or resolve_tmp_prefix):
         raise UnsafeFileError("parent traversal rejected")
 
     if root is not None:
@@ -309,6 +310,14 @@ def split_trusted_root(
     return anchor, path.relative_to(anchor)
 
 
+def _symlink_failure(exc: OSError, path: Path | str, parent: int | None = None) -> bool:
+    # Linux reports ENOTDIR for O_DIRECTORY | O_NOFOLLOW on symlinks.
+    if exc.errno == errno.ENOTDIR:
+        with suppress(OSError):
+            return stat.S_ISLNK(os.stat(path, dir_fd=parent, follow_symlinks=False).st_mode)
+    return exc.errno == errno.ELOOP
+
+
 def _open_dir_component(
     parent_fd: int,
     part: str,
@@ -324,7 +333,7 @@ def _open_dir_component(
         if not create:
             raise
     except OSError as exc:
-        if symlink_error == "value_error" and exc.errno == errno.ELOOP:
+        if symlink_error == "value_error" and _symlink_failure(exc, part, parent_fd):
             raise UnsafeFileError(f"refusing symlink path component: {part}") from exc
         raise
 
@@ -333,7 +342,7 @@ def _open_dir_component(
     try:
         return os.open(part, flags, dir_fd=parent_fd)
     except OSError as exc:
-        if symlink_error == "value_error" and exc.errno == errno.ELOOP:
+        if symlink_error == "value_error" and _symlink_failure(exc, part, parent_fd):
             raise UnsafeFileError(f"refusing symlink path component: {part}") from exc
         raise
 
@@ -352,7 +361,7 @@ def open_directory_nofollow(
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        if symlink_error == "value_error" and exc.errno == errno.ELOOP:
+        if symlink_error == "value_error" and _symlink_failure(exc, path):
             raise UnsafeFileError(f"refusing symlink directory: {path.name}") from exc
         raise
     try:
@@ -368,6 +377,7 @@ def open_directory_walk(
     *,
     create: bool = False,
     readable: bool = False,
+    allow_parent: bool = False,
     max_depth: int = MAX_PATH_DEPTH,
     symlink_error: Literal["os_error", "value_error"] = "os_error",
 ) -> Generator[int]:
@@ -379,7 +389,9 @@ def open_directory_walk(
     """
     if "\x00" in str(root):
         raise UnsafeFileError("invalid root path")
-    validate_relative_path(relative, require_leaf=False, max_depth=max_depth)
+    validate_relative_path(
+        relative, require_leaf=False, max_depth=max_depth, allow_parent=allow_parent
+    )
     parts = relative.parts
     walk_flags = _walk_dir_flags()
     leaf_flags = READ_DIR_FLAGS if readable else walk_flags
@@ -387,7 +399,7 @@ def open_directory_walk(
     try:
         fd = os.open(root, root_flags)
     except OSError as exc:
-        if symlink_error == "value_error" and exc.errno == errno.ELOOP:
+        if symlink_error == "value_error" and _symlink_failure(exc, root):
             raise UnsafeFileError(f"refusing symlink directory: {root}") from exc
         raise
     try:
@@ -567,6 +579,7 @@ def open_regular_file(
     root: Path | None = None,
     walk_ancestors: bool = True,
     resolve_tmp_prefix: bool = True,
+    allow_parent: bool = False,
     symlink_error: Literal["os_error", "value_error"] = "os_error",
 ) -> int:
     """Open ``path`` with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC``."""
@@ -581,12 +594,13 @@ def open_regular_file(
             raise
 
     trusted_root, relative = split_trusted_root(
-        path, root=root, resolve_tmp_prefix=resolve_tmp_prefix
+        path, root=root, resolve_tmp_prefix=resolve_tmp_prefix, allow_parent=allow_parent
     )
-    validate_relative_path(relative, require_leaf=True)
+    validate_relative_path(relative, require_leaf=True, allow_parent=allow_parent)
     with open_directory_walk(
         trusted_root,
         relative.parent,
+        allow_parent=allow_parent,
         create=False,
         readable=False,
         symlink_error=symlink_error,
@@ -636,6 +650,7 @@ def read_regular_bytes(
     root: Path | None = None,
     walk_ancestors: bool = True,
     resolve_tmp_prefix: bool = True,
+    allow_parent: bool = False,
     stable: Literal["none", "size", "size_and_mtime"] = "none",
     symlink_error: Literal["os_error", "value_error"] = "os_error",
 ) -> bytes:
@@ -643,6 +658,7 @@ def read_regular_bytes(
     require_int(max_bytes, "max_bytes", low=min_bytes_limit, high=max_bytes_ceiling)
     fd = open_regular_file(
         path,
+        allow_parent=allow_parent,
         root=root,
         walk_ancestors=walk_ancestors,
         resolve_tmp_prefix=resolve_tmp_prefix,
@@ -824,6 +840,9 @@ def atomic_write_at_fd(
     if mode_policy == "force" and mode is None:
         raise ValueError("mode is required when mode_policy='force'")
 
+    if durable and not best_effort_dir_sync:
+        check_syncable_dir(dir_fd)
+
     existing_mode: int | None = None
     try:
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -860,7 +879,7 @@ def atomic_write_at_fd(
     if fd < 0 or tmp_name is None:
         raise OSError(errno.EEXIST, "unable to allocate unique temporary file")
 
-    published = False
+    renamed = False
     try:
         try:
             staged_info = os.fstat(fd)
@@ -878,7 +897,7 @@ def atomic_write_at_fd(
 
         if exclusive:
             try:
-                link(
+                os.link(
                     tmp_name,
                     name,
                     src_dir_fd=dir_fd,
@@ -891,9 +910,6 @@ def atomic_write_at_fd(
                         errno.EXDEV, "cross-device link during exclusive publish", name
                     ) from exc
                 raise
-            published = True
-            with suppress(FileNotFoundError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
         else:
             try:
                 current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -902,15 +918,19 @@ def atomic_write_at_fd(
             if current is not None and not stat.S_ISREG(current.st_mode):
                 raise UnsafeFileError(f"refusing to replace non-regular path: {name}")
             os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            published = True
-    except BaseException:
-        if not published:
-            with suppress(OSError):
+            renamed = True
+    finally:
+        # Linking publishes a second name; only replacement consumes the staging name.
+        if not renamed:
+            with suppress(FileNotFoundError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
-        raise
 
     if durable:
-        sync_directory_fd(dir_fd, best_effort=best_effort_dir_sync)
+        try:
+            sync_directory_fd(dir_fd)
+        except OSError:
+            if not best_effort_dir_sync:
+                raise
     return hashlib.sha256(data).hexdigest()
 
 
@@ -927,6 +947,7 @@ def atomic_write_bytes(
     root: Path | None = None,
     walk_ancestors: bool = True,
     resolve_tmp_prefix: bool = True,
+    allow_parent: bool = False,
     symlink_error: Literal["os_error", "value_error"] = "value_error",
     temp_prefix: str = ".pending-",
     best_effort_dir_sync: bool = True,
@@ -936,13 +957,14 @@ def atomic_write_bytes(
         raise UnsafeFileError("invalid output path")
     if walk_ancestors:
         trusted_root, relative = split_trusted_root(
-            target, root=root, resolve_tmp_prefix=resolve_tmp_prefix
+            target, root=root, resolve_tmp_prefix=resolve_tmp_prefix, allow_parent=allow_parent
         )
-        validate_relative_path(relative, require_leaf=True)
+        validate_relative_path(relative, require_leaf=True, allow_parent=allow_parent)
         with open_directory_walk(
             trusted_root,
             relative.parent,
             create=create_parents,
+            allow_parent=allow_parent,
             readable=False,
             symlink_error=symlink_error,
         ) as dir_fd:
@@ -990,7 +1012,7 @@ def write_new_at_fd(
     mode_policy: Literal["force", "umask"] = "force",
     durable: bool = False,
 ) -> None:
-    """Direct ``O_CREAT | O_EXCL | O_NOFOLLOW`` creation for private unpublished staging dirs."""
+    """Direct exclusive creation without hardlinks. Readers may see in-progress writes."""
     validate_leaf_name(name)
     open_mode = 0o600 if mode_policy == "force" else mode
     fd = os.open(name, CREATE_FILE_FLAGS, open_mode, dir_fd=dir_fd)
@@ -1136,7 +1158,7 @@ def check_json_tree(
     while stack:
         current, depth = stack.pop()
         nodes += 1
-        if zero_based and depth > max_depth:
+        if depth > max_depth:
             raise JSONNestingError("JSON tree depth limit exceeded")
         if max_nodes is not None and nodes > max_nodes:
             raise BoundedIOError("JSON tree node limit exceeded")
@@ -1162,6 +1184,9 @@ def check_json_tree(
                 raise JSONNestingError("JSON nesting too deep")
             if max_object_keys is not None and len(mapping) > max_object_keys:
                 raise BoundedIOError("JSON object exceeds key limit")
+            children = len(mapping) * (2 if count_mapping_keys else 1)
+            if max_nodes is not None and nodes + len(stack) + children > max_nodes:
+                raise BoundedIOError("JSON tree node limit exceeded")
             for key, item in mapping.items():
                 if count_mapping_keys:
                     stack.append((item, next_depth))
@@ -1175,6 +1200,8 @@ def check_json_tree(
             next_depth = depth + 1
             if not zero_based and next_depth > max_depth:
                 raise JSONNestingError("JSON nesting too deep")
+            if max_nodes is not None and nodes + len(stack) + len(items) > max_nodes:
+                raise BoundedIOError("JSON tree node limit exceeded")
             stack.extend((item, next_depth) for item in items)
 
 
@@ -1241,10 +1268,10 @@ def dumps_strict_json(
     indent: int | None = None,
 ) -> str:
     """Serialize ``obj`` to strict JSON after iteratively validating depth, finiteness, and UTF-8."""
-    check_json_tree(obj, max_depth=max_depth, check_finite_floats=True, check_utf8_strings=True)
-    rendered = json.dumps(obj, allow_nan=False, sort_keys=sort_keys, indent=indent)
     if max_bytes is not None:
         require_int(max_bytes, "max_bytes", low=1)
-        if len(rendered.encode("utf-8")) > max_bytes:
-            raise FileSizeLimitError(f"serialized JSON exceeds {max_bytes} bytes")
+    check_json_tree(obj, max_depth=max_depth, check_finite_floats=True, check_utf8_strings=True)
+    rendered = json.dumps(obj, allow_nan=False, sort_keys=sort_keys, indent=indent)
+    if max_bytes is not None and len(rendered.encode("utf-8")) > max_bytes:
+        raise FileSizeLimitError(f"serialized JSON exceeds {max_bytes} bytes")
     return rendered

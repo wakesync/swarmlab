@@ -34,6 +34,8 @@ def profiler_rows(text: str) -> object:
 def loads(text: str | bytes) -> object:
     if len(text) > 4 << 20:
         raise ValueError("oversized JSON")
+    if isinstance(text, bytes):
+        text = text.decode(json.detect_encoding(text), errors="surrogatepass")
     return io.loads_strict_json(text, on_recursion_error="raise")
 
 

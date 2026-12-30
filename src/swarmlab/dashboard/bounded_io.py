@@ -33,7 +33,7 @@ def read_regular_fd(fd: int, limit: int) -> bytes:
 @contextmanager
 def open_directory(root: Path) -> Generator[int]:
     """Open ``root`` itself, refusing it if its last component is a symlink."""
-    with io.open_directory_walk(root, readable=True) as fd:
+    with io.open_directory_nofollow(root, readable=True) as fd:
         yield fd
 
 

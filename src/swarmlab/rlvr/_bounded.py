@@ -82,7 +82,7 @@ def open_bounded_regular_stream(
     elif path.is_symlink():
         raise ValueError(f"refusing symlink path: {path.name}")
     fd = io.open_regular_file(
-        path, walk_ancestors=refuse_ancestor_symlinks, resolve_tmp_prefix=False
+        path, walk_ancestors=refuse_ancestor_symlinks, resolve_tmp_prefix=False, allow_parent=True
     )
     return io.fdopen_regular_fd(fd, max_bytes=max_bytes, max_bytes_ceiling=None)
 
@@ -105,6 +105,7 @@ def read_bounded_bytes(
         max_bytes_ceiling=None,
         walk_ancestors=refuse_ancestor_symlinks,
         resolve_tmp_prefix=False,
+        allow_parent=True,
     )
 
 
@@ -190,15 +191,8 @@ def write_new_file_nofollow(
     """Create a new regular file in ``directory`` with ``O_NOFOLLOW``, explicit mode, and fsync."""
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
         raise ValueError("invalid output filename")
-    io.atomic_write_bytes(
-        directory / name,
-        data,
-        mode=mode,
-        mode_policy="force",
-        exclusive=True,
-        durable=True,
-        walk_ancestors=False,
-    )
+    with io.open_directory_nofollow(directory, readable=False, symlink_error="os_error") as fd:
+        io.write_new_at_fd(fd, name, data, mode=mode, durable=True)
 
 
 def write_file_atomic(
@@ -232,5 +226,7 @@ def write_file_atomic(
         mode_policy="force" if exact_mode else "preserve",
         durable=True,
         create_parents=True,
+        resolve_tmp_prefix=False,
+        allow_parent=True,
         walk_ancestors=refuse_ancestor_symlinks,
     )

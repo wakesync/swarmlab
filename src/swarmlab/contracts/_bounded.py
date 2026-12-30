@@ -64,12 +64,6 @@ def write_new(path: Path, data: bytes, *, durable: bool) -> None:
 
     A failed write removes the file it created.
     """
-    io.atomic_write_bytes(
-        path,
-        data,
-        exclusive=True,
-        mode=0o644,
-        mode_policy="force",
-        durable=durable,
-        walk_ancestors=False,
-    )
+    parent = path.parent.resolve(strict=True)
+    with io.open_directory_nofollow(parent, readable=False) as fd:
+        io.write_new_at_fd(fd, path.name, data, durable=durable)
