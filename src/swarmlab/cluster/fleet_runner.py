@@ -1687,6 +1687,9 @@ _EVENT_KINDS: dict[str, EventKind] = FLEET_EVENT_KINDS
 class _TelemetryWriter:
     """Single-threaded SwarmEvent writer (SQLite connections are thread-bound)."""
 
+    # Total wait of all close() calls together, counted from the first one.
+    _CLOSE_S = 30.0
+
     def __init__(self, path: Path, run_id: str) -> None:
         self._path = path
         self._run_id = run_id
@@ -1696,6 +1699,12 @@ class _TelemetryWriter:
         self._started = time.monotonic()
         self._ready = threading.Event()
         self._error: str | None = None
+        self._lock = threading.Lock()  # Never held while the store works.
+        self._emitted = 0  # Every emit() call, also refused ones.
+        self._stored = 0  # Written by the writer thread only.
+        self._deadline: float | None = None  # Set by the first close(): no more events.
+        self._reported = False
+        self._abandoned = False
         self._thread = threading.Thread(target=self._run, name="fleet-telemetry", daemon=True)
         self._thread.start()
         self._ready.wait(10)
@@ -1703,10 +1712,12 @@ class _TelemetryWriter:
             raise RuntimeError(self._error)
 
     def emit(self, kind: str, payload: dict[str, object], **identity: str | None) -> None:
-        try:
-            self._queue.put_nowait((kind, payload, identity))
-        except queue.Full:
-            return
+        with self._lock:
+            self._emitted += 1
+            if self._deadline is not None:
+                return
+            with contextlib.suppress(queue.Full):
+                self._queue.put_nowait((kind, payload, identity))
 
     def _run(self) -> None:
         try:
@@ -1717,9 +1728,10 @@ class _TelemetryWriter:
             return
         self._ready.set()
         try:
-            while True:
+            # A full queue had no room for the end marker: stop after its last event.
+            while self._deadline is None or not self._queue.empty():
                 item = self._queue.get()
-                if item is None:
+                if item is None or self._abandoned:
                     return
                 kind, payload, identity = item
                 elapsed_ms = int((time.monotonic() - self._started) * 1000)
@@ -1739,17 +1751,43 @@ class _TelemetryWriter:
                 except Exception:
                     # Telemetry is best-effort and must never stop the fleet.
                     continue
+                self._stored += 1
         finally:
             store.close()
 
     def close(self) -> None:
-        while self._thread.is_alive():  # A dead writer never makes room.
-            try:
-                self._queue.put(None, timeout=0.5)
-                break
-            except queue.Full:
-                continue
-        self._thread.join(timeout=30)
+        """Flush and stop the writer, or give up at the deadline and log what is missing.
+
+        The bound covers the writer thread, its queue and the store. It does not cover a
+        log handler that blocks; one that raises is ignored. After giving up, the one
+        event already being processed can still be stored, even if its append has not
+        started. The report counts events up to that moment, later ones are only refused.
+        """
+        with self._lock:
+            if self._deadline is None:
+                self._deadline = time.monotonic() + self._CLOSE_S
+                with contextlib.suppress(queue.Full):
+                    self._queue.put_nowait(None)
+        self._thread.join(timeout=max(0.0, self._deadline - time.monotonic()))
+        with self._lock:
+            if self._reported:
+                return
+            self._reported = True
+            self._abandoned = self._thread.is_alive()
+            total = self._emitted
+            missing = total - self._stored
+        if self._abandoned or missing:
+            with contextlib.suppress(Exception):  # Must not replace the result of the run.
+                logging.getLogger(__name__).error(
+                    "Telemetry of run %s is incomplete or unconfirmed: "
+                    "%d of %d events not stored (%s)",
+                    self._run_id,
+                    missing,
+                    total,
+                    f"writer still busy {self._CLOSE_S:g} s after close"
+                    if self._abandoned
+                    else self._error or "refused or failed",
+                )
 
 
 # ---------------------------------------------------------------------------
