@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
-import math
 import os
 import secrets
 import selectors
@@ -15,7 +14,9 @@ import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Never, TypeGuard, cast
+from typing import Any, TypeGuard
+
+from swarmlab.common import bounded_io as io
 
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -23,7 +24,7 @@ MAX_JSON_DEPTH = 64
 MAX_JSONL_LINES = 100_000
 MAX_JSONL_LINE_BYTES = 1 * 1024 * 1024
 MAX_DIR_ENTRIES = 16_384
-MAX_READ_CHUNK_BYTES = 65_536
+MAX_READ_CHUNK_BYTES = io.DEFAULT_READ_CHUNK_BYTES
 
 MAX_SUBPROCESS_ARGS = 512
 MAX_SUBPROCESS_STDIN_BYTES = 16 * 1024 * 1024
@@ -36,11 +37,6 @@ _PIPE_READ_CHUNK = 65_536
 MAX_SQLITE_DB_BYTES = 256 * 1024 * 1024
 MAX_SQLITE_WAL_BYTES = 128 * 1024 * 1024
 MAX_SQLITE_LENGTH = 16 * 1024 * 1024
-
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 
 class SubprocessOutputLimitError(ValueError):
@@ -65,13 +61,7 @@ def require_int(
     max_value: int | None = None,
 ) -> int:
     """Validate that ``value`` is a strict non-bool int within optional inclusive bounds."""
-    if type(value) is not int:
-        raise ValueError(f"{name} must be an integer")
-    if min_value is not None and value < min_value:
-        raise ValueError(f"{name} must be >= {min_value}")
-    if max_value is not None and value > max_value:
-        raise ValueError(f"{name} must be <= {max_value}")
-    return value
+    return io.require_int(value, name, low=min_value, high=max_value)
 
 
 def require_finite_float(
@@ -83,22 +73,9 @@ def require_finite_float(
     strict_min: bool = False,
 ) -> float:
     """Validate that ``value`` is a strict non-bool finite number within bounds."""
-    if type(value) not in (int, float):
-        raise ValueError(f"{name} must be a finite number")
-    try:
-        result = float(value)  # type: ignore[arg-type]
-    except OverflowError as exc:
-        raise ValueError(f"{name} must be finite") from exc
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be finite")
-    if min_value is not None:
-        if strict_min and result <= min_value:
-            raise ValueError(f"{name} must be > {min_value}")
-        if not strict_min and result < min_value:
-            raise ValueError(f"{name} must be >= {min_value}")
-    if max_value is not None and result > max_value:
-        raise ValueError(f"{name} must be <= {max_value}")
-    return result
+    return io.require_finite_float(
+        value, name, low=min_value, high=max_value, low_inclusive=not strict_min
+    )
 
 
 def require_bounded_str(
@@ -109,7 +86,11 @@ def require_bounded_str(
     allow_empty: bool = False,
     allow_newlines: bool = True,
 ) -> str:
-    """Validate a string without NUL bytes and bounded by UTF-8 byte length."""
+    """Validate a string without NUL bytes and bounded by UTF-8 byte length.
+
+    Unlike ``bounded_io.require_clean_text``, this accepts ``str`` subclasses such as ``StrEnum``
+    and names the violated rule, which the publisher reports.
+    """
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
     if not allow_empty and not value:
@@ -131,54 +112,18 @@ def sanitize_bounded_text(
     allow_empty: bool = False,
 ) -> str:
     """Sanitize untrusted text by escaping NUL bytes and lone surrogates, failing closed if UTF-8 length exceeds ``max_bytes``."""
-    if not isinstance(value, str):
-        raise ValueError(f"{name} must be a string")
-    if not allow_empty and not value:
-        raise ValueError(f"{name} must not be empty")
-    sanitized = value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
-    if len(sanitized.encode("utf-8")) > max_bytes:
-        raise ValueError(f"{name} exceeds {max_bytes} bytes")
-    return sanitized
-
-
-def _reject_nonfinite(_token: str) -> Never:
-    raise ValueError("non-finite JSON constant")
-
-
-def _parse_finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON float")
-    return value
-
-
-def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
+    # The shared helper takes only exact strings. Subclasses are accepted here.
+    plain = str.__str__(value) if isinstance(value, str) else value
+    return io.sanitize_bounded_text(plain, name, max_bytes=max_bytes, allow_empty=allow_empty)
 
 
 def check_json_depth(value: object, max_depth: int = MAX_JSON_DEPTH) -> None:
     """Iteratively verify container nesting depth does not exceed ``max_depth``."""
     require_int(max_depth, "max_depth", min_value=1, max_value=1024)
-    stack: list[tuple[object, int]] = [(value, 0)]
-    while stack:
-        current, depth = stack.pop()
-        if isinstance(current, Mapping):
-            next_depth = depth + 1
-            if next_depth > max_depth:
-                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
-            for child in cast(Mapping[object, object], current).values():
-                if isinstance(child, (Mapping, list, tuple)):
-                    stack.append((cast(object, child), next_depth))
-        elif isinstance(current, (list, tuple)):
-            next_depth = depth + 1
-            if next_depth > max_depth:
-                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
-            for child in cast(Sequence[object], current):
-                if isinstance(child, (Mapping, list, tuple)):
-                    stack.append((cast(object, child), next_depth))
+    try:
+        io.check_json_tree(value, max_depth=max_depth, check_finite_floats=False)
+    except io.JSONNestingError as exc:
+        raise ValueError(f"JSON nesting depth exceeds {max_depth}") from exc
 
 
 def strict_json_loads(
@@ -190,27 +135,19 @@ def strict_json_loads(
     """Parse strict finite JSON with byte-size, duplicate-key, and nesting-depth bounds."""
     require_int(max_bytes, "max_bytes", min_value=1, max_value=256 * 1024 * 1024)
     require_int(max_depth, "max_depth", min_value=1, max_value=1024)
-    if is_bytes(raw):
-        if len(raw) > max_bytes:
-            raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("invalid UTF-8 in JSON payload") from exc
-    elif is_str(raw):
-        if len(raw) > max_bytes or len(raw.encode("utf-8")) > max_bytes:
-            raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
-        text = raw
-    else:
+    if not is_bytes(raw) and not is_str(raw):
         raise ValueError("JSON input must be str or bytes")
+    if len(raw) > max_bytes:
+        raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
+    # Encoding here keeps UnicodeEncodeError for lone surrogates.
+    payload = raw.encode("utf-8") if is_str(raw) else raw
     try:
-        parsed = json.loads(
-            text,
-            parse_constant=_reject_nonfinite,
-            parse_float=_parse_finite_float,
-            object_pairs_hook=_unique_pairs,
-        )
-    except RecursionError as exc:
+        parsed = io.loads_strict_json(payload, max_bytes=max_bytes)
+    except io.FileSizeLimitError as exc:
+        raise ValueError(f"JSON payload exceeds {max_bytes} bytes") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid UTF-8 in JSON payload") from exc
+    except io.JSONNestingError as exc:
         raise ValueError(f"JSON nesting depth exceeds {max_depth}") from exc
     check_json_depth(parsed, max_depth)
     return parsed
@@ -224,7 +161,10 @@ def strict_json_dumps(
     sort_keys: bool = False,
     indent: int | None = None,
 ) -> str:
-    """Serialize strict finite JSON (``allow_nan=False``) with depth and optional byte-size bounds."""
+    """Serialize strict finite JSON (``allow_nan=False``) with depth and optional byte-size bounds.
+
+    Unlike ``bounded_io.dumps_strict_json``, lone surrogates are escaped and not refused.
+    """
     check_json_depth(obj, max_depth)
     text = json.dumps(obj, allow_nan=False, sort_keys=sort_keys, indent=indent)
     if max_bytes is not None:
@@ -237,10 +177,7 @@ def strict_json_dumps(
 def open_regular_readonly(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> tuple[int, int]:
     """Open an existing regular file without following symlinks and verify its byte size."""
     require_int(max_bytes, "max_bytes", min_value=0, max_value=256 * 1024 * 1024)
-    raw_path = os.fspath(path)
-    if "\x00" in raw_path:
-        raise ValueError("path must not contain NUL bytes")
-    fd = os.open(raw_path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    fd = io.open_regular_file(path, walk_ancestors=False)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -255,21 +192,10 @@ def open_regular_readonly(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> tup
 
 def read_regular_bytes(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> bytes:
     """Read a regular file safely with no-follow open, fstat verification, and byte cap."""
-    fd, _ = open_regular_readonly(path, max_bytes=max_bytes)
     try:
-        chunks = bytearray()
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            while True:
-                remaining = max_bytes + 1 - len(chunks)
-                block = stream.read(min(MAX_READ_CHUNK_BYTES, remaining))
-                if not block:
-                    break
-                chunks.extend(block)
-                if len(chunks) > max_bytes:
-                    raise ValueError(f"file exceeds {max_bytes} bytes")
-        return bytes(chunks)
-    finally:
-        os.close(fd)
+        return io.read_regular_bytes(path, max_bytes=max_bytes, walk_ancestors=False)
+    except io.FileSizeLimitError as exc:
+        raise ValueError(f"file exceeds {max_bytes} bytes") from exc
 
 
 def read_jsonl_bounded(
@@ -285,54 +211,46 @@ def read_jsonl_bounded(
     require_int(max_line_bytes, "max_line_bytes", min_value=1, max_value=64 * 1024 * 1024)
     fd, _ = open_regular_readonly(path, max_bytes=max_file_bytes)
     rows: list[Any] = []
-    physical_lines = 0
-    total_bytes = 0
-    try:
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            while True:
-                raw_line = stream.readline(max_line_bytes + 1)
-                if not raw_line:
-                    break
-                if len(raw_line) > max_line_bytes:
-                    raise ValueError(f"JSONL line exceeds {max_line_bytes} bytes")
-                physical_lines += 1
-                if physical_lines > max_lines:
-                    raise ValueError(f"JSONL exceeds {max_lines} lines")
-                total_bytes += len(raw_line)
-                if total_bytes > max_file_bytes:
-                    raise ValueError(f"JSONL exceeds {max_file_bytes} bytes")
+    with io.open_regular_stream_fd(fd, max_bytes=max_file_bytes) as (stream, _):
+        # The line limit includes the newline, so it must not be stripped first.
+        lines = io.iter_bounded_stream_lines(
+            stream,
+            name="JSONL",
+            max_file_bytes=max_file_bytes,
+            max_line_bytes=max_line_bytes,
+            max_lines=max_lines,
+            strip_lf=False,
+        )
+        try:
+            for _, raw_line in lines:
                 stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                rows.append(
-                    strict_json_loads(stripped, max_bytes=max_line_bytes, max_depth=max_depth)
-                )
-        return rows
-    finally:
-        os.close(fd)
+                if stripped:
+                    rows.append(
+                        strict_json_loads(stripped, max_bytes=max_line_bytes, max_depth=max_depth)
+                    )
+        except io.FileSizeLimitError:
+            raise
+        except io.BoundedIOError as exc:
+            raise ValueError(f"JSONL exceeds {max_lines} lines") from exc
+    return rows
 
 
 def scan_directory_bounded(path: Path, *, max_entries: int = MAX_DIR_ENTRIES) -> list[str]:
     """Scan a directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC and an explicit entry cap."""
     require_int(max_entries, "max_entries", min_value=0, max_value=1_000_000)
-    raw_path = os.fspath(path)
-    if "\x00" in raw_path:
-        raise ValueError("path must not contain NUL bytes")
-    dir_fd = os.open(raw_path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    names: list[str] = []
-    try:
-        with os.scandir(dir_fd) as entries:
-            for entry in entries:
-                if len(names) >= max_entries:
-                    raise ValueError(f"directory exceeds {max_entries} entries")
-                names.append(entry.name)
-        return names
-    finally:
-        os.close(dir_fd)
+    with io.open_directory_nofollow(path) as dir_fd:
+        try:
+            return [entry.name for entry in io.scan_dir_fd(dir_fd, max_entries=max_entries)]
+        except io.BoundedIOError as exc:
+            raise ValueError(f"directory exceeds {max_entries} entries") from exc
 
 
 def best_effort_fsync_dir(dir_fd: int) -> None:
-    """Sync parent directory metadata, tolerating filesystems that reject directory fsync."""
+    """Sync parent directory metadata, tolerating filesystems that reject directory fsync.
+
+    Syncs ``dir_fd`` itself. ``bounded_io.sync_directory_fd`` reopens it, which would turn an
+    ignored ``EBADF`` into a ``PermissionError`` for a search-only directory after the commit.
+    """
     try:
         os.fsync(dir_fd)
     except OSError as exc:
@@ -360,11 +278,8 @@ def atomic_write_bytes(
     name = path.name
     if not name or name in (".", ".."):
         raise ValueError("invalid target file name")
-    parent = path.parent
-    dir_fd = os.open(os.fspath(parent), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     tmp_name = f".tmp-{secrets.token_hex(16)}"
-    created_tmp = False
-    try:
+    with io.open_directory_nofollow(path.parent) as dir_fd:
         try:
             existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -375,37 +290,19 @@ def atomic_write_bytes(
             if not stat.S_ISREG(existing.st_mode):
                 raise ValueError("refusing to overwrite non-regular file or symlink")
 
-        fd = os.open(
-            tmp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
-            0o600,
-            dir_fd=dir_fd,
-        )
-        created_tmp = True
+        # Not bounded_io.atomic_write_at_fd: a real directory sync error such as EIO must be
+        # raised here, while a filesystem without directory fsync must still work.
+        io.write_new_at_fd(dir_fd, tmp_name, data, mode=mode, durable=True)
         try:
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                stream.write(data)
-                stream.flush()
-                os.fchmod(fd, mode)
-                os.fsync(fd)
+            if exclusive:
+                os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+            else:
+                os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         finally:
-            os.close(fd)
-
-        if exclusive:
-            os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
-            os.unlink(tmp_name, dir_fd=dir_fd)
-            created_tmp = False
-        else:
-            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            created_tmp = False
-        best_effort_fsync_dir(dir_fd)
-    except BaseException:
-        if created_tmp:
-            with contextlib.suppress(FileNotFoundError, OSError):
+            # Already gone after a replacement.
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
-        raise
-    finally:
-        os.close(dir_fd)
+        best_effort_fsync_dir(dir_fd)
 
 
 def run_bounded(
