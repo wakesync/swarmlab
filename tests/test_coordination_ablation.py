@@ -2621,7 +2621,8 @@ def test_lost_telemetry_fails_the_launch_and_never_reruns_by_itself(
         assert first["study_spend"]["unknown_attempts"] == unknown
         assert first["warnings"][0].startswith("2 of 2 attempts: ")  # The failed one too.
 
-        assert a.main([*live, "160"]) == 1 and len(launched) == 2
+        # The money for a retry is there. Only the missing flag stops it.
+        assert (a.main([*live, "240"]), len(launched)) == (1, 2)
         with pytest.raises(SystemExit):  # The caps of all earlier attempts stay reserved.
             a.main([*live, "160", "--retry-failed"])
         assert len(launched) == 2
