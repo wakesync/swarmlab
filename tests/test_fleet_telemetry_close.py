@@ -632,6 +632,91 @@ def test_store_after_a_failed_commit(
     assert stored(tmp_path / "e.db") == expected
 
 
+class Raises:
+    """A connection that raises each given error once. A BEGIN has already landed by then."""
+
+    def __init__(
+        self, real: sqlite3.Connection, faults: dict[str, BaseException], *closing: BaseException
+    ) -> None:
+        self.real, self.faults, self.closing = real, faults, list(closing)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        fault = self.faults.pop(sql, None)
+        if fault is None:
+            return self.real.execute(sql, *args)
+        if sql.startswith("BEGIN"):
+            self.real.execute(sql, *args)
+        raise fault
+
+    def close(self) -> None:
+        if self.closing:
+            raise self.closing.pop(0)
+        self.real.close()
+
+
+@pytest.mark.parametrize("fault", [KeyboardInterrupt(), sqlite3.OperationalError("late")])
+def test_an_error_right_after_begin_costs_no_later_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: BaseException
+) -> None:
+    fields: dict[str, Any] = {"kind": "llm.turn", "tick": 0, "ts_ms": 0}
+    with TelemetryStore(tmp_path / "e.db") as store:
+        monkeypatch.setattr(store, "_db", Raises(store._conn, {"BEGIN IMMEDIATE": fault}))
+        with pytest.raises(type(fault)) as caught:
+            store.append("run", payload={"turn": 0}, **fields)
+        assert caught.value is fault
+        store.append("run", payload={"turn": 1}, **fields)
+    assert stored(tmp_path / "e.db") == [1]
+
+
+FAILED = sqlite3.OperationalError
+STOPS = (KeyboardInterrupt, SystemExit)
+
+
+@pytest.mark.parametrize(
+    ("commit", "rollback", "closing", "wins"),
+    [
+        # An ordinary error while cleaning up, or when the with block closes, hides nothing.
+        (FAILED, RuntimeError, (RuntimeError, RuntimeError), "commit"),
+        (KeyboardInterrupt, FAILED, (RuntimeError, RuntimeError), "commit"),
+        # A new request to stop is not swallowed. The cause stays visible as its context.
+        *((FAILED, stop, (RuntimeError,), "rollback") for stop in STOPS),
+        *((FAILED, FAILED, (RuntimeError, stop), "close 1") for stop in STOPS),
+        *((FAILED, FAILED, (stop, RuntimeError), "close 0") for stop in STOPS),
+    ],
+)
+def test_which_error_survives_cleaning_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commit: type[BaseException],
+    rollback: type[BaseException],
+    closing: tuple[type[BaseException], ...],
+    wins: str,
+) -> None:
+    fields: dict[str, Any] = {"kind": "llm.turn", "tick": 0, "ts_ms": 0}
+    cause, undo, closes = (
+        commit("commit"),
+        rollback("rollback"),
+        [e(f"close {i}") for i, e in enumerate(closing)],
+    )
+    store = TelemetryStore(tmp_path / "e.db")
+    real = store._conn
+    store.append("run", payload={"turn": 0}, **fields)
+    monkeypatch.setattr(store, "_db", Raises(real, {"COMMIT": cause, "ROLLBACK": undo}, *closes))
+    with pytest.raises(BaseException) as caught, store:
+        store.append("run", payload={"turn": 1}, **fields)
+    chain = [caught.value]
+    while chain[-1].__context__ is not None:
+        chain.append(chain[-1].__context__)
+    assert str(chain[0]) == wins and cause in chain
+    with pytest.raises(TelemetryStoreError, match="store is unusable"):
+        store.append("run", payload={"turn": 2}, **fields)
+    real.close()
+    assert stored(tmp_path / "e.db") == [0]
+
+
 def test_a_failed_append_leaves_the_transaction_of_an_import_alone(tmp_path: Path) -> None:
     fields: dict[str, Any] = {"kind": "llm.turn", "tick": 0, "ts_ms": 0}
     with TelemetryStore(tmp_path / "e.db") as store:

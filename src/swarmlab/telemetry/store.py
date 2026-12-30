@@ -150,8 +150,8 @@ class TelemetryStore:
         return None if row is None else row[0]
 
     def close(self) -> None:
-        """Close the underlying connection."""
-        with suppress(sqlite3.Error) if self._broken else nullcontext():
+        """Close the underlying connection. On a broken store an ordinary error is not raised."""
+        with suppress(Exception) if self._broken else nullcontext():
             self._db.close()
 
     def __enter__(self) -> Self:
@@ -238,9 +238,9 @@ class TelemetryStore:
         ):
             raise TelemetryStoreError("integer field out of bounds")
         standalone = not self._conn.in_transaction
-        if standalone:
-            self._conn.execute("BEGIN IMMEDIATE")
         try:
+            if standalone:
+                self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -308,10 +308,14 @@ class TelemetryStore:
         return last.kind is not EventKind.RUN_LIFECYCLE or last.payload.get("phase") != "finished"
 
     def _undo(self) -> None:
-        """End a failed standalone append, or give up the store. The caller raises the cause.
+        """End a failed standalone append, or give up the store.
 
         Otherwise every later append would join the open transaction and vanish with it. After
         some errors SQLite has already rolled back by itself.
+
+        The caller then raises the cause. An ordinary error in here never replaces it. A new
+        KeyboardInterrupt or SystemExit does, with the cause as its context, and leaves the store
+        unusable.
         """
         self._broken = True  # Before anything that can fail, and lifted only after success.
         try:
