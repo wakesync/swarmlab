@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Literal, TypedDict, cast
+from typing import Any, Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 WATCHED_DIRS = ("src", "tests", "scripts", "specs/quint")
@@ -595,6 +595,16 @@ class _Command(subprocess.Popen[str]):
 
     terminating = False
 
+    def __init__(self, args: list[str], **kwargs: Any) -> None:
+        super().__init__(args, **kwargs)
+        # Skip the extra interrupt grace period; we handle group teardown.
+        self._sigint_wait_secs = 0
+
+    def _reap_ready(self) -> None:
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == self.pid:
+            self.returncode = os.waitstatus_to_exitcode(status)
+
     def owns_group(self) -> bool:
         # Keep the leader waitable through escalation. Once reaped, its numeric
         # group ID may belong to another command, even if pipes are still open.
@@ -602,7 +612,11 @@ class _Command(subprocess.Popen[str]):
             return False
         if os.name != "nt":
             try:
-                os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                waitid = getattr(os, "waitid", None)
+                if waitid is None:  # macOS before Python 3.13: probing can reap.
+                    self._reap_ready()
+                    return self.returncode is None
+                waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:
                 self.returncode = LOST_STATUS
                 return False
@@ -613,15 +627,17 @@ class _Command(subprocess.Popen[str]):
             return super().wait(timeout)
         end = None if timeout is None else time.monotonic() + timeout
         delay = 0.0005  # the same polling as Popen.wait
+        waitid = getattr(os, "waitid", None)
         while self.returncode is None:
             try:
-                ready = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                if ready is not None:
+                if (
+                    waitid is None
+                    or waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                ):
                     if _cancel and not self.terminating:
                         raise Cancelled
-                    pid, status = os.waitpid(self.pid, os.WNOHANG)
-                    if pid == self.pid:
-                        self.returncode = os.waitstatus_to_exitcode(status)
+                    self._reap_ready()
+                    if self.returncode is not None:
                         break
             except ChildProcessError:
                 self.returncode = LOST_STATUS
@@ -760,7 +776,8 @@ def _run_with_process_group_timeout(
                     input=stdin_input,
                     timeout=max(0.001, min(remaining, CANCEL_POLL_SECONDS)),
                 )
-                # The leader is gone, but a child with redirected output may still run.
+                # Late cancellation still wins, but after waitpid reaps the leader
+                # we deliberately leave any descendants alone: the group ID can be reused.
                 if _cancel:
                     raise Cancelled
                 # A change during the wait may have lost the status, so do not report it.

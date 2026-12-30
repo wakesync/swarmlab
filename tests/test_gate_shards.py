@@ -336,6 +336,7 @@ os.kill(os.getppid(), int(sys.argv[2]))
 """
 
 
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires a non-reaping ownership check")
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_signal_stops_the_child_of_a_command_that_just_exited(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signum: signal.Signals
@@ -633,6 +634,52 @@ def _run_python(tmp_path: Path, code: str, timeout: float = 60.0) -> Any:
     return gate._run_with_process_group_timeout(
         [sys.executable, "-B", "-c", code], cwd=tmp_path, env=None, timeout_seconds=timeout
     )
+
+
+@_NEEDS_SIGCHLD
+def test_commands_without_waitid(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(gate, "_cancel", False)
+    assert _run_python(tmp_path, "print(42)") == (0, "42\n", "", False)
+    monkeypatch.setattr(os, "killpg", _unexpected_pid_use)
+    _after_launch(monkeypatch, _reap)
+    with pytest.raises(RuntimeError, match="was lost"):
+        _run_python(tmp_path, "")
+
+
+@_NEEDS_SIGCHLD
+def test_timeout_without_waitid(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(gate, "_cancel", False)
+    code = _STUBBORN.format(python=sys.executable, started=str(tmp_path))
+    assert _run_python(tmp_path, code, timeout=2) == (124, "", "", True)
+    (marker,) = tmp_path.iterdir()
+    _until(lambda: not _group_exists(int(marker.name)))
+
+
+@_NEEDS_SIGCHLD
+def test_leader_reaped_during_grace_period(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = gate._Command(
+        [sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True
+    )
+    signals: list[int] = []
+    assert proc._sigint_wait_secs == 0
+    killpg = os.killpg
+
+    def send(group: int, sig: int) -> None:
+        signals.append(sig)
+        if sig == signal.SIGTERM:
+            killpg(group, sig)
+
+    def reap_during_grace(delay: float) -> None:
+        assert signals == [signal.SIGTERM]
+        _reap(proc.pid)
+
+    monkeypatch.setattr(os, "killpg", send)
+    monkeypatch.setattr(gate.time, "sleep", reap_during_grace)
+    gate._terminate_process_group(proc)
+    assert proc.returncode == gate.LOST_STATUS
+    assert signals == [signal.SIGTERM]
 
 
 @_NEEDS_SIGCHLD
