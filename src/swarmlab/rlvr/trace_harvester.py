@@ -75,9 +75,10 @@ import sqlite3
 import stat
 import sys
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final, Literal, NamedTuple, cast
 
@@ -547,6 +548,17 @@ def _check_positive_fields(row: Mapping[str, object]) -> None:
         raise ValueError(f"metric and replicates are required in split {split!r}")
 
 
+def _load_receipt(raw: object) -> VerificationReceipt:
+    """Parse a stored receipt. The model would turn ``true`` or ``"1.0"`` into a metric."""
+    fields = _as_dict(raw) or {}
+    measured = list((_as_dict(fields.get("metrics")) or {}).values())
+    if fields.get("metric_value") is not None:
+        measured.append(fields["metric_value"])
+    if not all(is_finite_number(value) for value in measured):
+        raise ValueError("a stored metric must be a finite number")
+    return VerificationReceipt.model_validate_json(json.dumps(raw))
+
+
 class TraceEvidence(NamedTuple):
     level: int
     key_check: KeyCheck
@@ -636,7 +648,7 @@ def trace_evidence(
     if items is None or len(items) > MAX_CONFIG_REPLICATES:
         raise ValueError("invalid witness_receipts")
     try:
-        receipts = [VerificationReceipt.model_validate_json(json.dumps(item)) for item in items]
+        receipts = [_load_receipt(item) for item in items]
         intact = all(receipt_id_matches_content(r) for r in receipts)
     except (ValueError, OverflowError):
         raise ValueError("invalid witness_receipts") from None
@@ -2099,7 +2111,7 @@ def _resolve_attempt_lineage(
 def _intact_receipt(obj: Mapping[str, object]) -> VerificationReceipt | None:
     """The complete record, if its content matches its ID. Older ledgers hold partial ones."""
     try:
-        receipt = VerificationReceipt.model_validate_json(json.dumps(obj))
+        receipt = _load_receipt(obj)
         return receipt if receipt_id_matches_content(receipt) else None
     except (ValueError, OverflowError):
         return None
@@ -3955,15 +3967,64 @@ def _receipts_fit(
     )
 
 
-def _plain_metrics(metrics: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:
-    """Whether no name holds a secret and each value is a finite number.
+_TOKEN_COUNT_RE = re.compile(r"tokens(?![a-z])", re.IGNORECASE)
 
-    A metric name is free text, not a field name: ``verified_pass`` is no password. So the
-    rule for credential fields does not apply, and the number cannot be a secret.
+
+def _is_credential_metric(name: str) -> bool:
+    """Whether a metric name is a credential field, such as ``password`` or ``api_key``.
+
+    The rule for field names decides, with two exceptions for measurements: the plural
+    ``tokens`` is a count, and ``verified_pass`` is the score of the Dafny pack.
     """
-    return all(
-        redact_secrets(name, extra_secrets) == name and is_finite_number(value)
-        for name, value in metrics.items()
+    return name != "verified_pass" and credential_key(_TOKEN_COUNT_RE.sub("_units_", name))
+
+
+def _numbers(value: object) -> Iterator[int | float]:
+    if isinstance(value, Mapping):
+        value = list(cast(Mapping[str, object], value).values())
+    if isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _numbers(item)
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        yield value
+
+
+def _is_secret_number(value: int | float, extra_secrets: Sequence[str]) -> bool:
+    """Whether the text of ``value`` holds a secret, or a secret is the same number.
+
+    As in ``redact_secrets``, a secret matches anywhere in the text, however short it is.
+    The sign, an exponent and trailing zeros make no other number.
+    """
+    text = json.dumps(value)
+    if redact_secrets(text, extra_secrets) != text:
+        return True
+    number = Decimal(text)
+    plain = format(number, "f")
+    for secret in extra_secrets:
+        if secret.strip() and secret in plain:
+            return True
+        try:
+            same = Decimal(secret)
+        except InvalidOperation:
+            continue
+        if same.is_finite() and same.copy_abs() == number.copy_abs():
+            return True
+    return False
+
+
+def _is_withheld(receipt: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:
+    """Whether a receipt holds a value that must not be published. The one rule for all rows.
+
+    Signed values cannot be masked, so the receipt is published as it is or not at all.
+    Metric names are free text, so they follow ``_is_credential_metric`` and not the rule
+    for field names.
+    """
+    metrics = _as_dict(receipt.get("metrics")) or {}
+    rest = {key: value for key, value in receipt.items() if key != "metrics"}
+    return (
+        any(redact_secrets(n, extra_secrets) != n or _is_credential_metric(n) for n in metrics)
+        or any(_is_secret_number(number, extra_secrets) for number in _numbers(receipt))
+        or _redact_obj(rest, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != rest
     )
 
 
@@ -3976,11 +4037,7 @@ def _portable_receipts(
         if sample.receipt is None:
             return ()
         data = sample.receipt.model_copy(update={"host_telemetry": None}).model_dump(mode="json")
-        rest = {key: value for key, value in data.items() if key != "metrics"}
-        if (
-            not _plain_metrics(data["metrics"], extra_secrets)
-            or _redact_obj(rest, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != rest
-        ):
+        if _is_withheld(data, extra_secrets):
             return ()
         out.append(data)
     return tuple(out)
@@ -4960,6 +5017,12 @@ def _check_retained_row(
             raise ValueError(f"its direction {found.direction} contradicts that of the problem")
         if redact_trace_row(row, found, cfg.extra_secrets).evidence != found:
             raise ValueError("the current redaction changes its patch, so its proof is lost")
+        receipts = cast(list[Mapping[str, object]], row.get("witness_receipts") or [])
+        if any(_is_withheld(receipt, cfg.extra_secrets) for receipt in receipts):
+            raise ValueError(
+                "its receipts hold a value that the current redaction withholds; "
+                "harvest all runs into a new file"
+            )
     except ValueError as exc:
         if not old:
             raise ValueError(f"{record} cannot be kept: {exc}") from exc

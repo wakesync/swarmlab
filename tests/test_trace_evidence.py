@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 import os
 from collections.abc import Callable
 from dataclasses import replace
@@ -969,12 +968,14 @@ def test_append_and_bridge_agree_after_redaction(tmp_path: Path, kind: str) -> N
     # The bridge can use the changed patch, but no longer as proven.
     count, result = compare(row, extra_secrets=("+new",))
     assert count == (None if signed else 1) and result == ("limit" if keys else "used")
+    held = json.dumps(row.get("witness_receipts", []))
     for text in {v for part in (row, meta) for v in part.values() if isinstance(v, str)}:
         if text:
             count, result = compare(row, extra_secrets=(text,))
             assert not (count and result == "invalid"), text
             assert not (count and keys and result == "limit"), text
-            assert count or text in ("valid-model", row["patch_diff"]), text
+            # Only append publishes the receipts again. The bridge never writes them.
+            assert count or text in ("valid-model", row["patch_diff"]) or text in held, text
 
 
 @pytest.mark.parametrize("direction", MetricDirection)
@@ -1209,8 +1210,137 @@ def test_a_secret_in_a_metric_name_stops_the_receipts(tmp_path: Path, name: str)
             assert not harvest(run, extra_secrets=(secret,), **options)[0]
 
 
-@pytest.mark.parametrize("value", [math.inf, math.nan, True, "0.8", None])
-def test_only_a_finite_number_is_a_metric(value: object) -> None:
-    fields = {"wall_s": 0.8, "verified_pass": 1}
-    assert trace_harvester._plain_metrics(fields, ())
-    assert not trace_harvester._plain_metrics({**fields, "verified_pass": value}, ())
+def reporting(name: str, value: float) -> Edit:
+    """A signed receipt with an ordinary score that also reports ``name``."""
+    return lambda r, p, a: proof(r.model_copy(update={"metrics": {name: value}}), p, a)
+
+
+@pytest.mark.parametrize("name", ["tokens_per_second", "completion_tokens", "total_tokens"])
+def test_counts_of_tokens_stay_metrics(tmp_path: Path, name: str) -> None:
+    run = ledger(tmp_path, EvidenceLevel.VERIFIED_ORACLE, *[reporting(name, 71.25)] * 3)
+    assert [t.evidence_level for t in harvest(run, trusted_keys=KEY)[0]] == [4]
+
+
+@pytest.mark.parametrize(
+    "name", ["password", "api_key", "authorization", "access_token", "db_pass", "api_key_tokens"]
+)
+def test_a_credential_field_is_no_metric(tmp_path: Path, name: str) -> None:
+    run = ledger(tmp_path, EvidenceLevel.VERIFIED_ORACLE, *[reporting(name, 71.25)] * 3)
+    (trace,), _ = harvest(run)
+    assert (trace.evidence_level, trace.witness_receipts) == (2, ())
+    assert not harvest(run, trusted_keys=KEY)[0]
+
+
+NUMBERS = [
+    (918273645.0, "918273645"),
+    (918273645.0, "918273645.0"),
+    (918273645.0, "918273645.00"),
+    (-918273645.0, "918273645"),
+    (-918273645.0, "-918273645"),
+    (9.18273645e20, "918273645000000000000"),
+    (9.18273645e20, "9.18273645e20"),
+    (9.18273645e20, "918273645"),  # Only part of it, and only without the exponent.
+    (9.18273645e-7, "0.000000918273645"),
+]
+
+
+@pytest.mark.parametrize(("value", "secret"), NUMBERS)
+@pytest.mark.parametrize("name", ["wall_s", DAFNY_METRIC_KEY])
+def test_a_secret_number_stops_the_receipts(
+    tmp_path: Path, name: str, value: float, secret: str
+) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *[reporting(name, value)] * 3)
+    file, out = tmp_path / "secrets", tmp_path / "out.jsonl"
+    file.write_text(secret + "\n")
+    configured: list[Row] = [{"extra_secrets": (secret,)}, {"extra_secrets_files": (file,)}]
+    for options in configured:
+        harvest_to_jsonl([run], out, HarvestConfig(**options))
+        (row,) = _read_jsonl(out)
+        assert (row["evidence_level"], row["witness_receipts"]) == (2, [])
+        assert json.dumps(value) not in out.read_text()
+        for strict in ({"trusted_keys": KEY}, {"min_evidence_level": 4}):
+            assert not harvest(run, **options, **strict)[0]
+    # Another number, or the same digits in another order, is no match.
+    for other in ("918273646", "546372819"):
+        assert harvest(run, trusted_keys=KEY, extra_secrets=(other,))[0][0].evidence_level == 4
+
+
+def test_every_number_of_a_receipt_is_checked(tmp_path: Path) -> None:
+    def timed(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        update: Row = {
+            "metrics": {},
+            "duration_seconds": 7171.25,
+            "timing_samples_s": (7272.25,),
+            "warmup_samples_s": (7373.25,),
+        }
+        return proof(r.model_copy(update=update), p, a)
+
+    run = ledger(tmp_path, EvidenceLevel.VERIFIED_ORACLE, timed, timed, timed)
+    assert harvest(run, trusted_keys=KEY)[0][0].evidence_level == 4
+    # 0.82 is a metric_value. The score of the row is 0.81.
+    for secret in ("7171.25", "7272.25", "7373.25", "0.8200000000000001"):
+        (trace,), _ = harvest(run, extra_secrets=(secret,))
+        assert (trace.evidence_level, trace.witness_receipts) == (2, ()), secret
+        assert secret not in trace.to_json()
+
+
+@pytest.mark.parametrize("value", [True, "1.0", None, [1.0], {"a": 1.0}])
+@pytest.mark.parametrize("field", ["wall_s", DAFNY_METRIC_KEY, "metric_value"])
+def test_a_stored_metric_must_be_a_number(tmp_path: Path, field: str, value: object) -> None:
+    edit = reporting("other_s" if field == "metric_value" else field, 1.0)
+
+    def one(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return edit(r.model_copy(update={"metric_value": 1.0}), p, a)
+
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, one, one, one, baseline=2.0)
+    (trace,), _ = harvest(run, trusted_keys=KEY)
+    row, out = with_chat(trace), tmp_path / "out.jsonl"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    def changed(receipt: Row, new: object) -> Row:
+        if field == "metric_value":
+            return {**receipt, field: new}
+        return {**receipt, "metrics": {**receipt["metrics"], field: new}}
+
+    # An integer is the same number, so the content ID and the signature still hold.
+    for new, valid in ((1, True), (value, False)):
+        receipts = [changed(r, new) for r in row["witness_receipts"]]
+        stored = {**row, "witness_receipts": receipts}
+        summary, _, sft = corpus(tmp_path / "corpus", stored, trusted_keys=KEY)
+        assert (summary["records_valid"], len(sft)) == ((1, 1) if valid else (0, 0))
+        out.write_text(json.dumps(stored) + "\n")
+        if valid:
+            harvest_to_jsonl([empty], out, HarvestConfig(trusted_keys=KEY), append_dedup=True)
+        else:
+            with pytest.raises(ValueError, match="invalid witness_receipts"):
+                harvest_to_jsonl([empty], out, HarvestConfig(trusted_keys=KEY), append_dedup=True)
+        for path in (run / "ledger" / "receipts").glob("*.json"):
+            _write_json(path, changed(json.loads(path.read_text()), new))
+        found = [t.evidence_level for t in harvest(run, trusted_keys=KEY)[0]]
+        assert found == ([4] if valid else [])
+
+
+def test_append_refuses_receipts_that_a_fresh_harvest_withholds(tmp_path: Path) -> None:
+    name = "tokens_per_second_marker"
+    run = ledger(
+        tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *[reporting(name, 918273645.0)] * 3
+    )
+    out, report, file = tmp_path / "out.jsonl", tmp_path / "report.json", tmp_path / "secrets"
+    config = HarvestConfig(trusted_keys=KEY)
+    harvest_to_jsonl([run], out, config)
+    before = out.read_bytes()
+    (row,) = _read_jsonl(out)
+    node = str(cast(list[Row], row["witness_receipts"])[0]["daemon_id"])
+    harvest_to_jsonl([run], out, replace(config, extra_secrets=("unrelated",)), append_dedup=True)
+    for secret in ("marker", "918273645", node):
+        file.write_text(secret + "\n")
+        for changed in (
+            replace(config, extra_secrets=(secret,)),
+            replace(config, extra_secrets_files=(file,)),
+        ):
+            assert not harvest_run(run, changed)[0]
+            with pytest.raises(ValueError, match="receipts hold a value") as caught:
+                harvest_to_jsonl([run], out, changed, append_dedup=True, report_json=report)
+            assert secret not in str(caught.value)
+            assert out.read_bytes() == before and not report.exists()
