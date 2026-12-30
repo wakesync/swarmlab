@@ -6,14 +6,14 @@ import json
 import random
 import subprocess
 import sys
-import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from cpu_scaling import assert_scales
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
@@ -308,19 +308,17 @@ def test_strip_matches_rescanning_reference() -> None:
     ["/*", "/* x ", "/*/", "/* /* */ ", '/* "/*" */* ', '\\"', '"\\"\n', '@""', "/* */ ", "x "],
 )
 def test_strip_scales_linearly(unit: str) -> None:
-    def cost(size: int) -> float:
+    def check(size: int) -> Callable[[], None]:
         # The leading quote makes a run of escaped quotes one unterminated string.
         text = '"' * (unit == '\\"') + unit * (size // len(unit))
-        best = float("inf")
-        for _ in range(3):
-            t0 = time.thread_time()
-            stripped = strip_dafny_comments(text)
-            best = min(best, time.thread_time() - t0)
-            assert len(stripped) == len(text)
-        return best
+
+        def strip() -> None:
+            assert len(strip_dafny_comments(text)) == len(text)
+
+        return strip
 
     # 8x the input: linear work costs about 8x and rescanning to the end about 64x.
-    assert cost(400_000) < 12 * max(cost(50_000), 0.002)
+    assert_scales(check(50_000), check(400_000), ratio=12, floor=0.024, label=unit)
 
 
 @pytest.mark.parametrize("depth", [1, 50_000])
@@ -390,17 +388,16 @@ def test_cheat_findings_match_full_recount() -> None:
 
 
 def test_cheat_findings_scale_linearly() -> None:
-    def cost(n: int) -> float:
+    def check(n: int) -> Callable[[], None]:
         code = "assume false;\n" * n
-        best = float("inf")
-        for _ in range(2):
-            t0 = time.thread_time()
+
+        def find() -> None:
             assert len(_cheat_findings(code, "f", None)) == n
-            best = min(best, time.thread_time() - t0)
-        return best
+
+        return find
 
     # 8x the input: linear work costs about 8x and recounting from the start about 64x.
-    assert cost(16_000) < 24 * max(cost(2000), 0.002)
+    assert_scales(check(2000), check(16_000), ratio=24, floor=0.048)
 
 
 def test_malformed_diff_fails_closed() -> None:
