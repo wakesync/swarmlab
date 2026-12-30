@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import difflib
+import gc
+import json
 import os
 import runpy
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
+import warnings
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from swarmlab.adapters import algo_opt_pack as algo
+from swarmlab.adapters import cpu_perf_regression as cpu
+from swarmlab.adapters import oss_ticket_pack as oss
+from swarmlab.adapters import real_corpora as corpora
+from swarmlab.adapters import rust_perf_pack as rust
 from swarmlab.adapters.algo_opt_pack import (
     MAX_CANDIDATE_BYTES,
     PACK,
@@ -454,14 +467,44 @@ def test_noop_expected_id_and_stdout_isolation(tmp_path: Path) -> None:
 )
 def test_invalid_worker_report_fails_closed(tmp_path: Path, raw: str) -> None:
     root = materialize_task("inversion_rank", tmp_path)
-    fake_proc = MagicMock()
-    fake_proc.pid = -1
-    fake_proc.returncode = 0
-    fake_proc.poll.return_value = 0
-    fake_proc.communicate.return_value = (raw, "")
-    with patch("subprocess.Popen", return_value=fake_proc):
+    with patch("swarmlab.adapters.algo_opt_pack._run_bench", return_value=raw) as bench:
         result = verify_candidate(root, "pass", reps=1)
+        bench.assert_called_once()
         assert result.verdict == "fail" and not result.improved and result.error
+
+
+@pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
+def test_patch_baseline_newlines_are_normalized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: bytes
+) -> None:
+    root = materialize_task("inversion_rank", tmp_path)
+    task = load_task("inversion_rank")
+    baseline = PACK / "inversion_rank" / "target.py"
+    old = baseline.read_text(encoding="utf-8")
+    new = old + "\nUNUSED = 1\n"
+    diff = "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new.splitlines(keepends=True),
+            "a/target.py",
+            "b/target.py",
+        )
+    )
+    read = algo._read_regular
+
+    def converted(path: Path, limit: int = 1024 * 1024) -> bytes:
+        data = read(path, limit)
+        return data.replace(b"\n", newline) if path == baseline else data
+
+    def loaded(*_args: Any, **_kwargs: Any) -> algo.Task:
+        return task  # The digest check would refuse the converted baseline first.
+
+    monkeypatch.setattr(algo, "load_task", loaded)
+    monkeypatch.setattr(algo, "_read_regular", converted)
+    with patch("swarmlab.adapters.algo_opt_pack._run_bench", return_value="null") as bench:
+        verify_candidate(root, diff, reps=1)
+    bench.assert_called_once()
+    assert bench.call_args.args[1] == new
 
 
 @pytest.mark.parametrize("attr", ["gi_frame", "f_back", "f_globals", "f_builtins"])
@@ -790,6 +833,7 @@ def test_timeout_kills_process_tree_without_orphans(
         assert not res.improved
         assert res.error
         assert elapsed < 5.0
+        assert not any(bench_tmp.iterdir()), "the killed worker left temporary files"
 
         # Allow brief kernel reap settle, then assert zero orphan bench.py / --leg processes remain.
         deadline = time.monotonic() + 1.0
@@ -814,3 +858,230 @@ def test_timeout_kills_process_tree_without_orphans(
         for child in bench_tmp.rglob("*"):
             if child.is_dir():
                 child.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "read", [algo._read_regular, cpu._read_regular, oss._read_regular, rust._read]
+)
+def test_pack_readers_refuse_linked_and_special_files(read: Any, tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(b"\xff" * 64)
+    assert read(path) == b"\xff" * 64
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    symlink = tmp_path / "symlink"
+    symlink.symlink_to(path)
+    for bad in (fifo, symlink, tmp_path, tmp_path / "missing"):
+        with pytest.raises((OSError, ValueError)):
+            read(bad)
+    os.link(path, tmp_path / "hardlink")
+    with pytest.raises(ValueError, match="regular file"):
+        read(path)
+
+
+@pytest.mark.parametrize("pack", [algo, cpu, oss])
+def test_pack_json_size_and_structure_are_bounded(pack: Any) -> None:
+    def nested(depth: int) -> str:
+        return "[" * depth + "]" * depth
+
+    assert pack._strict_json(nested(64)) is not None
+    assert len(pack._strict_json(json.dumps([0] * 65_535))) == 65_535
+    for bad in (nested(66), nested(200_000), json.dumps([0] * 65_536)):
+        with pytest.raises(ValueError, match="structure limit"):
+            pack._strict_json(bad)
+    with pytest.raises(ValueError, match="oversize"):
+        pack._strict_json(" " * (1 << 20) + "1")
+    for bad in ('{"a":1,"a":2}', "[NaN]", "[1e999]"):
+        with pytest.raises(ValueError):
+            pack._strict_json(bad)
+
+
+@pytest.mark.parametrize("pack", [algo, cpu, oss, rust])
+def test_lost_child_is_not_waited_for_again_by_popen_cleanup(
+    monkeypatch: pytest.MonkeyPatch, pack: Any
+) -> None:
+    waitpid = os.waitpid
+    waits: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        waits.append(pid)
+        return waitpid(pid, options)
+
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    proc = subprocess.Popen([sys.executable, "-IBSc", ""])
+    pid = proc.pid
+    waitpid(pid, 0)  # Something else reaps the child, so its PID is free for reuse.
+    monkeypatch.setattr(os, "waitpid", record)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert pack._reap(proc) == "child exit status was lost"
+        del proc
+        gc.collect()
+    # ``Popen.__del__`` warns right before it waits, so no warning also means no wait there.
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert waits == [pid]
+
+
+@pytest.mark.parametrize("pack", [cpu, oss])
+def test_pack_child_limits_are_checked_before_the_spawn(pack: Any) -> None:
+    with patch("subprocess.Popen") as popen:
+        for data, timeout, limit in (
+            (b"", True, 1),
+            (b"", 0, 1),
+            (b"", float("nan"), 1),
+            (b"", 601, 1),
+            (b"", 1, 0),
+            (b"", 1, True),
+            (b"", 1, (1 << 20) + 1),
+            (bytes((8 << 20) + 1), 1, 1),
+        ):
+            with pytest.raises(ValueError):
+                pack._run_bounded(["unused"], data, timeout, limit)
+        popen.assert_not_called()
+
+
+@pytest.mark.parametrize("line", ["0", "-1", "+1", "1_0", "9" * 20, str(1 << 63), "\u0661"])
+def test_rust_timings_are_strict_and_bounded(line: str) -> None:
+    good = ["200", "100", "100", "200"]
+    assert rust._score("\n".join(good), 1, True).speedup == 2.0
+    with pytest.raises(ValueError):
+        rust._score("\n".join([*good[:3], line]), 1, True)
+
+
+class _Endless(Sequence[str]):
+    """Claim ``size`` items, never stop yielding ``text``, and count what was taken."""
+
+    def __init__(self, size: int, text: str) -> None:
+        self.size, self.text, self.taken = size, text, 0
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: Any) -> Any:
+        self.taken += 1
+        return self.text
+
+
+def test_corpus_text_shares_one_utf8_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields: dict[str, Any] = {
+        "problem_id": "p",
+        "repo": "https://example.invalid/repo.git",
+        "base_sha": "a" * 40,
+        "verify_command": ["true"],
+        "allowed_paths": ["src/"],
+    }
+
+    def load(**changes: Any) -> None:
+        merged: dict[str, Any] = {**fields, **changes}
+        corpora.load_git_repo_task(**merged)
+
+    # Each entry is within its own limit and only the sum is not. Bytes count, not characters.
+    for text in ("x" * 65_000, "\u20ac" * 21_000):
+        for name in ("verify_command", "allowed_paths", "frozen_paths", "tags"):
+            values = _Endless(1024, text)
+            with pytest.raises(corpora.RealCorpusError, match="in total"):
+                load(**{name: values})
+            assert values.taken < 20
+    half = ["x" * 60_000] * 9
+    load(frozen_paths=half)
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        load(frozen_paths=half, verify_command=half)
+    for text in ("\u20ac" * 22_000, "\ud800"):
+        for command in ([text], text):
+            with pytest.raises(corpora.RealCorpusError, match="sequence entry"):
+                load(verify_command=command)
+    with pytest.raises(corpora.RealCorpusError, match="inconsistent"):
+        load(tags=_Endless(3, "t"))
+
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"id": "a", "hints_removed": "method M() ensures true {}"}))
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        corpora.load_dafnybench_jsonl(rows, verifier_command=_Endless(1024, "x" * 65_000))
+    entry = corpora.load_dafnybench_jsonl(rows)[0]
+    build = corpora.build_dafnybench_anti_vacuity
+    checker = ["checker", *half, "--swarmlab-hostile-v1"]
+    assert build(entry, hostile_commands=[checker]).hostile_commands == (tuple(checker),)
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, hostile_commands=[checker, checker])
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, hostile_commands=[checker], expected_targets=half)
+    # Each entry costs one more byte, so many tiny arguments are bounded as well.
+    monkeypatch.setattr(corpora, "_MAX_TEXT_TOTAL_BYTES", 10)
+    assert build(entry, expected_targets=list("abcde")).expected_targets == tuple("abcde")
+    with pytest.raises(corpora.RealCorpusError, match="in total"):
+        build(entry, expected_targets=list("abcdef"))
+
+
+@pytest.mark.parametrize("field", ["hints_removed", "ground_truth"])
+def test_corpus_sources_refuse_lone_surrogates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    good = {"id": "a", "hints_removed": "method M() ensures true {}"}
+    row = json.dumps({**good, field: "method M() ensures true {} // \ud800"})
+    assert "\\ud800" in row
+    rows = tmp_path / "rows.json"
+    for text in (row, f"[{row}]"):
+        rows.write_text(text)
+        with pytest.raises(corpora.RealCorpusError, match="Unicode"):
+            corpora.load_dafnybench_jsonl(rows)
+
+    # The byte accounting refuses the text by itself, without the strict JSON loader.
+    def lenient(_path: Path) -> Any:
+        yield json.loads(row)
+
+    monkeypatch.setattr(corpora, "_iter_json_rows", lenient)
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.load_dafnybench_jsonl(rows)
+
+
+def test_corpus_entry_points_refuse_lone_surrogates(tmp_path: Path) -> None:
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.extract_ensures_clauses("method M() ensures true {} // \ud800")
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"id": "a", "hints_removed": "method M() ensures true {}"}))
+    entry = replace(corpora.load_dafnybench_jsonl(rows)[0], hints_removed="\ud800")
+    repo = tmp_path / "repo"
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.materialize_dafnybench_repo(entry, repo)
+    assert not repo.exists()
+
+
+def test_corpus_arguments_and_lines_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields: dict[str, Any] = {
+        "problem_id": "p",
+        "repo": "https://example.invalid/repo.git",
+        "base_sha": "a" * 40,
+        "verify_command": ["sh", "-c", "x" * 60_000],
+        "allowed_paths": ["src/"],
+    }
+    assert corpora.load_git_repo_task(**fields).verifier.command[2] == "x" * 60_000
+    changes: list[dict[str, Any]] = [
+        {"verify_command": "x" * 65_537},
+        {"verify_command": "'unclosed"},
+        {"verify_command": ["x" * 65_537]},
+        {"verify_command": ["a\0b"]},
+        {"allowed_paths": "src"},
+        {"allowed_paths": ["src/"] * 1025},
+        {"tags": [""]},
+        {"timeout_seconds": 86_401},
+    ]
+    for change in changes:
+        with pytest.raises(corpora.RealCorpusError):
+            corpora.load_git_repo_task(**{**fields, **change})
+    for limit in (0, True, 4097):
+        with pytest.raises(corpora.RealCorpusError, match="clause limit"):
+            corpora.extract_ensures_clauses("", limit=limit)
+
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text("\n\n\n{}\n")
+    assert list(corpora._iter_json_rows(rows)) == [{}]
+    monkeypatch.setattr(corpora, "_MAX_JSONL_ROWS", 3)
+    with pytest.raises(corpora.RealCorpusError, match="3 lines"):
+        list(corpora._iter_json_rows(rows))
+    os.link(rows, tmp_path / "hardlink")
+    with pytest.raises(corpora.RealCorpusError, match="linked"):
+        next(corpora._iter_json_rows(rows))

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +30,11 @@ HELD_OUT = ("ledger", "window", "calendar_run", "pointer")
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SUBMISSION_BYTES = 1024 * 1024
 _MAX_GIT_OUTPUT_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 65_536
+_REAP_TIMEOUT_S = 5.0
+# ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
+_LOST_STATUS = sys.maxsize
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,131 @@ class _OutputLimit(subprocess.SubprocessError):
     """The child wrote more than its output cap."""
 
 
+class _CleanupError(subprocess.SubprocessError):
+    """The child or its group could not be safely started, verified, killed or reaped."""
+
+
+def _exclusive_reaping() -> bool:
+    """True if ``SIGCHLD`` has its default action, so an exited child stays ours until we reap it.
+
+    An ignored signal makes the kernel reap children, and a handler may reap them. Either frees
+    the PID and group ID before our kill. ``getsignal`` gives None for a handler that Python did
+    not install, which is refused too.
+
+    Python cannot see everything. We assume that no other thread waits for any child, such as
+    with ``waitpid(-1)``, and that no native code changes the action of ``SIGCHLD`` or sets
+    ``SA_NOCLDWAIT`` after the interpreter starts. A child lost that way fails the call when we
+    notice it, but a PID reused between a check and its signal would go unnoticed.
+    """
+    return signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+
+
+def _require_exclusive_reaping() -> None:
+    """Refuse to start a child that something else could reap."""
+    if not _exclusive_reaping():
+        raise _CleanupError("SIGCHLD does not have its default action")
+
+
+def _owns_child(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child, so the PID cannot have been recycled."""
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except OSError:
+        return False
+    return True
+
+
+def _owns_group(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child and leads a group other than ours.
+
+    ``killpg(1)`` signals every process we may signal and ``killpg(0)`` signals our own group.
+    The action of ``SIGCHLD`` is checked again, because it may have changed since the spawn.
+    """
+    try:
+        return (
+            _exclusive_reaping()
+            and _owns_child(pid)
+            and os.getpgid(pid) == pid
+            and os.getpgrp() != pid
+        )
+    except OSError:
+        return False
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> str | None:
+    """Reap our child within ``_REAP_TIMEOUT_S`` and return what went wrong, if anything.
+
+    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not. It
+    records ``_LOST_STATUS``, because ``Popen.__del__`` waits again while there is no return code,
+    and the PID may belong to another child by then.
+    """
+    deadline = time.monotonic() + _REAP_TIMEOUT_S
+    while proc.returncode is None:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except OSError:
+            proc.returncode = _LOST_STATUS
+            return "child exit status was lost"
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        elif time.monotonic() >= deadline:
+            return "child could not be reaped"
+        else:
+            time.sleep(0.001)
+    return None
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> str | None:
+    """Kill the verified group, then reap its leader. Return the first failure, if any.
+
+    Without a verified group, or if its kill fails, only our own unreaped child is killed.
+    ``Popen.kill`` polls first. It may reap the child, or record status 0 for a lost one, so
+    ``error`` is kept whatever the return code says.
+    """
+    error = None
+    if _owns_group(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError as exc:
+            error = f"group kill failed: {type(exc).__name__}"
+    else:
+        error = "unverified child process group"
+    if error and _owns_child(proc.pid):
+        with contextlib.suppress(OSError):
+            proc.kill()
+    for stream in (proc.stdin, proc.stdout):
+        if stream:
+            with contextlib.suppress(OSError):
+                stream.close()
+    unreaped = _reap(proc)
+    return error or unreaped
+
+
+@contextlib.contextmanager
+def _supervised(proc: subprocess.Popen[bytes]) -> Generator[None]:
+    """Leave no child behind, in bounded time. ``Popen.__exit__`` would wait without limit.
+
+    A failed cleanup replaces the result and any ordinary error, because a surviving process
+    is a verifier failure and not a property of the submission.
+    """
+    # Checked before any wait or signal: ``waitpid(-1)`` would reap an unrelated child.
+    if type(proc.pid) is not int or proc.pid <= 1:
+        raise ValueError("invalid child process group")
+    try:
+        yield
+    except Exception as exc:
+        if error := _terminate(proc):
+            raise _CleanupError(error) from exc
+        raise
+    except BaseException:
+        _terminate(proc)
+        raise
+    if error := _terminate(proc):
+        raise _CleanupError(error)
+
+
 def _run_bounded(
     command: list[str],
     data: bytes,
@@ -75,16 +206,22 @@ def _run_bounded(
     """Run a child in its own process group and return at most ``limit`` bytes of stdout.
 
     With ``limit=None`` stdout is discarded. The group is killed before its leader is
-    reaped, so no process outlives the call and the group id cannot have been reused. The
-    selector exists before the child does, so its failure cannot leave a child outside the
-    deadline and the cleanup.
+    reaped, so the group id cannot have been reused. If that cleanup fails, the call raises
+    instead of returning output. The selector exists before the child does, so its failure
+    cannot leave a child outside the deadline and the cleanup.
     """
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 600:
+        raise ValueError("invalid timeout")
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_GIT_OUTPUT_BYTES):
+        raise ValueError("invalid output limit")
+    if len(data) > 8 * _MAX_FILE_BYTES:
+        raise ValueError("oversize input")
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
-    with (
-        selectors.DefaultSelector() as selector,
-        subprocess.Popen(
+    with selectors.DefaultSelector() as selector:
+        _require_exclusive_reaping()
+        proc = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL if limit is None else subprocess.PIPE,
@@ -93,9 +230,8 @@ def _run_bounded(
             env=env,
             pass_fds=pass_fds,
             start_new_session=True,
-        ) as proc,
-    ):
-        try:
+        )
+        with _supervised(proc):
             assert proc.stdin
             os.set_blocking(proc.stdin.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
@@ -132,20 +268,21 @@ def _run_bounded(
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, timeout_s)
                 time.sleep(0.001)
-        finally:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, command)
     return bytes(out)
 
 
+# The Witness guest mounts this file without the other packs and imports it as a top-level
+# module, so it cannot share helpers with them.
 def _read_regular(path: Path, limit: int = _MAX_FILE_BYTES) -> bytes:
-    """Read one regular file without following a final symlink, up to ``limit`` bytes."""
+    """Read one single-link regular file, not a final symlink, up to ``limit`` bytes."""
+    if type(limit) is not int or not 0 <= limit <= _MAX_FILE_BYTES:
+        raise ValueError("invalid file limit")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file")
         if info.st_size > limit:
             raise ValueError("oversize file")
@@ -195,12 +332,49 @@ def _finite_float(text: str) -> float:
 
 
 def _strict_json(raw: str | bytes) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_unique_pairs,
-        parse_constant=_reject_constant,
-        parse_float=_finite_float,
-    )
+    """Parse JSON with byte, node and depth limits, unique keys and finite numbers."""
+    data = raw.encode() if isinstance(raw, str) else raw
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("oversize JSON")
+    remaining = _MAX_JSON_NODES
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON structure limit")
+        if isinstance(item, dict):
+            for value in cast(dict[str, object], item).values():
+                visit(value, depth + 1)
+        elif isinstance(item, list):
+            for child in cast(list[object], item):
+                visit(child, depth + 1)
+
+    try:
+        parsed = json.loads(
+            data.decode(),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON structure limit") from exc
+    visit(parsed, 0)
+    return parsed
+
+
+def _cases(raw: bytes) -> dict[str, list[dict[str, object]]]:
+    cases: object = _strict_json(raw)
+    if not isinstance(cases, dict):
+        raise ValueError("invalid cases")
+    for suite in ("public", "regression", "hidden"):
+        rows = cast(dict[str, object], cases).get(suite)
+        if not isinstance(rows, list) or not 1 <= len(cast(list[object], rows)) <= 256:
+            raise ValueError("invalid case count")
+        for row in cast(list[object], rows):
+            if type(row) is not dict or "inputs" not in row or "expected" not in row:
+                raise ValueError("invalid case")
+    return cast(dict[str, list[dict[str, object]]], cases)
 
 
 def _load(ticket_id: str) -> dict[str, bytes]:
@@ -245,7 +419,14 @@ def _load(ticket_id: str) -> dict[str, bytes]:
 
 
 def materialize_ticket(ticket_id: str, repo: Path, *, allow_held_out: bool = False) -> Path:
-    """Create a pinned worker checkout without grader-only cases."""
+    """Create a pinned worker checkout without grader-only cases.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see raises ``subprocess.SubprocessError``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     _check_ticket(ticket_id, allow_held_out)
     return _checkout(ticket_id, repo, _load(ticket_id))
 
@@ -303,6 +484,7 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         if (
             set(env_map) != {"nonce", "value"}
             or not isinstance(got_nonce, str)
+            or not got_nonce.isascii()
             or not hmac.compare_digest(got_nonce, nonce)
         ):
             return False
@@ -349,7 +531,7 @@ def _encode_submission(text: str) -> bytes | None:
     A character takes one to four bytes, so the cheap character count only avoids encoding
     a text that is certainly too large.
     """
-    if len(text) > _MAX_SUBMISSION_BYTES:
+    if type(text) is not str or len(text) > _MAX_SUBMISSION_BYTES or len(text.splitlines()) > 65536:
         return None
     try:
         data = text.encode("utf-8")
@@ -365,6 +547,12 @@ def verify_visible_cases(
 
     ``failures`` lists the failing cases. Never reports the hidden suite. This
     executes code, not a sandbox.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see is reported as ``infra_error``.
+    Python cannot detect the other violations, so the caller must rule them out.
     """
     _check_ticket(ticket_id, allow_held_out)
     data = _encode_submission(source)
@@ -372,7 +560,7 @@ def verify_visible_cases(
         return TicketResult(False)
     try:
         files = _load(ticket_id)
-        cases = _strict_json(files["cases.json"])
+        cases = _cases(files["cases.json"])
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / f"{ticket_id}.py").write_bytes(data)
@@ -392,7 +580,14 @@ def verify_visible_cases(
 def verify_ticket_patch(
     ticket_id: str, patch_diff: str, *, allow_held_out: bool = False
 ) -> TicketResult:
-    """Grade a unified diff in a fresh repo. This executes code, not a sandbox."""
+    """Grade a unified diff in a fresh repo. This executes code, not a sandbox.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see is reported as ``infra_error``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     _check_ticket(ticket_id, allow_held_out)
     rejected = TicketResult(False)
     patch = _encode_submission(patch_diff)
@@ -400,7 +595,7 @@ def verify_ticket_patch(
         return rejected
     try:
         files = _load(ticket_id)
-        cases = _strict_json(files["cases.json"])
+        cases = _cases(files["cases.json"])
         with TemporaryDirectory() as tmp:
             repo = _checkout(ticket_id, Path(tmp) / "repo", files)
             _require_working_baseline(ticket_id, files, cases)
@@ -427,7 +622,10 @@ def verify_ticket_patch(
                 # A small binary delta can expand to a huge blob. The patch is at fault.
                 return rejected
             (repo / name).write_bytes(source)
-            frozen = {p: _read_regular(p) for p in repo.iterdir() if p.is_file()}
+            frozen = {
+                repo / item: _read_regular(repo / item)
+                for item in (name, "ticket.json", "public.py", "regression.py")
+            }
             for suite in ("regression", "public", "hidden"):
                 for case in cases[suite]:
                     if not _matches(repo, ticket_id, case):
