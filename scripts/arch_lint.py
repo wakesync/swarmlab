@@ -24,20 +24,21 @@ from typing import cast
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     # Layer 0: models, hashing, ledger, frontier math. Core depends on nothing internal;
     # contracts may delegate pure decisions to core.
+    "common": frozenset(),
     "core": frozenset(),
-    "contracts": frozenset({"swarmlab.core"}),
+    "contracts": frozenset({"swarmlab.common", "swarmlab.core"}),
     # Telemetry is a domain-agnostic firehose over contracts and pure core decisions.
     "telemetry": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     # Layer 1: sandbox and harness use contracts and deterministic core.
     # The live agent talks to workers over HTTP and never imports the sandbox.
     "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),
-    "harness": frozenset({"swarmlab.contracts", "swarmlab.core"}),
+    "harness": frozenset({"swarmlab.common", "swarmlab.contracts", "swarmlab.core"}),
     "sim": frozenset({"swarmlab.core"}),
     # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.
-    "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
-    "science": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
+    "adapters": frozenset({"swarmlab.common", "swarmlab.contracts", "swarmlab.sandbox"}),
+    "science": frozenset({"swarmlab.common", "swarmlab.contracts", "swarmlab.sandbox"}),
     "cluster": frozenset(
         {
             "swarmlab.core",
@@ -48,16 +49,22 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "swarmlab.adapters",
         }
     ),
-    "dashboard": frozenset({"swarmlab.contracts"}),
+    "dashboard": frozenset({"swarmlab.common", "swarmlab.contracts"}),
     # The RLVR bridge composes cluster + harness for external trainers. Nothing
     # below Layer 3 may import it.
     "rlvr": frozenset(
-        {"swarmlab.core", "swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}
+        {
+            "swarmlab.common",
+            "swarmlab.core",
+            "swarmlab.contracts",
+            "swarmlab.harness",
+            "swarmlab.cluster",
+        }
     ),
-    "rsi": frozenset({"swarmlab.contracts", "swarmlab.core"}),
+    "rsi": frozenset({"swarmlab.common", "swarmlab.contracts", "swarmlab.core"}),
     # User-facing MCP prototype: reuses the patch guard, credential detector and
     # Ed25519 primitives. Nothing below Layer 3 may import it.
-    "mcp": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
+    "mcp": frozenset({"swarmlab.common", "swarmlab.contracts", "swarmlab.sandbox"}),
     # Layer 3: thin CLI and the package root.
     "cli": frozenset(
         {
@@ -114,6 +121,21 @@ CORE_BANS = (
 )
 
 FORBIDDEN_IMPORTS = {
+    "common": (
+        *(f"swarmlab.{layer}" for layer in ALLOWED_INTERNAL_IMPORTS if layer != "common"),
+        "subprocess",
+        "multiprocessing",
+        "asyncio.subprocess",
+        "urllib",
+        "http",
+        "socket",
+        "httpx",
+        "requests",
+        "ssl",
+        "ftplib",
+        "smtplib",
+        "pydantic",
+    ),
     "sim": tuple(name for name in CORE_BANS if name not in {"random", "sys"}),
     "core": (
         *CORE_BANS,

@@ -15,6 +15,7 @@ MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
 internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
 LOWER_THAN_RLVR = (
+    "common",
     "sim",
     "core",
     "contracts",
