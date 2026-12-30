@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Literal, TypedDict, cast
+from typing import Any, Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 WATCHED_DIRS = ("src", "tests", "scripts", "specs/quint")
@@ -50,6 +50,8 @@ DEFAULT_GATE_TIMEOUT_SECONDS = 900.0
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
 MAX_JOBS = 64
 CANCEL_POLL_SECONDS = 0.2
+# Return code of a command whose exit status was lost. No real command can have it.
+LOST_STATUS = -(2**31)
 
 # Hosted runner seconds: sum JUnit testcase times per file across junit-shard-*.xml,
 # then take the median of green runs 52629193918, 52630093519, 52632836320, 52632871354,
@@ -584,43 +586,90 @@ def _kill_process_group(pid: int, sig: int) -> None:
         raise
 
 
-def _is_process_group_alive(pid: int) -> bool:
-    if pid <= 0 or os.name == "nt":
-        return False
-    try:
-        os.killpg(pid, 0)
+class _Command(subprocess.Popen[str]):
+    """``Popen`` that records ``LOST_STATUS`` where the original would report success.
+
+    ``Popen`` turns ECHILD into exit code 0. It means that something else took the status, for
+    example the kernel while SIGCHLD was ignored. ``communicate`` collects it through ``wait``.
+    """
+
+    terminating = False
+
+    def __init__(self, args: list[str], **kwargs: Any) -> None:
+        super().__init__(args, **kwargs)
+        # Skip the extra interrupt grace period; we handle group teardown.
+        self._sigint_wait_secs = 0
+
+    def _reap_ready(self) -> None:
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == self.pid:
+            self.returncode = os.waitstatus_to_exitcode(status)
+
+    def owns_group(self) -> bool:
+        # Keep the leader waitable through escalation. Once reaped, its numeric
+        # group ID may belong to another command, even if pipes are still open.
+        if self.returncode is not None:
+            return False
+        if os.name != "nt":
+            try:
+                waitid = getattr(os, "waitid", None)
+                if waitid is None:  # macOS before Python 3.13: probing can reap.
+                    self._reap_ready()
+                    return self.returncode is None
+                waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                self.returncode = LOST_STATUS
+                return False
         return True
-    except ProcessLookupError:
-        return False
-    except OSError as exc:
-        return exc.errno != errno.ESRCH
+
+    def wait(self, timeout: float | None = None) -> int:
+        if os.name == "nt":
+            return super().wait(timeout)
+        end = None if timeout is None else time.monotonic() + timeout
+        delay = 0.0005  # the same polling as Popen.wait
+        waitid = getattr(os, "waitid", None)
+        while self.returncode is None:
+            try:
+                if (
+                    waitid is None
+                    or waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                ):
+                    if _cancel and not self.terminating:
+                        raise Cancelled
+                    self._reap_ready()
+                    if self.returncode is not None:
+                        break
+            except ChildProcessError:
+                self.returncode = LOST_STATUS
+                break
+            if end is not None and timeout is not None:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                delay = min(delay, remaining)
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+        return self.returncode
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-    _kill_process_group(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.15)
-    _kill_process_group(proc.pid, sigkill)
+def _terminate_process_group(proc: _Command) -> tuple[str, str]:
+    proc.terminating = True
+    if proc.owns_group():
+        _kill_process_group(proc.pid, signal.SIGTERM)
+        time.sleep(0.15)
+        if proc.owns_group():
+            _kill_process_group(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
     try:
-        stdout_text, stderr_text = proc.communicate(timeout=1.0)
+        return proc.communicate(timeout=1.0)
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc.pid, sigkill)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+        return "", ""
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(BrokenPipeError):
+                    pipe.close()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
-        stdout_text, stderr_text = "", ""
-
-    if os.name != "nt":
-        wait_end = time.monotonic() + 0.3
-        while time.monotonic() < wait_end and _is_process_group_alive(proc.pid):
-            _kill_process_group(proc.pid, sigkill)
-            time.sleep(0.015)
-
-    return stdout_text or "", stderr_text or ""
 
 
 class Cancelled(BaseException):
@@ -631,7 +680,7 @@ class Cancelled(BaseException):
 # an Event: the signal handler sets it, and could deadlock on the lock inside Event.set().
 _cancel = False
 # Commands whose process group is not yet known to be gone.
-_active: set[subprocess.Popen[str]] = set()
+_active: set[_Command] = set()
 _active_lock = threading.Lock()
 
 
@@ -672,6 +721,22 @@ def _cancel_on_signals() -> Generator[list[int]]:
             signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
+def _sigchld_error() -> str | None:
+    """Why child exit statuses cannot be trusted, or None. Never changes the disposition.
+
+    If SIGCHLD is ignored or a handler reaps children, Popen can report 0 for a failed command.
+
+    This is a point-in-time check, made at startup, before each launch and before a command's
+    status is accepted. It cannot see a change that is undone between two checks, a later change
+    by native code (getsignal reports only what Python knows), or a thread that reaps children.
+    If one of those takes a command's status, ``_Command`` records it as lost.
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if sigchld is None or signal.getsignal(sigchld) is signal.SIG_DFL:
+        return None
+    return "SIGCHLD must be SIG_DFL to reliably collect gate exit statuses"
+
+
 def _run_with_process_group_timeout(
     cmd: list[str],
     *,
@@ -682,12 +747,16 @@ def _run_with_process_group_timeout(
 ) -> tuple[int, str, str, bool]:
     """Run a command in its own process group.
 
-    A timeout, a cancelled run and any other exception terminate all its descendants.
+    On failure, terminate the group only while its leader is still ours.
+    A lost exit status raises RuntimeError.
     """
     with _active_lock:
         if _cancel:
             raise Cancelled
-        proc = subprocess.Popen(
+        # Not an OSError: callers would report that as a gate result or fall back.
+        if (error := _sigchld_error()) is not None:
+            raise RuntimeError(error)
+        proc = _Command(
             cmd,
             cwd=cwd,
             env=env,
@@ -707,9 +776,15 @@ def _run_with_process_group_timeout(
                     input=stdin_input,
                     timeout=max(0.001, min(remaining, CANCEL_POLL_SECONDS)),
                 )
-                # The leader is gone, but a child with redirected output may still run.
+                # Late cancellation still wins, but after waitpid reaps the leader
+                # we deliberately leave any descendants alone: the group ID can be reused.
                 if _cancel:
                     raise Cancelled
+                # A change during the wait may have lost the status, so do not report it.
+                if (error := _sigchld_error()) is not None:
+                    raise RuntimeError(error)
+                if proc.returncode == LOST_STATUS:
+                    raise RuntimeError(f"exit status of {cmd[0]!r} was lost")
                 return proc.returncode, stdout_text, stderr_text, False
             except subprocess.TimeoutExpired:
                 # The next call resumes without losing output. Input may be passed only once.
@@ -1172,6 +1247,8 @@ def main(argv: list[str] | None = None) -> int:
             gates["test"][0].extend(_shard_args(*shard))
         except ValueError as exc:
             parser.error(str(exc))
+    if (sigchld_error := _sigchld_error()) is not None:
+        parser.error(sigchld_error)
     timeout_seconds = _gate_timeout_seconds()
     receipt_dir = ROOT / ".runs" / "gates"
     receipt_dir.mkdir(parents=True, exist_ok=True)
