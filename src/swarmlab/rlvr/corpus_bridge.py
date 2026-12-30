@@ -88,7 +88,7 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -111,7 +111,6 @@ from swarmlab.rlvr._secret_guard import (
     classify_credential_key,
     detect_credential,
     detect_in_object,
-    load_secrets_from_files,
     redact_context_field,
     redact_secrets,
     split_and_redact_prompt,
@@ -131,9 +130,11 @@ from swarmlab.rlvr.trace_harvester import (
     QuarantineLimitError,
     QuarantineLineage,
     SplitKind,
+    call_with_safe_errors,
     check_trace_row,
     is_gym_quarantined,
     key_check_summary,
+    load_secret_files,
     merge_metadata,
     redact_trace_row,
     require_witness_keys,
@@ -313,25 +314,19 @@ _OUTPUT_NAMES = (
 )
 
 
-@contextlib.contextmanager
-def _paths_hidden() -> Generator[None]:
-    """Keep paths out of every ``OSError``: a path can hold a configured secret."""
-    try:
-        yield
-    except OSError as exc:
-        for field in ("filename", "filename2"):
-            if (path := getattr(exc, field)) is not None:
-                name = Path(os.fsdecode(path)).name if isinstance(path, str | bytes) else ""
-                setattr(exc, field, name if name in _OUTPUT_NAMES else "<path>")
-        raise
-
-
 def _refuse_symlinks(path: Path, label: str) -> None:
     """Refuse a symlink in ``path``. The error names ``label``, not the path."""
     with contextlib.suppress(ValueError):
         _refuse_symlinks_in_path(path)
         return
     raise ValueError(f"refusing symlink in the path of the {label}")
+
+
+def _refuse_symlink_loop(path: Path, label: str) -> None:
+    with contextlib.suppress(RuntimeError):
+        path.resolve(strict=False)
+        return
+    raise ValueError(f"symlink loop in the {label}")
 
 
 def _open_input_stream_nofollow(path: Path, name: str, *, max_bytes: int) -> BinaryIO:
@@ -450,7 +445,7 @@ class BridgeReport:
     rlvr_tasks_count: int
     counts_by_problem: dict[str, dict[str, int]]
     counts_by_model: dict[str, int]
-    manifest_path: str
+    manifest_path: str  # Redacted, only for display. The file is in the output directory.
     manifest_sha256: str
     chat_drops_by_reason: dict[str, int]
     chat_drops_by_source_split: dict[str, int]
@@ -1603,7 +1598,6 @@ def _decode_corpus_row(
     return parsed, None
 
 
-@_paths_hidden()
 def build_corpus(
     inputs: Path | str | Sequence[Path | str],
     out_dir: Path | str,
@@ -1628,9 +1622,16 @@ def build_corpus(
     """
     cfg = config or BridgeConfig()
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
+    secrets = list(cfg.extra_secrets)
+    return call_with_safe_errors(
+        lambda: _build_corpus(input_paths, Path(out_dir), cfg, secrets), secrets, _OUTPUT_NAMES
+    )
 
+
+def _build_corpus(
+    input_paths: list[Path], target_dir: Path, cfg: BridgeConfig, effective_extras: list[str]
+) -> BridgeReport:
     # The secrets files are not read yet, so these errors number the inputs and show no path.
-    target_dir = Path(out_dir)
     _refuse_symlinks(target_dir, "output directory")
     if target_dir.exists() and not target_dir.is_dir():
         raise ValueError("output directory path exists and is not a directory")
@@ -1646,6 +1647,7 @@ def build_corpus(
 
     # Reject any path collision between input files and output directory/artifacts before reading/writing.
     for number, input_path in enumerate(input_paths, 1):
+        _refuse_symlink_loop(input_path, f"input path {number}")
         if _paths_collide(input_path, target_dir):
             raise ValueError(f"input path {number} collides with output directory")
         for out_target in output_targets:
@@ -1671,11 +1673,7 @@ def build_corpus(
         raise ValueError(f"too many input JSONL files ({len(input_paths)} > {MAX_INPUT_FILES})")
     for number, input_path in enumerate(input_paths, 1):
         _refuse_symlinks(input_path, f"input path {number}")
-    effective_extras = (
-        (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
-        if cfg.extra_secrets_files
-        else cfg.extra_secrets
-    )
+    effective_extras += load_secret_files(cfg.extra_secrets_files)
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
@@ -2369,7 +2367,7 @@ def build_corpus(
         rlvr_tasks_count=len(rlvr_task_rows),
         counts_by_problem=counts_by_problem,
         counts_by_model=counts_by_model,
-        manifest_path=str(manifest_path),
+        manifest_path=_defensive_redact(str(manifest_path), effective_extras),
         manifest_sha256=manifest_sha,
         chat_drops_by_reason=reasons,
         chat_drops_by_source_split=invalid_chats,
@@ -2504,7 +2502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=cast(str, args.out_dir),
             config=config,
         )
-    except (ValueError, OSError, OverflowError, RecursionError) as exc:
+    except (ValueError, OSError, OverflowError, RuntimeError) as exc:
         parser.error(str(exc))
     if (
         config.val_ratio > 0.0

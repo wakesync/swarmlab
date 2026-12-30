@@ -75,7 +75,7 @@ import sqlite3
 import stat
 import sys
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -747,11 +747,114 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", _separated(name)).lower()
 
 
-# Names of fields that hold a score or the value it is compared with. A journal line without a
-# known key becomes a step as it is, so a step can have any name that a writer used.
+# The fields that a journal step can have. A line without any of them is copied whole. Every step
+# from telemetry or a trajectory has one of them as well, in all versions of this file.
+_JOURNAL_KEYS = (
+    "event",
+    "kind",
+    "turn",
+    "call_id",
+    "tool",
+    "command_sha256",
+    "executed",
+    "exit_code",
+    "action",
+    "stop",
+    "gate",
+    "confidence",
+    "reason",
+    "passed",
+    "escalated",
+    "metric",
+    "ts",
+    "detail",
+)
+
+# Names of fields that hold a score or the value it is compared with.
 _SCORE_NAME_RE = re.compile(
     r"(?:.*_)?(?:metrics?|metric_value|scores?|reference|baseline|median|best|delta_pct)|value"
 )
+# Other names for a score in this repository. Exact, because not every name in ``_s`` is one.
+_SCORE_ALIASES = frozenset(
+    {
+        "baseline_median_s",
+        "baseline_s",
+        "best_so_far",
+        "best_unverified_s",
+        "best_verified_s",
+        "current_median_s",
+        "median_s",
+    }
+)
+
+
+def _is_score_name(name: str) -> bool:
+    """Whether a field holds a score. A name that a redaction masked can have been one."""
+    words = _snake(name)
+    return bool(_SCORE_NAME_RE.fullmatch(words)) or words in _SCORE_ALIASES or "[REDACTED" in name
+
+
+def load_secret_files(paths: Sequence[Path | str]) -> tuple[str, ...]:
+    """Load the secrets files. Errors number a file and keep no path, text or cause.
+
+    A secret that was not loaded cannot be redacted, and its file can be named after it.
+    """
+    found: list[str] = []
+    for number, path in enumerate(paths, 1):
+        try:
+            found += load_secrets_from_files([path])
+            continue
+        except UnicodeError:
+            reason = "unusable path"
+        except ValueError as exc:
+            reason = str(exc)
+        except OSError as exc:
+            reason = exc.strerror or "unreadable"
+        raise ValueError(f"secrets file {number}: {reason}")
+    return tuple(found)
+
+
+def _safe_error(
+    exc: Exception, secrets: Sequence[str], path_names: Collection[str] | None
+) -> Exception:
+    """A new error of the same kind, without cause, context or configured secrets."""
+    if isinstance(exc, OSError):
+        kind = type(exc) if type(exc).__module__ == "builtins" else OSError
+        if exc.errno is None:
+            return kind(redact_secrets(str(exc), secrets))
+        reason, path = redact_secrets(exc.strerror or "os error", secrets), exc.filename
+        if path is None:
+            return OSError(exc.errno, reason)
+        text = os.fsdecode(path) if isinstance(path, bytes) else str(path)
+        if path_names is None:
+            return OSError(exc.errno, reason, redact_secrets(text, secrets))
+        name = Path(text).name
+        return OSError(exc.errno, reason, name if name in path_names else "<path>")
+    if isinstance(exc, UnicodeError):  # It holds the whole text.
+        return ValueError("invalid Unicode")
+    kinds = (QuarantineLimitError, _DuplicateField, JSONNestingError, RecursionError)
+    fallback = RuntimeError if isinstance(exc, RuntimeError) else ValueError
+    kind = type(exc) if type(exc) in kinds else fallback
+    return kind(redact_secrets(str(exc), secrets))
+
+
+def call_with_safe_errors[T](
+    run: Callable[[], T], secrets: Sequence[str], path_names: Collection[str] | None = None
+) -> T:
+    """Run a reader. No error shows a configured secret, also not in its cause or context.
+
+    ``secrets`` is read when an error occurs, so ``run`` can add to it. Until all secrets are
+    known, a path can hold one: with ``path_names`` only these file names are shown.
+    """
+    try:
+        return run()
+    except (ValueError, OSError, RuntimeError) as exc:
+        error = _safe_error(exc, secrets, path_names).with_traceback(exc.__traceback__)
+    raise error  # Outside of the handler, so that the original is not its context.
+
+
+class SecretScoreError(ValueError):
+    """A score is a configured secret, so its row must stay out."""
 
 
 def require_publishable_score(row: Mapping[str, object], extra_secrets: Sequence[str]) -> None:
@@ -760,16 +863,23 @@ def require_publishable_score(row: Mapping[str, object], extra_secrets: Sequence
     A score cannot be masked without changing the measurement, so the whole row stays out.
     Only fields with the name of a score are checked, in the row and in each step. Values
     calculated from a score, confidence, turn numbers, times, counters and exit codes are not.
+    A step without any known key is a journal line that was copied whole. Its names say nothing,
+    so there every number at the top level is checked, except a turn number and an exit code.
     The message names the field, never the value.
     """
     steps = [_as_dict(step) or {} for step in _as_list(row.get("tool_trace")) or []]
     for place, fields in (("", row), *(("tool_trace[].", step) for step in steps)):
+        copied_whole = bool(place) and not any(key in fields for key in _JOURNAL_KEYS)
         for name, value in fields.items():
-            if _SCORE_NAME_RE.fullmatch(_snake(name)) and any(
-                _is_secret_number(number, extra_secrets) for number in _numbers(value)
+            if not _is_score_name(name) and not (
+                copied_whole
+                and isinstance(value, int | float)
+                and _snake(name) not in ("turn", "exit_code")
             ):
+                continue
+            if any(_is_secret_number(number, extra_secrets) for number in _numbers(value)):
                 safe_name = redact_secrets(name, extra_secrets)[:80]
-                raise ValueError(f"its {place}{safe_name} holds a configured secret")
+                raise SecretScoreError(f"its {place}{safe_name} holds a configured secret")
 
 
 class RedactedRow(NamedTuple):
@@ -1940,6 +2050,12 @@ class _TelemetryIndex:
         self.trace_by_attempt: dict[str, list[_TaggedTraceEntry]] = {}
 
 
+def _decode_line(raw: bytes, source: str) -> str:
+    with contextlib.suppress(UnicodeDecodeError):  # That error holds the whole line.
+        return raw.decode("utf-8").strip()
+    raise ValueError(f"{source}: invalid UTF-8")
+
+
 def _read_text_nofollow(path: Path, *, max_bytes: int = _MAX_READ_FILE_BYTES) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
@@ -2607,7 +2723,7 @@ def _load_trajectory_steps(
             max_lines=MAX_JSONL_LINES,
             refuse_ancestor_symlinks=False,
         ):
-            line = raw_line.decode("utf-8").strip()
+            line = _decode_line(raw_line, f"{entry.name}:{line_no}")
             if not line:
                 continue
             try:
@@ -3460,26 +3576,7 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
                 entry_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
 
                 normalized: dict[str, object] = {"source": "journal"}
-                for key in (
-                    "event",
-                    "kind",
-                    "turn",
-                    "call_id",
-                    "tool",
-                    "command_sha256",
-                    "executed",
-                    "exit_code",
-                    "action",
-                    "stop",
-                    "gate",
-                    "confidence",
-                    "reason",
-                    "passed",
-                    "escalated",
-                    "metric",
-                    "ts",
-                    "detail",
-                ):
+                for key in _JOURNAL_KEYS:
                     if key in obj:
                         normalized[key] = obj[key]
                 if len(normalized) == 1:
@@ -3692,6 +3789,9 @@ def _build_tool_trace(
             step["observation_complete"] = False
             step["observation_error"] = "transcript_mismatch"
 
+    # Check the original names of what is exported. Redaction can mask the name of a score.
+    selected = (steps + raw_entries)[: config.max_trace_events]
+    require_publishable_score({"tool_trace": selected}, effective_extras)
     return _redact_trace_entries(steps, raw_entries, config, effective_extras)
 
 
@@ -4052,7 +4152,7 @@ _SAFE_METRIC_NAMES = frozenset(
 )
 # ``credential_key`` does not split words that are written together.
 _JOINED_TOKEN_RE = re.compile(
-    r"(?:access|api|auth|bearer|client|discord|npm|oauth|refresh|session|user)tokens?(?!iz)"
+    r"(?:access|api|auth|bearer|client|discord|npm|oauth|refresh|session|user)token(?!s?iz)"
 )
 
 
@@ -4691,22 +4791,22 @@ def _harvest_single_run(
         safe_base_sha = redact_secrets(base_sha, effective_extras) if base_sha is not None else None
         record_id = compute_record_id(safe_attempt_id, safe_receipt_id)
         verified_receipt_ids = frozenset(r.receipt_id for r in samples)
-        tool_trace = _build_tool_trace(
-            run_id=run_id,
-            attempt_id=attempt_id,
-            problem_id=attempt.problem_id,
-            rollout_id=rollout_id,
-            is_ambiguous_attempt=is_ambiguous_attempt,
-            ambiguous_rollouts=ambiguous_rollouts,
-            journals=journals,
-            telemetry=telemetry,
-            trajectory_steps=trajectory_steps,
-            verified_receipt_ids=verified_receipt_ids,
-            extra_secrets=effective_extras,
-            config=config,
-            counters=counters,
-        )
         try:
+            tool_trace = _build_tool_trace(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                problem_id=attempt.problem_id,
+                rollout_id=rollout_id,
+                is_ambiguous_attempt=is_ambiguous_attempt,
+                ambiguous_rollouts=ambiguous_rollouts,
+                journals=journals,
+                telemetry=telemetry,
+                trajectory_steps=trajectory_steps,
+                verified_receipt_ids=verified_receipt_ids,
+                extra_secrets=effective_extras,
+                config=config,
+                counters=counters,
+            )
             published = {
                 "metric": final_metric,
                 "baseline_metric": baseline_metric,
@@ -4714,7 +4814,7 @@ def _harvest_single_run(
                 "tool_trace": list(tool_trace),
             }
             require_publishable_score(published, effective_extras)
-        except ValueError:
+        except SecretScoreError:
             counters.rejected_unverified[attempt_id] += 1
             continue
         id_only = record_id in seen_record_ids and record_id not in counters.quarantine.traced_ids
@@ -4819,10 +4919,13 @@ def _harvest_single_run(
     return traces
 
 
-def _resolve_effective_extras(config: HarvestConfig) -> tuple[str, ...]:
-    if not config.extra_secrets_files:
-        return config.extra_secrets
-    return (*config.extra_secrets, *load_secrets_from_files(config.extra_secrets_files))
+def _with_secrets_loaded(config: HarvestConfig | None) -> HarvestConfig:
+    """Read the secrets files once and first, so that every later step and error knows them."""
+    cfg = config or HarvestConfig()
+    if not cfg.extra_secrets_files:
+        return cfg
+    secrets = (*cfg.extra_secrets, *load_secret_files(cfg.extra_secrets_files))
+    return replace(cfg, extra_secrets=secrets, extra_secrets_files=())
 
 
 def _finish_harvest(
@@ -4904,14 +5007,12 @@ def harvest_run(
     seen_record_ids: set[str] | None = None,
 ) -> tuple[list[HarvestedTrace], HarvestReport]:
     """Harvest verified traces from a single completed SwarmLab run directory."""
-    cfg = config or HarvestConfig()
-    effective_extras = _resolve_effective_extras(cfg)
+    cfg = _with_secrets_loaded(config)
     seen = set(seen_record_ids or ())
     counters = _MutableCounters()
-    traces = _harvest_single_run(
-        Path(run_dir), cfg, seen, counters, effective_extras=effective_extras
+    kept = call_with_safe_errors(
+        lambda: _collect_runs([run_dir], cfg, seen, counters), cfg.extra_secrets
     )
-    kept = _finish_harvest(traces, counters, effective_extras)
     if seen_record_ids is not None:
         seen_record_ids.update(trace.record_id for trace in kept)
     return kept, counters.freeze()
@@ -4926,7 +5027,10 @@ def harvest_runs(
     """Harvest verified traces across multiple run directories with deduplication."""
     counters = _MutableCounters()
     seen = {rid for rid in existing_record_ids if rid}
-    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen, counters)
+    cfg = _with_secrets_loaded(config)
+    traces = call_with_safe_errors(
+        lambda: _collect_runs(run_dirs, cfg, seen, counters), cfg.extra_secrets
+    )
     return traces, counters.freeze()
 
 
@@ -4935,14 +5039,13 @@ def _collect_runs(
 ) -> list[HarvestedTrace]:
     if len(run_dirs) > MAX_RUN_DIRS:
         raise ValueError(f"too many run directories ({len(run_dirs)} > {MAX_RUN_DIRS})")
-    effective_extras = _resolve_effective_extras(cfg)
     all_traces: list[HarvestedTrace] = []
     for raw_dir in run_dirs:
         traces = _harvest_single_run(
-            Path(raw_dir), cfg, seen, counters, effective_extras=effective_extras
+            Path(raw_dir), cfg, seen, counters, effective_extras=cfg.extra_secrets
         )
         all_traces.extend(traces)
-    return _finish_harvest(all_traces, counters, effective_extras)
+    return _finish_harvest(all_traces, counters, cfg.extra_secrets)
 
 
 def _load_record_index_file(
@@ -4965,7 +5068,7 @@ def _load_record_index_file(
         max_lines=MAX_JSONL_LINES,
         refuse_ancestor_symlinks=False,
     ):
-        line = raw_line.decode("utf-8").strip()
+        line = _decode_line(raw_line, f"{path.name}:{line_no}")
         if not line:
             continue
         if line.startswith("{"):
@@ -5165,7 +5268,24 @@ def harvest_to_jsonl(
     Reharvest rows from before 4c91d9f: their missing witness model names can
     make turn provenance incomplete on append.
     """
-    target = Path(out_path)
+    cfg = _with_secrets_loaded(config)
+
+    def run() -> HarvestReport:
+        return _harvest_to_jsonl(
+            run_dirs, Path(out_path), cfg, existing_index, append_dedup, report_json
+        )
+
+    return call_with_safe_errors(run, cfg.extra_secrets)
+
+
+def _harvest_to_jsonl(
+    run_dirs: Sequence[Path | str],
+    target: Path,
+    cfg: HarvestConfig,
+    existing_index: Path | str | None,
+    append_dedup: bool,
+    report_json: Path | str | None,
+) -> HarvestReport:
     _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
@@ -5194,9 +5314,6 @@ def harvest_to_jsonl(
         )
         seen_ids.update(out_ids)
 
-    cfg = config or HarvestConfig()
-    # Read secret files once, so that new and kept rows are redacted alike.
-    cfg = replace(cfg, extra_secrets=_resolve_effective_extras(cfg), extra_secrets_files=())
     traces = _collect_runs(run_dirs, cfg, seen_ids, counters)
     retained: list[str] = []
     for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True):

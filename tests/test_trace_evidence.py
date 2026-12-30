@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import traceback
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -32,6 +33,7 @@ from swarmlab.rlvr.trace_harvester import (
     HarvestedTrace,
     HarvestReport,
     harvest_run,
+    harvest_runs,
     harvest_to_jsonl,
 )
 from test_corpus_bridge_and_promotion import _episode, _read_jsonl
@@ -1256,6 +1258,7 @@ JOINED = WITHHELD[:11]  # Those with a known word before ``tokens``.
                 "completiontokens",
                 "tokenizer_ms",
                 "usertokenizer_ms",
+                "accesstokensize",
             )
         ),
     ],
@@ -1629,40 +1632,127 @@ SCORE_NAMES = [
     *("best_metric", "global_best_metric", "incumbent_metric", "current_metric", "median"),
     *("delta_pct", "value", "metricValue", "BEST-METRIC", "best metric", " score "),
 ]
-OTHER_NAMES = [
-    *("confidence", "turn", "ts", "seq", "exit_code", "duration_ms", "replicates", "count"),
-    *("reward", "improvement_ratio", "margin", "marginal_delta", "evidence_level", "bestow"),
+ALIASES = [
+    *("baseline_s", "best_so_far", "current_median_s", "median_s", "baseline_median_s"),
+    *("best_verified_s", "best_unverified_s", "bestSoFar", "BASELINE-S", " median s "),
 ]
+KNOWN_NUMBERS = ["confidence", "turn", "ts", "exit_code"]
+OTHER_NAMES = [
+    *("seq", "duration_ms", "replicates", "count", "reward", "improvement_ratio", "margin"),
+    *("marginal_delta", "evidence_level", "bestow", "current", "train_loss", "wall_s"),
+]
+SECRET = "918273645"
+
+
+def judge(tmp_path: Path, row: Row, name: str, refused: bool) -> None:
+    """Give a stored row to append and bridge under a policy with ``SECRET``."""
+    out, empty = tmp_path / "stored.jsonl", tmp_path / "empty"
+    empty.mkdir(exist_ok=True)
+    out.write_text(json.dumps(row) + "\n")
+    before, config = out.read_bytes(), HarvestConfig(extra_secrets=(SECRET,))
+    if refused:
+        with pytest.raises(ValueError, match="into a new file") as caught:
+            harvest_to_jsonl([empty], out, config, append_dedup=True)
+        assert SECRET not in str(caught.value) and name in str(caught.value)
+    else:
+        harvest_to_jsonl([empty], out, config, append_dedup=True)
+    assert out.read_bytes() == before
+    chat = {**row, "tool_trace": [*_episode("pytest -q"), *cast(list[Row], row["tool_trace"])]}
+    summary, _, _ = corpus(tmp_path / "corpus", chat, extra_secrets=(SECRET,))
+    assert (summary["skipped_invalid"], summary["records_valid"]) == (refused, not refused)
+
+
+def plain_run(tmp_path: Path) -> Path:
+    values = scoring(1.5, 1.5, 1.5)
+    return ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *values, baseline=2.0)
 
 
 @pytest.mark.parametrize(
-    ("name", "score"), [*((n, True) for n in SCORE_NAMES), *((n, False) for n in OTHER_NAMES)]
+    ("name", "score"),
+    [
+        *((n, True) for n in [*SCORE_NAMES, *ALIASES]),
+        *((n, False) for n in [*KNOWN_NUMBERS, *OTHER_NAMES]),
+    ],
 )
-def test_every_score_name_of_a_journal_is_checked(tmp_path: Path, name: str, score: bool) -> None:
-    run = ledger(
-        tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5), baseline=2.0
-    )
-    out, empty = tmp_path / "out.jsonl", tmp_path / "empty"
-    empty.mkdir()
+def test_every_score_name_of_a_step_is_checked(tmp_path: Path, name: str, score: bool) -> None:
+    run = plain_run(tmp_path)
     # Nested once, as in ``metrics``, and as a plain number.
     for value in (SCORE, [SCORE], {"wall_s": SCORE}):
-        journal(run, **{name: value})
-        harvest_to_jsonl([run], out, HarvestConfig())
-        before = out.read_bytes()
-        assert b"918273645" in before
-        config = HarvestConfig(extra_secrets=("918273645",))
-        assert len(harvest_run(run, config)[0]) == (not score)
-        chat = {**_read_jsonl(out)[0]}
-        chat["tool_trace"] = [*_episode("pytest -q"), *cast(list[Row], chat["tool_trace"])]
-        summary, _, _ = corpus(tmp_path / "corpus", chat, extra_secrets=("918273645",))
-        assert summary["skipped_invalid"] == score
-        if score:
-            with pytest.raises(ValueError, match="into a new file") as caught:
-                harvest_to_jsonl([empty], out, config, append_dedup=True)
-            assert "918273645" not in str(caught.value) and name in str(caught.value)
-        else:
-            harvest_to_jsonl([empty], out, config, append_dedup=True)
-        assert out.read_bytes() == before
+        if name not in OTHER_NAMES:  # As a journal line. A known key makes a line recognised.
+            journal(run, **{name: value})
+            (trace,), _ = harvest(run)
+            assert SECRET in trace.to_json()
+            assert len(harvest(run, extra_secrets=(SECRET,))[0]) == (not score)
+            judge(tmp_path, json.loads(trace.to_json()), name, score)
+        # Beside a known key, only the name decides. A stored row can have such a step.
+        journal(run, event="e")
+        row: Row = json.loads(harvest(run)[0][0].to_json())
+        for known in ({"event": "e"}, {"turn": 1}, {"source": "telemetry", "kind": "x"}):
+            row["tool_trace"] = [{"source": "journal", **known, name: value}]
+            judge(tmp_path, row, name, score)
+
+
+@pytest.mark.parametrize("name", [*OTHER_NAMES, "any name", "x"])
+@pytest.mark.parametrize("extra", [{}, {"source": "telemetry"}, {"note": "text", "flag": True}])
+def test_an_unrecognised_journal_line_is_checked_whole(
+    tmp_path: Path, name: str, extra: Row
+) -> None:
+    run = plain_run(tmp_path)
+    for value in (SCORE, int(SCORE), -SCORE):
+        journal(run, **extra, **{name: value})
+        (trace,), _ = harvest(run)
+        assert trace.tool_trace[0][name] == value
+        for secrets in ((SECRET,), (SECRET, name)):  # Also if the name is a secret.
+            traces, report = harvest(run, extra_secrets=secrets)
+            assert not traces and report.rejected_unverified == 1
+        judge(tmp_path, json.loads(trace.to_json()), name, True)
+    # Another number stays, and so does a number that is not at the top level.
+    for value in (546372819, True, [SCORE], {"score": SCORE}):
+        journal(run, **extra, **{name: value})
+        (trace,), _ = harvest(run, extra_secrets=(SECRET,))
+        assert trace.tool_trace[0][name] == value
+        judge(tmp_path, json.loads(trace.to_json()), name, False)
+    # The same field beside a known key never reaches the trace.
+    journal(run, **extra, event="e", **{name: SCORE})
+    (trace,), _ = harvest(run, extra_secrets=(SECRET,))
+    assert SECRET not in trace.to_json() and trace.tool_trace[0]["event"] == "e"
+
+
+@pytest.mark.parametrize("name", ["turn", "exit_code", "Turn", "exitCode", "EXIT-CODE", " turn "])
+def test_a_turn_or_exit_code_is_never_a_score(tmp_path: Path, name: str) -> None:
+    run = plain_run(tmp_path)
+    for extra in ({}, {"count": 5}):
+        journal(run, **extra, **{name: int(SCORE)})
+        (trace,), _ = harvest(run, extra_secrets=(SECRET,))
+        assert trace.tool_trace[0][name] == int(SCORE)
+        judge(tmp_path, json.loads(trace.to_json()), name, False)
+
+
+def test_a_masked_score_name_of_a_recognised_step_still_counts(tmp_path: Path) -> None:
+    run = screened(plain_run(tmp_path), SCORE)
+    (trace,), _ = harvest(run, extra_secrets=("reference",))
+    (step,) = trace.tool_trace
+    assert step["kind"] == "witness.screen" and step["[REDACTED]"] == SCORE
+    judge(tmp_path, json.loads(trace.to_json()), "[REDACTED]", True)
+
+
+def test_a_short_secret_drops_a_row_with_a_harmless_counter(tmp_path: Path) -> None:
+    run = plain_run(tmp_path)
+    journal(run, items=1234567)
+    assert harvest(run, extra_secrets=("99",))[0] and not harvest(run, extra_secrets=("45",))[0]
+
+
+def test_no_harvested_step_but_a_copied_line_lacks_a_known_key(tmp_path: Path) -> None:
+    run = screened(plain_run(tmp_path), 3.0)
+    journal(run, event="e")
+    kinds = ("tool.exec", "referee.verdict", "referee.error", "witness.screen", "oracle.verdict")
+    steps = [
+        trace_harvester._classify_telemetry_trace_event(kind, {}, seq=1, ts_ms=1) for kind in kinds
+    ]
+    (trace,), _ = harvest(run)
+    assert None not in steps and len(trace.tool_trace) == 2
+    for step in (*cast(list[Row], steps), *trace.tool_trace, *_episode("ls")):
+        assert not set(trace_harvester._JOURNAL_KEYS).isdisjoint(step)
 
 
 def test_a_secret_in_a_score_name_is_not_printed(tmp_path: Path) -> None:
@@ -1721,12 +1811,14 @@ def test_no_preference_pair_uses_a_secret_score(tmp_path: Path, field: str, side
 # Error texts of the bridge ---------------------------------------------------
 
 
-def chain(error: BaseException | None) -> str:
-    """All texts that a log can show: the error, its causes and its context."""
-    found: list[str] = []
-    while error is not None:
-        found += [str(error), repr(error)]
-        error = error.__cause__ or error.__context__
+def chain(error: BaseException) -> str:
+    """All texts that a log can show: the traceback, and each error with its fields."""
+    found, pending = traceback.format_exception(error), [error]
+    while pending:
+        item = pending.pop()
+        found += [str(item), repr(item), repr(item.args), repr(vars(item))]
+        found += [repr(getattr(item, name, None)) for name in ("filename", "filename2", "object")]
+        pending += [e for e in (item.__cause__, item.__context__) if e is not None]
     return "\n".join(found)
 
 
@@ -1813,3 +1905,296 @@ def test_no_bridge_error_prints_a_secret_output_path(
 
         patched.setattr(corpus_bridge, "write_file_atomic", failing)
         refused(out, "unusable output path for manifest.json|unusable output path for sft")
+
+
+# Two secrets: the score, and the name of its field ---------------------------
+
+NAMED = ["metric", "score", "reference", "baseline_metric", "metric_value", "niche_reference"]
+
+
+@pytest.mark.parametrize("name", NAMED)
+@pytest.mark.parametrize("from_file", [False, True])
+def test_a_secret_field_name_does_not_hide_its_score(
+    tmp_path: Path, name: str, from_file: bool
+) -> None:
+    run = ledger(
+        tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.0, 1.5, 2.0), baseline=3.0
+    )
+    journal(run, **{name: SCORE})
+    file, out, empty = tmp_path / "secrets", tmp_path / "out.jsonl", tmp_path / "empty"
+    empty.mkdir()
+
+    def policy(*secrets: str) -> Row:
+        file.write_text("\n".join(secrets) + "\n")
+        return {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": secrets}
+
+    # With the name alone, the step stays and only its name is masked.
+    harvest_to_jsonl([run], out, HarvestConfig(**policy(name)))
+    (masked,) = _read_jsonl(out)
+    assert "918273645" in out.read_text() and name not in cast(list[Row], masked["tool_trace"])[0]
+    both = policy("918273645", name)
+    found = harvest_to_jsonl([run], tmp_path / "new.jsonl", HarvestConfig(**both))
+    assert (tmp_path / "new.jsonl").read_bytes() == b"" and found.rejected_unverified == 1
+    assert harvest_run(run, HarvestConfig(**both))[0] == []
+    # A stored row has the original name, or one that an earlier harvest masked.
+    clear: Row = json.loads(harvest(run)[0][0].to_json())
+    for index, row in enumerate((clear, masked)):
+        out.write_text(json.dumps(row) + "\n")
+        before = out.read_bytes()
+        for secrets in (("918273645", name), ("918273645",)):
+            options = policy(*secrets)
+            with pytest.raises(ValueError, match="holds a configured secret") as caught:
+                harvest_to_jsonl([empty], out, HarvestConfig(**options), append_dedup=True)
+            assert "918273645" not in chain(caught.value) and out.read_bytes() == before
+            steps = [*_episode("pytest -q"), *cast(list[Row], row["tool_trace"])]
+            target = tmp_path / f"corpus{index}{len(secrets)}"
+            summary, _, _ = corpus(target, {**row, "tool_trace": steps}, **options)
+            assert (summary["skipped_invalid"], summary["records_valid"]) == (1, 0)
+
+
+def test_only_the_exported_steps_decide(tmp_path: Path) -> None:
+    run = ledger(
+        tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5), baseline=3.0
+    )
+    path = journal(run, event="first", turn=1)
+    path.write_text(path.read_text() + json.dumps({"score": SCORE}) + "\n")
+    config = HarvestConfig(extra_secrets=("918273645", "score"))
+    assert not harvest_run(run, config)[0]
+    (trace,), _ = harvest_run(run, replace(config, max_trace_events=1))
+    assert "918273645" not in trace.to_json() and len(trace.tool_trace) == 1
+
+
+# Errors of both readers ------------------------------------------------------
+
+
+def broken_secret_file(path: Path, kind: str) -> None:
+    if kind == "loop":
+        path.symlink_to(path)
+    elif kind == "link":
+        (path.parent / "real").write_text("abcdef\n")
+        path.symlink_to(path.parent / "real")
+    elif kind == "utf-8":
+        path.write_bytes(b"918273645\n\xff")
+    elif kind == "short":
+        path.write_text("918273645\nab\n")
+    elif kind == "folder":
+        path.mkdir()
+
+
+SECRET_FILES = {
+    "gone": "No such file",
+    "loop": "symlink",
+    "link": "symlink",
+    "utf-8": "valid UTF-8",
+    "short": "minimum length",
+    "folder": "not a regular file",
+}
+
+
+@pytest.mark.parametrize("kind", SECRET_FILES)
+@pytest.mark.parametrize("reader", ["bridge", "run", "runs", "jsonl"])
+def test_no_error_about_a_secrets_file_prints_its_path_or_text(
+    tmp_path: Path, kind: str, reader: str
+) -> None:
+    good, bad = tmp_path / "good", tmp_path / "id-918273645"
+    good.write_text("something-else\n")
+    broken_secret_file(bad, kind)
+    rows, out = tmp_path / "rows.jsonl", tmp_path / "out"
+    rows.write_text("")
+    config = HarvestConfig(extra_secrets_files=(good, bad))
+    readers: dict[str, Callable[[], object]] = {
+        "bridge": lambda: build_corpus(
+            rows, out, BridgeConfig(extra_secrets_files=(good, str(bad)))
+        ),
+        "run": lambda: harvest_run(tmp_path, config),
+        "runs": lambda: harvest_runs([tmp_path], config),
+        "jsonl": lambda: harvest_to_jsonl([tmp_path], out, config),
+    }
+    with pytest.raises(ValueError, match=f"secrets file 2: .*{SECRET_FILES[kind]}") as caught:
+        readers[reader]()
+    shown = chain(caught.value)
+    assert "918273645" not in shown and str(tmp_path) not in str(caught.value)
+    assert caught.value.__cause__ is caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_symlink_loop_as_bridge_input_is_refused(
+    tmp_path: Path, from_file: bool, strict: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret, file, out = "918273645", tmp_path / "secrets", tmp_path / "out"
+    file.write_text(secret + "\n")
+    loop = tmp_path / f"loop-{secret}"
+    loop.symlink_to(loop)
+    good = tmp_path / "rows.jsonl"
+    good.write_text("")
+    build_corpus(good, out, BridgeConfig())
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    options: Row = {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": (secret,)}
+    with pytest.raises(ValueError, match="symlink loop in the input path 2") as caught:
+        build_corpus([good, loop], out, BridgeConfig(strict=strict, **options))
+    assert secret not in chain(caught.value)
+    # As with every collision, nothing was removed yet.
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+    flag = ["--secrets-file", str(file)] if from_file else ["--extra-secret", secret]
+    with pytest.raises(SystemExit) as exit_info:
+        corpus_bridge.main(["--in", str(loop), "--out-dir", str(out), *flag])
+    assert exit_info.value.code == 2 and "symlink loop" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_bad_input_text_is_in_no_error(tmp_path: Path, from_file: bool) -> None:
+    secret, file = "918273645", tmp_path / "secrets"
+    file.write_text(secret + "\n")
+    options: Row = {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": (secret,)}
+    text = b'\n{"note": "918273645 \xff"}\n'
+    rows, out = tmp_path / f"rows-{secret}.jsonl", tmp_path / f"out-{secret}.jsonl"
+    rows.write_bytes(text)
+    out.write_bytes(text)
+    run = ledger(tmp_path / f"run-{secret}", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5))
+    steps = run / "ledger" / "trajectories" / f"steps-{secret}.jsonl"
+    steps.parent.mkdir(exist_ok=True)
+    config = HarvestConfig(**options)
+
+    def refused(call: Callable[[], object], message: str) -> None:
+        with pytest.raises(ValueError, match=message) as caught:
+            call()
+        assert secret not in chain(caught.value)
+
+    bridge = BridgeConfig(strict=True, **options)
+    refused(lambda: build_corpus(rows, tmp_path / "corpus", bridge), r":2: invalid UTF-8")
+    refused(lambda: harvest_to_jsonl([run], out, config, append_dedup=True), ":2: invalid UTF-8")
+    new = tmp_path / "new.jsonl"
+    refused(lambda: harvest_to_jsonl([run], new, config, existing_index=rows), ":2: invalid UTF-8")
+    steps.write_bytes(text)
+    for call in (
+        lambda: harvest_run(run, config),
+        lambda: harvest_runs([run], config),
+        lambda: harvest_to_jsonl([run], new, config),
+    ):
+        refused(call, ":2: invalid UTF-8")
+    assert out.read_bytes() == text and not new.exists()
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_no_harvest_error_prints_a_secret_path(tmp_path: Path, from_file: bool) -> None:
+    secret, file = "918273645", tmp_path / "secrets"
+    file.write_text(secret + "\n")
+    options: Row = {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": (secret,)}
+    config = HarvestConfig(**options)
+    run = ledger(tmp_path / f"run-{secret}", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5))
+    folder, link = tmp_path / f"dir-{secret}", tmp_path / f"link-{secret}"
+    folder.mkdir()
+    link.symlink_to(link)
+    bad = tmp_path / f"bad-{secret}.jsonl"
+    new = tmp_path / "new.jsonl"
+
+    def refused(message: str, **changes: Any) -> None:
+        call: Row = {"run_dirs": [run], "out_path": new, "config": config, **changes}
+        with pytest.raises((ValueError, OSError), match=message) as caught:
+            harvest_to_jsonl(**call)
+        assert secret not in chain(caught.value)
+
+    refused("non-symlink directory", run_dirs=[tmp_path / f"no-{secret}"])
+    refused("symlink", out_path=link)
+    refused("is a directory", out_path=folder)
+    refused("symlink", report_json=link)
+    refused("is a directory", report_json=folder)
+    refused("symlink", existing_index=link)
+    refused("not a regular file", existing_index=folder)
+    for text, message in (
+        ("{", "corrupt JSONL line 1"),
+        ("[1]", "non-JSONL line 1"),
+        ("{}", "SHA"),
+    ):
+        bad.write_text(text + "\n")
+        refused(message, out_path=bad, append_dedup=True)
+    (run / "telemetry.sqlite").symlink_to(link)
+    refused("symlink telemetry database")
+
+
+# The path in a successful bridge report --------------------------------------
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_the_bridge_report_masks_a_secret_output_path(
+    tmp_path: Path, from_file: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret, file, rows = "918273645", tmp_path / "secrets", tmp_path / "rows.jsonl"
+    file.write_text(secret + "\n")
+    rows.write_text("")
+    out, plain = tmp_path / f"out-{secret}", tmp_path / "plain"
+    options: Row = {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": (secret,)}
+    report = build_corpus(rows, out, BridgeConfig(**options))
+    assert secret not in repr(report) and secret not in json.dumps(report.to_dict())
+    assert report.manifest_path.endswith("manifest.json") and (out / "manifest.json").is_file()
+    flag = ["--secrets-file", str(file)] if from_file else ["--extra-secret", secret]
+    for target in (out, plain):
+        assert corpus_bridge.main(["--in", str(rows), "--out-dir", str(target), *flag]) == 0
+        shown = capsys.readouterr()
+        assert secret not in shown.out + shown.err
+        path = json.loads(shown.out)["manifest_path"]
+        # Without a secret in it, the path stays exact.
+        assert target is out or path == str(plain / "manifest.json")
+
+
+# Each inner check on its own: the outer one hides it in the tests above ------
+
+
+def test_original_step_names_are_checked_before_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5))
+    journal(run, score=SCORE)
+    projected: list[object] = []
+    original = trace_harvester._redact_trace_entries
+
+    def project(steps: Any, entries: Any, *rest: Any) -> Any:
+        projected.extend(entries)
+        return original(steps, entries, *rest)
+
+    monkeypatch.setattr(trace_harvester, "_redact_trace_entries", project)
+    assert harvest(run, extra_secrets=("unrelated",))[0] and projected
+    projected.clear()
+    traces, report = harvest(run, extra_secrets=("918273645", "score"))
+    assert not traces and report.rejected_unverified == 1 and not projected
+
+
+def test_score_errors_are_safe_without_the_outer_wrapper(tmp_path: Path) -> None:
+    secrets = ("918273645", "customer_acme")
+    row: Row = {"tool_trace": [{"customer_acme_score": SCORE}]}
+    with pytest.raises(ValueError, match="holds a configured secret") as caught:
+        trace_harvester.require_publishable_score(row, secrets)
+    assert not any(secret in chain(caught.value) for secret in secrets)
+    stored = {"record_id": "ab918273645cd", "metric": SCORE}
+    with pytest.raises(ValueError, match="into a new file") as caught:
+        trace_harvester._check_retained_row(stored, HarvestConfig(extra_secrets=secrets), {})
+    assert "918273645" not in chain(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["gone", "folder", "link"])
+def test_open_errors_are_safe_without_the_outer_wrapper(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "rows-918273645"
+    broken_secret_file(path, kind)
+    with pytest.raises(ValueError, match="input file rows-X") as caught:
+        corpus_bridge._open_input_stream_nofollow(path, "rows-X", max_bytes=1024)
+    assert "918273645" not in chain(caught.value)
+
+
+def test_an_input_name_is_masked_in_the_manifest(tmp_path: Path) -> None:
+    rows, out = tmp_path / "rows-918273645.jsonl", tmp_path / "out"
+    rows.write_text("")
+    build_corpus(rows, out, BridgeConfig(extra_secrets=("918273645",)))
+    (source,) = json.loads((out / "manifest.json").read_text())["inputs"]
+    assert source["filename"] == "rows-[REDACTED].jsonl"
+
+
+def test_a_path_that_is_no_unicode_is_in_no_error(tmp_path: Path) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *scoring(1.5, 1.5, 1.5))
+    config, path = (
+        HarvestConfig(extra_secrets=("918273645",)),
+        tmp_path / "out-918273645-\ud800.jsonl",  # Not in the line that the traceback quotes.
+    )
+    with pytest.raises(ValueError, match="invalid Unicode") as caught:
+        harvest_to_jsonl([run], path, config)
+    assert "918273645" not in chain(caught.value)
