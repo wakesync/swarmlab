@@ -336,12 +336,12 @@ def _public_fields(
     return out
 
 
-def _check_identity(event: SwarmEvent, extra_secrets: Sequence[str]) -> None:
+def _check_identity(event: SwarmEvent, secrets: Sequence[str]) -> None:
     for field_name in _IDENTITY_FIELDS:
         value = cast("str | None", getattr(event, field_name))
         if value is None:
             continue
-        cleaned, count = scrub_telemetry_text(value, extra_secrets)
+        cleaned, count = _scrub_leaf(value, secrets)
         if count or cleaned != value:
             raise TelemetryScrubError(f"event field {field_name} contains sensitive content")
 

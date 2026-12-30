@@ -1008,6 +1008,69 @@ def test_requests_get_the_remaining_budget(tmp_path: Path, monkeypatch: pytest.M
     assert sent.urls[-1].endswith("manifest.json")
 
 
+def test_unrelated_send_is_not_used(tmp_path: Path) -> None:
+    class Client(Recorder):
+        def send(self, request: object) -> object:
+            raise AssertionError("unrelated method")
+
+    class Loose(Recorder):
+        def send(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("unrelated method")
+
+    flush_bundle([event()], tmp_path, "run-1")
+    for sent in (Client(), Loose()):
+        result = R2Publisher(config(), transport=sent).publish_bundle(tmp_path, "run-1")
+        assert len(sent.urls) == len(result.uploaded_keys) > 1
+
+
+def test_send_only_transport(tmp_path: Path) -> None:
+    class SendOnly:
+        def __init__(self) -> None:
+            self.budgets: list[float] = []
+
+        def send(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes,
+            *,
+            timeout_seconds: float,
+        ) -> tuple[int, bytes]:
+            self.budgets.append(timeout_seconds)
+            return 200, b""
+
+    flush_bundle([event()], tmp_path, "run-1")
+    sent = SendOnly()
+    assert not callable(sent)
+    result = R2Publisher(config(), transport=sent).publish_bundle(tmp_path, "run-1")
+    assert len(sent.budgets) == len(result.uploaded_keys) > 1
+    assert all(0 < budget <= r2_publisher.MAX_PUBLISH_SECONDS for budget in sent.budgets)
+
+
+def test_failed_send_is_not_repeated(tmp_path: Path) -> None:
+    class Failing(Recorder):
+        sends = 0
+
+        def send(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes,
+            *,
+            timeout_seconds: float,
+        ) -> tuple[int, bytes]:
+            self.sends += 1
+            raise TypeError("failed after dispatch")
+
+    flush_bundle([event()], tmp_path, "run-1")
+    sent = Failing()
+    with pytest.raises(PublishError, match=r"^upload failed$"):
+        R2Publisher(config(), transport=sent).publish_bundle(tmp_path, "run-1")
+    assert sent.sends == 1 and not sent.urls
+
+
 def test_transport_uses_the_shorter_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[float] = []
 

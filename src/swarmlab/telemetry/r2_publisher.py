@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import re
 import socket
@@ -31,7 +32,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 from swarmlab.telemetry._support_bounded import is_finite, is_utf8
 from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
@@ -160,8 +161,10 @@ class Transport(Protocol):
 class TimedTransport(Protocol):
     """A transport that accepts a time budget for one request.
 
-    The publisher prefers ``send`` where it exists. A plain :class:`Transport` cannot be
-    interrupted, so for it the publish deadline is only checked before each request.
+    A transport that is also callable must name ``timeout_seconds`` in its ``send``
+    signature, otherwise ``send`` is taken to be unrelated and the publisher calls the
+    transport itself. A plain :class:`Transport` cannot be interrupted, so for it the
+    publish deadline is only checked before each request.
     """
 
     def send(
@@ -173,6 +176,16 @@ class TimedTransport(Protocol):
         *,
         timeout_seconds: float,
     ) -> tuple[int, bytes]: ...
+
+
+def _takes_budget(send: Callable[..., object]) -> bool:
+    """Whether ``send`` has the :class:`TimedTransport` signature. Never calls it."""
+    try:
+        signature = inspect.signature(send)
+        signature.bind("PUT", "", {}, b"", timeout_seconds=1.0)
+    except (TypeError, ValueError):
+        return False
+    return "timeout_seconds" in signature.parameters
 
 
 class UrllibTransport:
@@ -380,11 +393,13 @@ class R2Publisher:
     def __init__(
         self,
         config: S3Config,
-        transport: Transport | None = None,
+        transport: Transport | TimedTransport | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
-        self._transport: Transport = transport if transport is not None else UrllibTransport()
+        self._transport: Transport | TimedTransport = (
+            transport if transport is not None else UrllibTransport()
+        )
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
 
     def _put(
@@ -423,10 +438,13 @@ class R2Publisher:
             raise PublishError("publish deadline exceeded")
         transport = self._transport
         try:
-            if isinstance(transport, TimedTransport):
+            # Chosen before sending. A failed send is never repeated through __call__.
+            if isinstance(transport, TimedTransport) and (
+                not callable(transport) or _takes_budget(transport.send)
+            ):
                 status, _ = transport.send("PUT", url, headers, body, timeout_seconds=remaining)
             else:
-                status, _ = transport("PUT", url, headers, body)
+                status, _ = cast("Transport", transport)("PUT", url, headers, body)
             if type(status) is not int or not 200 <= status < 300:
                 raise PublishError("upload rejected")
         except Exception:
