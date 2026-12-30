@@ -28,6 +28,7 @@ from swarmlab.contracts import (
     compute_attempt_id,
     ed25519,
 )
+from swarmlab.contracts.invariants import receipt_binding_matches
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.dashboard import StaticExportError, build_frontier_payload, export_static_frontier
 from swarmlab.dashboard import static_export as site
@@ -156,7 +157,17 @@ def transplanted() -> VerificationReceipt:
     return moved
 
 
+NEW_PROBLEM = PROBLEM.model_copy(update={"base_sha": "b" * 40})
+_NEW = ATTEMPT.model_copy(update={"base_sha": NEW_PROBLEM.base_sha})
+NEW_ATTEMPT = _NEW.model_copy(update={"attempt_id": compute_attempt_id(_NEW)})
+
+
+def stale() -> VerificationReceipt:
+    return seal(signed().model_copy(update={"attempt_id": NEW_ATTEMPT.attempt_id}))
+
+
 TRANSPLANTS: dict[str, tuple[ProblemSpec, Attempt, Callable[[], VerificationReceipt]]] = {
+    "stale-base": (NEW_PROBLEM, NEW_ATTEMPT, stale),
     "other-patch": (PROBLEM, OTHER_ATTEMPT, transplanted),
     "other-command": (OTHER_COMMAND, ATTEMPT, signed),
 }
@@ -189,6 +200,8 @@ def test_a_signed_receipt_cannot_move_to_another_attempt(
     make: Callable[[], VerificationReceipt],
 ) -> None:
     receipt = make()
+    assert receipt_evidence_supported(receipt, trusted_pubkeys=(KEY,))
+    assert coord._candidate(problem, attempt, [receipt], E2, (KEY,)) is None
     for keys in (None, (KEY,)):
         report = check_ledger_invariants(
             _store(tmp_path, receipt, problem, attempt), trusted_pubkeys=keys
@@ -422,17 +435,17 @@ def test_diagnostics_need_proof_at_every_floor(make: Callable[[], VerificationRe
     meets = run_path("scripts/replay_witness_rules.py")["_meets"]
     raw = json.loads(receipt.model_dump_json())
     for floor in (E2, E3, E4):
-        assert coord._candidate(PROBLEM, [receipt], floor) is None
-        assert coord._candidate(PROBLEM, [signed(), receipt], floor) is None
+        assert coord._candidate(PROBLEM, ATTEMPT, [receipt], floor) is None
+        assert coord._candidate(PROBLEM, ATTEMPT, [signed(), receipt], floor) is None
         assert meets(raw, floor) is False
 
 
 def test_diagnostics_accept_proof_and_legacy_limited() -> None:
     meets = run_path("scripts/replay_witness_rules.py")["_meets"]
     for receipt, floor in ((signed(), E4), (signed(), E3), (signed(E3), E3), (unsigned(E2), E2)):
-        assert coord._candidate(PROBLEM, [receipt], floor) == 50.0
+        assert coord._candidate(PROBLEM, ATTEMPT, [receipt], floor) == 50.0
         assert meets(json.loads(receipt.model_dump_json()), floor) is True
-    assert coord._candidate(PROBLEM, [signed(E3)], E4) is None
+    assert coord._candidate(PROBLEM, ATTEMPT, [signed(E3)], E4) is None
 
 
 @pytest.mark.parametrize(
@@ -448,14 +461,14 @@ def test_diagnostics_accept_proof_and_legacy_limited() -> None:
 )
 def test_diagnostics_refuse_broken_limited_receipts(receipt: VerificationReceipt) -> None:
     meets = run_path("scripts/replay_witness_rules.py")["_meets"]
-    assert coord._candidate(PROBLEM, [receipt], E2) is None
+    assert coord._candidate(PROBLEM, ATTEMPT, [receipt], E2) is None
     assert meets(json.loads(receipt.model_dump_json()), E2) is False
 
 
 def test_diagnostics_pinned_keys_refuse_other_signers() -> None:
     meets = run_path("scripts/replay_witness_rules.py")["_meets"]
     for receipt, good in ((signed(), True), (signed(key=OTHER), False), (unsigned(E2), False)):
-        score = coord._candidate(PROBLEM, [receipt], E2, (KEY,))
+        score = coord._candidate(PROBLEM, ATTEMPT, [receipt], E2, (KEY,))
         assert score == (50.0 if good else None)
         assert meets(json.loads(receipt.model_dump_json()), E2, (KEY,)) is good
 
@@ -507,3 +520,30 @@ def test_replay_load_survives_malformed_receipts(tmp_path: Path) -> None:
 def test_fixture_binds_the_real_command() -> None:
     assert shlex.join(PROBLEM.verifier.command) == "verify"
     assert signed().signer_pubkey_hex == KEY
+
+
+def test_binding_requires_three_matching_bases() -> None:
+    receipt = unsigned(E2)
+    assert receipt_binding_matches(receipt, PROBLEM, ATTEMPT)
+    assert not receipt_binding_matches(receipt, NEW_PROBLEM, ATTEMPT)
+    assert not receipt_binding_matches(receipt, PROBLEM, NEW_ATTEMPT)
+    assert not receipt_binding_matches(receipt, NEW_PROBLEM, NEW_ATTEMPT)
+
+
+@pytest.mark.parametrize("field", ["patch_sha256", "command_sha256"])
+def test_digest_omissions(field: str) -> None:
+    for receipt in (signed(E2), unsigned(E4), signed()):
+        missing = receipt.model_copy(update={field: None})
+        assert not receipt_binding_matches(missing, PROBLEM, ATTEMPT)
+    assert not receipt_binding_matches(unsigned(E2, **{field: "f" * 64}), PROBLEM, ATTEMPT)
+
+
+@pytest.mark.parametrize("field", ["patch_sha256", "command_sha256", "replayed_from_base_sha"])
+def test_replay_binding(tmp_path: Path, field: str) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    next(iter(run.edits.values()))[field] = "f" * 64
+    run.report()
+    hill = run_path("scripts/replay_witness_rules.py")["load"](tmp_path)
+    assert hill.counts["malformed_receipts"] == 0
+    assert hill.batches[0].values == []

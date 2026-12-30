@@ -119,15 +119,26 @@ def max_evidence_level(
 def receipt_binding_matches(
     receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt
 ) -> bool:
-    """Whether the patch and command digests on ``receipt``, if any, are those of its attempt.
+    """Match the replay base and both digests independently of signature verification.
 
-    The Witness signs both digests but not ``attempt_id``, so without this check a valid signed
-    receipt could be moved to another attempt. A signature is only valid with both present.
+    Only unsigned evidence at LIMITED or below may omit digests.
     """
-    return receipt.patch_sha256 in (
-        None,
-        sha256_text(attempt.patch_diff),
-    ) and receipt.command_sha256 in (None, sha256_text(shlex.join(problem.verifier.command)))
+    if not (receipt.replayed_from_base_sha == attempt.base_sha == problem.base_sha):
+        return False
+    optional = (
+        receipt.evidence_level <= EvidenceLevel.LIMITED
+        and receipt.signature_hex is None
+        and receipt.signer_pubkey_hex is None
+    )
+    return (
+        optional
+        if receipt.patch_sha256 is None
+        else receipt.patch_sha256 == sha256_text(attempt.patch_diff)
+    ) and (
+        optional
+        if receipt.command_sha256 is None
+        else receipt.command_sha256 == sha256_text(shlex.join(problem.verifier.command))
+    )
 
 
 def receipt_supported_by(
@@ -395,7 +406,10 @@ def check_ledger_invariants(
             if problem is not None and not receipt_binding_matches(receipt, problem, attempt):
                 bad_receipts.add(rid)
                 audit.add(
-                    "RECEIPT_BINDING_MISMATCH", "receipt", rid, "is for another patch or command"
+                    "RECEIPT_BINDING_MISMATCH",
+                    "receipt",
+                    rid,
+                    "is for another base, patch or command",
                 )
         if receipt.problem_id not in problems_by_id:
             bad_receipts.add(rid)
