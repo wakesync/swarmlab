@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1148,6 +1150,56 @@ def test_unproven_pass_does_not_displace_a_later_proven_one() -> None:
     assert [e.receipt_id for e in snap.frontier_history] == [later.receipt_id]
 
 
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+@pytest.mark.parametrize("moved", ["command", "patch", "receipt_base", "problem_base"])
+def test_proof_for_something_else_meets_no_floor(level: EvidenceLevel, moved: str) -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    signed_problem, signed_attempt = problem, alice
+    update: dict[str, object] = {
+        "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+        "security_acceptance": True,
+        "evidence_level": level,
+    }
+    if moved == "command":
+        verifier = problem.verifier.model_copy(update={"command": ("python3", "old.py")})
+        signed_problem = problem.model_copy(update={"verifier": verifier})
+    elif moved == "patch":
+        signed_attempt = alice.model_copy(update={"patch_diff": "b"})
+    elif moved == "receipt_base":
+        update["replayed_from_base_sha"] = "f" * 40
+    else:
+        problem = problem.model_copy(update={"base_sha": "f" * 40})
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(update=update)
+    early = sign_receipt(draft, signed_problem, signed_attempt, hostile=(REJECT_CMD,))
+    # Without a floor the winner stays. Only the label in the history is lowered.
+    snap = verify_frontier_determinism(problem, [alice], [early])
+    assert (snap.best_metric, snap.passed_attempts) == (5.0, 1)
+    assert [e.evidence_level for e in snap.frontier_history] == [EvidenceLevel.LIMITED]
+    for floor in (EvidenceLevel.LIMITED, level):
+        snap = compute_frontier(problem, [alice], [early], min_evidence_level=floor)
+        assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
+    if moved == "problem_base":
+        return  # The attempt itself is for the old revision, so no receipt for it can match.
+    later = sign_receipt(
+        _receipt(alice, Verdict.PASS, 6.0, 2).model_copy(
+            update={**update, "replayed_from_base_sha": BASE_SHA}
+        ),
+        problem,
+        alice,
+        hostile=(REJECT_CMD,),
+    )
+    snap = verify_frontier_determinism(problem, [alice], [early, later], min_evidence_level=level)
+    assert [(e.receipt_id, e.evidence_level) for e in snap.frontier_history] == [
+        (later.receipt_id, level)
+    ]
+
+
+def test_level_decision_is_not_a_public_option() -> None:
+    options = inspect.signature(compute_frontier).parameters
+    assert not [name for name in options if name.startswith("_")]
+
+
 def test_determinism_check_verifies_each_receipt_once(monkeypatch: pytest.MonkeyPatch) -> None:
     problem = _problem(baseline=10.0)
     attempts = [_attempt("alice", f"h{i}") for i in range(6)]
@@ -1187,15 +1239,15 @@ def test_verify_frontier_determinism_detects_order_dependence(
     a = _attempt("alice", "a")
     b = _attempt("bob", "b")
     receipts = [_receipt(a, Verdict.PASS, 8.0, 1), _receipt(b, Verdict.PASS, 6.0, 2)]
-    real = frontier_module.compute_frontier
+    real = frontier_module._replay
 
     def order_dependent(
-        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt], **_filters: object
+        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt], *rest: Any, **f: Any
     ) -> object:
-        snap = real(p, attempts, rs)
+        snap = real(p, attempts, rs, *rest, **f)
         return snap.model_copy(update={"best_attempt_id": attempts[0].attempt_id})
 
-    monkeypatch.setattr(frontier_module, "compute_frontier", order_dependent)
+    monkeypatch.setattr(frontier_module, "_replay", order_dependent)
     with pytest.raises(FrontierDeterminismError):
         frontier_module.verify_frontier_determinism(problem, [a, b], receipts)
 

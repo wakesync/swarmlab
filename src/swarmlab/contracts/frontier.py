@@ -78,12 +78,14 @@ from __future__ import annotations
 
 import math
 import random
+import shlex
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final
 
 from swarmlab.contracts._bounded import require_int, require_len
+from swarmlab.contracts.hashing import sha256_text
 from swarmlab.contracts.ledger import LedgerIntegrityError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
@@ -249,15 +251,26 @@ def _total_credit(deltas: Sequence[float]) -> float:
 type _Levels = dict[str, EvidenceLevel | None]
 
 
-def _proven_level(receipt: VerificationReceipt, known: _Levels) -> EvidenceLevel | None:
-    """The stored level if it is proven, else at most ``LIMITED``. None if a proof is broken.
+def _proven_level(
+    receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt, known: _Levels
+) -> EvidenceLevel | None:
+    """The stored level if it is proven, else at most ``LIMITED``.
 
-    ``known`` holds earlier answers by receipt ID, which names one record per replay.
+    None if a proof is broken, or if the receipt is for another command, patch or base.
+    ``attempt_id`` is not signed, so a valid proof can stand next to the wrong attempt.
+    ``known`` holds earlier answers for this problem and these attempts by receipt ID.
     """
     if receipt.receipt_id not in known:
-        level = receipt.evidence_level
-        if not receipt_evidence_supported(receipt):
-            level = min(level, EvidenceLevel.LIMITED)
+        level: EvidenceLevel | None = receipt.evidence_level
+        if (
+            {receipt.replayed_from_base_sha, attempt.base_sha} != {problem.base_sha}
+            or receipt.patch_sha256 not in (None, sha256_text(attempt.patch_diff))
+            or receipt.command_sha256
+            not in (None, sha256_text(shlex.join(problem.verifier.command)))
+        ):
+            level = None
+        elif not receipt_evidence_supported(receipt):
+            level = min(receipt.evidence_level, EvidenceLevel.LIMITED)
             lowered = receipt.model_copy(update={"evidence_level": level})
             level = level if receipt_evidence_supported(lowered) else None
         known[receipt.receipt_id] = level
@@ -271,7 +284,6 @@ def compute_frontier(
     *,
     require_security_acceptance: bool = False,
     min_evidence_level: EvidenceLevel | None = None,
-    _known: _Levels | None = None,
 ) -> FrontierSnapshot:
     """Replay the earliest eligible finite PASS per attempt.
 
@@ -281,10 +293,30 @@ def compute_frontier(
 
     A stored evidence level is only a claim. Without valid proof it counts as at most
     ``LIMITED``, for ``min_evidence_level`` and in the history. A receipt with a broken
-    signature or proof meets no floor. No keys are pinned here: a valid proof shows that
-    a receipt is intact, not who signed it. A caller with trusted keys filters first.
+    signature or proof, or one for another command, patch or base, meets no floor. No keys
+    are pinned here: a valid proof shows that a receipt is intact, not who signed it. A
+    caller with trusted keys filters first.
     """
-    known = {} if _known is None else _known
+    return _replay(
+        problem,
+        attempts,
+        receipts,
+        {},
+        require_security_acceptance=require_security_acceptance,
+        min_evidence_level=min_evidence_level,
+    )
+
+
+def _replay(
+    problem: ProblemSpec,
+    attempts: Sequence[Attempt],
+    receipts: Sequence[VerificationReceipt],
+    known: _Levels,
+    *,
+    require_security_acceptance: bool,
+    min_evidence_level: EvidenceLevel | None,
+) -> FrontierSnapshot:
+    """``compute_frontier`` that shares ``known`` between orders of the same records."""
     require_len("attempts", attempts, MAX_FRONTIER_RECORDS)
     require_len("receipts", receipts, MAX_FRONTIER_RECORDS)
     direction = problem.verifier.direction
@@ -310,7 +342,8 @@ def compute_frontier(
         if receipt.attempt_id in first_pass:
             continue
         if min_evidence_level is not None:
-            level = _proven_level(receipt, known)
+            attempt = attempts_by_id[receipt.attempt_id]
+            level = _proven_level(receipt, problem, attempt, known)
             if level is None or level < min_evidence_level:
                 continue
         first_pass[receipt.attempt_id] = receipt
@@ -348,7 +381,7 @@ def compute_frontier(
                 marginal_delta=delta,
                 evidence_level=min(
                     receipt.evidence_level,
-                    _proven_level(receipt, known) or EvidenceLevel.LIMITED,
+                    _proven_level(receipt, problem, attempt, known) or EvidenceLevel.LIMITED,
                 ),
                 verified_at=receipt.verified_at.astimezone(UTC),
             )
@@ -401,13 +434,13 @@ def verify_frontier_determinism(
     def replay(
         ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]
     ) -> FrontierSnapshot:
-        return compute_frontier(
+        return _replay(
             problem,
             ordered_attempts,
             ordered_receipts,
+            known,
             require_security_acceptance=require_security_acceptance,
             min_evidence_level=min_evidence_level,
-            _known=known,
         )
 
     reference = replay(attempts, receipts)
