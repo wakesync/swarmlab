@@ -676,6 +676,10 @@ def _sigchld_error() -> str | None:
     """Why child exit statuses cannot be trusted, or None. Never changes the disposition.
 
     If SIGCHLD is ignored or a handler reaps children, Popen can report 0 for a failed command.
+
+    This is a point-in-time check, made at startup, before each launch and before a command's
+    status is accepted. It cannot see a change that is undone between two checks, a later change
+    by native code (getsignal reports only what Python knows), or a thread that reaps children.
     """
     sigchld = getattr(signal, "SIGCHLD", None)
     if sigchld is None or signal.getsignal(sigchld) is signal.SIG_DFL:
@@ -724,6 +728,9 @@ def _run_with_process_group_timeout(
                 # The leader is gone, but a child with redirected output may still run.
                 if _cancel:
                     raise Cancelled
+                # A change during the wait may have lost the status, so do not report it.
+                if (error := _sigchld_error()) is not None:
+                    raise RuntimeError(error)
                 return proc.returncode, stdout_text, stderr_text, False
             except subprocess.TimeoutExpired:
                 # The next call resumes without losing output. Input may be passed only once.
