@@ -930,6 +930,9 @@ def _candidate(
     for r in samples:
         if (
             r.verdict is not Verdict.PASS
+            or r.attempt_id != attempt.attempt_id
+            or r.problem_id != problem.problem_id
+            or attempt.problem_id != problem.problem_id
             or r.metric_value is None
             or not math.isfinite(r.metric_value)
             or not r.security_acceptance

@@ -23,9 +23,9 @@ Checked invariants:
    ``VERIFIED_ORACLE``. The Witness imports the same function, so the writer and
    the auditor cannot drift apart. Within that ceiling, a claim above ``LIMITED`` needs the
    signed hostile proof that ``receipt_evidence_supported`` checks, and a receipt that
-   carries any signature or hostile field must verify in full. A patch or command digest
-   on a receipt must be that of its own attempt and problem, because the signature does not
-   cover ``attempt_id``. Whose key signed is only checked if the caller passes
+   carries any signature or hostile field must verify in full. The nonblank replay base must match
+   both attempt and problem. Patch and command digests must match their records; only unsigned
+   receipts at LIMITED or below without hostile fields may omit them. Signer trust requires
    ``trusted_pubkeys``. Every PASS must then be signed by one of them.
 4. **Lineage.** ``parent_attempt_id`` links are acyclic per problem.
 5. **Frontier consistency.** The frontier is replayed deterministically from
@@ -121,14 +121,21 @@ def receipt_binding_matches(
 ) -> bool:
     """Match the replay base and both digests independently of signature verification.
 
-    Only unsigned evidence at LIMITED or below may omit digests.
+    Only unsigned evidence at LIMITED or below without hostile fields may omit digests.
     """
-    if not (receipt.replayed_from_base_sha == attempt.base_sha == problem.base_sha):
+    base = receipt.replayed_from_base_sha
+    if (
+        not isinstance(base, str)  # pyright: ignore[reportUnnecessaryIsInstance]  # Unvalidated copies.
+        or not base.strip()
+        or not (base == attempt.base_sha == problem.base_sha)
+    ):
         return False
     optional = (
         receipt.evidence_level <= EvidenceLevel.LIMITED
         and receipt.signature_hex is None
         and receipt.signer_pubkey_hex is None
+        and receipt.hostile_set_sha256 is None
+        and receipt.hostile_attestations is None
     )
     return (
         optional

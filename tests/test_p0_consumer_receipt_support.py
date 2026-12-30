@@ -530,20 +530,70 @@ def test_binding_requires_three_matching_bases() -> None:
     assert not receipt_binding_matches(receipt, NEW_PROBLEM, NEW_ATTEMPT)
 
 
+@pytest.mark.parametrize("base", ["       ", "", None])
+def test_matching_invalid_bases(base: str | None) -> None:
+    assert not receipt_binding_matches(
+        unsigned(E2).model_copy(update={"replayed_from_base_sha": base}),
+        PROBLEM.model_copy(update={"base_sha": base}),
+        ATTEMPT.model_copy(update={"base_sha": base}),
+    )
+
+
 @pytest.mark.parametrize("field", ["patch_sha256", "command_sha256"])
 def test_digest_omissions(field: str) -> None:
-    for receipt in (signed(E2), unsigned(E4), signed()):
+    limited = signed(E2)
+    bare = unsigned(E2).model_copy(
+        update={
+            "patch_sha256": limited.patch_sha256,
+            "command_sha256": limited.command_sha256,
+            field: None,
+        }
+    )
+    assert receipt_binding_matches(bare, PROBLEM, ATTEMPT)
+    for half in ("signature_hex", "signer_pubkey_hex"):
+        assert not receipt_binding_matches(partly_signed(half, bare), PROBLEM, ATTEMPT)
+    for hostile in ("hostile_set_sha256", "hostile_attestations"):
+        stray = bare.model_copy(update={hostile: getattr(signed(), hostile)})
+        assert not receipt_binding_matches(stray, PROBLEM, ATTEMPT)
+    for receipt in (limited, unsigned(E3), unsigned(E4), signed()):
         missing = receipt.model_copy(update={field: None})
         assert not receipt_binding_matches(missing, PROBLEM, ATTEMPT)
     assert not receipt_binding_matches(unsigned(E2, **{field: "f" * 64}), PROBLEM, ATTEMPT)
 
 
-@pytest.mark.parametrize("field", ["patch_sha256", "command_sha256", "replayed_from_base_sha"])
-def test_replay_binding(tmp_path: Path, field: str) -> None:
+@pytest.mark.parametrize(
+    ("kind", "field"),
+    [
+        ("attempts", "patch_diff"),
+        ("attempts", "base_sha"),
+        ("problems", "command"),
+        ("problems", "base_sha"),
+        ("niches", "base_sha"),
+    ],
+)
+def test_replay_binding(tmp_path: Path, kind: str, field: str) -> None:
     run = ReplayRun(tmp_path)
-    run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
-    next(iter(run.edits.values()))[field] = "f" * 64
-    run.report()
-    hill = run_path("scripts/replay_witness_rules.py")["load"](tmp_path)
+    scores = [2.0, 2.01, 2.02]
+    run.add(scores, [1, 2, 3], verdict_at=4)
+    script = run_path("scripts/replay_witness_rules.py")
+    assert script["load"](tmp_path).batches[0].values == scores
+    # Change only the stored submission or envelope, never the signed receipts.
+    target = "niches" if kind == "niches" else "records"
+    where = "" if kind == "niches" else " WHERE kind=?"
+    args = () if kind == "niches" else (kind,)
+    ((raw,),) = run.sql(run.LEDGER, f"SELECT body FROM {target}{where}", *args)
+    body = json.loads(raw)
+    if field == "command":
+        body["verifier"]["command"].append("--changed")
+    elif field == "patch_diff":
+        body[field] += "\n"
+    else:
+        body[field] = "f" * 40
+    run.sql(run.LEDGER, f"UPDATE {target} SET body=?{where}", json.dumps(body).encode(), *args)
+    for (raw,) in run.sql(run.LEDGER, "SELECT body FROM records WHERE kind='receipts'"):
+        r = VerificationReceipt.model_validate_json(raw)
+        assert r.signer_pubkey_hex is not None
+        assert script["_meets"](r, E4, {r.signer_pubkey_hex}) is True
+    hill = script["load"](tmp_path)
     assert hill.counts["malformed_receipts"] == 0
     assert hill.batches[0].values == []
