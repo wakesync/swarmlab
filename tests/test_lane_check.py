@@ -87,6 +87,53 @@ def test_pytest_imports_this_checkout() -> None:
     assert Path(swarmlab.__file__).resolve().is_relative_to(ROOT / "src")
 
 
+@pytest.mark.parametrize("inherit", [True, False])
+def test_processes_started_by_tests_import_this_checkout(
+    lane: Lane, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherit: bool
+) -> None:
+    """Runs the real pytest, whose test starts a real interpreter in another directory."""
+    other = tmp_path / "other"
+    seen = tmp_path / "seen"
+    for base in (lane.root / "src", other):
+        (base / "swarmlab").mkdir(parents=True)
+        (base / "swarmlab" / "__init__.py").touch()
+    (other / "only_inherited.py").touch()
+    (lane.root / "scripts").mkdir()
+    for name in ("check_spec_drift.py", "arch_lint.py"):
+        (lane.root / "scripts" / name).touch()
+    imports = "import swarmlab" + (", only_inherited" if inherit else "")
+    (lane.root / "test_a.py").write_text(
+        "import subprocess, sys\n"
+        "def test_x():\n"
+        f"    code = {imports + '; print(swarmlab.__file__)'!r}\n"
+        "    out = subprocess.check_output([sys.executable, '-c', code], cwd='/', text=True)\n"
+        f"    open({str(seen)!r}, 'w').write(out)\n"
+    )
+    lane.tool("python", f'exec "{sys.executable}" "$@"')
+    if inherit:
+        monkeypatch.setenv("PYTHONPATH", str(other))
+    else:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    # Relative on purpose: the child runs in another directory, so the entry must be absolute.
+    monkeypatch.chdir(tmp_path)
+    args = ["--venv", str(lane.venv), "--skip-shadow-stack", *ARGS]
+    assert lane_check.main(args, root=Path("repo")) == 0
+    assert Path(seen.read_text().strip()) == lane.root / "src" / "swarmlab" / "__init__.py"
+
+
+@pytest.mark.parametrize("inherited", [None, "", "/x", f"/x{os.pathsep}/y"])
+def test_source_directory_comes_first_and_inherited_entries_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None
+) -> None:
+    if inherited is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", inherited)
+    # No empty entry: Python would read it as the current directory.
+    expected = [str(tmp_path / "src"), *(inherited.split(os.pathsep) if inherited else [])]
+    assert lane_check._child_env(tmp_path, "h")["PYTHONPATH"].split(os.pathsep) == expected
+
+
 def test_runs_every_step_in_order_and_cleans_up(
     lane: Lane, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -211,6 +258,56 @@ def test_bad_arguments_are_rejected_before_anything_runs(lane: Lane, args: list[
         lane.run(*args)
     assert exc.value.code == 2
     assert not lane.log.exists()
+
+
+@pytest.mark.parametrize("option", ["--files", "--tests"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../outside/b.py",
+        "sub/../../outside/b.py",
+        "{base}/outside/b.py",
+        "../repo-sibling/b.py",
+        "link.py",
+        "linkdir/b.py",
+        "linkdir",
+        "chain.py",
+        "linkdir/../outside/b.py",
+        "..",
+        "loop.py",
+        "dangling.py",
+        "",
+    ],
+)
+def test_paths_that_leave_the_checkout_are_rejected(
+    lane: Lane, tmp_path: Path, option: str, name: str
+) -> None:
+    for directory in ("outside", "repo-sibling"):
+        (tmp_path / directory).mkdir()
+        (tmp_path / directory / "b.py").touch()
+    (lane.root / "sub").mkdir()
+    (lane.root / "link.py").symlink_to(tmp_path / "outside" / "b.py")
+    (lane.root / "linkdir").symlink_to(tmp_path / "outside")
+    (lane.root / "chain.py").symlink_to("link.py")
+    (lane.root / "loop.py").symlink_to("loop.py")
+    (lane.root / "dangling.py").symlink_to("gone.py")
+    path = name.format(base=tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        lane.run(option, "a.py", f"{path}::test_x" if option == "--tests" else path)
+    assert exc.value.code == 2
+    assert not lane.log.exists()
+
+
+def test_paths_that_stay_in_the_checkout_are_accepted(lane: Lane, tmp_path: Path) -> None:
+    (lane.root / "sub").mkdir()
+    (lane.root / "inner.py").symlink_to("a.py")
+    alias = tmp_path / "alias"
+    alias.symlink_to(lane.root)
+    names = ["inner.py", "sub/../a.py", str(lane.root / "a.py")]
+    args = ["--venv", str(lane.venv), "--files", *names, "--tests", "sub/../test_a.py::test_x"]
+    # The checkout itself may be reached through a symlink.
+    for root in (lane.root, alias):
+        assert lane_check.main(args, root=root) == 0
 
 
 def test_worktree_falls_back_to_the_main_checkouts_environment(tmp_path: Path) -> None:

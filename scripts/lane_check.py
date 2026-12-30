@@ -105,6 +105,30 @@ def _plan(
     return steps
 
 
+def _path_problem(root: Path, name: str) -> str:
+    """Why ``name`` is not a usable path of this checkout, or an empty string if it is."""
+    if not name:
+        return "empty path"
+    try:
+        # Resolved like the tools open it, so ".." and symlinks cannot leave the checkout.
+        target = (root / name).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):  # RuntimeError: a symlink loop.
+        return f"no such path in {root}: {name}"
+    return "" if target.is_relative_to(root.resolve()) else f"path is outside {root}: {name}"
+
+
+def _child_env(root: Path, hypothesis_dir: str) -> dict[str, str]:
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env["HYPOTHESIS_STORAGE_DIRECTORY"] = hypothesis_dir
+    # Pytest's pythonpath option only reaches the pytest process. The processes that tests
+    # start need this to not import the editable install of another checkout.
+    source, inherited = os.path.abspath(root / "src"), env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{source}{os.pathsep}{inherited}" if inherited else source
+    # Inherited options such as --collect-only could turn the run into a no-op.
+    env.pop("PYTEST_ADDOPTS", None)
+    return env
+
+
 def _run(step: Step, root: Path, env: dict[str, str]) -> str:
     """Run one step in its own process group. Returns its result for the summary."""
     try:
@@ -148,17 +172,14 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
     if not (venv / "python").exists():
         parser.error(f"no python in {venv}, pass --venv")
     for name in (*files, *(test.split("::", 1)[0] for test in tests)):
-        if not (root / name).exists():
-            parser.error(f"no such path in {root}: {name}")
+        if problem := _path_problem(root, name):
+            parser.error(problem)
 
     results: list[tuple[str, str, float]] = []
     previous = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         with tempfile.TemporaryDirectory(prefix="lane-check-") as hypothesis_dir:
-            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-            env["HYPOTHESIS_STORAGE_DIRECTORY"] = hypothesis_dir
-            # Inherited options such as --collect-only could turn the run into a no-op.
-            env.pop("PYTEST_ADDOPTS", None)
+            env = _child_env(root, hypothesis_dir)
             for step in _plan(root, venv, files, tests, shadow_stack=not args.skip_shadow_stack):
                 if step.skipped:
                     results.append((step.name, f"SKIPPED ({step.skipped})", 0.0))

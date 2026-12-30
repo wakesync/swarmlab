@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import inspect
 import json
 import marshal
 import os
@@ -521,6 +522,17 @@ def test_symlinked_tmp_root_refused(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Hard timeout with process-group SIGTERM -> SIGKILL cleanup
 # ---------------------------------------------------------------------------
+
+
+def test_default_shard_timeout_matches_gate_and_preserves_override() -> None:
+    gate = _load_module("gate_for_swarm_ci_runner_parity", ROOT / "scripts" / "gate.py")
+    assert runner.DEFAULT_SHARD_TIMEOUT_S == gate.DEFAULT_GATE_TIMEOUT_SECONDS == 900.0
+    api_default = inspect.signature(runner.run_shards).parameters["timeout_s"].default
+    assert api_default == 900.0
+
+    parser = runner.build_parser()
+    assert parser.parse_args(["run"]).timeout == 900.0
+    assert parser.parse_args(["run", "--timeout", "42.5"]).timeout == 42.5
 
 
 def test_timeout_kills_hanging_parent_and_grandchild_process_group(tmp_path: Path) -> None:

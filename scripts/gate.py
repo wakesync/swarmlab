@@ -523,10 +523,7 @@ def _gate_timeout_seconds() -> float:
         parsed = float(raw)
     except ValueError:
         return DEFAULT_GATE_TIMEOUT_SECONDS
-    # Also in milliseconds, as the sidecar takes it: 1e308 is finite, but 1e311 is not.
-    if parsed <= 0 or not math.isfinite(parsed * 1000):
-        return DEFAULT_GATE_TIMEOUT_SECONDS
-    return parsed
+    return parsed if math.isfinite(parsed) and parsed > 0 else DEFAULT_GATE_TIMEOUT_SECONDS
 
 
 def _is_allowed_env_key(key: str) -> bool:

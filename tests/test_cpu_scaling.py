@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Iterator
 
@@ -35,14 +36,14 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 
 def test_clean_linear_run_takes_one_round(clock: Clock) -> None:
-    assert assert_scales(clock.costing(1.0), clock.costing(5.0), ratio=12) == pytest.approx(5.0)
+    assert math.isclose(assert_scales(clock.costing(1.0), clock.costing(5.0), ratio=12), 5.0)
     assert clock.calls == 6
 
 
 def test_a_whole_noisy_round_is_sampled_again(clock: Clock) -> None:
     # The failure seen in CI: every sample of the large input was slow, 12.1x against 12x.
     large = clock.costing(12.1, 12.1, 12.1, 5.0)
-    assert assert_scales(clock.costing(1.0), large, ratio=12) == pytest.approx(5.0)
+    assert math.isclose(assert_scales(clock.costing(1.0), large, ratio=12), 5.0)
 
 
 def test_quadratic_growth_fails_at_once(clock: Clock) -> None:

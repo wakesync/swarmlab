@@ -706,7 +706,14 @@ def test_jailed_health(jailed_env: Any, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_worker_main_exposes_jailed_verify_flag() -> None:
-    env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    # A rebuilt environment must name this checkout, or an editable install of another one wins.
+    source = Path(__file__).resolve().parents[1] / "src"
+    env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(source)}
+    probe = "import swarmlab.cluster.worker_daemon as module; print(module.__file__)"
+    loaded = subprocess.check_output(
+        [sys.executable, "-B", "-c", probe], env=env, text=True, timeout=30
+    )
+    assert Path(loaded.strip()).resolve().is_relative_to(source)
     res = subprocess.run(
         [sys.executable, "-B", "-m", "swarmlab.cluster.worker_daemon", "--help"],
         env=env,

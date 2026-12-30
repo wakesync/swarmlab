@@ -674,14 +674,25 @@ def test_invalid_input(tmp_path: Path, data: bytes) -> None:
 
 def test_cli(tmp_path: Path) -> None:
     submission(tmp_path, "def test_x(): demo.reciprocal(0)")
+    # Child processes must import this checkout, not an editable install of another one.
+    source = Path(__file__).resolve().parents[1] / "src"
+    inherited = os.environ.get("PYTHONPATH")
+    python_path = f"{source}{os.pathsep}{inherited}" if inherited else str(source)
+    env = {**os.environ, "PYTHONPATH": python_path}
+    probe = "import swarmlab.adapters.liquid_fuzzer as module; print(module.__file__)"
+    loaded = subprocess.check_output([sys.executable, "-B", "-c", probe], env=env, text=True)
+    assert Path(loaded.strip()).resolve().is_relative_to(source)
+
     command = [sys.executable, "-B", "-m", "swarmlab.adapters.liquid_fuzzer"]
-    spec = subprocess.check_output([*command, "spec", "--preset", PRESET.problem_id])
+    spec = subprocess.check_output([*command, "spec", "--preset", PRESET.problem_id], env=env)
     parsed_spec = json.loads(spec)
     assert parsed_spec["problem_id"] == PRESET.problem_id
     assert parsed_spec["verifier"]["parse_mode"] == "json_stdout"
 
     out_path = tmp_path / "specs" / "problem.json"
-    subprocess.check_call([*command, "spec", "--preset", PRESET.problem_id, "--out", str(out_path)])
+    subprocess.check_call(
+        [*command, "spec", "--preset", PRESET.problem_id, "--out", str(out_path)], env=env
+    )
     assert json.loads(out_path.read_text(encoding="utf-8"))["problem_id"] == PRESET.problem_id
 
     # Symlink file target for spec --out exits cleanly with code 2.
@@ -693,6 +704,7 @@ def test_cli(tmp_path: Path) -> None:
         [*command, "spec", "--preset", PRESET.problem_id, "--out", str(symlink_file)],
         capture_output=True,
         text=True,
+        env=env,
     )
     assert bad_sym.returncode == 2
     assert real_target.read_text(encoding="utf-8") == "keep"
@@ -704,6 +716,7 @@ def test_cli(tmp_path: Path) -> None:
         [*command, "spec", "--preset", PRESET.problem_id, "--out", str(symlink_dir / "x.json")],
         capture_output=True,
         text=True,
+        env=env,
     )
     assert bad_dir.returncode == 2
 
@@ -713,13 +726,14 @@ def test_cli(tmp_path: Path) -> None:
             [*command, "spec", "--preset", PRESET.problem_id, "--base-sha", bad_sha],
             capture_output=True,
             text=True,
+            env=env,
         )
         assert bad.returncode == 2
         assert "Traceback" not in bad.stderr
 
     verify_cmd = [*command, "verify", "--repo-root", str(tmp_path), "--allowed-dir", DIR]
     output = subprocess.check_output(
-        [*verify_cmd, "--target-pkg", "demo", "--replays", "2", "--json"]
+        [*verify_cmd, "--target-pkg", "demo", "--replays", "2", "--json"], env=env
     )
     assert json.loads(output)["verified_unique_bugs"] == 1
 
