@@ -737,19 +737,39 @@ def _is_secret_number(value: int | float, extra_secrets: Sequence[str]) -> bool:
     return False
 
 
+def _separated(name: str) -> str:
+    """``name`` with ``_`` for spaces, ``-`` and ``=``, and without outer whitespace."""
+    return re.sub(r"[\s=-]+", "_", name.strip())
+
+
+def _snake(name: str) -> str:
+    """``name`` in snake_case, from any case and from camelCase."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", _separated(name)).lower()
+
+
+# Names of fields that hold a score or the value it is compared with. A journal line without a
+# known key becomes a step as it is, so a step can have any name that a writer used.
+_SCORE_NAME_RE = re.compile(
+    r"(?:.*_)?(?:metrics?|metric_value|scores?|reference|baseline|median|best|delta_pct)|value"
+)
+
+
 def require_publishable_score(row: Mapping[str, object], extra_secrets: Sequence[str]) -> None:
     """Refuse a row whose score is a configured secret. The one rule for all writers.
 
     A score cannot be masked without changing the measurement, so the whole row stays out.
-    Only the fields that hold a score are checked, not turn numbers, exit codes or other
-    numbers. The message names the field, never the value.
+    Only fields with the name of a score are checked, in the row and in each step. Values
+    calculated from a score, confidence, turn numbers, times, counters and exit codes are not.
+    The message names the field, never the value.
     """
-    scores = {name: row.get(name) for name in ("metric", "baseline_metric", "delta_pct")}
-    steps = _as_list(row.get("tool_trace")) or []
-    scores["tool_trace[].metric"] = [(_as_dict(step) or {}).get("metric") for step in steps]
-    for name, value in scores.items():
-        if any(_is_secret_number(number, extra_secrets) for number in _numbers(value)):
-            raise ValueError(f"its {name} holds a configured secret")
+    steps = [_as_dict(step) or {} for step in _as_list(row.get("tool_trace")) or []]
+    for place, fields in (("", row), *(("tool_trace[].", step) for step in steps)):
+        for name, value in fields.items():
+            if _SCORE_NAME_RE.fullmatch(_snake(name)) and any(
+                _is_secret_number(number, extra_secrets) for number in _numbers(value)
+            ):
+                safe_name = redact_secrets(name, extra_secrets)[:80]
+                raise ValueError(f"its {place}{safe_name} holds a configured secret")
 
 
 class RedactedRow(NamedTuple):
@@ -4016,8 +4036,8 @@ def _receipts_fit(
     )
 
 
-# Measurements whose names ``credential_key`` takes for a credential. Exact names only, in any
-# case and with ``-`` or camelCase. Every other name that it flags withholds the receipt.
+# Measurements whose names ``credential_key`` takes for a credential. Exact names only, in the
+# spellings that ``_snake`` reads. Every other name that it flags withholds the receipt.
 _SAFE_METRIC_NAMES = frozenset(
     {
         "completion_tokens",
@@ -4030,12 +4050,18 @@ _SAFE_METRIC_NAMES = frozenset(
         "verified_pass",
     }
 )
+# ``credential_key`` does not split words that are written together.
+_JOINED_TOKEN_RE = re.compile(
+    r"(?:access|api|auth|bearer|client|discord|npm|oauth|refresh|session|user)tokens?(?!iz)"
+)
 
 
 def _is_credential_metric(name: str) -> bool:
-    """Whether a metric name is a credential field, such as ``password`` or ``access_tokens``."""
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).replace("-", "_").lower()
-    return credential_key(name) and words not in _SAFE_METRIC_NAMES
+    """Whether a metric name is a credential field, such as ``password`` or ``access tokens``."""
+    words = _snake(name)
+    if _JOINED_TOKEN_RE.search(words):
+        return True
+    return credential_key(_separated(name)) and words not in _SAFE_METRIC_NAMES
 
 
 def _is_withheld(receipt: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:

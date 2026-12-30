@@ -88,7 +88,7 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -303,18 +303,55 @@ def _paths_collide(left: Path, right: Path) -> bool:
     return False
 
 
-def _open_input_stream_nofollow(path: Path, *, max_bytes: int) -> BinaryIO:
-    _refuse_symlinks_in_path(path)
+_OUTPUT_NAMES = (
+    "sft_train.jsonl",
+    "sft_val.jsonl",
+    "dpo_train.jsonl",
+    "dpo_val.jsonl",
+    "rlvr_tasks.jsonl",
+    "manifest.json",
+)
+
+
+@contextlib.contextmanager
+def _paths_hidden() -> Generator[None]:
+    """Keep paths out of every ``OSError``: a path can hold a configured secret."""
+    try:
+        yield
+    except OSError as exc:
+        for field in ("filename", "filename2"):
+            if (path := getattr(exc, field)) is not None:
+                name = Path(os.fsdecode(path)).name if isinstance(path, str | bytes) else ""
+                setattr(exc, field, name if name in _OUTPUT_NAMES else "<path>")
+        raise
+
+
+def _refuse_symlinks(path: Path, label: str) -> None:
+    """Refuse a symlink in ``path``. The error names ``label``, not the path."""
+    with contextlib.suppress(ValueError):
+        _refuse_symlinks_in_path(path)
+        return
+    raise ValueError(f"refusing symlink in the path of the {label}")
+
+
+def _open_input_stream_nofollow(path: Path, name: str, *, max_bytes: int) -> BinaryIO:
+    """Open an input. Errors show its redacted ``name`` and keep no cause with the path."""
+    _refuse_symlinks(path, f"input file {name}")
     try:
         return open_bounded_regular_stream(
             path, max_bytes=max_bytes, refuse_ancestor_symlinks=False
         )
     except OSError as exc:
-        raise ValueError(f"unable to open input file {path}: {exc}") from exc
+        reason = exc.strerror or "os error"
+    except ValueError as exc:
+        reason = str(exc).replace(path.name, name)
+    raise ValueError(f"unable to open input file {name}: {reason}")
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> str:
-    return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
+    with contextlib.suppress(ValueError):  # Only for an unusable path, which its text names.
+        return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
+    raise ValueError(f"unusable output path for {target.name}")
 
 
 @dataclass(frozen=True)
@@ -1566,6 +1603,7 @@ def _decode_corpus_row(
     return parsed, None
 
 
+@_paths_hidden()
 def build_corpus(
     inputs: Path | str | Sequence[Path | str],
     out_dir: Path | str,
@@ -1591,36 +1629,29 @@ def build_corpus(
     cfg = config or BridgeConfig()
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
 
+    # The secrets files are not read yet, so these errors number the inputs and show no path.
     target_dir = Path(out_dir)
-    _refuse_symlinks_in_path(target_dir)
+    _refuse_symlinks(target_dir, "output directory")
     if target_dir.exists() and not target_dir.is_dir():
-        raise ValueError(f"output directory path exists and is not a directory: {target_dir}")
+        raise ValueError("output directory path exists and is not a directory")
 
-    output_names = (
-        "sft_train.jsonl",
-        "sft_val.jsonl",
-        "dpo_train.jsonl",
-        "dpo_val.jsonl",
-        "rlvr_tasks.jsonl",
-        "manifest.json",
-    )
     output_targets: list[Path] = []
-    for name in output_names:
+    for name in _OUTPUT_NAMES:
         candidate = target_dir / name
         if candidate.is_symlink():
-            raise ValueError(f"refusing symlink output file: {candidate}")
+            raise ValueError(f"refusing symlink output file: {name}")
         if candidate.exists() and candidate.is_dir():
-            raise ValueError(f"output file path is a directory: {candidate}")
+            raise ValueError(f"output file path is a directory: {name}")
         output_targets.append(candidate)
 
     # Reject any path collision between input files and output directory/artifacts before reading/writing.
-    for input_path in input_paths:
+    for number, input_path in enumerate(input_paths, 1):
         if _paths_collide(input_path, target_dir):
-            raise ValueError(f"input path collides with output directory: {input_path}")
+            raise ValueError(f"input path {number} collides with output directory")
         for out_target in output_targets:
             if _paths_collide(input_path, out_target):
                 raise ValueError(
-                    f"input path {input_path} collides with output artifact {out_target}"
+                    f"input path {number} collides with output artifact {out_target.name}"
                 )
 
     # Invalidate manifest first, then all directly trainable files.
@@ -1638,8 +1669,8 @@ def build_corpus(
         raise ValueError("at least one input JSONL file is required")
     if len(input_paths) > MAX_INPUT_FILES:
         raise ValueError(f"too many input JSONL files ({len(input_paths)} > {MAX_INPUT_FILES})")
-    for input_path in input_paths:
-        _refuse_symlinks_in_path(input_path)
+    for number, input_path in enumerate(input_paths, 1):
+        _refuse_symlinks(input_path, f"input path {number}")
     effective_extras = (
         (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
         if cfg.extra_secrets_files
@@ -1664,6 +1695,7 @@ def build_corpus(
     duplicates_skipped = 0
 
     for input_path in input_paths:
+        input_name = _defensive_redact(input_path.name, effective_extras)
         hasher = hashlib.sha256()
         file_bytes = 0
         inspect_max_line = (
@@ -1671,7 +1703,9 @@ def build_corpus(
         )
         read_cap = inspect_max_line + 2
 
-        with _open_input_stream_nofollow(input_path, max_bytes=cfg.max_file_bytes) as stream:
+        with _open_input_stream_nofollow(
+            input_path, input_name, max_bytes=cfg.max_file_bytes
+        ) as stream:
             line_no = 0
             while chunk := stream.readline(read_cap):
                 file_bytes += len(chunk)
@@ -1688,7 +1722,7 @@ def build_corpus(
                     cfg.strict or len(raw_line) > DEFAULT_MAX_LINE_BYTES or not raw_line.strip()
                 ):
                     raise ValueError(
-                        f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                        f"{input_name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
                     )
                 if total_lines > MAX_TOTAL_RECORDS:
                     raise ValueError(
@@ -1702,7 +1736,7 @@ def build_corpus(
                         raw_line.decode("utf-8"),
                         lineage,
                         effective_extras,
-                        f"{input_path.name}:{line_no}",
+                        f"{input_name}:{line_no}",
                     )
                     if marked is not None:
                         if cfg.strict:
@@ -1744,13 +1778,13 @@ def build_corpus(
                 except RecursionError as exc:
                     # No reliable identity remains if the decoder itself ran out of depth.
                     raise ValueError(
-                        f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
+                        f"{input_name}:{line_no}: JSON nesting depth exceeded"
                     ) from exc
                 except UnicodeDecodeError as exc:
-                    raise ValueError(f"{input_path.name}:{line_no}: invalid UTF-8") from exc
+                    raise ValueError(f"{input_name}:{line_no}: invalid UTF-8") from exc
                 except (ValueError, OverflowError) as exc:
                     if cfg.strict:
-                        raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
+                        raise ValueError(f"{input_name}:{line_no}: {exc}") from exc
                     skipped_invalid += 1
                     continue
 
@@ -1770,7 +1804,7 @@ def build_corpus(
         # Store sanitized basename + digest only; never persist raw host filesystem paths.
         input_provenance.append(
             {
-                "filename": _defensive_redact(input_path.name, effective_extras),
+                "filename": input_name,
                 "sha256": hasher.hexdigest(),
                 "bytes": file_bytes,
             }
@@ -2226,7 +2260,7 @@ def build_corpus(
             )
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    _refuse_symlinks_in_path(target_dir)
+    _refuse_symlinks(target_dir, "output directory")
 
     artifacts: dict[str, tuple[bytes, int]] = {
         "sft_train.jsonl": (_serialize_jsonl(sft_train_rows), len(sft_train_rows)),
