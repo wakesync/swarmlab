@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -1249,6 +1250,55 @@ def test_aggregate_fail_closed_attacks(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # `gate-check` combined merge-train + receipt verification
 # ---------------------------------------------------------------------------
+
+
+def test_merge_git_ignored_sigchld(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    signals = Mock(SIGCHLD=17, SIG_IGN=signal.SIG_IGN)
+    signals.getsignal.return_value = signal.SIG_IGN
+    monkeypatch.setattr(mr, "signal", signals)
+    run = Mock(side_effect=AssertionError("unexpected git launch"))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(mr.MergeTrainError) as error:
+        mr._run_git(["status"], repo_dir=tmp_path, env={}, timeout_s=5)
+    assert error.value.reason == "ignored_sigchld"
+    args = ["--repo", str(tmp_path), "--base", "main", "--branches", "feat-a"]
+    for cli, argv in (
+        (mr, ["check-merge-train", *args]),
+        (runner, ["gate-check", *args, "--receipt", str(tmp_path / "receipt.json")]),
+    ):
+        assert cli.main(argv) == cli.EXIT_FAIL
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is False
+        assert report["status"] == "rejected"
+        assert report["reason"] == "ignored_sigchld"
+    signals.signal.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("has_sigchld", [True, False])
+def test_merge_git_preserves_conflict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, has_sigchld: bool
+) -> None:
+    signals = Mock(
+        spec=["getsignal", "signal", "SIG_IGN", "SIGCHLD"] if has_sigchld else ["signal"]
+    )
+    if has_sigchld:
+        signals.SIG_IGN = signal.SIG_IGN
+        signals.getsignal.return_value = signal.SIG_DFL
+    monkeypatch.setattr(mr, "signal", signals)
+    tree = "a" * 40
+    run = Mock(
+        return_value=subprocess.CompletedProcess(["git"], 1, tree.encode() + b"\0file\0", b"")
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+    assert mr._merge_tree_commits("b" * 40, "c" * 40, repo_dir=tmp_path, env={}, timeout_s=5) == (
+        False,
+        tree,
+        ("file",),
+    )
+    signals.signal.assert_not_called()
 
 
 def _write_full_receipt_for_commit(
