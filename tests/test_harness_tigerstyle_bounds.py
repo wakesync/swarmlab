@@ -257,3 +257,29 @@ def test_cli_resolves_operator_paths(tmp_path: Path, monkeypatch: pytest.MonkeyP
     for option in ("journal", "ledger-db", "hotspots"):
         args.extend(["--" + option, str(alias / option)])
     assert turn0_brief.main(args) == 0
+
+
+def test_archive_missing_temp_and_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "missing"
+    monkeypatch.setenv("TMPDIR", str(root))
+    stale_patch.archive(root, "HEAD", None, "patch")
+    assert (root / "submitted-patches").is_dir()
+    with pytest.raises(OSError, match="traversal"):
+        stale_patch.archive(root / "..", "HEAD", None, "patch")
+
+
+def test_cli_journal_leaf_link(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    journal = tmp_path / "journal"
+    journal.write_text('{"status":"fail","reason":"unique_reason"}\n')
+    args = ["--workspace", str(alias), "--journal"]
+    assert turn0_brief.main([*args, str(alias / "journal")]) == 0
+    assert "unique_reason" in capsys.readouterr().out
+    (tmp_path / "leaf").symlink_to(journal)
+    assert turn0_brief.main([*args, str(alias / "leaf")]) == 0
+    output = capsys.readouterr().out
+    assert "unique_reason" not in output
+    assert "Journal: unreadable" in output

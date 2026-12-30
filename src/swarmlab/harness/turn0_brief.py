@@ -855,10 +855,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
     try:
-        for key in ("workspace", "journal", "ledger_db", "hotspots"):
+        args.workspace = args.workspace.resolve()
+        for key in ("journal", "ledger_db", "hotspots"):
             path = getattr(args, key)
-            if path is not None:
-                setattr(args, key, path.resolve())
+            if path is not None and path.name not in ("", ".", ".."):
+                setattr(args, key, path.parent.resolve() / path.name)
     except (ValueError, OSError, RuntimeError):
         parser.error("invalid input path")
     config = Turn0BriefConfig(

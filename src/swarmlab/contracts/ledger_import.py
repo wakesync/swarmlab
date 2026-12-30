@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -363,7 +363,7 @@ def _staged(out: Path, *, durable: bool) -> Generator[Path]:
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = out.parent / f".{secrets.token_hex(16)}.export"
     try:
-        permissions = out.lstat().st_mode & 0o777
+        permissions = out.lstat().st_mode & 0o7777
     except FileNotFoundError:
         permissions = None
     stage.mkdir(mode=0o700 if permissions is not None else 0o777)
@@ -376,6 +376,8 @@ def _staged(out: Path, *, durable: bool) -> Generator[Path]:
                 sync_directory(Path(folder))
         os.rename(stage, out)
     except BaseException:
+        with suppress(OSError):
+            stage.chmod(0o700, follow_symlinks=False)
         shutil.rmtree(stage, ignore_errors=True)
         raise
     if durable:

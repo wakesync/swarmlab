@@ -23,7 +23,15 @@ def _temp_path(path: Path, *, directory: bool = False) -> Path:
     if configured and os.path.isabs(configured):
         root = Path(configured)
         if path.is_relative_to(root) and (directory or path != root):
-            return root.resolve(strict=True) / path.relative_to(root)
+            rel = path.relative_to(root)
+            if ".." in rel.parts:
+                raise OSError("parent traversal below TMPDIR")
+            try:
+                return root.resolve(strict=True) / rel
+            except FileNotFoundError:
+                return path
+            except RuntimeError as exc:
+                raise OSError("symlink loop in TMPDIR") from exc
     return path
 
 

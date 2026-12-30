@@ -1349,3 +1349,12 @@ def test_atomic_trusts_only_temp_prefix(tmp_path: Path, monkeypatch: pytest.Monk
     assert (tmp_path / "data").read_bytes() == b"new"
     with pytest.raises(ValueError, match="symlink"):
         _bounded.write_file_atomic(alias / "alias" / "data", b"bad")
+
+
+def test_missing_temp_and_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "missing"
+    monkeypatch.setenv("TMPDIR", str(root))
+    _bounded.write_file_atomic(root / "data", b"ok")
+    assert (root / "data").read_bytes() == b"ok"
+    with pytest.raises(OSError, match="traversal"):
+        _bounded.write_file_atomic(root / ".." / "data", b"bad")

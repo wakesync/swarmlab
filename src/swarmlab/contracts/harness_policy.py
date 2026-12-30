@@ -206,7 +206,7 @@ def fsync_dir(directory: Path) -> None:
     sync_directory(directory)
 
 
-def write_file_atomic(path: Path, data: bytes) -> None:
+def write_file_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
     """Replace ``path`` atomically (preserving existing permissions) and fsync both the file and its directory."""
     if path.name in ("", ".", ".."):
         raise ValueError("invalid policy path")
@@ -224,13 +224,15 @@ def write_file_atomic(path: Path, data: bytes) -> None:
     fd = os.open(
         tmp,
         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-        0o644 if existing is None else 0o600,
+        0o644 if existing is None and mode is None else 0o600,
     )
     try:
         try:
             with os.fdopen(fd, "wb", closefd=False) as handle:
                 handle.write(data)
-            if existing is not None:
+            if mode is not None:
+                os.fchmod(fd, mode)
+            elif existing is not None:
                 os.fchmod(fd, existing.st_mode & 0o777)
             os.fsync(fd)
         finally:
@@ -309,7 +311,7 @@ def save_harness_policy_atomic(path: Path | str, policy: HarnessPolicy) -> Path 
         return None
     try:
         if previous is not None:
-            write_file_atomic(backup, previous)
+            write_file_atomic(backup, previous, mode=file_path.lstat().st_mode & 0o777)
         write_file_atomic(file_path, data)
     except BaseException as exc:
         try:

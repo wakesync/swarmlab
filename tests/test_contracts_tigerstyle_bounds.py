@@ -912,3 +912,43 @@ def test_policy_private_create_and_replace(tmp_path: Path) -> None:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     write_file_atomic(path, b"new")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_private_policy_backup(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    save_harness_policy_atomic(path, HarnessPolicy())
+    path.chmod(0o600)
+    old = os.umask(0o022)
+    try:
+        backup = save_harness_policy_atomic(path, HarnessPolicy(max_turns=9))
+    finally:
+        os.umask(old)
+    assert backup is not None
+    assert backup == tmp_path / "policy.json.bak"
+    assert {stat.S_IMODE(p.stat().st_mode) for p in (path, backup)} == {0o600}
+
+
+def test_export_special_bits(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    out.chmod(0o3770)
+    with ledger_import._staged(out, durable=False):
+        pass
+    assert stat.S_IMODE(out.stat().st_mode) == 0o3770
+
+
+def test_readonly_export_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    out.mkdir(mode=0o500)
+
+    def fail(src: Path, dst: Path) -> None:
+        assert stat.S_IMODE(src.stat().st_mode) == 0o500
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(os, "rename", fail)
+    with (
+        pytest.raises(OSError, match="rename failed"),
+        ledger_import._staged(out, durable=False) as stage,
+    ):
+        (stage / "file").touch()
+    assert list(tmp_path.iterdir()) == [out]
