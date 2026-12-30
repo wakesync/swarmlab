@@ -19,11 +19,15 @@ It never prints, never runs subprocesses, and never touches the network.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import math
 import operator
+import os
 import re
+import stat
+import tempfile
 from collections.abc import Callable, Iterator
 from enum import StrEnum
 from pathlib import Path
@@ -46,9 +50,29 @@ __all__ = [
     "DEFAULT_VERIFIER_COMMAND",
     "LOCK_KIND",
     "LOCK_PINNED_FIELDS",
+    "MAX_BASELINE_METRIC",
+    "MAX_EVIDENCE_ITEMS",
+    "MAX_GATE_BYTES",
+    "MAX_HARDWARE_ENTRIES",
+    "MAX_JSON_DEPTH",
+    "MAX_JSON_KEYS",
     "MAX_LOCK_BYTES",
+    "MAX_LOCK_LINES",
+    "MAX_METRICS_PER_RESULT",
+    "MAX_METRIC_N",
+    "MAX_METRIC_TOTAL",
+    "MAX_PATH_PARTS",
+    "MAX_PR_NUMBER",
+    "MAX_REPO_URL_CHARS",
     "MAX_RESULTS_BYTES",
+    "MAX_RESULTS_ENTRIES",
+    "MAX_TIMEOUT_SECONDS",
+    "MAX_VERIFIER_ARG_CHARS",
+    "MAX_VERIFIER_COMMAND_ARGS",
     "MAX_YAML_DEPTH",
+    "MAX_YAML_EVENTS",
+    "MAX_YAML_KEYS",
+    "MAX_YAML_LINES",
     "METRIC_KEY",
     "PROBLEM_ID",
     "FlashProveAdapterError",
@@ -82,17 +106,32 @@ DEFAULT_BASELINE_METRIC = 2.145
 UPSTREAM_TOTAL_TIMEOUT_SECONDS = 900
 DEFAULT_TIMEOUT_SECONDS = 1200
 
-# The generic Witness only requires a finite metric. Lock the pack-specific
-# validator into argv so it runs before scoring, without a SwarmLab install
-# in the FlashProve guest or an upward import from the Witness.
-_STDOUT_GATE = Path(__file__).with_name("_flashprove_verifier.py").read_text(encoding="utf-8")
-_GATE_COMMAND = ("python3", "-I", "-B", "-c", _STDOUT_GATE)
-DEFAULT_VERIFIER_COMMAND: tuple[str, ...] = (
-    *_GATE_COMMAND,
-    "python3",
-    "-B",
-    "scripts/verify_cpu_hotpath.py",
-)
+MAX_RESULTS_BYTES = 16 * 1024 * 1024
+MAX_LOCK_BYTES = 64 * 1024
+MAX_GATE_BYTES = 64 * 1024
+MAX_YAML_DEPTH = 64
+MAX_YAML_LINES = 100_000
+MAX_YAML_EVENTS = 200_000
+MAX_YAML_KEYS = 65_536
+MAX_JSON_DEPTH = 32
+MAX_JSON_KEYS = 4_096
+MAX_LOCK_LINES = 4_096
+MAX_PATH_PARTS = 128
+MAX_TIMEOUT_SECONDS = 86_400
+MAX_BASELINE_METRIC = 1e9
+MAX_METRIC_N = 1_000_000
+MAX_METRIC_TOTAL = 1_000_000_000
+MAX_PR_NUMBER = 10_000_000
+MAX_HARDWARE_ENTRIES = 1_024
+MAX_RESULTS_ENTRIES = 4_096
+MAX_METRICS_PER_RESULT = 1_024
+MAX_EVIDENCE_ITEMS = 256
+MAX_VERIFIER_COMMAND_ARGS = 64
+MAX_VERIFIER_ARG_CHARS = 65_536
+MAX_REPO_URL_CHARS = 2_048
+
+_OPEN_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_DIR_SEARCH_FLAGS = os.O_DIRECTORY | _OPEN_NOFOLLOW_FLAGS | getattr(os, "O_PATH", os.O_RDONLY)
 
 # Editable: verifier and prover implementation only.
 DEFAULT_ALLOWED_PATHS: tuple[str, ...] = ("verifier/**", "prover/**")
@@ -125,10 +164,6 @@ LOCK_PINNED_FIELDS: tuple[str, ...] = (
     "baseline_metric",
     "verifier",
 )
-
-MAX_RESULTS_BYTES = 16 * 1024 * 1024
-MAX_LOCK_BYTES = 64 * 1024
-MAX_YAML_DEPTH = 64
 
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -199,13 +234,134 @@ def _is_commit_message_source(source: str) -> bool:
     return source.strip().casefold() == "commit-message"
 
 
-def _read_utf8_bounded(path: Path, max_bytes: int, label: str) -> str:
-    """Read at most ``max_bytes`` UTF-8 bytes from ``path`` without trusting st_size."""
-    with path.open("rb") as handle:
-        raw = handle.read(max_bytes + 1)
+def _read_utf8_bounded(path: Path, max_bytes: int, label: str, *, root: Path | None = None) -> str:
+    """Read at most ``max_bytes`` UTF-8 bytes from a regular non-symlink file."""
+    path_obj = cast(object, path)
+    if not isinstance(path_obj, Path):
+        raise FlashProveAdapterError(f"{label} path must be a Path")
+    if isinstance(max_bytes, bool) or max_bytes < 1 or max_bytes > MAX_RESULTS_BYTES:
+        raise FlashProveAdapterError(f"invalid read limit for {label}")
+    raw_path = os.fsdecode(path_obj)
+    if "\x00" in raw_path or path_obj.name in ("", ".", "..") or ".." in path_obj.parts:
+        raise FlashProveAdapterError(f"unsafe {label} path")
+    if len(path_obj.parts) > MAX_PATH_PARTS:
+        raise FlashProveAdapterError(f"{label} path exceeds maximum depth")
+
+    if root is not None:
+        base = root
+    else:
+        base = Path(path_obj.anchor or ".")
+        temp_root = Path(tempfile.gettempdir())
+        if path_obj.parent.is_relative_to(temp_root):
+            base = temp_root
+    try:
+        rel_parts = path_obj.parent.relative_to(base).parts
+    except ValueError as exc:
+        raise FlashProveAdapterError(f"{label} path escapes root") from exc
+
+    try:
+        with contextlib.ExitStack() as stack:
+            parent_fd = os.open(base.resolve(strict=True), _DIR_SEARCH_FLAGS)
+            stack.callback(os.close, parent_fd)
+            for part in rel_parts:
+                child_fd = os.open(part, _DIR_SEARCH_FLAGS, dir_fd=parent_fd)
+                stack.pop_all()
+                os.close(parent_fd)
+                parent_fd = child_fd
+                stack.callback(os.close, parent_fd)
+            fd = os.open(path_obj.name, os.O_RDONLY | _OPEN_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+            try:
+                handle = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise FlashProveAdapterError(f"{label} must be a regular file")
+                if info.st_size > max_bytes:
+                    raise FlashProveAdapterError(f"{label} is too large")
+                raw = stream.read(max_bytes + 1)
+    except FlashProveAdapterError:
+        raise
+    except OSError as exc:
+        raise FlashProveAdapterError(f"cannot read {label}: {type(exc).__name__}") from exc
     if len(raw) > max_bytes:
         raise FlashProveAdapterError(f"{label} is too large")
-    return raw.decode("utf-8")
+    if b"\x00" in raw:
+        raise FlashProveAdapterError(f"{label} contains NUL byte")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise FlashProveAdapterError(f"{label} is not valid UTF-8") from exc
+
+
+# The generic Witness only requires a finite metric. Lock the pack-specific
+# validator into argv so it runs before scoring, without a SwarmLab install
+# in the FlashProve guest or an upward import from the Witness.
+_GATE_PATH = Path(__file__).with_name("_flashprove_verifier.py")
+_STDOUT_GATE = _read_utf8_bounded(
+    _GATE_PATH, MAX_GATE_BYTES, "stdout gate", root=_GATE_PATH.resolve().parent
+)
+_GATE_COMMAND = ("python3", "-I", "-B", "-c", _STDOUT_GATE)
+DEFAULT_VERIFIER_COMMAND: tuple[str, ...] = (
+    *_GATE_COMMAND,
+    "python3",
+    "-B",
+    "scripts/verify_cpu_hotpath.py",
+)
+
+
+def _reject_json_constant(token: str) -> float:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_json_bounded(
+    text: str, *, max_depth: int = MAX_JSON_DEPTH, max_keys: int = MAX_JSON_KEYS
+) -> object:
+    depth = 0
+    quoted = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+        elif quoted and ch == "\\":
+            escape = True
+        elif ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            if ch in "[{":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError("JSON depth limit exceeded")
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+
+    total_keys = 0
+
+    def unique_bounded(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal total_keys
+        total_keys += len(pairs)
+        if total_keys > max_keys:
+            raise ValueError("JSON key limit exceeded")
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    return json.loads(
+        text,
+        parse_float=_parse_finite_json_float,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=unique_bounded,
+    )
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -291,8 +447,8 @@ class FlashProveMetric(_Frozen):
     unit: Literal[
         "s", "B", "KiB", "MiB", "USD", "count", "exit_code", "abs_diff", "fraction", "ratio", "int"
     ]
-    total: int | None = Field(default=None, ge=0)
-    n: int = Field(ge=1)
+    total: int | None = Field(default=None, ge=0, le=MAX_METRIC_TOTAL)
+    n: int = Field(ge=1, le=MAX_METRIC_N)
     spread: FlashProveSpread | None
     hardware: str = Field(min_length=1)
     date: str
@@ -373,13 +529,13 @@ class FlashProveResultEntry(_Frozen):
     replication: Literal["replicated", "unreplicated", "n/a"]
     replicated_by: str | None = None
     replication_note: str | None = None
-    pr: int | None = Field(default=None, ge=1)
+    pr: int | None = Field(default=None, ge=1, le=MAX_PR_NUMBER)
     pr_note: str | None = None
     summary: str = Field(min_length=1)
     conditions: str = Field(min_length=1)
-    evidence: tuple[str, ...] = Field(min_length=1)
+    evidence: tuple[str, ...] = Field(min_length=1, max_length=MAX_EVIDENCE_ITEMS)
     evidence_note: str | None = None
-    metrics: tuple[FlashProveMetric, ...]
+    metrics: tuple[FlashProveMetric, ...] = Field(max_length=MAX_METRICS_PER_RESULT)
 
     @field_validator("title", "summary", "conditions", mode="before")
     @classmethod
@@ -432,8 +588,8 @@ class FlashProveResultsFile(_Frozen):
     """A whole ``research/results.yaml`` document, schema version 1."""
 
     schema_version: Literal[1]
-    hardware: dict[str, FlashProveHardware] = Field(min_length=1)
-    results: tuple[FlashProveResultEntry, ...]
+    hardware: dict[str, FlashProveHardware] = Field(min_length=1, max_length=MAX_HARDWARE_ENTRIES)
+    results: tuple[FlashProveResultEntry, ...] = Field(max_length=MAX_RESULTS_ENTRIES)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -468,10 +624,18 @@ class FlashProveResultsFile(_Frozen):
 
     def get_result(self, result_id: str) -> FlashProveResultEntry:
         """Return the entry with ``result_id`` or raise ``FlashProveAdapterError``."""
+        result_id_obj = cast(object, result_id)
+        if (
+            type(result_id_obj) is not str
+            or not result_id_obj.strip()
+            or "\x00" in result_id_obj
+            or len(result_id_obj) > 256
+        ):
+            raise FlashProveAdapterError(f"unknown result id {result_id_obj!r}")
         for entry in self.results:
-            if entry.id == result_id:
+            if entry.id == result_id_obj:
                 return entry
-        raise FlashProveAdapterError(f"unknown result id {result_id!r}")
+        raise FlashProveAdapterError(f"unknown result id {result_id_obj!r}")
 
 
 class FlashProveBaseline(_Frozen):
@@ -482,7 +646,7 @@ class FlashProveBaseline(_Frozen):
     value: float
     unit: Literal["s"]
     stat: Literal["single", "median", "mean"]
-    n: int = Field(ge=1)
+    n: int = Field(ge=1, le=MAX_METRIC_N)
     hardware: str = Field(min_length=1)
     hardware_kind: Literal["cpu"]
     commit: str
@@ -514,8 +678,8 @@ class FlashProveBaseline(_Frozen):
     @field_validator("value")
     @classmethod
     def _value_finite(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError("baseline value must be finite and positive")
+        if not math.isfinite(value) or value <= 0 or value > MAX_BASELINE_METRIC:
+            raise ValueError("baseline value must be finite, positive, and within bounds")
         return value
 
     @field_validator("commit", mode="before")
@@ -563,7 +727,9 @@ def _validate_yaml_events(text: str) -> None:
     """Walk the YAML event stream iteratively to reject anchors, aliases, merges, and deep nesting."""
     parse_events = cast(Callable[..., Iterator[object]], operator.attrgetter("parse")(yaml))
     depth = 0
-    for event in parse_events(text, Loader=_StrictLoader):
+    for event_count, event in enumerate(parse_events(text, Loader=_StrictLoader), start=1):
+        if event_count > MAX_YAML_EVENTS:
+            raise FlashProveAdapterError(f"YAML event count exceeds maximum {MAX_YAML_EVENTS}")
         if isinstance(event, yaml.AliasEvent):
             raise FlashProveAdapterError("YAML aliases are forbidden")
         if isinstance(event, yaml.NodeEvent):
@@ -614,12 +780,17 @@ def _construct_strict_float(loader: yaml.SafeLoader, node: yaml.Node) -> float:
     raw = str(node.value)
     if ":" in raw:
         raise FlashProveAdapterError("YAML 1.1 sexagesimal numbers are forbidden")
-    return float(loader.construct_yaml_float(node))
+    value = float(loader.construct_yaml_float(node))
+    if not math.isfinite(value):
+        raise FlashProveAdapterError("non-finite YAML floats are forbidden")
+    return value
 
 
 def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.Node) -> dict[Any, Any]:
     if not isinstance(node, yaml.MappingNode):
         raise ConstructorError(None, None, "expected YAML mapping", node.start_mark)
+    if len(node.value) > MAX_YAML_KEYS:
+        raise FlashProveAdapterError(f"YAML mapping exceeds maximum keys {MAX_YAML_KEYS}")
     seen: set[object] = set()
     for key_node, _ in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
@@ -659,10 +830,14 @@ def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
             text = _read_utf8_bounded(raw_obj, MAX_RESULTS_BYTES, "results file")
         elif isinstance(raw_obj, str):
             text = raw_obj
+            if "\x00" in text:
+                raise FlashProveAdapterError("results document contains NUL byte")
             if len(text.encode("utf-8")) > MAX_RESULTS_BYTES:
                 raise FlashProveAdapterError("results document is too large")
         else:
             raise FlashProveAdapterError("results YAML input must be a string or Path")
+        if text.count("\n") + 1 > MAX_YAML_LINES:
+            raise FlashProveAdapterError(f"results document exceeds maximum {MAX_YAML_LINES} lines")
         _validate_yaml_events(text)
         data: object = yaml.load(text, Loader=_StrictLoader)
     except FlashProveAdapterError:
@@ -693,8 +868,26 @@ def extract_cpu_verifier_baseline(
     ``ImportedEvidence.MEASURED_REPLAY`` otherwise. Neither maps to
     ``EvidenceLevel.VERIFIED_ORACLE``, and no receipt is created.
     """
-    entry = results.get_result(result_id)
-    metric = next((m for m in entry.metrics if m.name == metric_name), None)
+    if not isinstance(cast(object, results), FlashProveResultsFile):
+        raise FlashProveAdapterError("results must be a FlashProveResultsFile")
+    result_id_obj = cast(object, result_id)
+    if (
+        not isinstance(result_id_obj, str)
+        or not result_id_obj.strip()
+        or "\x00" in result_id_obj
+        or len(result_id_obj) > 256
+    ):
+        raise FlashProveAdapterError("result_id must be a bounded non-empty string")
+    metric_name_obj = cast(object, metric_name)
+    if (
+        not isinstance(metric_name_obj, str)
+        or not metric_name_obj.strip()
+        or "\x00" in metric_name_obj
+        or len(metric_name_obj) > 256
+    ):
+        raise FlashProveAdapterError("metric_name must be a bounded non-empty string")
+    entry = results.get_result(result_id_obj)
+    metric = next((m for m in entry.metrics if m.name == metric_name_obj), None)
     if metric is None:
         raise FlashProveAdapterError(f"result {result_id!r} has no metric {metric_name!r}")
     if entry.status == "in progress":
@@ -754,16 +947,28 @@ def build_flashprove_cpu_verifier_problem(
         or not isinstance(baseline_obj, int | float)
         or not math.isfinite(baseline_obj)
         or baseline_obj <= 0
+        or baseline_obj > MAX_BASELINE_METRIC
     ):
-        raise FlashProveAdapterError("baseline_metric must be a finite positive number")
+        raise FlashProveAdapterError("baseline_metric must be a finite positive bounded number")
     else:
         validated_baseline = float(baseline_obj)
     repo_url_obj = cast(object, repo_url)
-    if not isinstance(repo_url_obj, str) or not repo_url_obj.strip():
-        raise FlashProveAdapterError("repo_url must be a non-empty string")
+    if (
+        not isinstance(repo_url_obj, str)
+        or not repo_url_obj.strip()
+        or len(repo_url_obj) > MAX_REPO_URL_CHARS
+        or any(ch in repo_url_obj for ch in ("\x00", "\r", "\n"))
+    ):
+        raise FlashProveAdapterError("repo_url must be a bounded non-empty single-line string")
     timeout_obj = cast(object, timeout_seconds)
-    if isinstance(timeout_obj, bool) or not isinstance(timeout_obj, int) or timeout_obj < 1:
-        raise FlashProveAdapterError("timeout_seconds must be a positive integer")
+    if (
+        isinstance(timeout_obj, bool)
+        or not isinstance(timeout_obj, int)
+        or not 1 <= timeout_obj <= MAX_TIMEOUT_SECONDS
+    ):
+        raise FlashProveAdapterError(
+            f"timeout_seconds must be an integer between 1 and {MAX_TIMEOUT_SECONDS}"
+        )
     command: tuple[str, ...]
     if verifier_command is None:
         command = DEFAULT_VERIFIER_COMMAND
@@ -772,12 +977,26 @@ def build_flashprove_cpu_verifier_problem(
         if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, tuple | list):
             raise FlashProveAdapterError("verifier_command must be a sequence of non-empty strings")
         tokens = tuple(cast(tuple[object, ...] | list[object], cmd_obj))
-        if not tokens or any(not isinstance(tok, str) or not tok.strip() for tok in tokens):
-            raise FlashProveAdapterError("verifier_command tokens must be non-empty strings")
+        if not tokens or len(tokens) > MAX_VERIFIER_COMMAND_ARGS:
+            raise FlashProveAdapterError(
+                f"verifier_command must contain 1 to {MAX_VERIFIER_COMMAND_ARGS} tokens"
+            )
+        if any(
+            not isinstance(tok, str)
+            or not tok.strip()
+            or "\x00" in tok
+            or len(tok) > MAX_VERIFIER_ARG_CHARS
+            for tok in tokens
+        ):
+            raise FlashProveAdapterError(
+                "verifier_command tokens must be bounded non-empty strings"
+            )
         child = cast(tuple[str, ...], tokens)
         command = (
             child if child[: len(_GATE_COMMAND)] == _GATE_COMMAND else (*_GATE_COMMAND, *child)
         )
+        if len(command) > MAX_VERIFIER_COMMAND_ARGS + len(_GATE_COMMAND):
+            raise FlashProveAdapterError("verifier_command exceeds maximum token count")
     try:
         return ProblemSpec(
             problem_id=PROBLEM_ID,
@@ -815,6 +1034,8 @@ def compute_problem_lock_digest(problem: ProblemSpec) -> str:
     edits and base bumps keep the lock. Any change to the verifier, path
     boundaries, direction, or baseline breaks it.
     """
+    if not isinstance(cast(object, problem), ProblemSpec):
+        raise FlashProveAdapterError("problem must be a ProblemSpec")
     try:
         return canonical_sha256(
             {
@@ -840,21 +1061,20 @@ def render_problem_lock(problem: ProblemSpec) -> str:
         spec_sha256=compute_problem_lock_digest(problem),
         pinned_fields=LOCK_PINNED_FIELDS,
     )
-    return json.dumps(lock.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    return (
+        json.dumps(lock.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
 
 
 def verify_problem_lock(problem: ProblemSpec, lock_path: Path) -> ProblemLock:
     """Check ``problem`` against a lock file. Fails closed on any mismatch."""
-
-    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return result
-
+    if not isinstance(cast(object, problem), ProblemSpec):
+        raise FlashProveAdapterError("problem must be a ProblemSpec")
     try:
         text = _read_utf8_bounded(lock_path, MAX_LOCK_BYTES, "problem lock")
-        data: object = json.loads(text, object_pairs_hook=unique)
+        if text.count("\n") + 1 > MAX_LOCK_LINES:
+            raise FlashProveAdapterError(f"problem lock exceeds maximum {MAX_LOCK_LINES} lines")
+        data = _loads_json_bounded(text, max_depth=MAX_JSON_DEPTH, max_keys=MAX_JSON_KEYS)
         lock = ProblemLock.model_validate(data)
     except FlashProveAdapterError:
         raise

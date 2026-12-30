@@ -21,14 +21,23 @@ anti-vacuity policy:
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
+import math
+import os
 import posixpath
 import re
+import secrets
+import selectors
+import signal
+import stat
 import subprocess
+import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -42,7 +51,23 @@ __all__ = [
     "DAFNY_PACK_ID",
     "DAFNY_PROJECT_FILE",
     "DAFNY_REPO_URL",
+    "MAX_DAFNY_CMD_ARGS",
+    "MAX_DAFNY_CMD_ARG_CHARS",
+    "MAX_DAFNY_DIAGNOSTIC_BYTES",
+    "MAX_DAFNY_EXPECTED_TARGETS",
+    "MAX_DAFNY_GIT_OUTPUT_BYTES",
+    "MAX_DAFNY_GIT_TIMEOUT_SECONDS",
+    "MAX_DAFNY_HOSTILE_COMMANDS",
+    "MAX_DAFNY_JSON_DEPTH",
+    "MAX_DAFNY_JSON_KEYS",
     "MAX_DAFNY_LOCK_BYTES",
+    "MAX_DAFNY_LOCK_LINES",
+    "MAX_DAFNY_PATH_PARTS",
+    "MAX_DAFNY_REPO_URL_CHARS",
+    "MAX_DAFNY_SOURCE_BYTES",
+    "MAX_DAFNY_SOURCE_LINES",
+    "MAX_DAFNY_TASK_COUNT",
+    "MAX_DAFNY_TIMEOUT_SECONDS",
     "DafnyBenchError",
     "DafnyHostileMutant",
     "DafnyPackLock",
@@ -69,10 +94,30 @@ DAFNY_METRIC_KEY = "verified_pass"
 DAFNY_PROJECT_FILE = "verifier/dfyconfig.toml"
 DAFNY_REPO_URL = "https://github.com/wakesync/swarmlab#dafny-repair-mini"
 MAX_DAFNY_LOCK_BYTES = 256 * 1024
+MAX_DAFNY_LOCK_LINES = 4_096
+MAX_DAFNY_JSON_DEPTH = 32
+MAX_DAFNY_JSON_KEYS = 4_096
+MAX_DAFNY_SOURCE_BYTES = 256 * 1024
+MAX_DAFNY_SOURCE_LINES = 8_192
+MAX_DAFNY_TASK_COUNT = 1_024
+MAX_DAFNY_TIMEOUT_SECONDS = 86_400
+MAX_DAFNY_GIT_TIMEOUT_SECONDS = 60.0
+MAX_DAFNY_GIT_OUTPUT_BYTES = 256 * 1024
+MAX_DAFNY_DIAGNOSTIC_BYTES = 1024 * 1024
+MAX_DAFNY_CMD_ARGS = 64
+MAX_DAFNY_CMD_ARG_CHARS = 4_096
+MAX_DAFNY_HOSTILE_COMMANDS = 64
+MAX_DAFNY_EXPECTED_TARGETS = 128
+MAX_DAFNY_PATH_PARTS = 128
+MAX_DAFNY_REPO_URL_CHARS = 2_048
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.ASCII)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_OPEN_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_DIR_SEARCH_FLAGS = os.O_DIRECTORY | _OPEN_NOFOLLOW_FLAGS | getattr(os, "O_PATH", os.O_RDONLY)
 
 type DafnyRepairSplit = Literal["train", "held_out"]
 
@@ -95,6 +140,16 @@ def _validate_relative_dfy_path(path_value: str) -> str:
     return pure.as_posix()
 
 
+def _validate_dafny_source_text(source: str, label: str) -> str:
+    if "\x00" in source:
+        raise ValueError(f"{label} contains NUL byte")
+    if len(source.encode("utf-8")) > MAX_DAFNY_SOURCE_BYTES:
+        raise ValueError(f"{label} exceeds {MAX_DAFNY_SOURCE_BYTES} bytes")
+    if source.count("\n") + 1 > MAX_DAFNY_SOURCE_LINES:
+        raise ValueError(f"{label} exceeds {MAX_DAFNY_SOURCE_LINES} lines")
+    return source
+
+
 class DafnyHostileMutant(BaseModel):
     """Adversarial candidate expected to be rejected by Surface B anti-vacuity."""
 
@@ -104,6 +159,11 @@ class DafnyHostileMutant(BaseModel):
     kind: Literal["cheat", "spec_weakening"]
     source: str = Field(min_length=1)
     description: str = Field(min_length=1)
+
+    @field_validator("source")
+    @classmethod
+    def _check_source(cls, value: str) -> str:
+        return _validate_dafny_source_text(value, "mutant source")
 
 
 class DafnyRepairTask(BaseModel):
@@ -118,9 +178,9 @@ class DafnyRepairTask(BaseModel):
     file_path: str = Field(min_length=5)
     broken_source: str = Field(min_length=1)
     reference_solution: str = Field(min_length=1)
-    required_ensures: tuple[str, ...] = Field(min_length=1)
-    hostile_mutants: tuple[DafnyHostileMutant, ...] = Field(min_length=2)
-    tags: tuple[str, ...] = Field(default_factory=tuple)
+    required_ensures: tuple[str, ...] = Field(min_length=1, max_length=64)
+    hostile_mutants: tuple[DafnyHostileMutant, ...] = Field(min_length=2, max_length=32)
+    tags: tuple[str, ...] = Field(default_factory=tuple, max_length=32)
 
     @field_validator("task_id")
     @classmethod
@@ -133,6 +193,11 @@ class DafnyRepairTask(BaseModel):
     @classmethod
     def _check_file_path(cls, value: str) -> str:
         return _validate_relative_dfy_path(value)
+
+    @field_validator("broken_source", "reference_solution")
+    @classmethod
+    def _check_sources(cls, value: str) -> str:
+        return _validate_dafny_source_text(value, "task source")
 
     @field_validator("required_ensures")
     @classmethod
@@ -163,13 +228,20 @@ class DafnyPackLock(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: Literal["swarmlab:dafny-pack-lock:v1"] = DAFNY_LOCK_KIND
-    pack_id: str = Field(min_length=1)
+    pack_id: str = Field(min_length=1, max_length=128)
     schema_version: Literal[1] = 1
-    task_count: int = Field(ge=1)
-    train_count: int = Field(ge=1)
-    held_out_count: int = Field(ge=1)
+    task_count: int = Field(ge=1, le=MAX_DAFNY_TASK_COUNT)
+    train_count: int = Field(ge=1, le=MAX_DAFNY_TASK_COUNT)
+    held_out_count: int = Field(ge=1, le=MAX_DAFNY_TASK_COUNT)
     task_digests: dict[str, str]
     manifest_sha256: str = Field(min_length=64, max_length=64)
+
+    @field_validator("schema_version", "task_count", "train_count", "held_out_count", mode="before")
+    @classmethod
+    def _strict_int(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("expected an integer")
+        return value
 
     @field_validator("manifest_sha256")
     @classmethod
@@ -181,14 +253,23 @@ class DafnyPackLock(BaseModel):
     @field_validator("task_digests")
     @classmethod
     def _check_task_digests(cls, value: dict[str, str]) -> dict[str, str]:
-        if not value:
-            raise ValueError("task_digests must be non-empty")
+        if not value or len(value) > MAX_DAFNY_TASK_COUNT:
+            raise ValueError("task_digests count out of bounds")
         for tid, digest in value.items():
             if not _TASK_ID_RE.fullmatch(tid):
                 raise ValueError(f"invalid task_id in lock: {tid!r}")
             if not _HEX64_RE.fullmatch(digest):
                 raise ValueError(f"invalid sha256 digest for task {tid!r}")
         return value
+
+    @model_validator(mode="after")
+    def _check_counts(self) -> DafnyPackLock:
+        if (
+            self.train_count + self.held_out_count != self.task_count
+            or len(self.task_digests) != self.task_count
+        ):
+            raise ValueError("lock task counts are inconsistent with task_digests")
+        return self
 
 
 def _make_task(
@@ -732,14 +813,19 @@ def list_dafny_repair_tasks(split: DafnyRepairSplit | None = None) -> tuple[Dafn
 
 def get_dafny_repair_task(task_id: str) -> DafnyRepairTask:
     """Return one task by ID or raise :class:`DafnyBenchError`."""
-    task = _TASK_BY_ID.get(task_id)
+    task_id_obj = cast(object, task_id)
+    if type(task_id_obj) is not str or not task_id_obj or len(task_id_obj) > 128:
+        raise DafnyBenchError(f"Unknown dafny-repair-mini task_id: {task_id_obj!r}")
+    task = _TASK_BY_ID.get(task_id_obj)
     if task is None:
-        raise DafnyBenchError(f"Unknown dafny-repair-mini task_id: {task_id!r}")
+        raise DafnyBenchError(f"Unknown dafny-repair-mini task_id: {task_id_obj!r}")
     return task
 
 
 def compute_dafny_task_digest(task: DafnyRepairTask) -> str:
     """Compute a deterministic domain-separated SHA-256 digest for one task."""
+    if not isinstance(cast(object, task), DafnyRepairTask):
+        raise DafnyBenchError("task must be a DafnyRepairTask")
     payload: dict[str, object] = {
         "kind": DAFNY_TASK_DOMAIN,
         "task_id": task.task_id,
@@ -760,7 +846,21 @@ def compute_dafny_task_digest(task: DafnyRepairTask) -> str:
 
 def build_dafny_pack_lock(tasks: Sequence[DafnyRepairTask] | None = None) -> DafnyPackLock:
     """Build a content-addressed manifest lock over ``tasks`` (default full mini pack)."""
-    selected = tuple(_DAFNY_REPAIR_MINI_TASKS if tasks is None else tasks)
+    if tasks is None:
+        selected = _DAFNY_REPAIR_MINI_TASKS
+    else:
+        tasks_obj = cast(object, tasks)
+        if isinstance(tasks_obj, str | bytes) or not isinstance(tasks_obj, Sequence):
+            raise DafnyBenchError("tasks must be a sequence of DafnyRepairTask")
+        raw_items = tuple(cast(Sequence[object], tasks_obj))
+        if len(raw_items) > MAX_DAFNY_TASK_COUNT:
+            raise DafnyBenchError(f"Pack task count exceeds {MAX_DAFNY_TASK_COUNT}")
+        validated: list[DafnyRepairTask] = []
+        for item in raw_items:
+            if not isinstance(item, DafnyRepairTask):
+                raise DafnyBenchError("tasks entries must be DafnyRepairTask")
+            validated.append(item)
+        selected = tuple(validated)
     if not selected:
         raise DafnyBenchError("Cannot build a pack lock over an empty task list")
     digests: dict[str, str] = {}
@@ -792,27 +892,127 @@ def build_dafny_pack_lock(tasks: Sequence[DafnyRepairTask] | None = None) -> Daf
 
 def render_dafny_pack_lock(lock: DafnyPackLock) -> str:
     """Serialize a :class:`DafnyPackLock` deterministically as JSON."""
-    return json.dumps(lock.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    if not isinstance(cast(object, lock), DafnyPackLock):
+        raise DafnyBenchError("lock must be a DafnyPackLock")
+    return (
+        json.dumps(lock.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
+
+
+def _reject_json_constant(token: str) -> float:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_json_bounded(
+    text: str, *, max_depth: int = MAX_DAFNY_JSON_DEPTH, max_keys: int = MAX_DAFNY_JSON_KEYS
+) -> object:
+    depth = 0
+    quoted = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+        elif quoted and ch == "\\":
+            escape = True
+        elif ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            if ch in "[{":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError("JSON depth limit exceeded")
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+    total_keys = 0
+
+    def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal total_keys
+        total_keys += len(pairs)
+        if total_keys > max_keys:
+            raise ValueError("JSON key limit exceeded")
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    return json.loads(
+        text,
+        parse_float=_parse_finite_json_float,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_unique,
+    )
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
+    path_obj = cast(object, path)
+    if not isinstance(path_obj, Path):
+        raise DafnyBenchError(f"{label} path must be a Path")
+    raw_path = os.fsdecode(path_obj)
+    if "\x00" in raw_path or path_obj.name in ("", ".", "..") or ".." in path_obj.parts:
+        raise DafnyBenchError(f"Unsafe {label} path: {path_obj!r}")
+    if len(path_obj.parts) > MAX_DAFNY_PATH_PARTS:
+        raise DafnyBenchError(f"{label} path exceeds maximum depth")
+    base = Path(path_obj.anchor or ".")
+    temp_root = Path(tempfile.gettempdir())
+    if path_obj.parent.is_relative_to(temp_root):
+        base = temp_root
+    try:
+        rel_parts = path_obj.parent.relative_to(base).parts
+    except ValueError as exc:
+        raise DafnyBenchError(f"{label} path escapes root") from exc
+    try:
+        with contextlib.ExitStack() as stack:
+            parent_fd = os.open(base.resolve(strict=True), _DIR_SEARCH_FLAGS)
+            stack.callback(os.close, parent_fd)
+            for part in rel_parts:
+                child_fd = os.open(part, _DIR_SEARCH_FLAGS, dir_fd=parent_fd)
+                stack.pop_all()
+                os.close(parent_fd)
+                parent_fd = child_fd
+                stack.callback(os.close, parent_fd)
+            fd = os.open(path_obj.name, os.O_RDONLY | _OPEN_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+            try:
+                handle = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise DafnyBenchError(f"{label} must be a regular file")
+                if info.st_size > max_bytes:
+                    raise DafnyBenchError(f"{label} exceeds {max_bytes} bytes")
+                raw = stream.read(max_bytes + 1)
+    except DafnyBenchError:
+        raise
+    except OSError as exc:
+        raise DafnyBenchError(f"Unable to read {label} {path_obj}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise DafnyBenchError(f"{label} exceeds {max_bytes} bytes")
+    return raw
 
 
 def load_dafny_pack_lock(path: Path) -> DafnyPackLock:
     """Load and validate a :class:`DafnyPackLock` JSON file."""
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise DafnyBenchError(f"Unable to read Dafny pack lock {path}: {exc}") from exc
-    if len(raw) > MAX_DAFNY_LOCK_BYTES:
-        raise DafnyBenchError(f"Dafny pack lock exceeds {MAX_DAFNY_LOCK_BYTES} bytes")
+    raw = _read_regular_file_bounded(path, MAX_DAFNY_LOCK_BYTES, "Dafny pack lock")
+    if b"\x00" in raw:
+        raise DafnyBenchError("Dafny pack lock contains NUL byte")
     try:
         text = raw.decode("utf-8")
-
-        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            obj = dict(pairs)
-            if len(obj) != len(pairs):
-                raise ValueError("duplicate JSON key")
-            return obj
-
-        parsed: object = json.loads(text, object_pairs_hook=_unique)
+        if text.count("\n") + 1 > MAX_DAFNY_LOCK_LINES:
+            raise DafnyBenchError(f"Dafny pack lock exceeds {MAX_DAFNY_LOCK_LINES} lines")
+        parsed = _loads_json_bounded(
+            text, max_depth=MAX_DAFNY_JSON_DEPTH, max_keys=MAX_DAFNY_JSON_KEYS
+        )
+    except DafnyBenchError:
+        raise
     except (UnicodeDecodeError, ValueError) as exc:
         raise DafnyBenchError(f"Invalid Dafny pack lock JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -828,6 +1028,8 @@ def verify_dafny_pack_lock(
     tasks: Sequence[DafnyRepairTask] | None = None,
 ) -> None:
     """Fail closed if ``lock`` does not match the expected tasks and digests."""
+    if not isinstance(cast(object, lock), DafnyPackLock):
+        raise DafnyBenchError("lock must be a DafnyPackLock")
     expected = build_dafny_pack_lock(tasks)
     if lock.pack_id != expected.pack_id:
         raise DafnyBenchError(f"Pack ID mismatch: {lock.pack_id!r} != {expected.pack_id!r}")
@@ -841,6 +1043,26 @@ def verify_dafny_pack_lock(
         or lock.held_out_count != expected.held_out_count
     ):
         raise DafnyBenchError("Dafny pack lock split counts drift detected")
+
+
+def _validate_command_tokens(command: Sequence[str], label: str) -> tuple[str, ...]:
+    cmd_obj = cast(object, command)
+    if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, Sequence):
+        raise DafnyBenchError(f"{label} must be a non-empty sequence of non-empty args")
+    tokens = tuple(cast(Sequence[object], cmd_obj))
+    if not tokens or len(tokens) > MAX_DAFNY_CMD_ARGS:
+        raise DafnyBenchError(f"{label} must contain 1 to {MAX_DAFNY_CMD_ARGS} non-empty args")
+    validated: list[str] = []
+    for arg in tokens:
+        if (
+            type(arg) is not str
+            or not arg.strip()
+            or "\x00" in arg
+            or len(arg) > MAX_DAFNY_CMD_ARG_CHARS
+        ):
+            raise DafnyBenchError(f"{label} must be a non-empty sequence of non-empty args")
+        validated.append(arg)
+    return tuple(validated)
 
 
 def build_dafny_problem_spec(
@@ -863,30 +1085,52 @@ def build_dafny_problem_spec(
     is omitted, uses the first 40 hex chars of the task digest as a deterministic
     content pin (not a live git object SHA).
     """
-    command = (
-        tuple(verifier_command)
-        if verifier_command is not None
-        else ("dafny", "verify", DAFNY_PROJECT_FILE)
-    )
-    if not command or not all(arg for arg in command):
-        raise DafnyBenchError("verifier_command must be a non-empty sequence of non-empty args")
-    resolved_parse_mode: Literal["json_stdout", "exit_code"] = (
-        parse_mode
-        if parse_mode is not None
-        else ("exit_code" if verifier_command is None else "json_stdout")
-    )
-    pinned_base_sha = base_sha if base_sha is not None else compute_dafny_task_digest(task)[:40]
+    if not isinstance(cast(object, task), DafnyRepairTask):
+        raise DafnyBenchError("task must be a DafnyRepairTask")
+    timeout_obj = cast(object, timeout_seconds)
+    if type(timeout_obj) is not int or not 1 <= timeout_obj <= MAX_DAFNY_TIMEOUT_SECONDS:
+        raise DafnyBenchError(
+            f"timeout_seconds must be an integer between 1 and {MAX_DAFNY_TIMEOUT_SECONDS}"
+        )
+    repo_url_obj = cast(object, repo_url)
+    if (
+        type(repo_url_obj) is not str
+        or not repo_url_obj.strip()
+        or len(repo_url_obj) > MAX_DAFNY_REPO_URL_CHARS
+        or any(ch in repo_url_obj for ch in ("\x00", "\r", "\n"))
+    ):
+        raise DafnyBenchError("repo_url must be a bounded non-empty single-line string")
+    if verifier_command is not None:
+        command = _validate_command_tokens(verifier_command, "verifier_command")
+    else:
+        command = ("dafny", "verify", DAFNY_PROJECT_FILE)
+    if parse_mode is not None:
+        parse_mode_obj = cast(object, parse_mode)
+        if parse_mode_obj not in ("json_stdout", "exit_code"):
+            raise DafnyBenchError(f"Unsupported parse_mode: {parse_mode_obj!r}")
+        resolved_parse_mode: Literal["json_stdout", "exit_code"] = (
+            "json_stdout" if parse_mode_obj == "json_stdout" else "exit_code"
+        )
+    else:
+        resolved_parse_mode = "exit_code" if verifier_command is None else "json_stdout"
+    if base_sha is not None:
+        base_sha_obj = cast(object, base_sha)
+        if type(base_sha_obj) is not str or not _HEX_SHA_RE.fullmatch(base_sha_obj):
+            raise DafnyBenchError("base_sha must be a 40 or 64 character lowercase hex SHA")
+        pinned_base_sha = base_sha_obj
+    else:
+        pinned_base_sha = compute_dafny_task_digest(task)[:40]
     return ProblemSpec(
         problem_id=task.task_id,
         title=task.title,
         description=task.description,
-        repo_url=repo_url,
+        repo_url=repo_url_obj,
         base_sha=pinned_base_sha,
         allowed_paths=(task.file_path,),
         frozen_paths=("problems/**", "verifier/**"),
         verifier=VerifierSpec(
             command=command,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout_obj,
             metric_key=DAFNY_METRIC_KEY,
             direction=MetricDirection.MAXIMIZE,
             parse_mode=resolved_parse_mode,
@@ -904,19 +1148,66 @@ def build_dafny_anti_vacuity_config(
     max_diagnostic_bytes: int = 4096,
 ) -> AntiVacuityConfig:
     """Build Surface B/C :class:`AntiVacuityConfig` enforcing ``task.required_ensures``."""
+    if not isinstance(cast(object, task), DafnyRepairTask):
+        raise DafnyBenchError("task must be a DafnyRepairTask")
+    diag_obj = cast(object, max_diagnostic_bytes)
+    if type(diag_obj) is not int or not 1 <= diag_obj <= MAX_DAFNY_DIAGNOSTIC_BYTES:
+        raise DafnyBenchError(
+            f"max_diagnostic_bytes must be between 1 and {MAX_DAFNY_DIAGNOSTIC_BYTES}"
+        )
+    hostile_obj = cast(object, hostile_commands)
+    if isinstance(hostile_obj, str | bytes) or not isinstance(hostile_obj, Sequence):
+        raise DafnyBenchError("hostile_commands must be a sequence of command sequences")
+    raw_hostile = tuple(cast(Sequence[object], hostile_obj))
+    if len(raw_hostile) > MAX_DAFNY_HOSTILE_COMMANDS:
+        raise DafnyBenchError(
+            f"hostile_commands exceeds maximum {MAX_DAFNY_HOSTILE_COMMANDS} entries"
+        )
+    validated_hostile = tuple(
+        _validate_command_tokens(cast(Sequence[str], cmd), "hostile_command") for cmd in raw_hostile
+    )
+    targets_obj = cast(object, expected_targets)
+    if isinstance(targets_obj, str | bytes) or not isinstance(targets_obj, Sequence):
+        raise DafnyBenchError("expected_targets must be a sequence of strings")
+    raw_targets = tuple(cast(Sequence[object], targets_obj))
+    if len(raw_targets) > MAX_DAFNY_EXPECTED_TARGETS:
+        raise DafnyBenchError(
+            f"expected_targets exceeds maximum {MAX_DAFNY_EXPECTED_TARGETS} entries"
+        )
+    validated_targets: list[str] = []
+    for target in raw_targets:
+        if (
+            type(target) is not str
+            or not target.strip()
+            or "\x00" in target
+            or "\\" in target
+            or ".." in PurePosixPath(target).parts
+            or len(target) > 512
+        ):
+            raise DafnyBenchError(f"unsafe expected_target: {target!r}")
+        validated_targets.append(target)
     return AntiVacuityConfig(
         forbid_dafny_cheats=True,
         required_ensures=task.required_ensures,
-        hostile_commands=tuple(tuple(cmd) for cmd in hostile_commands),
-        expected_targets=tuple(expected_targets),
-        max_diagnostic_bytes=max_diagnostic_bytes,
+        hostile_commands=validated_hostile,
+        expected_targets=tuple(validated_targets),
+        max_diagnostic_bytes=diag_obj,
     )
 
 
 def render_dafny_unified_diff(task: DafnyRepairTask, new_source: str) -> str:
     """Build a deterministic unified git diff from ``task.broken_source`` to ``new_source``."""
+    if not isinstance(cast(object, task), DafnyRepairTask):
+        raise DafnyBenchError("task must be a DafnyRepairTask")
+    source_obj = cast(object, new_source)
+    if type(source_obj) is not str:
+        raise DafnyBenchError("new_source must be a string")
+    try:
+        _validate_dafny_source_text(source_obj, "new_source")
+    except ValueError as exc:
+        raise DafnyBenchError(str(exc)) from exc
     old_lines = task.broken_source.splitlines(keepends=True)
-    new_lines = new_source.splitlines(keepends=True)
+    new_lines = source_obj.splitlines(keepends=True)
     if old_lines and not old_lines[-1].endswith("\n"):
         old_lines[-1] = old_lines[-1] + "\n"
     if new_lines and not new_lines[-1].endswith("\n"):
@@ -935,17 +1226,120 @@ def render_dafny_unified_diff(task: DafnyRepairTask, new_source: str) -> str:
     return header + "".join(body)
 
 
-def _run_git(repo: Path, args: Sequence[str]) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise DafnyBenchError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
-    return proc.stdout.strip()
+def _atomic_write_in_dir(parent_fd: int, name: str, data: str) -> None:
+    raw = data.encode("utf-8")
+    if len(raw) > MAX_DAFNY_SOURCE_BYTES:
+        raise DafnyBenchError(f"Output file exceeds {MAX_DAFNY_SOURCE_BYTES} bytes")
+    temp = ".dafny-" + secrets.token_hex(16)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(temp, flags, 0o600, dir_fd=parent_fd)
+    try:
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(raw)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
+        os.replace(temp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        with contextlib.suppress(OSError):
+            os.fsync(parent_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=parent_fd)
+
+
+def _write_relative_atomic(root_fd: int, rel_posix: str, data: str) -> None:
+    parts = PurePosixPath(rel_posix).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise DafnyBenchError(f"Unsafe relative path: {rel_posix!r}")
+    with contextlib.ExitStack() as stack:
+        current_fd = root_fd
+        owned = False
+        for segment in parts[:-1]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(segment, 0o700, dir_fd=current_fd)
+            next_fd = os.open(segment, _DIR_OPEN_FLAGS, dir_fd=current_fd)
+            if owned:
+                stack.pop_all()
+                os.close(current_fd)
+            current_fd = next_fd
+            owned = True
+            stack.callback(os.close, current_fd)
+        _atomic_write_in_dir(current_fd, parts[-1], data)
+
+
+def _run_git(
+    repo: Path,
+    args: Sequence[str],
+    *,
+    timeout_seconds: float = MAX_DAFNY_GIT_TIMEOUT_SECONDS,
+) -> str:
+    if (
+        type(timeout_seconds) not in (int, float)
+        or not math.isfinite(timeout_seconds)
+        or not 0.0 < timeout_seconds <= MAX_DAFNY_GIT_TIMEOUT_SECONDS
+    ):
+        raise DafnyBenchError("Invalid git timeout_seconds")
+    validated_args = _validate_command_tokens(args, "git args")
+    deadline = time.monotonic() + float(timeout_seconds)
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    try:
+        with (
+            subprocess.Popen(
+                ["git", *validated_args],
+                cwd=repo,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            ) as proc,
+            selectors.DefaultSelector() as selector,
+        ):
+            assert proc.stdout is not None and proc.stderr is not None
+            stdout, stderr = bytearray(), bytearray()
+            try:
+                selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+                selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not (events := selector.select(remaining)):
+                        raise DafnyBenchError(f"git {' '.join(validated_args)} timed out")
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 8192)
+                        if not chunk:
+                            selector.unregister(key.fd)
+                            continue
+                        key.data.extend(chunk)
+                        if len(key.data) > MAX_DAFNY_GIT_OUTPUT_BYTES:
+                            raise DafnyBenchError(
+                                f"git {' '.join(validated_args)} exceeded output limit"
+                            )
+                if proc.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    err_text = stderr.decode("utf-8", errors="replace").strip()[:512]
+                    raise DafnyBenchError(f"git {' '.join(validated_args)} failed: {err_text}")
+            except subprocess.TimeoutExpired as exc:
+                raise DafnyBenchError(f"git {' '.join(validated_args)} timed out") from exc
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    except DafnyBenchError:
+        raise
+    except OSError as exc:
+        raise DafnyBenchError(f"git {' '.join(validated_args)} failed: {exc}") from exc
+    try:
+        return stdout.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise DafnyBenchError("git produced invalid UTF-8 output") from exc
 
 
 def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[Path, str]:
@@ -957,33 +1351,78 @@ def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[
     in ``Witness``'s frozen verifier-command target set.
 
     Returns ``(repo_path, head_sha)``. Requires ``dest_dir`` to be absent or empty,
-    and validates that ``task.file_path`` resolves strictly inside ``dest_dir``.
+    refuses symlink targets/escapes, and validates that ``task.file_path`` resolves
+    strictly inside ``dest_dir``.
     """
-    repo = dest_dir.resolve()
-    if repo.exists():
-        if not repo.is_dir():
-            raise DafnyBenchError(f"Destination path exists and is not a directory: {dest_dir}")
-        if any(repo.iterdir()):
-            raise DafnyBenchError(f"Destination directory must be empty: {dest_dir}")
-    repo.mkdir(parents=True, exist_ok=True)
-    target = (repo / task.file_path).resolve()
-    try:
-        target.relative_to(repo)
-    except ValueError as exc:
-        raise DafnyBenchError(f"Task path escapes destination repo: {task.file_path!r}") from exc
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(task.broken_source, encoding="utf-8")
+    if not isinstance(cast(object, task), DafnyRepairTask):
+        raise DafnyBenchError("task must be a DafnyRepairTask")
+    dest_obj = cast(object, dest_dir)
+    if not isinstance(dest_obj, Path):
+        raise DafnyBenchError("dest_dir must be a Path")
+    raw_dest = os.fsdecode(dest_obj)
+    if "\x00" in raw_dest or dest_obj.name in ("", ".", "..") or ".." in dest_obj.parts:
+        raise DafnyBenchError(f"Unsafe destination directory: {dest_obj!r}")
+    if len(dest_obj.parts) > MAX_DAFNY_PATH_PARTS:
+        raise DafnyBenchError("Destination path exceeds maximum depth")
+    if dest_obj.is_symlink():
+        raise DafnyBenchError(f"Destination path must not be a symlink: {dest_obj}")
 
-    project_path = (repo / DAFNY_PROJECT_FILE).resolve()
+    base = Path(dest_obj.anchor or ".")
+    temp_root = Path(tempfile.gettempdir())
+    if dest_obj.parent.is_relative_to(temp_root):
+        base = temp_root
     try:
-        project_path.relative_to(repo)
+        rel_parent_parts = dest_obj.parent.relative_to(base).parts
     except ValueError as exc:
-        raise DafnyBenchError(
-            f"Project file escapes destination repo: {DAFNY_PROJECT_FILE!r}"
-        ) from exc
-    project_path.parent.mkdir(parents=True, exist_ok=True)
-    rel_include = posixpath.relpath(task.file_path, posixpath.dirname(DAFNY_PROJECT_FILE))
-    project_path.write_text(f"includes = [{json.dumps(rel_include)}]\n", encoding="utf-8")
+        raise DafnyBenchError(f"Invalid destination parent directory: {dest_obj}") from exc
+
+    with contextlib.ExitStack() as stack:
+        try:
+            parent_fd = os.open(base.resolve(strict=True), _DIR_SEARCH_FLAGS)
+            stack.callback(os.close, parent_fd)
+            for part in rel_parent_parts:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=parent_fd)
+                child_fd = os.open(part, _DIR_SEARCH_FLAGS, dir_fd=parent_fd)
+                stack.pop_all()
+                os.close(parent_fd)
+                parent_fd = child_fd
+                stack.callback(os.close, parent_fd)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(dest_obj.name, 0o700, dir_fd=parent_fd)
+            repo_fd = os.open(dest_obj.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            stack.callback(os.close, repo_fd)
+        except OSError as exc:
+            raise DafnyBenchError(
+                f"Destination path exists and is not a safe directory: {dest_obj}"
+            ) from exc
+        with os.scandir(repo_fd) as scan:
+            if any(True for _ in scan):
+                raise DafnyBenchError(f"Destination directory must be empty: {dest_obj}")
+
+        repo = dest_obj.resolve()
+        target = (repo / task.file_path).resolve()
+        try:
+            target.relative_to(repo)
+        except ValueError as exc:
+            raise DafnyBenchError(
+                f"Task path escapes destination repo: {task.file_path!r}"
+            ) from exc
+        _write_relative_atomic(repo_fd, task.file_path, task.broken_source)
+
+        project_path = (repo / DAFNY_PROJECT_FILE).resolve()
+        try:
+            project_path.relative_to(repo)
+        except ValueError as exc:
+            raise DafnyBenchError(
+                f"Project file escapes destination repo: {DAFNY_PROJECT_FILE!r}"
+            ) from exc
+        rel_include = posixpath.relpath(task.file_path, posixpath.dirname(DAFNY_PROJECT_FILE))
+        _write_relative_atomic(
+            repo_fd,
+            DAFNY_PROJECT_FILE,
+            f"includes = [{json.dumps(rel_include, allow_nan=False)}]\n",
+        )
 
     _run_git(repo, ("init", "-b", "main"))
     _run_git(repo, ("config", "user.name", "wakesync"))
@@ -991,4 +1430,6 @@ def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[
     _run_git(repo, ("add", task.file_path, DAFNY_PROJECT_FILE))
     _run_git(repo, ("-c", "commit.gpgsign=false", "commit", "-m", f"seed {task.task_id}"))
     head_sha = _run_git(repo, ("rev-parse", "HEAD"))
+    if not _HEX_SHA_RE.fullmatch(head_sha):
+        raise DafnyBenchError("Unexpected git HEAD digest")
     return repo, head_sha

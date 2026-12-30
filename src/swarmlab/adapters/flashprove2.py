@@ -1,12 +1,47 @@
 """FlashProve v0.20.0 contracts from docs/FP2_PACKS.json. No imported frontier."""
 
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import cast
 
 from swarmlab.contracts.fp2 import BASE_SHA as BASE_SHA
 from swarmlab.contracts.fp2 import TREES, fp2_bound, fp2_digest
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
 
 from .flashprove import DEFAULT_REPO_URL, ImportedEvidence
+
+MAX_FP2_PROBLEM_ID_CHARS = 128
+MAX_FP2_PATHS = 256
+MAX_FP2_PATH_CHARS = 256
+MAX_FP2_REFERENCE_CHARS = 2_048
+MAX_FP2_TIMEOUT_SECONDS = 86_400
+MAX_FP2_CMD_ARGS = 64
+MAX_FP2_CMD_ARG_CHARS = 4_096
+
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.ASCII)
+
+
+def _validate_glob_tuple(paths: object, label: str) -> None:
+    if type(paths) is not tuple:
+        raise ValueError(f"{label} must be a tuple of path patterns")
+    items = cast(tuple[object, ...], paths)
+    if not items or len(items) > MAX_FP2_PATHS:
+        raise ValueError(f"{label} must contain 1 to {MAX_FP2_PATHS} patterns")
+    for pattern in items:
+        if (
+            type(pattern) is not str
+            or not pattern.strip()
+            or len(pattern) > MAX_FP2_PATH_CHARS
+            or "\\" in pattern
+            or "\x00" in pattern
+            or pattern.startswith("/")
+            or any(part in ("", ".", "..") for part in pattern.split("/"))
+        ):
+            raise ValueError(f"unsafe {label} pattern: {pattern!r}")
 
 
 @dataclass(frozen=True)
@@ -19,8 +54,50 @@ class Pack:
     reference: str
     evidence: ImportedEvidence = ImportedEvidence.CLAIMED_ONLY
 
+    def __post_init__(self) -> None:
+        if type(self.mirror_profile) is not str or self.mirror_profile not in TREES:
+            raise ValueError(f"unknown mirror_profile: {self.mirror_profile!r}")
+        if (
+            type(self.hardware) is not str
+            or not self.hardware.strip()
+            or len(self.hardware) > MAX_FP2_PROBLEM_ID_CHARS
+            or any(ch in self.hardware for ch in ("\x00", "\r", "\n"))
+        ):
+            raise ValueError("hardware must be a bounded non-empty string")
+        _validate_glob_tuple(self.allowed, "allowed")
+        _validate_glob_tuple(self.frozen, "frozen")
+        if not isinstance(cast(object, self.verifier), VerifierSpec):
+            raise ValueError("verifier must be a VerifierSpec")
+        timeout = self.verifier.timeout_seconds
+        if type(timeout) is not int or not 1 <= timeout <= MAX_FP2_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"verifier timeout_seconds must be between 1 and {MAX_FP2_TIMEOUT_SECONDS}"
+            )
+        cmd = self.verifier.command
+        if (
+            not cmd
+            or len(cmd) > MAX_FP2_CMD_ARGS
+            or any(
+                type(tok) is not str
+                or not tok.strip()
+                or "\x00" in tok
+                or len(tok) > MAX_FP2_CMD_ARG_CHARS
+                for tok in cmd
+            )
+        ):
+            raise ValueError("verifier command tokens must be bounded non-empty strings")
+        if (
+            type(self.reference) is not str
+            or not self.reference.strip()
+            or len(self.reference) > MAX_FP2_REFERENCE_CHARS
+            or "\x00" in self.reference
+        ):
+            raise ValueError("reference must be a bounded non-empty string")
+        if self.evidence is not ImportedEvidence.CLAIMED_ONLY:
+            raise ValueError("FP2 packs carry CLAIMED_ONLY reference evidence")
 
-FP2_PACKS = {
+
+_FP2_PACKS_DATA: dict[str, Pack] = {
     "fp2-proved-fast-cpu": Pack(
         mirror_profile="fp2-cpu-mirror",
         hardware="cpu_firecracker",
@@ -240,15 +317,30 @@ FP2_PACKS = {
     ),
 }
 
+FP2_PACKS: Mapping[str, Pack] = MappingProxyType(_FP2_PACKS_DATA)
+
 
 def build_fp2_problem(problem_id: str, *, base_sha: str = BASE_SHA) -> ProblemSpec:
-    pack = FP2_PACKS[problem_id]
+    problem_id_obj = cast(object, problem_id)
+    if (
+        type(problem_id_obj) is not str
+        or not problem_id_obj
+        or len(problem_id_obj) > MAX_FP2_PROBLEM_ID_CHARS
+        or problem_id_obj not in FP2_PACKS
+    ):
+        raise ValueError(f"unknown FP2 problem_id: {problem_id_obj!r}")
+    base_sha_obj = cast(object, base_sha)
+    if type(base_sha_obj) is not str or not _SHA_RE.fullmatch(base_sha_obj):
+        raise ValueError("base_sha must be a 40 or 64 character lowercase hex SHA")
+    pack = FP2_PACKS[problem_id_obj]
+    if pack.mirror_profile not in TREES:
+        raise ValueError(f"unknown FP2 mirror profile: {pack.mirror_profile!r}")
     return ProblemSpec(
-        problem_id=problem_id,
-        title=f"FlashProve 2: {problem_id}",
+        problem_id=problem_id_obj,
+        title=f"FlashProve 2: {problem_id_obj}",
         description=f"{pack.verifier.direction.value} {pack.verifier.metric_key} without weakening verification.",
         repo_url=DEFAULT_REPO_URL,
-        base_sha=base_sha,
+        base_sha=base_sha_obj,
         allowed_paths=pack.allowed,
         frozen_paths=pack.frozen,
         verifier=pack.verifier,
@@ -257,6 +349,10 @@ def build_fp2_problem(problem_id: str, *, base_sha: str = BASE_SHA) -> ProblemSp
 
 
 def fp2_lock(problem: ProblemSpec) -> dict[str, str]:
+    if not isinstance(cast(object, problem), ProblemSpec):
+        raise ValueError("unreviewed FP2 spec or mirror")
+    if problem.problem_id not in FP2_PACKS or len(problem.tags) < 2:
+        raise ValueError("unreviewed FP2 spec or mirror")
     if not fp2_bound(problem) or problem != build_fp2_problem(problem.problem_id):
         raise ValueError("unreviewed FP2 spec or mirror")
     return dict(
