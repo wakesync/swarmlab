@@ -4859,10 +4859,10 @@ class FleetRunner:
     def _status_ticker(self, stop: threading.Event) -> None:
         while not stop.wait(5.0):
             try:
-                self._pool.schedule_health()
-                self.write_status()
                 if self._is_replaced():
                     self.stop(RUNNER_REPLACED)  # Also starts the limit after an earlier stop.
+                self._pool.schedule_health()
+                self.write_status()
             except (OSError, FleetBudgetError):
                 continue
 
@@ -5047,7 +5047,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--witness-drain-s",
         type=float,
         default=300.0,
-        help="Async lane wait and shutdown drain timeout in seconds",
+        help="Async lane wait and shutdown drain timeout in seconds; "
+        "also limits inline verification after runner replacement",
     )
     parser.add_argument(
         "--witness-queue-max",

@@ -242,6 +242,55 @@ def test_every_notice_keeps_running_verifications(
     assert visible and all(visible)
 
 
+def test_failed_status_write_cannot_hide_replacement(
+    start: Callable[..., Run],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r = start(witness_drain_s=0.5)
+    release, returned = threading.Event(), threading.Event()
+    ticker = r.runner._status_ticker
+    write = r.runner.write_status
+    failed = threading.Event()
+    detected_at: list[float] = []
+
+    def broken_status() -> None:
+        if threading.current_thread().name == "fleet-status":
+            if r.runner._replaced and not detected_at:
+                detected_at.append(time.monotonic())
+            failed.set()
+            raise OSError("snapshot unavailable")
+        write()
+
+    def rapid_ticks(stop: threading.Event) -> None:
+        # Only shorten the five-second interval, not the drain deadline.
+        def wait(_seconds: float) -> bool:
+            return stop.wait(0.025)
+
+        ticker(Mock(wait=wait))
+
+    def silent(path: str) -> None:
+        if path == "/v1/verify":
+            assert failed.wait(3)  # At least one failed tick before takeover.
+            r.take(notice=False)
+            release.wait(5)
+            returned.set()
+            raise live.WorkerError("disconnected")
+
+    monkeypatch.setattr(r.runner, "_status_ticker", rapid_ticks)
+    monkeypatch.setattr(r.runner, "write_status", broken_status)
+    r.before = silent
+    try:
+        assert r.run() == 0
+        assert detected_at and time.monotonic() - detected_at[0] < 2  # Includes teardown.
+        assert not returned.is_set()
+        assert caplog.text.count(CUT) == 1
+    finally:
+        release.set()
+        if r.taken:
+            assert returned.wait(3)
+
+
 @pytest.mark.parametrize("mode", ["inline", "lane", "async", "admission", "health"])
 def test_silent_witness_ends_at_the_limit(
     start: Callable[..., Run],

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: cb4e660acad6ac425a4d743924f8e4bb8e4110d8c487d8d997d9dcf075510a53
+// last_checked_digest: 733d045e1c2a059ea00b45fbab83f5eb6150bae1902540d27bc25d431cdcc601
 // budget models exhaustion. Only the CLI reports a replacement or overrun
 // as exit 1; their relative rank is tested in Python. code is the lifecycle
 // jail check; after it passes, the CLI reports overrun or unavailable final
@@ -152,14 +152,9 @@ module fleet_runner_lifecycle {
       work: if (cancellable) "cancelled" else s.work, held: s.work == "uncertain" } else step
   action buggyCloseStep = if (not(s.pipe_open) and s.reader_owner == "dispatcher")
     s' = { ...s, reader_owner: "cleanup", reader_closed: s.reader_closed + 1 } else step
-  val replacedPublished = s.late == 1
-  val expiredCommitKept = s.late == 2 and s.work == "published"
-  val replacedDropped = s.replaced and not(s.begun) and s.work == "dropped"
-  val expiredCut = s.begun and s.work == "cut"
-  val forcedAfterExpiry = s.begun and s.expired and s.phase == "escalated" and s.work == "cancelled"
   action lateReplacedStep = if (verifying and not(owned))
     s' = { ...s, work: "published", visible: 2, receipts: s.receipts + 1, late: 1 } else step
-  action lateReplyStep = if (expiredCut and s.phase != "stopped")
+  action lateReplyStep = if (s.begun and s.work == "cut" and s.phase != "stopped")
     s' = { ...s, visible: 2, receipts: s.receipts + 1, late: 2 } else step
   action buggyLeakStep = if (s.phase == "draining_normal" and pending)
     s' = s.with("phase", "stopped") else step

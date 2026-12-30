@@ -538,18 +538,20 @@ def test_busy_ticker(
     path = tmp_path / "status.json"
     runner = FleetRunner(fleet_config(tmp_path, None, status_path=path), pool=fake_pool())
 
+    # The first tick reads the epoch before attempting the status snapshot.
     def busy(when: str, sql: str) -> None:
         nonlocal fired
-        if not fired and when == "before" and sql.startswith("SELECT body,digest"):
-            fired = True
+        if fired < 2 and when == "before" and sql.startswith("SELECT body,digest"):
+            fired += 1
             raise sqlite3.OperationalError("database table is locked")
 
-    fired = False
+    fired = 0
     _hook(monkeypatch, busy)
     stop = Mock()
     stop.wait.side_effect = [False, False, True]
     runner._status_ticker(stop)
-    assert fired and "Status snapshot skipped" in caplog.text
+    assert fired == 2 and "Budget stop check skipped" in caplog.text
+    assert "Status snapshot skipped" in caplog.text
     assert json.loads(path.read_text())["run_id"] == "gw-run"
 
 
