@@ -1092,6 +1092,23 @@ def _wait_exit(
     return True
 
 
+def _wait_group_gone(
+    proc: subprocess.Popen[bytes], timeout_s: float, stop: Callable[[], bool]
+) -> None:
+    """After the child is reaped, wait for the killed rest of its group to disappear."""
+    pid = _group_of(proc)
+    if pid is None:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not stop():
+        try:
+            # Signal 0 only asks whether the group exists, so even a reused pid is safe.
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.005)
+
+
 def _signal_group(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
     """Signal a child and its descendants. After the child is reaped this does nothing."""
     pid = _group_of(proc)
@@ -1139,11 +1156,12 @@ class SubprocessDispatchRunner(DispatchExecutor):
     A child that runs longer than ``episode_timeout_s`` is stopped and reported as
     an infrastructure error, whatever its exit code. So is one that has more than
     ``MAX_CHILD_OUTPUT_BYTES`` in one stream, which is checked every ``CHILD_POLL_S``
-    and once more after it exits.
+    and once more after it exits and its process group is stopped.
 
-    Each child leads its own session. Stopping it also stops every descendant that
-    has not left that session. Once ``shutdown`` has claimed a child, only ``shutdown``
-    signals or reaps it, so a signal can never reach a reused pid.
+    Each child leads its own process group. When it exits or is stopped, every
+    descendant still in that group is stopped before the child is reaped. Once
+    ``shutdown`` has claimed a child, only ``shutdown`` signals or reaps it, so a
+    signal can never reach a reused pid.
     """
 
     def __init__(
@@ -1354,8 +1372,11 @@ class SubprocessDispatchRunner(DispatchExecutor):
             with self._lock:
                 return handle.terminated_by_shutdown
 
+        def over_cap() -> bool:
+            files = (handle.stdout_file, handle.stderr_file)
+            return any(os.fstat(f.fileno()).st_size > MAX_CHILD_OUTPUT_BYTES for f in files)
+
         proc = handle.proc
-        files = (handle.stdout_file, handle.stderr_file)
         deadline = time.monotonic() + self._episode_timeout_s
         limit: str | None = None
         while limit is None:
@@ -1365,18 +1386,24 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 break
             exited = _wait_exit(proc, min(CHILD_POLL_S, remaining), claimed)
             # Also after an exit: a fast child can write any amount between two checks.
-            if any(os.fstat(f.fileno()).st_size > MAX_CHILD_OUTPUT_BYTES for f in files):
+            if over_cap():
                 limit = "episode_output_limit"
             elif exited or claimed():
                 break
-        if limit is not None:
-            self._signal_unclaimed(handle, signal.SIGTERM)
-            _wait_exit(proc, CHILD_TERM_GRACE_S, claimed)
-            # Even if the child has exited: its descendants may have ignored SIGTERM.
-            self._signal_unclaimed(handle, signal.SIGKILL)
-            _wait_exit(proc, CHILD_KILL_WAIT_S, claimed)
+        # Also after a normal exit: descendants may still hold the output files. The child is
+        # not reaped yet, so its pid still names the group.
+        self._signal_unclaimed(handle, signal.SIGTERM)
+        _wait_exit(proc, CHILD_TERM_GRACE_S, claimed)
+        # Even if the child has exited: its descendants may have ignored SIGTERM.
+        self._signal_unclaimed(handle, signal.SIGKILL)
+        _wait_exit(proc, CHILD_KILL_WAIT_S, claimed)
         with self._lock:
             rc = None if handle.terminated_by_shutdown else proc.poll()
+        if rc is not None:
+            _wait_group_gone(proc, CHILD_KILL_WAIT_S, claimed)
+            # A descendant can write between the last check and its end.
+            if limit is None and over_cap():
+                limit = "episode_output_limit"
         return -signal.SIGKILL if rc is None else rc, limit
 
     def _reap(self, handle: _TrackedSubprocess) -> None:
@@ -2508,6 +2535,7 @@ class PortfolioDaemonApp:
             self._check_mutation_room(
                 {**self._registered_workers, record.worker_id: record},
                 {w: r for w, r in self._drained_workers.items() if w != record.worker_id},
+                deregistered=self._deregistered_workers - {record.worker_id},
                 max_bytes=MAX_REGISTER_STATE_BYTES,
                 max_total_bytes=MAX_REGISTER_TOTAL_BYTES,
             )

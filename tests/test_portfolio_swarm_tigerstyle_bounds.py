@@ -305,12 +305,16 @@ def state_bytes(app: pc.PortfolioDaemonApp) -> int:
     return len(json.dumps(app.supervisor._state_locked(diagnostics=False)))
 
 
-def crowded_app(path: Path, target: int) -> tuple[pc.PortfolioDaemonApp, WorkerRegistry]:
+def crowded_app(
+    path: Path, target: int, *workers: pc.WorkerBootstrap
+) -> tuple[pc.PortfolioDaemonApp, WorkerRegistry]:
     """An app whose hills and reservations alone fill the state file to about ``target``."""
     problem = "p" * pd.MAX_NAME_CHARS
     hills = tuple(pc.HillConfig(f"h{i}", problem, max_slots=1) for i in range(4))
     app, registry = make_app(
-        pc.PortfolioManifest(hills=hills), state_path=path, dispatcher=Reserving()
+        pc.PortfolioManifest(hills=hills, workers=workers),
+        state_path=path,
+        dispatcher=Reserving(),
     )
     app.control_register_worker({"worker_id": "w1", "url": URL, "max_slots": 4})
     app.run_tick(force_poll=True)
@@ -339,6 +343,29 @@ def test_register_counts_hills_and_reservations(tmp_path: Path) -> None:
         saved = json.loads(path.read_bytes())
         assert [w["worker_id"] for w in saved["worker_mutations"]["registered"]] == ["w1", "w3"]
         assert len(saved["reservations"]) == 4
+
+
+def test_registering_a_deregistered_manifest_worker_frees_its_marker(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    name, other = "m" * pd.MAX_NAME_CHARS, "n" * pd.MAX_NAME_CHARS
+    cap = pc.MAX_REGISTER_TOTAL_BYTES
+    app, registry = crowded_app(path, cap - 10_000, pc.WorkerBootstrap(name, URL))
+    with app:
+        app.control_deregister_worker({"worker_id": name})
+        w1 = {"worker_id": "w1", "url": URL, "max_slots": 4}
+        app.control_register_worker({**w1, "metadata": {"note": ""}})
+        used = state_bytes(app) + len(json.dumps(app._worker_mutations_extra()))
+        # Too little room for another long name, unless an old one goes away.
+        app.control_register_worker({**w1, "metadata": {"note": "x" * (cap - used - 600)}})
+        with pytest.raises(pc.ControlConflictError, match="no room"):
+            # This one is just as large, but the marker of the first one stays.
+            app.control_register_worker({"worker_id": other, "url": URL})
+        app.control_register_worker({"worker_id": name, "url": URL})
+        assert registry.get(name) is not None and registry.get(other) is None
+        app._persist_state_if_needed(force=True)
+    saved = json.loads(path.read_bytes())["worker_mutations"]
+    assert saved["deregistered"] == []
+    assert [w["worker_id"] for w in saved["registered"]] == [name, "w1"]
 
 
 def test_drain_counts_hills_and_reservations(tmp_path: Path) -> None:
@@ -456,7 +483,37 @@ def test_child_that_floods_and_exits_at_once_is_not_accepted(
     assert run_child(code)[:2] == ([], ["episode_output_limit"])
 
 
-@pytest.mark.parametrize("reason", ["timeout", "output", "output_after_exit", "shutdown"])
+def test_output_written_while_the_group_is_stopped_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pc, "MAX_CHILD_OUTPUT_BYTES", 1000)
+    real = pc._signal_group
+
+    def flood_then_signal(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+        # Stands in for a descendant that writes after the size check at the exit.
+        if sig == signal.SIGKILL:
+            (handle,) = runner._active
+            os.write(handle.stderr_file.fileno(), b"x" * 5000)
+        real(proc, sig)
+
+    monkeypatch.setattr(pc, "_signal_group", flood_then_signal)
+    done: list[bool] = []
+    errors: list[str] = []
+    runner = pc.SubprocessDispatchRunner(
+        {"h": pc.HillConfig("h", "p")},
+        lambda _h, improved, _w, _e, _d: done.append(improved),
+        on_error=lambda _h, _w, _e, _d, text: errors.append(text),
+        command_template=(sys.executable, "-c", "print('{\"improved\": true}')"),
+    )
+    try:
+        runner.dispatch("h", "w", URL)
+        assert runner.wait_all(timeout_s=20.0)
+    finally:
+        runner.shutdown()
+    assert (done, errors) == ([], ["episode_output_limit"])
+
+
+@pytest.mark.parametrize("reason", ["timeout", "output", "output_after_exit", "exit", "shutdown"])
 def test_stopping_a_child_also_stops_its_descendants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
@@ -476,12 +533,14 @@ def test_stopping_a_child_also_stops_its_descendants(
         f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, sys.argv[1]])\n"
         "while not os.path.exists(sys.argv[1]): time.sleep(0.01)\n"
         "if sys.argv[2].startswith('output'): print('x' * 5000, flush=True)\n"
-        "if sys.argv[2] != 'output_after_exit': time.sleep(60)"
+        "if sys.argv[2] == 'exit': print('{\"improved\": true}', flush=True)\n"
+        "if not sys.argv[2].endswith('exit'): time.sleep(60)"
     )
+    done: list[bool] = []
     errors: list[str] = []
     runner = pc.SubprocessDispatchRunner(
         {"h": pc.HillConfig("h", "p")},
-        ignore,
+        lambda _h, improved, _w, _e, _d: done.append(improved),
         on_error=lambda _h, _w, _e, _d, text: errors.append(text),
         command_template=(sys.executable, "-c", child, str(pid_file), reason),
         episode_timeout_s=5.0 if reason == "timeout" else 60.0,
@@ -508,7 +567,9 @@ def test_stopping_a_child_also_stops_its_descendants(
         os.kill(pid, signal.SIGKILL)
         raise
     limit = "episode_timeout" if reason == "timeout" else "episode_output_limit"
-    assert errors == ([] if reason == "shutdown" else [limit])
+    assert errors == ([] if reason in ("exit", "shutdown") else [limit])
+    # A normal exit keeps its own result.
+    assert done == ([True] if reason == "exit" else [])
 
 
 def test_child_within_its_limits_is_reported_as_before() -> None:
