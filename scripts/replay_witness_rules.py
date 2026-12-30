@@ -38,8 +38,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
-from swarmlab.contracts import EvidenceLevel, ProblemSpec, Verdict, VerificationReceipt
-from swarmlab.contracts.invariants import TrustedPubkeys
+from swarmlab.contracts import Attempt, EvidenceLevel, ProblemSpec, Verdict, VerificationReceipt
+from swarmlab.contracts.invariants import TrustedPubkeys, receipt_binding_matches
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
@@ -229,13 +229,13 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
         if len(stored) != 1:
             raise ValueError(f"{run}: expected one stored niche archive for policy and baseline")
         envelope: Json = json.loads(stored[0][0])
-        attempts: dict[str, Json] = {}
+        attempts: dict[str, Attempt] = {}
         receipts: dict[str, VerificationReceipt | None] = {}
         for kind, key, body in db.execute(
             "SELECT kind, id, body FROM records WHERE kind IN ('attempts', 'receipts')"
         ):
             if kind == "attempts":
-                attempts[key] = json.loads(body)
+                attempts[key] = Attempt.model_validate_json(body)
             else:
                 receipts[key] = _parse_receipt(body)
         ((raw_problem,),) = db.execute(
@@ -256,7 +256,7 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
     )
     minimize = final.direction == "minimize"
     hill = Hill(run.name, policy, minimize)
-    patches = [a["patch_diff"] for a in attempts.values()]
+    patches = [a.patch_diff for a in attempts.values()]
     hill.counts.update(
         attempts=len(patches),
         exact_repeats=len(patches) - len(set(patches)),
@@ -295,7 +295,8 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
         hill.counts["unmeasured_hostile_receipts"] += sum(
             r.evidence_level >= EvidenceLevel.VERIFIED_ORACLE for r in samples
         )
-        patch: str = attempts[aid]["patch_diff"]
+        attempt = attempts[aid]
+        patch = attempt.patch_diff
         values: list[float] = []
         # Every row, so that a malformed one ends the quorum instead of shrinking it.
         for _, r in rows_read:
@@ -303,6 +304,13 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
                 r is not None
                 and r.verdict is Verdict.PASS
                 and r.security_acceptance
+                and r.attempt_id == attempt.attempt_id == aid
+                and r.problem_id
+                == attempt.problem_id
+                == problem.problem_id
+                == envelope["problem_id"]
+                and problem.base_sha == envelope["base_sha"]
+                and receipt_binding_matches(r, problem, attempt)
                 and _meets(r, floor, trusted_pubkeys)
                 and r.metric_value is not None
                 and r.environment_digest == samples[0].environment_digest
@@ -396,7 +404,7 @@ def load(run: Path, trusted_pubkeys: TrustedPubkeys | None = None) -> Hill:
             batch.niche_insert = result.accepted
         score = candidate.metric if batch.promoted else now.score
         niche_seen = now.niche_seen
-        if stopped or settles_niche(attempts[aid]["metadata"]):
+        if stopped or settles_niche(attempt.metadata):
             niche_seen |= {patch}
         states.append(State(committed, score, archive, now.seen | {patch}, niche_seen))
     if {e.attempt_id for e in archive.entries.values()} != {

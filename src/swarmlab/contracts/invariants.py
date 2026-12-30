@@ -23,9 +23,9 @@ Checked invariants:
    ``VERIFIED_ORACLE``. The Witness imports the same function, so the writer and
    the auditor cannot drift apart. Within that ceiling, a claim above ``LIMITED`` needs the
    signed hostile proof that ``receipt_evidence_supported`` checks, and a receipt that
-   carries any signature or hostile field must verify in full. A patch or command digest
-   on a receipt must be that of its own attempt and problem, because the signature does not
-   cover ``attempt_id``. Whose key signed is only checked if the caller passes
+   carries any signature or hostile field must verify in full. The nonblank replay base must match
+   both attempt and problem. Patch and command digests must match their records; only unsigned
+   receipts at LIMITED or below without hostile fields may omit them. Signer trust requires
    ``trusted_pubkeys``. Every PASS must then be signed by one of them.
 4. **Lineage.** ``parent_attempt_id`` links are acyclic per problem.
 5. **Frontier consistency.** The frontier is replayed deterministically from
@@ -119,15 +119,33 @@ def max_evidence_level(
 def receipt_binding_matches(
     receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt
 ) -> bool:
-    """Whether the patch and command digests on ``receipt``, if any, are those of its attempt.
+    """Match the replay base and both digests independently of signature verification.
 
-    The Witness signs both digests but not ``attempt_id``, so without this check a valid signed
-    receipt could be moved to another attempt. A signature is only valid with both present.
+    Only unsigned evidence at LIMITED or below without hostile fields may omit digests.
     """
-    return receipt.patch_sha256 in (
-        None,
-        sha256_text(attempt.patch_diff),
-    ) and receipt.command_sha256 in (None, sha256_text(shlex.join(problem.verifier.command)))
+    base = receipt.replayed_from_base_sha
+    if (
+        not isinstance(base, str)  # pyright: ignore[reportUnnecessaryIsInstance]  # Unvalidated copies.
+        or not base.strip()
+        or not (base == attempt.base_sha == problem.base_sha)
+    ):
+        return False
+    optional = (
+        receipt.evidence_level <= EvidenceLevel.LIMITED
+        and receipt.signature_hex is None
+        and receipt.signer_pubkey_hex is None
+        and receipt.hostile_set_sha256 is None
+        and receipt.hostile_attestations is None
+    )
+    return (
+        optional
+        if receipt.patch_sha256 is None
+        else receipt.patch_sha256 == sha256_text(attempt.patch_diff)
+    ) and (
+        optional
+        if receipt.command_sha256 is None
+        else receipt.command_sha256 == sha256_text(shlex.join(problem.verifier.command))
+    )
 
 
 def receipt_supported_by(
@@ -395,7 +413,10 @@ def check_ledger_invariants(
             if problem is not None and not receipt_binding_matches(receipt, problem, attempt):
                 bad_receipts.add(rid)
                 audit.add(
-                    "RECEIPT_BINDING_MISMATCH", "receipt", rid, "is for another patch or command"
+                    "RECEIPT_BINDING_MISMATCH",
+                    "receipt",
+                    rid,
+                    "is for another base, patch or command",
                 )
         if receipt.problem_id not in problems_by_id:
             bad_receipts.add(rid)
