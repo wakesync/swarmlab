@@ -672,6 +672,17 @@ def _cancel_on_signals() -> Generator[list[int]]:
             signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
+def _sigchld_error() -> str | None:
+    """Why child exit statuses cannot be trusted, or None. Never changes the disposition.
+
+    If SIGCHLD is ignored or a handler reaps children, Popen can report 0 for a failed command.
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if sigchld is None or signal.getsignal(sigchld) is signal.SIG_DFL:
+        return None
+    return "SIGCHLD must be SIG_DFL to reliably collect gate exit statuses"
+
+
 def _run_with_process_group_timeout(
     cmd: list[str],
     *,
@@ -687,6 +698,9 @@ def _run_with_process_group_timeout(
     with _active_lock:
         if _cancel:
             raise Cancelled
+        # Not an OSError: callers would report that as a gate result or fall back.
+        if (error := _sigchld_error()) is not None:
+            raise RuntimeError(error)
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -1172,6 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
             gates["test"][0].extend(_shard_args(*shard))
         except ValueError as exc:
             parser.error(str(exc))
+    if (sigchld_error := _sigchld_error()) is not None:
+        parser.error(sigchld_error)
     timeout_seconds = _gate_timeout_seconds()
     receipt_dir = ROOT / ".runs" / "gates"
     receipt_dir.mkdir(parents=True, exist_ok=True)

@@ -365,6 +365,151 @@ def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
 
 
+def _patch_sigchld(monkeypatch: pytest.MonkeyPatch, disposition: Callable[[], object]) -> None:
+    """Fake the SIGCHLD disposition. Forbid changing it and starting commands."""
+    real_getsignal, real_signal = signal.getsignal, signal.signal
+
+    def getsignal(signum: int) -> object:
+        return disposition() if signum == signal.SIGCHLD else real_getsignal(signum)
+
+    def set_signal(signum: int, handler: Any) -> object:
+        assert signum != signal.SIGCHLD, "changed the SIGCHLD disposition"
+        return real_signal(signum, handler)
+
+    def popen(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("started a command")
+
+    monkeypatch.setattr(gate.signal, "getsignal", getsignal)
+    monkeypatch.setattr(gate.signal, "signal", set_signal)
+    monkeypatch.setattr(gate.subprocess, "Popen", popen)
+
+
+_NONDEFAULT_SIGCHLD = pytest.mark.parametrize(
+    "disposition",
+    [signal.SIG_IGN, None, signal.default_int_handler],
+    ids=["ignored", "unknown", "custom"],
+)
+
+
+@_NONDEFAULT_SIGCHLD
+def test_main_refuses_nondefault_sigchld_before_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    disposition: object,
+) -> None:
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    _patch_sigchld(monkeypatch, lambda: disposition)
+    with pytest.raises(SystemExit) as exc:
+        gate.main(["lint", "--no-smithers"])
+    assert exc.value.code == 2
+    assert "SIGCHLD must be SIG_DFL" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@_NONDEFAULT_SIGCHLD
+def test_command_refuses_nondefault_sigchld_before_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, disposition: object
+) -> None:
+    locked: list[bool] = []
+
+    def observe() -> object:
+        locked.append(gate._active_lock.locked())
+        return disposition
+
+    def run() -> None:
+        gate._run_with_process_group_timeout(["x"], cwd=tmp_path, env=None, timeout_seconds=1.0)
+
+    _patch_sigchld(monkeypatch, observe)
+    monkeypatch.setattr(gate, "_cancel", False)
+    with pytest.raises(RuntimeError, match="SIGCHLD must be SIG_DFL"):
+        run()
+    assert locked == [True]
+    assert not gate._active and not gate._active_lock.locked()
+    # Cancellation is checked first.
+    monkeypatch.setattr(gate, "_cancel", True)
+    with pytest.raises(gate.Cancelled):
+        run()
+    assert locked == [True]
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_sigchld_changed_after_startup_leaves_no_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, jobs: int
+) -> None:
+    seen: list[object] = []
+
+    def change_after_first() -> object:
+        seen.append(None)
+        return signal.SIG_DFL if len(seen) == 1 else signal.SIG_IGN
+
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_cancel", False)
+    _patch_sigchld(monkeypatch, change_after_first)
+    with pytest.raises(RuntimeError, match="SIGCHLD must be SIG_DFL"):
+        gate.main(["lint", "--no-smithers", "--jobs", str(jobs)])
+    assert len(seen) == 2
+    assert not list((tmp_path / ".runs/gates").iterdir())
+
+
+def test_platform_without_sigchld_still_runs_commands(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(gate.signal, "SIGCHLD")
+    monkeypatch.setattr(gate, "_cancel", False)
+    _capture_commands(monkeypatch, tmp_path, ["lint"])
+    result = gate._run_with_process_group_timeout(
+        [sys.executable, "-c", "raise SystemExit(3)"],
+        cwd=tmp_path,
+        env=None,
+        timeout_seconds=60.0,
+    )
+    assert result == (3, "", "", False)
+
+
+# Runs the gate under a real disposition, in its own interpreter and never in pytest.
+_REAL_SIGCHLD = """
+import os, runpy, signal, sys
+
+def reap(*_):
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+handler = signal.SIG_IGN if sys.argv.pop(1) == "ignored" else reap
+signal.signal(signal.SIGCHLD, handler)
+try:
+    runpy.run_path("scripts/gate.py", run_name="__main__")
+finally:
+    assert signal.getsignal(signal.SIGCHLD) is handler
+"""
+
+
+@pytest.mark.parametrize("kind", ["ignored", "reaper"])
+def test_real_nondefault_sigchld_is_refused_and_preserved(tmp_path: Path, kind: str) -> None:
+    uv = tmp_path / "bin/uv"
+    for directory in (uv.parent, tmp_path / "scripts"):
+        directory.mkdir()
+    shutil.copyfile(ROOT / "scripts/gate.py", tmp_path / "scripts/gate.py")
+    # Every gate command fails, so a pass could only come from a lost exit status.
+    uv.write_text("#!/bin/sh\nexit 1\n")
+    uv.chmod(0o755)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", _REAL_SIGCHLD, kind, "lint", "--no-smithers"],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert proc.stdout == "" and "error: SIGCHLD must be SIG_DFL" in proc.stderr
+    assert not (tmp_path / ".runs").exists()
+
+
 def test_an_exception_in_a_parallel_run_stops_the_other_commands(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
