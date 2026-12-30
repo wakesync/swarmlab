@@ -1252,11 +1252,22 @@ def test_aggregate_fail_closed_attacks(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_merge_git_ignored_sigchld(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+_NONDEFAULT_SIGCHLD = [
+    pytest.param(signal.SIG_IGN, id="ignored"),
+    pytest.param(None, id="unknown"),
+    pytest.param(Mock(), id="custom"),
+]
+
+
+@pytest.mark.parametrize("handler", _NONDEFAULT_SIGCHLD)
+def test_merge_git_nondefault_sigchld(
+    handler: object,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    signals = Mock(SIGCHLD=17, SIG_IGN=signal.SIG_IGN)
-    signals.getsignal.return_value = signal.SIG_IGN
+    signals = Mock(SIGCHLD=17, SIG_DFL=signal.SIG_DFL)
+    signals.getsignal.return_value = handler
     monkeypatch.setattr(mr, "signal", signals)
     run = Mock(side_effect=AssertionError("unexpected git launch"))
     monkeypatch.setattr(subprocess, "run", run)
@@ -1282,10 +1293,10 @@ def test_merge_git_preserves_conflict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, has_sigchld: bool
 ) -> None:
     signals = Mock(
-        spec=["getsignal", "signal", "SIG_IGN", "SIGCHLD"] if has_sigchld else ["signal"]
+        spec=["getsignal", "signal", "SIG_DFL", "SIGCHLD"] if has_sigchld else ["signal"]
     )
     if has_sigchld:
-        signals.SIG_IGN = signal.SIG_IGN
+        signals.SIG_DFL = signal.SIG_DFL
         signals.getsignal.return_value = signal.SIG_DFL
     monkeypatch.setattr(mr, "signal", signals)
     tree = "a" * 40
@@ -4697,7 +4708,9 @@ def test_round6_load_metal_receipt_restores_missing_vs_none_sys_modules_entry(
 
 @pytest.mark.skipif(not hasattr(signal, "SIGCHLD"), reason="POSIX child status")
 @pytest.mark.parametrize("boundary", ["git", "command", "shim"])
-def test_ignored_sigchld_refuses_launch(
+@pytest.mark.parametrize("handler", _NONDEFAULT_SIGCHLD)
+def test_nondefault_sigchld_refuses_launch(
+    handler: object,
     boundary: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4706,11 +4719,11 @@ def test_ignored_sigchld_refuses_launch(
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("must not launch children or change signal handlers")
 
-    def ignored(signum: int) -> int:
+    def disposition(signum: int) -> object:
         assert signum == signal.SIGCHLD
-        return signal.SIG_IGN
+        return handler
 
-    monkeypatch.setattr(signal, "getsignal", ignored)
+    monkeypatch.setattr(signal, "getsignal", disposition)
     monkeypatch.setattr(signal, "signal", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     if boundary == "shim":
@@ -4718,10 +4731,10 @@ def test_ignored_sigchld_refuses_launch(
         with pytest.raises(SystemExit) as exc:
             exec(runner._SUBREAPER_SHIM_CODE, {})
         assert exc.value.code == 126
-        assert "ignored SIGCHLD" in capsys.readouterr().err
+        assert "SIGCHLD must be SIG_DFL" in capsys.readouterr().err
         return
 
-    with pytest.raises(runner.SwarmCIRunnerError, match="ignored SIGCHLD"):
+    with pytest.raises(runner.SwarmCIRunnerError, match="SIGCHLD must be SIG_DFL"):
         if boundary == "git":
             runner._run_git(["status"], repo_dir=tmp_path, timeout_s=5.0)
         else:
