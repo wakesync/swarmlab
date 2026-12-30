@@ -820,10 +820,65 @@ def load_secret_files(paths: Sequence[Path | str]) -> tuple[str, ...]:
     return tuple(found)
 
 
+# How ledger errors begin. A value from the database is often escaped in them, and redaction
+# cannot find a secret then, so only these reasons are shown.
+_LEDGER_REASONS = (
+    "unknown record kind",
+    "corrupt batch of problem",
+    "record id must be non-empty",
+    "record id contains a path separator",
+    "record id contains a parent reference",
+    "record id has unsafe characters",
+    "ledger database busy",
+    "ledger database unavailable",
+    "invalid ledger database",
+)
+# These hold only a path or a limit, never a value from the database.
+_LEDGER_PLAIN = (
+    "unsupported ledger schema in ",
+    "unexpected journal mode in ",
+    "ledger database must not be a symlink: ",
+    "ledger path is not a directory: ",
+    "exported ledger files exceed ",
+    "timed out after ",
+)
+_SQLITE_REASONS = (
+    "Could not decode to UTF-8",
+    "attempt to write a readonly database",
+    "database disk image is malformed",
+    "database is locked",
+    "database or disk is full",
+    "disk I/O error",
+    "file is not a database",
+    "malformed database schema",
+    "no such column",
+    "no such table",
+    "unable to open database file",
+)
+
+
+def _ledger_reason(text: str, secrets: Sequence[str]) -> str:
+    if text.startswith(_LEDGER_PLAIN):
+        return redact_secrets(text, secrets)
+    if text.endswith(" is not stored as bytes"):
+        return "a record or niche archive is not stored as bytes"
+    for reason in _LEDGER_REASONS:
+        if text.startswith(reason):
+            detail = text.removeprefix(f"{reason}: ")
+            return ": ".join(
+                [reason, *(known for known in _SQLITE_REASONS if detail.startswith(known))]
+            )
+    return "damaged or unreadable ledger"
+
+
 def _safe_error(
     exc: Exception, secrets: Sequence[str], path_names: Collection[str] | None
 ) -> Exception:
-    """A new error without cause, context or configured secrets.
+    """A new error without cause or context.
+
+    The text of a ledger error without an errno becomes a fixed reason, in some cases with a
+    path. In paths and in all other texts, configured secrets are masked as ``redact_secrets``
+    finds them, so not in an escaped or changed form.
 
     It keeps the errno, and the type if that is a built-in ``OSError`` or one of the types
     listed here, the most specific first. Any other type becomes the base that is listed.
@@ -834,6 +889,8 @@ def _safe_error(
             if isinstance(exc, known):
                 kind = known
                 break
+        if exc.errno is None and isinstance(exc, LedgerUnavailableError):
+            return kind(_ledger_reason(str(exc), secrets))
         if exc.errno is None:
             return kind(redact_secrets(str(exc), secrets))
         reason, path = redact_secrets(exc.strerror or "os error", secrets), exc.filename
@@ -851,17 +908,22 @@ def _safe_error(
         *(QuarantineLimitError, _DuplicateField, JSONNestingError, RecursionError, RuntimeError),
     )
     kind = next((known for known in kinds if isinstance(exc, known)), ValueError)
+    if isinstance(exc, LedgerError | LedgerDatabaseError):
+        return kind(_ledger_reason(str(exc), secrets))
+    if str(exc).startswith("invalid literal for int()"):  # The position of a ledger stop.
+        return kind("a stored number is not an integer")
     return kind(redact_secrets(str(exc), secrets))
 
 
 def call_with_safe_errors[T](
     run: Callable[[], T], secrets: Sequence[str], path_names: Collection[str] | None = None
 ) -> T:
-    """Run a reader. No error shows a configured secret, also not in its cause or context.
+    """Run a reader. Replace its errors as in ``_safe_error``.
 
     ``secrets`` is read when an error occurs, so ``run`` can add to it. Until all secrets are
     known, a path can hold one: with ``path_names`` only these file names are shown.
-    Types that no reader raises with input data, such as ``TypeError``, pass unchanged.
+    Other types, such as ``TypeError``, pass unchanged. No reader is known to raise one with
+    input data in its text.
     """
     try:
         return run()

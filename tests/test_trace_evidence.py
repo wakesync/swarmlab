@@ -9,6 +9,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
@@ -2227,7 +2229,7 @@ BATCH = "INSERT INTO batches VALUES (1, 'publication', ?, 'attempt', ?, '{}')"
 DAMAGED: dict[str, tuple[tuple[str, tuple[object, ...]], type[Exception], str]] = {
     "kind": ((RECORD, (f"legacy-{SECRET}", "a")), LedgerIntegrityError, "unknown record kind"),
     # The secret is only in the ValidationError that this error had as its cause.
-    "cause": ((BATCH, ("problem", SECRET)), LedgerIntegrityError, "corrupt batch of problem 'prob"),
+    "cause": ((BATCH, ("problem", SECRET)), LedgerIntegrityError, "corrupt batch of problem$"),
     "problem": ((BATCH, (SECRET, "{")), LedgerIntegrityError, "corrupt batch of problem"),
     "id": ((RECORD, ("attempts", f"../{SECRET}")), UnsafeRecordIdError, "path separator"),
     "table": (("DROP TABLE records", ()), ledger_db.LedgerUnavailableError, "unavailable"),
@@ -2334,3 +2336,122 @@ def test_the_bridge_cli_does_not_call_a_bug_a_usage_error(
         with pytest.raises(SystemExit) as stopped:
             corpus_bridge.main(argv)
         assert stopped.value.code == 2 and SECRET not in capsys.readouterr().err
+
+
+# Each has the ASCII part STEM, which stays readable in every escaped or changed form.
+STEM = "zqxv"
+ODD_SECRETS = {
+    "non-ascii": f"{STEM}\u00e9\u00df-key",
+    "backslash": f"{STEM}\\x-key",
+    "control": f"{STEM}\x07-key",
+}
+STOPS = (
+    ("UPDATE meta SET value = '2'", ()),
+    ("CREATE TABLE stops (seq, body)", ()),
+)
+NICHE = "INSERT INTO niches VALUES (?, 'text')"
+STOP = "INSERT INTO stops VALUES (?, x'00')"
+type DbRow = tuple[str, tuple[object, ...]]
+PLACES: dict[str, tuple[Callable[[object], list[DbRow]], type[Exception], str]] = {
+    "kind": (lambda v: [(RECORD, (v, "a"))], LedgerIntegrityError, "unknown record kind"),
+    "record id": (lambda v: [(RECORD, ("attempts", v))], UnsafeRecordIdError, "record id "),
+    "problem": (lambda v: [(BATCH, (v, "{"))], LedgerIntegrityError, "corrupt batch of problem"),
+    "problem id": (lambda v: [(BATCH, (v, '["x"]'))], UnsafeRecordIdError, "record id "),
+    "receipts": (lambda v: [(BATCH, ("p", v))], LedgerIntegrityError, "corrupt batch of problem"),
+    "niche": (lambda v: [(NICHE, (v,))], LedgerIntegrityError, "a record or niche archive is not"),
+    "stop": (lambda v: [*STOPS, (STOP, (v,))], ValueError, "a stored number is not an integer"),
+    "undecodable": (
+        lambda v: [
+            (
+                "INSERT INTO records VALUES (CAST(? AS TEXT), 'a', x'')",
+                ((v if isinstance(v, bytes) else str(v).encode()) + b"\xff",),
+            )
+        ],
+        ledger_db.LedgerUnavailableError,
+        "ledger database unavailable: Could not decode to UTF-8",
+    ),
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("name", ODD_SECRETS)
+@pytest.mark.parametrize("blob", [False, True])
+@pytest.mark.parametrize("from_file", [False, True])
+def test_no_form_of_a_stored_secret_is_in_a_ledger_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    place: str,
+    name: str,
+    blob: bool,
+    from_file: bool,
+) -> None:
+    secret, (rows, kind, reason) = ODD_SECRETS[name], PLACES[place]
+    run = ledger_db_run(tmp_path / "run", *rows(secret.encode() if blob else secret))
+    file, out = tmp_path / "secrets", tmp_path / "out.jsonl"
+    file.write_text(secret + "\n", encoding="utf-8")
+    options: Row = {"extra_secrets_files": (file,)} if from_file else {"extra_secrets": (secret,)}
+    config = HarvestConfig(**options)
+    for call in (
+        lambda: harvest_run(run, config),
+        lambda: harvest_runs([run], config),
+        lambda: harvest_to_jsonl([run], out, config),
+    ):
+        with pytest.raises(kind) as caught:
+            call()
+        assert type(caught.value) is kind and str(caught.value).startswith(reason)
+        assert STEM not in chain(caught.value)
+    flag = ["--secrets-file", str(file)] if from_file else ["--extra-secret", secret]
+    ends: tuple[type[BaseException], ...] = (kind, SystemExit)
+    usage = issubclass(kind, ValueError)
+    with pytest.raises(ends) as stopped:
+        trace_harvester.main(["--run-dir", str(run), "--out", str(out), *flag])
+    shown = capsys.readouterr()
+    assert STEM not in chain(stopped.value) + shown.out + shown.err
+    assert reason in (shown.err if usage else str(stopped.value)) and not out.exists()
+    assert isinstance(stopped.value, SystemExit) is usage
+
+
+def test_the_harvester_cli_ends_with_a_safe_traceback(tmp_path: Path) -> None:
+    secret = ODD_SECRETS["non-ascii"]
+    run = ledger_db_run(tmp_path / "run", (RECORD, (secret.encode(), "a")))
+    (tmp_path / "secrets").write_text(secret, encoding="utf-8")
+    command = [sys.executable, "-B", "-m", "swarmlab.rlvr.trace_harvester", "--run-dir", str(run)]
+    command += ["--out", str(tmp_path / "out"), "--secrets-file", str(tmp_path / "secrets")]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 1 and STEM not in done.stdout + done.stderr
+    assert done.stderr.startswith("Traceback")
+    assert done.stderr.endswith("LedgerIntegrityError: unknown record kind\n")
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (LedgerIntegrityError(f"new text {STEM}"), "damaged or unreadable ledger"),
+        (ledger_db.LedgerDatabaseError(STEM), "damaged or unreadable ledger"),
+        (ledger_db.LedgerUnavailableError(STEM), "damaged or unreadable ledger"),
+        (LedgerIntegrityError(f"record {STEM} declares id"), "damaged or unreadable ledger"),
+        (
+            LedgerIntegrityError(f"record {STEM} is not stored as bytes"),
+            "a record or niche archive is not stored as bytes",
+        ),
+        (
+            ledger_db.LedgerUnavailableError(f"ledger database unavailable: {STEM}"),
+            "ledger database unavailable",
+        ),
+        (
+            ledger_db.LedgerDatabaseError("invalid ledger database: file is not a database"),
+            "invalid ledger database: file is not a database",
+        ),
+        (
+            ledger_db.LedgerDatabaseError("unsupported ledger schema in /data/ledger.sqlite3"),
+            "unsupported ledger schema in /data/ledger.sqlite3",
+        ),
+    ],
+)
+def test_only_known_reasons_of_a_ledger_error_are_shown(error: Exception, shown: str) -> None:
+    def fail() -> None:
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        trace_harvester.call_with_safe_errors(fail, ("unrelated",))
+    assert str(caught.value) == shown
