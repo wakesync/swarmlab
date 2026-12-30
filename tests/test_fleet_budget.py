@@ -99,7 +99,8 @@ def test_crash_edges(tmp_path: Path, operation: str, edge: str) -> None:
         config = fleet_config(tmp_path / str(step), None)
 
         def crash(config: Any = config, step: int = step) -> None:
-            meter = FleetRunner(config).budget
+            meter = FleetRunner(config)._budget
+            meter.take_over()
             if operation != "reserve":
                 assert meter.reserve(0.75)
             count = 0
@@ -187,7 +188,8 @@ def test_cap_changes_and_live_ownership(tmp_path: Path) -> None:
     config = fleet_config(tmp_path, None)
     one = FleetRunner(config).budget
     assert one.reserve(0.8)
-    two = FleetRunner(replace(config, max_budget_usd=0.6)).budget
+    two = FleetRunner(replace(config, max_budget_usd=0.6))._budget
+    two.take_over()
     assert two.spent_usd == 0.8 and two.held_calls == 1 and two.exhausted
     assert not one.reserve(0.01)
     with pytest.raises(FleetBudgetError):
@@ -652,6 +654,7 @@ def test_bad_status_guidance(tmp_path: Path, text: str, monkeypatch: pytest.Monk
 def test_read_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = fleet_config(tmp_path, None)
     meter = FleetRunner(config)._budget
+    meter.take_over()
     assert fleet_budget._READ_TIMEOUT_S == 2 and fleet_budget.STARTUP_LOCK_TIMEOUT_S == 60
     real = sqlite3.connect
     timeouts: list[float] = []

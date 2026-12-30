@@ -81,7 +81,12 @@ from swarmlab.cluster.fleet_board import (
     board_node_id,
     board_slug,
 )
-from swarmlab.cluster.fleet_budget import FleetBudget, FleetBudgetError
+from swarmlab.cluster.fleet_budget import (
+    RUNNER_REPLACED,
+    FleetBudget,
+    FleetBudgetError,
+    TakeoverError,
+)
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
     board_post_event,
@@ -126,6 +131,7 @@ from swarmlab.contracts import (
     canonical_sha256,
     sha256_text,
 )
+from swarmlab.contracts.board import RunnerReplacedError
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
 from swarmlab.contracts.harness_policy import HarnessPolicy, load_harness_policy
 from swarmlab.contracts.ledger_db import (
@@ -175,6 +181,7 @@ from swarmlab.harness.live_agent import (
     NicheReference,
     NicheUpdate,
     OpenAICompatibleLLMClient,
+    RemoteVerifyResult,
     RemoteWorkerClient,
     ReplayDeferred,
     RepoSource,
@@ -272,11 +279,13 @@ _STATUS_LOCK_TIMEOUT_S = 2.0
 _FINAL_BUDGET_TIMEOUT = "final budget snapshot unavailable"
 _FINAL_BUDGET_INVALID = "invalid final budget record"
 _SHARED_STATUS_ERROR = "shared_status_unavailable"
+_REPLACED_RETRIES = 8  # The eighth ends the attempt. Per attempt, on top of the time limit.
 _STATUS_RUNS_KEPT = 32
 _JAIL_ERROR = (
     "verified_oracle requires an independent healthy Witness reporting jailed_verify=true "
     "on /v1/health; start the Witness with --jailed-verify and check --witness-host"
 )
+_STRONG_REASONS = (_JAIL_ERROR, "cluster budget overrun", RUNNER_REPLACED)  # Strongest first.
 
 
 @dataclass(frozen=True)
@@ -1824,6 +1833,10 @@ class _Admission:
     vm_id: str
     reservation: WitnessReservation
     accepted: bool = False  # The number is spent and must not be returned.
+    begun: bool = False  # A verify request for the patch left while this runner was current.
+    complete: bool = False  # All required replies are in. Only the ledger write is left.
+    cut: bool = False  # Begun, then ended by the time limit after a replacement.
+    retries: int = 0  # Failed verify requests plus failovers after the replacement.
     lease: GatewaySlotLease | None = None
     node: NodeState | None = None
     witness: NodeState | None = None
@@ -1834,6 +1847,21 @@ class _Admission:
     board_notes: str = ""
     board_post_seqs: tuple[int, ...] = ()
     board_post_hashes: tuple[str, ...] = ()
+
+
+@dataclass
+class _DispatchedWitness(RemoteWorkerClient):
+    """Runs ``dispatch`` around each verify request, below every lane and permit wait."""
+
+    client: RemoteWorkerClient
+    dispatch: Callable[[], contextlib.AbstractContextManager[None]]
+
+    def health(self) -> WorkerHealth:
+        return self.client.health()
+
+    def verify(self, *args: Any, **kwargs: Any) -> RemoteVerifyResult:
+        with self.dispatch():
+            return self.client.verify(*args, **kwargs)
 
 
 @dataclass
@@ -1919,6 +1947,10 @@ class FleetRunner:
         if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
         self._stop = threading.Event()
+        # These only ever move one way.
+        self._replaced = False
+        self._forced = False  # Outranks the exception for completed verifications.
+        self._drain_end = math.inf  # Monotonic. After a replacement, the end of all waits.
         self._launch_done = threading.Event()
         self._lock = threading.RLock()
         # Serializes ledger read, frontier snapshot, in-memory write, change check,
@@ -2184,6 +2216,9 @@ class FleetRunner:
         with self._lock:
             if self._phase == "stopped":
                 return
+            # An ordinary drain ends like a force, also for a replacement noticed later.
+            self._forced = self._forced or not self._replaced
+            self._drain_end = min(self._drain_end, time.monotonic())
             # First: every replay wait polls it, so no failure below can strand one.
             self._cancel_replay.set()
             self._phase = lifecycle.drain(self._phase, stop=True, force=True)
@@ -2191,27 +2226,30 @@ class FleetRunner:
         if self._gateway_slots is not None:
             self._gateway_slots.stop()
 
-    def _begin_drain(self) -> None:
+    def _begin_drain(self) -> Exception | None:
         unbounded = False
         try:
             with self._lock:
                 if (
-                    self._replays is None
+                    (self._replays is None and not self._replaced)
                     or self._phase != "draining_stop"
                     or self._drain_timer is not None
                 ):
                     return
                 unbounded = True
-                timer = threading.Timer(self._config.witness_drain_s, self._cancel_waiters)
+                now = time.monotonic()
+                self._drain_end = min(self._drain_end, now + self._config.witness_drain_s)
+                timer = threading.Timer(self._drain_end - now, self._cancel_waiters)
                 timer.daemon = True
                 timer.start()
                 self._drain_timer = timer
                 unbounded = False
         except Exception as exc:
-            logging.getLogger(__name__).error("Drain timer failed, cancelling now: %r", exc)
+            return exc
         finally:
-            if unbounded:
+            if unbounded and not self._replaced:  # Else the clock ends every wait.
                 self._cancel_waiters()  # Nobody else would.
+        return None
 
     @contextlib.contextmanager
     def _stop_on_error(
@@ -2229,10 +2267,28 @@ class FleetRunner:
                 self.stop(reason)
             raise
 
+    def _is_replaced(self, *, known: bool = False, log: bool = True) -> bool:
+        """The only place that sets the flag, once and for all. The time limit counts from here."""
+        try:
+            if not self._replaced and (known or self._budget.replaced()):
+                with self._lock:
+                    end = time.monotonic() + self._config.witness_drain_s
+                    self._drain_end = min(self._drain_end, end)
+                    self._replaced = True
+        except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
+            if log:  # Unknown. reserve() and the first verify request decide.
+                logging.getLogger(__name__).warning("Budget stop check skipped: %s", exc)
+        return self._replaced
+
     def stop(self, reason: str = "stopped", *, cancel_replays: bool = False) -> None:
+        if not cancel_replays:  # Before the stop is visible, so every notice has one effect.
+            self._is_replaced(known=reason == RUNNER_REPLACED, log=False)
         with self._lock:
             if self._phase == "stopped":
                 return
+            if self._replaced:
+                reason = lifecycle.reason_after(reason, RUNNER_REPLACED, *_STRONG_REASONS)
+            self._forced = self._forced or cancel_replays
             self._stop.set()
             self._launch_done.set()
             if cancel_replays:
@@ -2240,7 +2296,7 @@ class FleetRunner:
             self._scout_done.notify_all()
             try:
                 self._summary.stop_reason = lifecycle.reason_after(
-                    self._summary.stop_reason, reason, _JAIL_ERROR
+                    self._summary.stop_reason, reason, *_STRONG_REASONS
                 )
                 self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
             except BaseException:
@@ -2249,7 +2305,7 @@ class FleetRunner:
             escalated = self._phase == "escalated"
         try:
             # Before the wakeup: only this bounds the wait for a replay permit.
-            self._begin_drain()
+            error = self._begin_drain()
         finally:
             self._pool.wake_waiters()
         # Signal dispatch runs on a worker, outside the runner lock.
@@ -2258,6 +2314,11 @@ class FleetRunner:
                 self._gateway_slots.stop()
             else:
                 self._gateway_slots.close_admission()
+
+        if error is not None:  # Last: a log handler may raise.
+            with contextlib.suppress(Exception):
+                then = "the time limit still holds" if self._replaced else "cancelling now"
+                logging.getLogger(__name__).error("Drain timer failed, %s: %r", then, error)
 
     # -- frontier ---------------------------------------------------------
 
@@ -2593,6 +2654,8 @@ class FleetRunner:
         try:
             timeout = STARTUP_LOCK_TIMEOUT_S if final else _STATUS_LOCK_TIMEOUT_S
             with transaction(self._config.ledger_root, write=True, timeout=timeout):
+                if self._budget.replaced():
+                    return  # The shared copy belongs to the successor.
                 self._merge_best(path, status)
                 self._replace_status(path, status)
         except OSError as exc:
@@ -2814,6 +2877,9 @@ class FleetRunner:
     def _admit(self, own: _Admission, slot: str) -> bool:
         """Reserve everything one episode needs, or return False if it cannot start."""
         stopped = self._stop.is_set
+        if self._is_replaced():
+            self.stop(RUNNER_REPLACED)
+            return False
         strict = own.reservation.require_jailed
         if strict and not self._pool.has_jailed_witness(
             self._config.acquire_timeout_s, stopped=stopped
@@ -2870,6 +2936,8 @@ class FleetRunner:
             self.stop(
                 "board integrity failure"
                 if isinstance(exc, BoardIntegrityError)
+                else RUNNER_REPLACED
+                if isinstance(exc, RunnerReplacedError)
                 else f"board unavailable: {type(exc).__name__}"
             )
             if not isinstance(exc, Exception):
@@ -2899,7 +2967,67 @@ class FleetRunner:
                 self._cancel_replay if self._replays or self._witness_admission else self._stop
             )
 
-            cancelled = replay_stop.is_set
+            def expired() -> bool:
+                over = self._replaced and time.monotonic() >= self._drain_end
+                if over and own.begun and not (own.complete or self._forced):
+                    own.cut = True
+                return over
+
+            def cancelled() -> bool:
+                """For every wait on a lane, permit or witness. No lock, no database."""
+                if expired() or self._cancel_replay.is_set():
+                    return True
+                return not own.begun if self._replaced else replay_stop.is_set()
+
+            def may_not_publish() -> bool:
+                """Also polled every 25 ms during a request, and again before its reply counts."""
+                over = expired()
+                return not lifecycle.may_publish(
+                    cancelled=self._forced or (self._cancel_replay.is_set() and not self._replaced),
+                    # Without a request the budget decides, under the ledger lock.
+                    replaced=self._replaced
+                    or (own.complete and not own.begun and self._budget.replaced()),
+                    begun=own.begun,
+                    expired=over,
+                    complete=own.complete,
+                )
+
+            def completed(attempt: Attempt, status: str) -> NicheUpdate:
+                """The harness asks once, after the last reply and before the ledger write."""
+                update: NicheUpdate = (
+                    self._niche_update(attempt, status)
+                    if self._config.niche_archive
+                    else lambda _db, _candidate: None
+                )
+                own.complete = True
+                return update
+
+            def count_retry() -> None:
+                """Before a failover acquires, and after a request failed."""
+                if self._replaced:
+                    own.retries += 1
+                    if own.retries >= _REPLACED_RETRIES:
+                        raise ReplayDeferred
+
+            @contextlib.contextmanager
+            def dispatch() -> Generator[None]:
+                first = not own.begun
+                try:
+                    if first and self._budget.replaced(timeout=STARTUP_LOCK_TIMEOUT_S):
+                        self.stop(RUNNER_REPLACED)
+                except FleetBudgetError as exc:
+                    raise ReplayDeferred from exc  # Damaged. Never an error receipt.
+                # An ordinary stop does not end an attempt that already has its witness.
+                if expired() or self._cancel_replay.is_set() or (first and self._replaced):
+                    raise ReplayDeferred
+                own.begun = True
+                try:
+                    yield
+                except WorkerError as exc:
+                    if first and exc.status == 429:
+                        own.begun = False  # Refused before execution.
+                    count_retry()
+                    raise
 
             rejected: set[str] = set()
 
@@ -2915,6 +3043,7 @@ class FleetRunner:
 
             def retry_witness(end: float) -> RemoteWorkerClient:
                 assert own.witness is not None
+                count_retry()
                 rejected.add(own.witness.url)
                 self._release_witness(own, failed=True)
                 remaining = min(self._config.acquire_timeout_s, end - time.monotonic())
@@ -3030,7 +3159,7 @@ class FleetRunner:
                             own.witness = self._pool.wait_for_lane(
                                 node,
                                 self._config.acquire_timeout_s,
-                                replay_stop.is_set,
+                                cancelled,
                                 deadline_s=(
                                     min(
                                         self._config.witness_admission_timeout_s,
@@ -3102,7 +3231,10 @@ class FleetRunner:
                             break
                         remaining = deadline - time.monotonic()
                         if len(hosts) < 2 and (not health or not health.ok) and remaining > 0:
-                            if replay_stop.wait(min(0.5, remaining)):
+                            # The stop event stays set after a replacement and would spin.
+                            event = self._cancel_replay if self._replaced else replay_stop
+                            event.wait(min(0.5, remaining))
+                            if cancelled():
                                 raise ReplayDeferred
                             continue
                         rejected.add(own.witness.url)
@@ -3118,6 +3250,7 @@ class FleetRunner:
                             )
                         ):
                             break
+                        count_retry()
                         with self._stop_on_error("witness reservation failed"):
                             own.witness = self._pool.acquire_witness(
                                 node,
@@ -3140,7 +3273,9 @@ class FleetRunner:
                         if fresh is not None
                         else self._pool.pinned_witness_pubkey(own.witness.reserved_daemon)
                     )
-                raw_client = own.witness.client if own.witness is not None else node.client
+                raw_client = _DispatchedWitness(
+                    own.witness.client if own.witness is not None else node.client, dispatch
+                )
                 if self._witness_admission is not None:
                     target = own.witness if own.witness is not None else node
                     host_key = (
@@ -3293,9 +3428,7 @@ class FleetRunner:
                     limits=self._config.limits,
                     shape=self._config.shape,
                     witness_shape=self._config.witness_shape,
-                    replay_cancelled=lambda: (
-                        not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
-                    ),
+                    replay_cancelled=may_not_publish,
                     source=task.source,
                     budget=self._budget,
                     tool_mode=self._config.tool_mode,
@@ -3321,11 +3454,9 @@ class FleetRunner:
                         if self._config.referee_hook_factory is not None
                         else self._config.referee_hook
                     ),
-                    niche_reference=(
-                        self._niche_reference_for_patch if self._config.niche_archive else None
-                    ),
+                    niche_reference=self._niche_reference_for_patch,
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
-                    niche_update=self._niche_update if self._config.niche_archive else None,
+                    niche_update=completed,
                     futility_stop=self._config.witness_futility_stop,
                     harness_policy=self._config.harness_policy,
                     escalation_llm=escalation_llm,
@@ -3467,7 +3598,7 @@ class FleetRunner:
                     claimed = True
                 try:
                     try:
-                        if self._cancel_replay.is_set():
+                        if self._cancel_replay.is_set() or self._replaced:
                             raise ReplayDeferred
                         job()
                     except ReplayDeferred:
@@ -3511,7 +3642,7 @@ class FleetRunner:
                 with self._lock:
                     self._waiting += 1
                 try:
-                    while not self._cancel_replay.is_set():
+                    while not (self._cancel_replay.is_set() or self._replaced):
                         with self._stop_on_error("replay permit failed"):
                             acquired = self._capacity.acquire(timeout=0.05)
                         if acquired:
@@ -3568,6 +3699,11 @@ class FleetRunner:
         self, problem: ProblemSpec, own: _Admission, outcome: LiveRunOutcome, failed: bool
     ) -> LiveRunOutcome:
         board_failed = False
+        if own.cut:
+            outcome.error = (
+                "begun verification cut off after a runner replacement: --witness-drain-s "
+                f"{self._config.witness_drain_s:g} reached; raise it if your checks run longer"
+            )
         try:
             if own.board_episode is not None:
                 self._board_after(own, problem.problem_id, outcome, failed=failed)
@@ -3578,6 +3714,10 @@ class FleetRunner:
             # Preserve the outcome and budget stop reason before the board
             # exception reaches future.result(). Stop sibling workers too.
             self._account(problem, outcome, own=own)
+            if own.cut:
+                self._cancel_waiters()  # First, even if the timer is late.
+                with contextlib.suppress(Exception):
+                    logging.getLogger(__name__).error("%s: %s", own.rollout_id, outcome.error)
             self._budget_stop_check(outcome)
             if board_failed:
                 self.stop("board finalization failed")
@@ -3930,11 +4070,7 @@ class FleetRunner:
         with self._lock:
             damaged = isinstance(exc, FleetBudgetError)
             self._summary.note_infrastructure("invalid_budget_record" if damaged else exc.reason)
-            if self._summary.stop_reason not in (
-                _JAIL_ERROR,
-                "cluster budget overrun",
-                _FINAL_BUDGET_INVALID,
-            ):
+            if self._summary.stop_reason not in (*_STRONG_REASONS, _FINAL_BUDGET_INVALID):
                 self._summary.stop_reason = (
                     _FINAL_BUDGET_INVALID if damaged else _FINAL_BUDGET_TIMEOUT
                 )
@@ -3955,11 +4091,11 @@ class FleetRunner:
             previous = self._summary.stop_reason
             if not previous and self._summary.slot_failures:
                 previous = f"worker {self._summary.slot_failures[0]}"
-            if previous == _JAIL_ERROR or (previous and reason != "cluster budget overrun"):
-                return
+            reason = lifecycle.reason_after(previous, reason, *_STRONG_REASONS)
             self._summary.stop_reason = reason
         if previous and previous != reason:
-            logging.getLogger(__name__).error("Final overrun replaces stop reason: %s", previous)
+            what = reason.removeprefix("cluster budget ")
+            logging.getLogger(__name__).error("Final %s replaces stop reason: %s", what, previous)
 
     def _end_reason(self) -> str:
         """Why a run ended that nobody stopped."""
@@ -3973,7 +4109,11 @@ class FleetRunner:
     def run(self) -> FleetSummary:
         config = self._config
         # Board first: a wrong key or foreign database fails closed before any thread starts.
-        self._board_start()
+        try:
+            self._board_start()
+        except RunnerReplacedError:
+            self._apply_final_budget(RUNNER_REPLACED)  # stop() does nothing after a run().
+            return self._summary
         try:
             if config.telemetry_db is not None:
                 self._seed_frontier_step(config.telemetry_db)
@@ -4187,13 +4327,14 @@ class FleetRunner:
         return 0.75 * cfg.board.lease_ttl_s + extra
 
     def _board_start(self) -> None:
-        config = self._config.board
+        epoch = self._budget.take_over()
+        config = self._budget.board
         if config is None or self._board is not None:
             return
         if self._witness_admission is not None:
             self._board_window_s = self._board_admission_window()
             config = replace(config, lease_ttl_s=self._board_window_s + 0.25 * config.lease_ttl_s)
-        self._board = FleetBoard(config, self._config.run_id, sanitize_untrusted_hint)
+        self._board = FleetBoard(config, self._config.run_id, sanitize_untrusted_hint, epoch=epoch)
 
     def _board_stop(self) -> None:
         board, self._board = self._board, None
@@ -4402,6 +4543,8 @@ class FleetRunner:
         # wait for the database while holding the archive lock here.
         try:
             with transaction(self._config.ledger_root, write=True) as db:
+                if self._budget.replaced():
+                    return
                 name, archive = self._stored_niche(db)
                 if archive.get_by_attempt_id(reservation.attempt_id) is None:
                     return
@@ -4718,7 +4861,9 @@ class FleetRunner:
             try:
                 self._pool.schedule_health()
                 self.write_status()
-            except OSError:
+                if self._is_replaced():
+                    self.stop(RUNNER_REPLACED)  # Also starts the limit after an earlier stop.
+            except (OSError, FleetBudgetError):
                 continue
 
     # -- dashboard endpoint ----------------------------------------------
@@ -5937,6 +6082,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with _dispatch_signals(runner):
             summary = runner.run()
+    except TakeoverError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     except Exception as exc:
         reason = lock_timeout(exc)
         if reason is None:
@@ -5957,8 +6105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # ceiling violation as a successful completion to the caller.
     return (
         1
-        if summary.stop_reason
-        in ("cluster budget overrun", _FINAL_BUDGET_TIMEOUT, _FINAL_BUDGET_INVALID)
+        if summary.stop_reason in (*_STRONG_REASONS, _FINAL_BUDGET_TIMEOUT, _FINAL_BUDGET_INVALID)
         else 0
     )
 
