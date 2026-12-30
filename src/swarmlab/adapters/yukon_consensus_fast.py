@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from dataclasses import replace
 from pathlib import Path
 
@@ -145,6 +147,8 @@ def validate_candidate_patch(patch_diff: str) -> PatchGuardResult:
 
     This is early feedback. The wrapper checks the whole patched tree again.
     """
+    if len(patch_diff) > 1048576 or patch_diff.count("\n") > 65536:
+        return PatchGuardResult(False, (), "oversized patch")
     result = inspect_unified_diff(patch_diff, ALLOWED_PATHS, FROZEN_PATHS)
     if result.ok:
         for path in result.touched_paths:
@@ -171,15 +175,39 @@ def verify_yukon_consensus_fast_pack(pack_dir: Path, lock_path: Path) -> None:
     """Check that the pack holds exactly the pinned files, byte for byte."""
     lock = render_yukon_consensus_fast_lock().encode()
     expected = {**FILE_SHA256, "lock.json": hashlib.sha256(lock).hexdigest()}
-    if pack_dir.is_symlink() or not pack_dir.is_dir() or lock_path != pack_dir / "lock.json":
+    if (
+        any(p.is_symlink() for p in pack_dir.parents)
+        or pack_dir.is_symlink()
+        or not pack_dir.is_dir()
+        or lock_path != pack_dir / "lock.json"
+    ):
         raise YukonConsensusFastError("pack is not a real directory with its own lock.json")
-    if {entry.name for entry in pack_dir.iterdir()} != set(expected):
+    with os.scandir(pack_dir) as entries:
+        unexpected = any(entry.name not in expected for entry in entries)
+    if unexpected:
         raise YukonConsensusFastError(f"{PACK_ID} must contain exactly {sorted(expected)}")
     for name, digest in expected.items():
         path = pack_dir / name
         if path.is_symlink() or not path.is_file():
             raise YukonConsensusFastError(f"not a regular file: {name}")
-        with path.open("rb") as stream:
+        info = path.lstat()
+        if (
+            info.st_nlink != 1
+            or info.st_size > MAX_PACK_FILE_BYTES
+            or not stat.S_ISREG(info.st_mode)
+        ):
+            raise YukonConsensusFastError(f"linked or oversized file: {name}")
+        with open(
+            path,
+            "rb",
+            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+        ) as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise YukonConsensusFastError("file changed during verification")
             data = stream.read(MAX_PACK_FILE_BYTES + 1)
-        if hashlib.sha256(data).hexdigest() != digest:
+        if (
+            len(data) > MAX_PACK_FILE_BYTES
+            or data.count(b"\n") > 65536
+            or hashlib.sha256(data).hexdigest() != digest
+        ):
             raise YukonConsensusFastError(f"{name} differs from its pinned digest")

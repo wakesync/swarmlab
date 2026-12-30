@@ -495,6 +495,51 @@ COMMIT_GOLF_TRACKS: dict[str, CommitGolfTrackSpec] = {
 }
 
 
+def _bounded_text(text: str, limit: int) -> bool:
+    if len(text) > limit or text.count("\n") > 131072:
+        return False
+    try:
+        return len(text.encode()) <= limit
+    except UnicodeEncodeError:
+        return False
+
+
+def _entries(root: Path, limit: int) -> list[Path]:
+    if any(parent.is_symlink() for parent in root.parents):
+        raise YukonCommitGolfError("symlink in directory path")
+    pending = [root]
+    entries: list[Path] = []
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as children:
+            for child in children:
+                path = Path(child.path)
+                if len(entries) >= limit or len(path.relative_to(root).parts) > 32:
+                    raise YukonCommitGolfError("directory exceeds entry or depth limit")
+                entries.append(path)
+                if child.is_dir(follow_symlinks=False):
+                    pending.append(path)
+    return sorted(entries)
+
+
+def _check_json(value: object, depth: int = 0) -> int:
+    if depth > 32:
+        raise YukonCommitGolfError("excessive JSON nesting")
+    count = 1
+    if isinstance(value, dict):
+        obj = cast(dict[str, object], value)
+        if len(obj) > 256 or any(len(k) > 256 for k in obj):
+            raise YukonCommitGolfError("JSON key limit exceeded")
+        count += sum(_check_json(v, depth + 1) for v in obj.values())
+    elif isinstance(value, list):
+        count += sum(_check_json(v, depth + 1) for v in cast(list[object], value))
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise YukonCommitGolfError("non-finite JSON number")
+    if count > 4096:
+        raise YukonCommitGolfError("JSON node limit exceeded")
+    return count
+
+
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -508,6 +553,10 @@ def _parse_json_object(
     label: str,
     max_bytes: int = MAX_SCORE_JSON_BYTES,
 ) -> dict[str, object]:
+    if len(raw) > max_bytes:
+        raise YukonCommitGolfError(f"{label} exceeds {max_bytes} bytes")
+    if isinstance(raw, str) and not _bounded_text(raw, max_bytes):
+        raise YukonCommitGolfError(f"{label} invalid UTF-8 or exceeds limits")
     data = raw.encode("utf-8") if isinstance(raw, str) else raw
     if len(data) > max_bytes:
         raise YukonCommitGolfError(f"{label} exceeds {max_bytes} bytes")
@@ -515,6 +564,9 @@ def _parse_json_object(
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise YukonCommitGolfError(f"{label} is not valid UTF-8") from exc
+
+    if text.count("\n") > 8192:
+        raise YukonCommitGolfError("JSON line limit exceeded")
 
     def reject_constant(token: str) -> object:
         raise YukonCommitGolfError(f"non-finite JSON constant {token} in {label}")
@@ -529,6 +581,7 @@ def _parse_json_object(
         raise
     except (ValueError, RecursionError) as exc:
         raise YukonCommitGolfError(f"malformed JSON in {label}: {exc}") from exc
+    _check_json(parsed)
     if not isinstance(parsed, dict):
         raise YukonCommitGolfError(f"{label} must be a JSON object")
     return cast(dict[str, object], parsed)
@@ -541,14 +594,21 @@ def _read_regular_file(path: Path, *, root: Path, label: str, max_bytes: int) ->
         raise YukonCommitGolfError(f"missing {label}: {path.name}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise YukonCommitGolfError(f"{label} must be a regular non-symlink file")
+    if st.st_nlink != 1 or any(parent.is_symlink() for parent in path.parents):
+        raise YukonCommitGolfError(f"{label}: hardlink or ancestor symlink forbidden")
     if not path.resolve().is_relative_to(root.resolve()):
         raise YukonCommitGolfError(f"{label} escapes root directory")
     if st.st_size > max_bytes:
         raise YukonCommitGolfError(f"{label} exceeds {max_bytes} bytes")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(path, flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        opened = os.fstat(fd)
+        if (
+            not os.path.samestat(st, opened)
+            or opened.st_nlink != 1
+            or not stat.S_ISREG(opened.st_mode)
+        ):
             raise YukonCommitGolfError(f"{label} changed to non-regular file")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
@@ -558,6 +618,8 @@ def _read_regular_file(path: Path, *, root: Path, label: str, max_bytes: int) ->
             os.close(fd)
     if len(payload) > max_bytes:
         raise YukonCommitGolfError(f"{label} exceeds {max_bytes} bytes")
+    if payload.count(b"\n") > 131072:
+        raise YukonCommitGolfError("file line limit exceeded")
     return payload
 
 
@@ -621,6 +683,12 @@ def build_yukon_commit_golf_problem(
     if not _HEX40_RE.fullmatch(base_sha):
         raise YukonCommitGolfError("base_sha must be a 40-char lowercase hex commit SHA")
     if verifier_command is not None:
+        if (
+            isinstance(verifier_command, str)
+            or len(verifier_command) > 128
+            or any(len(arg) > 4096 or "\x00" in arg for arg in verifier_command)
+        ):
+            raise YukonCommitGolfError("invalid verifier_command bounds")
         command = tuple(verifier_command)
         if not command or not all(command):
             raise YukonCommitGolfError("verifier_command must be a non-empty argv tuple")
@@ -1417,6 +1485,8 @@ def _check_brace_readings(
 
 def strip_lean_comments_and_strings(source: str) -> str:
     """Strip nested Lean block comments, line comments, char literals, and string text."""
+    if not _bounded_text(source, MAX_FILE_BYTES):
+        raise YukonCommitGolfError("source exceeds limits")
     out, _ = _lex_lean_core(source, strip_strings=True)
     return "".join(out)
 
@@ -1463,6 +1533,8 @@ def scan_lean_source(
     is the authoritative Lean kernel soundness gate.
     """
     violations: list[str] = []
+    if not _bounded_text(source, MAX_FILE_BYTES):
+        return (f"{label}: source exceeds limits",)
     if "\x00" in source:
         return (f"{label}: NUL byte forbidden",)
     # Never skip normal lexing or header checks. Only alternate string readings
@@ -1525,6 +1597,8 @@ def validate_axioms_used(axioms: Iterable[object]) -> tuple[str, ...]:
     """Fail closed if any axiom outside {propext, Classical.choice, Quot.sound} appears."""
     normalized: list[str] = []
     for raw in axioms:
+        if len(normalized) >= 4096:
+            raise YukonCommitGolfError("too many axioms")
         if not isinstance(raw, str) or not raw:
             raise YukonCommitGolfError(f"invalid axiom entry: {raw!r}")
         if raw not in PERMITTED_AXIOMS:
@@ -1539,7 +1613,7 @@ def validate_contract_parameters(
     min_security_bits: int = MIN_SECURITY_BITS,
 ) -> ContractSecurityStatus:
     """Validate CommitGolf/Parameters.lean security parameters and canonical constants."""
-    if type(min_security_bits) is not int or min_security_bits < MIN_SECURITY_BITS:
+    if type(min_security_bits) is not int or not MIN_SECURITY_BITS <= min_security_bits <= 65536:
         raise YukonCommitGolfError(f"min_security_bits must be an int >= {MIN_SECURITY_BITS}")
     code = strip_lean_comments_and_strings(parameters_source)
 
@@ -1547,6 +1621,8 @@ def validate_contract_parameters(
         matches = re.findall(rf"(?m)^def\s+{re.escape(name)}\s*:\s*Nat\s*:=\s*([0-9]+)\s*$", code)
         if len(matches) != 1:
             raise YukonCommitGolfError(f"Parameters.lean missing unique definition for {name}")
+        if len(matches[0]) > 9 or int(matches[0]) > 65536:
+            raise YukonCommitGolfError(f"{name} exceeds limit")
         return int(matches[0])
 
     binding_bits = extract_nat("BINDING_SECURITY_BITS")
@@ -1754,6 +1830,14 @@ def validate_candidate_patch(
     Lean source (preventing false positives on edits inside existing block comments).
     Otherwise, added lines are extracted with strict hunk-count tracking.
     """
+    if (
+        type(max_bytes) is not int
+        or not 1 <= max_bytes <= MAX_FILE_BYTES
+        or not _bounded_text(patch_diff, max_bytes)
+    ):
+        return CandidatePatchValidation(
+            ok=False, touched_paths=(), reason="invalid or oversized patch"
+        )
     if not patch_diff.strip():
         return CandidatePatchValidation(ok=False, touched_paths=(), reason="empty patch")
     guard = inspect_unified_diff(
@@ -1770,6 +1854,12 @@ def validate_candidate_patch(
         return CandidatePatchValidation(ok=False, touched_paths=(), reason="patch touches no files")
 
     for touched in guard.touched_paths:
+        if repo_root is not None:
+            target = repo_root / touched
+            if target.is_symlink() or any(parent.is_symlink() for parent in target.parents):
+                return CandidatePatchValidation(
+                    ok=False, touched_paths=guard.touched_paths, reason="symlink in patch target"
+                )
         try:
             validate_submission_relative_path(touched, track_name=track_name)
         except YukonCommitGolfError as exc:
@@ -1784,6 +1874,11 @@ def validate_candidate_patch(
             ok=False, touched_paths=guard.touched_paths, reason=str(exc)
         )
 
+    if len(parsed_files) > MAX_FILES:
+        return CandidatePatchValidation(
+            ok=False, touched_paths=guard.touched_paths, reason="too many files"
+        )
+    remaining = MAX_SUBMISSION_BYTES
     for file_diff in parsed_files:
         if file_diff.is_deleted or not file_diff.path.endswith(".lean"):
             continue
@@ -1795,21 +1890,25 @@ def validate_candidate_patch(
             base_text = base_files[lean_path]
         elif repo_root is not None:
             candidate_path = repo_root / lean_path
-            if candidate_path.exists() or candidate_path.is_symlink():
-                try:
-                    raw = _read_regular_file(
-                        candidate_path,
-                        root=repo_root,
-                        label=lean_path,
-                        max_bytes=MAX_FILE_BYTES,
-                    )
-                    base_text = raw.decode("utf-8")
-                except (YukonCommitGolfError, UnicodeDecodeError) as exc:
-                    return CandidatePatchValidation(
-                        ok=False, touched_paths=guard.touched_paths, reason=str(exc)
-                    )
+            try:
+                raw = _read_regular_file(
+                    candidate_path,
+                    root=repo_root,
+                    label=lean_path,
+                    max_bytes=MAX_FILE_BYTES,
+                )
+                base_text = raw.decode("utf-8")
+            except (YukonCommitGolfError, UnicodeDecodeError, OSError) as exc:
+                return CandidatePatchValidation(
+                    ok=False, touched_paths=guard.touched_paths, reason=str(exc)
+                )
 
         if base_text is not None:
+            if not _bounded_text(base_text, min(remaining, MAX_FILE_BYTES)):
+                return CandidatePatchValidation(
+                    ok=False, touched_paths=guard.touched_paths, reason="base exceeds limits"
+                )
+            remaining -= len(base_text.encode())
             try:
                 text_to_scan = _apply_hunks_to_text(base_text, file_diff.hunks)
             except YukonCommitGolfError as exc:
@@ -1853,9 +1952,7 @@ def validate_submission_tree(
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise YukonCommitGolfError("submission directory must be a regular non-symlink directory")
 
-    entries = sorted(submission_dir.rglob("*"))
-    if len(entries) > MAX_FILES:
-        raise YukonCommitGolfError(f"submission exceeds {MAX_FILES} entries")
+    entries = _entries(submission_dir, MAX_FILES)
 
     total_bytes = 0
     lean_files: list[Path] = []
@@ -1962,13 +2059,19 @@ def parse_and_validate_score_json(
 ) -> CommitGolfScoreResult:
     """Strictly parse and validate commit.golf score.json with anti-Goodhart gates."""
     track = get_track(track_name)
-    if type(min_security_bits) is not int or min_security_bits < MIN_SECURITY_BITS:
+    if type(min_security_bits) is not int or not MIN_SECURITY_BITS <= min_security_bits <= 65536:
         raise YukonCommitGolfError(f"min_security_bits must be >= {MIN_SECURITY_BITS}")
-    if type(observed_binding_bits) is not int or observed_binding_bits < min_security_bits:
+    if (
+        type(observed_binding_bits) is not int
+        or not min_security_bits <= observed_binding_bits <= 65536
+    ):
         raise YukonCommitGolfError(
             f"binding security bits ({observed_binding_bits}) below {min_security_bits}"
         )
-    if type(observed_hiding_bits) is not int or observed_hiding_bits < min_security_bits:
+    if (
+        type(observed_hiding_bits) is not int
+        or not min_security_bits <= observed_hiding_bits <= 65536
+    ):
         raise YukonCommitGolfError(
             f"hiding security bits ({observed_hiding_bits}) below {min_security_bits}"
         )
@@ -2041,7 +2144,7 @@ def parse_and_validate_score_json(
     for sec_key in ("bindingSecurityBits", "hidingSecurityBits"):
         if sec_key in metrics:
             val = metrics[sec_key]
-            if type(val) is not int or val < min_security_bits:
+            if type(val) is not int or not min_security_bits <= val <= 65536:
                 raise YukonCommitGolfError(
                     f"score.json metrics.{sec_key} below {min_security_bits}"
                 )
@@ -2206,13 +2309,15 @@ def verify_yukon_commit_golf_pack(pack_dir: Path, lock_path: Path) -> None:
         raise YukonCommitGolfError(
             "pinned pack 'yukon-commit-golf' must not include a self-attesting sibling problem.json"
         )
+    if lock_path != pack_dir / "lock.json":
+        raise YukonCommitGolfError("wrong lock path")
     observed_lock = load_yukon_commit_golf_lock(lock_path)
     expected_lock = build_yukon_commit_golf_lock()
     if observed_lock != expected_lock:
         raise YukonCommitGolfError("yukon-commit-golf lock.json mismatch")
 
     observed_files: dict[str, str] = {}
-    for entry in sorted(pack_dir.rglob("*")):
+    for entry in _entries(pack_dir, len(expected_lock.file_sha256) + 1):
         if entry == lock_path:
             continue
         rel = entry.relative_to(pack_dir).as_posix()
