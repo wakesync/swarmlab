@@ -924,6 +924,12 @@ def test_unsigned_pass_and_terminal_failures(study: Row, tmp_path: Path) -> None
     assert a.terminal_error(job, status, design) is None  # The database decides.
     (job.directory / "telemetry.sqlite").unlink()
     assert "no finish" in (a.terminal_error(job, status, design) or "")
+    whole = [
+        dict(run_id=job.run_id, seq=seq, kind="run.lifecycle", payload=dict(phase=phase))
+        for seq, phase in enumerate(("started", "finished"), 1)
+    ]
+    (job.directory / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in whole))
+    assert a.terminal_error(job, status, design) == "no recorded model turn"
 
 
 def test_exportability_gate(study: Row, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -38,16 +38,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.cluster.fleet_runner import niche_reference
-from swarmlab.contracts import (
-    UNTRACKED,
-    EvidenceLevel,
-    ProblemSpec,
-    StreamCheck,
-    Verdict,
-    VerificationReceipt,
-)
+from swarmlab.contracts import EvidenceLevel, ProblemSpec, Verdict, VerificationReceipt
 from swarmlab.contracts.invariants import TrustedPubkeys
 from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
 from swarmlab.harness.live_agent import (
