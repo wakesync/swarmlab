@@ -61,6 +61,7 @@ from swarmlab.contracts import (
 from swarmlab.contracts._telemetry_text import scrub_telemetry_text
 from swarmlab.contracts.atomic import atomic_place_new
 from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.telemetry_stream import UNTRACKED, check_stream
 from swarmlab.telemetry.limits import bounded
 from swarmlab.telemetry.schema import EventKind, SourceRuntime, SwarmEvent
 
@@ -663,6 +664,7 @@ class _Audit:
     pubkeys: tuple[str, ...]
     discrepancies: list[Discrepancy] = field(default_factory=list[Discrepancy])
     owners: dict[str, str] = field(default_factory=dict[str, str])
+    untracked: list[str] = field(default_factory=list[str])
 
     def better(self, left: float, right: float) -> bool:
         return left < right if self.minimize else left > right
@@ -971,12 +973,11 @@ def _missing_arm(name: str, reasons: tuple[str, ...], inputs: dict[str, str]) ->
     )
 
 
-def _check_design(name: str, events: Events, audit: _Audit) -> bool:
-    """Compare the run's own settings with the config. Return whether the run finished."""
-    config, finished = audit.config, False
+def _check_design(name: str, events: Events, audit: _Audit) -> None:
+    """Compare the run's own settings with the config."""
+    config = audit.config
     for event in events.of(EventKind.RUN_LIFECYCLE):
         payload = cast(Object, event.payload)
-        finished = payload.get("phase") == "finished"
         if payload.get("phase") != "started":
             continue
         width = _count(payload, "concurrency", f"{name} telemetry.sqlite")
@@ -986,7 +987,6 @@ def _check_design(name: str, events: Events, audit: _Audit) -> bool:
         cap = _number(payload, "max_budget_usd", f"{name} telemetry.sqlite")
         if None not in (cap, config.max_budget_usd) and cap != config.max_budget_usd:
             audit.differ("config.json", name, "max_budget_usd", config.max_budget_usd, cap)
-    return finished
 
 
 def _check_lineage(name: str, legs: Sequence[_Leg], ledger: Ledger | None, audit: _Audit) -> None:
@@ -1059,12 +1059,17 @@ def _compute_arm(
         if leg.attempt_id is not None:
             audit.claim(name, "attempt", leg.attempt_id)
 
-    finished = _check_design(name, events, audit)
+    _check_design(name, events, audit)
+    stream = check_stream((e.seq, e.kind.value, e.payload) for e in events.rows)
+    if not stream.tracked:
+        audit.untracked.append(name)
     outcome = meta if "status" in meta or "returncode" in meta else report
     reasons: list[str] = []
     if outcome.get("status", "done") != "done" or outcome.get("returncode") != 0:
         reasons.append("run_not_successful")
-    if not finished:
+    if stream.restarted:
+        reasons.append("restarted_without_finish")
+    elif not stream.finished:
         reasons.append("no_finish_event")
     if len(legs) < config.episodes:
         reasons.append("fewer_episodes_than_budget")
@@ -1451,7 +1456,7 @@ def build_summary(
         arms=arms,
         discrepancies=tuple(audit.discrepancies),
         inputs=dict(sorted(root.digests.items())),
-        limits=LIMITS,
+        limits=(*LIMITS, *(f"{name}: {UNTRACKED}" for name in audit.untracked)),
     )
 
 

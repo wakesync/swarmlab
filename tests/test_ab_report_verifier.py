@@ -444,6 +444,54 @@ def test_real_store_and_fleet_shapes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "flagged"),
+    [
+        ((), ("finished",), False),
+        ((), (), True),
+        ((), ("finished", "vm"), True),  # No reader keeps this row, but the finish is not last.
+        (("started",), ("finished",), True),
+        (("vm",), ("finished",), False),
+    ],
+)
+def test_a_full_recording_must_be_whole(
+    tmp_path: Path, before: tuple[str, ...], after: tuple[str, ...], flagged: bool
+) -> None:
+    blocks = fixture(tmp_path)
+    for arm in ARMS[:2]:
+        folder = blocks[0] / arm
+        run = get(folder / "meta.json")["run_id"]
+        summary = get(folder / "status.json")["summary"]
+        legs = [json.loads(line) for line in (folder / "ledger.jsonl").read_text().splitlines()]
+        (folder / "ledger.jsonl").unlink()
+        start = {"phase": "started", "max_budget_usd": 1}
+        payloads: dict[str, Row] = {
+            "started": start | ({"gap_tracking": 1} if arm == ARMS[0] else {}),
+            "finished": {"phase": "finished", "summary": summary},
+            "vm": {"state": "reaped"},
+        }
+        first, last = legs[0]["ts_ms"], legs[-1]["ts_ms"]
+        rows = [(name, first) for name in ("started", *before)] + [("leg", 0)]
+        rows += [(name, last) for name in after]
+        with TelemetryStore(folder / "telemetry.sqlite") as store:
+            for name, at in rows:
+                for ts, payload in (
+                    [(leg["ts_ms"], leg["payload"]) for leg in legs]
+                    if name == "leg"
+                    else [(at, payloads[name])]
+                ):
+                    kinds = {"leg": "leg.completed", "vm": "vm.lifecycle"}
+                    kind = kinds.get(name, "run.lifecycle")
+                    store.append(run, kind=kind, tick=0, ts_ms=ts, payload=payload)
+    result = check(blocks)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert ("incomplete_telemetry" in result["flags"]) is flagged
+    # The third arm is a compact report. It is no fault, but it shows no gap tracking either.
+    (note,) = result["notes"]
+    clean = "vm" not in after  # A row after the finish belongs to no tracked segment.
+    assert note.startswith(f"{2 if clean else 3} of 3 arms: ") and "gap tracking" in note
+
+
+@pytest.mark.parametrize(
     "bad",
     [
         "NaN",

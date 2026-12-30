@@ -86,6 +86,7 @@ from swarmlab.contracts.pack_spec import (
     parse_pack_spec,
 )
 from swarmlab.contracts.schema import CORE_CONTRACT_MODELS, export_json_schemas
+from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 
 __all__ = [
     "CORE_CONTRACT_MODELS",
@@ -93,6 +94,7 @@ __all__ = [
     "MAX_PACK_SPEC_BYTES",
     "PACK_SPEC_HASH_DOMAIN",
     "PACK_SPEC_KIND",
+    "UNTRACKED",
     "Attempt",
     "BoardScope",
     "BoardTask",
@@ -124,6 +126,7 @@ __all__ = [
     "ProblemSpec",
     "RecordNotFoundError",
     "SandboxKind",
+    "StreamCheck",
     "TaskStatus",
     "ToolStep",
     "TrajectoryRecord",

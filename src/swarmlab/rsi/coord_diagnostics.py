@@ -281,6 +281,7 @@ from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_teleme
 from swarmlab.contracts.invariants import TrustedPubkeys
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
 from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.core.relay import witnessed_median
 from swarmlab.rsi import _bounded
@@ -448,13 +449,14 @@ NOTES: Final = (
     "runs record problem_digest in status.json, which can contradict a spec but not replace one.",
     "Only arms that can be paired within a block set its matched spend and, unless a fixed target "
     "was given, its frontier target.",
-    "The runner can drop a telemetry event before storing it, which leaves no gap in the sequence "
-    "numbers. A lost promotion removes the spend curve, and its time if its last check repeats an "
-    "earlier receipt. A lost paid model turn removes the dollar metrics, and the lost screen of a "
-    "patch that was never submitted the duplicate rate. If every event that names such a patch "
-    "was lost and its episode ended in a worker error, the patch is left out of the rate and "
-    "nothing shows it. No metric needs a lost verdict that promoted nothing. None of these "
-    "excludes the run. A gap in the numbers, or a missing start or finish, does.",
+    "The runner can drop a telemetry event before storing it. With gap tracking that leaves a gap in "
+    "the sequence numbers, and the run is excluded. A run without it carries a warning, and there a "
+    "lost promotion removes the spend curve, and its time if its last check repeats an earlier "
+    "receipt. A lost paid model turn removes the dollar metrics, and the lost screen of a patch "
+    "that was never submitted the duplicate rate. If every event that names such a patch was lost "
+    "and its episode ended in a worker error, the patch is left out of the rate and nothing shows "
+    "it. No metric needs a lost verdict that promoted nothing. None of these excludes the run. A "
+    "missing start or finish does.",
     "A promotion is dated by the receipt of its last check. Older runs store equal receipts once, "
     "with the time of the first. If the last check repeats one, only the delivery time of the "
     "telemetry event shows when it finished, and a queue delay that left no other trace can make "
@@ -1333,6 +1335,7 @@ class _Telemetry:
     # Times of model turns, screens and verdicts.
     active: list[float] = field(default_factory=list[float])
     ends_with_finish: bool = False
+    check: StreamCheck = field(default_factory=StreamCheck)
     # Identifiers named by any event: problems, episodes, the attempt of an episode, attempts
     # named without an episode, and completed legs.
     problems: set[str] = field(default_factory=set[str])
@@ -1456,6 +1459,7 @@ def _read_telemetry(run: int) -> _Telemetry:
             name = data.get("event")
             _collect_ids(out, data)
             _note_order(out, seq, data)
+            out.check.add(seq, name, data)  # By name, as everywhere here: kind is not used.
             out.backwards |= when < latest - _CLOCK_SLACK_S
             latest = max(latest, when)
             if name == "run.lifecycle" and data.get("phase") == "started":
@@ -1862,6 +1866,8 @@ def _settle_process(run: _Run, printed: int) -> None:
         run.exclusions.append("no telemetry or process snapshot shows that only one process ran")
     if telemetry and not (started and finished and telemetry.ends_with_finish):
         run.exclusions.append("telemetry does not run from one start to one finish")
+    if telemetry and not telemetry.check.tracked:
+        run.warnings.append(f"telemetry: {UNTRACKED}")
     status, own = run.status, run.snapshot
     if status and own:
         # The runner saves its own copy first, so one that is not older is final too.

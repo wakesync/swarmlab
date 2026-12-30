@@ -1006,6 +1006,13 @@ def test_promotion_gate_native_bakeoff_integration(tmp_path: Path) -> None:
                         vm_id=f"{rollout}-vm",
                         payload={"rollout_id": rollout, "problem_id": job.pack, **payload_data},
                     )
+                store.append(
+                    job.run_id,
+                    kind="run.lifecycle",
+                    tick=9,
+                    ts_ms=9000,
+                    payload={"phase": "finished"},
+                )
             (d / "router/events.jsonl").write_text(
                 json.dumps(
                     {

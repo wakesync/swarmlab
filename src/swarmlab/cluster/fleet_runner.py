@@ -141,6 +141,7 @@ from swarmlab.contracts.ledger_db import (
 )
 from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.contracts.models import normalize_host_name
+from swarmlab.contracts.telemetry_stream import GAP_TRACKING
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import live_gate, relay
 from swarmlab.core.map_elites import (
@@ -1693,9 +1694,10 @@ class _TelemetryWriter:
     def __init__(self, path: Path, run_id: str) -> None:
         self._path = path
         self._run_id = run_id
-        self._queue: queue.Queue[tuple[str, dict[str, object], dict[str, str | None]] | None] = (
-            queue.Queue(maxsize=100_000)
-        )
+        # The first field is the number of the emit() call. A skipped number is a lost event.
+        self._queue: queue.Queue[
+            tuple[int, str, dict[str, object], dict[str, str | None]] | None
+        ] = queue.Queue(maxsize=100_000)
         self._started = time.monotonic()
         self._ready = threading.Event()
         self._error: str | None = None
@@ -1717,7 +1719,12 @@ class _TelemetryWriter:
             if self._deadline is not None:
                 return
             with contextlib.suppress(queue.Full):
-                self._queue.put_nowait((kind, payload, identity))
+                self._queue.put_nowait((self._emitted, kind, payload, identity))
+
+    def drop(self) -> None:
+        """Count an event that failed before it could be emitted."""
+        with self._lock:
+            self._emitted += 1
 
     def _run(self) -> None:
         try:
@@ -1727,13 +1734,14 @@ class _TelemetryWriter:
             self._ready.set()
             return
         self._ready.set()
+        last = 0
         try:
             # A full queue had no room for the end marker: stop after its last event.
             while self._deadline is None or not self._queue.empty():
                 item = self._queue.get()
                 if item is None or self._abandoned:
                     return
-                kind, payload, identity = item
+                number, kind, payload, identity = item
                 elapsed_ms = int((time.monotonic() - self._started) * 1000)
                 try:
                     store.append(
@@ -1747,11 +1755,14 @@ class _TelemetryWriter:
                         agent_id=identity.get("agent_id"),
                         cohort=identity.get("cohort"),
                         model_id=identity.get("model_id"),
+                        lost=number - last - 1,
+                        opening=not self._stored,
                     )
                 except Exception:
                     # Telemetry is best-effort and must never stop the fleet.
                     continue
                 self._stored += 1
+                last = number
         finally:
             store.close()
 
@@ -3192,6 +3203,15 @@ class FleetRunner:
                 self._active[rollout_id] = active
 
             def on_event(kind: str, payload: dict[str, object]) -> None:
+                try:
+                    record_event(kind, payload)
+                except BaseException:
+                    # The agent swallows errors here, so only a gap can show the missing event.
+                    if self._telemetry is not None:
+                        self._telemetry.drop()
+                    raise
+
+            def record_event(kind: str, payload: dict[str, object]) -> None:
                 with self._lock:
                     if kind == "llm.turn":
                         active.phase = RolloutPhase.PATCHING
@@ -4010,6 +4030,7 @@ class FleetRunner:
             {
                 "phase": "started",
                 "fleet_phase": "fleet_started",
+                GAP_TRACKING: 1,
                 "concurrency": config.concurrency,
                 "nodes": len(self._pool.nodes),
                 "healthy_nodes": len(self._pool.healthy_nodes()),

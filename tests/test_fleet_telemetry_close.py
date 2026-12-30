@@ -25,8 +25,9 @@ import pytest
 from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.fleet_runner import _TelemetryWriter
 from swarmlab.contracts.hashing import CanonicalizationError
+from swarmlab.contracts.telemetry_stream import GAP_TRACKING, check_stream
 from swarmlab.telemetry.schema import SourceRuntime
-from swarmlab.telemetry.store import TelemetryStore
+from swarmlab.telemetry.store import MAX_INT64, TelemetryStore, TelemetryStoreError
 from test_fleet_deferral import Trace
 
 WAIT_S = 10.0
@@ -628,3 +629,254 @@ def test_a_failed_append_leaves_the_transaction_of_an_import_alone(tmp_path: Pat
             raise OSError("stop")
         assert store.run_ids() == ("run",)
     assert stored(tmp_path / "e.db") == [0, 1]
+
+
+# Gaps ----------------------------------------------------------------------
+
+LIFE = "run.lifecycle"
+START: dict[str, object] = {"phase": "started", GAP_TRACKING: 1}
+FINISH: dict[str, object] = {"phase": "finished"}
+BAD: dict[str, object] = {"turn": object()}  # No JSON, so its append fails.
+
+
+def rows(path: Path, run: str = "run") -> list[tuple[int, object]]:
+    with TelemetryStore(path) as store:
+        return [(e.seq, e.payload.get("phase", "turn")) for e in store.iter_events(run)]
+
+
+def record(path: Path, *events: tuple[str, dict[str, object]]) -> None:
+    writer = _TelemetryWriter(path, "run")
+    for kind, payload in events:
+        writer.emit(kind, payload)
+    bounded(writer.close)
+
+
+@pytest.mark.parametrize(
+    ("lost", "numbers"),
+    [((), [1, 2, 3, 4]), ((0,), [2, 3, 4]), ((1,), [1, 3, 4]), ((1, 2), [1, 4]), ((3,), [1, 2, 3])],
+)
+def test_lost_events_leave_a_gap(tmp_path: Path, lost: tuple[int, ...], numbers: list[int]) -> None:
+    turns: list[dict[str, object]] = [{"turn": 1}, {"turn": 2}]
+    events = [(LIFE, START), *(("llm.turn", turn) for turn in turns), (LIFE, FINISH)]
+    record(
+        tmp_path / "e.db", *(("llm.turn", BAD) if i in lost else e for i, e in enumerate(events))
+    )
+    assert [seq for seq, _ in rows(tmp_path / "e.db")] == numbers
+
+
+def test_events_refused_by_a_full_queue_leave_a_gap(
+    tmp_path: Path, gate: Callable[[str], Gate]
+) -> None:
+    blocked = gate("append")
+    writer = _TelemetryWriter(tmp_path / "e.db", "run")
+    writer.emit(LIFE, START)
+    assert blocked.entered.wait(WAIT_S)
+    writer._queue.maxsize = 1
+    emit(writer, 0, 1, 2)  # Only the first one finds room.
+    writer._queue.maxsize = 0
+    writer.emit(LIFE, FINISH)
+    blocked.opened.set()
+    bounded(writer.close)
+    assert rows(tmp_path / "e.db") == [(1, "started"), (2, "turn"), (5, "finished")]
+
+
+def test_a_clean_restart_leaves_no_gap_and_a_crash_does(tmp_path: Path) -> None:
+    record(tmp_path / "e.db", (LIFE, START), (LIFE, FINISH))
+    record(tmp_path / "e.db", (LIFE, START))
+    record(tmp_path / "e.db", ("llm.turn", BAD), (LIFE, START), (LIFE, FINISH))
+    assert [seq for seq, _ in rows(tmp_path / "e.db")] == [1, 2, 3, 6, 7]
+
+
+def test_a_second_writer_that_opened_early_sees_the_unfinished_first(tmp_path: Path) -> None:
+    first, second = (_TelemetryWriter(tmp_path / "e.db", "run") for _ in range(2))
+    first.emit(LIFE, START)
+    first.emit("llm.turn", BAD)
+    bounded(first.close)
+    second.emit(LIFE, START)
+    second.emit(LIFE, FINISH)
+    bounded(second.close)
+    assert rows(tmp_path / "e.db") == [(1, "started"), (3, "started"), (4, "finished")]
+
+
+@pytest.mark.parametrize(("ends", "numbers"), [(True, [1, 2, 3, 4]), (False, [1, 3, 4])])
+def test_the_predecessor_is_read_in_the_transaction_of_the_first_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: bool, numbers: list[int]
+) -> None:
+    """The first writer commits after the second one asked for the lock, so that must count."""
+    asked, go = threading.Event(), threading.Event()
+
+    class Late:
+        def __init__(self, real: sqlite3.Connection) -> None:
+            self.real = real
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.real, name)
+
+        def execute(self, sql: str, *args: Any) -> Any:
+            if sql == "BEGIN IMMEDIATE" and not asked.is_set():
+                asked.set()
+                assert go.wait(WAIT_S)
+            return self.real.execute(sql, *args)
+
+    init = TelemetryStore.__init__
+
+    def late_init(store: TelemetryStore, path: Path) -> None:
+        init(store, path)
+        monkeypatch.setattr(store, "_conn", Late(store._conn))
+
+    first = _TelemetryWriter(tmp_path / "e.db", "run")
+    with monkeypatch.context() as patch:
+        patch.setattr(TelemetryStore, "__init__", late_init)
+        second = _TelemetryWriter(tmp_path / "e.db", "run")
+    second.emit(LIFE, START)
+    assert asked.wait(WAIT_S)
+    first.emit(LIFE, START)
+    if ends:
+        first.emit(LIFE, FINISH)
+    bounded(first.close)
+    go.set()
+    second.emit(LIFE, FINISH)
+    bounded(second.close)
+    assert [seq for seq, _ in rows(tmp_path / "e.db")] == numbers
+
+
+def test_opening_wants_a_finish_of_the_runner_and_only_of_this_run(tmp_path: Path) -> None:
+    def append(run: str, kind: str, payload: dict[str, object], **more: Any) -> int:
+        return store.append(run, kind=kind, tick=0, ts_ms=0, payload=payload, **more).seq
+
+    with TelemetryStore(tmp_path / "e.db") as store:
+        assert append("run", "metric.sample", FINISH, opening=True) == 1
+        assert append("other", LIFE, START, opening=True) == 1
+        assert append("run", LIFE, FINISH, opening=True) == 3
+        assert append("run", LIFE, START, opening=True) == 4
+        assert append("run", LIFE, FINISH) == 5
+        for lost in (-1, True, 1.0, MAX_INT64 + 1):
+            with pytest.raises(TelemetryStoreError, match="lost must be"):
+                append("run", LIFE, START, lost=lost)
+        with pytest.raises(TelemetryStoreError, match="sequence limit"):
+            append("run", LIFE, START, lost=MAX_INT64)
+        assert append("run", LIFE, START) == 6
+
+
+def test_a_failed_commit_leaves_a_gap(tmp_path: Path) -> None:
+    fail_the_second_commit(tmp_path / "e.db")
+    record(tmp_path / "e.db", (LIFE, START), ("llm.turn", {"turn": 1}), (LIFE, FINISH))
+    assert rows(tmp_path / "e.db") == [(1, "started"), (3, "finished")]
+
+
+KILLED = """
+import os, sys
+from pathlib import Path
+from swarmlab.cluster.fleet_runner import _TelemetryWriter
+
+writer = _TelemetryWriter(Path(sys.argv[1]), "run")
+writer.emit("run.lifecycle", {"phase": "started"})
+while not writer._stored:
+    pass
+os.kill(os.getpid(), 9)
+"""
+
+
+@pytest.mark.slow
+def test_a_killed_process_leaves_no_finish_and_its_successor_a_gap(tmp_path: Path) -> None:
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", KILLED, str(tmp_path / "e.db")],
+        env={**os.environ, "PYTHONPATH": str(Path(fleet_runner.__file__).parents[2])},
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == -9
+    assert rows(tmp_path / "e.db") == [(1, "started")]
+    record(tmp_path / "e.db", (LIFE, START), (LIFE, FINISH))
+    assert rows(tmp_path / "e.db") == [(1, "started"), (3, "started"), (4, "finished")]
+
+
+def test_losses_that_leave_no_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Documents the limits listed in contracts/telemetry_stream.py."""
+    record(tmp_path / "e.db", (LIFE, START), (LIFE, FINISH), ("llm.turn", BAD))
+    with monkeypatch.context() as patch:
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise OSError("disk full")
+
+        patch.setattr(TelemetryStore, "append", refuse)
+        record(tmp_path / "e.db", (LIFE, START), (LIFE, FINISH))
+    assert rows(tmp_path / "e.db") == [(1, "started"), (2, "finished")]
+
+
+type Rows = list[tuple[object, str, dict[str, object]]]
+OLD: dict[str, object] = {"phase": "started"}
+
+
+@pytest.mark.parametrize(
+    ("stream", "fault"),
+    [
+        ([(1, LIFE, START), (2, LIFE, FINISH)], ""),
+        ([(1, LIFE, START), (2, LIFE, FINISH), (3, LIFE, START), (4, LIFE, FINISH)], ""),
+        ([(2, LIFE, START), (3, LIFE, FINISH)], "missing"),
+        ([(1, LIFE, START), (3, LIFE, FINISH)], "missing"),
+        ([(1, LIFE, START), (1, LIFE, FINISH)], "missing"),
+        ([(1, LIFE, START), (None, LIFE, FINISH)], "missing"),
+        ([(True, LIFE, START), (2, LIFE, FINISH)], "missing"),
+        ([(1, LIFE, START), (2, LIFE, FINISH), (3, "vm.lifecycle", OLD)], "no finish"),
+        ([(1, LIFE, START), (2, "metric.sample", FINISH)], "no finish"),
+        ([(1, LIFE, START), (2, LIFE, START), (3, LIFE, FINISH)], "restarted"),
+    ],
+)
+def test_stream_faults(stream: Rows, fault: str) -> None:
+    assert "no finish" in check_stream([]).fault()
+    found = check_stream(stream).fault()
+    assert fault in found if fault else not found
+
+
+WARNING: dict[str, object] = {"phase": "warning"}
+
+
+@pytest.mark.parametrize(
+    ("phases", "tracked"),
+    [
+        ([START, FINISH], True),
+        ([WARNING, START, WARNING, FINISH], True),  # Real: a missing Witness host.
+        ([START, FINISH, START, FINISH], True),
+        ([START], True),  # Not whole, but recorded with gaps.
+        ([], False),
+        ([OLD, FINISH], False),
+        ([OLD, FINISH, START, FINISH], False),
+        ([START, FINISH, OLD, FINISH], False),
+        ([FINISH, START, FINISH], False),  # An old writer lost its start.
+        ([START, FINISH, FINISH], False),
+        ([START, FINISH, {"phase": "scout_completed"}], False),
+        ([{**OLD, GAP_TRACKING: True}, FINISH], False),
+        ([{**OLD, GAP_TRACKING: 1.0}, FINISH], False),
+        ([{**OLD, GAP_TRACKING: "1"}, FINISH], False),
+        ([{**OLD, GAP_TRACKING: 2}, FINISH], False),
+    ],
+)
+def test_what_counts_as_tracked(phases: list[dict[str, object]], tracked: bool) -> None:
+    assert check_stream((i, LIFE, p) for i, p in enumerate(phases, 1)).tracked is tracked
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_failing_event_callback_leaves_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    """The agent swallows the error, so nothing else would show it."""
+    runner = Trace(tmp_path).runner(concurrency=1, episodes=1, telemetry_db=tmp_path / "e.db")
+    real, seen = runner._emit, list[bool]()
+
+    def broken(kind: str, payload: dict[str, object], **identity: str | None) -> None:
+        if kind == "vm.session" and not seen:
+            seen.append(True)
+            if fails:
+                raise RuntimeError("callback failed")
+        real(kind, payload, **identity)
+
+    monkeypatch.setattr(runner, "_emit", broken)
+    bounded(runner.run, RUN_S)
+    stream = rows(tmp_path / "e.db", runner._config.run_id)
+    with TelemetryStore(tmp_path / "e.db") as store:
+        check = check_stream(
+            (e.seq, e.kind.value, e.payload) for e in store.iter_events(runner._config.run_id)
+        )
+    assert seen and check.tracked and check.gap is fails
+    assert stream[-1] == (len(stream) + fails, "finished")  # Nothing follows the finish.

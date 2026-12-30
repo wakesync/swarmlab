@@ -113,10 +113,12 @@ What the events can supply, per axis:
   recorded one by one, so not counted.
 - ``wall_s``: event time since the run started. A writer thread stamps it slightly late.
 
-The runner drops an event without a trace when its queue is full. Turn numbers must therefore start
-at 0 without gaps in every episode, and match the totals stored with each submitted attempt. What
-remains invisible is the loss of the last free turns of an episode that submitted nothing, of a free
-referee's only event, or of every screen event in a run.
+The runner leaves a gap in the event numbers where it lost events, and a run with a gap is refused.
+Older runs show no gap, which the report says. Turn numbers must therefore also start at 0 without
+gaps in every episode, and match the totals stored with each submitted attempt. What remains
+invisible in an older run is the loss of the last free turns of an episode that submitted nothing,
+of a free referee's only event, or of every screen event. ``contracts/telemetry_stream.py`` lists
+the losses that leave no mark in newer runs either.
 
 Costs count every attempt, passed or not. Progress counts only attempts whose receipts pass. With
 more than one replicate, each receipt must name its own Witness run, or the attempt is unverified. A
@@ -191,6 +193,7 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
 from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.contracts.telemetry_stream import UNTRACKED, check_stream
 from swarmlab.telemetry.limits import confined, read_artifact
 from swarmlab.telemetry.schema import EventKind, SwarmEvent
 
@@ -819,6 +822,7 @@ class _Run:
     # Evidence of attempts whose receipts support a score that the runner did not record.
     unrecorded: list[EvidenceLevel] = field(default_factory=list[EvidenceLevel])
     referee_stops: set[str] = field(default_factory=set[str])
+    tracked: bool = False
 
     def lack(self, reason: str, *axes: Axis) -> None:
         for axis in axes:
@@ -961,6 +965,7 @@ def _observe(root: Path, launch: _Launch, ledger: _Ledger, plan: Plan) -> _Run:
     if _amount(first.payload.get("max_budget_usd")) != launch.budget:
         raise ComparisonRefused("a run's real budget cap differs from its launch record")
     run = _Run(launch, ledger.problem, attempts=len(ledger.batches))
+    run.tracked = check_stream((e.seq, e.kind.value, e.payload) for e in events).tracked
     verdicts = [e.payload for e in events if e.kind is EventKind.ORACLE_VERDICT]
     if len({str(data.get("attempt_id")) for data in verdicts}) != len(verdicts):
         raise ComparisonRefused("an attempt has two verdicts in one run")
@@ -1822,6 +1827,9 @@ def _notices(
             "Some verified scores have no signature checked against a trusted key. They are only "
             "as trustworthy as whoever can write the ledger."
         )
+    loaded = [side for pair in paired.values() for side in pair if isinstance(side, _Run)]
+    if old := sum(not run.tracked for run in loaded):
+        out.append(f"{old} of {len(loaded)} runs: {UNTRACKED}")
     for pack in sorted({launch.pack for launch in launches if launch.lock_sha256 is None}):
         out.append(
             f"No pack lock digest is recorded for {pack}. Only its problem digest was compared."

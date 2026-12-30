@@ -1,4 +1,6 @@
+import contextlib
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -8,15 +10,19 @@ import pytest
 
 from swarmlab.contracts import Attempt, VerificationReceipt, compute_attempt_id, compute_receipt_id
 from swarmlab.rsi.bakeoff import (
+    InvalidPool,
     Job,
     Pack,
     Spec,
     _problem,
+    closed_events,
     execute,
+    gap_tracked,
     ingest,
     main,
     paired_test,
     plan,
+    pool_events,
     report,
     write_report,
 )
@@ -208,6 +214,9 @@ def artifact(
                         vm_id=rollout + "-vm",
                         payload=dict(rollout_id=rollout, problem_id=j.pack, **data),
                     )
+            db.append(
+                j.run_id, kind="run.lifecycle", tick=9, ts_ms=9000, payload=dict(phase="finished")
+            )
         (d / "router/events.jsonl").write_text(
             json.dumps(
                 dict(
@@ -326,6 +335,99 @@ def test_no_evidence_reuse(tmp_path: Path, reuse: str) -> None:
     result = report(s, tmp_path)
     assert len([r for r in result["pools"] if "reused" in r["failure"]]) == 2
     assert result["arms"]["base"]["verified_gains"] == 0
+
+
+# Lost telemetry ------------------------------------------------------------
+
+
+def export(job: Job, events: list[dict[str, Any]]) -> None:
+    """Give the pool an export instead of its database, which is set aside."""
+    stored = job.directory / "telemetry.sqlite"
+    if stored.exists():
+        stored.rename(stored.with_name("kept"))
+    text = "".join(json.dumps(event) + "\n" for event in events)
+    (job.directory / "events.jsonl").write_text(text)
+
+
+def edit_store(job: Job, *statements: str) -> None:
+    with contextlib.closing(sqlite3.connect(job.directory / "telemetry.sqlite")) as db, db:
+        for statement in statements:
+            db.execute(statement)
+
+
+def whole(job: Job) -> str:
+    try:
+        return "" if list(closed_events(job)) else "empty"
+    except InvalidPool as exc:
+        return str(exc)
+
+
+@pytest.fixture
+def pool(tmp_path: Path) -> tuple[Job, Pack]:
+    s = spec()
+    job = plan(s, tmp_path)[0]
+    assert artifact(job, s.packs[0], 90)
+    return job, s.packs[0]
+
+
+@pytest.mark.parametrize("seq", [1, 2, 4, 5])
+def test_a_pool_with_a_lost_event_is_refused(pool: tuple[Job, Pack], seq: int) -> None:
+    job, pack = pool
+    edit_store(job, f"DELETE FROM events WHERE seq = {seq}")
+    reason = "no finish" if seq == 5 else "events are missing"
+    assert reason in whole(job)
+    with pytest.raises(InvalidPool, match=f"telemetry_incomplete: .*{reason}"):
+        ingest(job, pack)
+
+
+def test_only_a_lifecycle_event_is_a_finish(pool: tuple[Job, Pack]) -> None:
+    job, _ = pool
+    *events, last = pool_events(job)
+    export(job, [*events, dict(last, kind="metric.sample")])
+    assert "no finish" in whole(job)
+
+
+def test_an_export_is_judged_as_it_is_and_never_hides_the_database(pool: tuple[Job, Pack]) -> None:
+    job, _ = pool
+    stored = job.directory / "telemetry.sqlite"
+    events = list(pool_events(job))
+    export(job, events)
+    assert not whole(job)
+    export(job, [{key: e[key] for key in e if key != "seq"} for e in events])
+    assert "events are missing" in whole(job)  # Not numbered again.
+    export(job, events)
+    stored.with_name("kept").rename(stored)
+    edit_store(job, "DELETE FROM events WHERE seq = 2")
+    assert "events are missing" in whole(job)  # The whole export does not count here.
+
+
+def test_the_finish_of_another_run_does_not_close_a_pool(pool: tuple[Job, Pack]) -> None:
+    job, _ = pool
+    *events, last = pool_events(job)
+    export(job, [*events, dict(last, run_id="other")])
+    assert len(list(pool_events(job))) == 5  # Accounting still sees what was recorded.
+    assert whole(job) == "mixed or corrupt telemetry" and not gap_tracked(job)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_an_old_pool_stays_valid_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    real = TelemetryStore.append
+
+    def append(self: TelemetryStore, run_id: str, **fields: Any) -> Any:
+        if not self.count_events(run_id):
+            start = {"phase": "started", "gap_tracking": 1} if marked else {"phase": "started"}
+            real(self, run_id, kind="run.lifecycle", tick=0, ts_ms=0, payload=start)
+        return real(self, run_id, **fields)
+
+    monkeypatch.setattr(TelemetryStore, "append", append)
+    s = spec()
+    job = plan(s, tmp_path)[0]
+    assert artifact(job, s.packs[0], 90)
+    row = ingest(job, s.packs[0])
+    assert row["verified_gains"] == 1
+    assert any("gap tracking" in text for text in row["warnings"]) is not marked
 
 
 def test_router_and_invalid_pairs(tmp_path: Path) -> None:

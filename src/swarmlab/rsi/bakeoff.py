@@ -27,8 +27,10 @@ import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from swarmlab.contracts import (
+    UNTRACKED,
     Attempt,
     ProblemSpec,
+    StreamCheck,
     VerificationReceipt,
     canonical_sha256,
     compute_attempt_id,
@@ -361,13 +363,15 @@ def _lines(path: Path, *, sealed: bool = False) -> Iterator[Row]:
 
 
 def pool_events(job: Job) -> Iterator[Row]:
+    """What was recorded, whole or not. Accounting reads this, evidence ``closed_events``."""
     d = job.directory
     exported = _safe(d / "events.jsonl")
-    if exported.exists():
-        yield from _lines(exported, sealed=True)
-        return
     # Only read closed coordinator databases, never follow journal sidecars.
     db_path = _safe(d / "telemetry.sqlite")
+    # An export can be older than the database, so it only counts without one.
+    if exported.exists() and not db_path.exists():
+        yield from _lines(exported, sealed=True)
+        return
     if any(
         _safe(d / f"telemetry.sqlite-{suffix}").exists() for suffix in ("wal", "shm", "journal")
     ):
@@ -400,6 +404,31 @@ def pool_events(job: Job) -> Iterator[Row]:
             yield event
 
 
+def closed_events(job: Job) -> Iterator[Row]:
+    """The same events, all of this job. Raises at the end unless they are a whole recording."""
+    check = StreamCheck()
+    for event in pool_events(job):
+        if event.get("run_id") != job.run_id:
+            raise InvalidPool("mixed or corrupt telemetry")
+        check.add(event.get("seq"), event["kind"], event["payload"])
+        yield event
+    if fault := check.fault():
+        raise InvalidPool(fault)
+
+
+def gap_tracked(job: Job) -> bool:
+    """Whether a runner that leaves gaps recorded the pool. False if that cannot be shown."""
+    check = StreamCheck()
+    try:
+        for event in pool_events(job):
+            if event["run_id"] != job.run_id:
+                return False
+            check.add(event.get("seq"), event["kind"], event["payload"])
+    except ARTIFACT_ERRORS:
+        return False
+    return check.tracked
+
+
 def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
     starts: dict[str, int] = {}
     rollouts: dict[str, str] = {}
@@ -407,7 +436,7 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
     submitted: set[str] = set()
     turns = seconds = deleted = 0
     warnings: list[str] = []
-    for event in pool_events(job):
+    for event in closed_events(job):
         if event.pop("event_sha256") != canonical_sha256(event) or event["run_id"] != job.run_id:
             raise InvalidPool("mixed or corrupt telemetry")
         kind = event["kind"]
@@ -715,6 +744,8 @@ def ingest(
         register(score["observations"])
     if canonical_sha256(score) != end["observation_digest"]:
         raise InvalidPool("coordinator observations changed")
+    if not gap_tracked(job):
+        score["warnings"].append(f"telemetry: {UNTRACKED}")
     equiv = cash = 0.0
     tokens = calls = unknown = fallback = 0
     retained = 0

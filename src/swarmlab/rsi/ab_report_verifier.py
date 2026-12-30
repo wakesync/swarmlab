@@ -149,6 +149,7 @@ from typing import Any, Never, cast
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.open_weight import is_closed_model
+from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 from swarmlab.rsi import _bounded
 from swarmlab.rsi.controlled_ab import MAX_BYTES, Row, canonical, sign_test
 
@@ -415,7 +416,7 @@ def _jsonl(raw: bytes) -> Iterator[Row]:
         yield event
 
 
-def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
+def _events(fd: int, run: str, context: Row, flags: set[str], untracked: set[str]) -> list[Row]:
     context["file"] = "telemetry.sqlite"
     for suffix in ("-wal", "-shm", "-journal"):
         _require(_read(fd, "telemetry.sqlite" + suffix, 0) is None)
@@ -432,6 +433,7 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
             continue
         context["file"] = kind_name
         rows: list[Row] = []
+        check = StreamCheck()
         last = 0
         for i, e in enumerate(source, 1):
             _require(e.get("run_id", run) == run and _count(e.get("seq", i)) == i)
@@ -441,6 +443,7 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 flags.add("clock_step_back")
             last = ts
             p = _row(e["payload"])
+            check.add(e.get("seq"), kind, p)  # Every raw row, before any of them is left out.
             if not _consistent_label(kind, p):
                 context["reason"] = "conflicting_event_kind"
                 raise ValueError("payload names another event kind")
@@ -484,6 +487,12 @@ def _events(fd: int, run: str, context: Row, flags: set[str]) -> list[Row]:
                 # Compare provenance across exports without introducing new
                 # error or queue signals, or distinguishing otherwise copied runs.
                 rows.append(dict(kind=kind, ts_ms=ts, payload=identity, identity_only=True))
+        if not streams:  # The database decides if there is one.
+            # A compact report has no start or finish and does not claim to be a whole recording.
+            if check.lifecycle and check.fault():
+                flags.add("incomplete_telemetry")
+            if not check.tracked:
+                untracked.add(run)
         streams.append(rows)
     if len(streams) == 2:
         expected = (
@@ -1408,6 +1417,7 @@ def _block(
     flags: set[str],
     context: Row,
     disagreements: set[str],
+    untracked: set[str],
 ) -> list[Row]:
     block: list[Row] = []
     context.update(block=index, arm=None, file="report.json")
@@ -1440,7 +1450,7 @@ def _block(
                 and status.get("mode", "episodes") == "episodes"
             )
             seen.add(run)
-            events = _events(fd, run, context, local)
+            events = _events(fd, run, context, local, untracked)
         event_file = context["file"]
         # Detect time-shifted copies of a whole block. Do not reject a single
         # repeated result, which can be common for short deterministic runs.
@@ -1692,10 +1702,23 @@ def audit(
         seen: set[str] = set()
         errors: set[str] = set()
         flags: set[str] = set()
+        untracked: set[str] = set()
         blocks: list[list[Row]] = []
         episodes = 0
         for i, root in enumerate(roots, 1):
-            block = _block(root, i, up, score, seen, configs, errors, flags, context, disagreements)
+            block = _block(
+                root,
+                i,
+                up,
+                score,
+                seen,
+                configs,
+                errors,
+                flags,
+                context,
+                disagreements,
+                untracked,
+            )
             episodes += sum(arm["episodes_completed"] for arm in block)
             _require(episodes <= MAX_ROWS)
             blocks.append(block)
@@ -1723,6 +1746,7 @@ def audit(
             blocks=blocks,
             direction=direction,
             conditions=matching,
+            notes=[f"{len(untracked)} of {len(arms)} arms: {UNTRACKED}"] if untracked else [],
             report_disagreements=sorted(disagreements),
             errors=sorted(errors),
             flags=sorted(flags),

@@ -13,6 +13,9 @@ Stop with Ctrl-C so Fleet can drain. Killing the tool leaves an interrupted
 attempt with permanently unknown spend, preventing a win claim or export.
 Fleet values are lists of strings (one per occurrence); secrets stay in the environment.
 --live --total-budget USD starts or resumes; use --retry-failed for fresh attempts.
+A run that lost telemetry has failed (telemetry_incomplete), whatever it cost. No
+cell whose last attempt failed or was interrupted runs again without that flag. The
+flag retries all of them, each for new money, and does not restore unknown spend.
 Allow the full per-run cap for each prior attempt as well as each new one.
 Live studies pin src and this script at the Git commit in code.json. A dirty
 checkout needs --allow-non-exportable. Use that recorded commit for export.
@@ -84,6 +87,7 @@ from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX, fp2_bound, fp2_screen_co
 from swarmlab.contracts.hashing import sha256_text
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.models import hostile_set_digest, verify_receipt_signature
+from swarmlab.contracts.telemetry_stream import UNTRACKED
 from swarmlab.contracts.witness_output import require_hostile_command
 from swarmlab.rsi import bakeoff
 from swarmlab.rsi.bakeoff import Job, Pack, Row
@@ -452,11 +456,13 @@ def terminal_error(job: Job, status: Row, design: Row) -> str | None:
         or status["budget"]["cap_usd"] != job.budget
     ):
         return "foreign status or unmatched conditions"
-    if not any(
-        e["kind"] == "llm.turn" and e["run_id"] == job.run_id for e in bakeoff.pool_events(job)
-    ):
-        return "no recorded model turn"
-    return None
+    called = False
+    try:
+        for event in bakeoff.closed_events(job):  # Not any(): the check comes at the end.
+            called |= event["kind"] == "llm.turn"
+    except bakeoff.InvalidPool as exc:
+        return str(exc)
+    return None if called else "no recorded model turn"
 
 
 def history(original: Job) -> list[Attempt]:
@@ -640,6 +646,7 @@ def run(
         if read(root / "plan.json") != design:
             raise ValueError("plan changed")
         failures: list[Row] = []
+        retrying: list[Row] = []
         pending: list[Job] = []
         attempts = 0
         for job in jobs:
@@ -650,12 +657,19 @@ def run(
             elif prior[-1].failure:
                 if retry_failed:
                     pending.append(retry_job(job, len(prior)))
+                    retrying.append(dict(run_id=prior[-1].job.run_id, reason=prior[-1].failure))
                 else:
                     failures.append(dict(**prior[-1].job.identity, reason=prior[-1].failure))
         # Conservatively reserve the full cap even for interrupted attempts.
         required = s.budget * (attempts + len(pending))
         if total < required:
             raise ValueError(f"all attempts and remaining runs require --total-budget {required}")
+        if retrying:
+            note = "new paid runs; a retry does not restore unknown spend, see --report first"
+            print(
+                json.dumps(dict(retrying=retrying, cap_usd_each=float(s.budget), note=note)),
+                file=sys.stderr,
+            )
         for job in pending:
             result = launch(s, job, design, lock.fileno(), code)
             if result.failure:
@@ -966,8 +980,13 @@ def accounting(attempt: Attempt, s: Study, router: RouterRows) -> Row:
         if measured is None and calls:
             with contextlib.suppress(*bakeoff.ARTIFACT_ERRORS):
                 lower = charges([e for e in calls if e.get("paid_nusd") is not None], job.run_id)
+    recorded = any((job.directory / n).exists() for n in ("telemetry.sqlite", "events.jsonl"))
     return dict(
-        **job.identity, started_at=attempt.started, spend=measured, router_lower_bound=lower
+        **job.identity,
+        started_at=attempt.started,
+        spend=measured,
+        router_lower_bound=lower,
+        gap_tracking=bakeoff.gap_tracked(job) if recorded else None,
     )
 
 
@@ -1024,8 +1043,12 @@ def evaluate(
             if attempt is prior[-1]:
                 missing.append(dict(**j.identity, reason=reason))
     report = paired(s, design, rows, pack.direction, failures)
+    # Failed attempts count too: their spend rests on the same recordings.
+    used = [r["gap_tracking"] for r in (*rows, *failures) if r["gap_tracking"] is not None]
+    old = used.count(False)
     report.update(
         missing_cells=missing,
+        warnings=[f"{old} of {len(used)} attempts: {UNTRACKED}"] if old else [],
         failed_attempts=failures,
         study_spend=costs([*rows, *failures]),
         router_log_unfinished=calls.unfinished,
