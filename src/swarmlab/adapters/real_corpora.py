@@ -77,6 +77,14 @@ class RealCorpusError(ValueError):
     """Raised when a corpus row, repository, or task definition is invalid."""
 
 
+def _utf8_size(text: str, what: str) -> int:
+    """Count UTF-8 bytes, refusing text such as a lone surrogate that has no UTF-8 form."""
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise RealCorpusError(f"{what} is not valid Unicode") from None
+
+
 def _slug(text: str, *, prefix: str = "") -> str:
     slug = _SLUG_RE.sub("-", text.lower()).strip("-._")
     slug = (prefix + slug) if slug else prefix.rstrip("-") or "task"
@@ -157,10 +165,7 @@ class _TextBudget:
         # A character takes one to four bytes, so the character count is a cheap first check.
         if type(text) is not str or not text or len(text) > _MAX_TEXT_BYTES or "\0" in text:
             raise RealCorpusError("invalid sequence entry")
-        try:
-            size = len(text.encode("utf-8"))
-        except UnicodeEncodeError:
-            raise RealCorpusError("sequence entry is not valid Unicode") from None
+        size = _utf8_size(text, "sequence entry")
         if size > _MAX_TEXT_BYTES:
             raise RealCorpusError("oversize sequence entry")
         self._remaining -= size + 1
@@ -293,7 +298,7 @@ def extract_ensures_clauses(source: str, *, limit: int = 64) -> tuple[str, ...]:
     """Normalized ``ensures`` clauses from Dafny ``source`` (comments stripped)."""
     if type(limit) is not int or not 1 <= limit <= 4096:
         raise RealCorpusError("invalid clause limit")
-    if len(source) > _MAX_SOURCE_BYTES or len(source.encode()) > _MAX_SOURCE_BYTES:
+    if len(source) > _MAX_SOURCE_BYTES or _utf8_size(source, "source") > _MAX_SOURCE_BYTES:
         raise RealCorpusError("oversize source")
     if len(source.splitlines()) > 65536:
         raise RealCorpusError("too many source lines")
@@ -355,11 +360,7 @@ def _make_entry(
     timeout_seconds: int,
 ) -> DafnyBenchEntry:
     for source in (hints_removed, ground_truth or ""):
-        try:
-            size = len(source.encode("utf-8"))
-        except UnicodeEncodeError:
-            raise RealCorpusError(f"task {raw_id!r} source is not valid Unicode") from None
-        if size > _MAX_SOURCE_BYTES:
+        if _utf8_size(source, f"task {raw_id!r} source") > _MAX_SOURCE_BYTES:
             raise RealCorpusError(f"task {raw_id!r} source exceeds {_MAX_SOURCE_BYTES} bytes")
     base = PurePosixPath(file_name).name
     stem = base[:-4] if base.lower().endswith(".dfy") else base
@@ -708,7 +709,8 @@ def load_dafnybench_jsonl(
 
     def add(raw_id: str, file_name: str, hints: str, truth: str | None) -> bool:
         nonlocal skipped, total
-        total += len(hints.encode()) + len((truth or "").encode())
+        what = f"task {raw_id!r} source"
+        total += _utf8_size(hints, what) + _utf8_size(truth or "", what)
         if total > _MAX_DATASET_BYTES:
             raise RealCorpusError("dataset exceeds byte limit")
         entry = _make_entry(
@@ -804,7 +806,7 @@ def materialize_dafnybench_repo(entry: DafnyBenchEntry, dest_dir: Path) -> Dafny
     under the worker repo root so ``RepoSource(repo_path=...)`` is permitted.
     """
     rel = _validated_entry_path(entry.file_path)
-    if len(entry.hints_removed.encode("utf-8")) > _MAX_SOURCE_BYTES:
+    if _utf8_size(entry.hints_removed, "entry source") > _MAX_SOURCE_BYTES:
         raise RealCorpusError(f"entry source exceeds {_MAX_SOURCE_BYTES} bytes")
     if dest_dir.is_symlink():
         raise RealCorpusError("destination must not be a symlink")

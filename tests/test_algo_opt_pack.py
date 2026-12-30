@@ -14,6 +14,7 @@ import tempfile
 import time
 import warnings
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -470,6 +471,40 @@ def test_invalid_worker_report_fails_closed(tmp_path: Path, raw: str) -> None:
         result = verify_candidate(root, "pass", reps=1)
         bench.assert_called_once()
         assert result.verdict == "fail" and not result.improved and result.error
+
+
+@pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
+def test_patch_baseline_newlines_are_normalized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: bytes
+) -> None:
+    root = materialize_task("inversion_rank", tmp_path)
+    task = load_task("inversion_rank")
+    baseline = PACK / "inversion_rank" / "target.py"
+    old = baseline.read_text(encoding="utf-8")
+    new = old + "\nUNUSED = 1\n"
+    diff = "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new.splitlines(keepends=True),
+            "a/target.py",
+            "b/target.py",
+        )
+    )
+    read = algo._read_regular
+
+    def converted(path: Path, limit: int = 1024 * 1024) -> bytes:
+        data = read(path, limit)
+        return data.replace(b"\n", newline) if path == baseline else data
+
+    def loaded(*_args: Any, **_kwargs: Any) -> algo.Task:
+        return task  # The digest check would refuse the converted baseline first.
+
+    monkeypatch.setattr(algo, "load_task", loaded)
+    monkeypatch.setattr(algo, "_read_regular", converted)
+    with patch("swarmlab.adapters.algo_opt_pack._run_bench", return_value="null") as bench:
+        verify_candidate(root, diff, reps=1)
+    bench.assert_called_once()
+    assert bench.call_args.args[1] == new
 
 
 @pytest.mark.parametrize("attr", ["gi_frame", "f_back", "f_globals", "f_builtins"])
@@ -977,6 +1012,40 @@ def test_corpus_text_shares_one_utf8_budget(
     assert build(entry, expected_targets=list("abcde")).expected_targets == tuple("abcde")
     with pytest.raises(corpora.RealCorpusError, match="in total"):
         build(entry, expected_targets=list("abcdef"))
+
+
+@pytest.mark.parametrize("field", ["hints_removed", "ground_truth"])
+def test_corpus_sources_refuse_lone_surrogates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    good = {"id": "a", "hints_removed": "method M() ensures true {}"}
+    row = json.dumps({**good, field: "method M() ensures true {} // \ud800"})
+    assert "\\ud800" in row
+    rows = tmp_path / "rows.json"
+    for text in (row, f"[{row}]"):
+        rows.write_text(text)
+        with pytest.raises(corpora.RealCorpusError, match="Unicode"):
+            corpora.load_dafnybench_jsonl(rows)
+
+    # The byte accounting refuses the text by itself, without the strict JSON loader.
+    def lenient(_path: Path) -> Any:
+        yield json.loads(row)
+
+    monkeypatch.setattr(corpora, "_iter_json_rows", lenient)
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.load_dafnybench_jsonl(rows)
+
+
+def test_corpus_entry_points_refuse_lone_surrogates(tmp_path: Path) -> None:
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.extract_ensures_clauses("method M() ensures true {} // \ud800")
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"id": "a", "hints_removed": "method M() ensures true {}"}))
+    entry = replace(corpora.load_dafnybench_jsonl(rows)[0], hints_removed="\ud800")
+    repo = tmp_path / "repo"
+    with pytest.raises(corpora.RealCorpusError, match="source is not valid Unicode"):
+        corpora.materialize_dafnybench_repo(entry, repo)
+    assert not repo.exists()
 
 
 def test_corpus_arguments_and_lines_are_bounded(

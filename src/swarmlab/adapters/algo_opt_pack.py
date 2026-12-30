@@ -623,6 +623,8 @@ def verify_candidate(
         if _read_regular(task_dir / "test_public.py") != _read_regular(root / "test_public.py"):
             raise ValueError("public drift")
         base = _read_regular(root / "target.py").decode()
+        # Match text-mode reads, so patches with LF context apply to any checkout.
+        base = base.replace("\r\n", "\n").replace("\r", "\n")
         try:
             source = _source(candidate_code_or_patch, base)
         except ValueError as exc:
