@@ -9,6 +9,9 @@ from swarmlab.science.paper_claim_verifier import (
 
 
 def benchmark_papers() -> tuple[PaperSpec, ...]:
+    # The worker supports exactly three registered algorithms.
+    if not 1 <= len(REGISTRY) <= 3 or len({p.benchmark_id for p in REGISTRY}) != len(REGISTRY):
+        raise ValueError("invalid paper registry")
     return tuple(
         PaperSpec(
             benchmark_id=entry.benchmark_id,

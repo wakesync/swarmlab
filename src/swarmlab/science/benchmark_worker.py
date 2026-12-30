@@ -83,6 +83,10 @@ def _parse_seed_arg(raw: str) -> int:
     return _check_seed(seed)
 
 
+def _reject_float(token: str) -> object:
+    raise ValueError(f"JSON floats are not allowed: {token}")
+
+
 def _reject_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
@@ -99,10 +103,30 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def _loads_strict_json(raw: str) -> object:
     if type(raw) is not str:
         raise ValueError("JSON input must be a string")
+    if len(raw) > MAX_CLAIM_JSON_BYTES:
+        raise ValueError("claim JSON too large")
     if len(raw.encode("utf-8")) > MAX_CLAIM_JSON_BYTES:
         raise ValueError("claim JSON too large")
     try:
-        return json.loads(raw, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs)
+        payload: object = json.loads(
+            raw,
+            parse_float=_reject_float,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_unique_pairs,
+        )
+        # Flat scalar fields only: one root plus at most twelve key/value pairs.
+        if (
+            isinstance(payload, dict)
+            and len(cast(dict[str, object], payload)) <= 12
+            and all(type(v) in (int, str) for v in cast(dict[str, object], payload).values())
+        ):
+            claim = cast(dict[str, object], payload)
+            for key, value in claim.items():
+                key.encode("utf-8")
+                if isinstance(value, str):
+                    value.encode("utf-8")
+            return claim
+        raise ValueError("expected flat claim")
     except RecursionError as exc:
         raise ValueError("JSON nesting depth exceeded") from exc
 
@@ -128,8 +152,8 @@ def _check_matrix(m: Matrix, name: str) -> tuple[int, int]:
     cols = len(m[0])
     if not 1 <= cols <= MAX_MATRIX_ORDER or any(len(row) != cols for row in m):
         raise ValueError(f"{name} columns out of bounds")
-    if any(type(cell) is not int for row in m for cell in row):
-        raise ValueError(f"{name} entries must be integers")
+    if any(type(cell) is not int or cell.bit_length() > 64 for row in m for cell in row):
+        raise ValueError(f"{name} entries must be integers with at most 64 magnitude bits")
     return rows, cols
 
 
@@ -450,7 +474,9 @@ def _check_claim(claim: object) -> dict[str, Any]:
     if not isinstance(claim, dict):
         raise ValueError("claim must be a JSON object")
     raw = cast("dict[object, object]", claim)
-    if any(type(key) is not str for key in raw):
+    if len(raw) > len(REQUIRED_CLAIM_KEYS) + len(OPTIONAL_CLAIM_KEYS):
+        raise ValueError("unknown claim keys")
+    if any(type(key) is not str or len(key) > MAX_METADATA_LEN for key in raw):
         raise ValueError("claim keys must be strings")
     checked = cast("dict[str, Any]", raw)
     keys = set(checked)
@@ -463,7 +489,7 @@ def _check_claim(claim: object) -> dict[str, Any]:
         if (
             type(val) is not str
             or not 1 <= len(val) <= MAX_METADATA_LEN
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+            or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in val)
         ):
             raise ValueError(f"invalid metadata field: {key}")
     if type(checked["invariant"]) is not str or checked["invariant"] != "equal_results":
