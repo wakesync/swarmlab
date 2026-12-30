@@ -131,7 +131,7 @@ class PairedMetrics(_Score):
         if not math.isclose(self.pass_rate_delta, expected_delta, rel_tol=1e-9, abs_tol=1e-12):
             raise ValueError("pass_rate_delta does not match paired counts")
         expected_p = _mcnemar(self.primary_only_passed, self.baseline_only_passed)
-        if not math.isclose(self.mcnemar_p_value, expected_p, rel_tol=1e-9, abs_tol=1e-12):
+        if not math.isclose(self.mcnemar_p_value, expected_p, rel_tol=1e-9, abs_tol=0.0):
             raise ValueError("mcnemar_p_value does not match paired counts")
         return self
 

@@ -705,7 +705,10 @@ def test_differential_shrink_candidate_clamped_after_reference_never_falsely_rep
     case = DifferentialCase("c", b"line1\nline2\n")
     with pytest.raises(TimeoutError):
         oracle.shrink_case(case)
-    assert seen == [("/bin/ref", 1.0), ("/bin/cand", pytest.approx(0.5))]
+    assert len(seen) == 2
+    assert seen[0] == ("/bin/ref", 1.0)
+    assert seen[1][0] == "/bin/cand"
+    assert math.isclose(seen[1][1], 0.5, rel_tol=1e-9, abs_tol=1e-12)
 
 
 def test_differential_shrink_budget_expiry_before_and_after_initial_replay(
@@ -1113,6 +1116,16 @@ def test_scorecard_model_invariants_url_and_markdown_revalidation(
             baseline_only_passed=1,
             neither_passed=1,
             mcnemar_p_value=0.99,
+        )
+    with pytest.raises(ValidationError, match="mcnemar_p_value"):
+        PairedMetrics(
+            pass_rate_delta=1.0,
+            refusal_rate_delta=0.0,
+            both_passed=0,
+            primary_only_passed=100,
+            baseline_only_passed=0,
+            neither_passed=0,
+            mcnemar_p_value=1e-13,
         )
     paired_card = build_eval_scorecard(
         PairedABEvalResult(
