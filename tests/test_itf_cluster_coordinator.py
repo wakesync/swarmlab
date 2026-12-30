@@ -25,7 +25,12 @@ from swarmlab.cluster import (
 )
 from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig
 from swarmlab.contracts import Verdict
-from swarmlab.contracts.board import BoardAuthError, BoardError, BoardValidationError
+from swarmlab.contracts.board import (
+    BoardAuthError,
+    BoardError,
+    BoardValidationError,
+    RunnerReplacedError,
+)
 from swarmlab.core import cluster_coordinator as core
 from swarmlab.core.itf import replay_itf_trace
 from swarmlab.harness.live_agent import sanitize_untrusted_hint
@@ -114,7 +119,14 @@ def invariants(z: Fields) -> dict[str, bool]:
             and (x["state"] != "retired" or x["moved"] or x["epoch"] < z[x["rid"]]["epoch"])
             for x in leases
         )
-        and all(t["revoked"] or t["epoch"] == z[t["rid"]]["reopened"] for t in tokens),
+        and all(t["revoked"] or t["epoch"] == z[t["rid"]]["reopened"] for t in tokens)
+        and (
+            z["outcome"] != "ok"
+            or last["who"] not in core.RUNS
+            or last["op"] in {"restart", "reopen", "takeover", "mismatch"}
+            or last["key"] == "exclusive"
+            or last["held"] == z[last["who"]]["runner"]
+        ),
     }
 
 
@@ -154,6 +166,10 @@ def test_relation_parity(tmp_path: Path) -> None:
             outcomes |= {(a.op, w.outcome) for a, w in actual.items()}
             world = actual[core.Action(**target["s"]["last"])]
     refusals = {
+        ("place", "replaced"),
+        ("release", "replaced"),
+        ("revoke", "replaced"),
+        ("finding", "replaced"),
         ("acquire", "no_shard"),
         ("acquire", "out_of_range"),
         ("acquire", "conflict"),
@@ -204,7 +220,6 @@ class Stores:
     def __init__(self, path: Path, *, fleet: bool = False) -> None:
         self.path = path
         self.now = 0
-        self.fleets = {run: self._fleet(run) for run in core.RUNS} if fleet else {}
         self.digests: dict[str, str] = {}
         problem = _problem_stub()
         self.attempts = {key: _attempt(problem, key) for key in ("x", "y", "other")}
@@ -213,6 +228,9 @@ class Stores:
             for key, a in self.attempts.items()
         }
         self.coords = {owner: self._coord(owner) for owner in ("a", "b", "*")}
+        self.fleets = {run: self._fleet(run) for run in core.RUNS} if fleet else {}
+        self.previous_coords: dict[str, CoordinatorStateStore] = {}
+        self.previous_boards: dict[str, BoardStore] = {}
         self.boards = {run: self._board(run) for run in core.RUNS}
         self.tokens: list[str] = []
         self.leases = 0
@@ -220,9 +238,9 @@ class Stores:
     def clock(self) -> float:
         return float(self.now)
 
-    def _coord(self, owner: str) -> CoordinatorStateStore:
+    def _coord(self, owner: str, epoch: int | None = None) -> CoordinatorStateStore:
         run = None if owner == "*" else owner
-        return CoordinatorStateStore(self.path, run_id=run, clock=self.clock)
+        return CoordinatorStateStore(self.path, run_id=run, clock=self.clock, epoch=epoch)
 
     def _board(self, run: str) -> BoardStore:
         return BoardStore(
@@ -237,14 +255,14 @@ class Stores:
     def _fleet(self, run: str) -> FleetBoard:
         """The real adapter; its own stores are swapped for the ones on the model clock."""
         config = FleetBoardConfig(self.path, KEY, cohort_id="c", board_scope="shared")
-        fleet = FleetBoard(config, run, sanitize_untrusted_hint)
+        fleet = FleetBoard(config, run, sanitize_untrusted_hint, epoch=self.coords[run].epoch)
         fleet.close()
         return fleet
 
-    def _fleet_write(self, action: core.Action) -> bool:
+    def _fleet_write(self, action: core.Action, board: BoardStore) -> bool:
         who, key, token = action.who, action.key, self.tokens[action.id - 1]
         fleet = self.fleets[who]
-        fleet._board = self.boards[who]
+        fleet._board = board
         episode = BoardEpisode("", who, who, "n", "c", token, "n")
         attempt = self.attempts[key]
         if action.op == "finding":
@@ -261,7 +279,12 @@ class Stores:
         return True
 
     def close(self) -> None:
-        for store in (*self.boards.values(), *self.coords.values()):
+        for store in (
+            *self.boards.values(),
+            *self.coords.values(),
+            *self.previous_coords.values(),
+            *self.previous_boards.values(),
+        ):
             store.close()
 
     def apply(self, action: core.Action) -> bool:
@@ -273,7 +296,22 @@ class Stores:
 
     def _apply(self, action: core.Action) -> bool:
         who = action.who
+        coords = (
+            self.previous_coords
+            if action.held == 1 and who in self.previous_coords
+            else self.coords
+        )
+        boards = (
+            self.previous_boards
+            if action.op != "mismatch" and action.held == 1 and who in self.previous_boards
+            else self.boards
+        )
         match action.op:
+            case "takeover":
+                self.previous_coords[who] = self.coords[who]
+                self.previous_boards[who] = self.boards[who]
+                self.coords[who] = self._coord(who)
+                self.boards[who] = self._board(who)
             case "tick":
                 self.now += 1
             case "place":
@@ -288,10 +326,10 @@ class Stores:
                     cgroup_cpu_weight=100,
                     cgroup_cpu_quota_pct=100,
                 )
-                self.coords[who].register_placements([shard])
+                coords[who].register_placements([shard])
             case "acquire":
                 owner = "*" if action.key == "exclusive" else who
-                self.coords[owner].acquire_lease(
+                (self.coords if owner == "*" else coords)[owner].acquire_lease(
                     lease_id=str(self.leases + 1),
                     run_id=who,
                     node_id="n",
@@ -303,17 +341,18 @@ class Stores:
                 )
                 self.leases += 1
             case "release":
-                return self.coords[who].release_lease(str(action.id))
+                return coords[who].release_lease(str(action.id))
             case "spend":
-                self.coords[who].record_shard_spend(who, "n", "c", 0.000001)
+                coords[who].record_shard_spend(who, "n", "c", 0.000001)
             case "restart":
+                epoch = self.coords[who].epoch
                 self.coords[who].close()
-                self.coords[who] = self._coord(who)
+                self.coords[who] = self._coord(who, epoch)
             case "reopen":
                 self.boards[who].close()
                 self.boards[who] = self._board(who)
             case "bind":
-                token = self.boards[who].register_slot(
+                token = boards[who].register_slot(
                     lease_id=str(action.id),
                     agent_id=who,
                     vm_id=who,
@@ -324,14 +363,14 @@ class Stores:
                 )
                 self.tokens.append(token)
             case "revoke":
-                return self.boards[who].revoke_slot(self.tokens[action.id - 1])
+                return boards[who].revoke_slot(self.tokens[action.id - 1])
             case "finding" | "dead_end" | "mismatch" if self.fleets:
-                return self._fleet_write(action)
+                return self._fleet_write(action, boards[who])
             case "finding":
-                self.boards[who].post_message(self.tokens[action.id - 1], action.key)
+                boards[who].post_message(self.tokens[action.id - 1], action.key)
             case "dead_end" | "mismatch":
                 receipt = "t1" if action.op == "dead_end" else "t2"
-                self.boards[who].post_receipt_note(
+                boards[who].post_receipt_note(
                     self.tokens[action.id - 1],
                     action.key,
                     evidence=core.Evidence("failure", ("t1", "p"), (receipt, "p"), "fail"),
@@ -345,6 +384,7 @@ class Stores:
     def rows(self) -> Fields:
         with sqlite3.connect(self.path) as conn:
             conn.row_factory = sqlite3.Row
+            runners = dict(conn.execute("SELECT run_id, epoch FROM runner_epochs"))
             shards = {
                 str(r["run_id"]): (r["slot_start"], r["budget_cap_micros"], r["spent_micros"])
                 for r in conn.execute("SELECT * FROM shards")
@@ -372,12 +412,15 @@ class Stores:
                 str(r["run_id"]): r["post_count"] for r in conn.execute("SELECT * FROM board_meta")
             }
         conn.close()
-        return dict(shards=shards, leases=leases, tokens=tokens, posts=posts, counts=counts)
+        return dict(
+            runners=runners, shards=shards, leases=leases, tokens=tokens, posts=posts, counts=counts
+        )
 
 
 def expected_rows(z: Fields) -> Fields:
     runs = {r: z[r] for r in core.RUNS}
     return dict(
+        runners={r: x["runner"] for r, x in runs.items()},
         shards={r: (x["start"], x["cap"], x["spent"]) for r, x in runs.items() if x["start"] >= 0},
         leases=[
             (x["rid"], x["exclusive"], x["state"], x["since"], x["until"]) for x in z["leases"]
@@ -422,6 +465,8 @@ def test_traces_replay_through_the_reducer_and_the_stores(tmp_path: Path) -> Non
     assert {
         ("acquire", "ok"),
         ("acquire", "conflict"),
+        ("takeover", "ok"),
+        ("place", "replaced"),
         ("restart", "ok"),
         ("reopen", "ok"),
         ("finding", "ok"),
@@ -636,7 +681,9 @@ def counterexample(tmp_path: Path, fault: str, target: str) -> str:
         replay_itf_trace(core.Lifecycle(), text, visit=good.append)
     # The first edge the reducer refuses is the last one: earlier steps are all legal.
     assert len(good) == len(load(path)) - 1
-    assert not invariants(load(path)[-1]["s"])[target]
+    checks = invariants(load(path)[-1]["s"])
+    assert not checks.pop(target)
+    assert all(checks.values()), checks
     return text
 
 
@@ -654,6 +701,8 @@ def counterexample(tmp_path: Path, fault: str, target: str) -> str:
         ("burst", DUPLICATE, "rate_limited", never, False),
         ("overspend", CHAIN, "affordable", allow_overspend, True),
         ("cap", CHAIN, "affordable", allow_low_cap, True),
+        ("unchecked", RESTART, "current_runner", always, False),
+        ("cleanup", RESTART, "current_runner", always, False),
         ("survive", RESTART, "fenced", never, False),
         ("wide", RESTART, "fenced", fence_everyone, False),
         ("keepTokens", RESTART, "revokes", keep_tokens, False),
@@ -684,6 +733,45 @@ def test_dropped_guard(
 @pytest.mark.parametrize("fault", ["forget", "fork", "leak"])
 def test_faulty_update(tmp_path: Path, fault: str) -> None:
     counterexample(tmp_path, fault, CHAIN)
+
+
+def test_previous_handles_are_fenced_even_with_successor_credentials(tmp_path: Path) -> None:
+    worlds = script(
+        PLACE_A,
+        PLACE_B,
+        LEASE_A,
+        bind("a", 1),
+        (A("takeover", "a"), "ok"),
+        (A("place", "a", n=2), "replaced"),
+        (A("spend", "a"), "replaced"),
+        (LEASE_A[0], "replaced"),
+        (replace(LEASE_A[0], held=2), "ok"),
+        (A("release", "a", 2), "replaced"),
+        (A("bind", "a", 2), "replaced"),
+        (A("bind", "a", 2, held=2), "ok"),
+        (A("revoke", "a", 2), "replaced"),
+        post(2, "x", "replaced"),
+        post(2, "x", "replaced", "dead_end"),
+        (A("finding", "a", 2, "x", held=2), "ok"),
+        (A("dead_end", "a", 2, "x", held=2), "ok"),
+        (A("spend", "b"), "ok"),
+        (A("release", "*", 2), "ok"),
+        (A("acquire", "a", key="exclusive"), "ok"),
+    )
+    for fleet in (False, True):
+        assert drive(tmp_path / f"previous-{fleet}.sqlite3", worlds, fleet=fleet) == len(worlds)
+    stores = Stores(tmp_path / "errors.sqlite3")
+    try:
+        for world in worlds[1:]:
+            if world.outcome == "ok":
+                assert stores._apply(world.last)
+            elif world.last.op in ("release", "revoke"):
+                assert not stores._apply(world.last)
+            else:
+                with pytest.raises(RunnerReplacedError):
+                    stores._apply(world.last)
+    finally:
+        stores.close()
 
 
 def test_board_chain_verifies_after_refusals(tmp_path: Path) -> None:

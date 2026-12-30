@@ -416,7 +416,14 @@ def format_board_notes(posts: tuple[BoardPost, ...], sanitize: Sanitizer) -> str
 class FleetBoard:
     """Thread-safe lease + signed-board adapter shared by all fleet worker slots."""
 
-    def __init__(self, config: FleetBoardConfig, run_id: str, sanitize: Sanitizer) -> None:
+    def __init__(
+        self,
+        config: FleetBoardConfig,
+        run_id: str,
+        sanitize: Sanitizer,
+        *,
+        epoch: int | None = None,
+    ) -> None:
         # Validate, never normalize: two distinct fleet run ids must never share a board.
         if len(run_id) > 64 or board_slug(run_id) != run_id:
             raise ValueError("board run_id must match ^[a-z0-9][a-z0-9_-]*$ (max 64 chars)")
@@ -425,13 +432,14 @@ class FleetBoard:
         self.run_id = run_id
         self._lock = threading.Lock()
         self._placed: set[str] = set()
-        self._coord = CoordinatorStateStore(config.db_path, run_id=self.run_id)
+        self._coord = CoordinatorStateStore(config.db_path, run_id=self.run_id, epoch=epoch)
         try:
             self._board = BoardStore(
                 config.db_path,
                 run_id=self.run_id,
                 keypair=config.keypair,
                 min_post_interval_seconds=config.min_post_interval_seconds,
+                epoch=self._coord.epoch,
             )
         except BaseException:
             self._coord.close()

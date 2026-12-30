@@ -1,5 +1,5 @@
-// covered_files: src/swarmlab/core/cluster_coordinator.py, src/swarmlab/cluster/coordinator.py, src/swarmlab/cluster/board.py, src/swarmlab/cluster/fleet_board.py
-// last_checked_digest: fbe28bddfb13c2769dc54d970e341981de889731295fdb54cd6ae9ae87567b36
+// covered_files: src/swarmlab/core/cluster_coordinator.py, src/swarmlab/cluster/coordinator.py, src/swarmlab/cluster/board.py, src/swarmlab/cluster/fleet_board.py, src/swarmlab/cluster/fleet_budget.py
+// last_checked_digest: ea582712356ea713a945cb309f215602b17ffb2cae1c2deb385cdd8b47300e57
 // One physical slot, runs a and b, run-scoped owners and one unscoped owner ("*").
 // Up to three lease generations, three slot tokens, three posts and ticks 0..5.
 // A lease covers [since, until). Every refusal keeps the state and records its reason.
@@ -7,13 +7,19 @@
 // Not modeled: attempt, winner and frontier-promotion lifecycle, verdict values, fleet_dvr,
 // experiments and heartbeat storage. FleetBoard receipt matching is checked by Core and
 // runtime tests, see tests/test_itf_cluster_coordinator.py.
+// The budget shares the write predicate; its balances and cross-file crash
+// schedules are covered by direct and seeded tests, not by this relation.
+// One takeover per run opens both stores; restart alone joins the current runner,
+// reopen alone revokes tokens. The unscoped coordinator has no runner fence.
+// held selects the previous (1) or successor (2) handle for scoped writes only.
+// A mismatched receipt is filtered before writing. Cleanup reports refusal as false.
 // epoch, reopened, charged, moved, last, outcome and before are history variables.
 module cluster_coordinator_lifecycle {
-  type Run = { start: int, cap: int, spent: int, charged: int, count: int, epoch: int, reopened: int }
+  type Run = { start: int, cap: int, spent: int, charged: int, count: int, epoch: int, reopened: int, runner: int }
   type Lease = { rid: str, exclusive: bool, state: str, since: int, until: int, epoch: int, moved: bool }
   type Token = { rid: str, lease: int, revoked: bool, epoch: int }
   type Post = { rid: str, author: str, digest: str, at: int, position: int }
-  type Event = { op: str, who: str, id: int, key: str, n: int }
+  type Event = { op: str, who: str, id: int, key: str, n: int, held: int }
   type State = { now: int, a: Run, b: Run, leases: List[Lease], tokens: List[Token],
     posts: List[Post], last: Event, outcome: str, before: int }
   type Result = { outcome: str, post: State }
@@ -23,8 +29,8 @@ module cluster_coordinator_lifecycle {
   pure val interval = 1
   pure val window = 1
   pure val runs = Set("a", "b")
-  pure val noEvent = { op: "init", who: "", id: 0, key: "", n: 0 }
-  pure val absent = { start: -1, cap: 0, spent: 0, charged: 0, count: 0, epoch: 0, reopened: 0 }
+  pure val noEvent = { op: "init", who: "", id: 0, key: "", n: 0, held: 1 }
+  pure val absent = { start: -1, cap: 0, spent: 0, charged: 0, count: 0, epoch: 0, reopened: 0, runner: 1 }
   pure val start = { now: 0, a: absent, b: absent, leases: [], tokens: [], posts: [],
     last: noEvent, outcome: "ok", before: 0 }
 
@@ -143,7 +149,15 @@ module cluster_coordinator_lifecycle {
   }
 
   pure def ev(op: str, who: str, id: int, key: str, n: int): Event =
-    { op: op, who: who, id: id, key: key, n: n }
+    { op: op, who: who, id: id, key: key, n: n, held: 1 }
+
+  pure def scoped(e: Event): bool = runs.contains(e.who) and e.key != "exclusive" and
+    not(Set("restart", "reopen", "takeover", "mismatch").contains(e.op))
+  pure def previous(x: State, e: Event): bool = scoped(e) and e.held < getRun(x, e.who).runner
+  pure def takeover(x: State, r: str, bug: str): Result = {
+    val opened = reopen(restart(x, r, bug).post, r, bug).post
+    ok(putRun(opened, r, { ...getRun(opened, r), runner: 2 }))
+  }
 
   pure def events(x: State): Set[Event] = {
     val owners = Set("a", "b", "*")
@@ -161,14 +175,19 @@ module cluster_coordinator_lifecycle {
         tuples(Set("finding", "dead_end"), Set("x", "y")).map(((op, k)) => ev(op, r, i + 1, k, 0))
         .union(Set(ev("mismatch", r, i + 1, "x", 0))) else Set())
     }).flatten()
-    perRun.union(perLease).union(perToken)
+    val base = perRun.union(perLease).union(perToken)
+    base.union(base.filter(e => previous(x, e)).map(e => { ...e, held: 2 }))
+      .union(runs.filter(r => getRun(x, r).runner == 1).map(r => ev("takeover", r, 0, "", 0)))
       .union(if (x.now < 5) Set(ev("tick", "", 0, "", 0)) else Set())
       .union(if (x.a.epoch < 1 and x.b.epoch < 1) Set(ev("restart", "*", 0, "", 0)) else Set())
   }
 
   pure def outcome(x: State, e: Event, bug: str): Result = {
+    val dropped = if (Set("release", "revoke").contains(e.op)) "cleanup" else "unchecked"
     val r =
-      if (e.op == "tick") ok({ ...x, now: x.now + 1 })
+      if (previous(x, e) and bug != dropped) no(x, "replaced")
+      else if (e.op == "takeover") takeover(x, e.who, bug)
+      else if (e.op == "tick") ok({ ...x, now: x.now + 1 })
       else if (e.op == "place") place(x, e.who, e.id, e.n, bug)
       else if (e.op == "acquire") acquire(x, e.who, e.key == "exclusive", bug)
       else if (e.op == "release") releaseLease(x, e.who, e.id)
@@ -188,10 +207,15 @@ module cluster_coordinator_lifecycle {
   // Sampling bias only: every event stays enabled. Choose the operation first, and once
   // both shards hold the slot usually skip the operations that end or refuse schedules.
   action protocol(bug: str): bool = {
+    // For the two missing-fence faults, isolate otherwise valid old-handle writes.
     val all_events = events(s)
-    val calm = all_events.filter(e => not(Set("place", "spend", "release", "revoke").contains(e.op)))
+    val candidates = if (bug == "unchecked" or bug == "cleanup")
+      all_events.filter(e => not(previous(s, e)) or outcome(s, e, bug).outcome == "ok")
+      else all_events
     nondet dice = 1.to(4).oneOf()
-    val pool = if (dice > 1 and s.a.start == 0 and s.b.start == 0 and calm != Set()) calm else all_events
+    val calm = candidates.filter(e => not(previous(s, e)) and e.op != "takeover" and
+      (s.a.start != 0 or s.b.start != 0 or not(Set("place", "spend", "release", "revoke").contains(e.op))))
+    val pool = if (dice > 1 and calm != Set()) calm else candidates
     nondet op = pool.map(e => e.op).oneOf()
     nondet e = pool.filter(e => e.op == op).oneOf()
     s' = outcome(s, e, bug).post
@@ -240,6 +264,7 @@ module cluster_coordinator_lifecycle {
   }
   // A lease is retired only by its own run's restart or by its own displacement.
   val inv_restart_fences_prior_generation = and {
+    s.outcome != "ok" or not(previous(s, s.last)),
     leaseIds.forall(i => {
       val l = s.leases[i]
       val epoch = getRun(s, l.rid).epoch
@@ -284,6 +309,8 @@ module cluster_coordinator_lifecycle {
   val budgetRefused = s.outcome == "over_budget"
   val capRefused = s.outcome == "cap_below_spend"
 
+  action uncheckedStep = protocol("unchecked")
+  action cleanupStep = protocol("cleanup")
   action stealStep = protocol("steal")
   action peerStep = protocol("peer")
   action displaceStep = protocol("displace")
