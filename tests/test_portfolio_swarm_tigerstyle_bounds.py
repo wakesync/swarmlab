@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -153,6 +154,11 @@ def test_names_and_lists_accept_the_limit_and_refuse_one_more(
         build(**{name: sized(limit + 1)})
 
 
+def test_metadata_pairs_are_counted_before_they_are_read() -> None:
+    with pytest.raises(ValueError, match="at most 256"):
+        worker_of(metadata=(0,) * (MAX_METADATA_ENTRIES + 1))
+
+
 def test_manifest_counts_hills_before_parsing_them(tmp_path: Path) -> None:
     path = write(tmp_path / "m.json", {"hills": [0] * (pd.MAX_HILLS + 1)})
     with pytest.raises(ValueError, match="at most 4096"):
@@ -218,7 +224,36 @@ def test_load_state_refuses_a_huge_counter(tmp_path: Path) -> None:
         supervisor.load_state(path, replace=True)
 
 
-@pytest.mark.parametrize(("before", "after"), [(0o600, 0o600), (0o400, 0o400), (0o644, 0o600)])
+def test_counters_stop_at_the_largest_value_that_loads(tmp_path: Path) -> None:
+    top = pd.MAX_WIRE_INT
+    counters = {
+        "consecutive_stalls": top - 1,
+        "consecutive_infra_errors": top - 1,
+        "infra_error_count": top - 1,
+        "backpressure_count": top - 1,
+        "backpressure_streak": top - 1,
+    }
+    supervisor = pd.PortfolioSupervisor(WorkerRegistry(), ignore)
+    for name in ("stall", "error", "busy"):
+        supervisor.register_hill(HillSpec(name, "p", "cpu", **cast(dict[str, Any], counters)))
+    for _ in range(2):
+        supervisor.record_episode_outcome("stall", improved=False)
+        supervisor.record_episode_outcome("error", improved=False, errored=True)
+        supervisor.record_episode_outcome("busy", improved=False, backpressure=True)
+    assert supervisor.get_hill("stall").consecutive_stalls == top
+    error, busy = supervisor.get_hill("error"), supervisor.get_hill("busy")
+    assert (error.consecutive_infra_errors, error.infra_error_count) == (top, top)
+    assert (busy.backpressure_count, busy.backpressure_streak) == (top, top)
+    path = supervisor.save_state(tmp_path / "state.json")
+    restored = pd.PortfolioSupervisor(WorkerRegistry(), ignore)
+    assert restored.load_state(path) == 3
+    assert restored.list_hills() == supervisor.list_hills()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(0o600, 0o600), (0o400, 0o400), (0o644, 0o600), (0o000, 0o000), (0o044, 0o000)],
+)
 def test_replaced_files_are_never_widened(tmp_path: Path, before: int, after: int) -> None:
     state, job = tmp_path / "state.json", tmp_path / "job.json"
     for path in (state, job):
@@ -226,8 +261,10 @@ def test_replaced_files_are_never_widened(tmp_path: Path, before: int, after: in
         path.chmod(before)
     pd.PortfolioSupervisor(WorkerRegistry(), ignore).save_state(state)
     rs.write_private(job, "new")
-    assert job.read_text() == "new" and json.loads(state.read_bytes())["version"] == 1
     assert [stat.S_IMODE(p.stat().st_mode) for p in (state, job)] == [after, after]
+    for path in (state, job):
+        path.chmod(0o600)
+    assert job.read_text() == "new" and json.loads(state.read_bytes())["version"] == 1
 
 
 def test_worker_changes_cannot_outgrow_the_state_file(
@@ -255,6 +292,99 @@ def test_worker_changes_cannot_outgrow_the_state_file(
         app.control_drain_worker({"worker_id": "w1", "draining": False})
         app.control_deregister_worker({"worker_id": "w1"})
     assert json.loads(path.read_bytes())["worker_mutations"]["registered"] == []
+
+
+class Reserving(pc.DispatchExecutor):
+    """Leaves every dispatched slot reserved."""
+
+    def dispatch(self, hill_id: str, worker_id: str, url: str) -> None:
+        del hill_id, worker_id, url
+
+
+def state_bytes(app: pc.PortfolioDaemonApp) -> int:
+    return len(json.dumps(app.supervisor._state_locked(diagnostics=False)))
+
+
+def crowded_app(path: Path, target: int) -> tuple[pc.PortfolioDaemonApp, WorkerRegistry]:
+    """An app whose hills and reservations alone fill the state file to about ``target``."""
+    problem = "p" * pd.MAX_NAME_CHARS
+    hills = tuple(pc.HillConfig(f"h{i}", problem, max_slots=1) for i in range(4))
+    app, registry = make_app(
+        pc.PortfolioManifest(hills=hills), state_path=path, dispatcher=Reserving()
+    )
+    app.control_register_worker({"worker_id": "w1", "url": URL, "max_slots": 4})
+    app.run_tick(force_poll=True)
+    assert len(app.supervisor.active_reservations()) == 4
+    start = state_bytes(app)
+    app.supervisor.register_hill(HillSpec("x0000", problem, "cpu", paused=True))
+    row = state_bytes(app) - start
+    for index in range(1, (target - start) // row):
+        app.supervisor.register_hill(HillSpec(f"x{index:04}", problem, "cpu", paused=True))
+    assert target - 3000 < state_bytes(app) <= target
+    return app, registry
+
+
+def test_register_counts_hills_and_reservations(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    app, registry = crowded_app(path, pc.MAX_REGISTER_TOTAL_BYTES - 10_000)
+    big = {"worker_id": "w2", "url": URL, "metadata": {"note": "x" * 60_000}}
+    with app:
+        with pytest.raises(pc.ControlConflictError, match="no room"):
+            app.control_register_worker(big)
+        assert registry.get("w2") is None
+        # The same worker again adds nothing, and a small one still fits.
+        app.control_register_worker({"worker_id": "w1", "url": URL, "max_slots": 4})
+        app.control_register_worker({"worker_id": "w3", "url": URL})
+        app._persist_state_if_needed(force=True)
+        saved = json.loads(path.read_bytes())
+        assert [w["worker_id"] for w in saved["worker_mutations"]["registered"]] == ["w1", "w3"]
+        assert len(saved["reservations"]) == 4
+
+
+def test_drain_counts_hills_and_reservations(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    app, registry = crowded_app(path, pc.MAX_DRAIN_TOTAL_BYTES - 3000)
+    with app:
+        # Past the limit for registrations, a drain still fits.
+        with pytest.raises(pc.ControlConflictError, match="no room"):
+            app.control_register_worker({"worker_id": "w2", "url": URL})
+        with pytest.raises(pc.ControlConflictError, match="no room"):
+            # Each of these characters takes six bytes.
+            app.control_drain_worker({"worker_id": "w1", "reason": "\u00e9" * 4000})
+        worker = registry.get("w1")
+        assert worker is not None and not worker.draining
+        app.control_drain_worker({"worker_id": "w1", "reason": "r"})
+        app._persist_state_if_needed(force=True)
+    assert path.stat().st_size <= pd.MAX_STATE_BYTES
+    assert json.loads(path.read_bytes())["worker_mutations"]["drained"] == {"w1": "r"}
+
+
+def test_full_state_refuses_a_change_over_http(tmp_path: Path) -> None:
+    app, registry = crowded_app(tmp_path / "state.json", pc.MAX_REGISTER_TOTAL_BYTES)
+    with app, pc.PortfolioControlServer(app) as server:
+        body = json.dumps({"worker_id": "w2", "url": URL, "metadata": {"n": "x" * 9000}})
+        request = (
+            f"POST /v1/workers/register HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n"
+            f"Content-Type: application/json\r\n\r\n{body}"
+        )
+        with socket.create_connection((server.host, server.port), timeout=10.0) as sock:
+            sock.sendall(request.encode())
+            assert sock.recv(100).split(b" ")[1] == b"409"
+        assert registry.get("w2") is None
+
+
+def test_an_admitted_change_is_charged_before_the_next_save() -> None:
+    supervisor = pd.PortfolioSupervisor(WorkerRegistry(), ignore)
+    before = supervisor._room_locked([])
+    extra = {"note": "x" * (3 * 1024 * 1024)}
+    assert supervisor.admit_extra(extra, previous={}, max_bytes=pd.MAX_STATE_BYTES)
+    assert supervisor._room_locked([]) < before
+    too_big = {"note": "x" * pd.MAX_STATE_BYTES}
+    assert not supervisor.admit_extra(too_big, previous=extra, max_bytes=pd.MAX_STATE_BYTES)
+    # The same size cannot be saved either, but a smaller one is always progress.
+    assert not supervisor.admit_extra(too_big, previous=too_big, max_bytes=pd.MAX_STATE_BYTES)
+    worse = {"note": "x" * (pd.MAX_STATE_BYTES + 1)}
+    assert supervisor.admit_extra(too_big, previous=worse, max_bytes=1)
 
 
 def test_dry_run_keeps_only_the_newest_records(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,6 +444,73 @@ def test_child_that_floods_its_output_is_stopped(monkeypatch: pytest.MonkeyPatch
     assert errors[0].startswith("xxx") and errors[0].endswith("\nepisode_output_limit")
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_child_that_floods_and_exits_at_once_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch, stream: str
+) -> None:
+    monkeypatch.setattr(pc, "MAX_CHILD_OUTPUT_BYTES", 1000)
+    code = (
+        f"import sys; sys.{stream}.write('x' * 5000 + chr(10)); sys.{stream}.flush()\n"
+        "print('{\"improved\": true}')"
+    )
+    assert run_child(code)[:2] == ([], ["episode_output_limit"])
+
+
+@pytest.mark.parametrize("reason", ["timeout", "output", "output_after_exit", "shutdown"])
+def test_stopping_a_child_also_stops_its_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    monkeypatch.setattr(pc, "MAX_CHILD_OUTPUT_BYTES", 1000)
+    monkeypatch.setattr(pc, "CHILD_POLL_S", 0.05)
+    pid_file = tmp_path / "pid"
+    # It holds stdout and stderr open, and only SIGKILL stops it.
+    grandchild = (
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1] + '.tmp').write_text(str(os.getpid()))\n"
+        "os.rename(sys.argv[1] + '.tmp', sys.argv[1])\n"
+        "time.sleep(60)"
+    )
+    child = (
+        "import os, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, sys.argv[1]])\n"
+        "while not os.path.exists(sys.argv[1]): time.sleep(0.01)\n"
+        "if sys.argv[2].startswith('output'): print('x' * 5000, flush=True)\n"
+        "if sys.argv[2] != 'output_after_exit': time.sleep(60)"
+    )
+    errors: list[str] = []
+    runner = pc.SubprocessDispatchRunner(
+        {"h": pc.HillConfig("h", "p")},
+        ignore,
+        on_error=lambda _h, _w, _e, _d, text: errors.append(text),
+        command_template=(sys.executable, "-c", child, str(pid_file), reason),
+        episode_timeout_s=5.0 if reason == "timeout" else 60.0,
+    )
+    try:
+        runner.dispatch("h", "w", URL)
+        deadline = time.monotonic() + 20
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if reason == "shutdown":
+            assert len(runner.shutdown()) == 1
+        assert runner.wait_all(timeout_s=20.0)
+    finally:
+        runner.shutdown()
+    pid = int(pid_file.read_text())
+    try:
+        with pytest.raises(ProcessLookupError):
+            # SIGKILL was sent. Leave init some time to reap the orphan.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                os.kill(pid, 0)
+                time.sleep(0.01)
+    except BaseException:
+        os.kill(pid, signal.SIGKILL)
+        raise
+    limit = "episode_timeout" if reason == "timeout" else "episode_output_limit"
+    assert errors == ([] if reason == "shutdown" else [limit])
+
+
 def test_child_within_its_limits_is_reported_as_before() -> None:
     assert run_child("print('{\"promoted\": 1}')", episode_timeout_s=15.0)[:2] == ([True], [])
     assert run_child("import sys; sys.exit('broken')")[:2] == ([], ["broken"])
@@ -325,25 +522,55 @@ def test_episode_timeout_is_validated(value: object) -> None:
         pc.SubprocessDispatchRunner({}, ignore, episode_timeout_s=cast(float, value))
 
 
-def test_an_unkillable_child_does_not_escape_the_reaper() -> None:
-    class Stuck:
-        killed = False
+class Stuck:
+    """A child in an uninterruptible kernel call: it survives SIGKILL. It has no real pid."""
 
-        def poll(self) -> None:
-            return None
+    killed = False
 
-        def terminate(self) -> None:
-            pass
+    def poll(self) -> None:
+        return None
 
-        def kill(self) -> None:
-            self.killed = True
+    def terminate(self) -> None:
+        pass
 
-        def wait(self, timeout: float) -> int:
-            raise subprocess.TimeoutExpired("stuck", timeout)
+    def kill(self) -> None:
+        self.killed = True
 
+    def wait(self, timeout: float) -> int:
+        raise subprocess.TimeoutExpired("stuck", timeout)
+
+
+def test_terminate_and_reap_gives_up_on_a_child_that_survives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It must send SIGKILL and then return, although the child is still there."""
+    monkeypatch.setattr(pc, "CHILD_KILL_WAIT_S", 0.01)
     child = Stuck()
     pc._terminate_and_reap(cast("subprocess.Popen[bytes]", child), timeout_s=0.01)
     assert child.killed
+
+
+def test_shutdown_frees_the_reaper_of_a_child_that_survives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pc, "CHILD_KILL_WAIT_S", 0.01)
+    child = Stuck()
+
+    def spawn(*_args: object, **_options: object) -> Stuck:
+        return child
+
+    runner = pc.SubprocessDispatchRunner(
+        {"h": pc.HillConfig("h", "p")}, ignore, command_template=("x",)
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(pc.subprocess, "Popen", spawn)
+        runner.dispatch("h", "w", URL)
+    (handle,) = runner._active
+    assert len(runner.shutdown(timeout_s=0.01)) == 1
+    # The episode may run for a day, but its reaper must not.
+    assert handle.done.wait(pc.CHILD_POLL_S)
+    assert child.killed and runner.in_flight_count() == 0
+    assert handle.stdout_file.closed and handle.stderr_file.closed
 
 
 def test_shutdown_kills_children_that_ignore_sigterm(tmp_path: Path) -> None:
@@ -483,6 +710,7 @@ class Scripted(Fake):
         ('{"summary": NaN}', "non_finite_number"),
         ('{"summary": "s", "x": 1e999}', "reply_limits"),
         ('{"summary": "s", "x": ' + "[" * 40 + "]" * 40 + "}", "reply_limits"),
+        pytest.param("[" * 200_000, "reply_limits", id="recursion"),
         ('{"summary": "s", "urls": [' + "0," * rs.MAX_REPLY_NODES + "0]}", "reply_limits"),
         (" " * (rs.MAX_REPLY_CHARS + 1), "reply_too_large"),
     ],
@@ -515,6 +743,41 @@ def test_job_deadline_stops_before_the_next_request(
     fake = Fake(tmp_path)
     assert fake.run(ticket()).error == "job_deadline"
     assert fake.requests == [] and fake.calls == []
+
+
+def test_job_deadline_with_a_queued_link_ends_the_job(tmp_path: Path) -> None:
+    class Late(Fake):
+        def complete(
+            self,
+            messages: Sequence[Mapping[str, object]],
+            *,
+            tools: Sequence[Mapping[str, object]] | None = None,
+            budget: BudgetMeter | None = None,
+        ) -> ChatCompletion:
+            answer = super().complete(messages, tools=tools, budget=budget)
+            job.deadline = 0.0
+            return answer
+
+    fake = Late(tmp_path)
+    fake.links = ["https://example.org/next"]
+    request = ticket(allowed_domains=("example.org",))
+    rs.private_directory(fake.root, parents=True)
+    job = rs._Job(request, fake.root, fake, None)
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            job.execute(lambda _host, _port: ("93.184.216.34",), fake)
+        except BaseException as exc:
+            raised.append(exc)
+
+    # In a thread, so that a queue that never empties fails the test instead of hanging it.
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20.0)
+    assert not thread.is_alive()
+    assert [str(exc) for exc in raised] == ["job_deadline"]
+    assert fake.requests == ["https://example.org/catalog"] and job.skipped == {}
 
 
 def test_overlong_link_is_skipped(tmp_path: Path) -> None:
@@ -569,6 +832,9 @@ def test_private_writes_are_bounded_and_need_a_regular_file(
 ) -> None:
     monkeypatch.setattr(rs, "MAX_FILE_BYTES", 4)
     path = tmp_path / "log"
+    with pytest.raises(OSError, match="too large"):
+        rs.write_private(path, "abcde", append=True)
+    assert not path.exists()
     rs.write_private(path, "ab", append=True)
     rs.write_private(path, "cd", append=True)
     with pytest.raises(OSError, match="too large"):

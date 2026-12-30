@@ -149,6 +149,11 @@ _HILL_COUNTERS = (
 )
 
 
+def _increment(counter: int) -> int:
+    """Stop at the largest value that ``load_state`` accepts."""
+    return min(MAX_WIRE_INT, counter + 1)
+
+
 def _check_hill(hill: HillSpec) -> HillSpec:
     """``HillSpec`` sets no upper limits. A slot of a hill with a longer id cannot be released."""
     _nonempty_str(hill.hill_id, "hill_id")
@@ -948,8 +953,8 @@ class PortfolioSupervisor:
         if hill is not None:
             self._hills[hill_id] = _replace(
                 hill,
-                consecutive_infra_errors=hill.consecutive_infra_errors + 1,
-                infra_error_count=hill.infra_error_count + 1,
+                consecutive_infra_errors=_increment(hill.consecutive_infra_errors),
+                infra_error_count=_increment(hill.infra_error_count),
                 recent_stderr_tails=(*hill.recent_stderr_tails, tail),
             )
 
@@ -1018,8 +1023,8 @@ class PortfolioSupervisor:
                 # Neutral: neither a stall nor a breaker strike, but visible to operators.
                 self._hills[hill_id] = _replace(
                     hill,
-                    backpressure_count=hill.backpressure_count + 1,
-                    backpressure_streak=hill.backpressure_streak + 1,
+                    backpressure_count=_increment(hill.backpressure_count),
+                    backpressure_streak=_increment(hill.backpressure_streak),
                     backpressure_reason=stderr_tail,
                 )
             elif errored:
@@ -1030,7 +1035,7 @@ class PortfolioSupervisor:
                     consecutive_infra_errors=hill.consecutive_infra_errors
                     if hill.circuit_open
                     else 0,
-                    consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
+                    consecutive_stalls=0 if improved else _increment(hill.consecutive_stalls),
                     recent_improvements=max(
                         0, min(16, hill.recent_improvements + (1 if improved else -1))
                     ),
@@ -1272,6 +1277,30 @@ class PortfolioSupervisor:
             },
         }
 
+    def admit_extra(
+        self,
+        extra: Mapping[str, object],
+        *,
+        previous: Mapping[str, object],
+        max_bytes: int,
+    ) -> bool:
+        """Charge new ``extra`` keys to the state file, or return False if they do not fit.
+
+        Growth over ``previous`` must keep the whole file within ``max_bytes``. An equal size
+        only has to be savable, and a smaller one is always accepted. The charge applies at
+        once, so that a tick before the next save cannot give the same room to reservations.
+        """
+        size = len(json.dumps(dict(extra), allow_nan=False))
+        before = len(json.dumps(dict(previous), allow_nan=False))
+        with self._lock:
+            # A save drops the error texts when they do not fit, so they do not count.
+            total = len(json.dumps(self._state_locked(diagnostics=False))) + size
+            limit = max_bytes if size > before else MAX_STATE_BYTES
+            if size >= before and total > limit:
+                return False
+            self._extra_bytes = size
+            return True
+
     def save_state(
         self,
         path: Path | str,
@@ -1283,7 +1312,7 @@ class PortfolioSupervisor:
         # Keep an owner mode that is stricter than 0600. Never widen it.
         mode = 0o600
         with suppress(FileNotFoundError):
-            mode = os.stat(target, follow_symlinks=False).st_mode & 0o600 or 0o600
+            mode = os.stat(target, follow_symlinks=False).st_mode & 0o600
         extra_map = _mapping({} if extra is None else extra)
         overlap = extra_map.keys() & _STATE_KEYS
         if overlap:

@@ -52,6 +52,7 @@ from swarmlab.cluster.portfolio_daemon import (
     MAX_URL_CHARS,
     MAX_WIRE_INT,
     MAX_WIRE_SLOTS,
+    STATE_SPARE_BYTES,
     DispatchedSlot,
     PortfolioSupervisor,
     RouterHeadroomProbe,
@@ -122,6 +123,10 @@ MAX_DRY_RUN_RECORDS = 65_536
 # so that a drain, which stops new work, can still be saved.
 MAX_REGISTER_STATE_BYTES = 1024 * 1024
 MAX_DRAIN_STATE_BYTES = 2 * 1024 * 1024
+# The same order for the whole file, hills and reservations included. What a drain leaves free
+# is for counters and daemon ids that grow before the next save.
+MAX_REGISTER_TOTAL_BYTES = MAX_STATE_BYTES - STATE_SPARE_BYTES
+MAX_DRAIN_TOTAL_BYTES = MAX_STATE_BYTES - 64 * 1024
 DEFAULT_DRAIN_TIMEOUT_S = 30.0
 DEFAULT_EPISODE_TIMEOUT_S = MAX_TIMEOUT_S
 # The socket timeout restarts on every byte, so the whole request needs its own limit.
@@ -423,8 +428,10 @@ def _validate_metadata_pairs(value: object) -> tuple[tuple[str, str], ...]:
         meta_dict = _require_metadata(cast(object, value), "metadata")
         return tuple(sorted(meta_dict.items()))
     if isinstance(value, tuple):
+        entries = cast(tuple[object, ...], value)
+        _check_count(entries, "metadata", MAX_METADATA_ENTRIES)
         pairs: dict[str, str] = {}
-        for item in cast(tuple[object, ...], value):
+        for item in entries:
             if not isinstance(item, tuple):
                 raise ValueError("metadata entries must be (str, str) pairs")
             pair = cast(tuple[object, ...], item)
@@ -1052,19 +1059,66 @@ def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None
     return None
 
 
-def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
+def _group_of(proc: subprocess.Popen[bytes]) -> int | None:
+    """The process group of a child that was started in its own session."""
+    pid: object = getattr(proc, "pid", None)
+    return pid if type(pid) is int and pid > 1 else None
+
+
+def _has_exited(proc: subprocess.Popen[bytes]) -> bool:
+    """Like ``poll()``, but without reaping, so that the pid still names the child's group."""
+    pid = _group_of(proc)
+    if pid is None or proc.returncode is not None:
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        # Reaped elsewhere. poll() records that, so the pid is never signaled again.
+        return proc.poll() is not None
+
+
+def _wait_exit(
+    proc: subprocess.Popen[bytes], timeout_s: float, stop: Callable[[], bool] | None = None
+) -> bool:
+    """Wait for an exit without reaping. Give up early once ``stop`` returns True."""
+    deadline = time.monotonic() + timeout_s
+    delay = 0.001
+    while not _has_exited(proc):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (stop is not None and stop()):
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+    return True
+
+
+def _signal_group(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    """Signal a child and its descendants. After the child is reaped this does nothing."""
+    pid = _group_of(proc)
+    if pid is not None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
     if proc.poll() is None:
         with contextlib.suppress(OSError):
-            proc.terminate()
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
+            if sig == signal.SIGKILL:
                 proc.kill()
-            # A child stuck in the kernel can outlive SIGKILL. Do not wait for it forever.
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=CHILD_KILL_WAIT_S)
+            else:
+                proc.terminate()
+
+
+def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
+    _signal_group(proc, signal.SIGTERM)
+    _wait_exit(proc, timeout_s)
+    # Even if the child has exited: its descendants may have ignored SIGTERM.
+    _signal_group(proc, signal.SIGKILL)
+    # A child stuck in the kernel can outlive SIGKILL. Do not wait for it forever.
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=CHILD_KILL_WAIT_S)
 
 
 class SubprocessDispatchRunner(DispatchExecutor):
@@ -1084,7 +1138,12 @@ class SubprocessDispatchRunner(DispatchExecutor):
 
     A child that runs longer than ``episode_timeout_s`` is stopped and reported as
     an infrastructure error, whatever its exit code. So is one that has more than
-    ``MAX_CHILD_OUTPUT_BYTES`` in one stream, which is checked every ``CHILD_POLL_S``.
+    ``MAX_CHILD_OUTPUT_BYTES`` in one stream, which is checked every ``CHILD_POLL_S``
+    and once more after it exits.
+
+    Each child leads its own session. Stopping it also stops every descendant that
+    has not left that session. Once ``shutdown`` has claimed a child, only ``shutdown``
+    signals or reaps it, so a signal can never reach a reused pid.
     """
 
     def __init__(
@@ -1203,6 +1262,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 stderr=stderr_file,
                 shell=False,
                 env=child_env,
+                start_new_session=True,
             )
             handle = _TrackedSubprocess(
                 hill_id=hill_id,
@@ -1279,23 +1339,44 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 handle.worker_epoch = self._epoch_resolver(handle.worker_id)
             handle.bound.set()
 
+    def _signal_unclaimed(self, handle: _TrackedSubprocess, sig: signal.Signals) -> None:
+        with self._lock:
+            if not handle.terminated_by_shutdown:
+                _signal_group(handle.proc, sig)
+
     def _await_child(self, handle: _TrackedSubprocess) -> tuple[int, str | None]:
-        """Return the exit code, and the limit that stopped the child if there was one."""
+        """Return the exit code, and the limit that the child exceeded if there was one.
+
+        Returns at once, without the real exit code, when ``shutdown`` claims the child.
+        """
+
+        def claimed() -> bool:
+            with self._lock:
+                return handle.terminated_by_shutdown
+
+        proc = handle.proc
+        files = (handle.stdout_file, handle.stderr_file)
         deadline = time.monotonic() + self._episode_timeout_s
-        while True:
+        limit: str | None = None
+        while limit is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 limit = "episode_timeout"
                 break
-            try:
-                return handle.proc.wait(timeout=min(CHILD_POLL_S, remaining)), None
-            except subprocess.TimeoutExpired:
-                files = (handle.stdout_file, handle.stderr_file)
-                if any(os.fstat(f.fileno()).st_size > MAX_CHILD_OUTPUT_BYTES for f in files):
-                    limit = "episode_output_limit"
-                    break
-        _terminate_and_reap(handle.proc, timeout_s=CHILD_TERM_GRACE_S)
-        rc = handle.proc.poll()
+            exited = _wait_exit(proc, min(CHILD_POLL_S, remaining), claimed)
+            # Also after an exit: a fast child can write any amount between two checks.
+            if any(os.fstat(f.fileno()).st_size > MAX_CHILD_OUTPUT_BYTES for f in files):
+                limit = "episode_output_limit"
+            elif exited or claimed():
+                break
+        if limit is not None:
+            self._signal_unclaimed(handle, signal.SIGTERM)
+            _wait_exit(proc, CHILD_TERM_GRACE_S, claimed)
+            # Even if the child has exited: its descendants may have ignored SIGTERM.
+            self._signal_unclaimed(handle, signal.SIGKILL)
+            _wait_exit(proc, CHILD_KILL_WAIT_S, claimed)
+        with self._lock:
+            rc = None if handle.terminated_by_shutdown else proc.poll()
         return -signal.SIGKILL if rc is None else rc, limit
 
     def _reap(self, handle: _TrackedSubprocess) -> None:
@@ -1420,25 +1501,21 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 if not handle.reporting and not handle.outcome_reported:
                     handle.terminated_by_shutdown = True
                     handle.bound.set()
+            # The reaper of any other child has already stopped it.
+            claimed = [handle for handle in active if handle.terminated_by_shutdown]
 
-        for handle in active:
-            if handle.terminated_by_shutdown and handle.proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    handle.proc.terminate()
+        for handle in claimed:
+            _signal_group(handle.proc, signal.SIGTERM)
 
         deadline = time.monotonic() + timeout
-        for handle in active:
-            remaining = max(0.0, deadline - time.monotonic())
-            if handle.proc.poll() is None:
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    handle.proc.wait(timeout=remaining)
-        # Kill all of them before waiting, so that they share one wait.
-        survivors = [handle for handle in active if handle.proc.poll() is None]
-        for handle in survivors:
-            with contextlib.suppress(OSError):
-                handle.proc.kill()
+        for handle in claimed:
+            _wait_exit(handle.proc, max(0.0, deadline - time.monotonic()))
+        # Kill all of them before waiting, so that they share one wait. This includes children
+        # that have exited: their descendants may have ignored SIGTERM.
+        for handle in claimed:
+            _signal_group(handle.proc, signal.SIGKILL)
         kill_deadline = time.monotonic() + CHILD_KILL_WAIT_S
-        for handle in survivors:
+        for handle in claimed:
             # An unkillable child must not stop the caller from releasing slots and saving.
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 handle.proc.wait(timeout=max(0.0, kill_deadline - time.monotonic()))
@@ -2078,6 +2155,7 @@ class PortfolioDaemonApp:
         *,
         deregistered: set[str] | None = None,
         max_bytes: int,
+        max_total_bytes: int,
     ) -> None:
         """Refuse growth that could make every later state save fail."""
         with self._meta_lock:
@@ -2089,6 +2167,14 @@ class PortfolioDaemonApp:
         size = len(json.dumps(after))
         if size > max_bytes and size > len(json.dumps(before)):
             raise ControlConflictError(f"saved worker changes exceed {max_bytes} bytes")
+        if self.state_path is None or self.dry_run:
+            return
+        if not self.supervisor.admit_extra(
+            {"worker_mutations": after},
+            previous={"worker_mutations": before},
+            max_bytes=max_total_bytes,
+        ):
+            raise ControlConflictError("the state file has no room for this worker change")
 
     def _persist_state_if_needed(self, *, force: bool = False) -> None:
         if self.state_path is None or self.dry_run:
@@ -2097,7 +2183,9 @@ class PortfolioDaemonApp:
             target_version = self._state_version
             if not force and target_version <= self._saved_version:
                 return
-        self.supervisor.save_state(self.state_path, extra=self._worker_mutations_extra())
+        # A mutation between these two steps would lose the room it was charged for.
+        with self._mutation_lock:
+            self.supervisor.save_state(self.state_path, extra=self._worker_mutations_extra())
         with self._meta_lock:
             self._saved_version = max(self._saved_version, target_version)
 
@@ -2421,6 +2509,7 @@ class PortfolioDaemonApp:
                 {**self._registered_workers, record.worker_id: record},
                 {w: r for w, r in self._drained_workers.items() if w != record.worker_id},
                 max_bytes=MAX_REGISTER_STATE_BYTES,
+                max_total_bytes=MAX_REGISTER_TOTAL_BYTES,
             )
             prev_epoch = self.registry.epoch(record.worker_id)
             # Register with now=0.0 so HTTP-registered workers must pass a health probe
@@ -2458,6 +2547,7 @@ class PortfolioDaemonApp:
                     self._registered_workers,
                     {**self._drained_workers, worker_id: reason},
                     max_bytes=MAX_DRAIN_STATE_BYTES,
+                    max_total_bytes=MAX_DRAIN_TOTAL_BYTES,
                 )
             if not self.registry.mark_draining(worker_id, reason=reason):
                 raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
@@ -2495,6 +2585,7 @@ class PortfolioDaemonApp:
                     {w: r for w, r in self._drained_workers.items() if w != worker_id},
                     deregistered=self._deregistered_workers | {worker_id},
                     max_bytes=MAX_DRAIN_STATE_BYTES,
+                    max_total_bytes=MAX_DRAIN_TOTAL_BYTES,
                 )
             removed = self.registry.deregister(worker_id)
             released = self.supervisor.release_worker(worker_id)

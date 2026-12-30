@@ -516,12 +516,15 @@ def write_private(path: Path, data: str | bytes, *, append: bool = False) -> Non
             old = os.stat(path, follow_symlinks=False).st_mode
             if stat.S_ISLNK(old):
                 raise OSError(errno.ELOOP, "refusing symlink", str(path))
-            mode = old & 0o600 or 0o600
+            mode = old & 0o600
         # write_file would create a missing parent with the default mode.
         if not path.parent.is_dir():
             raise FileNotFoundError(errno.ENOENT, "missing directory", str(path.parent))
         write_file(path, raw, max_bytes=MAX_FILE_BYTES, what="job", mode=mode)
         return
+    # Before the open, which would leave an empty file behind.
+    if len(raw) > MAX_FILE_BYTES:
+        raise OSError(errno.EFBIG, "file too large", str(path))
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
@@ -653,11 +656,14 @@ class _Job:
             r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", answer.content.strip(), re.I | re.S
         )
         try:
-            parsed: object = json.loads(
-                fenced[1] if fenced else answer.content,
-                object_pairs_hook=_unique,
-                parse_constant=_refuse_constant,
-            )
+            try:
+                parsed: object = json.loads(
+                    fenced[1] if fenced else answer.content,
+                    object_pairs_hook=_unique,
+                    parse_constant=_refuse_constant,
+                )
+            except RecursionError as exc:
+                raise JobError("reply_limits") from exc
             try:
                 check_tree(parsed, max_nodes=MAX_REPLY_NODES)
             except ValueError as exc:
@@ -772,12 +778,15 @@ class _Job:
         self.fetched: set[str] = set()
         while self.queue:
             url = next(iter(self.queue))
+            # Before anything can fail: a URL that stays queued would be tried forever.
+            del self.queue[url]
             try:
                 page = self.fetch(client, url)
             except proxy.ReceiptLogTamperedError:
                 raise
             except (proxy.EgressError, JobError) as exc:
-                if url in self.starts:
+                # The deadline ends the job, not just this link.
+                if url in self.starts or str(exc) == "job_deadline":
                     raise
                 self.skip(url, str(exc) if isinstance(exc, JobError) else type(exc).__name__)
                 continue
