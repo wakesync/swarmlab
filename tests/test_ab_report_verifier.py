@@ -2434,7 +2434,8 @@ def test_model_evidence_cli(tmp_path: Path) -> None:
     assert "provider_model" in help_text and "equivalent" in help_text
     # argparse wraps the description at any space.
     flat = " ".join(help_text.split())
-    assert "Writer prerequisite" in flat and "does not yet write" in flat
+    assert "FleetRunner writes served_model and provider_model on llm.turn only if" in flat
+    assert "absent or unknown are INCONCLUSIVE at best" in flat and "does not yet" not in flat
     assert "judge_calls, cost_usd and cost_source" in flat and "confirmed invoice" in flat
     roots = fixture(tmp_path, 6)
     out = tmp_path / "out"

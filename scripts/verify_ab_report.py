@@ -27,11 +27,13 @@ by this rule.
 Every llm.turn needs cost_source provider or pricing. A held timeout reservation
 is not a known cost. If a writer mislabels one as provider or pricing, this
 command cannot detect it, because the leg books the same amount.
-Writer prerequisite: FleetRunner does not yet write served_model or
-provider_model on llm.turn, or judge_calls, cost_usd and cost_source on referee events.
-Until a writer change adds the names, its recordings are INCONCLUSIVE at best.
-Legs with paid Referee calls also need the referee cost. Existing recordings
-cannot be upgraded, and this command does not add missing fields.
+Writer: FleetRunner writes served_model and provider_model on llm.turn only if the
+reply names one identical model without doubt. It writes judge_calls, cost_usd and
+cost_source on referee events as far as they are known: an unknown cost has
+cost_source unknown and no cost_usd. Recordings where these fields are absent or
+unknown are INCONCLUSIVE at best. That includes older recordings, also those with paid
+Referee calls but no referee cost. They cannot be upgraded, and this command does not
+add missing fields.
 Calls neither emitted nor booked on a leg cannot be checked. TIE means equal best scores and
 overlapping cost areas in every block, not that the arms are equivalent.
 """

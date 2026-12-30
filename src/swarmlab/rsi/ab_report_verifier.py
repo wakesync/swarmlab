@@ -90,9 +90,13 @@ Evidence contract for a win:
   from the completion usage, or write unknown without a cost.
   Trust completeness: calls that were neither emitted nor booked on a leg
   cannot be checked, nor can the model behind a referee charge that names none.
-  Writer prerequisite: FleetRunner does not yet write either name on llm.turn,
-  or judge_calls, cost_usd and cost_source on referee events. Until it does, its
-  recordings cannot certify a win or TIE. Earlier recordings never can.
+  Writer: FleetRunner writes both names on llm.turn only if the reply names one
+  identical model without doubt. They stay absent if a name is missing, a
+  placeholder or a tier, if the names differ, or if the reply is disputed. A
+  failed model check is written as provider_model_verified false. Its referee
+  events always carry cost_source. If that is unknown, cost_usd is absent, and
+  judge_calls too if the calls cannot be counted. Such recordings, and older
+  ones without these fields, cannot support a win or TIE.
   Requested names and run or leg declarations never supply turn evidence.
 * Trusted, not authenticated: arm assignment, block independence, completeness,
   clock, IDs and accurate recording of event order; caller direction and
@@ -227,7 +231,7 @@ NOTE = (
     "Each referee event must record judge_calls, cost_usd and cost_source consistent with its gate, before its leg completed; otherwise it withholds either verdict. Matching copies count once and differing copies are refused. A pricing cost is derived from tokens, not a confirmed invoice. "
     "Every llm.turn needs cost_source provider or pricing; held, unknown or absent sources withhold either verdict. Writer trust limit: a held timeout reservation mislabelled provider or pricing cannot be detected, because the leg books the same amount. "
     "Calls neither emitted nor booked on a leg are not checked. "
-    "Writer prerequisite: FleetRunner does not yet write either model name on llm.turn, or judge_calls, cost_usd and cost_source on referee events, so its recordings cannot certify a win or TIE until it does. "
+    "Writer: FleetRunner writes both model names on llm.turn only if the reply names one identical model without doubt, and judge_calls, cost_usd and cost_source on referee events as far as they are known; an unknown cost has cost_source unknown and no cost_usd. Recordings where these fields are absent or unknown, including older ones, cannot support a win or TIE. "
     "UNVERIFIED_TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
     "Fleet totals allow 1e-7 USD rounding error."
 )
