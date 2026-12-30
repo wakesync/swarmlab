@@ -54,6 +54,8 @@ def load_metal() -> Any:
 metal = load_metal()
 MAX_PLAN = 8 << 20
 MAX_FILES = 10000
+# Popen.returncode for a lost status. No real exit code or signal has this value.
+LOST_STATUS = sys.maxsize
 Record = dict[str, Any]
 
 
@@ -63,13 +65,20 @@ def require(ok: bool, message: str) -> None:
 
 
 def wait_status(proc: subprocess.Popen[bytes], timeout: float) -> int | None:
-    """Like Popen.wait, but return None for a lost status, which Popen reports as 0."""
+    """Like Popen.wait, but return None for a lost status, which Popen reports as 0.
+
+    A lost status is recorded as LOST_STATUS. While returncode is None, Popen's own
+    cleanup would wait again for a PID that may already belong to another process.
+    """
+    if proc.returncode is not None:
+        return None if proc.returncode == LOST_STATUS else proc.returncode
     end = time.monotonic() + timeout
     delay = 0.0005
     while True:
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except ChildProcessError:
+            proc.returncode = LOST_STATUS
             return None
         if pid:
             proc.returncode = os.waitstatus_to_exitcode(status)
@@ -167,9 +176,10 @@ def git(
                     data.extend(chunk)
             code = wait_status(proc, max(0, end - time.monotonic()))
         except BaseException:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            if proc.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
             raise
     # Checked after the block above: a reaped PID may be reused and must not be signaled.
     if code is None:

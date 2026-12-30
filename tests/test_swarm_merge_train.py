@@ -1,6 +1,7 @@
 """Real Git integration tests for the local merge queue."""
 
 import errno
+import gc
 import importlib
 import importlib.util
 import json
@@ -8,8 +9,11 @@ import os
 import signal
 import subprocess
 import sys
+import warnings
+import weakref
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -498,6 +502,7 @@ class FakeGit:
     """Stands in for Popen: canned stdout and exit status over pipes, without a child."""
 
     pid = -1
+    returncode: int | None = None
 
     def __init__(self, output: bytes, code: int) -> None:
         self.output = output
@@ -506,6 +511,7 @@ class FakeGit:
 
     def __call__(self, cmd: list[str], **_: Any) -> "FakeGit":
         self.commands.append(cmd)
+        self.returncode = None
         pipes: list[Any] = []
         for data in (self.output, b""):
             reader, writer = os.pipe()
@@ -649,6 +655,7 @@ def test_transient_sigchld_ignore_never_hides_conflict(
         run(repo, "ac", code=1)
         assert "error: git merge-tree exit status was lost" in capsys.readouterr().err
         assert len(merges) == 3
+        assert merges[2].returncode == train.LOST_STATUS
     else:
         report = run(repo, "ac")
         assert report["pairwise"][0]["conflict"]
@@ -679,11 +686,62 @@ def test_status_lost_between_polls(monkeypatch: pytest.MonkeyPatch, code: int, l
         monkeypatch.setattr(train.time, "sleep", pause)
         assert train.wait_status(proc, 10) == (None if lose else code)
     assert polls
+    assert proc.returncode == (train.LOST_STATUS if lose else code)
 
 
-def test_wait_timeout_kills_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The child closes its pipes, so the deadline expires in the wait, not in the read loop.
-    script = "import os, time; os.close(1); os.close(2); time.sleep(60)"
+def test_lost_status_is_never_waited_for_or_signaled_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen: Any = subprocess.Popen
+    waitpid = os.waitpid
+    spawned: list[weakref.ref[subprocess.Popen[bytes]]] = []
+    waits: list[tuple[int, int]] = []
+    pids: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        waits.append((pid, options))
+        return waitpid(pid, options)
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a PID whose status was lost")
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        proc = popen([sys.executable, "-B", "-c", ""], **kwargs)
+        lose_status(proc)
+        spawned.append(weakref.ref(proc))
+        pids.append(proc.pid)
+        monkeypatch.setattr(train.os, "waitpid", record)
+        return proc
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="git status exit status was lost"):
+            train.git(tmp_path, "status")
+        gc.collect()
+        assert [ref() for ref in spawned] == [None]
+    # Popen.__del__ warns before it polls, so no warning also means no wait there.
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
+    assert waits == [(pids[0], os.WNOHANG)]
+
+
+@pytest.mark.parametrize("code", [0, 1, -signal.SIGKILL, None])
+def test_wait_status_keeps_a_known_result(
+    monkeypatch: pytest.MonkeyPatch, code: int | None
+) -> None:
+    def forbidden(*_: object) -> None:
+        pytest.fail("waited again for a finished child")
+
+    monkeypatch.setattr(train.os, "waitpid", forbidden)
+    proc = SimpleNamespace(pid=-1, returncode=train.LOST_STATUS if code is None else code)
+    assert train.wait_status(proc, 0) == code
+    assert train.wait_status(proc, 0) == code
+
+
+def test_signaled_child_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
     popen: Any = subprocess.Popen
     spawned: list[subprocess.Popen[bytes]] = []
 
@@ -692,8 +750,55 @@ def test_wait_timeout_kills_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         return spawned[-1]
 
     monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(ValueError, match="git status exited -9"):
+        train.git(tmp_path, "status", conflict=True)
+    assert [proc.returncode for proc in spawned] == [-signal.SIGKILL]
+
+
+def test_interrupt_after_reaping_sends_no_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wait_status = train.wait_status
+
+    def interrupted(proc: subprocess.Popen[bytes], timeout: float) -> None:
+        assert wait_status(proc, timeout) == 0
+        raise KeyboardInterrupt
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a reaped PID")
+
+    monkeypatch.setattr(train, "wait_status", interrupted)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    with pytest.raises(KeyboardInterrupt):
+        train.git(tmp_path, "--version")
+
+
+@pytest.mark.parametrize("error", [None, ProcessLookupError, PermissionError])
+def test_wait_timeout_kills_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None
+) -> None:
+    # The child closes its pipes, so the deadline expires in the wait, not in the read loop.
+    script = "import os, time; os.close(1); os.close(2); time.sleep(60)"
+    popen: Any = subprocess.Popen
+    killpg = os.killpg
+    spawned: list[subprocess.Popen[bytes]] = []
+    kills: list[tuple[int, int]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    def kill(pgid: int, signum: int) -> None:
+        kills.append((pgid, signum))
+        killpg(pgid, signum)
+        if error:
+            raise error  # Must not replace the timeout.
+
+    monkeypatch.setattr(train.os, "killpg", kill)
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
     with pytest.raises(subprocess.TimeoutExpired):
         train.git(tmp_path, "status", timeout=2)
+    assert kills == [(spawned[0].pid, signal.SIGKILL)]
     assert [proc.returncode for proc in spawned] == [-signal.SIGKILL]
 
 
