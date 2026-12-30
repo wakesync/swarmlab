@@ -1,16 +1,19 @@
 """Inert process-group safety tests for the child runners of the four packs.
 
-No test starts a process or sends a signal. Each adapter's ``os``, ``subprocess``, ``selectors``
-and ``time`` names are replaced with namespaces that hold only the calls the runner may make, so
-any other call raises ``AttributeError`` instead of reaching the host.
+No test starts a process, sends a signal or changes a signal action. Each adapter's ``os``,
+``signal``, ``subprocess``, ``selectors`` and ``time`` names are replaced with namespaces that hold
+only the calls the runner may make, so any other call raises ``AttributeError`` instead of reaching
+the host.
 """
 
 from __future__ import annotations
 
+import ast
 import os
 import selectors
 import signal
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -25,6 +28,8 @@ from swarmlab.adapters import rust_perf_pack as rust
 PID = 424_242
 PARENT_GROUP = 777
 CMD = ["inert-worker"]
+# Ignored, installed by native code, and handled by Python.
+UNSAFE_ACTIONS = [signal.SIG_IGN, None, Mock()]
 
 
 @pytest.fixture(params=[algo, cpu, oss, rust], ids=["algo", "cpu", "oss", "rust"])
@@ -51,7 +56,7 @@ class _Proc:
         self.returncode: int | None = None
         self.stdin = _Stream(10) if has_stdin else None
         self.stdout = _Stream(11)
-        self.kill = Mock(return_value=None)
+        self.kill = Mock()
 
 
 class _Selector:
@@ -82,7 +87,11 @@ class _Selector:
 
 
 class _Host:
-    """Fake host whose defaults describe a healthy worker in its own group."""
+    """Fake host whose defaults describe a healthy worker in its own group.
+
+    The child is running, exited or reaped, and the fake waits and signals follow that state.
+    A hung worker runs until it is killed.
+    """
 
     def __init__(
         self, monkeypatch: pytest.MonkeyPatch, pack: Any, *, pid: object = PID, hang: bool = False
@@ -92,7 +101,11 @@ class _Host:
         self.events: list[str] = []
         self.proc = _Proc(pid, has_stdin=pack is not rust)
         self.popen = Mock(return_value=self.proc)
-        self.waitid = Mock(return_value=object())
+        self.proc.kill.side_effect = self._on_kill
+        self.exited = not hang
+        self.reaped = False
+        self.getsignal = Mock(return_value=signal.SIG_DFL)
+        self.waitid = Mock(side_effect=self._on_waitid)
         self.waitpid = Mock(side_effect=self._on_waitpid)
         self.getpgid = Mock(return_value=PID)
         self.getpgrp = Mock(return_value=PARENT_GROUP)
@@ -113,6 +126,12 @@ class _Host:
             getpgrp=self.getpgrp,
             killpg=self.killpg,
         )
+        fake_signal = SimpleNamespace(
+            SIGCHLD=signal.SIGCHLD,
+            SIGKILL=signal.SIGKILL,
+            SIG_DFL=signal.SIG_DFL,
+            getsignal=self.getsignal,
+        )
         fake_subprocess = SimpleNamespace(
             PIPE=subprocess.PIPE,
             DEVNULL=subprocess.DEVNULL,
@@ -128,6 +147,7 @@ class _Host:
         )
         fake_time = SimpleNamespace(monotonic=self._tick, sleep=Mock(return_value=None))
         monkeypatch.setattr(pack, "os", fake_os)
+        monkeypatch.setattr(pack, "signal", fake_signal)
         monkeypatch.setattr(pack, "subprocess", fake_subprocess)
         monkeypatch.setattr(pack, "selectors", fake_selectors)
         monkeypatch.setattr(pack, "time", fake_time)
@@ -138,8 +158,33 @@ class _Host:
 
     def _on_killpg(self, _pgid: int, _signum: int) -> None:
         self.events.append("killpg")
+        self.exited = True
+
+    def _on_kill(self) -> None:
+        """Like CPython's ``Popen.kill``: poll, then signal only without a return code."""
+        if self.proc.returncode is None:
+            try:
+                pid, status = self.waitpid(self.proc.pid, os.WNOHANG)
+            except ChildProcessError:
+                self.proc.returncode = 0
+            else:
+                if pid:
+                    self.proc.returncode = os.waitstatus_to_exitcode(status)
+        if self.proc.returncode is None:
+            self.events.append("kill")
+            self.exited = True
+
+    def _on_waitid(self, _idtype: int, _pid: int, _options: int) -> object | None:
+        if self.reaped:
+            raise ChildProcessError
+        return object() if self.exited else None
 
     def _on_waitpid(self, pid: int, _options: int) -> tuple[int, int]:
+        if self.reaped:
+            raise ChildProcessError
+        if not self.exited:
+            return 0, 0
+        self.reaped = True
         self.events.append("reap")
         return pid, 0
 
@@ -188,7 +233,8 @@ def test_unverified_group_kills_only_the_owned_child_and_fails_closed(
         host.run()
     host.killpg.assert_not_called()
     host.proc.kill.assert_called_once_with()
-    assert host.events == ["reap"]
+    # The poll in ``Popen.kill`` reaps an exited child instead of signalling it.
+    assert host.events == (["kill", "reap"] if hang else ["reap"])
 
 
 @pytest.mark.parametrize("seen_exit", [False, True])
@@ -216,7 +262,7 @@ def test_failed_group_kill_falls_back_to_the_child_and_fails_closed(
         host.run()
     host.killpg.assert_called_once_with(PID, signal.SIGKILL)
     host.proc.kill.assert_called_once_with()
-    assert host.events == ["reap"]
+    assert host.events == (["kill", "reap"] if hang else ["reap"])
 
 
 def test_no_fallback_kill_once_the_child_is_lost(
@@ -229,6 +275,99 @@ def test_no_fallback_kill_once_the_child_is_lost(
     with pytest.raises(pack._CleanupError, match="group kill failed"):
         host.run()
     host.proc.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("hang", [False, True])
+def test_child_lost_before_the_poll_in_kill_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, pack: Any, hang: bool
+) -> None:
+    host = _Host(monkeypatch, pack, hang=hang)
+
+    def reaped_elsewhere(_pid: int, _options: int) -> tuple[int, int]:
+        host.reaped = True
+        raise ChildProcessError
+
+    host.killpg.side_effect = PermissionError
+    host.waitpid.side_effect = reaped_elsewhere
+    with pytest.raises(pack._CleanupError, match="group kill failed"):
+        host.run()
+    host.proc.kill.assert_called_once_with()
+    # CPython records status 0 for a lost child, and no signal was sent to its old PID.
+    assert host.proc.returncode == 0
+    assert host.events == []
+
+
+@pytest.mark.parametrize("action", UNSAFE_ACTIONS, ids=["ignored", "native", "handled"])
+def test_no_child_is_started_unless_sigchld_has_its_default_action(
+    monkeypatch: pytest.MonkeyPatch, pack: Any, action: object
+) -> None:
+    host = _Host(monkeypatch, pack)
+    host.getsignal.return_value = action
+    with pytest.raises(pack._CleanupError, match="SIGCHLD"):
+        host.run()
+    host.getsignal.assert_called_once_with(signal.SIGCHLD)
+    for call in (host.popen, host.killpg, host.proc.kill, host.waitid, host.waitpid):
+        call.assert_not_called()
+
+
+@pytest.mark.parametrize("hang", [False, True])
+@pytest.mark.parametrize("action", UNSAFE_ACTIONS, ids=["ignored", "native", "handled"])
+def test_sigchld_action_changed_after_the_spawn_blocks_the_group_kill(
+    monkeypatch: pytest.MonkeyPatch, pack: Any, action: object, hang: bool
+) -> None:
+    host = _Host(monkeypatch, pack, hang=hang)
+    host.getsignal.side_effect = [signal.SIG_DFL, action]
+    with pytest.raises(pack._CleanupError, match="unverified child process group"):
+        host.run()
+    host.popen.assert_called_once()
+    host.killpg.assert_not_called()
+    assert host.events == (["kill", "reap"] if hang else ["reap"])
+
+
+def test_rust_compiler_is_not_started_unless_sigchld_has_its_default_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _Host(monkeypatch, rust)
+    host.getsignal.return_value = signal.SIG_IGN
+    # The fake ``subprocess`` has no ``run``, so reaching the compiler would fail differently.
+    monkeypatch.setattr(rust, "shutil", SimpleNamespace(which=Mock(return_value="/inert/rustc")))
+    with pytest.raises(rust._CleanupError, match="SIGCHLD"):
+        rust._run("", "", 1, 1)
+    host.popen.assert_not_called()
+
+
+def _waits_for_any_child(source: str) -> bool:
+    """Find direct calls only. An alias or a computed PID is not recognised."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in ("wait3", "P_ALL", "P_PGID"):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        name = ast.unparse(node.func)
+        if name == "os.wait":
+            return True
+        if (
+            name in ("os.waitpid", "os.wait4")
+            and node.args
+            and ast.unparse(node.args[0]).startswith(("-", "0"))
+        ):
+            return True
+    return False
+
+
+def test_only_dedicated_supervisor_processes_wait_for_any_child() -> None:
+    """Such a wait in the process of a pack could reap its child, see ``_exclusive_reaping``."""
+    for call in ("os.wait()", "os.waitpid(-1, 0)", "os.wait4(-1, 0)", "os.waitid(os.P_ALL, 0, 4)"):
+        assert _waits_for_any_child(call)
+    assert not _waits_for_any_child("os.waitpid(pid, 0)")
+    root = Path(__file__).resolve().parents[1] / "src/swarmlab"
+    found = {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*.py")
+        if _waits_for_any_child(path.read_text(encoding="utf-8"))
+    }
+    # Each of these runs its wait in a process of its own.
+    assert found <= {"harness/_subreaper.py", "sandbox/_oracle.py"}
 
 
 @pytest.mark.parametrize("kill_fails", [False, True])

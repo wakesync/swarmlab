@@ -145,7 +145,10 @@ def _check_finite_number(value: object, what: str) -> None:
 
 
 class _TextBudget:
-    """UTF-8 bytes left for all texts of one definition, one terminator per text included."""
+    """UTF-8 bytes left for the text collections charged to it, plus one terminator per entry.
+
+    It covers entries of sequences such as argv, paths and tags. Scalar fields are not charged.
+    """
 
     def __init__(self) -> None:
         self._remaining = _MAX_TEXT_TOTAL_BYTES

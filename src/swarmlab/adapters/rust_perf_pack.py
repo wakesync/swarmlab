@@ -181,7 +181,28 @@ class _ToolchainError(Exception):
 
 
 class _CleanupError(subprocess.SubprocessError):
-    """The child or its group could not be verified, killed or reaped."""
+    """The child or its group could not be safely started, verified, killed or reaped."""
+
+
+def _exclusive_reaping() -> bool:
+    """True if ``SIGCHLD`` has its default action, so an exited child stays ours until we reap it.
+
+    An ignored signal makes the kernel reap children, and a handler may reap them. Either frees
+    the PID and group ID before our kill. ``getsignal`` gives None for a handler that Python did
+    not install, which is refused too.
+
+    Python cannot see everything. We assume that no other thread waits for any child, such as
+    with ``waitpid(-1)``, and that no native code changes the action of ``SIGCHLD`` or sets
+    ``SA_NOCLDWAIT`` after the interpreter starts. A child lost that way fails the call when we
+    notice it, but a PID reused between a check and its signal would go unnoticed.
+    """
+    return signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+
+
+def _require_exclusive_reaping() -> None:
+    """Refuse to start a child that something else could reap."""
+    if not _exclusive_reaping():
+        raise _CleanupError("SIGCHLD does not have its default action")
 
 
 def _owns_child(pid: int) -> bool:
@@ -199,9 +220,15 @@ def _owns_group(pid: int) -> bool:
     """True only if ``pid`` is our unreaped child and leads a group other than ours.
 
     ``killpg(1)`` signals every process we may signal and ``killpg(0)`` signals our own group.
+    The action of ``SIGCHLD`` is checked again, because it may have changed since the spawn.
     """
     try:
-        return _owns_child(pid) and os.getpgid(pid) == pid and os.getpgrp() != pid
+        return (
+            _exclusive_reaping()
+            and _owns_child(pid)
+            and os.getpgid(pid) == pid
+            and os.getpgrp() != pid
+        )
     except OSError:
         return False
 
@@ -230,6 +257,8 @@ def _terminate(proc: subprocess.Popen[bytes]) -> str | None:
     """Kill the verified group, then reap its leader. Return the first failure, if any.
 
     Without a verified group, or if its kill fails, only our own unreaped child is killed.
+    ``Popen.kill`` polls first. It may reap the child, or record status 0 for a lost one, so
+    ``error`` is kept whatever the return code says.
     """
     error = None
     if _owns_group(proc.pid):
@@ -278,6 +307,7 @@ def _run_driver(command: list[str], cwd: str, timeout_s: float) -> bytes:
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     with selectors.DefaultSelector() as selector:
+        _require_exclusive_reaping()
         proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -318,6 +348,8 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
     rustc = shutil.which("rustc")
     if not rustc:
         raise _ToolchainError("missing rustc")
+    # ``subprocess.run`` would report a compiler that something else reaped as a success.
+    _require_exclusive_reaping()
     files: dict[str, str] = json.loads(_read(_PACK / "lock.json", _LOCK))
     driver = _read(_PACK / "bench.rs", files["bench.rs"])
     with TemporaryDirectory() as tmp:
