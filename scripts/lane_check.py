@@ -148,7 +148,29 @@ def _child_env(root: Path, hypothesis_dir: str) -> dict[str, str]:
     return env
 
 
-def _run(step: Step, root: Path, env: dict[str, str]) -> str:
+class _Termination:
+    """Turns SIGTERM into SystemExit, but only where that cannot skip any cleanup.
+
+    The signal is recorded, not blocked: children would inherit a blocked signal.
+    """
+
+    def __init__(self) -> None:
+        self.interruptible = False
+        self._signum: int | None = None
+
+    def handle(self, signum: int, _frame: FrameType | None) -> None:
+        self._signum = signum
+        if self.interruptible:
+            # Raise only once, so that another SIGTERM cannot interrupt the cleanup.
+            self.interruptible = False
+            self.check()
+
+    def check(self) -> None:
+        if self._signum is not None:
+            raise SystemExit(128 + self._signum)
+
+
+def _run(step: Step, root: Path, env: dict[str, str], termination: _Termination) -> str:
     """Run one step in its own process group. Returns its result for the summary.
 
     Whatever is left in that group is killed afterwards. Children that left it are not.
@@ -160,7 +182,13 @@ def _run(step: Step, root: Path, env: dict[str, str]) -> str:
     except OSError as exc:
         return f"FAILED (cannot start: {exc.strerror})"
     try:
-        code = proc.wait(timeout=step.timeout)
+        # The inner finally may itself be interrupted, the outer one may not.
+        try:
+            termination.interruptible = True
+            termination.check()  # SIGTERM may have arrived while the process was starting.
+            code = proc.wait(timeout=step.timeout)
+        finally:
+            termination.interruptible = False
     except subprocess.TimeoutExpired:
         return f"FAILED (timed out after {step.timeout:g}s)"
     finally:
@@ -171,13 +199,11 @@ def _run(step: Step, root: Path, env: dict[str, str]) -> str:
     return "PASSED" if code == 0 else f"FAILED (exit {code})"
 
 
-def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
-    # The default action would skip the cleanup in the finally blocks.
-    raise SystemExit(128 + signum)
-
-
 def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
-    parser = argparse.ArgumentParser(description="Run the local lane checks as one command.")
+    # No abbreviations: "--skip" must not silently skip shadow-stack.
+    parser = argparse.ArgumentParser(
+        description="Run the local lane checks as one command.", allow_abbrev=False
+    )
     parser.add_argument(
         "--files",
         nargs="+",
@@ -207,19 +233,23 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
         parser.error(str(exc))
 
     results: list[tuple[str, str, float]] = []
-    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    termination = _Termination()
+    previous = signal.signal(signal.SIGTERM, termination.handle)
     try:
         with tempfile.TemporaryDirectory(prefix="lane-check-") as hypothesis_dir:
             env = _child_env(root, hypothesis_dir)
             for step in _plan(root, venv, files, tests, shadow_stack=not args.skip_shadow_stack):
+                termination.check()
                 if step.skipped:
                     results.append((step.name, f"SKIPPED ({step.skipped})", 0.0))
                     continue
                 print(f"==> {step.name}", flush=True)
                 start = time.monotonic()
-                results.append((step.name, _run(step, root, env), time.monotonic() - start))
+                result = _run(step, root, env, termination)
+                results.append((step.name, result, time.monotonic() - start))
     finally:
         signal.signal(signal.SIGTERM, previous)
+    termination.check()
 
     print("\nlane check summary")
     for name, result, seconds in results:

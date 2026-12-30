@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import signal
@@ -233,11 +234,109 @@ def _assert_gone(pid: int) -> None:
         except ProcessLookupError:
             return
         # A container without an init process may never reap the killed orphan.
-        stat = Path(f"/proc/{pid}/stat")
-        if stat.exists() and ") Z " in stat.read_text():
-            return
+        # The file is missing without procfs, or if the process disappears right now. Either
+        # way the next os.kill decides.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if ") Z " in Path(f"/proc/{pid}/stat").read_text():
+                return
         time.sleep(0.02)
     pytest.fail(f"process {pid} is still running")
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
+def test_assert_gone_accepts_a_process_that_disappears_between_its_checks(
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    alive = [True, False]
+
+    def kill(_pid: int, _signum: int) -> None:
+        if not alive.pop(0):
+            raise ProcessLookupError
+
+    def read_text(_path: Path) -> str:
+        raise error
+
+    monkeypatch.setattr(os, "kill", kill)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    # This process, so that its /proc entry exists.
+    _assert_gone(os.getpid())
+    assert not alive
+
+
+@pytest.mark.parametrize(
+    "moments",
+    [("start",), ("failed start",), ("wait",), ("cleanup",), ("start", "cleanup"), ("reap",)],
+)
+def test_sigterm_at_any_moment_never_skips_the_cleanup(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, moments: tuple[str, ...]
+) -> None:
+    """Calls the installed handler at exact points. No process and no signal is real."""
+    events: list[str] = []
+    storage: list[Path] = []
+    before = signal.getsignal(signal.SIGTERM)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+    def reach(moment: str) -> None:
+        events.append(moment)
+        if moment in moments:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+    class FakePopen:
+        pid = 12345
+
+        def __init__(self, *_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            storage.append(Path(env["HYPOTHESIS_STORAGE_DIRECTORY"]))
+            # A child inherits blocked and ignored signals, but not a handler.
+            assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == mask
+            assert callable(signal.getsignal(signal.SIGTERM))
+            if "failed start" in moments:
+                reach("failed start")
+                raise FileNotFoundError(2, "gone")
+            reach("start")
+
+        def wait(self, timeout: float | None = None) -> int:
+            reach("reap" if timeout is None else "wait")
+            return 0
+
+    def killpg(pid: int, signum: int) -> None:
+        assert (pid, signum) == (FakePopen.pid, signal.SIGKILL)
+        reach("cleanup")
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(SystemExit) as exc:
+        lane.run("--skip-shadow-stack")
+    assert exc.value.code == 128 + signal.SIGTERM
+    expected = {
+        "start": ["start", "cleanup", "reap"],
+        "failed start": ["failed start"],
+    }
+    # Exactly one step was started, and its process group was killed and reaped.
+    assert events == expected.get(moments[0], ["start", "wait", "cleanup", "reap"])
+    assert not storage[0].exists()
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_sigterm_during_the_last_step_is_not_lost(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def plan(*_args: object, **_kwargs: object) -> list[Any]:
+        return [lane_check.Step("only", ("only",))]
+
+    def run(*_args: object) -> str:
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+        return "PASSED"
+
+    monkeypatch.setattr(lane_check, "_plan", plan)
+    monkeypatch.setattr(lane_check, "_run", run)
+    with pytest.raises(SystemExit) as exc:
+        lane.run()
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert "lane check: PASSED" not in capsys.readouterr().out
 
 
 def test_sigterm_still_cleans_up(lane: Lane, tmp_path: Path) -> None:
@@ -268,6 +367,16 @@ def test_sigterm_still_cleans_up(lane: Lane, tmp_path: Path) -> None:
     [["--files", "gone.py"], ["--tests", "gone.py::test_x"], ["--files"], ["--venv", "gone"]],
 )
 def test_bad_arguments_are_rejected_before_anything_runs(lane: Lane, args: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        lane.run(*args)
+    assert exc.value.code == 2
+    assert not lane.log.exists()
+
+
+@pytest.mark.parametrize(
+    "args", [["--skip"], ["--skip-shadow"], ["--file", "a.py"], ["--test", "test_a.py"]]
+)
+def test_abbreviated_options_are_rejected(lane: Lane, args: list[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         lane.run(*args)
     assert exc.value.code == 2
