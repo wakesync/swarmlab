@@ -20,6 +20,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 __all__ = [
+    "MAX_CONNECTIONS",
+    "MAX_SERVICE_TOKEN_BYTES",
     "MIN_SERVICE_TOKEN_BYTES",
     "BoundedThreadingHTTPServer",
     "bearer_ok",
@@ -28,6 +30,12 @@ __all__ = [
 ]
 
 MIN_SERVICE_TOKEN_BYTES = 16
+MAX_SERVICE_TOKEN_BYTES = 4096
+MAX_CONNECTIONS = 4096
+# For handlers that set no timeout: a silent client must not hold a connection forever.
+DEFAULT_SOCKET_TIMEOUT_S = 60.0
+BUSY_REPLY_TIMEOUT_S = 0.5
+MAX_BUSY_DRAIN_BYTES = 65536
 _BUSY_BODY = b'{"error":"too many connections"}'
 _BUSY_RESPONSE = (
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
@@ -53,6 +61,10 @@ def require_safe_bind(host: str, token: str | None, *, service: str) -> bytes | 
             raise ValueError(
                 f"{service} auth token must be at least {MIN_SERVICE_TOKEN_BYTES} bytes"
             )
+        if len(encoded) > MAX_SERVICE_TOKEN_BYTES:
+            raise ValueError(
+                f"{service} auth token must be at most {MAX_SERVICE_TOKEN_BYTES} bytes"
+            )
         return encoded
     if not is_loopback_host(host):
         raise ValueError(f"{service} refuses a non-loopback bind ({host}) without an auth token")
@@ -64,7 +76,11 @@ def bearer_ok(header: str | None, token: bytes | None) -> bool:
         return True
     value = header or ""
     supplied = value[7:] if value.startswith("Bearer ") else ""
-    return hmac.compare_digest(supplied.encode("utf-8"), token)
+    if len(supplied) > MAX_SERVICE_TOKEN_BYTES:
+        return False
+    # A strict encode would raise on a lone surrogate. The token is valid UTF-8, so the
+    # bytes that surrogatepass writes instead can never match it.
+    return hmac.compare_digest(supplied.encode("utf-8", "surrogatepass"), token)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -80,8 +96,8 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         *,
         max_connections: int,
     ) -> None:
-        if max_connections < 1:
-            raise ValueError("max_connections must be >= 1")
+        if type(max_connections) is not int or not 1 <= max_connections <= MAX_CONNECTIONS:
+            raise ValueError(f"max_connections must be >= 1 and <= {MAX_CONNECTIONS}")
         self.max_connections = max_connections
         self._slots = threading.BoundedSemaphore(max_connections)
         self._active = 0
@@ -102,15 +118,18 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self.rejected += 1
             if isinstance(request, socket.socket):
                 with contextlib.suppress(OSError):
-                    request.settimeout(0.5)
+                    request.settimeout(BUSY_REPLY_TIMEOUT_S)
                     # Drain the request head so closing does not reset the reply.
-                    request.recv(65536)
+                    request.recv(MAX_BUSY_DRAIN_BYTES)
                     request.sendall(_BUSY_RESPONSE)
             self.shutdown_request(request)
             return
         with self._active_lock:
             self._active += 1
         try:
+            if isinstance(request, socket.socket):
+                # A handler class with its own timeout replaces this one in setup().
+                request.settimeout(DEFAULT_SOCKET_TIMEOUT_S)
             super().process_request(request, client_address)
         except BaseException:
             self._done()
