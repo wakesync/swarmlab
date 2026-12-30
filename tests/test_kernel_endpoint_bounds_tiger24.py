@@ -61,7 +61,34 @@ def test_probe_stops_at_first_surplus_score() -> None:
     assert len(consumed) == len(rows) + 1
 
 
-@pytest.mark.parametrize("bad", [Decimal("1e-999999"), Fraction(1, 2**2048), True])
+@pytest.mark.parametrize(
+    "value",
+    [1e-6, 2.0**-1074, float.fromhex("0x1.fffffffffffffp-1022")],
+)
+def test_probe_accepts_exact_binary64_decimals(value: float) -> None:
+    rows, _ = endpoint.synthetic_examples()
+    scores = {r.feature_digest_sha256: Decimal(value if r.label else 0) for r in rows}
+    report = endpoint.probe_predictor(
+        rows, lambda batch: [scores[r.feature_digest_sha256] for r in batch]
+    )
+    assert report["verdict"] == "NO_SHORTCUT_FOUND"
+    assert report["metrics"] is not None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Decimal("0." + "1" + "0" * 768),
+        Decimal("0e-1075"),
+        Decimal("0e65"),
+        Decimal("1e-401"),
+        Decimal("1e-999999"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Fraction(1, 2**2048),
+        True,
+    ],
+)
 def test_probe_refuses_excessive_or_invalid_numbers(bad: object) -> None:
     rows, _ = endpoint.synthetic_examples()
     report = endpoint.probe_predictor(rows, lambda batch: [bad] * len(batch))

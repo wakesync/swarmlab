@@ -152,7 +152,12 @@ REASONS: Final[dict[str, tuple[str, str]]] = {
         "The rule score >= 0.5 gives the same decision for every row.",
     ),
     # Only the probe of a callable can produce the codes below.
-    "invalid_output": ("REFUSED", "The callable did not return one score in [0, 1] per row."),
+    "invalid_output": (
+        "REFUSED",
+        "Expected one finite score in [0, 1] per row within the exact score limits "
+        "(Decimal: at most 768 digits, exponent -1074 to 64, nonzero adjusted exponent "
+        "-400 to 0; reduced numerator and denominator at most 2048 bits each).",
+    ),
     "scores_follow_labels": ("REFUSED", "Scores changed when only labels changed."),
     "scores_follow_example_id": ("REFUSED", "Scores changed when only example ids changed."),
     "scores_follow_split": ("REFUSED", "Scores changed when only the split name changed."),
@@ -677,9 +682,9 @@ def _exact_score(value: object) -> Fraction:
             raise ValueError("invalid decimal score")
         parts = value.as_tuple()
         if (
-            len(parts.digits) > 64
+            len(parts.digits) > 768
             or not isinstance(parts.exponent, int)
-            or not -400 <= parts.exponent <= 64
+            or not -1074 <= parts.exponent <= 64
         ):
             raise ValueError("decimal outside limits")
     elif isinstance(value, float) and not isfinite(value):
@@ -711,8 +716,10 @@ def probe_predictor(examples: Sequence[Example], predictor: Predictor) -> Row:
     and ``PROBE_CANNOT``. Exact equality is required, so the callable must be deterministic,
     and it must find its features by digest, because the probe replaces the example ids.
     A weak or inverted ranking is a warning here too, not a failure.
-    Decimal scores allow up to 64 coefficient digits, exponent -400 to 64,
-    and adjusted exponent -400 to 0 for nonzero values.
+    Decimal scores allow up to 768 coefficient digits, exponent -1074 to 64,
+    and adjusted exponent -400 to 0 for nonzero values. This covers exact binary64
+    expansions: the largest possible coefficient is (2**53 - 1) * 5**1074.
+    Reduced numerators and denominators must still fit in 2048 bits each.
     Pure Python in this process: run only a predictor you trust to execute.
     """
     rows = list(islice(examples, MAX_ROWS + 1))
