@@ -4643,3 +4643,36 @@ def test_round6_load_metal_receipt_restores_missing_vs_none_sys_modules_entry(
         runner._load_metal_receipt_from_source(bad_source)
     assert "metal_receipt" in sys.modules
     assert sys.modules["metal_receipt"] is None
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGCHLD"), reason="POSIX child status")
+@pytest.mark.parametrize("boundary", ["git", "command", "shim"])
+def test_ignored_sigchld_refuses_launch(
+    boundary: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("must not launch children or change signal handlers")
+
+    def ignored(signum: int) -> int:
+        assert signum == signal.SIGCHLD
+        return signal.SIG_IGN
+
+    monkeypatch.setattr(signal, "getsignal", ignored)
+    monkeypatch.setattr(signal, "signal", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    if boundary == "shim":
+        monkeypatch.setattr(sys, "argv", ["-c", "123", "--", "pytest"])
+        with pytest.raises(SystemExit) as exc:
+            exec(runner._SUBREAPER_SHIM_CODE, {})
+        assert exc.value.code == 126
+        assert "ignored SIGCHLD" in capsys.readouterr().err
+        return
+
+    with pytest.raises(runner.SwarmCIRunnerError, match="ignored SIGCHLD"):
+        if boundary == "git":
+            runner._run_git(["status"], repo_dir=tmp_path, timeout_s=5.0)
+        else:
+            runner.run_command_bounded(["pytest"], cwd=tmp_path, env={}, timeout_s=5.0)
