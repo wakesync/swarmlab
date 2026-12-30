@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS receipts(ticket_id TEXT PRIMARY KEY,id UNIQUE,wire);
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,ticket_id,kind,wire,status,ack,UNIQUE(ticket_id,kind));
 CREATE TABLE IF NOT EXISTS outbox_queue(id TEXT PRIMARY KEY,seq INTEGER NOT NULL UNIQUE);
 """
+KEYS = {
+    "writer": ("id",),
+    "admissions": ("ticket_id",),
+    "permits": ("execution_id",),
+    "tombstones": ("issuer_id", "nonce"),
+    "commit_evidence": ("ticket_id",),
+    "transitions": ("lsn",),
+    "receipts": ("ticket_id",),
+    "outbox": ("id",),
+}
 DOMAIN = b"swarmlab.journal-chain.v1\n"
 
 
@@ -92,33 +102,78 @@ class Store:
                 )
             require(self.sql("SELECT incarnation FROM writer").fetchone()[0] == inc)
 
+        self._install_capture()
+        self._capture_valid = True
+
     def head(self) -> tuple[int, str]:
         return tuple(
             self.sql("SELECT lsn,chain FROM journal_chain ORDER BY lsn DESC LIMIT 1").fetchone()
         )
 
-    def snapshot(self):
-        # Reference implementation: derive the write set from stable row images.
-        # outbox_queue is local send scheduling only (FIFO positions, no evidence, no
-        # authority) and is deliberately outside the journal.
-        result: dict[tuple[str, tuple[Any, ...]], str] = {}
-        for table in (
-            "writer",
-            "admissions",
-            "permits",
-            "tombstones",
-            "commit_evidence",
-            "transitions",
-            "receipts",
-            "outbox",
-        ):
-            for row in self.sql("SELECT * FROM " + table):
-                key = tuple(row)[: 2 if table == "tombstones" else 1]
-                result[table, key] = sha(packed(dict(row)))
-        return result
+    def _install_capture(self) -> None:
+        # A failed transaction may have encountered a broken trigger in its body.
+        # Only rebuild connection-local state, never replay the transaction.
+        self.sql("PRAGMA temp_store=MEMORY")
+        self.sql("PRAGMA recursive_triggers=ON")
+        for table in KEYS:
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                self.sql(f"DROP TRIGGER IF EXISTS temp.delta_{table}_{op}")
+        self.sql("DROP TABLE IF EXISTS temp.delta")
+        columns = {t: [r[1] for r in self.sql(f"PRAGMA main.table_info({t})")] for t in KEYS}
+        width = max(map(len, columns.values()))
+        # No affinity or uniqueness: preserve SQLite values and every operation in order.
+        slots = ",".join(f"o{i}" for i in range(width))
+        self.sql(f"CREATE TEMP TABLE delta(tbl,op,k0,k1,{slots})")
+        for table, names in columns.items():
+            keys = KEYS[table]
+            new = ",".join([f"NEW.{k}" for k in keys] + ["NULL"] * (2 - len(keys)))
+            old = ",".join([f"OLD.{c}" for c in names] + ["NULL"] * (width - len(names)))
+            for op, key, image in (
+                ("INSERT", new, ",".join(["NULL"] * width)),
+                ("UPDATE", new, old),
+                ("DELETE", "NULL,NULL", old),
+            ):
+                self.sql(
+                    f"CREATE TEMP TRIGGER delta_{table}_{op} AFTER {op} ON main.{table} "
+                    f"BEGIN INSERT INTO delta VALUES('{table}','{op}',{key},{image}); END"
+                )
+
+    def _changed_rows(self, base: int):
+        # First touch: the original row, or absence if this key was just created.
+        first: dict[tuple[str, tuple[Any, ...]], tuple[Any, ...] | None] = {}
+        count = 0
+        for table, op, k0, k1, *old in self.sql("SELECT * FROM temp.delta ORDER BY rowid"):
+            count += 1
+            size = len(KEYS[table])
+            if op != "INSERT":
+                first.setdefault((table, tuple(old[:size])), tuple(old))
+            if op != "DELETE":
+                first.setdefault((table, (k0, k1)[:size]), None)
+        # Each writer mutation and its log insert count once each. Writer SQL never
+        # uses REPLACE (implicit deletes are not counted) or rolls back part of a tx
+        # and continues (discarded trigger writes can still count).
+        if self.db.total_changes - base != 2 * count:
+            raise RuntimeError("incomplete journal capture")
+        rows: list[tuple[str, tuple[Any, ...], str]] = []
+        for (table, key), original in first.items():
+            where = " AND ".join(f"{name} IS ?" for name in KEYS[table])
+            row = self.sql(f"SELECT * FROM main.{table} WHERE {where}", key).fetchone()
+            require(row is not None or original is None)
+            if row is not None:
+                current = sha(packed(dict(row)))
+                if (
+                    original is None
+                    or sha(packed(dict(zip(row.keys(), original, strict=False)))) != current
+                ):
+                    rows.append((table, tuple(row)[: len(key)], current))
+        self.sql("DELETE FROM temp.delta")
+        return sorted(rows)
 
     @contextmanager
     def tx(self, guard: str, event: str):
+        if not self._capture_valid:
+            self._install_capture()
+        self._capture_valid = False
         with self.db:
             self.sql("BEGIN IMMEDIATE")
             w = self.sql("SELECT * FROM writer").fetchone()
@@ -129,18 +184,20 @@ class Store:
             )
             n, prev = self.head()
             require(n < MAX)
-            before = self.snapshot()
+            self.sql("DELETE FROM temp.delta")
+            base = self.db.total_changes
             yield
+            if not self.db.in_transaction:
+                raise RuntimeError("lost journal transaction")
             self.sql("INSERT INTO transitions VALUES(?,?)", (n + 1, event))
-            after = self.snapshot()
-            require(before.keys() <= after.keys())
-            rows = sorted((t, k, v) for (t, k), v in after.items() if before.get((t, k)) != v)
+            rows = self._changed_rows(base)
             tx = sha(packed({"rows": rows}))
             chain = sha(
                 DOMAIN + bytes.fromhex(prev) + (n + 1).to_bytes(8, "big") + bytes.fromhex(tx)
             )
             require(self.head() == (n, prev))
             self.sql("INSERT INTO journal_chain VALUES(?,?,?)", (n + 1, chain, tx))
+        self._capture_valid = True
         if guard != "T":
             require(self.supervisor.checkpoint(self.epoch, (n + 1, chain)))
 
