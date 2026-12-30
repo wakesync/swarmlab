@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from dataclasses import dataclass
@@ -138,18 +139,28 @@ def _directory(path: Path) -> None:
         raise ValueError("missing or linked directory")
 
 
-def _regular(path: Path, limit: int) -> int:
+def _regular(path: Path, limit: int) -> os.stat_result:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
         raise ValueError("linked, special or oversized file")
-    return info.st_size
+    return info
 
 
 def _read(path: Path, limit: int) -> bytes:
-    _regular(path, limit)
-    with path.open("rb") as stream:
+    _directory(path.parent)
+    pre_st = _regular(path, limit)
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or not os.path.samestat(pre_st, info)
+        ):
+            raise ValueError("changed or linked file")
         data = stream.read(limit + 1)
-    if len(data) > limit:
+    if len(data) > limit or data.count(b"\n") > 65536:
         raise ValueError("oversized file")
     return data
 
@@ -239,7 +250,7 @@ def validate_candidate_patch(
     """Preflight on a private, quiescent checkout, never a shared mutable tree."""
     spec = build_yukon_proximity_prize_problem(track_name)
     track = get_track(track_name)
-    if len(patch_diff) > MAX_BYTES:
+    if len(patch_diff) > MAX_BYTES or patch_diff.count("\n") > 65536:
         return PatchGuardResult(False, (), "oversized patch")
     guard = inspect_unified_diff(patch_diff, spec.allowed_paths, spec.frozen_paths, MAX_BYTES)
     if not guard.ok:
@@ -292,11 +303,13 @@ def validate_submission_tree(
     track = get_track(track_name)
     root = _root(repo_root, track)
     remaining = 64 * MAX_BYTES
-    for count, path in enumerate(root.iterdir(), 1):
-        if count > 4096:
-            raise ValueError("too many artifacts")
-        _artifact(path.name, track)
-        remaining -= _regular(path, min(remaining, MAX_BYTES))
+    with os.scandir(root) as entries:
+        for count, entry in enumerate(entries, 1):
+            path = Path(entry.path)
+            if count > 4096:
+                raise ValueError("too many artifacts")
+            _artifact(path.name, track)
+            remaining -= _regular(path, min(remaining, MAX_BYTES)).st_size
     _regular(root / "Solution.lean", MAX_BYTES)
     score = _read(root / "score.txt", 128).decode("ascii").removesuffix("\n")
     claim = _read(root / track.claim_file, 128).decode("ascii").removesuffix("\n")
@@ -305,10 +318,21 @@ def validate_submission_tree(
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    if len(pairs) > 32 or any(len(key) > 128 for key, _ in pairs):
+        raise ValueError("JSON key limit exceeded")
     obj = dict(pairs)
     if len(obj) != len(pairs):
         raise ValueError("duplicate JSON key")
     return obj
+
+
+def _check_shape(value: object, depth: int = 0) -> None:
+    # Archived results contain only objects and scalar fields.
+    if depth > 8 or isinstance(value, list):
+        raise ValueError("excessive nesting or unexpected array")
+    if isinstance(value, dict):
+        for child in cast(dict[str, object], value).values():
+            _check_shape(child, depth + 1)
 
 
 def _object(value: object, *keys: str) -> dict[str, object]:
@@ -349,7 +373,7 @@ def parse_and_validate_score_json(
     or files supplied by the candidate. Digest equality is not authentication.
     """
     track = get_track(track_name)
-    if len(raw) > 65536 or len(axiom_report) > 512:
+    if len(raw) > 65536 or raw.count(b"\n") > 4096 or len(axiom_report) > 512:
         raise ValueError("oversized evidence")
     if hashlib.sha256(raw + b"\0" + axiom_report).hexdigest() != trusted_bundle_sha256:
         raise ValueError("evidence digest mismatch")
@@ -365,6 +389,7 @@ def parse_and_validate_score_json(
         )
     except RecursionError as exc:
         raise ValueError("excessive nesting") from exc
+    _check_shape(decoded)
     status = _object(decoded, "id", "status", "resolved_commit", "challenge", "result")
     if (
         status["status"] != "verified"
@@ -482,10 +507,17 @@ def verify_yukon_proximity_prize_pack(pack_dir: Path, lock_path: Path) -> None:
             != PINNED_WRAPPER_SHA256
         ):
             raise ValueError("wrapper digest drift")
-        for path in pack_dir.iterdir():
-            if path.name not in ("manifest.json", "lock.json", "README.md", "verify_wrapper.py"):
-                raise ValueError("unexpected pack file")
-            _regular(path, MAX_BYTES)
+        with os.scandir(pack_dir) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path.name not in (
+                    "manifest.json",
+                    "lock.json",
+                    "README.md",
+                    "verify_wrapper.py",
+                ):
+                    raise ValueError("unexpected pack file")
+                _regular(path, MAX_BYTES)
         for path, expected in (
             (pack_dir / "manifest.json", render_yukon_proximity_prize_manifest()),
             (lock_path, render_yukon_proximity_prize_lock()),

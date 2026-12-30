@@ -278,7 +278,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts._telemetry_text import TelemetryScrubError, scrub_telemetry_text
-from swarmlab.contracts.invariants import TrustedPubkeys
+from swarmlab.contracts.invariants import TrustedPubkeys, receipt_binding_matches
 from swarmlab.contracts.ledger_db import DB_NAME, SCHEMA_VERSION, STOP_SCHEMA_VERSION
 from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
@@ -916,6 +916,7 @@ class _Ledger:
 
 def _candidate(
     problem: ProblemSpec,
+    attempt: Attempt,
     samples: Sequence[VerificationReceipt],
     floor: EvidenceLevel,
     trusted_pubkeys: TrustedPubkeys | None = None,
@@ -925,21 +926,23 @@ def _candidate(
     Whatever the floor, a receipt above ``LIMITED`` needs a valid Witness signature and hostile
     proof, and a receipt with any signature or hostile field must verify in full. Unsigned
     ``LIMITED`` receipts count, unless ``trusted_pubkeys`` is given: then one of those keys must
-    have signed each receipt. Nonces, and the patch and command digests of the attempt, are not
-    checked, as ``measured_candidate`` in harness/live_agent.py does. A score from here is
-    therefore not fully attested.
+    have signed each receipt. The base, patch and verifier command must match the submission.
+    Nonces are not checked, so a score from here is not fully attested.
     """
     values: list[float] = []
     for r in samples:
         if (
             r.verdict is not Verdict.PASS
+            or r.attempt_id != attempt.attempt_id
+            or r.problem_id != problem.problem_id
+            or attempt.problem_id != problem.problem_id
             or r.metric_value is None
             or not math.isfinite(r.metric_value)
             or not r.security_acceptance
             or r.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
             or r.evidence_level < floor
             or r.environment_digest != samples[0].environment_digest
-            or r.replayed_from_base_sha != problem.base_sha
+            or not receipt_binding_matches(r, problem, attempt)
             or not receipt_evidence_supported(r, trusted_pubkeys=trusted_pubkeys)
         ):
             return None
@@ -963,6 +966,7 @@ def _read_ledger(
 ) -> _Ledger:
     out = _Ledger()
     paths: dict[str, tuple[str, ...]] = {}
+    attempts: dict[str, Attempt] = {}
     receipts: dict[str, VerificationReceipt] = {}
     used: set[str] = set()
     bases: set[tuple[str, str]] = set()
@@ -986,6 +990,7 @@ def _read_ledger(
                 attempt = LedgerStore.decode(name, body, Attempt)
                 matches = attempt.attempt_id == key and attempt_id_matches_content(attempt)
                 bases.add((attempt.problem_id, attempt.base_sha))
+                attempts[key] = attempt
                 out.patches[key] = sha256_text(attempt.patch_diff)
                 out.parents[key] = attempt.parent_attempt_id
                 out.created[key] = attempt.created_at.timestamp()
@@ -1032,7 +1037,7 @@ def _read_ledger(
             raise _Unavailable("ledger publication does not match its receipts")
         used.update(r.receipt_id for r in samples)
         # The receipt that record_live_attempt in harness/live_agent.py reports.
-        score = _candidate(problem, samples, floor, trusted_pubkeys)
+        score = _candidate(problem, attempts[attempt_id], samples, floor, trusted_pubkeys)
         if score is not None and trusted_pubkeys is None:
             out.unpinned.update(
                 r.receipt_id for r in samples if r.evidence_level > EvidenceLevel.LIMITED
