@@ -8,11 +8,13 @@ the host.
 
 from __future__ import annotations
 
-import ast
+import importlib.util
 import os
+import re
 import selectors
 import signal
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +27,7 @@ from swarmlab.adapters import cpu_perf_regression as cpu
 from swarmlab.adapters import oss_ticket_pack as oss
 from swarmlab.adapters import rust_perf_pack as rust
 
+ROOT = Path(__file__).resolve().parents[1]
 PID = 424_242
 PARENT_GROUP = 777
 CMD = ["inert-worker"]
@@ -324,50 +327,135 @@ def test_sigchld_action_changed_after_the_spawn_blocks_the_group_kill(
     assert host.events == (["kill", "reap"] if hang else ["reap"])
 
 
-def test_rust_compiler_is_not_started_unless_sigchld_has_its_default_action(
+def _rust_build(monkeypatch: pytest.MonkeyPatch) -> tuple[_Host, Mock]:
+    """Fake the compiler as well, and log each ``SIGCHLD`` check and child start in order."""
+    host = _Host(monkeypatch, rust)
+
+    def read(path: Path, _digest: str) -> bytes:
+        return b'{"bench.rs": "digest"}' if path.name == "lock.json" else b"driver"
+
+    def record_compile(*_args: object, **_kwargs: object) -> None:
+        host.events.append("compile")
+
+    compiler = Mock(side_effect=record_compile)
+    monkeypatch.setattr(rust, "_read", read)
+    monkeypatch.setattr(rust, "shutil", SimpleNamespace(which=Mock(return_value="/inert/rustc")))
+    monkeypatch.setattr(rust.subprocess, "run", compiler, raising=False)
+    return host, compiler
+
+
+def test_rust_checks_sigchld_right_before_every_compiler_and_the_driver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    host = _Host(monkeypatch, rust)
-    host.getsignal.return_value = signal.SIG_IGN
-    # The fake ``subprocess`` has no ``run``, so reaching the compiler would fail differently.
-    monkeypatch.setattr(rust, "shutil", SimpleNamespace(which=Mock(return_value="/inert/rustc")))
+    host, compiler = _rust_build(monkeypatch)
+
+    def check(_signum: int) -> signal.Handlers:
+        host.events.append("check")
+        return signal.SIG_DFL
+
+    def spawn(*_args: object, **_kwargs: object) -> _Proc:
+        host.events.append("driver")
+        return host.proc
+
+    host.getsignal.side_effect = check
+    host.popen.side_effect = spawn
+    assert rust._run("", "", 1, 1) == "report"
+    # The last check precedes the group kill.
+    assert host.events == ["check", "compile"] * 4 + ["check", "driver", "check", "killpg", "reap"]
+    last_args = [call.args[0][-1] for call in compiler.call_args_list]
+    assert last_args == ["cfg", "candidate.rs", "baseline.rs", "baseline=libbaseline.rlib"]
+
+
+@pytest.mark.parametrize("started", range(5))
+@pytest.mark.parametrize("action", UNSAFE_ACTIONS, ids=["ignored", "native", "handled"])
+def test_rust_build_stops_once_sigchld_loses_its_default_action(
+    monkeypatch: pytest.MonkeyPatch, action: object, started: int
+) -> None:
+    host, compiler = _rust_build(monkeypatch)
+    host.getsignal.side_effect = [signal.SIG_DFL] * started + [action]
+    # Not a toolchain error, even if the flag probe is the compiler that may not start.
     with pytest.raises(rust._CleanupError, match="SIGCHLD"):
         rust._run("", "", 1, 1)
+    assert compiler.call_count == started
     host.popen.assert_not_called()
 
 
-def _waits_for_any_child(source: str) -> bool:
-    """Find direct calls only. An alias or a computed PID is not recognised."""
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Attribute) and node.attr in ("wait3", "P_ALL", "P_PGID"):
-            return True
-        if not isinstance(node, ast.Call):
-            continue
-        name = ast.unparse(node.func)
-        if name == "os.wait":
-            return True
-        if (
-            name in ("os.waitpid", "os.wait4")
-            and node.args
-            and ast.unparse(node.args[0]).startswith(("-", "0"))
-        ):
-            return True
-    return False
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        algo.verify_candidate,
+        cpu.verify_candidate,
+        oss.materialize_ticket,
+        oss.verify_visible_cases,
+        oss.verify_ticket_patch,
+        rust.verify_candidate,
+    ],
+    ids=lambda f: f"{f.__module__.rpartition('.')[2]}.{f.__name__}",
+)
+def test_public_entrypoints_document_exclusive_reaping(entrypoint: Any) -> None:
+    text = " ".join((entrypoint.__doc__ or "").split())
+    assert "must reap its children exclusively" in text
+    for term in ("SIGCHLD", "waitpid(-1)", "SA_NOCLDWAIT", "cannot detect"):
+        assert term in text
+
+
+# Direct calls only, but also inside embedded scripts. An alias or a computed PID is not recognised.
+_ANY_CHILD_WAIT = re.compile(
+    r"\bos\.(?:wait\(|wait3\(|(?:waitpid|wait4)\(\s*[-0]|waitid\(\s*os\.P_(?:ALL|PGID))"
+)
+
+
+def _files_matching(pattern: re.Pattern[str]) -> set[str]:
+    return {
+        path.relative_to(ROOT).as_posix()
+        for folder in ("src", "scripts")
+        for path in (ROOT / folder).rglob("*.py")
+        if pattern.search(path.read_text(encoding="utf-8"))
+    }
 
 
 def test_only_dedicated_supervisor_processes_wait_for_any_child() -> None:
     """Such a wait in the process of a pack could reap its child, see ``_exclusive_reaping``."""
     for call in ("os.wait()", "os.waitpid(-1, 0)", "os.wait4(-1, 0)", "os.waitid(os.P_ALL, 0, 4)"):
-        assert _waits_for_any_child(call)
-    assert not _waits_for_any_child("os.waitpid(pid, 0)")
-    root = Path(__file__).resolve().parents[1] / "src/swarmlab"
-    found = {
-        path.relative_to(root).as_posix()
-        for path in root.rglob("*.py")
-        if _waits_for_any_child(path.read_text(encoding="utf-8"))
-    }
+        assert _ANY_CHILD_WAIT.search(call)
+    assert not _ANY_CHILD_WAIT.search("os.waitpid(pid, 0)")
     # Each of these runs its wait in a process of its own.
-    assert found <= {"harness/_subreaper.py", "sandbox/_oracle.py"}
+    assert _files_matching(_ANY_CHILD_WAIT) <= {
+        "scripts/swarm_ci_runner.py",
+        "src/swarmlab/harness/_subreaper.py",
+        "src/swarmlab/harness/reference_bench.py",
+        "src/swarmlab/sandbox/_oracle.py",
+    }
+
+
+def test_ci_runner_waits_for_any_child_only_in_a_process_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The shim is the parent of pytest, and pytest is the parent of the pack children."""
+    path = ROOT / "scripts/swarm_ci_runner.py"
+    spec = importlib.util.spec_from_file_location("swarm_ci_runner_boundary", path)
+    assert spec and spec.loader
+    runner: Any = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, runner)
+    spec.loader.exec_module(runner)
+    shim = runner._SUBREAPER_SHIM_CODE
+    source = path.read_text(encoding="utf-8")
+    assert source.count(shim) == 1
+    assert _ANY_CHILD_WAIT.search(shim)
+    assert not _ANY_CHILD_WAIT.search(source.replace(shim, ""))
+    # The shim starts its target as a new process instead of running it in its own.
+    assert "subprocess.Popen(target_cmd, start_new_session=True)" in shim
+
+    popen = Mock(side_effect=OSError("inert"))
+    fake = SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL)
+    monkeypatch.setattr(runner, "subprocess", fake)
+    outcome = runner.run_command_bounded(
+        CMD, cwd=tmp_path, env={"PYTHONPYCACHEPREFIX": str(tmp_path)}, timeout_s=5.0
+    )
+    assert outcome.exit_code == 127
+    popen.assert_called_once()
+    argv = popen.call_args.args[0]
+    assert argv == [sys.executable, "-P", "-B", "-c", shim, str(os.getpid()), "--", *CMD]
 
 
 @pytest.mark.parametrize("kill_fails", [False, True])
@@ -392,6 +480,8 @@ def test_lost_exit_status_is_not_success(monkeypatch: pytest.MonkeyPatch, pack: 
     host.waitpid.side_effect = ChildProcessError
     with pytest.raises(pack._CleanupError, match="exit status was lost"):
         host.run()
+    # Without a return code, ``Popen.__del__`` would wait for the old PID again.
+    assert host.proc.returncode == pack._LOST_STATUS
 
 
 def test_failed_cleanup_does_not_mask_an_interrupt(

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import difflib
+import gc
 import json
 import os
 import runpy
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -855,6 +859,32 @@ def test_pack_json_size_and_structure_are_bounded(pack: Any) -> None:
     for bad in ('{"a":1,"a":2}', "[NaN]", "[1e999]"):
         with pytest.raises(ValueError):
             pack._strict_json(bad)
+
+
+@pytest.mark.parametrize("pack", [algo, cpu, oss, rust])
+def test_lost_child_is_not_waited_for_again_by_popen_cleanup(
+    monkeypatch: pytest.MonkeyPatch, pack: Any
+) -> None:
+    waitpid = os.waitpid
+    waits: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        waits.append(pid)
+        return waitpid(pid, options)
+
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    proc = subprocess.Popen([sys.executable, "-IBSc", ""])
+    pid = proc.pid
+    waitpid(pid, 0)  # Something else reaps the child, so its PID is free for reuse.
+    monkeypatch.setattr(os, "waitpid", record)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert pack._reap(proc) == "child exit status was lost"
+        del proc
+        gc.collect()
+    # ``Popen.__del__`` warns right before it waits, so no warning also means no wait there.
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert waits == [pid]
 
 
 @pytest.mark.parametrize("pack", [cpu, oss])

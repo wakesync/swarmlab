@@ -14,6 +14,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ _PACK = Path(__file__).resolve().parents[3] / "problems" / "rust-perf-pack-v1"
 _LOCK = "9c8b5111fbd0474e5dc3047a982321e3475b19e8977b7ceecb54c759855c0cbc"
 _LIMIT = 32768
 _REAP_TIMEOUT_S = 5.0
+# ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
+_LOST_STATUS = sys.maxsize
 CALIBRATION_SEED = 0x76BE1234
 Split = Literal["train", "held_out"]
 
@@ -236,13 +239,16 @@ def _owns_group(pid: int) -> bool:
 def _reap(proc: subprocess.Popen[bytes]) -> str | None:
     """Reap our child within ``_REAP_TIMEOUT_S`` and return what went wrong, if anything.
 
-    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not.
+    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not. It
+    records ``_LOST_STATUS``, because ``Popen.__del__`` waits again while there is no return code,
+    and the PID may belong to another child by then.
     """
     deadline = time.monotonic() + _REAP_TIMEOUT_S
     while proc.returncode is None:
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except OSError:
+            proc.returncode = _LOST_STATUS
             return "child exit status was lost"
         if pid:
             proc.returncode = os.waitstatus_to_exitcode(status)
@@ -348,8 +354,6 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
     rustc = shutil.which("rustc")
     if not rustc:
         raise _ToolchainError("missing rustc")
-    # ``subprocess.run`` would report a compiler that something else reaped as a success.
-    _require_exclusive_reaping()
     files: dict[str, str] = json.loads(_read(_PACK / "lock.json", _LOCK))
     driver = _read(_PACK / "bench.rs", files["bench.rs"])
     with TemporaryDirectory() as tmp:
@@ -368,6 +372,9 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
         limits = ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
 
         def compile_rust(*args: str) -> None:
+            # ``subprocess.run`` would report a compiler that something else reaped as a success.
+            # A change during one run is caught before the next compiler or the driver starts.
+            _require_exclusive_reaping()
             subprocess.run(
                 [*limits, "--as=4294967296", "--", *common, *args],
                 cwd=tmp,
@@ -382,6 +389,8 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
         # Probe the actual option rather than rejecting newer compatible rustc builds.
         try:
             compile_rust("--print", "cfg")
+        except _CleanupError:
+            raise  # Says nothing about the toolchain.
         except (OSError, subprocess.SubprocessError) as exc:
             raise _ToolchainError("rustc alignment flag probe failed") from exc
         (root / "candidate.rs").write_text(source, encoding="ascii")
@@ -433,7 +442,14 @@ def verify_candidate(
     seed: int,
     allow_held_out: bool = False,
 ) -> Result:
-    """Grade full source against a trusted assignment, not an agent-selected task."""
+    """Grade full source against a trusted assignment, not an agent-selected task.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see gives a result that is not ``conclusive``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     if type(seed) is not int or not 0 < seed < 2**32:
         return Result(error="invalid seed")
     try:

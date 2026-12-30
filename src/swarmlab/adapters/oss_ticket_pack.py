@@ -33,6 +33,8 @@ _MAX_GIT_OUTPUT_BYTES = 1024 * 1024
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 65_536
 _REAP_TIMEOUT_S = 5.0
+# ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
+_LOST_STATUS = sys.maxsize
 
 
 @dataclass(frozen=True)
@@ -122,13 +124,16 @@ def _owns_group(pid: int) -> bool:
 def _reap(proc: subprocess.Popen[bytes]) -> str | None:
     """Reap our child within ``_REAP_TIMEOUT_S`` and return what went wrong, if anything.
 
-    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not.
+    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not. It
+    records ``_LOST_STATUS``, because ``Popen.__del__`` waits again while there is no return code,
+    and the PID may belong to another child by then.
     """
     deadline = time.monotonic() + _REAP_TIMEOUT_S
     while proc.returncode is None:
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except OSError:
+            proc.returncode = _LOST_STATUS
             return "child exit status was lost"
         if pid:
             proc.returncode = os.waitstatus_to_exitcode(status)
@@ -414,7 +419,14 @@ def _load(ticket_id: str) -> dict[str, bytes]:
 
 
 def materialize_ticket(ticket_id: str, repo: Path, *, allow_held_out: bool = False) -> Path:
-    """Create a pinned worker checkout without grader-only cases."""
+    """Create a pinned worker checkout without grader-only cases.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see raises ``subprocess.SubprocessError``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     _check_ticket(ticket_id, allow_held_out)
     return _checkout(ticket_id, repo, _load(ticket_id))
 
@@ -535,6 +547,12 @@ def verify_visible_cases(
 
     ``failures`` lists the failing cases. Never reports the hidden suite. This
     executes code, not a sandbox.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see is reported as ``infra_error``.
+    Python cannot detect the other violations, so the caller must rule them out.
     """
     _check_ticket(ticket_id, allow_held_out)
     data = _encode_submission(source)
@@ -562,7 +580,14 @@ def verify_visible_cases(
 def verify_ticket_patch(
     ticket_id: str, patch_diff: str, *, allow_held_out: bool = False
 ) -> TicketResult:
-    """Grade a unified diff in a fresh repo. This executes code, not a sandbox."""
+    """Grade a unified diff in a fresh repo. This executes code, not a sandbox.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see is reported as ``infra_error``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     _check_ticket(ticket_id, allow_held_out)
     rejected = TicketResult(False)
     patch = _encode_submission(patch_diff)
