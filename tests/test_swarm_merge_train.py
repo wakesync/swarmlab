@@ -5,6 +5,7 @@ import importlib
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -490,6 +491,88 @@ def test_failed_module_restore(
         train.load_metal()
     assert (name in sys.modules) == present
     assert sys.modules.get(name) is None
+
+
+class FakeGit:
+    """Stands in for Popen: canned stdout and exit status over pipes, without a child."""
+
+    pid = -1
+
+    def __init__(self, output: bytes, code: int) -> None:
+        self.output = output
+        self.code = code
+        self.commands: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], **_: Any) -> "FakeGit":
+        self.commands.append(cmd)
+        pipes: list[Any] = []
+        for data in (self.output, b""):
+            reader, writer = os.pipe()
+            os.write(writer, data)
+            os.close(writer)
+            pipes.append(os.fdopen(reader, "rb"))
+        self.stdout, self.stderr = pipes
+        return self
+
+    def __enter__(self) -> "FakeGit":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stdout.close()
+        self.stderr.close()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.code
+
+
+def fake_git(
+    monkeypatch: pytest.MonkeyPatch, disposition: signal.Handlers, output: bytes, code: int
+) -> FakeGit:
+    fake = FakeGit(output, code)
+
+    def getsignal(signum: int) -> signal.Handlers:
+        assert signum == signal.SIGCHLD
+        return disposition
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("changed a signal disposition or sent a signal")
+
+    monkeypatch.setattr(train.subprocess, "Popen", fake)
+    monkeypatch.setattr(train.signal, "getsignal", getsignal)
+    monkeypatch.setattr(train.signal, "signal", forbidden)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    return fake
+
+
+def simulation(tmp_path: Path) -> Any:
+    sim = object.__new__(train.Simulation)
+    sim.tmp = tmp_path
+    sim.objects = str(tmp_path / "objects")
+    return sim
+
+
+def test_ignored_sigchld_refuses_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # With SIGCHLD ignored, Popen would report this conflict as exit status 0.
+    fake = fake_git(monkeypatch, signal.SIG_IGN, b"a" * 40 + b"\n", 0)
+    with pytest.raises(ValueError, match="SIGCHLD is ignored"):
+        simulation(tmp_path).merge("a", "b")
+    args = ["plan", "--repo", str(tmp_path), "--base", "start", "--candidate", "a=a"]
+    assert train.main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: SIGCHLD is ignored" in captured.err
+    assert fake.commands == []
+
+
+def test_default_sigchld_reports_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = fake_git(monkeypatch, signal.SIG_DFL, b"a" * 40 + b"\n", 1)
+    assert simulation(tmp_path).merge("a", "b") is None
+    assert len(fake.commands) == 1
+    assert "merge-tree" in fake.commands[0]
+    with pytest.raises(ValueError, match="git merge-tree exited 1"):
+        train.git(tmp_path, "merge-tree")
 
 
 def test_symmetric_base_conflict(repo: Path) -> None:
