@@ -30,9 +30,10 @@ from swarmlab.mcp.receipts import McpReceipt, load_receipt
 ClaimResult = Literal["started", "busy", "not_queued"]
 
 SCHEMA_VERSION = 2
-# Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, so a batch
-# stays near 24 MiB.
+# Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, and the replicates
+# of a timed result take up to MAX_QUORUM_BYTES, so a batch stays near 40 MiB.
 PENDING_BATCH = 16
+MAX_QUORUM_BYTES = 1024 * 1024
 _MAX_ROWID = 2**63 - 1
 _HOUR = 3600.0
 _SCHEMA = (
@@ -60,23 +61,19 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS quota_events (contributor_id TEXT NOT NULL, kind TEXT NOT NULL,"
     " at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS quota_by_key ON quota_events(contributor_id, kind, at)",
-    # What all replicates of a 'pending' result support. A new table, so that older servers can
-    # still open the database. Rows that they parked have no entry.
-    "CREATE TABLE IF NOT EXISTS pending_quorums (lease_id TEXT PRIMARY KEY"
-    " REFERENCES leases(lease_id), evidence_level INTEGER NOT NULL,"
-    " security_acceptance INTEGER NOT NULL)",
 )
 _WRITE_ACTIONS = frozenset(
     {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE}
 )
 _SUBMISSION_SQL = (
-    "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
-    " l.pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
+    # As bytes: one text that is not UTF-8 would fail the query for all rows.
+    "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at,"
+    " CAST(s.attempt_json AS BLOB) AS attempt_json,"
+    " CAST(l.pending_json AS BLOB) AS pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
     " l.bounty_id, l.contributor_id, l.state, c.commit_hash, c.rowid AS position,"
-    " r.receipt_json, q.evidence_level AS quorum_level, q.security_acceptance AS quorum_accepted"
+    " r.receipt_json"
     " FROM submissions s JOIN leases l USING (lease_id)"
-    " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id)"
-    " LEFT JOIN pending_quorums q ON q.lease_id = s.lease_id WHERE "
+    " JOIN commitments c USING (lease_id) LEFT JOIN receipts r USING (submission_id) WHERE "
 )
 
 
@@ -102,14 +99,6 @@ class Lease:
 
 
 @dataclass(frozen=True)
-class QuorumSummary:
-    """The weakest evidence among the replicates, not only that of the median one."""
-
-    evidence_level: int
-    security_acceptance: bool
-
-
-@dataclass(frozen=True)
 class Submission:
     submission_id: str
     lease_id: str
@@ -125,8 +114,6 @@ class Submission:
     worker_id: str | None
     heartbeat_at: float | None
     running_lease_expires_at: float | None = None
-    # Only for a 'pending' result, and None if an older server parked it.
-    quorum: QuorumSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +123,14 @@ class ArenaRow:
     frontier_advances: int
     verified_passes: int
     security_accepted_advances: int
+
+
+def _json_text(raw: bytes) -> str:
+    """The stored JSON. Bytes that are not UTF-8 become an empty text, which no model accepts."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
 
 
 def _submission(row: sqlite3.Row) -> Submission:
@@ -149,7 +144,7 @@ def _submission(row: sqlite3.Row) -> Submission:
         commit_hash=str(row["commit_hash"]),
         patch_sha256=str(row["patch_sha256"]),
         revealed_at=float(row["revealed_at"]),
-        attempt_json=None if row["attempt_json"] is None else str(row["attempt_json"]),
+        attempt_json=None if row["attempt_json"] is None else _json_text(row["attempt_json"]),
         witness_attempts=int(row["witness_attempts"]),
         worker_id=row["worker_id"],
         heartbeat_at=row["heartbeat_at"],
@@ -157,11 +152,6 @@ def _submission(row: sqlite3.Row) -> Submission:
             float(row["expires_at"]) if str(row["state"]) == "running" else None
         ),
         receipt=None if raw is None else load_receipt(str(raw)),
-        quorum=(
-            None
-            if row["quorum_level"] is None
-            else QuorumSummary(row["quorum_level"], row["quorum_accepted"] == 1)
-        ),
     )
 
 
@@ -616,7 +606,10 @@ class McpStore:
                 " AND c.rowid <= ? ORDER BY c.rowid LIMIT ?) ORDER BY c.rowid",
                 (after, until, PENDING_BATCH),
             ).fetchall()
-            return [(int(r["position"]), _submission(r), str(r["pending_json"])) for r in rows]
+            return [
+                (int(r["position"]), _submission(r), _json_text(r["pending_json"] or b""))
+                for r in rows
+            ]
 
     def note_witness_failure(self, sub: Submission) -> int:
         with self._tx() as conn:
@@ -643,7 +636,6 @@ class McpStore:
         *,
         running_lease_ttl_s: int | None = None,
         allow_deadline_timeout: bool = False,
-        quorum: QuorumSummary | None = None,
     ) -> Submission:
         """Score against the frontier and store the receipt, in one transaction.
 
@@ -690,15 +682,6 @@ class McpStore:
                         " heartbeat_at=NULL WHERE lease_id=?",
                         (evidence, submission.lease_id),
                     )
-                    if quorum is not None:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO pending_quorums VALUES (?, ?, ?)",
-                            (
-                                submission.lease_id,
-                                int(quorum.evidence_level),
-                                int(quorum.security_acceptance),
-                            ),
-                        )
                     return _submission(
                         conn.execute(
                             _SUBMISSION_SQL + "s.lease_id=?", (submission.lease_id,)
@@ -770,7 +753,6 @@ class McpStore:
                     " WHERE lease_id=?",
                     (submission.lease_id,),
                 )
-                conn.execute("DELETE FROM pending_quorums WHERE lease_id=?", (submission.lease_id,))
             found = conn.execute(
                 _SUBMISSION_SQL + "s.submission_id = ?", (submission.submission_id,)
             ).fetchone()

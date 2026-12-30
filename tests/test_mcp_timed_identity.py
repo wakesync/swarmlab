@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import io
+import json
+import os
 import sqlite3
+import subprocess
+import sys
+import tarfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -19,6 +25,7 @@ from swarmlab.contracts import (
 from swarmlab.mcp.demo import Json, obj
 from swarmlab.mcp.models import BountySpec, GetReceiptArgs
 from swarmlab.mcp.service import BountyService
+from swarmlab.mcp.store import MAX_QUORUM_BYTES
 from swarmlab.mcp.witness import WitnessBackend, sample_witness
 from test_mcp_server import (
     GOLOMB,
@@ -27,6 +34,7 @@ from test_mcp_server import (
     Clock,
     claim,
     commit,
+    offline,
     ruler_patch,
     submit,
 )
@@ -50,11 +58,15 @@ def plain(**fields: object) -> Sample:
 
 
 def signed(
-    level: EvidenceLevel = E4, run: str | None = None, nonce: str | None = None, **fields: object
+    level: EvidenceLevel = E4,
+    run: str | None = None,
+    nonce: str | None = None,
+    hostile: tuple[str, ...] = (REJECT_CMD,),
+    **fields: object,
 ) -> Sample:
     def sample(p: ProblemSpec, a: Attempt, metric: float) -> VerificationReceipt:
         draft = plain(**{**JAIL, "evidence_level": level, **fields})(p, a, metric)
-        return seal(sign_receipt(draft, p, a, hostile=(REJECT_CMD,), run_id=run, nonce=nonce))
+        return seal(sign_receipt(draft, p, a, hostile=hostile, run_id=run, nonce=nonce))
 
     return sample
 
@@ -90,6 +102,9 @@ def judge(
         assert result["status"] == "pending"
         between(service)
     if parked:
+        # A new process settles it, from the database alone.
+        service.close()
+        service = BountyService(tmp_path / "state", [spec], offline, principal=None, clock=clock)
         clock.now += 61
         service.expire()
         args = GetReceiptArgs(submission_id=str(result["submission_id"]))
@@ -136,7 +151,7 @@ def test_timed_witness_identity(
         )
         for run, nonce in zip(runs, nonces, strict=True)
     ]
-    receipt, best = judge(tmp_path, samples, parked=parked and reason is None)
+    receipt, best = judge(tmp_path, samples, parked=parked)
     if reason is not None:
         refused(receipt, best, reason)
     else:
@@ -159,7 +174,7 @@ def test_equal_anonymous_replays_still_count_as_limited(tmp_path: Path) -> None:
     assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 2, 55)
 
 
-# The signed one is the median, so its fields were those of the MCP receipt.
+# Wherever the signed one is, also as the median, whose fields the MCP receipt once showed.
 @pytest.mark.parametrize("position", [0, 1, 2])
 @pytest.mark.parametrize("metrics", [(54.0, 55.0, 56.0), (55.0, 54.0, 56.0), (56.0, 54.0, 55.0)])
 def test_anonymous_replicates_do_not_surround_a_signed_one(
@@ -198,54 +213,202 @@ def test_the_receipt_shows_the_weakest_replicate(tmp_path: Path, parked: bool) -
     assert receipt["security_acceptance"] is False
 
 
-@pytest.mark.parametrize("executes_code", [False, True])
-def test_a_waiting_quorum_keeps_its_summary(tmp_path: Path, executes_code: bool) -> None:
-    """A changed summary counts at settlement, also if the median alone would pass."""
-
-    def lower(service: BountyService) -> None:
-        with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
-            assert conn.execute("SELECT * FROM pending_quorums").fetchall()[0][1:] == (4, 1)
-            conn.execute("UPDATE pending_quorums SET evidence_level = 2, security_acceptance = 0")
-
-    spec = SPEC.model_copy(update={"executes_code": executes_code})
-    receipt, best = judge(tmp_path, [signed()] * 3, parked=True, spec=spec, between=lower)
-    assert (receipt["security_acceptance"], receipt["evidence_level"]) == (False, 2)
-    if executes_code:
-        assert (receipt["failure_reason"], best) == ("sandbox not accepted", 80)
-    else:
-        assert (receipt["verdict"], best) == ("pass", 55)
+def stored(service: BountyService) -> list[Json]:
+    """The replicates of the one waiting result, as the database holds them."""
+    ((_, _, raw),) = service.store.pending()
+    return json.loads(raw)["replicates"]
 
 
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "DROP TABLE pending_quorums",  # As an older server left it: the table comes back empty.
-        "DELETE FROM pending_quorums",
-        "UPDATE pending_quorums SET evidence_level = 4",
-        "UPDATE pending_quorums SET security_acceptance = 1",
-    ],
-)
-def test_a_waiting_quorum_without_a_summary_earns_nothing(tmp_path: Path, statement: str) -> None:
-    def damage(service: BountyService) -> None:
-        with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
-            conn.execute(statement)
-        again = BountyService(
-            tmp_path / "state", [SPEC], sample_witness(), principal=None, clock=Clock()
-        )
-        again.close()
+def write(
+    service: BountyService, replicates: object, quorum_version: object = 1, **more: object
+) -> None:
+    value = {"quorum_version": quorum_version, "replicates": replicates, **more}
+    execute(
+        service, "UPDATE leases SET pending_json = ? WHERE state = 'pending'", json.dumps(value)
+    )
+
+
+def execute(service: BountyService, statement: str, *values: object) -> None:
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        assert conn.execute(statement, values).rowcount == 1
+
+
+def edit(receipt: Json, **fields: object) -> Json:
+    """An editor can always compute the content ID again. It needs no key."""
+    return json.loads(
+        seal(VerificationReceipt.model_validate({**receipt, **fields})).model_dump_json()
+    )
+
+
+LOW = signed(E2, hostile=(), security_acceptance=False)
+type Change = Callable[[list[Json]], list[Json]]
+EDITS: dict[str, tuple[Change, str]] = {
+    "level": (lambda r: [edit(r[0], evidence_level=4), *r[1:]], "too much evidence"),
+    "acceptance": (lambda r: [edit(r[0], security_acceptance=True), *r[1:]], "no valid proof"),
+    "both": (
+        lambda r: [edit(r[0], evidence_level=4, security_acceptance=True), *r[1:]],
+        "no valid proof",
+    ),
+    "same content ID": (lambda r: [{**r[0], "evidence_level": 1}, *r[1:]], "does not match"),
+    "median": (lambda r: [r[0], edit(r[1], metric_value=40.0), r[2]], "no valid proof"),
+    "removed": (lambda r: r[1:], "wrong number of replicates"),
+    "only the median": (lambda r: [r[1]], "wrong number of replicates"),
+    "one more": (lambda r: [*r, r[1]], "wrong number of replicates"),
+    "doubled": (lambda r: [r[2], *r[1:]], "duplicate"),
+    "unsigned instead": (
+        lambda r: [
+            edit(
+                r[1],
+                **dict.fromkeys(
+                    [
+                        *("signature_hex", "signer_pubkey_hex", "run_id", "request_nonce"),
+                        *("hostile_set_sha256", "hostile_attestations"),
+                    ]
+                ),
+                evidence_level=2,
+            ),
+            *r[1:],
+        ],
+        "no run or nonce",
+    ),
+    "environment": (lambda r: [edit(r[0], environment_digest="e" * 64), *r[1:]], "no valid proof"),
+}
+
+
+@pytest.mark.parametrize("change", EDITS)
+def test_an_edited_waiting_quorum_earns_nothing(tmp_path: Path, change: str) -> None:
+    """The low replicate limits the result to E2 without an accepted sandbox."""
+    alter, reason = EDITS[change]
+    receipt, best = judge(
+        tmp_path,
+        [LOW, signed(), signed()],
+        parked=True,
+        between=lambda service: write(service, alter(stored(service))),
+    )
+    refused(receipt, best, reason)
+
+
+def test_an_unchanged_waiting_quorum_survives_a_restart(tmp_path: Path) -> None:
+    receipt, best = judge(tmp_path / "a", [LOW, signed(), signed()], parked=True)
+    assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 2, 55)
+    assert receipt["security_acceptance"] is False
+    # The order in the database does not choose the metric.
+    receipt, best = judge(
+        tmp_path / "b",
+        [LOW, signed(), signed()],
+        parked=True,
+        between=lambda service: write(service, stored(service)[1:] + stored(service)[:1]),
+    )
+    assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 2, 55)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("metrics", [(55.0, 56.0, 54.0), (54.0, 56.0, 55.0), (56.0, 55.0, 54.0)])
+def test_the_metric_is_the_median_in_any_order(
+    tmp_path: Path, metrics: tuple[float, ...], parked: bool
+) -> None:
+    receipt, best = judge(tmp_path, [signed()] * 3, metrics=metrics, parked=parked)
+    assert (receipt["verdict"], receipt["candidate_metric"], best) == ("pass", 55, 55)
+
+
+def test_a_replicate_that_did_not_pass_ends_a_waiting_quorum(tmp_path: Path) -> None:
+    def fail(service: BountyService) -> None:
+        replicates = stored(service)
+        failed = edit(replicates[0], verdict="fail", evidence_level=0, failure_reason="slow")
+        write(service, [failed, *replicates[1:]])
 
     samples = [plain(run_id=run, request_nonce=run * 16) for run in "abc"]
-    receipt, best = judge(tmp_path, samples, parked=True, between=damage)
+    receipt, best = judge(tmp_path, samples, parked=True, between=fail)
+    assert (receipt["verdict"], receipt["failure_reason"], best) == ("fail", "slow", 80)
+    assert receipt["marginal_delta"] == 0
+
+
+def test_a_waiting_quorum_that_runs_code_needs_every_sandbox(tmp_path: Path) -> None:
+    spec = SPEC.model_copy(update={"executes_code": True})
+    receipt, best = judge(tmp_path / "ok", [signed()] * 3, parked=True, spec=spec)
+    assert (receipt["verdict"], receipt["security_acceptance"], best) == ("pass", True, 55)
+
+    def swap(service: BountyService) -> None:
+        replicates = stored(service)
+        ((_, sub, _),) = service.store.pending()
+        attempt = Attempt.model_validate_json(sub.attempt_json or "")
+        low = json.loads(LOW(spec.problem, attempt, 54.0).model_dump_json())
+        write(service, [low, *replicates[1:]])
+
+    receipt, best = judge(tmp_path / "low", [signed()] * 3, parked=True, spec=spec, between=swap)
+    assert (receipt["failure_reason"], best) == ("sandbox not accepted", 80)
+
+
+def test_a_quorum_of_another_submission_does_not_count(tmp_path: Path) -> None:
+    clock = Clock()
+    metrics = (54.0, 55.0, 56.0, 69.0, 70.0, 71.0)
+    witness = backend([signed()] * 3 + [LOW, signed(), signed()], metrics)
+    service = BountyService(tmp_path, [SPEC], witness, principal=None, clock=clock)
+    commit(service, claim(service, "zed", SPEC), ruler_patch(RULER_70), "zed")
+    good = submit(service, ruler_patch(RULER_55), "alice", SPEC)
+    weak = submit(service, ruler_patch(RULER_70), "bob", SPEC)
+    assert (good["status"], weak["status"]) == ("pending", "pending")
+    first, second = (raw for _, _, raw in service.store.pending())
+    for submission, raw in ((good, second), (weak, first)):
+        execute(
+            service,
+            "UPDATE leases SET pending_json = ? WHERE lease_id ="
+            " (SELECT lease_id FROM submissions WHERE submission_id = ?)",
+            raw,
+            submission["submission_id"],
+        )
+    clock.now += 61
+    service.expire()
+    for submission in (good, weak):
+        args = GetReceiptArgs(submission_id=str(submission["submission_id"]))
+        receipt = obj(service.get_receipt(args)["receipt"])
+        refused(receipt, service.store.current_best()[SPEC.bounty_id], "does not match")
+    service.close()
+
+
+MALFORMED: list[Json] = [
+    {"quorum_version": 2},
+    {"quorum_version": "1"},
+    {"summary": {"evidence_level": 4}},
+    {"replicates": []},
+    {"replicates": {}},
+    {"replicates": [{}]},
+    {"replicates": None},
+]
+
+
+@pytest.mark.parametrize("value", MALFORMED)
+def test_a_malformed_waiting_quorum_earns_nothing(tmp_path: Path, value: Json) -> None:
+    receipt, best = judge(
+        tmp_path,
+        [signed()] * 3,
+        parked=True,
+        between=lambda service: write(service, **{"replicates": stored(service), **value}),
+    )
+    refused(receipt, best, "unreadable stored result")
+
+
+def test_a_timed_result_of_an_older_server_must_be_submitted_again(tmp_path: Path) -> None:
+    def older(service: BountyService) -> None:
+        execute(
+            service,
+            "UPDATE leases SET pending_json = ? WHERE state = 'pending'",
+            json.dumps(stored(service)[1]),
+        )
+
+    receipt, best = judge(tmp_path, [signed()] * 3, parked=True, between=older)
     refused(receipt, best, "submit it again")
 
 
-def test_an_untimed_result_of_an_older_server_still_settles(tmp_path: Path) -> None:
-    def forget(service: BountyService) -> None:
-        with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
-            conn.execute("DELETE FROM pending_quorums")
+def test_an_untimed_result_waits_as_one_receipt(tmp_path: Path) -> None:
+    """The form that older servers write and read."""
+
+    def check(service: BountyService) -> None:
+        ((_, _, raw),) = service.store.pending()
+        assert VerificationReceipt.model_validate_json(raw).metric_value == 55
 
     receipt, best = judge(
-        tmp_path, [signed()], metrics=(55.0,), parked=True, spec=GOLOMB, between=forget
+        tmp_path, [signed()], metrics=(55.0,), parked=True, spec=GOLOMB, between=check
     )
     assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 4, 55)
 
@@ -255,10 +418,125 @@ def test_an_untimed_bounty_takes_one_anonymous_sample(tmp_path: Path) -> None:
     assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 2, 55)
 
 
-def test_the_new_table_does_not_change_the_schema_version(tmp_path: Path) -> None:
-    """An older server opens the database: it checks the version and names its own columns."""
-    service = BountyService(tmp_path, [SPEC], sample_witness(), principal=None)
-    with contextlib.closing(sqlite3.connect(service.store.path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
-        assert len(conn.execute("PRAGMA table_info(leases)").fetchall()) == 9
+# What an editor of the database can still do. No stored form prevents it without a key: these
+# receipts prove no more and no less than the same ones from a Witness.
+
+
+@pytest.mark.parametrize("timed", [True, False])
+def test_edited_unsigned_receipts_support_at_most_limited(tmp_path: Path, timed: bool) -> None:
+    spec, count = (SPEC, 3) if timed else (GOLOMB, 1)
+
+    def forge(level: int) -> Callable[[BountyService], None]:
+        def change(service: BountyService) -> None:
+            ((_, _, raw),) = service.store.pending()
+            receipts = json.loads(raw)["replicates"] if timed else [json.loads(raw)]
+            forged = [
+                edit(
+                    receipt,
+                    metric_value=40.0,
+                    evidence_level=level,
+                    sandbox_kind="openswarm_firecracker",
+                    security_acceptance=True,
+                )
+                for receipt in receipts
+            ]
+            value = {"quorum_version": 1, "replicates": forged} if timed else forged[0]
+            statement = "UPDATE leases SET pending_json = ? WHERE state = 'pending'"
+            execute(service, statement, json.dumps(value))
+
+        return change
+
+    for level in (2, 3, 4):
+        receipt, best = judge(
+            tmp_path / str(level),
+            [plain()] * count,
+            metrics=(55.0,) * count,
+            parked=True,
+            spec=spec,
+            between=forge(level),
+        )
+        if level > 2:
+            refused(receipt, best, "no valid proof")
+        else:
+            assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 2, 40)
+            assert receipt["security_acceptance"] is True
+
+
+def test_the_level_of_a_signed_receipt_is_what_its_proof_supports(tmp_path: Path) -> None:
+    """The Witness does not sign ``evidence_level``, but it signs what a high level needs."""
+
+    def raised(service: BountyService) -> None:
+        low, *others = stored(service)
+        write(service, [edit(low, evidence_level=4), *others])
+
+    unproven = [signed(E2, hostile=()), signed(), signed()]
+    refused(*judge(tmp_path / "a", unproven, parked=True, between=raised), "no valid proof")
+    proven = [signed(E2), signed(), signed()]
+    receipt, best = judge(tmp_path / "b", proven, parked=True, between=raised)
+    assert (receipt["verdict"], receipt["evidence_level"], best) == ("pass", 4, 55)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_a_quorum_has_a_size_limit(tmp_path: Path, parked: bool) -> None:
+    def text(size: int) -> list[Sample]:
+        return [plain(allow_unsandboxed_reason="x" * (size // 3))] * 3
+
+    receipt, best = judge(tmp_path / "a", text(MAX_QUORUM_BYTES - 6000), parked=parked)
+    assert (receipt["verdict"], best) == ("pass", 55)
+    refused(*judge(tmp_path / "b", text(MAX_QUORUM_BYTES)), "too large")
+
+
+# An older server on the new database -------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[1]
+# A main commit from before waiting quorums. A rollback goes back to this code.
+OLD_SHA = "f35cf7fb716764ca0f26d481096a189f5957c403"
+type Settle = Callable[[Path, float], Json]
+
+
+@pytest.fixture(scope="module")
+def old(tmp_path_factory: pytest.TempPathFactory) -> Settle:
+    """Start the real old server. Needs full git history (CI fetches it)."""
+    src = tmp_path_factory.mktemp("old")
+    archive = subprocess.run(
+        ["git", "archive", OLD_SHA, "src"], cwd=ROOT, check=True, capture_output=True
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(src, filter="data")
+
+    def run(state: Path, now: float) -> Json:
+        done = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tests/mcp_compat_probe.py"), str(state), str(now)],
+            env=dict(os.environ, PYTHONPATH=str(src / "src")),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        out = json.loads(done.stdout)
+        assert Path(out.pop("source")).is_relative_to(src)
+        return out
+
+    return run
+
+
+def test_an_older_server_does_not_settle_a_waiting_quorum(tmp_path: Path, old: Settle) -> None:
+    clock = Clock()
+    witness = backend([LOW, signed(), signed()], (54.0, 55.0, 56.0))
+    service = BountyService(tmp_path, [SPEC], witness, principal=None, clock=clock)
+    commit(service, claim(service, "zed", SPEC), ruler_patch(RULER_70), "zed")
+    result = submit(service, ruler_patch(RULER_55), "alice", SPEC)
+    assert result["status"] == "pending"
     service.close()
+    clock.now += 61
+    # It opens the database, but stops at the row and signs nothing.
+    assert old(tmp_path, clock.now) == {"error": "ValidationError", "best": 80.0}
+    # Back on this version the same row settles with its real evidence.
+    service = BountyService(tmp_path, [SPEC], offline, principal=None, clock=clock)
+    service.recover()
+    args = GetReceiptArgs(submission_id=str(result["submission_id"]))
+    receipt = obj(service.get_receipt(args)["receipt"])
+    assert (receipt["verdict"], receipt["evidence_level"]) == ("pass", 2)
+    assert receipt["security_acceptance"] is False
+    service.close()
+    # Without waiting timed results the older server works.
+    assert old(tmp_path, clock.now) == {"error": None, "best": 55.0}

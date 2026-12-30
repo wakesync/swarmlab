@@ -725,14 +725,14 @@ def test_waiting_receipt_that_did_not_pass_earns_nothing(
 
 
 @pytest.mark.parametrize("column", ["pending_json", "attempt_json"])
-@pytest.mark.parametrize("damage", ["{", "{}", ""])
+@pytest.mark.parametrize("damage", [b"{", b"{}", b"", b'{"secret": "\xff"}', None])
 def test_a_damaged_waiting_result_does_not_stop_later_ones(
-    service: BountyService, clock: Clock, column: str, damage: str
+    service: BountyService, clock: Clock, column: str, damage: bytes | None
 ) -> None:
     commit(service, claim(service), ruler_patch(RULER_70))
     damaged = submit(service, ruler_patch(RULER_55), "bob")
-    later = submit(service, ruler_patch("0 1 6 10 23 26 34 41 53 56\n"), "carol")
-    assert state_of(service, damaged) == "pending"
+    later = submit(service, ruler_patch(RULER_70), "carol")
+    assert state_of(service, damaged) == state_of(service, later) == "pending"
     table, key = (
         ("leases", "lease_id") if column == "pending_json" else ("submissions", "submission_id")
     )
@@ -740,14 +740,74 @@ def test_a_damaged_waiting_result_does_not_stop_later_ones(
     assert row is not None
     with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
         conn.execute(
-            f"UPDATE {table} SET {column} = ? WHERE {key} = ?", (damage, getattr(row, key))
+            f"UPDATE {table} SET {column} = CAST(? AS TEXT) WHERE {key} = ?",
+            (damage, getattr(row, key)),
         )
     clock.now += 61
     service.expire()
     assert state_of(service, damaged) == "rejected"
     assert receipt_of(service, damaged)["failure_reason"] == "unreadable stored result"
-    assert state_of(service, later) != "pending"
+    assert state_of(service, later) == "verified"
+    receipt = receipt_of(service, later)
+    assert (receipt["candidate_metric"], receipt["marginal_delta"]) == (70, 10)
+    assert service.store.current_best()[GOLOMB.bounty_id] == 70
     assert service.store.pending() == []
+
+
+def test_a_damaged_queued_attempt_ends_as_an_error(tmp_path: Path, clock: Clock) -> None:
+    first = make_service(tmp_path, clock, offline)
+    queued = submit(first, ruler_patch(RULER_55))
+    assert queued["status"] == "queued"
+    first.close()
+    with contextlib.closing(sqlite3.connect(first.store.path)) as conn, conn:
+        conn.execute("UPDATE submissions SET attempt_json = CAST(x'ff' AS TEXT)")
+    service = make_service(tmp_path, clock)
+    service.recover()
+    assert receipt_of(service, queued)["failure_reason"] == "unreadable stored attempt"
+    assert submit(service, ruler_patch(RULER_70), "bob")["status"] == "verified"
+
+
+@pytest.mark.parametrize("other", ["patch", "submission"])
+def test_a_waiting_attempt_of_another_submission_does_not_count(
+    service: BountyService, clock: Clock, other: str
+) -> None:
+    """A receipt and an attempt that fit each other still have to fit the submission."""
+    commit(service, claim(service), ruler_patch(RULER_70))
+    waiting = submit(service, ruler_patch(RULER_70), "bob")
+    ((_, sub, _),) = service.store.pending()
+    attempt = Attempt.model_validate_json(sub.attempt_json or "")
+    changes: Json = (
+        {"patch_diff": ruler_patch(RULER_55)}
+        if other == "patch"
+        else {"metadata": {"submission_id": "sub_other"}}
+    )
+    attempt = attempt.model_copy(update=changes)
+    attempt = attempt.model_copy(update={"attempt_id": compute_attempt_id(attempt)})
+    receipt = sample_witness()(GOLOMB.problem, attempt)
+    assert receipt.verdict is Verdict.PASS
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE leases SET pending_json = ? WHERE lease_id = ?",
+            (receipt.model_dump_json(), sub.lease_id),
+        )
+        conn.execute(
+            "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
+            (attempt.model_dump_json(), sub.submission_id),
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, waiting) == "rejected"
+    assert service.store.current_best()[GOLOMB.bounty_id] == 80
+
+
+def test_a_broken_database_is_no_damaged_row(service: BountyService, clock: Clock) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    assert submit(service, ruler_patch(RULER_55), "bob")["status"] == "pending"
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute("ALTER TABLE submissions RENAME COLUMN attempt_json TO lost")
+    clock.now += 61
+    with pytest.raises(sqlite3.OperationalError, match="no such column"):
+        service.expire()
 
 
 def test_every_quorum_sample_needs_its_proof(tmp_path: Path, clock: Clock) -> None:
