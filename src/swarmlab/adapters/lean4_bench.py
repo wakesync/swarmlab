@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import difflib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -21,9 +22,9 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
@@ -33,6 +34,29 @@ LEAN4_PACK_ID = "lean4-proof-mini"
 LEAN4_PACK_VERSION = 1
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.14.0"
 _LIMIT = 256 * 1024
+MAX_SOURCE_BYTES = _LIMIT
+MAX_SOURCE_LINES = 8_192
+MAX_COMMENT_DEPTH = 64
+MAX_LOCK_BYTES = _LIMIT
+MAX_LOCK_LINES = 4_096
+MAX_JSON_DEPTH = 32
+MAX_JSON_KEYS = 4_096
+MAX_TASK_COUNT = 1_024
+MAX_PACK_VERSION = 1_000
+MAX_TIMEOUT_SECONDS = 86_400.0
+MAX_GIT_TIMEOUT_SECONDS = 60.0
+MAX_GIT_OUTPUT_BYTES = _LIMIT
+MAX_CMD_ARGS = 64
+MAX_CMD_ARG_CHARS = 32_768
+MAX_PATH_PARTS = 128
+MAX_WRITE_BYTES = 1024 * 1024
+MAX_REPO_URL_CHARS = 2_048
+
+_HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.ASCII)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_OPEN_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_DIR_SEARCH_FLAGS = os.O_DIRECTORY | _OPEN_NOFOLLOW_FLAGS | getattr(os, "O_PATH", os.O_RDONLY)
+
 _CMD = ("lake", "env", "lean")
 _HARNESS = "Lean4Bench/AxiomCheck.lean"
 _LAKE = """name = "Lean4Bench"
@@ -73,12 +97,29 @@ class Lean4ProofTask(_Frozen):
 
 
 class Lean4PackLock(_Frozen):
-    pack_id: str
-    pack_version: int
-    lean_toolchain: str
-    task_count: int
+    pack_id: str = Field(min_length=1, max_length=128)
+    pack_version: int = Field(ge=1, le=MAX_PACK_VERSION)
+    lean_toolchain: str = Field(min_length=1, max_length=128)
+    task_count: int = Field(ge=1, le=MAX_TASK_COUNT)
     task_digests: dict[str, str]
-    manifest_sha256: str
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("pack_version", "task_count", mode="before")
+    @classmethod
+    def _strict_int(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("expected an integer")
+        return value
+
+    @field_validator("task_digests")
+    @classmethod
+    def _check_task_digests(cls, value: dict[str, str]) -> dict[str, str]:
+        if not value or len(value) > MAX_TASK_COUNT:
+            raise ValueError("task_digests count out of bounds")
+        for tid, digest in value.items():
+            if not tid or len(tid) > 128 or not _HEX64_RE.fullmatch(digest):
+                raise ValueError("invalid task_digests entry")
+        return value
 
 
 _TREE = """inductive Tree where
@@ -177,10 +218,13 @@ def list_lean4_proof_tasks(split: str | None = None) -> tuple[Lean4ProofTask, ..
 
 
 def get_lean4_proof_task(task_id: str) -> Lean4ProofTask:
+    task_id_obj = cast(object, task_id)
+    if type(task_id_obj) is not str or not task_id_obj or len(task_id_obj) > 128:
+        raise Lean4BenchError(f"unknown task: {task_id_obj!r}")
     for task in _TASKS:
-        if task.task_id == task_id:
+        if task.task_id == task_id_obj:
             return task
-    raise Lean4BenchError(f"unknown task: {task_id}")
+    raise Lean4BenchError(f"unknown task: {task_id_obj}")
 
 
 def compute_lean4_task_digest(task: Lean4ProofTask) -> str:
@@ -202,27 +246,142 @@ def build_lean4_pack_lock() -> Lean4PackLock:
 
 def render_lean4_pack_lock(lock: Lean4PackLock | None = None) -> str:
     data = (lock or build_lean4_pack_lock()).model_dump()
-    return json.dumps(data, indent=2, sort_keys=True) + "\n"
+    return json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
 def verify_lean4_pack_lock(lock: Lean4PackLock) -> None:
-    if lock != build_lean4_pack_lock():
+    if not isinstance(cast(object, lock), Lean4PackLock) or lock != build_lean4_pack_lock():
         raise Lean4BenchError("Lean pack lock mismatch")
 
 
+def _reject_json_constant(token: str) -> float:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_json_bounded(
+    text: str, *, max_depth: int = MAX_JSON_DEPTH, max_keys: int = MAX_JSON_KEYS
+) -> object:
+    depth = 0
+    quoted = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+        elif quoted and ch == "\\":
+            escape = True
+        elif ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            if ch in "[{":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError("JSON depth limit exceeded")
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+    total_keys = 0
+
+    def unique_bounded(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal total_keys
+        total_keys += len(pairs)
+        if total_keys > max_keys:
+            raise ValueError("JSON key limit exceeded")
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    return json.loads(
+        text,
+        parse_float=_parse_finite_json_float,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=unique_bounded,
+    )
+
+
+def _read_operator_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
+    path_obj = cast(object, path)
+    if not isinstance(path_obj, Path):
+        raise Lean4BenchError(f"{label} path must be a Path")
+    raw_path = os.fsdecode(path_obj)
+    if not raw_path or "\x00" in raw_path or path_obj.name in ("", ".", ".."):
+        raise Lean4BenchError(f"unsafe {label} path")
+    if len(path_obj.parts) > MAX_PATH_PARTS:
+        raise Lean4BenchError(f"{label} path exceeds maximum depth")
+    try:
+        fd = os.open(path_obj, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode):
+                if info.st_size > max_bytes:
+                    raise Lean4BenchError(f"oversized {label}")
+            elif not stat.S_ISFIFO(info.st_mode):
+                raise Lean4BenchError(f"{label} must be a regular file or stream")
+            data = stream.read(max_bytes + 1)
+    except Lean4BenchError:
+        raise
+    except OSError as exc:
+        raise Lean4BenchError(f"cannot read {label}: {type(exc).__name__}") from exc
+    if len(data) > max_bytes:
+        raise Lean4BenchError(f"oversized {label}")
+    return data
+
+
 def load_lean4_pack_lock(path: Path) -> Lean4PackLock:
-    with path.open("rb") as stream:
-        data = stream.read(_LIMIT + 1)
-    if len(data) > _LIMIT:
-        raise Lean4BenchError("oversized lock")
-    return Lean4PackLock.model_validate_json(data, strict=True)
+    data = _read_operator_file_bounded(path, MAX_LOCK_BYTES, "lock")
+    if b"\x00" in data:
+        raise Lean4BenchError("lock contains NUL byte")
+    try:
+        text = data.decode("utf-8")
+        if len(text.splitlines()) > MAX_LOCK_LINES:
+            raise Lean4BenchError("lock exceeds maximum line count")
+        parsed = _loads_json_bounded(text, max_depth=MAX_JSON_DEPTH, max_keys=MAX_JSON_KEYS)
+        return Lean4PackLock.model_validate(parsed, strict=True)
+    except Lean4BenchError:
+        raise
+    except (UnicodeError, ValueError, ValidationError) as exc:
+        raise Lean4BenchError(f"invalid Lean pack lock: {type(exc).__name__}") from exc
+
+
+def _validate_command(command: Sequence[str], label: str) -> tuple[str, ...]:
+    cmd_obj = cast(object, command)
+    if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, Sequence):
+        raise Lean4BenchError(f"invalid {label}")
+    cmd_seq = cast(Sequence[object], cmd_obj)
+    if len(cmd_seq) == 0 or len(cmd_seq) > MAX_CMD_ARGS:
+        raise Lean4BenchError(f"invalid {label}")
+    tokens = tuple(itertools.islice(cmd_seq, MAX_CMD_ARGS + 1))
+    if not tokens or len(tokens) > MAX_CMD_ARGS:
+        raise Lean4BenchError(f"invalid {label}")
+    validated: list[str] = []
+    for tok in tokens:
+        if type(tok) is not str or not tok.strip() or "\x00" in tok or len(tok) > MAX_CMD_ARG_CHARS:
+            raise Lean4BenchError(f"invalid {label}")
+        validated.append(tok)
+    return tuple(validated)
 
 
 def render_lean4_unified_diff(task: Lean4ProofTask, source: str) -> str:
+    source_obj = cast(object, source)
+    if type(source_obj) is not str or "\x00" in source_obj:
+        raise Lean4BenchError("invalid source content")
+    if len(source_obj.encode("utf-8")) > _LIMIT or len(source_obj.splitlines()) > MAX_SOURCE_LINES:
+        raise Lean4BenchError("source exceeds bounds")
     return "".join(
         difflib.unified_diff(
             task.broken_source.splitlines(True),
-            source.splitlines(True),
+            source_obj.splitlines(True),
             "a/" + task.file_path,
             "b/" + task.file_path,
             n=_LIMIT,
@@ -265,6 +424,8 @@ def _code(text: str) -> str:
         if depth:
             if pair in ("/-", "-/"):
                 depth += 1 if pair == "/-" else -1
+                if depth > MAX_COMMENT_DEPTH:
+                    raise Lean4BenchError("comment_depth_exceeded")
                 i += 2
             else:
                 if ch == "\n":
@@ -320,8 +481,16 @@ def _code(text: str) -> str:
 
 def inspect_lean4_source(source: str | bytes, task: Lean4ProofTask) -> tuple[str, ...]:
     try:
-        text = source.decode() if isinstance(source, bytes) else source
-        if len(text.encode()) > _LIMIT or not text.strip() or "\x00" in text:
+        source_obj = cast(object, source)
+        if not isinstance(source_obj, str | bytes):
+            return ("invalid source size or content",)
+        text = source_obj.decode("utf-8") if isinstance(source_obj, bytes) else source_obj
+        if (
+            len(text.encode("utf-8")) > _LIMIT
+            or len(text.splitlines()) > MAX_SOURCE_LINES
+            or not text.strip()
+            or "\x00" in text
+        ):
             return ("invalid source size or content",)
         if text.startswith("--- a/" + task.file_path + "\n+++ b/"):
             candidate = "".join(line[1:] for line in text.splitlines(True)[3:] if line[0] in " +")
@@ -376,17 +545,32 @@ def build_lean4_problem_spec(
     verifier_command: Sequence[str] | None = None,
     lean_cmd: Sequence[str] | None = None,
 ) -> ProblemSpec:
+    if not isinstance(cast(object, task), Lean4ProofTask):
+        raise Lean4BenchError("invalid Lean task")
+    repo_url_obj = cast(object, repo_url)
+    if (
+        type(repo_url_obj) is not str
+        or not repo_url_obj.strip()
+        or len(repo_url_obj) > MAX_REPO_URL_CHARS
+        or any(ch in repo_url_obj for ch in ("\x00", "\r", "\n"))
+    ):
+        raise Lean4BenchError("invalid repo_url")
+    if base_sha is not None:
+        base_sha_obj = cast(object, base_sha)
+        if type(base_sha_obj) is not str or not _HEX_SHA_RE.fullmatch(base_sha_obj):
+            raise Lean4BenchError("invalid base_sha")
+        resolved_base_sha = base_sha_obj
+    else:
+        resolved_base_sha = compute_lean4_task_digest(task)[:40]
     command = ("python3", "-I", "-B", "-c", _standalone(task, lean_cmd))
     if verifier_command is not None:
-        command = tuple(verifier_command)
-        if not command or not all(command):
-            raise Lean4BenchError("empty verifier command")
+        command = _validate_command(verifier_command, "verifier command")
     return ProblemSpec(
         problem_id=task.task_id,
         title=task.title,
         description=task.description,
-        repo_url=repo_url,
-        base_sha=compute_lean4_task_digest(task)[:40] if base_sha is None else base_sha,
+        repo_url=repo_url_obj,
+        base_sha=resolved_base_sha,
         allowed_paths=(task.file_path,),
         frozen_paths=(
             "lean-toolchain",
@@ -409,9 +593,103 @@ def build_lean4_problem_spec(
     )
 
 
+def _atomic_write_in_dir(parent_fd: int, name: str, data: str) -> None:
+    raw = data.encode("utf-8")
+    if len(raw) > MAX_WRITE_BYTES:
+        raise Lean4BenchError("output exceeds maximum size")
+    temp = ".lean4-" + secrets.token_hex(16)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(temp, flags, 0o600, dir_fd=parent_fd)
+    try:
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(raw)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
+        os.replace(temp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        with contextlib.suppress(OSError):
+            os.fsync(parent_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=parent_fd)
+
+
+def _run_git(
+    repo: Path,
+    args: Sequence[str],
+    *,
+    timeout_seconds: float = MAX_GIT_TIMEOUT_SECONDS,
+) -> str:
+    if (
+        type(timeout_seconds) not in (int, float)
+        or not 0.0 < timeout_seconds <= MAX_GIT_TIMEOUT_SECONDS
+        or not math.isfinite(timeout_seconds)
+    ):
+        raise Lean4BenchError("invalid git timeout")
+    validated_args = _validate_command(args, "git args")
+    deadline = time.monotonic() + float(timeout_seconds)
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    try:
+        with (
+            selectors.DefaultSelector() as selector,
+            subprocess.Popen(
+                ["git", *validated_args],
+                cwd=repo,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            ) as proc,
+        ):
+            try:
+                assert proc.stdout is not None and proc.stderr is not None
+                stdout, stderr = bytearray(), bytearray()
+                selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+                selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not (events := selector.select(remaining)):
+                        raise Lean4BenchError("git timeout")
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 8192)
+                        if not chunk:
+                            selector.unregister(key.fd)
+                            continue
+                        key.data.extend(chunk)
+                        if len(key.data) > MAX_GIT_OUTPUT_BYTES:
+                            raise Lean4BenchError("git output limit exceeded")
+                if proc.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    err_text = stderr.decode("utf-8", errors="replace").strip()[:512]
+                    raise Lean4BenchError(f"git command failed: {err_text}")
+            except subprocess.TimeoutExpired as exc:
+                raise Lean4BenchError("git timeout") from exc
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    except Lean4BenchError:
+        raise
+    except OSError as exc:
+        raise Lean4BenchError(f"git execution failed: {type(exc).__name__}") from exc
+    try:
+        return stdout.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise Lean4BenchError("git produced invalid UTF-8") from exc
+
+
 def _project(root: Path) -> None:
-    (root / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n")
-    (root / "lakefile.toml").write_text(_LAKE)
+    (root / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n", encoding="utf-8")
+    (root / "lakefile.toml").write_text(_LAKE, encoding="utf-8")
 
 
 def _harness(task: Lean4ProofTask) -> str:
@@ -426,46 +704,112 @@ def _harness(task: Lean4ProofTask) -> str:
 
 
 def materialize_lean4_task_repo(task: Lean4ProofTask, dest_dir: Path) -> tuple[Path, str]:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    if dest_dir.is_symlink() or any(dest_dir.iterdir()):
+    if not isinstance(cast(object, task), Lean4ProofTask):
+        raise Lean4BenchError("invalid Lean task")
+    dest_obj = cast(object, dest_dir)
+    if not isinstance(dest_obj, Path):
+        raise Lean4BenchError("dest_dir must be a Path")
+    raw_path = os.fsdecode(dest_obj)
+    if "\x00" in raw_path or dest_obj.name in ("", ".", "..") or ".." in dest_obj.parts:
+        raise Lean4BenchError("unsafe destination directory")
+    if len(dest_obj.parts) > MAX_PATH_PARTS:
+        raise Lean4BenchError("destination path exceeds maximum depth")
+    if dest_obj.is_symlink():
         raise Lean4BenchError("expected empty directory")
-    _project(dest_dir)
-    (dest_dir / "Lean4Bench").mkdir()
-    (dest_dir / task.file_path).write_text(task.broken_source, encoding="utf-8")
-    (dest_dir / _HARNESS).write_text(_harness(task), encoding="utf-8")
+    base = Path(dest_obj.anchor or ".")
+    temp_root = Path(tempfile.gettempdir())
+    if dest_obj.parent.is_relative_to(temp_root):
+        base = temp_root
+    try:
+        rel_parent_parts = dest_obj.parent.relative_to(base).parts
+    except ValueError as exc:
+        raise Lean4BenchError("unsafe destination directory") from exc
+    with contextlib.ExitStack() as stack:
+        try:
+            parent_fd = os.open(base.resolve(strict=True), _DIR_SEARCH_FLAGS)
+            stack.callback(os.close, parent_fd)
+            for part in rel_parent_parts:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=parent_fd)
+                child_fd = os.open(part, _DIR_SEARCH_FLAGS, dir_fd=parent_fd)
+                stack.pop_all()
+                os.close(parent_fd)
+                parent_fd = child_fd
+                stack.callback(os.close, parent_fd)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(dest_obj.name, 0o700, dir_fd=parent_fd)
+            root_fd = os.open(dest_obj.name, _DIR, dir_fd=parent_fd)
+            stack.callback(os.close, root_fd)
+        except OSError as exc:
+            raise Lean4BenchError("expected empty directory") from exc
+        with os.scandir(root_fd) as scan:
+            if any(True for _ in scan):
+                raise Lean4BenchError("expected empty directory")
+        _atomic_write_in_dir(root_fd, "lean-toolchain", LEAN_TOOLCHAIN + "\n")
+        _atomic_write_in_dir(root_fd, "lakefile.toml", _LAKE)
+        os.mkdir("Lean4Bench", 0o700, dir_fd=root_fd)
+        lean_dir_fd = os.open("Lean4Bench", _DIR, dir_fd=root_fd)
+        stack.callback(os.close, lean_dir_fd)
+        _atomic_write_in_dir(lean_dir_fd, Path(task.file_path).name, task.broken_source)
+        _atomic_write_in_dir(lean_dir_fd, Path(_HARNESS).name, _harness(task))
 
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=dest_dir, text=True).strip()
+    _run_git(dest_obj, ("init", "-q"))
+    _run_git(dest_obj, ("add", "."))
+    identity = (
+        "-c",
+        "user.name=SwarmLab",
+        "-c",
+        "user.email=bench@example.org",
+        "-c",
+        "commit.gpgsign=false",
+    )
+    _run_git(dest_obj, (*identity, "commit", "-qm", task.task_id))
+    head_sha = _run_git(dest_obj, ("rev-parse", "HEAD"))
+    if not _HEX_SHA_RE.fullmatch(head_sha):
+        raise Lean4BenchError("unexpected git HEAD digest")
+    return dest_obj, head_sha
 
-    git("init", "-q")
-    git("add", ".")
-    identity = ("-c", "user.name=SwarmLab", "-c", "user.email=bench@example.org")
-    git(*identity, "commit", "-qm", task.task_id)
-    return dest_dir, git("rev-parse", "HEAD")
 
-
-_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def _candidate(root: Path, task: Lean4ProofTask) -> str:
+    if not isinstance(cast(object, root), Path):
+        raise Lean4BenchError("invalid repo root")
+    raw_root = os.fsdecode(root)
+    if not raw_root or "\x00" in raw_root or len(root.parts) > MAX_PATH_PARTS:
+        raise Lean4BenchError("unsafe repo root")
     with contextlib.ExitStack() as stack:
         parent = os.open(root, _DIR)
         stack.callback(os.close, parent)
         folder = os.open("Lean4Bench", _DIR, dir_fd=parent)
         stack.callback(os.close, folder)
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         fd = os.open(Path(task.file_path).name, flags, dir_fd=folder)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _LIMIT:
             raise Lean4BenchError("not a bounded regular file")
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            return stream.read(_LIMIT + 1).decode()
+            raw = stream.read(_LIMIT + 1)
+    if len(raw) > _LIMIT:
+        raise Lean4BenchError("not a bounded regular file")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Lean4BenchError("invalid UTF-8") from exc
 
 
 def _run(command: Sequence[str], root: Path, timeout: float) -> str:
-    deadline = time.monotonic() + timeout
+    if (
+        type(timeout) not in (int, float)
+        or not 0.0 < timeout <= MAX_TIMEOUT_SECONDS
+        or not math.isfinite(timeout)
+    ):
+        raise Lean4BenchError("invalid timeout")
+    deadline = time.monotonic() + float(timeout)
     with (
+        selectors.DefaultSelector() as selector,
         subprocess.Popen(
             command,
             cwd=root,
@@ -475,11 +819,10 @@ def _run(command: Sequence[str], root: Path, timeout: float) -> str:
             stderr=subprocess.PIPE,
             env={**os.environ, "LEAN_PATH": str(root)},
         ) as proc,
-        selectors.DefaultSelector() as selector,
     ):
-        assert proc.stdout is not None and proc.stderr is not None
-        stdout, stderr = bytearray(), bytearray()
         try:
+            assert proc.stdout is not None and proc.stderr is not None
+            stdout, stderr = bytearray(), bytearray()
             selector.register(proc.stdout, selectors.EVENT_READ, stdout)
             selector.register(proc.stderr, selectors.EVENT_READ, stderr)
             while selector.get_map():
@@ -494,7 +837,7 @@ def _run(command: Sequence[str], root: Path, timeout: float) -> str:
                     key.data.extend(chunk)
                     if len(key.data) > _LIMIT:
                         raise Lean4BenchError("output limit exceeded")
-            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+            if proc.wait(timeout=max(0.0, deadline - time.monotonic())):
                 raise Lean4BenchError("Lean exited nonzero")
         except subprocess.TimeoutExpired as exc:
             raise Lean4BenchError("timeout") from exc
@@ -505,7 +848,10 @@ def _run(command: Sequence[str], root: Path, timeout: float) -> str:
     for stream in (stdout, stderr):
         if re.search(rb"warning:|error:|sorry", stream, re.I):
             raise Lean4BenchError("Lean diagnostic")
-    return stdout.decode().removesuffix("\n")
+    try:
+        return stdout.decode("utf-8").removesuffix("\n")
+    except UnicodeDecodeError as exc:
+        raise Lean4BenchError("invalid Lean UTF-8 output") from exc
 
 
 def _check_axioms(output: str, name: str) -> None:
@@ -526,11 +872,10 @@ def verify_lean4_submission(
     lean_cmd: Sequence[str] = _CMD,
     timeout_seconds: float = 60.0,
 ) -> dict[str, object]:
+    validated_cmd = _validate_command(lean_cmd, "command or timeout")
     if (
-        not lean_cmd
-        or not all(lean_cmd)
-        or type(timeout_seconds) not in (int, float)
-        or not 0 < timeout_seconds <= 86400
+        type(timeout_seconds) not in (int, float)
+        or not 0.0 < timeout_seconds <= MAX_TIMEOUT_SECONDS
         or not math.isfinite(timeout_seconds)
     ):
         raise Lean4BenchError("invalid command or timeout")
@@ -548,15 +893,15 @@ def verify_lean4_submission(
             path = root / task.file_path
             path.parent.mkdir()
             path.write_text(text, encoding="utf-8")
-            compile_cmd = (*lean_cmd, "-o", str(path.with_suffix(".olean")), str(path))
-            deadline = time.monotonic() + timeout_seconds
-            _run(compile_cmd, root, timeout_seconds)
+            compile_cmd = (*validated_cmd, "-o", str(path.with_suffix(".olean")), str(path))
+            deadline = time.monotonic() + float(timeout_seconds)
+            _run(compile_cmd, root, float(timeout_seconds))
             check = root / _HARNESS
             check.write_text(_harness(task), encoding="utf-8")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Lean4BenchError("timeout")
-            output = _run((*lean_cmd, str(check)), root, remaining)
+            output = _run((*validated_cmd, str(check)), root, remaining)
             _check_axioms(output, task.theorem_name)
     except (OSError, ValueError) as exc:
         return {"verdict": "fail", "lean4_verified": 0.0, "violations": [str(exc)]}
@@ -565,13 +910,15 @@ def verify_lean4_submission(
 
 def _standalone(task: Lean4ProofTask, lean_cmd: Sequence[str] | None) -> str:
     """Ship the same verifier without package dependencies or reference proofs."""
-    if lean_cmd is not None and (not lean_cmd or not all(lean_cmd)):
-        raise Lean4BenchError("empty Lean command")
+    validated_lean_cmd: tuple[str, ...] = ()
+    if lean_cmd is not None:
+        validated_lean_cmd = _validate_command(lean_cmd, "Lean command")
     metadata = task.model_dump(
         include={"file_path", "theorem_name", "theorem_signature", "broken_source"}
     )
     definitions = (
         Lean4BenchError,
+        _validate_command,
         render_lean4_unified_diff,
         _code,
         inspect_lean4_source,
@@ -583,12 +930,20 @@ def _standalone(task: Lean4ProofTask, lean_cmd: Sequence[str] | None) -> str:
         verify_lean4_submission,
     )
     return f"""from __future__ import annotations
-import contextlib, difflib, json, math, os, re, selectors, shlex, shutil
+import contextlib, difflib, itertools, json, math, os, re, selectors, shlex, shutil
 import signal, stat, subprocess, tempfile, time
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 _LIMIT = {_LIMIT}
-_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+MAX_SOURCE_LINES = {MAX_SOURCE_LINES}
+MAX_COMMENT_DEPTH = {MAX_COMMENT_DEPTH}
+MAX_CMD_ARGS = {MAX_CMD_ARGS}
+MAX_CMD_ARG_CHARS = {MAX_CMD_ARG_CHARS}
+MAX_TIMEOUT_SECONDS = {MAX_TIMEOUT_SECONDS}
+MAX_PATH_PARTS = {MAX_PATH_PARTS}
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _LAKE = {_LAKE!r}
 _HARNESS = {_HARNESS!r}
 LEAN_TOOLCHAIN = {LEAN_TOOLCHAIN!r}
@@ -597,34 +952,55 @@ _NUM_LIT = re.compile({_NUM_LIT.pattern!r})
 _CMD = {_CMD!r}
 {"".join(map(inspect.getsource, definitions))}
 task = SimpleNamespace(**{metadata!r})
-cmd = {tuple(lean_cmd or ())!r} or shlex.split(os.getenv('LEAN4_VERIFY_CMD', ''))
+cmd = {validated_lean_cmd!r} or shlex.split(os.getenv('LEAN4_VERIFY_CMD', ''))
 if not cmd:
     cmd = [shutil.which('lean') or str(Path.home() / '.elan/bin/lean')]
 result = verify_lean4_submission(task, Path('.'), lean_cmd=cmd)
-print(json.dumps(result))
+print(json.dumps(result, allow_nan=False))
 raise SystemExit(int(result['verdict'] != 'pass'))
 """
 
 
 def _write(path: Path, data: str) -> None:
-    if not path.name or path.name in {".", ".."}:
+    path_obj = cast(object, path)
+    if not isinstance(path_obj, Path):
         raise Lean4BenchError("unsafe output path")
+    raw_path = os.fsdecode(path_obj)
+    if (
+        "\x00" in raw_path
+        or not path_obj.name
+        or path_obj.name in {".", ".."}
+        or len(path_obj.parts) > MAX_PATH_PARTS
+    ):
+        raise Lean4BenchError("unsafe output path")
+    raw_bytes = data.encode("utf-8")
+    if len(raw_bytes) > MAX_WRITE_BYTES:
+        raise Lean4BenchError("output exceeds maximum size")
     with contextlib.ExitStack() as stack:
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        parent = os.open(path_obj.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         stack.callback(os.close, parent)
         with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
+            if not stat.S_ISREG(
+                os.stat(path_obj.name, dir_fd=parent, follow_symlinks=False).st_mode
+            ):
                 raise Lean4BenchError("output must be regular")
         temp = ".lean4-" + secrets.token_hex(16)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(temp, flags, 0o600, dir_fd=parent)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(data)
+            try:
+                stream = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                stream.write(raw_bytes)
                 stream.flush()
-                os.fsync(fd)
-            os.replace(temp, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-            os.fsync(parent)
+                os.fchmod(stream.fileno(), 0o600)
+                os.fsync(stream.fileno())
+            os.replace(temp, path_obj.name, src_dir_fd=parent, dst_dir_fd=parent)
+            with contextlib.suppress(OSError):
+                os.fsync(parent)
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temp, dir_fd=parent)
@@ -656,7 +1032,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             task = get_lean4_proof_task(args.task)
             if args.action == "verify":
-                if not math.isfinite(args.timeout):
+                if not 0.0 < args.timeout <= MAX_TIMEOUT_SECONDS or not math.isfinite(args.timeout):
                     raise Lean4BenchError("invalid timeout")
                 result = verify_lean4_submission(
                     task, args.repo_root, lean_cmd=args.lean_cmd, timeout_seconds=args.timeout
