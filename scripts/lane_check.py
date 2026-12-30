@@ -10,6 +10,9 @@ authoritative gate; this is the quick check for one lane.
 Cleanup covers only the process group each step starts in. A child that moves to another
 group or session (setsid, setpgid, start_new_session=True) is not tracked and can outlive
 the run.
+
+POSIX only: it needs process groups and exit statuses that nothing else collects. So where
+SIGCHLD exists, it must have its default disposition, also when main() is called in-process.
 """
 
 from __future__ import annotations
@@ -227,11 +230,17 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
     args = parser.parse_args(argv)
 
     # Checked before the first child, which may be the git call of _default_venv. If SIGCHLD is
-    # ignored, the kernel discards exit statuses and subprocess reports 0 for a failed child.
-    # Not every platform has the signal.
+    # ignored, the kernel discards exit statuses. A handler may collect them first. Either way
+    # subprocess reports 0 for a failed child. None is a handler not installed from Python.
+    # The disposition belongs to the caller, so it is refused and never changed.
     sigchld = cast(signal.Signals | None, getattr(signal, "SIGCHLD", None))
-    if sigchld is not None and signal.getsignal(sigchld) == signal.SIG_IGN:
-        parser.error("SIGCHLD is ignored, so failed checks would look passed; run with its default")
+    if sigchld is not None:
+        disposition = signal.getsignal(sigchld)
+        if disposition is not signal.SIG_DFL:
+            state = "ignored" if disposition is signal.SIG_IGN else "handled by other code"
+            parser.error(
+                f"SIGCHLD is {state}, so failed checks could look passed; run with its default"
+            )
 
     # Do not resolve symlinks: venv/bin/python links to the interpreter outside the venv.
     venv = Path(os.path.abspath(cast(Path | None, args.venv) or _default_venv(root)))

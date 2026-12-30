@@ -561,6 +561,63 @@ def test_ignored_sigchld_is_rejected_before_any_child_and_stays_ignored(
         signal.signal(signal.SIGCHLD, before)
 
 
+@pytest.mark.parametrize("reaper", [False, True])
+def test_sigchld_reaper_in_the_same_process_never_hides_a_failure(lane: Lane, reaper: bool) -> None:
+    """Runs main() in its own interpreter, so the reaper cannot reach pytest's children."""
+    # The delay lets the reaper collect the exit status before the runner polls for it.
+    lane.tool("ruff", "sleep 0.2\nexit 7")
+    host = (
+        "import contextlib, os, runpy, signal, sys\n"
+        "def reap(_signum, _frame):\n"
+        "    with contextlib.suppress(ChildProcessError):\n"
+        "        while os.waitpid(-1, os.WNOHANG)[0]:\n"
+        "            pass\n"
+        f"handler = reap if {reaper} else signal.SIG_DFL\n"
+        "signal.signal(signal.SIGCHLD, handler)\n"
+        "sys.argv = sys.argv[1:]\n"
+        "try:\n"
+        "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "finally:\n"
+        "    assert signal.getsignal(signal.SIGCHLD) is handler\n"
+        "    print('disposition unchanged')\n"
+    )
+    script = [str(SCRIPT), "--venv", str(lane.venv), "--skip-shadow-stack"]
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", host, *script], capture_output=True, text=True, timeout=60
+    )
+    assert "lane check: PASSED" not in done.stdout
+    assert "disposition unchanged" in done.stdout
+    if reaper:
+        assert done.returncode == 2
+        assert "SIGCHLD is handled by other code" in done.stderr
+        assert not lane.log.exists()
+    else:
+        assert done.returncode == 1
+        assert done.stdout.count("FAILED (exit 7)") == 2
+
+
+@pytest.mark.parametrize("disposition", [_prior_handler, None], ids=["callable", "unknown"])
+def test_other_sigchld_dispositions_are_rejected_before_any_child(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, disposition: object
+) -> None:
+    """None is what getsignal returns for a handler that was not installed from Python."""
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("no process may be started and no signal state changed")
+
+    def getsignal(_signum: int) -> object:
+        return disposition
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", forbidden)
+        patch.setattr(signal, "signal", forbidden)
+        patch.setattr(signal, "getsignal", getsignal)
+        with pytest.raises(SystemExit) as exc:
+            # Without --venv, the search for the environment would start git.
+            lane_check.main([], root=lane.root)
+    assert exc.value.code == 2
+
+
 def test_platform_without_sigchld_still_runs(lane: Lane, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(signal, "SIGCHLD")
     assert lane.run(*ARGS) == 0
