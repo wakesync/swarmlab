@@ -512,6 +512,7 @@ class _ParsedTrace:
     lineage_attempt_ids: tuple[str, ...] = ()
     has_lineage: bool = False
     key_check: KeyCheck = "unsigned"
+    medians: dict[DirectionKind, float] = field(default_factory=dict[DirectionKind, float])
 
 
 def assign_dataset_split(
@@ -915,7 +916,9 @@ def _parse_and_validate_record(
     if not consistent:
         raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
     # Check the raw row: redaction may have changed the copies above.
-    evidence_level, key_check = trace_evidence(obj, trusted_keys)
+    evidence_level, key_check, medians = trace_evidence(obj, trusted_keys)
+    if not _is_witnessed(metric, medians, inferred_direction):
+        raise ValueError("witness_receipts contradict the metric")
     if patch_diff != raw_patch:  # The proof is for text that this corpus does not hold.
         evidence_level, key_check = min(evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
 
@@ -947,7 +950,17 @@ def _parse_and_validate_record(
         lineage_attempt_ids=lineage_attempt_ids,
         has_lineage=has_lineage,
         key_check=key_check,
+        medians=medians,
     )
+
+
+def _is_witnessed(
+    metric: float | None,
+    medians: Mapping[DirectionKind, float],
+    direction: DirectionKind | None,
+) -> bool:
+    """Whether ``metric`` is the worse middle replicate, as far as that is known."""
+    return direction is None or medians.get(direction, metric) == metric
 
 
 def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
@@ -976,7 +989,12 @@ def _apply_resolved_direction(
     *,
     direction: DirectionKind,
 ) -> _ParsedTrace | None:
-    """Attach authoritative ``direction`` and recompute missing ``improvement_ratio``."""
+    """Attach authoritative ``direction`` and recompute missing ``improvement_ratio``.
+
+    Return None if the receipts prove another metric for this direction.
+    """
+    if not _is_witnessed(trace.metric, trace.medians, direction):
+        return None
     if trace.improvement_ratio is not None:
         return replace(trace, direction=direction)
     if trace.metric is not None and trace.baseline_metric is not None:
@@ -2122,8 +2140,10 @@ def build_corpus(
             verified_positives_by_problem.setdefault(pid, []).append(resolved_trace)
             rejected_pool_by_problem.setdefault(pid, []).append(resolved_trace)
 
-        if neg_cands:
-            rejected_pool_by_problem.setdefault(pid, []).extend(neg_cands)
+        witnessed = [t for t in neg_cands if _is_witnessed(t.metric, t.medians, direction)]
+        rejected_gate += len(neg_cands) - len(witnessed)
+        if witnessed:
+            rejected_pool_by_problem.setdefault(pid, []).extend(witnessed)
 
     sft_train_rows: list[dict[str, object]] = []
     sft_val_rows: list[dict[str, object]] = []
@@ -2433,7 +2453,7 @@ def build_corpus(
             "best_record_id": best_trace.record_id,
             "best_witness_key_check": best_trace.key_check,
             "best_split_key": best_split_key,
-            "verified_positive_count": len(positives),
+            "positive_count": len(positives),
         }
         rlvr_drop_reason = _check_serialized_row(rlvr_row, effective_extras)
         if rlvr_drop_reason is not None:
@@ -2608,8 +2628,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swarmlab.rlvr.corpus_bridge",
         description=(
-            "Convert verified HarvestedTrace JSONL files into deterministic SFT, DPO, "
-            "and RLVR task datasets with provenance manifest."
+            "Convert HarvestedTrace JSONL files into deterministic SFT, DPO, and RLVR task "
+            "datasets with provenance manifest. Stored receipts are checked again."
         ),
     )
     parser.add_argument(
@@ -2696,7 +2716,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for building SFT/DPO/RLVR datasets from verified traces."""
+    """CLI entrypoint for building SFT/DPO/RLVR datasets from harvested traces."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:

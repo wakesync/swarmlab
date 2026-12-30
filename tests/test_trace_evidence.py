@@ -14,6 +14,7 @@ from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
     LedgerStore,
+    MetricDirection,
     ProblemSpec,
     VerificationReceipt,
 )
@@ -86,16 +87,27 @@ def other_command(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> Verific
     return proof(r, p.model_copy(update={"verifier": verifier}), a)
 
 
+def other_environment(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return proof(r.model_copy(update={"environment_digest": "e" * 64}), p, a)
+
+
 def one_run(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
     return proof(r, p, a, run_id="same-run")
 
 
 def ledger(
-    root: Path, level: EvidenceLevel, *edits: Edit, relay: bool = False, patch: str = PATCH
+    root: Path,
+    level: EvidenceLevel,
+    *edits: Edit,
+    relay: tuple[int, ...] = (),
+    patch: str = PATCH,
+    direction: MetricDirection = MetricDirection.MINIMIZE,
+    baseline: float = 1.0,
+    status: str = "submitted",
 ) -> Path:
-    """One attempt with a receipt per edit, or with one receipt that the relay repeats."""
-    problem = _build_real_problem()
-    attempt = _build_real_attempt(problem, patch_diff=patch)
+    """One attempt with a receipt per edit. ``relay`` lists the replays by receipt index."""
+    problem = _build_real_problem(direction=direction, baseline_metric=baseline)
+    attempt = _build_real_attempt(problem, patch_diff=patch, metadata={"run_status": status})
     store = LedgerStore(root / "ledger")
     store.save_problem(problem)
     store.save_attempt(attempt)
@@ -112,7 +124,8 @@ def ledger(
         store.save_receipt(receipt)
         ids.append(receipt.receipt_id)
     if relay:
-        _write_json(root / "ledger" / "relay" / f"{problem.problem_id}.json", [ids * 3])
+        batch = [ids[index] for index in relay]
+        _write_json(root / "ledger" / "relay" / f"{problem.problem_id}.json", [batch])
     return root
 
 
@@ -198,13 +211,13 @@ def test_broken_or_moved_proof_is_refused(tmp_path: Path, level: EvidenceLevel, 
 @pytest.mark.parametrize("level", [LIMITED, *HIGH])
 def test_one_signed_run_is_one_replicate(tmp_path: Path, level: EvidenceLevel) -> None:
     for name, run in (
-        ("relay", ledger(tmp_path / "relay", level, proof, relay=True)),
+        ("relay", ledger(tmp_path / "relay", level, proof, relay=(0, 0, 0))),
         ("runs", ledger(tmp_path / "runs", level, one_run, one_run, one_run)),
     ):
         traces, report = harvest(run)
         assert not traces and report.rejected_unverified == 1, name
     # Older receipts name no run, so equal ones may still stand for several replays.
-    (trace,), _ = harvest(ledger(tmp_path / "old", level, unsigned, relay=True))
+    (trace,), _ = harvest(ledger(tmp_path / "old", level, unsigned, relay=(0, 0, 0)))
     assert (trace.replicates, trace.evidence_level) == (3, 2)
     summary, _, (sft,) = corpus(tmp_path / "corpus", with_chat(trace))
     assert summary["skipped_invalid"] == 0 and sft["metadata"]["replicates"] == 3
@@ -393,3 +406,201 @@ def test_command_line_pins(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
         with pytest.raises(SystemExit):
             main(["--help"])
         assert "not who signed it" in " ".join(capsys.readouterr().out.split())
+
+
+# A valid proof for something else -------------------------------------------
+
+
+@pytest.mark.parametrize("edit", [proof, unsigned])
+def test_every_known_base_must_agree(tmp_path: Path, edit: Edit) -> None:
+    level = EvidenceLevel.VERIFIED_ORACLE if edit is proof else LIMITED
+    run = ledger(tmp_path / "run", level, edit, edit, edit)
+    screened = ledger(tmp_path / "screened", LIMITED, status="screen_rejected")
+    assert harvest(run)[0] and harvest(screened, include_negatives=True)[0]
+    for root in (run, screened):
+        # The problem moved on. The attempt and its receipts still agree with each other.
+        (path,) = (root / "ledger" / "problems").glob("*.json")
+        _write_json(path, {**json.loads(path.read_text()), "base_sha": "f" * 40})
+        traces, report = harvest(root, include_negatives=True)
+        assert not traces and report.rejected_unverified == 1
+
+
+@pytest.mark.parametrize("direction", MetricDirection)
+def test_even_quorum_counts_only_with_the_worse_middle(
+    tmp_path: Path, direction: MetricDirection
+) -> None:
+    level, minimize = EvidenceLevel.VERIFIED_ORACLE, direction is MetricDirection.MINIMIZE
+    baseline = 1.0 if minimize else 0.5
+    strict: Row = {"trusted_keys": KEY, "min_evidence_level": 4}
+
+    def build(name: str, *edits: Edit, patch: str = PATCH) -> HarvestedTrace:
+        run = ledger(
+            tmp_path / name, level, *edits, patch=patch, direction=direction, baseline=baseline
+        )
+        return harvest(run, **strict)[0][0]
+
+    trace = build("run", proof, proof, proof, proof)
+    values = sorted(float(str(r["metric_value"])) for r in trace.witness_receipts)
+    worse, better = (values[2], values[1]) if minimize else (values[1], values[2])
+    assert trace.metric == worse
+    # Another attempt that shows the direction of the problem.
+    voter = with_chat(
+        build("voter", proof, proof, proof, patch=PATCH.replace("+new", "+other")),
+        tool_trace=_episode("ls"),
+    )
+    for metric in (worse, better):
+        delta = 100 * abs(metric - baseline) / baseline
+        silent = with_chat(trace, metric=metric, delta_pct=None)
+        cases: dict[str, tuple[list[Row], Row]] = {
+            "row": ([with_chat(trace, metric=metric, delta_pct=delta)], {}),
+            "config": ([silent], {"direction": direction.value}),
+            "vote": ([silent, voter], {}),
+        }
+        for name, (rows, options) in cases.items():
+            out = tmp_path / f"{name}-{metric}"
+            _, _, sft = corpus(out, *rows, **strict, **options)
+            found = [row["metadata"] for row in sft]
+            found = [meta for meta in found if meta["attempt_id"] == trace.attempt_id]
+            assert len(found) == (metric == worse), (name, metric)
+            assert all(meta["metric"] == worse for meta in found)
+        # The same holds for a row on the rejected side of a preference pair.
+        loser = {**silent, "split": "rlvr_negative", "promoted": False, "reward": -0.5}
+        summary, _, _ = corpus(tmp_path / f"loser-{metric}", voter, loser, **strict)
+        assert (summary["records_valid"], summary["rejected_gate"]) == (2, metric != worse)
+
+
+@pytest.mark.parametrize("edit", [other_environment, other_command])
+def test_receipts_of_one_batch_must_agree(tmp_path: Path, edit: Edit) -> None:
+    level = EvidenceLevel.VERIFIED_ORACLE
+    (trace,), _ = harvest(ledger(tmp_path / "run", level, proof, proof, proof))
+    problem = _build_real_problem()
+    attempt = _build_real_attempt(problem, patch_diff=PATCH)
+    assert attempt.attempt_id == trace.attempt_id
+    for name, change, count in (("same", proof, 1), ("other", edit, 0)):
+        draft = _build_real_receipt(problem, attempt, metric_value=0.9, evidence_level=level)
+        last = seal(change(draft, problem, attempt)).model_dump(mode="json")
+        row = with_chat(trace, witness_receipts=[*trace.witness_receipts[:2], last])
+        summary, _, sft = corpus(tmp_path / name, row, min_evidence_level=4)
+        assert (len(sft), summary["skipped_invalid"]) == (count, 1 - count)
+    # The harvester cannot compare with a command that the problem record does not state.
+    run = ledger(tmp_path / "unstated", LIMITED, proof, proof, edit)
+    (path,) = (run / "ledger" / "problems").glob("*.json")
+    record = json.loads(path.read_text())
+    del record["verifier"]["command"]
+    _write_json(path, record)
+    traces, report = harvest(run)
+    assert not traces and report.rejected_unverified == 1
+
+
+# Replicates -----------------------------------------------------------------
+
+
+def test_mixed_development_batch_stays_readable(tmp_path: Path) -> None:
+    for level in (LIMITED, EvidenceLevel.VERIFIED_ORACLE):
+        root = tmp_path / str(int(level))
+        run = ledger(root / "run", level, unsigned, proof, relay=(0, 0, 1))
+        (trace,), _ = harvest(run)
+        assert (trace.replicates, trace.evidence_level, trace.metric) == (3, 2, 0.8)
+        assert len(trace.witness_receipts) == 2
+        row = with_chat(trace)
+        _, _, (sft,) = corpus(root / "out", row, strict=True)
+        found = sft["metadata"]
+        assert (found["replicates"], found["evidence_level"]) == (3, 2)
+        assert found["witness_key_check"] == "unsigned"
+        for options in ({"trusted_keys": KEY}, {"min_evidence_level": 3}):
+            assert corpus(root / "gated", row, **options)[0]["rejected_gate"] == 1
+        # The receipt with a run is one replay, and every receipt is at least one.
+        twice = ledger(root / "twice", level, unsigned, proof, relay=(0, 1, 1))
+        assert not harvest(twice)[0]
+        broken: list[Row] = [
+            {"replicates": 1},
+            {"replicates": trace_harvester.MAX_CONFIG_REPLICATES + 1},
+            {"metric": 0.5, "delta_pct": 50.0},  # No receipt of this batch measured it.
+        ]
+        for change in broken:
+            summary, _, _ = corpus(root / "bad", {**row, **change}, min_replicates=1)
+            assert summary["skipped_invalid"] == 1
+
+
+def test_replicates_are_bounded_and_receipts_checked_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trace_harvester, "MAX_CONFIG_REPLICATES", 5)
+    seen: list[str] = []
+    real, dump = trace_harvester._support, trace_harvester._redact_obj
+
+    def support(receipt: VerificationReceipt, keys: tuple[str, ...]) -> Any:
+        seen.append(receipt.receipt_id)
+        return real(receipt, keys)
+
+    def redact(value: Any, *args: Any, **options: Any) -> object:
+        fields: Any = value
+        if isinstance(fields, dict) and "stdout_sha256" in fields:
+            seen.append("dump")
+        return dump(value, *args, **options)
+
+    monkeypatch.setattr(trace_harvester, "_support", support)
+    monkeypatch.setattr(trace_harvester, "_redact_obj", redact)
+    for count in (5, 6):
+        seen.clear()
+        run = ledger(tmp_path / f"relay{count}", LIMITED, unsigned, relay=(0,) * count)
+        traces, report = harvest(run)
+        assert [t.replicates for t in traces] == ([5] if count == 5 else [])
+        assert report.rejected_unverified == (count == 6)
+        assert len(seen) == (2 if count == 5 else 0), seen
+    for edit, count, kept in ((unsigned, 5, 1), (unsigned, 6, 0), (proof, 5, 0)):
+        seen.clear()
+        run = ledger(tmp_path / f"{edit.__name__}{count}", LIMITED, edit)
+        (path,) = (run / "ledger" / "attempts").glob("*.json")
+        leg = {"attempt_id": path.stem, "replicates": count, "stop_reason": "submitted"}
+        _write_json(run / "status.json", {"summary": {"legs": [leg]}})
+        traces, report = harvest(run)
+        assert (len(traces), report.rejected_unverified) == (kept, 1 - kept)
+        assert kept or not seen  # Refused before any signature is checked.
+
+
+# Appending under another policy ----------------------------------------------
+
+
+def test_append_refuses_another_key_policy(tmp_path: Path) -> None:
+    level = EvidenceLevel.VERIFIED_ORACLE
+    signed = ledger(tmp_path / "signed", level, proof, proof, proof)
+    plain = ledger(tmp_path / "plain", LIMITED, unsigned, unsigned, unsigned)
+    none, pinned = HarvestConfig(), HarvestConfig(trusted_keys=KEY)
+    out, report = tmp_path / "out.jsonl", tmp_path / "report.json"
+    for run, first, second in (
+        (signed, pinned, none),
+        (signed, none, pinned),
+        (plain, none, pinned),
+    ):
+        harvest_to_jsonl([run], out, first)
+        before = out.read_bytes()
+        # The same policy again changes nothing, and the report agrees with the row.
+        same = harvest_to_jsonl([run], out, first, append_dedup=True).to_dict()
+        (row,) = _read_jsonl(out)
+        assert out.read_bytes() == before
+        assert same["witness_key_check"] == row["witness_key_check"]
+        with pytest.raises(ValueError, match="same --witness-pubkey"):
+            harvest_to_jsonl([run], out, second, append_dedup=True, report_json=report)
+        assert out.read_bytes() == before and not report.exists()
+    # A marked row that no longer matches its receipts is not carried along either.
+    harvest_to_jsonl([signed], out, none)
+    (row,) = _read_jsonl(out)
+    changes: list[Row] = [
+        {"witness_receipts": []},
+        {"metric": 0.5},
+        {"witness_key_check": "pinned"},
+    ]
+    for change in changes:
+        out.write_text(json.dumps({**row, **change}) + "\n")
+        with pytest.raises(ValueError, match="same --witness-pubkey"):
+            harvest_to_jsonl([signed], out, none, append_dedup=True)
+    # Rows from before the check have no mark. They stay as they are, unless keys are pinned.
+    del row["witness_receipts"], row["witness_key_check"]
+    out.write_text(json.dumps(row) + "\n")
+    before = out.read_bytes()
+    found = harvest_to_jsonl([signed], out, none, append_dedup=True).to_dict()
+    assert out.read_bytes() == before and found["witness_key_check"] == "unsigned"
+    with pytest.raises(ValueError, match="same --witness-pubkey"):
+        harvest_to_jsonl([signed], out, pinned, append_dedup=True)
+    assert out.read_bytes() == before

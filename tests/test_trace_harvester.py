@@ -2883,7 +2883,11 @@ def test_harvest_quarantine_clean_bytes(tmp_path: Path) -> None:
     out = tmp_path / "out"
     cfg = HarvestConfig(min_replicates=1)
     harvest_to_jsonl([run], out, cfg)
-    # Pin the new bytes and the original v1 bytes after removing only the flags.
+    # Pin the exact bytes, then the earlier versions after removing only the later fields.
+    assert (
+        hashlib.sha256(out.read_bytes()).hexdigest()
+        == "d5450c33ef17807979ba8640dfc89a218f01c4bd7ef83196ff629cb39858b39e"
+    )
     row = json.loads(out.read_text())
     # This partial receipt cannot be checked later, so it does not travel with the row.
     assert row.pop("witness_receipts") == [] and row.pop("witness_key_check") == "unsigned"
