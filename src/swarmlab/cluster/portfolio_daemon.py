@@ -9,6 +9,7 @@ import socket
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
 from fractions import Fraction
@@ -131,6 +132,30 @@ def _nonempty_str(value: object, name: str) -> str:
     if len(value) > MAX_NAME_CHARS:
         raise ValueError(f"{name} must be at most {MAX_NAME_CHARS} characters")
     return value
+
+
+_HILL_COUNTERS = (
+    "min_slots",
+    "max_slots",
+    "active_slots",
+    "stall_pause_threshold",
+    "consecutive_stalls",
+    "recent_improvements",
+    "infra_error_pause_threshold",
+    "consecutive_infra_errors",
+    "infra_error_count",
+    "backpressure_count",
+    "backpressure_streak",
+)
+
+
+def _check_hill(hill: HillSpec) -> HillSpec:
+    """``HillSpec`` sets no upper limits. A slot of a hill with a longer id cannot be released."""
+    _nonempty_str(hill.hill_id, "hill_id")
+    for name in _HILL_COUNTERS:
+        if getattr(hill, name) > MAX_WIRE_INT:
+            raise ValueError(f"{name} must be <= {MAX_WIRE_INT}")
+    return hill
 
 
 @dataclass(frozen=True)
@@ -675,6 +700,7 @@ class PortfolioSupervisor:
         self._extra_bytes = 0
 
     def register_hill(self, hill: HillSpec) -> None:
+        _check_hill(hill)
         with self._lock:
             if hill.hill_id in self._hills or hill.active_slots:
                 raise ValueError("expected new idle hill")
@@ -743,6 +769,8 @@ class PortfolioSupervisor:
         """
         if len(desired_hills) > MAX_HILLS:
             raise ValueError(f"at most {MAX_HILLS} hills")
+        for desired in desired_hills:
+            _check_hill(desired)
         with self._lock:
             if self._slots or self._reservations:
                 raise ValueError("cannot reconcile hills while reservations are active")
@@ -1252,6 +1280,10 @@ class PortfolioSupervisor:
     ) -> Path:
         target = Path(path)
         check_target(target, "state")
+        # Keep an owner mode that is stricter than 0600. Never widen it.
+        mode = 0o600
+        with suppress(FileNotFoundError):
+            mode = os.stat(target, follow_symlinks=False).st_mode & 0o600 or 0o600
         extra_map = _mapping({} if extra is None else extra)
         overlap = extra_map.keys() & _STATE_KEYS
         if overlap:
@@ -1271,7 +1303,7 @@ class PortfolioSupervisor:
         if len(raw) <= MAX_STATE_BYTES:
             # ``extra`` is free-form. Never replace a good file with one that load would refuse.
             loads_json(raw)
-        return write_file(target, raw, max_bytes=MAX_STATE_BYTES, what="state")
+        return write_file(target, raw, max_bytes=MAX_STATE_BYTES, what="state", mode=mode)
 
     def load_state(self, path: Path | str, *, replace: bool = False) -> int:
         _flag(replace)
@@ -1298,7 +1330,7 @@ class PortfolioSupervisor:
                     if not all(isinstance(t, str) for t in tails):
                         raise ValueError("invalid stderr tails")
                     fields["recent_stderr_tails"] = tuple(tails)
-                    hill = HillSpec(**fields)
+                    hill = _check_hill(HillSpec(**fields))
                     if hill.hill_id in hills:
                         raise ValueError("duplicate hill")
                     hills[hill.hill_id] = hill
