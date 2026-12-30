@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import errno
 import os
-import stat
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
+
+from swarmlab.common import bounded_io as io
 
 READ_CHUNK_BYTES: Final = 64 * 1024
 _FILE_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -21,24 +22,19 @@ _DIR_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
 def read_regular_fd(fd: int, limit: int) -> bytes:
     """Read the regular file behind ``fd``, or fail if it holds more than ``limit`` bytes."""
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        raise OSError(errno.EINVAL, "not a regular file")
-    data = bytearray()
-    while chunk := os.read(fd, min(READ_CHUNK_BYTES, limit + 1 - len(data))):
-        data += chunk
-        if len(data) > limit:
-            raise OSError(errno.EFBIG, "file exceeds its size limit")
-    return bytes(data)
+    try:
+        return io.read_regular_fd(fd, max_bytes=limit, max_bytes_ceiling=limit)
+    except io.FileSizeLimitError as exc:
+        raise OSError(errno.EFBIG, "file exceeds its size limit") from exc
+    except ValueError as exc:
+        raise OSError(errno.EINVAL, "not a regular file") from exc
 
 
 @contextmanager
 def open_directory(root: Path) -> Generator[int]:
     """Open ``root`` itself, refusing it if its last component is a symlink."""
-    fd = os.open(root, _DIR_FLAGS)
-    try:
+    with io.open_directory_nofollow(root, readable=True) as fd:
         yield fd
-    finally:
-        os.close(fd)
 
 
 def read_at(directory: int, parts: Sequence[str], limit: int) -> bytes:

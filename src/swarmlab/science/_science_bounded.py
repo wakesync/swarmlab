@@ -5,52 +5,42 @@ import os
 import selectors
 import signal
 import subprocess
-from collections.abc import Mapping
 from contextlib import suppress
 from enum import Enum
 from pathlib import Path
 from time import monotonic
-from typing import Final, cast
+from typing import Final
 
 from pydantic import BaseModel
 
+from swarmlab.common import bounded_io as io
 from swarmlab.science.benchmark_worker import MAX_OUTPUT_BYTES
 
 PACK_TIMEOUT_SECONDS: Final = 60
 
 
+def _unwrap(item: object) -> tuple[bool, object]:
+    if isinstance(item, Enum):
+        return True, item.value
+    if isinstance(item, BaseModel):
+        raise ValueError("dump models before hashing")
+    return False, item
+
+
 def check_tree(value: object, *, nodes: int, size: int) -> None:
     """Charge repeated subtrees on every visit, before canonical serialization."""
 
-    def visit(item: object, depth: int) -> None:
-        nonlocal nodes, size
-        nodes -= 1
-        if nodes < 0 or depth > 16:
-            raise ValueError("JSON tree too large")
-        if isinstance(item, Enum):
-            visit(item.value, depth + 1)
-        elif isinstance(item, BaseModel):
-            # model_dump can recurse before the budget applies. Require plain data.
-            raise ValueError("dump models before hashing")
-        elif isinstance(item, str):
-            if len(item) > size or "\0" in item:
-                raise ValueError("invalid JSON string")
-            size -= len(item.encode())
-            if size < 0:
-                raise ValueError("JSON text too large")
-        elif isinstance(item, Mapping):
-            for key, child in cast(Mapping[object, object], item).items():
-                visit(key, depth + 1)
-                visit(child, depth + 1)
-        elif isinstance(item, (list, tuple)):
-            for element in cast(tuple[object, ...] | list[object], item):
-                visit(element, depth + 1)
-        elif isinstance(item, int) and item.bit_length() > 128:
-            raise ValueError("oversized integer")
-        elif isinstance(item, float) and not math.isfinite(item):
-            raise ValueError("nonfinite number")
-
-    visit(value, 0)
+    io.check_json_tree(
+        value,
+        max_nodes=nodes,
+        max_depth=16,
+        depth_mode="all_nodes_zero_based",
+        max_string_utf8_bytes=size,
+        reject_nul_strings=True,
+        max_int_bits=128,
+        unwrap_node=_unwrap,
+        count_mapping_keys=True,
+    )
 
 
 def run_worker(

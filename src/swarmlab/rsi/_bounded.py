@@ -1,14 +1,13 @@
 """Shared ownership and input limits for RSI artifacts."""
 
-import json
 import math
-import os
 import stat
-import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Never
+
+from swarmlab.common import bounded_io as io
 
 
 @contextmanager
@@ -17,15 +16,12 @@ def sized_stream(
 ) -> Generator[tuple[Any, int]]:
     """Take ownership even when validation or stream construction fails."""
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("not a regular file")
-        if max_bytes is not None and info.st_size > max_bytes:
-            raise ValueError("artifact exceeds byte limit")
-        with os.fdopen(fd, mode, closefd=False, **options) as stream:
+        with io.open_regular_stream_fd(
+            fd, mode=mode, max_bytes=max_bytes, max_bytes_ceiling=None, **options
+        ) as (stream, info):
             yield stream, info.st_size
-    finally:
-        os.close(fd)
+    except io.FileSizeLimitError as exc:
+        raise ValueError("artifact exceeds byte limit") from exc
 
 
 @contextmanager
@@ -45,66 +41,42 @@ def finite(token: str) -> float:
     return number
 
 
-def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(items)
-    if len(result) != len(items):
-        raise ValueError("duplicate JSON key")
-    return result
-
-
 def loads(raw: bytes | str) -> Any:
-    try:
-        return json.loads(
-            raw.decode("utf8") if isinstance(raw, bytes) else raw,
-            parse_constant=_reject,
-            parse_float=finite,
-            object_pairs_hook=_unique,
-        )
-    except RecursionError as exc:
-        raise ValueError("excessive JSON depth") from exc
+    return io.loads_strict_json(raw, on_recursion_error="value_error")
 
 
 def read(path: Path, limit: int) -> bytes:
     if type(limit) is not int or not 0 < limit <= 256 * 1024 * 1024:
         raise ValueError("invalid byte limit")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with sized_stream(fd, "rb", limit) as (stream, size):
-        data: bytes = stream.read(size + 1)
-        if len(data) != size:
-            raise ValueError("unstable artifact")
-        return data
+    try:
+        return io.read_regular_bytes(path, max_bytes=limit, walk_ancestors=False, stable="size")
+    except io.FileSizeLimitError as exc:
+        raise ValueError("artifact exceeds byte limit") from exc
 
 
 def sync_directory(path: Path) -> None:
-    fd = os.open(path.resolve(strict=True), os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    io.sync_directory(path.resolve(strict=True))
 
 
 def publish(path: Path, text: str | bytes, *, exclusive: bool = False) -> None:
     data = text.encode("utf8") if isinstance(text, str) else text
     if len(data) > 64 * 1024 * 1024:
         raise ValueError("output exceeds byte limit")
-    fd, temp = tempfile.mkstemp(dir=path.parent)
-    try:
-        with regular(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(fd, 0o644)
-            os.fsync(fd)
-        if exclusive:
-            os.link(temp, path, follow_symlinks=False)
+    if not exclusive:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            pass
         else:
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("unsafe output")
-            os.replace(temp, path)
-    finally:
-        Path(temp).unlink(missing_ok=True)
-    sync_directory(path.parent)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unsafe output")
+    io.atomic_write_bytes(
+        path.parent.resolve(strict=True) / path.name,
+        data,
+        mode=0o644,
+        mode_policy="force",
+        exclusive=exclusive,
+        durable=True,
+        best_effort_dir_sync=False,
+        walk_ancestors=False,
+    )
