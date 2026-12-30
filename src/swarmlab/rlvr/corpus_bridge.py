@@ -125,13 +125,12 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_NOISE_FLOOR_RATIO,
     KEY_CHECK_NOTES,
     KEY_CHECKS,
-    SCHEMA_VERSION,
     DirectionKind,
     KeyCheck,
     QuarantineLimitError,
     QuarantineLineage,
     SplitKind,
-    compute_record_id,
+    check_trace_row,
     is_gym_quarantined,
     key_check_summary,
     require_witness_keys,
@@ -168,11 +167,9 @@ _DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = sys.maxsize
 
 type DatasetSplit = Literal["train", "val"]
 
-_VALID_SPLITS: Final[frozenset[str]] = frozenset({"sft_positive", "rlvr_positive", "rlvr_negative"})
 _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(
     {MetricDirection.MINIMIZE.value, MetricDirection.MAXIMIZE.value}
 )
-_VALID_VERDICTS: Final[frozenset[str]] = frozenset({*(v.value for v in Verdict), "screen_rejected"})
 _DISALLOWED_TRAINING_VERDICTS: Final[frozenset[str]] = frozenset(
     {Verdict.ERROR.value, Verdict.TIMEOUT.value}
 )
@@ -203,10 +200,6 @@ def _as_list(value: object) -> list[object] | None:
     if isinstance(value, list):
         return cast(list[object], value)
     return None
-
-
-def _as_nonempty_str(value: object) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
 
 
 def _reject_non_finite_constant(_token: str) -> object:
@@ -645,165 +638,43 @@ def _parse_and_validate_record(
     if obj is None:
         raise ValueError("JSONL record must be a JSON object")
 
-    schema_version = obj.get("schema_version")
-    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
-        raise ValueError("unsupported or missing schema_version")
+    # Check the raw row: redaction may change the copies below.
+    check_trace_row(obj, strict=strict)
+    evidence = trace_evidence(obj, trusted_keys)
 
-    raw_record_id = _as_nonempty_str(obj.get("record_id"))
-    raw_run_id = _as_nonempty_str(obj.get("run_id"))
-    raw_problem_id = _as_nonempty_str(obj.get("problem_id"))
-    raw_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
-    if (
-        raw_record_id is None
-        or raw_run_id is None
-        or raw_problem_id is None
-        or raw_attempt_id is None
-    ):
-        raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
+    def opt_text(name: str) -> str | None:
+        value = cast(str | None, obj.get(name))
+        return None if value is None else _defensive_redact(value, extra_secrets)
 
-    raw_receipt = obj.get("receipt_id")
-    if raw_receipt is None:
-        raw_receipt_id: str | None = None
-    elif isinstance(raw_receipt, str) and raw_receipt.strip():
-        raw_receipt_id = raw_receipt
-    else:
-        raise ValueError("invalid receipt_id")
+    def opt_id(name: str) -> str | None:
+        value = cast(str | None, obj.get(name))
+        return None if value is None else _defensive_redact(value.strip(), extra_secrets)
 
-    # Enforce canonical record_id == compute_record_id(attempt_id, receipt_id).
-    if raw_record_id != compute_record_id(raw_attempt_id, raw_receipt_id):
-        raise ValueError("canonical record_id mismatch")
+    def opt_float(name: str) -> float | None:
+        value = cast(int | float | None, obj.get(name))
+        return None if value is None else float(value)
 
     # Defensively redact/sanitize all exported identifiers.
-    record_id = _defensive_redact(raw_record_id, extra_secrets)
-    run_id = _defensive_redact(raw_run_id, extra_secrets)
-    problem_id = _defensive_redact(raw_problem_id, extra_secrets)
-    attempt_id = _defensive_redact(raw_attempt_id, extra_secrets)
-    receipt_id = (
-        _defensive_redact(raw_receipt_id, extra_secrets) if raw_receipt_id is not None else None
+    record_id, run_id, problem_id, attempt_id = (
+        _defensive_redact(cast(str, obj[name]), extra_secrets)
+        for name in ("record_id", "run_id", "problem_id", "attempt_id")
     )
-
-    raw_parent = obj.get("parent_attempt_id")
-    if raw_parent is None:
-        parent_attempt_id: str | None = None
-    elif isinstance(raw_parent, str) and raw_parent.strip():
-        parent_attempt_id = _defensive_redact(raw_parent.strip(), extra_secrets)
-    else:
-        raise ValueError("invalid parent_attempt_id")
-
-    raw_root = obj.get("root_attempt_id")
-    if raw_root is None:
-        root_attempt_id: str | None = None
-    elif isinstance(raw_root, str) and raw_root.strip():
-        root_attempt_id = _defensive_redact(raw_root.strip(), extra_secrets)
-    else:
-        raise ValueError("invalid root_attempt_id")
-
-    raw_lineage = obj.get("lineage_attempt_ids")
-    lineage_list: list[str] = []
-    if raw_lineage is None:
-        pass
-    elif isinstance(raw_lineage, list):
-        seen_anc: set[str] = set()
-        for item in cast(list[object], raw_lineage):
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError("invalid lineage_attempt_ids entry")
-            cleaned_anc = _defensive_redact(item.strip(), extra_secrets)
-            if cleaned_anc not in seen_anc:
-                seen_anc.add(cleaned_anc)
-                lineage_list.append(cleaned_anc)
-    else:
-        raise ValueError("invalid lineage_attempt_ids")
-    lineage_attempt_ids = tuple(lineage_list)
+    parent_attempt_id, root_attempt_id = opt_id("parent_attempt_id"), opt_id("root_attempt_id")
+    ancestors = cast(list[str], obj.get("lineage_attempt_ids") or [])
+    lineage_attempt_ids = tuple(
+        dict.fromkeys(_defensive_redact(item.strip(), extra_secrets) for item in ancestors)
+    )
     has_lineage = (
         root_attempt_id is not None or parent_attempt_id is not None or bool(lineage_attempt_ids)
     )
-
-    raw_model = obj.get("model_id")
-    if raw_model is None:
-        model_id: str | None = None
-    elif isinstance(raw_model, str):
-        cleaned_model = _defensive_redact(raw_model, extra_secrets).strip()
-        model_id = cleaned_model or None
-    else:
-        raise ValueError("invalid model_id")
-
-    raw_base_sha = obj.get("base_sha")
-    if raw_base_sha is None:
-        base_sha: str | None = None
-    elif isinstance(raw_base_sha, str) and raw_base_sha.strip():
-        base_sha = _defensive_redact(raw_base_sha, extra_secrets)
-    else:
-        raise ValueError("invalid base_sha")
-
-    raw_split = obj.get("split")
-    if not isinstance(raw_split, str) or raw_split not in _VALID_SPLITS:
-        raise ValueError("invalid split")
-    split = cast(SplitKind, raw_split)
-
-    raw_verdict = obj.get("verdict")
-    if not isinstance(raw_verdict, str) or raw_verdict not in _VALID_VERDICTS:
-        raise ValueError("invalid verdict")
-    verdict = raw_verdict
-
-    evidence_level = obj.get("evidence_level")
-    if type(evidence_level) is not int or not (0 <= evidence_level <= 4):
-        raise ValueError("invalid evidence_level")
-
-    replicates = obj.get("replicates")
-    if type(replicates) is not int or replicates < 0:
-        raise ValueError("invalid replicates")
-
-    promoted = obj.get("promoted")
-    if type(promoted) is not bool:
-        raise ValueError("invalid promoted")
-
-    def _opt_finite(field_name: str) -> float | None:
-        val = obj.get(field_name)
-        if val is None:
-            return None
-        if not _is_finite_number(val):
-            raise ValueError(f"{field_name} must be finite or null")
-        return float(cast(int | float, val))
-
-    metric = _opt_finite("metric")
-    baseline_metric = _opt_finite("baseline_metric")
-    delta_pct = _opt_finite("delta_pct")
-
-    raw_reward = obj.get("reward")
-    if not _is_finite_number(raw_reward):
-        raise ValueError("reward must be finite")
-    reward = float(cast(int | float, raw_reward))
-    if not (-1.0 <= reward <= 1.0):
-        raise ValueError("reward must be in [-1.0, 1.0]")
-
-    raw_patch = obj.get("patch_diff")
-    if not isinstance(raw_patch, str):
-        raise ValueError("patch_diff must be a string")
+    raw_patch = cast(str, obj["patch_diff"])
     patch_diff = _defensive_redact(raw_patch, extra_secrets)
 
-    raw_trace = _as_list(obj.get("tool_trace"))
-    if raw_trace is None:
-        raise ValueError("tool_trace must be a list of JSON objects")
     tool_trace_list: list[dict[str, object]] = []
-    for item in raw_trace:
-        entry = _as_dict(item)
-        if entry is None:
-            raise ValueError("each tool_trace entry must be a JSON object")
+    for entry in cast(list[dict[str, object]], obj["tool_trace"]):
         # Do not run credential regexes on serialized calls. Only replay emits
         # trajectory data, after strict decoding and target validation below.
         if entry.get("source") == "trajectory":
-            if entry.get("tool") == "prompt" and "prompt_split_index" in entry:
-                raw_idx = entry.get("prompt_split_index")
-                raw_sum = entry.get("input_summary")
-                if (
-                    type(raw_idx) is not int
-                    or not isinstance(raw_sum, str)
-                    or not (0 <= raw_idx <= len(raw_sum) - 2)
-                    or raw_sum[raw_idx : raw_idx + 2] != "\n\n"
-                ):
-                    raise ValueError("invalid prompt_split_index")
-                if strict and entry.get("prompt_complete") is not True:
-                    raise ValueError("invalid prompt_split_index")
             tool_trace_list.append(entry)
             continue
         entry = dict(entry)
@@ -816,24 +687,8 @@ def _parse_and_validate_record(
             cleaned_dict["reasoning_content"] = reasoning
         tool_trace_list.append(cleaned_dict)
 
-    raw_witness_meta = _as_dict(obj.get("witness_meta"))
-    if raw_witness_meta is None:
-        raise ValueError("witness_meta must be a JSON object")
-
-    # Enforce strict trace_harvester.py contract: canonical witness_meta['security_acceptance'].
-    if "security_acceptance" not in raw_witness_meta:
-        raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
-    meta_sec = raw_witness_meta.get("security_acceptance")
-    if type(meta_sec) is not bool:
-        raise ValueError("witness_meta.security_acceptance must be bool")
-    if "security_acceptance" in obj:
-        top_sec = obj.get("security_acceptance")
-        if type(top_sec) is not bool or top_sec != meta_sec:
-            raise ValueError(
-                "contradictory or invalid top-level security_acceptance vs witness_meta"
-            )
-    security_acceptance = meta_sec
-
+    raw_witness_meta = cast(dict[str, object], obj["witness_meta"])
+    security_acceptance = cast(bool, raw_witness_meta["security_acceptance"])
     cleaned_meta_obj = _defensive_redact_obj(raw_witness_meta, extra_secrets)
     witness_meta = _as_dict(cleaned_meta_obj)
     if witness_meta is None:
@@ -843,8 +698,6 @@ def _parse_and_validate_record(
     _merge_metadata(witness_meta, top, keys)
     witness_meta["security_acceptance"] = security_acceptance
 
-    # Check the raw row: redaction may have changed the copies above.
-    evidence = trace_evidence(obj, trusted_keys)
     evidence_level, key_check = evidence.level, evidence.key_check
     if patch_diff != raw_patch:  # The proof is for text that this corpus does not hold.
         evidence_level, key_check = min(evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
@@ -854,21 +707,21 @@ def _parse_and_validate_record(
         run_id=run_id,
         problem_id=problem_id,
         attempt_id=attempt_id,
-        receipt_id=receipt_id,
-        model_id=model_id,
-        base_sha=base_sha,
-        split=split,
-        verdict=verdict,
+        receipt_id=opt_text("receipt_id"),
+        model_id=(opt_text("model_id") or "").strip() or None,
+        base_sha=opt_text("base_sha"),
+        split=cast(SplitKind, obj["split"]),
+        verdict=cast(str, obj["verdict"]),
         evidence_level=evidence_level,
-        replicates=replicates,
-        promoted=promoted,
+        replicates=cast(int, obj["replicates"]),
+        promoted=cast(bool, obj["promoted"]),
         security_acceptance=security_acceptance,
-        metric=metric,
-        baseline_metric=baseline_metric,
-        delta_pct=delta_pct,
+        metric=opt_float("metric"),
+        baseline_metric=opt_float("baseline_metric"),
+        delta_pct=opt_float("delta_pct"),
         improvement_ratio=evidence.improvement_ratio,
         direction=evidence.direction,
-        reward=reward,
+        reward=float(cast(int | float, obj["reward"])),
         patch_diff=patch_diff,
         tool_trace=tuple(tool_trace_list),
         witness_meta=witness_meta,

@@ -75,7 +75,7 @@ import sqlite3
 import stat
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -412,6 +412,110 @@ def _infer_direction_and_ratio(
     return explicit_direction, None, True
 
 
+def check_trace_row(
+    row: Mapping[str, object], *, strict: bool = False, lost: Collection[str] = ()
+) -> None:
+    """Refuse a stored row whose fields a reader cannot use. The one check for all readers.
+
+    ``lost`` is only for an append, which keeps some damaged rows without counting them. It
+    can name ``attempt_id``, so that ``record_id`` cannot be compared, and ``tool_trace``.
+    """
+    schema_version = row.get("schema_version")
+    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
+        raise ValueError("unsupported or missing schema_version")
+    names = (
+        "record_id",
+        "run_id",
+        "problem_id",
+        *(() if "attempt_id" in lost else ("attempt_id",)),
+    )
+    if any(_as_nonempty_str(row.get(name)) is None for name in names):
+        raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
+    for name in ("receipt_id", "parent_attempt_id", "root_attempt_id", "base_sha"):
+        if row.get(name) is not None and _as_nonempty_str(row[name]) is None:
+            raise ValueError(f"invalid {name}")
+    if "attempt_id" not in lost and row["record_id"] != compute_record_id(
+        cast(str, row["attempt_id"]), cast(str | None, row.get("receipt_id"))
+    ):
+        raise ValueError("canonical record_id mismatch")
+    lineage = row.get("lineage_attempt_ids")
+    if lineage is not None:
+        ancestors = _as_list(lineage)
+        if ancestors is None:
+            raise ValueError("invalid lineage_attempt_ids")
+        if any(_as_nonempty_str(ancestor) is None for ancestor in ancestors):
+            raise ValueError("invalid lineage_attempt_ids entry")
+    if not isinstance(row.get("model_id"), str | None):
+        raise ValueError("invalid model_id")
+    if row.get("split") not in tuple(_VALID_SPLITS):
+        raise ValueError("invalid split")
+    if row.get("verdict") not in (*_VALID_VERDICTS, "screen_rejected"):
+        raise ValueError("invalid verdict")
+    level, replicates = _as_int(row.get("evidence_level")), _as_int(row.get("replicates"))
+    if level is None or not 0 <= level <= 4:
+        raise ValueError("invalid evidence_level")
+    if replicates is None or replicates < 0:
+        raise ValueError("invalid replicates")
+    if type(row.get("promoted")) is not bool:
+        raise ValueError("invalid promoted")
+    for name in ("metric", "baseline_metric", "delta_pct"):
+        if row.get(name) is not None and not _is_finite_float(row[name]):
+            raise ValueError(f"{name} must be finite or null")
+    reward = _as_finite_float(row.get("reward"))
+    if reward is None:
+        raise ValueError("reward must be finite")
+    if not -1.0 <= reward <= 1.0:
+        raise ValueError("reward must be in [-1.0, 1.0]")
+    if not isinstance(row.get("patch_diff"), str):
+        raise ValueError("patch_diff must be a string")
+    steps = [] if "tool_trace" in lost else _as_list(row.get("tool_trace"))
+    if steps is None:
+        raise ValueError("tool_trace must be a list of JSON objects")
+    for step in steps:
+        entry = _as_dict(step)
+        if entry is None:
+            raise ValueError("each tool_trace entry must be a JSON object")
+        if (
+            entry.get("source") == "trajectory"
+            and entry.get("tool") == "prompt"
+            and "prompt_split_index" in entry
+        ):
+            index, text = entry["prompt_split_index"], entry.get("input_summary")
+            if (
+                type(index) is not int
+                or not isinstance(text, str)
+                or not 0 <= index <= len(text) - 2
+                or text[index : index + 2] != "\n\n"
+                or (strict and entry.get("prompt_complete") is not True)
+            ):
+                raise ValueError("invalid prompt_split_index")
+    meta = _as_dict(row.get("witness_meta"))
+    if meta is None:
+        raise ValueError("witness_meta must be a JSON object")
+    if "security_acceptance" not in meta:
+        raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
+    accepted = meta["security_acceptance"]
+    if type(accepted) is not bool:
+        raise ValueError("witness_meta.security_acceptance must be bool")
+    if "security_acceptance" in row and row["security_acceptance"] is not accepted:
+        raise ValueError("contradictory or invalid top-level security_acceptance vs witness_meta")
+
+
+def _check_positive_fields(row: Mapping[str, object]) -> None:
+    """What every positive record needs, whether it is new or stored."""
+    split, patch = row.get("split"), row.get("patch_diff")
+    if not isinstance(patch, str) or not patch.strip():
+        raise ValueError(f"vacuous patch_diff is forbidden in split {split!r}")
+    if row.get("receipt_id") is None:
+        raise ValueError(f"receipt_id is required in split {split!r}")
+    if row.get("verdict") != Verdict.PASS.value:
+        raise ValueError(f"verdict must be 'pass' in split {split!r}")
+    if (_as_dict(row.get("witness_meta")) or {}).get("security_acceptance") is not True:
+        raise ValueError(f"security_acceptance must be True in split {split!r}")
+    if row.get("metric") is None or not row.get("replicates"):
+        raise ValueError(f"metric and replicates are required in split {split!r}")
+
+
 class TraceEvidence(NamedTuple):
     level: int
     key_check: KeyCheck
@@ -456,15 +560,13 @@ def trace_evidence(
     value of its ``witness_key_check`` is left to the caller. Without receipts, or if they
     are for another patch text, the level is at most ``LIMITED``. Receipts that contradict
     the row or carry a broken signature raise ``ValueError``. The verifier command is not
-    in the row, so here the receipts only have to agree on it. Without receipts nothing
-    shows whose row it is, and an append keeps rows with a lost or masked ``attempt_id``.
-    The bridge refuses those itself.
+    in the row, so here the receipts only have to agree on it. ``check_trace_row`` comes
+    first: it checks the other fields and ``record_id``.
 
     The metric must fit the direction that the row shows and ``direction``, if known. An
     even quorum has two middle values, so a caller that learns the direction later must
     look it up in ``fits``.
     """
-    attempt_id, receipt_id = _as_str(row.get("attempt_id")), _as_str(row.get("receipt_id"))
     if ("witness_receipts" in row) != ("witness_key_check" in row):
         raise ValueError("witness_receipts and witness_key_check belong together")
     label = _as_int(row.get("evidence_level"))
@@ -477,7 +579,7 @@ def trace_evidence(
             raise ValueError(f"{key} must be finite or null")
     metric, baseline, delta_pct = numbers
     meta = _as_dict(row.get("witness_meta")) or {}
-    stated = row.get("direction", meta.get("direction"))
+    stated = row.get("direction", meta.get("direction"))  # Rows from before have neither.
     if stated is not None and stated not in ("minimize", "maximize"):
         raise ValueError("invalid direction")
     shown, ratio, consistent = _infer_direction_and_ratio(
@@ -491,7 +593,7 @@ def trace_evidence(
     fits: frozenset[DirectionKind] = frozenset(("minimize", "maximize"))
     capped = TraceEvidence(min(label, int(EvidenceLevel.LIMITED)), "unsigned", fits, shown, ratio)
     raw = row.get("witness_receipts")
-    if raw is None or raw == []:
+    if "witness_receipts" not in row or raw == []:
         return capped
     items = _as_list(raw)
     if items is None or len(items) > MAX_CONFIG_REPLICATES:
@@ -507,8 +609,7 @@ def trace_evidence(
     free = [r.metric_value for r in receipts if not (r.run_id or r.request_nonce)]
     if (
         not intact
-        or row.get("record_id") != compute_record_id(attempt_id or "", receipt_id)
-        or receipt_id not in {r.receipt_id for r in receipts}
+        or row.get("receipt_id") not in {r.receipt_id for r in receipts}
         or any(
             (r.problem_id, r.attempt_id, r.verdict.value, r.replayed_from_base_sha)
             != tuple(row.get(key) for key in ("problem_id", "attempt_id", "verdict", "base_sha"))
@@ -1357,8 +1458,12 @@ class HarvestedTrace:
     # The counted receipts, unchanged except for host telemetry, which no ID or signature covers.
     witness_receipts: tuple[dict[str, object], ...] = ()
     witness_key_check: KeyCheck = "unsigned"
+    # The direction that chose the metric, or None if neither problem nor config stated one.
+    direction: DirectionKind | None = None
 
     def __post_init__(self) -> None:
+        if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
+            raise ValueError("invalid direction")
         if self.witness_key_check not in KEY_CHECKS:
             raise ValueError("invalid witness_key_check")
         if self.schema_version != SCHEMA_VERSION:
@@ -1397,14 +1502,7 @@ class HarvestedTrace:
         if not _is_finite_float(self.reward) or not (-1.0 <= self.reward <= 1.0):
             raise ValueError(f"reward must be finite and in [-1.0, 1.0], got {self.reward!r}")
         if self.split in ("sft_positive", "rlvr_positive"):
-            if not self.patch_diff.strip():
-                raise ValueError(f"vacuous patch_diff is forbidden in split {self.split!r}")
-            if self.receipt_id is None:
-                raise ValueError(f"receipt_id is required in split {self.split!r}")
-            if self.verdict != Verdict.PASS.value:
-                raise ValueError(f"verdict must be 'pass' in split {self.split!r}")
-            if self.witness_meta.get("security_acceptance") is not True:
-                raise ValueError(f"security_acceptance must be True in split {self.split!r}")
+            _check_positive_fields(vars(self))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1427,6 +1525,7 @@ class HarvestedTrace:
             "metric": self.metric,
             "baseline_metric": self.baseline_metric,
             "delta_pct": self.delta_pct,
+            "direction": self.direction,
             "reward": self.reward,
             "patch_diff": self.patch_diff,
             "tool_trace": [dict(entry) for entry in self.tool_trace],
@@ -1622,6 +1721,7 @@ class _ProblemMeta:
     baseline_metric: float | None
     base_sha: str | None
     command_sha256: str | None
+    direction_stated: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1786,6 +1886,11 @@ def _load_problems(
                 continue
 
         base_sha = _as_nonempty_str(obj.get("base_sha"))
+        if base_sha is None and obj.get("base_sha") is not None:  # Blank is not absent.
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
         words = _as_list(verifier.get("command")) if verifier is not None else None
         command = [word for word in words or () if isinstance(word, str)]
         meta = _ProblemMeta(
@@ -1796,6 +1901,7 @@ def _load_problems(
             command_sha256=sha256_text(shlex.join(command))
             if words and len(command) == len(words)
             else None,
+            direction_stated=raw_dir is not None,
         )
         if problem_id in corrupt_problems:
             continue
@@ -1849,6 +1955,9 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             counters.skipped_corrupt += 1
             continue
         base_sha = _as_nonempty_str(obj.get("base_sha"))
+        if base_sha is None and obj.get("base_sha") is not None:  # Blank is not absent.
+            counters.skipped_corrupt += 1
+            continue
         model_obj = _as_dict(obj.get("model"))
         model_id = _as_nonempty_str(model_obj.get("model_name")) if model_obj else None
         raw_meta = _as_dict(obj.get("metadata")) or {}
@@ -3873,6 +3982,10 @@ def _harvest_single_run(
                 else MetricDirection.MINIMIZE.value
             )
         )
+        # The fallback is a guess. Never pass it on as something that the ledger states.
+        direction_known = config.direction is not None or (
+            problem_meta is not None and problem_meta.direction_stated
+        )
         baseline_metric = (
             config.baseline_metric
             if config.baseline_metric is not None
@@ -4160,9 +4273,10 @@ def _harvest_single_run(
             if len(proofs) != len(distinct):
                 counters.rejected_unverified[attempt_id] += 1
                 continue
-            # Later stages can check a proof only for the exact patch, base and command.
+            # Later stages can check a proof only for the exact patch, base, command and direction.
             if (
                 redacted_patch == raw_patch
+                and direction_known
                 and problem_meta is not None
                 and problem_meta.command_sha256 is not None
                 and all(r.replayed_from_base_sha == base_sha for r in distinct)
@@ -4432,6 +4546,7 @@ def _harvest_single_run(
             lineage_attempt_ids=safe_lineage_ids,
             witness_receipts=receipts_out,
             witness_key_check=key_check,
+            direction=direction if direction_known else None,
         )
         if (
             receipts_out
@@ -4679,32 +4794,52 @@ def _atomic_write_text(target: Path, payload: str) -> None:
 
 
 def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyCheck | None:
-    """Check a row that an append keeps. Return the key check of a positive row, else None.
+    """Check a row that an append keeps. Return its key check if it counts as positive.
 
-    Rows are never rewritten, so ``trace_evidence`` must confirm what the row says under the
-    current keys and direction. Otherwise the append is refused. A row with neither receipts
-    nor a key check is from before both. It stays as it is, unless it is positive and keys
-    are pinned.
+    Rows are never rewritten. A row must be valid and confirm what it says under the current
+    keys and direction, as in the bridge. Otherwise the append is refused. Three kinds stay
+    without counting if the bridge cannot use them: a row from before ``witness_receipts``
+    and ``witness_key_check``, with neither, a row without receipts whose ``attempt_id`` was
+    lost or masked, and a row that lost its ``tool_trace``, which is marked as a loss. With
+    pinned keys every positive row must be pinned.
     """
-    positive = row.get("split") in ("sft_positive", "rlvr_positive")
     record = f"existing record {row.get('record_id')}"
+    positive = row.get("split") in ("sft_positive", "rlvr_positive")
+    old = "witness_receipts" not in row and "witness_key_check" not in row
+    owner = row.get("attempt_id")
+    lost = {name for name in ("attempt_id", "tool_trace") if name not in row}
+    if (
+        isinstance(owner, str)
+        and _REDACTED in owner
+        and row.get("record_id") != compute_record_id(owner, _as_str(row.get("receipt_id")))
+    ):
+        lost.add("attempt_id")
     key_check: KeyCheck = "unsigned"
-    if "witness_receipts" in row or "witness_key_check" in row:
-        try:
-            found = trace_evidence(row, cfg.trusted_keys, cfg.direction)
-        except ValueError as exc:
-            raise ValueError(f"{record} does not match its receipts: {exc}") from exc
-        if positive != (row.get("verdict") == Verdict.PASS.value):
-            raise ValueError(f"{record} has a split that contradicts its verdict")
-        if (
-            found.level > EvidenceLevel.LIMITED
-            and found.direction is cfg.direction is None
-            and len(found.fits) == 1
-        ):
-            raise ValueError(f"{record} has a metric that fits one direction only; set --direction")
+    counts = positive and not lost
+    try:
+        check_trace_row(row, lost=lost)
+        if positive:
+            _check_positive_fields(row)
+        found = trace_evidence(row, cfg.trusted_keys, cfg.direction)
+    except ValueError as exc:
+        if not old:
+            raise ValueError(f"{record} cannot be kept: {exc}") from exc
+        counts = False
+    else:
         key_check = found.key_check
-        if row.get("witness_key_check") == key_check and row.get("evidence_level") != found.level:
-            raise ValueError(f"{record} has an evidence_level that its receipts do not prove")
+        if not old:
+            if not positive and row.get("verdict") == Verdict.PASS.value:
+                raise ValueError(f"{record} has a split that contradicts its verdict")
+            if (
+                found.level > EvidenceLevel.LIMITED
+                and found.direction is cfg.direction is None
+                and len(found.fits) == 1
+            ):
+                raise ValueError(
+                    f"{record} has a metric that fits one direction only; set --direction"
+                )
+            if row.get("witness_key_check") == key_check and row["evidence_level"] != found.level:
+                raise ValueError(f"{record} has an evidence_level that its receipts do not prove")
     if row.get("witness_key_check", "unsigned") != key_check or (
         positive and cfg.trusted_keys and key_check != "pinned"
     ):
@@ -4712,7 +4847,7 @@ def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyChe
             f"{record} does not fit the current Witness key check ({key_check}); append with the "
             "same --witness-pubkey values as before, or harvest all runs into a new file"
         )
-    return key_check if positive else None
+    return key_check if counts else None
 
 
 def harvest_to_jsonl(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -105,7 +106,7 @@ def ledger(
     relay: tuple[int, ...] = (),
     patch: str = PATCH,
     direction: MetricDirection = MetricDirection.MINIMIZE,
-    baseline: float = 1.0,
+    baseline: float | None = 1.0,
     status: str = "submitted",
 ) -> Path:
     """One attempt with a receipt per edit. ``relay`` lists the replays by receipt index."""
@@ -453,7 +454,7 @@ def test_even_quorum_counts_only_with_the_worse_middle(
     )
     for metric in (worse, better):
         delta = 100 * abs(metric - baseline) / baseline
-        silent = with_chat(trace, metric=metric, delta_pct=None)
+        silent = with_chat(trace, metric=metric, delta_pct=None, direction=None)
         cases: dict[str, tuple[list[Row], Row]] = {
             "row": ([with_chat(trace, metric=metric, delta_pct=delta)], {}),
             "config": ([silent], {"direction": direction.value}),
@@ -651,7 +652,8 @@ def test_append_checks_the_metric_with_its_direction(
     assert row["metric"] == worse
     for metric in (worse, better):
         error = None if metric == worse else "metric"
-        shown = {**row, "metric": metric, "delta_pct": 100 * abs(metric - baseline) / baseline}
+        delta = 100 * abs(metric - baseline) / baseline
+        shown = {**row, "metric": metric, "delta_pct": delta, "direction": None}
         silent = {**shown, "delta_pct": None}
         append(run, shown, config, error)
         append(run, shown, known, error)
@@ -729,9 +731,10 @@ def test_append_refuses_another_key_policy(tmp_path: Path) -> None:
     (row,) = _read_jsonl(out)
     changes: list[tuple[Row, str]] = [
         ({"witness_receipts": []}, "same --witness-pubkey"),
+        ({"witness_receipts": None}, "invalid witness_receipts"),
         ({"metric": 0.5}, "metric"),
         ({"witness_key_check": "pinned"}, "same --witness-pubkey"),
-        ({"record_id": "a" * 64}, "contradict the record"),
+        ({"record_id": "a" * 64}, "record_id"),
         ({"split": "rlvr_negative"}, "split"),
     ]
     for change, message in changes:
@@ -747,3 +750,196 @@ def test_append_refuses_another_key_policy(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="same --witness-pubkey"):
         harvest_to_jsonl([signed], out, pinned, append_dedup=True)
     assert out.read_bytes() == before
+
+
+@pytest.mark.parametrize("direction", MetricDirection)
+@pytest.mark.parametrize("baseline", [0.8200001, 0.8100001, None, 0.0])
+def test_append_accepts_its_own_untouched_rows(
+    tmp_path: Path, direction: MetricDirection, baseline: float | None
+) -> None:
+    # A tiny change, or no usable baseline, does not show the direction. The writer knows it.
+    level = EvidenceLevel.VERIFIED_ORACLE
+    run = ledger(tmp_path / "run", level, *[proof] * 4, direction=direction, baseline=baseline)
+    out, config = tmp_path / "out.jsonl", HarvestConfig(trusted_keys=KEY)
+    harvest_to_jsonl([run], out, config)
+    before = out.read_bytes()
+    (row,) = _read_jsonl(out)
+    assert (row["evidence_level"], row["direction"]) == (4, direction.value)
+    found = harvest_to_jsonl([run], out, config, append_dedup=True).to_dict()
+    assert out.read_bytes() == before and found["witness_key_check"] == "pinned"
+    # Without the stored direction such a row is ambiguous, and still refused.
+    if baseline in (None, 0.0, 0.8200001 if direction is MetricDirection.MINIMIZE else 0.8100001):
+        del row["direction"]
+        out.write_text(json.dumps(row) + "\n")
+        with pytest.raises(ValueError, match="--direction"):
+            harvest_to_jsonl([run], out, config, append_dedup=True)
+
+
+def test_an_unstated_direction_is_not_stored_as_known(tmp_path: Path) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *[proof] * 4)
+    (path,) = (run / "ledger" / "problems").glob("*.json")
+    record = json.loads(path.read_text())
+    del record["verifier"]["direction"]
+    _write_json(path, record)
+    (trace,), _ = harvest(run)
+    # A guess proves no median, so the receipts do not travel and the level stays LIMITED.
+    assert (trace.direction, trace.evidence_level, trace.witness_receipts) == (None, 2, ())
+    (trace,), _ = harvest(run, direction="minimize")
+    assert (trace.direction, trace.evidence_level) == ("minimize", 4)
+
+
+def _kinds(tmp_path: Path) -> dict[str, tuple[Row, tuple[str, ...]]]:
+    """One valid positive row of each kind, with the keys of its policy."""
+    signed = ledger(tmp_path / "signed", EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    plain = ledger(tmp_path / "plain", LIMITED, unsigned, unsigned, unsigned)
+    bare = with_chat(harvest(plain)[0][0], witness_receipts=[])
+    old = {k: v for k, v in bare.items() if k not in ("witness_receipts", "witness_key_check")}
+    del old["direction"]
+    return {
+        "pinned": (with_chat(harvest(signed, trusted_keys=KEY)[0][0]), KEY),
+        "unpinned": (with_chat(harvest(signed)[0][0]), ()),
+        "unsigned": (with_chat(harvest(plain)[0][0]), ()),
+        "empty": (bare, ()),
+        "old": (old, ()),
+    }
+
+
+# The bridge calls these rows valid but does not export them: the text is not a real diff, the
+# improvement is too small, or no baseline shows one. A harvest does not apply those limits.
+LOOSER_APPEND = {"patch_diff", "baseline_metric", "delta_pct"}
+# The bridge accepts these, because it computes the level and the key check itself, or uses a
+# PASS as the losing side of a pair. An append would keep a row that says something untrue.
+STRICTER_APPEND = {"evidence_level", "witness_key_check", "witness_receipts", "split"}
+
+
+@pytest.mark.parametrize("kind", ["pinned", "unpinned", "unsigned", "empty", "old"])
+def test_append_counts_no_positive_row_that_the_bridge_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+
+    def no_sync(_fd: int) -> None:
+        """Hundreds of small files, none to keep."""
+
+    monkeypatch.setattr(os, "fsync", no_sync)
+    row, keys = _kinds(tmp_path)[kind]
+    empty, out = tmp_path / "empty", tmp_path / "out.jsonl"
+    empty.mkdir()
+
+    def appended(changed: Row) -> int | None:
+        """How many positive rows the report counts, or None if the append is refused."""
+        out.write_text(json.dumps(changed) + "\n")
+        before = out.read_bytes()
+        try:
+            report = harvest_to_jsonl(
+                [empty], out, HarvestConfig(trusted_keys=keys), append_dedup=True
+            )
+        except ValueError:
+            assert out.read_bytes() == before
+            return None
+        return sum(report.witness_key_checks.values())
+
+    def bridged(changed: Row) -> str:
+        policy: Row = {"min_evidence_level": 0, "min_replicates": 1, "trusted_keys": keys}
+        summary, _, _ = corpus(tmp_path / "corpus", changed, **policy)
+        if summary["records_valid"] != 1:
+            return "invalid"
+        return "limit" if summary["rejected_gate"] or summary["rejected_vacuous"] else "used"
+
+    assert appended(row) == 1 and bridged(row) == "used"
+    values: list[Any] = [None, "", "x", 0, 4, 99, True, False, [], {}, "maximize", "rlvr_negative"]
+    changes: list[tuple[str, Row]] = []
+    for name in {**row, "security_acceptance": None, "direction": None}:
+        changes.append((name, {k: v for k, v in row.items() if k != name}))
+        changes += [(name, {**row, name: value}) for value in values]
+    for name in row["witness_meta"]:
+        meta = {k: v for k, v in row["witness_meta"].items() if k != name}
+        changes.append((name, {**row, "witness_meta": meta}))
+        changes += [(name, {**row, "witness_meta": {**meta, name: v}}) for v in values]
+    stricter: set[str] = set()
+    looser: set[str] = set()
+    for name, changed in changes:
+        count, result = appended(changed), bridged(changed)
+        assert result != "invalid" or not count, (name, changed.get(name, "removed"))
+        if result == "used" and count is None:
+            stricter.add(name)
+        if result == "limit" and count:
+            looser.add(name)
+    assert stricter <= STRICTER_APPEND, stricter
+    assert looser <= LOOSER_APPEND, looser
+    if kind == "old":
+        assert not stricter  # Rows from before both fields always stay.
+
+
+@pytest.mark.parametrize("pins", [(), KEY])
+def test_row_with_a_lost_part_stays_uncounted(tmp_path: Path, pins: tuple[str, ...]) -> None:
+    row, _ = _kinds(tmp_path)["empty"]
+    empty, out = tmp_path / "empty", tmp_path / "out.jsonl"
+    empty.mkdir()
+    lost = {k: v for k, v in row.items() if k != "attempt_id"}
+    masked = {**row, "attempt_id": "[REDACTED]"}
+    stepless = {k: v for k, v in row.items() if k != "tool_trace"}
+    for stored in (lost, masked, stepless):
+        for changed, kept in ((stored, not pins), ({**stored, "run_id": ""}, False)):
+            out.write_text(json.dumps(changed) + "\n")
+            config = HarvestConfig(trusted_keys=pins)
+            if kept:
+                report = harvest_to_jsonl([empty], out, config, append_dedup=True)
+                assert not sum(report.witness_key_checks.values())
+                assert _read_jsonl(out) == [changed]
+            else:
+                with pytest.raises(ValueError, match="existing record"):
+                    harvest_to_jsonl([empty], out, config, append_dedup=True)
+
+
+@pytest.mark.parametrize("blank", [" " * 7, ""])
+def test_a_blank_base_is_not_an_absent_one(tmp_path: Path, blank: str) -> None:
+    folders = {
+        "problems": "base_sha",
+        "attempts": "base_sha",
+        "receipts": "replayed_from_base_sha",
+    }
+
+    def run(name: str, base: str | None, *places: str) -> tuple[list[HarvestedTrace], Row]:
+        """Harvest three unsigned receipts after setting or removing the base in ``places``."""
+        root = ledger(tmp_path / name, LIMITED, unsigned, unsigned, unsigned)
+        for place in places:
+            for path in (root / "ledger" / place).glob("*.json"):
+                record = json.loads(path.read_text())
+                record[folders[place]] = base
+                if base is None:
+                    del record[folders[place]]
+                _write_json(path, record)
+        traces, report = harvest(root)
+        return traces, report.to_dict()
+
+    for index, places in enumerate((("problems",), ("attempts",), ("receipts",), tuple(folders))):
+        traces, report = run(str(index), blank, *places)
+        assert not traces and report["skipped_corrupt"], places
+    # Development records that name no base at all still count, up to LIMITED.
+    (trace,), _ = run("absent", None, *folders)
+    assert (trace.evidence_level, trace.base_sha, trace.witness_receipts) == (2, None, ())
+
+
+def test_append_refuses_a_blank_base(tmp_path: Path) -> None:
+    (trace,), _ = harvest(ledger(tmp_path / "run", LIMITED, unsigned, unsigned, unsigned))
+    row = with_chat(trace, base_sha=" " * 7)
+    receipts = [
+        seal(
+            VerificationReceipt.model_validate_json(
+                json.dumps({**item, "replayed_from_base_sha": " " * 7})
+            )
+        )
+        for item in row["witness_receipts"]
+    ]
+    middle = next(r for r in receipts if r.metric_value == trace.metric)
+    row.update(
+        receipt_id=middle.receipt_id,
+        record_id=trace_harvester.compute_record_id(trace.attempt_id, middle.receipt_id),
+        witness_receipts=[r.model_dump(mode="json") for r in receipts],
+    )
+    empty, out = tmp_path / "empty", tmp_path / "out.jsonl"
+    empty.mkdir()
+    out.write_text(json.dumps(row) + "\n")
+    with pytest.raises(ValueError, match="invalid base_sha"):
+        harvest_to_jsonl([empty], out, HarvestConfig(), append_dedup=True)
+    assert corpus(tmp_path / "corpus", row)[0]["skipped_invalid"] == 1
