@@ -773,7 +773,82 @@ def test_interrupt_after_reaping_sends_no_signal(
         train.git(tmp_path, "--version")
 
 
-@pytest.mark.parametrize("error", [None, ProcessLookupError, PermissionError])
+def test_interrupt_during_status_conversion_never_touches_reaped_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen: Any = subprocess.Popen
+    waitpid = os.waitpid
+    spawned: list[subprocess.Popen[bytes]] = []
+    reaped: list[int] = []
+    conversions: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        assert not reaped, "waited again for a reaped PID"
+        result = waitpid(pid, options)
+        if result[0]:
+            reaped.append(result[0])
+        return result
+
+    def interrupted(status: int) -> int:
+        conversions.append(status)
+        raise KeyboardInterrupt
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a reaped PID")
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", ""], **kwargs))
+        monkeypatch.setattr(train.os, "waitpid", record)
+        return spawned[-1]
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    monkeypatch.setattr(train.os, "waitstatus_to_exitcode", interrupted)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(KeyboardInterrupt):
+            train.git(tmp_path, "status")
+        assert reaped == [proc.pid for proc in spawned]
+        assert conversions == [0]
+        assert [proc.returncode for proc in spawned] == [train.LOST_STATUS]
+        ref = weakref.ref(spawned.pop())
+        gc.collect()
+        assert ref() is None
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
+
+
+def test_denied_kill_still_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The child outlives the deadline, then exits by itself shortly after the denied kill.
+    script = (
+        "import os, time; os.close(1); os.close(2); os.read(0, 1); time.sleep(0.2); os._exit(7)"
+    )
+    popen: Any = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+    kills: list[tuple[int, int]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        kwargs["stdin"] = subprocess.PIPE
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    def denied(pgid: int, signum: int) -> None:
+        kills.append((pgid, signum))
+        stdin = spawned[0].stdin
+        assert stdin
+        stdin.close()
+        raise PermissionError  # Must not replace the timeout.
+
+    monkeypatch.setattr(train.os, "killpg", denied)
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(subprocess.TimeoutExpired):
+        train.git(tmp_path, "status", timeout=2)
+    assert kills == [(spawned[0].pid, signal.SIGKILL)]
+    # Its own exit code, not -SIGKILL: the cleanup wait reaped a child nobody killed.
+    assert [proc.returncode for proc in spawned] == [7]
+
+
+@pytest.mark.parametrize("error", [None, ProcessLookupError])
 def test_wait_timeout_kills_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None
 ) -> None:

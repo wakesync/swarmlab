@@ -81,6 +81,8 @@ def wait_status(proc: subprocess.Popen[bytes], timeout: float) -> int | None:
             proc.returncode = LOST_STATUS
             return None
         if pid:
+            # Already reaped: an interrupt during conversion must not leave returncode None.
+            proc.returncode = LOST_STATUS
             proc.returncode = os.waitstatus_to_exitcode(status)
             return proc.returncode
         left = end - time.monotonic()
