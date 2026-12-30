@@ -165,6 +165,22 @@ def test_writers_without_hardlinks_do_not_need_them(
 # Cleanup and durability
 
 
+def test_ticket_replacement_releases_staging_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replace = os.replace
+    reused: list[Path] = []
+
+    def reuse(src: str, dst: str, **kwargs: Any) -> None:
+        replace(src, dst, **kwargs)
+        reused.append(tmp_path / src)
+        reused[-1].write_bytes(b"other writer")
+
+    monkeypatch.setattr(os, "replace", reuse)
+    ticket.atomic_write_bytes(tmp_path / "target", b"new")
+    assert reused[0].read_bytes() == b"other writer"
+
+
 @pytest.mark.parametrize("write", LINKING)
 def test_failed_cleanup_does_not_hide_the_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: Write

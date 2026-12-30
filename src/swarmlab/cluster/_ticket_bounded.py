@@ -293,15 +293,18 @@ def atomic_write_bytes(
         # Not bounded_io.atomic_write_at_fd: a real directory sync error such as EIO must be
         # raised here, while a filesystem without directory fsync must still work.
         io.write_new_at_fd(dir_fd, tmp_name, data, mode=mode, durable=True)
+        renamed = False
         try:
             if exclusive:
                 os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
             else:
                 os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                renamed = True
         finally:
-            # Already gone after a replacement.
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
+            # Replacement consumes the staging name. A later file there is not ours.
+            if not renamed:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=dir_fd)
         best_effort_fsync_dir(dir_fd)
 
 
