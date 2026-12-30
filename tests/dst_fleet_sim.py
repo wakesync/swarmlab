@@ -19,13 +19,12 @@ A process killed while it registers its budget leaves a run ID that is refused o
 The bill above a reservation is lost if the process is killed before it is saved. That is the only
 allowance for missing money, see ``Books.killed_before_settlement``. There is no other tolerance:
 the durable totals have to be exact after each process, and a new one may not change them.
-``saved`` is ``crash`` with the kill right after the commit that saves such a bill.
+``unsaved`` and ``saved`` kill immediately before and after the commit of such a bill.
 
-Known gap, P2-BUG-03: a replaced runner that is still alive leases free slots again, which can
-stop its successor. ``ONE_RUNNER_PER_RUN`` in ``dst_board_sim`` turns on the rule here as well: it
+With ``ONE_RUNNER_PER_RUN`` a replaced runner
 starts no episode and no model call any more, but the bill of a call that was open has to be booked.
 
-    python -B tests/dst_fleet_sim.py fleet|crash|saved|meter FIRST_SEED [LAST_SEED]
+    python -B tests/dst_fleet_sim.py fleet|crash|unsaved|saved|meter FIRST_SEED [LAST_SEED]
 """
 
 from __future__ import annotations
@@ -201,7 +200,11 @@ class Books:
 
     def killed_in_reservation(self, cap: float) -> None:
         """The reservation was committed, unless it was refused. Its request was never sent."""
-        if self.asked is not None and not self.overruns and self.totals[0] + self.asked <= cap:
+        if (
+            self.asked is not None
+            and not self.overruns
+            and self.totals[0] + self.asked <= cap + EPS
+        ):
             self.unrequested.append(self.asked)
 
     def killed_before_settlement(self, call: int) -> None:
@@ -267,7 +270,10 @@ def _budget_rows(root: Path) -> list[list[Fraction]]:
         plain: Row = {"factory": sqlite3.Connection}
         if query(path, "SELECT 1 FROM sqlite_master WHERE name = 'budget'", **plain):
             found = query(path, "SELECT body FROM budget", **plain)
-            rows += [[Fraction(x) for x in r["body"].split()] for r in found]
+            for row in found:
+                fields = row["body"].split()
+                require(len(fields) in (5, 7), "budget", "invalid budget record size")
+                rows.append([Fraction(x) for x in fields[:5]])
     return rows
 
 
@@ -818,11 +824,18 @@ def fleet_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 
 
 def _doomed(
-    pipe: Any, seed: int, name: str, root: Path, size: Row, episode: int, kill: Plan, saved: bool
+    pipe: Any,
+    seed: int,
+    name: str,
+    root: Path,
+    size: Row,
+    episode: int,
+    kill: Plan,
+    settlement: str | None,
 ) -> None:
     """Die at a statement counted from the start of an episode, or of the process if 0.
 
-    With ``saved``, die instead right after the commit that settles a bill above its ceiling.
+    With ``settlement``, die at the specified edge of the commit that saves an overrun.
     """
     hook_connections()
     Hooks.pipe = pipe
@@ -836,8 +849,8 @@ def _doomed(
             Hooks.plan = kill
 
     def on_overrun() -> None:
-        if saved:  # The settlement is the first thing that is committed after the reply.
-            Hooks.plan = Plan(COMMIT, "after")
+        if settlement:  # The settlement is the first thing that is committed after the reply.
+            Hooks.plan = Plan(COMMIT, settlement)
 
     try:
         try:
@@ -854,7 +867,9 @@ def _doomed(
         pipe.send(("survived", None))
 
 
-def crash_campaign(seed: int, root: Path, *, saved: bool = False) -> tuple[list[Any], Counter[str]]:
+def crash_campaign(
+    seed: int, root: Path, *, settlement: str | None = None
+) -> tuple[list[Any], Counter[str]]:
     """One or two processes die at a SQL statement of any database. The last one ends normally.
 
     A process that ends before its statement comes is counted as ``survived``, never as a crash.
@@ -875,7 +890,7 @@ def crash_campaign(seed: int, root: Path, *, saved: bool = False) -> tuple[list[
         asked_at = 0  # Commits before the last reservation.
         replied: tuple[int, int] | None = None  # The last call, and the commits before its reply.
         pipe, child = FORK.Pipe()
-        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill, saved)
+        args = (child, seed, f"g{number}", root, size | {"books": books}, episode, kill, settlement)
         process = start(_doomed, args)
         child.close()
         try:
@@ -1082,7 +1097,8 @@ def meter_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 CAMPAIGNS: dict[str, Campaign] = {
     "fleet": fleet_campaign,
     "crash": crash_campaign,
-    "saved": lambda seed, root: crash_campaign(seed, root, saved=True),
+    "unsaved": lambda seed, root: crash_campaign(seed, root, settlement="before"),
+    "saved": lambda seed, root: crash_campaign(seed, root, settlement="after"),
     "meter": meter_campaign,
 }
 
