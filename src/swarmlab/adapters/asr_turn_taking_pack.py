@@ -16,20 +16,27 @@ import ast
 import hashlib
 import json
 import operator
+import os
 import random
 import re
 import secrets
+import stat
 import time
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
-from swarmlab.sandbox.patch_guard import PatchGuardResult, inspect_unified_diff
+from swarmlab.sandbox.patch_guard import (
+    OVERSIZED_PATCH,
+    PatchGuardResult,
+    inspect_unified_diff,
+)
 
 PACK_ID = "asr-turn-taking-pack-v1"
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
@@ -39,6 +46,11 @@ DEFAULT_REPLAY_SEEDS: tuple[int, int] = (111, 222)
 DEFAULT_METRIC_KEY = "turn_taking_loss"
 DEFAULT_TIMEOUT_SECONDS = 120
 MAX_PACK_FILE_BYTES = 256 * 1024
+MAX_PATCH_BYTES = 1024 * 1024
+MAX_PATCH_PATHS = 64
+MAX_PATH_CHARS = 4094
+MAX_REPO_URL_CHARS = 4096
+MAX_TIMEOUT_SECONDS = 86400
 
 FAMILIES: tuple[str, ...] = (
     "streaming_vad",
@@ -128,6 +140,8 @@ def control(family: str, *, delay_ms: int = 60) -> str:
     """
     if family not in FAMILIES:
         raise ValueError("unknown family")
+    if type(delay_ms) is not int or not 1 <= delay_ms <= 65535:
+        raise ValueError("delay_ms must be an int in [1, 65535]")
     tonal = family in ("streaming_vad", "joint_turn_policy")
     voiced = "frame[0] > 40" if tonal else "frame[1] > 40"
     speech = voiced
@@ -657,6 +671,35 @@ class AsrTurnTakingPackError(ValueError):
     """The checked-in pack differs from its code-pinned lock."""
 
 
+def read_pack_file(path: Path, max_bytes: int = MAX_PACK_FILE_BYTES) -> bytes:
+    """Read one bounded regular file. Refuse a final symlink and never block on a FIFO."""
+    if type(max_bytes) is not int or not 0 <= max_bytes <= MAX_PACK_FILE_BYTES:
+        raise AsrTurnTakingPackError("invalid file size limit")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise AsrTurnTakingPackError(f"not a regular file: {path.name}")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(max_bytes + 1)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise AsrTurnTakingPackError(f"cannot read {path.name}") from exc
+    if len(data) > max_bytes:
+        raise AsrTurnTakingPackError(f"{path.name} exceeds {max_bytes} bytes")
+    return data
+
+
+def directory_names(directory: Path, limit: int) -> set[str]:
+    """Return at most ``limit + 1`` names, so an excess entry breaks exact comparison."""
+    try:
+        with os.scandir(directory) as entries:
+            return {entry.name for entry in islice(entries, limit + 1)}
+    except OSError as exc:
+        raise AsrTurnTakingPackError(f"cannot list {directory.name}") from exc
+
+
 def validate_replay_seeds(seeds: Seeds) -> Seeds:
     """Validate a deterministic (jitter, ood) pair of distinct 63-bit seeds."""
     if type(seeds) is not tuple or len(seeds) != 2 or _seed(seeds[0]) == _seed(seeds[1]):
@@ -785,6 +828,41 @@ def baseline_metric_for_task(
     return float(result.metrics.turn_taking_loss)
 
 
+def _check_problem_inputs(
+    base_sha: str,
+    repo_url: str,
+    patch_paths: Sequence[str] | None,
+    timeout_seconds: int,
+    include_baseline_metric: bool,
+) -> None:
+    """Refuse malformed spec inputs before measuring a baseline or relying on coercion."""
+    if type(base_sha) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
+        raise ValueError("base_sha must be a full lowercase hex commit SHA")
+    if (
+        type(repo_url) is not str
+        or not 1 <= len(repo_url) <= MAX_REPO_URL_CHARS
+        or "\0" in repo_url
+        or any("\ud800" <= char <= "\udfff" for char in repo_url)
+    ):
+        raise ValueError("invalid repo_url")
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout_seconds must be an int in [1, {MAX_TIMEOUT_SECONDS}]")
+    if type(include_baseline_metric) is not bool:
+        raise ValueError("include_baseline_metric must be bool")
+    if patch_paths is None:
+        return
+    # A bare string is a Sequence[str] too and would become one path per character.
+    if type(patch_paths) not in (tuple, list):
+        raise ValueError("patch_paths must be a tuple or list")
+    if not 1 <= len(patch_paths) <= MAX_PATCH_PATHS:
+        raise ValueError(f"patch_paths must be non-empty with at most {MAX_PATCH_PATHS} entries")
+    if any(
+        type(path) is not str or not 1 <= len(path) <= MAX_PATH_CHARS or not path.isprintable()
+        for path in patch_paths
+    ):
+        raise ValueError("invalid patch_paths entry")
+
+
 def build_asr_turn_taking_problem(
     *,
     task_id: str = DEFAULT_TASK_ID,
@@ -800,12 +878,11 @@ def build_asr_turn_taking_problem(
     Held-out tasks are rejected fail-closed so training specs can never target
     the sealed evaluation split.
     """
+    _check_problem_inputs(base_sha, repo_url, patch_paths, timeout_seconds, include_baseline_metric)
     task = load_task(task_id, allow_held_out=False)
     validated_seeds = validate_replay_seeds(replay_seeds)
     task_target = target_path_for_family(task.family)
     allowed = (task_target,) if patch_paths is None else tuple(patch_paths)
-    if not allowed:
-        raise ValueError("patch_paths must be non-empty")
     frozen = frozen_paths_for_family(task.family)
     baseline = (
         baseline_metric_for_task(task.task_id, replay_seeds=validated_seeds)
@@ -857,8 +934,17 @@ def validate_candidate_patch(
     patch_diff: str, *, problem: ProblemSpec | None = None
 ) -> PatchGuardResult:
     """Check that a candidate diff touches only the editable streaming policy."""
+    if type(patch_diff) is not str:
+        return PatchGuardResult(False, (), "patch must be a string")
+    # Characters never outnumber UTF-8 bytes, so this refuses before encoding a copy.
+    if len(patch_diff) > MAX_PATCH_BYTES:
+        return PatchGuardResult(False, (), OVERSIZED_PATCH)
+    if problem is not None and type(problem) is not ProblemSpec:
+        return PatchGuardResult(False, (), "invalid problem")
     spec = build_asr_turn_taking_problem() if problem is None else problem
-    return inspect_unified_diff(patch_diff, spec.allowed_paths, spec.frozen_paths)
+    return inspect_unified_diff(
+        patch_diff, spec.allowed_paths, spec.frozen_paths, max_bytes=MAX_PATCH_BYTES
+    )
 
 
 def render_asr_turn_taking_lock() -> str:
@@ -890,15 +976,8 @@ def verify_asr_turn_taking_pack(pack_dir: Path, lock_path: Path) -> None:
     expected = {**FILE_SHA256, "lock.json": hashlib.sha256(lock).hexdigest()}
     if pack_dir.is_symlink() or not pack_dir.is_dir() or lock_path != pack_dir / "lock.json":
         raise AsrTurnTakingPackError("pack is not a real directory with its own lock.json")
-    if {entry.name for entry in pack_dir.iterdir()} != set(expected):
+    if directory_names(pack_dir, len(expected)) != set(expected):
         raise AsrTurnTakingPackError(f"{PACK_ID} must contain exactly {sorted(expected)}")
     for name, digest in expected.items():
-        path = pack_dir / name
-        if path.is_symlink() or not path.is_file():
-            raise AsrTurnTakingPackError(f"not a regular file: {name}")
-        with path.open("rb") as stream:
-            data = stream.read(MAX_PACK_FILE_BYTES + 1)
-        if len(data) > MAX_PACK_FILE_BYTES:
-            raise AsrTurnTakingPackError(f"{name} exceeds {MAX_PACK_FILE_BYTES} bytes")
-        if hashlib.sha256(data).hexdigest() != digest:
+        if hashlib.sha256(read_pack_file(pack_dir / name)).hexdigest() != digest:
             raise AsrTurnTakingPackError(f"{name} differs from its pinned digest")

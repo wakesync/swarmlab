@@ -51,8 +51,18 @@ from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from decimal import Context, Decimal, Inexact, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    Inexact,
+    InvalidOperation,
+    Rounded,
+)
 from fractions import Fraction
+from itertools import islice
 from math import isfinite, isqrt, lcm
 from pathlib import Path
 from typing import Any, Final, cast
@@ -67,6 +77,10 @@ PUBLIC_SPLITS: Final = ("train", "validation", "test")
 EXIT: Final = {"SCORED": 0, "REFUSED": 1, "INCOMPLETE": 2}
 MAX_BYTES: Final = 32 * 1024 * 1024
 MAX_ROWS: Final = 100_000
+# 10**400 and every float64 denominator fit; unrelated fractions can grow the LCM.
+MAX_SCORE_BITS: Final = 2048
+MAX_SCALE_BITS: Final = 4096
+MAX_SCORE_DIGITS: Final = 768  # every exact float64 expansion fits
 MAX_COMMAS: Final = 6 * MAX_ROWS  # six fields per row; bounds memory before parsing
 SMALL_CLASS: Final = 10  # below this a class gets a warning; 10 ended rows allow one miss
 CHANCE_LIMIT: Final = 3  # standard errors
@@ -148,7 +162,12 @@ REASONS: Final[dict[str, tuple[str, str]]] = {
         "The rule score >= 0.5 gives the same decision for every row.",
     ),
     # Only the probe of a callable can produce the codes below.
-    "invalid_output": ("REFUSED", "The callable did not return one score in [0, 1] per row."),
+    "invalid_output": (
+        "REFUSED",
+        "Expected one finite score in [0, 1] per row within the exact score limits "
+        "(Decimal: at most 768 digits, exponent -1074 to 64, nonzero adjusted exponent "
+        "-400 to 0; reduced numerator and denominator at most 2048 bits each).",
+    ),
     "scores_follow_labels": ("REFUSED", "Scores changed when only labels changed."),
     "scores_follow_example_id": ("REFUSED", "Scores changed when only example ids changed."),
     "scores_follow_split": ("REFUSED", "Scores changed when only the split name changed."),
@@ -275,15 +294,37 @@ class Metrics:
         return Fraction(self.at_floor.tp, self.at_floor.tp + self.at_floor.fn)
 
 
+def _score_scale(scores: Sequence[Fraction]) -> int:
+    scale = 1
+    for score in scores:
+        if (
+            type(score) not in (int, Fraction)
+            or score.numerator.bit_length() > MAX_SCORE_BITS
+            or score.denominator.bit_length() > MAX_SCORE_BITS
+            or not 0 <= score <= 1
+        ):
+            raise ValueError("invalid exact score")
+        scale = lcm(scale, score.denominator)
+        if scale.bit_length() > MAX_SCALE_BITS:
+            raise ValueError("score scale too large")
+    return scale
+
+
 def compute_metrics(labels: Sequence[int], scores: Sequence[Fraction]) -> Metrics:
     """Exact metrics. Needs both classes."""
     n = len(labels)
+    if (
+        n > MAX_ROWS
+        or n != len(scores)
+        or any(type(y) is not int or y not in (0, 1) for y in labels)
+    ):
+        raise ValueError("invalid metric rows")
     positives = sum(labels)
     negatives = n - positives
-    if n != len(scores) or not positives or not negatives:
+    if not positives or not negatives:
         raise ValueError("need one score per label and both classes")
     # One common denominator turns all comparisons and sums into integer arithmetic.
-    scale = lcm(*{s.denominator for s in scores})
+    scale = _score_scale(scores)
     values = [s.numerator * (scale // s.denominator) for s in scores]
     ties: dict[int, list[int]] = {}
     for label, value in zip(labels, values, strict=True):
@@ -388,13 +429,12 @@ def _exact_json(text: str) -> object:
 
 def _decode(raw: bytes, source: str, findings: Findings) -> list[tuple[int, Row]]:
     """Objects with their 1-based row number. Every bad row is counted, none is dropped silently."""
+    if len(raw) > MAX_BYTES:
+        findings.add(source, "file_too_large")
+        return []
     as_array = raw.lstrip()[:1] == b"["
     lines = raw.removesuffix(b"\n")
-    if (
-        len(raw) > MAX_BYTES
-        or raw.count(b",") > MAX_COMMAS
-        or (not as_array and lines.count(b"\n") >= MAX_ROWS)
-    ):
+    if raw.count(b",") > MAX_COMMAS or (not as_array and lines.count(b"\n") >= MAX_ROWS):
         findings.add(source, "file_too_large")
         return []
     values: list[tuple[int, object]] = []
@@ -521,7 +561,8 @@ def score_raw(
                 found.add("dataset", "no_evaluated_rows")
         if not missing and not extra:
             labels = [e.label for e in evaluated]
-            metrics = _judge(labels, [scores[e.example_id] for e in evaluated], found, "score")
+            if len(set(labels)) < 2 or "score_out_of_range" not in found.codes():
+                metrics = _judge(labels, [scores[e.example_id] for e in evaluated], found, "score")
     self_test = verify_hostile_mutants()
     if not self_test["passed"]:
         found.add("scorer", "self_test_failed")
@@ -641,12 +682,45 @@ def _flip(rows: Sequence[Example]) -> tuple[list[Example], list[Example], list[E
     return everything, first, second
 
 
+def _check_digits(value: Decimal) -> None:
+    """Refuse long coefficients, trailing zeros included, without a tuple of their digits.
+
+    Every field is explicit, so neither the caller's context nor DefaultContext matters.
+    """
+    context = Context(
+        prec=MAX_SCORE_DIGITS,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[Rounded],
+    )
+    try:
+        context.plus(value)
+    except Rounded:
+        raise ValueError("too many decimal digits") from None
+
+
 def _exact_score(value: object) -> Fraction:
-    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, Fraction)):
+    if isinstance(value, float):
+        value = float.__float__(value)
+    if type(value) not in (int, float, Decimal, Fraction):
         raise ValueError("not a number")
-    if not isinstance(value, Fraction) and not isfinite(value):
+    if isinstance(value, Decimal):
+        if not value.is_finite() or (value and not -400 <= value.adjusted() <= 0):
+            raise ValueError("invalid decimal score")
+        _check_digits(value)
+        exponent = value.as_tuple().exponent
+        if not isinstance(exponent, int) or not -1074 <= exponent <= 64:
+            raise ValueError("decimal outside limits")
+    elif isinstance(value, float) and not isfinite(value):
         raise ValueError("not finite")
-    score = Fraction(value)
+    score = Fraction(cast(int | float | Decimal | Fraction, value))
+    # Before the comparison, which multiplies, and before the caller keeps the score.
+    if max(score.numerator.bit_length(), score.denominator.bit_length()) > MAX_SCORE_BITS:
+        raise ValueError("score has too many bits")
     if not 0 <= score <= 1:
         raise ValueError("outside [0, 1]")
     return score
@@ -659,7 +733,8 @@ def _call(predictor: Predictor, rows: Sequence[Example]) -> list[Fraction] | str
     except Exception:
         return "predictor_failed"
     try:
-        scores = [_exact_score(value) for value in output]
+        scores = [_exact_score(value) for value in islice(output, len(rows) + 1)]
+        _score_scale(scores)
     except Exception:  # not iterable, not numbers, or a lazy result that raises
         return "invalid_output"
     return scores if len(scores) == len(rows) else "invalid_output"
@@ -672,11 +747,33 @@ def probe_predictor(examples: Sequence[Example], predictor: Predictor) -> Row:
     and ``PROBE_CANNOT``. Exact equality is required, so the callable must be deterministic,
     and it must find its features by digest, because the probe replaces the example ids.
     A weak or inverted ranking is a warning here too, not a failure.
+    Decimal scores allow up to 768 coefficient digits, exponent -1074 to 64,
+    and adjusted exponent -400 to 0 for nonzero values. This covers exact binary64
+    expansions: the largest possible coefficient is (2**53 - 1) * 5**1074.
+    Reduced numerators and denominators must still fit in 2048 bits each.
     Pure Python in this process: run only a predictor you trust to execute.
     """
-    rows = list(examples)
+    rows = list(islice(examples, MAX_ROWS + 1))
+    if len(rows) > MAX_ROWS or any(
+        type(r) is not Example
+        or not _matches(_ID, r.example_id)
+        or type(r.split) is not str
+        or type(r.label) is not int
+        or not _matches(_DIGEST, r.feature_digest_sha256)
+        or (r.language is not None and not _matches(_LANGUAGE, r.language))
+        or (
+            r.duration_ms is not None
+            and (
+                type(r.duration_ms) not in (int, Fraction)
+                or r.duration_ms.denominator.bit_length() > MAX_SCORE_BITS
+                or not 0 <= r.duration_ms <= _MAX_DURATION_MS
+            )
+        )
+        for r in rows
+    ):
+        raise ValueError("invalid probe rows")
     splits = {r.split for r in rows}
-    if len(splits) > 1 or not splits <= set(PUBLIC_SPLITS) or len(rows) > MAX_ROWS:
+    if len(splits) > 1 or not splits <= set(PUBLIC_SPLITS):
         raise ValueError("probe needs rows of one public split")
     if len({r.example_id for r in rows}) != len(rows) or any(r.label not in (0, 1) for r in rows):
         raise ValueError("probe needs unique ids and labels 0 or 1")
