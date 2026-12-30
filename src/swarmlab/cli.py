@@ -547,6 +547,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 def _cmd_gc(args: argparse.Namespace) -> int:
     if len(args.worker) + len(args.root) + len(args.path) > 128:
         raise _CliError("too many collection targets")
+    if args.min_age_s is not None and not (0 <= args.min_age_s <= 1e12):
+        raise _CliError("min_age_s must be a finite nonnegative number")
     dry_run = not args.apply
     if args.worker:
         if args.root or args.path or args.thin_pool:
@@ -1878,9 +1880,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra path to measure; it, its parents and its contents are never swept (repeat).",
     )
     p_gc.add_argument("--thin-pool", help="LVM thin pool to measure, as VG/LV.")
-    p_gc.add_argument(
-        "--min-age-s", type=_nonnegative, help="Idle time before a directory is stale."
-    )
+    p_gc.add_argument("--min-age-s", type=float, help="Idle time before a directory is stale.")
     p_gc.add_argument("--warning-pct", type=_nonnegative, default=DEFAULT_WARNING_PCT)
     p_gc.add_argument("--critical-pct", type=_nonnegative, default=DEFAULT_CRITICAL_PCT)
     p_gc.add_argument(

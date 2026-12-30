@@ -85,7 +85,7 @@ def test_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1", "1e999"])
 def test_gc_numbers(value: str) -> None:
-    assert cli.main(["gc", "--min-age-s=" + value]) == 2
+    assert cli.main(["gc", "--min-age-s=" + value]) == 1
 
 
 @pytest.mark.parametrize(
