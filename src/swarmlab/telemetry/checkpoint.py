@@ -6,8 +6,9 @@ import hashlib
 import re
 from pathlib import Path
 
+from ._support_bounded import read_file, split_trusted
 from .artifacts import canonical_gzip, decode_gzip, write_atomic
-from .limits import read_artifact
+from .limits import confined
 
 PRIVATE_MARKER = ".private-checkpoint-v1"
 PATCH_BYTES = 1 << 20
@@ -18,23 +19,30 @@ def digest(data: bytes) -> str:
 
 
 class RecoveryFiles:
-    """Walk from the filesystem anchor using no-follow directory handles."""
+    """Walk from a trusted root using no-follow directory handles.
+
+    ``anchor`` is the resolved temporary directory for paths inside it, otherwise
+    the filesystem root. No symlink is followed in ``relative`` or below it.
+    """
 
     def __init__(self, root: Path) -> None:
-        absolute = root.absolute()
-        if ".." in absolute.parts:
+        if ".." in root.parts or "\0" in str(root):
             raise ValueError("invalid recovery directory")
-        self.anchor = Path(absolute.anchor)
-        self.relative = absolute.relative_to(self.anchor)
+        self.anchor, self.relative = split_trusted(root)
 
     def read(self, relative: Path, limit: int) -> bytes:
-        if relative.is_absolute() or ".." in relative.parts:
+        self._check(relative)
+        confined(self.anchor, self.relative / relative)
+        return read_file(self.anchor, self.relative / relative, limit)
+
+    @staticmethod
+    def _check(relative: Path) -> None:
+        # An empty name would address the recovery directory itself.
+        if relative.is_absolute() or ".." in relative.parts or not relative.name:
             raise ValueError("invalid recovery path")
-        return read_artifact(self.anchor, self.relative / relative, limit)
 
     def write(self, relative: Path, data: bytes, *, immutable: bool = False) -> None:
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError("invalid recovery path")
+        self._check(relative)
         write_atomic(self.anchor, self.relative / relative, data, immutable=immutable)
 
     def put_patch(self, data: bytes) -> str:
@@ -45,7 +53,7 @@ class RecoveryFiles:
         return sha
 
     def patch(self, sha: str) -> bytes:
-        if not re.fullmatch(r"[a-f0-9]{64}", sha):
+        if type(sha) is not str or not re.fullmatch(r"[a-f0-9]{64}", sha):
             raise ValueError("invalid patch digest")
         raw = decode_gzip(
             self.read(Path("blobs") / (sha + ".diff.gz"), PATCH_BYTES + 4096), PATCH_BYTES

@@ -19,9 +19,10 @@ import re
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.telemetry._support_bounded import MAX_FILE_BYTES, MAX_INT64, check_tree
 
 __all__ = [
     "BOARD_TAIL_LIMIT",
@@ -64,7 +65,30 @@ CHUNK_PATH_PATTERN = r"^chunks/[0-9]{6}-[0-9a-f]{64}\.ndjson\.gz$"
 KEYFRAME_PATH_PATTERN = r"^keyframes/[0-9]{6}-[0-9a-f]{64}\.json\.gz$"
 BOARD_TAIL_LIMIT = 32
 
+# Generous ceilings: a private journal event may hold a whole 8 MiB workspace.
+MAX_PAYLOAD_DEPTH = 128
+MAX_PAYLOAD_NODES = 4 << 20
+MAX_PAYLOAD_CHARS = 64 << 20
+MAX_IDENTITY_CHARS = 1024
+MAX_MANIFEST_REFS = 100_000
+MAX_ROUND_AGENTS = 4096
+
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
+
+def _reject_bool(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("expected a number, not a boolean")
+    return value
+
+
+def _check_bounds(value: object) -> None:
+    check_tree(value, depth=MAX_PAYLOAD_DEPTH, nodes=MAX_PAYLOAD_NODES, chars=MAX_PAYLOAD_CHARS)
+
+
+type _Int64 = Annotated[int, BeforeValidator(_reject_bool), Field(le=MAX_INT64)]
+type _Finite = Annotated[float, BeforeValidator(_reject_bool), Field(allow_inf_nan=False)]
+type _Identity = Annotated[str, Field(max_length=MAX_IDENTITY_CHARS)]
 
 
 class DetailLevel(StrEnum):
@@ -109,12 +133,14 @@ _FROZEN = ConfigDict(frozen=True, extra="forbid")
 def compute_event_sha256(event_fields: dict[str, Any]) -> str:
     """Canonical SHA-256 of an event mapping with ``event_sha256`` excluded."""
     preimage = {key: value for key, value in event_fields.items() if key != "event_sha256"}
+    _check_bounds(preimage)
     return canonical_sha256(preimage)
 
 
 def compute_manifest_sha256(manifest_fields: dict[str, Any]) -> str:
     """Canonical SHA-256 of a manifest mapping with ``manifest_sha256`` excluded."""
     preimage = {key: value for key, value in manifest_fields.items() if key != "manifest_sha256"}
+    _check_bounds(preimage)
     return canonical_sha256(preimage)
 
 
@@ -158,7 +184,7 @@ class RoundCheckpoint(BaseModel):
     round_idx: Counter
     board_seq_watermark: Counter
     frontier_sha256: Digest
-    agent_workspaces: dict[Identifier, Digest]
+    agent_workspaces: dict[Identifier, Digest] = Field(max_length=MAX_ROUND_AGENTS)
     spent_micro: Counter
     preemption_count: Counter
 
@@ -167,7 +193,7 @@ class PausedPreemption(BaseModel):
     model_config = _FROZEN
     phase: Literal["paused_preemption"] = "paused_preemption"
     round_idx: Counter
-    pending_agents: tuple[Identifier, ...]
+    pending_agents: tuple[Identifier, ...] = Field(max_length=MAX_ROUND_AGENTS)
     lost_backend_id: Identifier
     reason: str = Field(min_length=1, max_length=256)
 
@@ -208,20 +234,21 @@ class SwarmEvent(BaseModel):
 
     schema_version: Literal[1] = 1
     run_id: str = Field(pattern=RUN_ID_PATTERN)
-    seq: int = Field(ge=1)
-    tick: int = Field(ge=0)
-    ts_ms: int = Field(ge=0)
-    node_id: str | None = None
-    vm_id: str | None = None
-    agent_id: str | None = None
-    cohort: str | None = None
-    model_id: str | None = None
+    seq: _Int64 = Field(ge=1)
+    tick: _Int64 = Field(ge=0)
+    ts_ms: _Int64 = Field(ge=0)
+    node_id: _Identity | None = None
+    vm_id: _Identity | None = None
+    agent_id: _Identity | None = None
+    cohort: _Identity | None = None
+    model_id: _Identity | None = None
     kind: EventKind
     payload: dict[str, Any] = Field(default_factory=dict[str, Any])
     event_sha256: str = Field(pattern=_SHA256_PATTERN)
 
     @model_validator(mode="after")
     def _check_digest(self) -> Self:
+        _check_bounds(self.payload)  # Before anything recursive reads the payload.
         phase = self.payload.get("phase")
         if self.kind is EventKind.RUN_LIFECYCLE and isinstance(phase, str) and phase in _LIFECYCLE:
             _LIFECYCLE[phase].model_validate(self.payload)
@@ -273,15 +300,15 @@ class ChunkRef(BaseModel):
 
     model_config = _FROZEN
 
-    index: int = Field(ge=1)
+    index: _Int64 = Field(ge=1)
     path: str = Field(pattern=CHUNK_PATH_PATTERN)
-    first_seq: int = Field(ge=1)
-    last_seq: int = Field(ge=1)
-    first_tick: int = Field(ge=0)
-    last_tick: int = Field(ge=0)
-    event_count: int = Field(ge=1)
+    first_seq: _Int64 = Field(ge=1)
+    last_seq: _Int64 = Field(ge=1)
+    first_tick: _Int64 = Field(ge=0)
+    last_tick: _Int64 = Field(ge=0)
+    event_count: _Int64 = Field(ge=1)
     sha256: str = Field(pattern=_SHA256_PATTERN)
-    bytes: int = Field(ge=1)
+    bytes: _Int64 = Field(ge=1, le=MAX_FILE_BYTES)
 
     @model_validator(mode="after")
     def _check_range(self) -> Self:
@@ -297,12 +324,12 @@ class KeyframeRef(BaseModel):
 
     model_config = _FROZEN
 
-    index: int = Field(ge=1)
+    index: _Int64 = Field(ge=1)
     path: str = Field(pattern=KEYFRAME_PATH_PATTERN)
-    tick: int = Field(ge=0)
-    seq: int = Field(ge=1)
+    tick: _Int64 = Field(ge=0)
+    seq: _Int64 = Field(ge=1)
     sha256: str = Field(pattern=_SHA256_PATTERN)
-    bytes: int = Field(ge=1)
+    bytes: _Int64 = Field(ge=1, le=MAX_FILE_BYTES)
 
 
 class KeyframeSnapshot(BaseModel):
@@ -312,14 +339,19 @@ class KeyframeSnapshot(BaseModel):
 
     schema_version: Literal[1] = 1
     run_id: str = Field(pattern=RUN_ID_PATTERN)
-    index: int = Field(ge=1)
-    tick: int = Field(ge=0)
-    seq: int = Field(ge=1)
+    index: _Int64 = Field(ge=1)
+    tick: _Int64 = Field(ge=0)
+    seq: _Int64 = Field(ge=1)
     vms: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
     cohorts: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
     frontier: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
     board_tail: tuple[dict[str, Any], ...] = Field(default=(), max_length=BOARD_TAIL_LIMIT)
     run_state: dict[str, Any] = Field(default_factory=dict[str, Any])
+
+    @model_validator(mode="after")
+    def _check_state(self) -> Self:
+        _check_bounds((self.vms, self.cohorts, self.frontier, self.board_tail, self.run_state))
+        return self
 
 
 class RunManifest(BaseModel):
@@ -332,11 +364,11 @@ class RunManifest(BaseModel):
     codec: Literal["gzip"] = "gzip"
     detail_level: DetailLevel
     source_runtime: SourceRuntime
-    event_count: int = Field(ge=0)
-    chunks: tuple[ChunkRef, ...] = ()
-    keyframes: tuple[KeyframeRef, ...] = ()
+    event_count: _Int64 = Field(ge=0)
+    chunks: tuple[ChunkRef, ...] = Field(default=(), max_length=MAX_MANIFEST_REFS)
+    keyframes: tuple[KeyframeRef, ...] = Field(default=(), max_length=MAX_MANIFEST_REFS)
     scrubbed: Literal[True] = True
-    openswarm_attestation_note: str | None = None
+    openswarm_attestation_note: _Identity | None = None
     manifest_sha256: str = Field(pattern=_SHA256_PATTERN)
 
     @model_validator(mode="after")
@@ -370,6 +402,8 @@ class RunManifest(BaseModel):
         openswarm_attestation_note: str | None = None,
     ) -> RunManifest:
         """Construct a manifest, computing ``manifest_sha256`` deterministically."""
+        if len(chunks) > MAX_MANIFEST_REFS or len(keyframes) > MAX_MANIFEST_REFS:
+            raise ValueError("manifest reference limit exceeded")
         fields: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "run_id": run_id,
@@ -388,15 +422,15 @@ class RunManifest(BaseModel):
 
 class LegRecord(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
-    leg_id: str
-    attempt_id: str | None
-    parent_attempt_id: str | None
-    seed_attempt_id: str | None
-    seed_score: float | None
-    leg_best: float | None
+    leg_id: _Identity
+    attempt_id: _Identity | None
+    parent_attempt_id: _Identity | None
+    seed_attempt_id: _Identity | None
+    seed_score: _Finite | None
+    leg_best: _Finite | None
     improved: bool
-    spent_usd: float
-    stop_reason: str
+    spent_usd: _Finite
+    stop_reason: _Identity
     hint_tier: Literal["tight", "medium", "bold"] | None
     handoff: Literal["code", "code+summary", "code+notes", "none"]
 
