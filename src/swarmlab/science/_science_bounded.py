@@ -5,12 +5,18 @@ import os
 import selectors
 import signal
 import subprocess
+from collections.abc import Mapping
 from contextlib import suppress
+from enum import Enum
 from pathlib import Path
 from time import monotonic
-from typing import cast
+from typing import Final, cast
+
+from pydantic import BaseModel
 
 from swarmlab.science.benchmark_worker import MAX_OUTPUT_BYTES
+
+PACK_TIMEOUT_SECONDS: Final = 60
 
 
 def check_tree(value: object, *, nodes: int, size: int) -> None:
@@ -21,14 +27,19 @@ def check_tree(value: object, *, nodes: int, size: int) -> None:
         nodes -= 1
         if nodes < 0 or depth > 16:
             raise ValueError("JSON tree too large")
-        if isinstance(item, str):
+        if isinstance(item, Enum):
+            visit(item.value, depth + 1)
+        elif isinstance(item, BaseModel):
+            # model_dump can recurse before the budget applies. Require plain data.
+            raise ValueError("dump models before hashing")
+        elif isinstance(item, str):
             if len(item) > size or "\0" in item:
                 raise ValueError("invalid JSON string")
             size -= len(item.encode())
             if size < 0:
                 raise ValueError("JSON text too large")
-        elif isinstance(item, dict):
-            for key, child in cast(dict[object, object], item).items():
+        elif isinstance(item, Mapping):
+            for key, child in cast(Mapping[object, object], item).items():
                 visit(key, depth + 1)
                 visit(child, depth + 1)
         elif isinstance(item, (list, tuple)):
@@ -56,7 +67,11 @@ def run_worker(
     if (
         not 2 <= len(command) <= 10
         or any(
-            not arg or len(arg) > 131071 or "\0" in arg or len(arg.encode()) > 131071
+            type(arg) is not str
+            or not arg
+            or len(arg) > 131071
+            or "\0" in arg
+            or len(arg.encode()) > 131071
             for arg in command
         )
         or sum(len(arg.encode()) + 1 for arg in command) > 160 * 1024
@@ -64,7 +79,7 @@ def run_worker(
         raise ValueError("invalid worker argv")
     out, err = bytearray(), bytearray()
     timeout = deadline - monotonic()
-    if timeout > 60:
+    if timeout > PACK_TIMEOUT_SECONDS:
         raise ValueError("worker timeout exceeds pack budget")
 
     def remaining() -> float:
@@ -110,6 +125,7 @@ def run_worker(
             exc.output, exc.stderr = bytes(out), bytes(err)
             raise
         finally:
+            # A successful exit cannot guarantee cleanup of detached grandchildren.
             if proc.returncode is None:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)

@@ -83,6 +83,10 @@ def _parse_seed_arg(raw: str) -> int:
     return _check_seed(seed)
 
 
+def _reject_float(token: str) -> object:
+    raise ValueError(f"JSON floats are not allowed: {token}")
+
+
 def _reject_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
@@ -106,7 +110,7 @@ def _loads_strict_json(raw: str) -> object:
     try:
         payload: object = json.loads(
             raw,
-            parse_float=_reject_constant,
+            parse_float=_reject_float,
             parse_constant=_reject_constant,
             object_pairs_hook=_unique_pairs,
         )
@@ -116,7 +120,12 @@ def _loads_strict_json(raw: str) -> object:
             and len(cast(dict[str, object], payload)) <= 12
             and all(type(v) in (int, str) for v in cast(dict[str, object], payload).values())
         ):
-            return cast(dict[str, object], payload)
+            claim = cast(dict[str, object], payload)
+            for key, value in claim.items():
+                key.encode("utf-8")
+                if isinstance(value, str):
+                    value.encode("utf-8")
+            return claim
         raise ValueError("expected flat claim")
     except RecursionError as exc:
         raise ValueError("JSON nesting depth exceeded") from exc
@@ -144,7 +153,7 @@ def _check_matrix(m: Matrix, name: str) -> tuple[int, int]:
     if not 1 <= cols <= MAX_MATRIX_ORDER or any(len(row) != cols for row in m):
         raise ValueError(f"{name} columns out of bounds")
     if any(type(cell) is not int or cell.bit_length() > 64 for row in m for cell in row):
-        raise ValueError(f"{name} entries must be integers")
+        raise ValueError(f"{name} entries must be integers with at most 64 magnitude bits")
     return rows, cols
 
 

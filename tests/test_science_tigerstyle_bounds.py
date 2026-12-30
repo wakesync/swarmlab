@@ -1,9 +1,12 @@
 """Boundary regressions for the standalone worker and its local supervisor."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
+from types import MappingProxyType
+from unittest.mock import Mock
 
 import pytest
 
@@ -59,3 +62,45 @@ def test_worker_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path.symlink_to(__file__)
     with pytest.raises(OSError):
         verifier.compile_claim_to_pack_spec(paper, paper.claims[0])
+
+
+def test_proxy_cycle() -> None:
+    backing: dict[str, object] = {}
+    proxy = MappingProxyType(backing)
+    backing["cycle"] = proxy
+    with pytest.raises(ValueError, match="tree"):
+        verifier.digest("cycle", proxy)
+
+
+def test_surrogate_in_claim() -> None:
+    paper = benchmark_papers()[0]
+    plan = verifier.compile_claim_to_pack_spec(paper, paper.claims[0])
+    claim = json.loads(plan.pack.verify.command[-1])
+    claim["doi"] = "10.1234/\ud800"
+    with pytest.raises(UnicodeEncodeError):
+        worker._loads_strict_json(json.dumps(claim))
+
+
+@pytest.mark.parametrize("fd,stream", [(1, "stdout"), (2, "stderr")])
+@pytest.mark.parametrize("size", [8193, 65536, 1000000])
+def test_overflow_receipt(
+    fd: int, stream: str, size: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paper = benchmark_papers()[0]
+    run = run_worker(
+        (sys.executable, "-I", "-c", f'import os;os.write({fd},b"a"*{size})'),
+        tmp_path,
+        {},
+        monotonic() + 5,
+        verifier.MAX_STDOUT_BYTES,
+    )
+    # Replay the same captured bytes with both outcomes of the exit/kill race.
+    monkeypatch.setattr(verifier, "run_worker", Mock(return_value=run))
+    ids: set[str] = set()
+    for code in (0, -9):
+        run.returncode = code
+        receipt = verifier.verify_paper_claim(paper, paper.claims[0])
+        assert receipt.error == f"worker {stream} too large"
+        assert receipt.runs[0].exit_code == -9
+        ids.add(receipt.receipt_id)
+    assert len(ids) == 1

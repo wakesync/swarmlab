@@ -40,6 +40,7 @@ from swarmlab.contracts.pack_spec import (
 from swarmlab.sandbox.openswarm import OpenSwarmJailedRunner, OpenSwarmRunnerConfig
 from swarmlab.sandbox.rep_isolation import isolated_rep_env
 from swarmlab.science import benchmark_worker as workers
+from swarmlab.science._science_bounded import PACK_TIMEOUT_SECONDS as PACK_TIMEOUT_SECONDS
 from swarmlab.science._science_bounded import check_tree, run_worker
 
 RECEIPT_KIND: Final[Literal["swarmlab.paper_claim_receipt.v1"]] = "swarmlab.paper_claim_receipt.v1"
@@ -47,11 +48,11 @@ MANIFEST_SCHEMA: Final = "swarmlab.firecracker-manifest/v1"
 CONFIG_FILE: Final = "vm-config.json"
 INTERPRETER: Final = "python3"
 RUN_TIMEOUT_SECONDS: Final = 10
-PACK_TIMEOUT_SECONDS: Final = 60
 MAX_STDOUT_BYTES: Final = workers.MAX_OUTPUT_BYTES
 MAX_WORKER_SOURCE_BYTES: Final = 65536
 MAX_GUEST_CONFIG_BYTES: Final = 16384
 MAX_EXIT_CODE: Final = 1024
+OVERFLOW_EXIT_CODE: Final = -9  # Normalize the SIGKILL race; None is reserved for timeout.
 REPO_PIN: Final = PackRepoPin(
     repo_url="https://github.com/wakesync/swarmlab.git",
     base_sha="0f5c760ddaa67cc1a228107537c882ad8ef4752c",
@@ -502,9 +503,13 @@ def verify_paper_claim(paper: PaperSpec, claim: PaperClaim) -> ClaimVerification
                         min(deadline, monotonic() + spec.timeout_seconds),
                         MAX_STDOUT_BYTES,
                     )
-                record(run.returncode, run.stdout, run.stderr)
                 if len(run.stdout) > MAX_STDOUT_BYTES:
+                    record(OVERFLOW_EXIT_CODE, run.stdout, run.stderr)
                     return receipt("EXECUTION_ERROR", "worker stdout too large")
+                if len(run.stderr) > MAX_STDOUT_BYTES:
+                    record(OVERFLOW_EXIT_CODE, run.stdout, run.stderr)
+                    return receipt("EXECUTION_ERROR", "worker stderr too large")
+                record(run.returncode, run.stdout, run.stderr)
                 if run.returncode:
                     return receipt("EXECUTION_ERROR", "worker exit code")
                 if run.stderr:
