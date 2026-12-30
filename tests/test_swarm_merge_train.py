@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -521,8 +522,9 @@ class FakeGit:
         self.stdout.close()
         self.stderr.close()
 
-    def wait(self, timeout: float | None = None) -> int:
-        return self.code
+    def waitpid(self, pid: int, options: int) -> tuple[int, int]:
+        assert (pid, options) == (self.pid, os.WNOHANG)
+        return pid, self.code << 8
 
 
 def fake_git(
@@ -541,6 +543,7 @@ def fake_git(
     monkeypatch.setattr(train.signal, "getsignal", getsignal)
     monkeypatch.setattr(train.signal, "signal", forbidden)
     monkeypatch.setattr(train.os, "killpg", forbidden)
+    monkeypatch.setattr(train.os, "waitpid", fake.waitpid)
     return fake
 
 
@@ -612,6 +615,86 @@ def test_default_sigchld_reports_conflict(tmp_path: Path, monkeypatch: pytest.Mo
     assert "merge-tree" in fake.commands[0]
     with pytest.raises(ValueError, match="git merge-tree exited 1"):
         train.git(tmp_path, "merge-tree")
+
+
+def lose_status(proc: subprocess.Popen[bytes]) -> None:
+    """Discard the exit status, with SIGCHLD back at its old disposition on return."""
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        # Raises if the kernel reaped the child, returns if it had already exited.
+        with suppress(ChildProcessError):
+            os.waitpid(proc.pid, 0)
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.parametrize("lose", [False, True], ids=["control", "lost"])
+def test_transient_sigchld_ignore_never_hides_conflict(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], lose: bool
+) -> None:
+    popen: Any = subprocess.Popen
+    merges: list[subprocess.Popen[bytes]] = []
+
+    def spawn(cmd: list[str], **kwargs: Any) -> Any:
+        proc = popen(cmd, **kwargs)
+        if "merge-tree" in cmd:
+            merges.append(proc)
+            # Lose only the a/c conflict. The base merges before it are clean.
+            if lose and len(merges) == 3:
+                lose_status(proc)
+        return proc
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    if lose:
+        run(repo, "ac", code=1)
+        assert "error: git merge-tree exit status was lost" in capsys.readouterr().err
+        assert len(merges) == 3
+    else:
+        report = run(repo, "ac")
+        assert report["pairwise"][0]["conflict"]
+        assert report["batches"] == [["a"], ["c"]]
+        assert merges[2].returncode == 1
+    assert signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL
+    assert all(p.stdout and p.stdout.closed and p.stderr and p.stderr.closed for p in merges)
+
+
+@pytest.mark.parametrize("lose", [False, True], ids=["control", "lost"])
+@pytest.mark.parametrize("code", [0, 1])
+def test_status_lost_between_polls(monkeypatch: pytest.MonkeyPatch, code: int, lose: bool) -> None:
+    sleep = train.time.sleep
+    polls: list[float] = []
+    script = f"import sys; sys.stdin.read(); sys.exit({code})"
+    with subprocess.Popen([sys.executable, "-B", "-c", script], stdin=subprocess.PIPE) as proc:
+
+        def pause(delay: float) -> None:
+            # The first poll saw a live child. Only now let it exit.
+            if not polls:
+                assert proc.stdin
+                proc.stdin.close()
+                if lose:
+                    lose_status(proc)
+            polls.append(delay)
+            sleep(delay)
+
+        monkeypatch.setattr(train.time, "sleep", pause)
+        assert train.wait_status(proc, 10) == (None if lose else code)
+    assert polls
+
+
+def test_wait_timeout_kills_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The child closes its pipes, so the deadline expires in the wait, not in the read loop.
+    script = "import os, time; os.close(1); os.close(2); time.sleep(60)"
+    popen: Any = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(subprocess.TimeoutExpired):
+        train.git(tmp_path, "status", timeout=2)
+    assert [proc.returncode for proc in spawned] == [-signal.SIGKILL]
 
 
 def test_symmetric_base_conflict(repo: Path) -> None:

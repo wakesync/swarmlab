@@ -62,6 +62,25 @@ def require(ok: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def wait_status(proc: subprocess.Popen[bytes], timeout: float) -> int | None:
+    """Like Popen.wait, but return None for a lost status, which Popen reports as 0."""
+    end = time.monotonic() + timeout
+    delay = 0.0005
+    while True:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return proc.returncode
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        delay = min(delay * 2, left, 0.05)
+        time.sleep(delay)
+
+
 def git(
     repo: Path,
     *args: str,
@@ -103,7 +122,7 @@ def git(
         "core.fsmonitor=false",
         *args,
     ]
-    # Ignoring SIGCHLD or reaping Git in a handler can make Popen report 0 for a conflict.
+    # Refuse early if statuses are sure to be unreliable. wait_status catches later changes.
     require(
         signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL,
         "SIGCHLD must be SIG_DFL to reliably collect git exit status",
@@ -146,12 +165,15 @@ def git(
                     require(limit >= 0 and entries >= 0, "git output limit exceeded")
                     require(key.fd == proc.stdout.fileno(), "git diagnostic: " + repr(chunk[:256]))
                     data.extend(chunk)
-            code = proc.wait(timeout=max(0, end - time.monotonic()))
+            code = wait_status(proc, max(0, end - time.monotonic()))
         except BaseException:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             raise
+    # Checked after the block above: a reaped PID may be reused and must not be signaled.
+    if code is None:
+        raise ValueError(f"git {args[0]} exit status was lost")
     require(code == 0 or (conflict and code == 1), f"git {args[0]} exited {code}")
     return code, bytes(data)
 
