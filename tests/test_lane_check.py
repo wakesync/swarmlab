@@ -384,3 +384,29 @@ def test_worktree_falls_back_to_the_main_checkouts_environment(tmp_path: Path) -
     assert lane_check._default_venv(worktree) == main.resolve() / ".venv" / "bin"
     (worktree / ".venv" / "bin").mkdir(parents=True)
     assert lane_check._default_venv(worktree) == worktree / ".venv" / "bin"
+
+
+def test_repeated_files_reach_all_static_checks(lane: Lane) -> None:
+    assert lane.run("--files", "a.py", "notes.md", "--files", "test_a.py") == 0
+    paths = f"{lane.root}/a.py {lane.root}/test_a.py"
+    assert lane.calls()[4:] == [
+        f"ruff check --no-cache {paths}",
+        f"ruff format --check --no-cache {paths}",
+        f"pyright --pythonpath {lane.venv}/python {paths}",
+    ]
+
+
+def test_repeated_tests_reach_pytest_in_order(lane: Lane) -> None:
+    assert lane.run("--tests", "test_a.py::test_x", "--tests", "test_a.py::test_y") == 0
+    assert lane.calls()[-1] == (
+        "python -B -m pytest -q -o pythonpath=src -p no:cacheprovider "
+        f"{lane.root}/test_a.py::test_x {lane.root}/test_a.py::test_y"
+    )
+
+
+def test_child_env_removes_inherited_pytest_addopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    assert "PYTEST_ADDOPTS" not in lane_check._child_env(tmp_path, "h")
+    assert os.environ["PYTEST_ADDOPTS"] == "--collect-only"

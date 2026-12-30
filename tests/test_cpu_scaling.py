@@ -80,3 +80,12 @@ def test_quadratic_work_is_rejected_and_linear_work_is_not(clock: Clock) -> None
     assert_scales(lambda: scan(400), lambda: scan(3200), ratio=24)
     with pytest.raises(AssertionError, match="grows too fast"):
         assert_scales(lambda: rescan(400), lambda: rescan(3200), ratio=24)
+
+
+def test_both_minima_survive_noisy_later_rounds(clock: Clock) -> None:
+    # Resetting small would allow a pass; resetting large would fail early.
+    small = clock.costing(1.0, 1.0, 1.0, 3.0)
+    large = clock.costing(13.0, 13.0, 13.0, 25.0)
+    with pytest.raises(AssertionError, match=r"1\.0000s -> 13\.0000s, limit 12\.0000s"):
+        assert_scales(small, large, ratio=12)
+    assert clock.calls == 18

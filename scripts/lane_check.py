@@ -179,10 +179,18 @@ def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
 def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
     parser = argparse.ArgumentParser(description="Run the local lane checks as one command.")
     parser.add_argument(
-        "--files", nargs="+", default=[], help="Files for ruff and pyright (default: all)."
+        "--files",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Files for ruff and pyright (default: all).",
     )
     parser.add_argument(
-        "--tests", nargs="+", default=[], help="Test files or node ids (default: run no tests)."
+        "--tests",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Test files or node ids (default: run no tests).",
     )
     parser.add_argument("--venv", type=Path, help="Path to the environment's bin directory.")
     parser.add_argument("--skip-shadow-stack", action="store_true")
