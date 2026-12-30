@@ -226,6 +226,13 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT) -> int:
     parser.add_argument("--skip-shadow-stack", action="store_true")
     args = parser.parse_args(argv)
 
+    # Checked before the first child, which may be the git call of _default_venv. If SIGCHLD is
+    # ignored, the kernel discards exit statuses and subprocess reports 0 for a failed child.
+    # Not every platform has the signal.
+    sigchld = cast(signal.Signals | None, getattr(signal, "SIGCHLD", None))
+    if sigchld is not None and signal.getsignal(sigchld) == signal.SIG_IGN:
+        parser.error("SIGCHLD is ignored, so failed checks would look passed; run with its default")
+
     # Do not resolve symlinks: venv/bin/python links to the interpreter outside the venv.
     venv = Path(os.path.abspath(cast(Path | None, args.venv) or _default_venv(root)))
     if not (venv / "python").exists():

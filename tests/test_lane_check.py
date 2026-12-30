@@ -520,6 +520,52 @@ def test_sigterm_still_cleans_up(lane: Lane, tmp_path: Path) -> None:
     assert not Path(storage).exists()
 
 
+@pytest.mark.parametrize("disposition", ["SIG_DFL", "SIG_IGN"])
+def test_inherited_ignored_sigchld_never_hides_a_failure(lane: Lane, disposition: str) -> None:
+    """The real script inherits the disposition through exec. The default is the control."""
+    lane.tool("ruff", "exit 7")
+    launch = (
+        "import os, signal, sys\n"
+        f"signal.signal(signal.SIGCHLD, signal.{disposition})\n"
+        "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+    )
+    script = ["-B", str(SCRIPT), "--venv", str(lane.venv), "--skip-shadow-stack"]
+    done = subprocess.run(
+        [sys.executable, "-c", launch, *script], capture_output=True, text=True, timeout=60
+    )
+    assert "lane check: PASSED" not in done.stdout
+    if disposition == "SIG_IGN":
+        assert done.returncode == 2
+        assert "SIGCHLD is ignored" in done.stderr
+        assert not lane.log.exists()
+    else:
+        assert done.returncode == 1
+        assert done.stdout.count("FAILED (exit 7)") == 2
+
+
+def test_ignored_sigchld_is_rejected_before_any_child_and_stays_ignored(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def popen(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("no process may be started")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            # Without --venv, the search for the environment would start git.
+            lane_check.main([], root=lane.root)
+        assert exc.value.code == 2
+        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+
+
+def test_platform_without_sigchld_still_runs(lane: Lane, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(signal, "SIGCHLD")
+    assert lane.run(*ARGS) == 0
+
+
 @pytest.mark.parametrize(
     "args",
     [["--files", "gone.py"], ["--tests", "gone.py::test_x"], ["--files"], ["--venv", "gone"]],
