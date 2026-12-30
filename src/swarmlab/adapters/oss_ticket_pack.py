@@ -29,6 +29,8 @@ HELD_OUT = ("ledger", "window", "calendar_run", "pointer")
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SUBMISSION_BYTES = 1024 * 1024
 _MAX_GIT_OUTPUT_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 65_536
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,12 @@ def _run_bounded(
     selector exists before the child does, so its failure cannot leave a child outside the
     deadline and the cleanup.
     """
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 600:
+        raise ValueError("invalid timeout")
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_GIT_OUTPUT_BYTES):
+        raise ValueError("invalid output limit")
+    if len(data) > 8 * _MAX_FILE_BYTES:
+        raise ValueError("oversize input")
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
@@ -95,6 +103,9 @@ def _run_bounded(
             start_new_session=True,
         ) as proc,
     ):
+        pid = proc.pid
+        if type(pid) is not int or pid <= 1:
+            raise ValueError("invalid child process group")
         try:
             assert proc.stdin
             os.set_blocking(proc.stdin.fileno(), False)
@@ -128,24 +139,28 @@ def _run_bounded(
                     out += chunk
                     if len(out) > limit:
                         raise _OutputLimit("child output exceeds its limit")
-            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, timeout_s)
                 time.sleep(0.001)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, command)
     return bytes(out)
 
 
+# The Witness guest mounts this file without the other packs and imports it as a top-level
+# module, so it cannot share helpers with them.
 def _read_regular(path: Path, limit: int = _MAX_FILE_BYTES) -> bytes:
-    """Read one regular file without following a final symlink, up to ``limit`` bytes."""
+    """Read one single-link regular file, not a final symlink, up to ``limit`` bytes."""
+    if type(limit) is not int or not 0 <= limit <= _MAX_FILE_BYTES:
+        raise ValueError("invalid file limit")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file")
         if info.st_size > limit:
             raise ValueError("oversize file")
@@ -195,12 +210,49 @@ def _finite_float(text: str) -> float:
 
 
 def _strict_json(raw: str | bytes) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_unique_pairs,
-        parse_constant=_reject_constant,
-        parse_float=_finite_float,
-    )
+    """Parse JSON with byte, node and depth limits, unique keys and finite numbers."""
+    data = raw.encode() if isinstance(raw, str) else raw
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("oversize JSON")
+    remaining = _MAX_JSON_NODES
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON structure limit")
+        if isinstance(item, dict):
+            for value in cast(dict[str, object], item).values():
+                visit(value, depth + 1)
+        elif isinstance(item, list):
+            for child in cast(list[object], item):
+                visit(child, depth + 1)
+
+    try:
+        parsed = json.loads(
+            data.decode(),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON structure limit") from exc
+    visit(parsed, 0)
+    return parsed
+
+
+def _cases(raw: bytes) -> dict[str, list[dict[str, object]]]:
+    cases: object = _strict_json(raw)
+    if not isinstance(cases, dict):
+        raise ValueError("invalid cases")
+    for suite in ("public", "regression", "hidden"):
+        rows = cast(dict[str, object], cases).get(suite)
+        if not isinstance(rows, list) or not 1 <= len(cast(list[object], rows)) <= 256:
+            raise ValueError("invalid case count")
+        for row in cast(list[object], rows):
+            if type(row) is not dict or "inputs" not in row or "expected" not in row:
+                raise ValueError("invalid case")
+    return cast(dict[str, list[dict[str, object]]], cases)
 
 
 def _load(ticket_id: str) -> dict[str, bytes]:
@@ -303,6 +355,7 @@ def _matches(repo: Path, ticket: str, case: dict[str, object]) -> bool:
         if (
             set(env_map) != {"nonce", "value"}
             or not isinstance(got_nonce, str)
+            or not got_nonce.isascii()
             or not hmac.compare_digest(got_nonce, nonce)
         ):
             return False
@@ -349,7 +402,7 @@ def _encode_submission(text: str) -> bytes | None:
     A character takes one to four bytes, so the cheap character count only avoids encoding
     a text that is certainly too large.
     """
-    if len(text) > _MAX_SUBMISSION_BYTES:
+    if type(text) is not str or len(text) > _MAX_SUBMISSION_BYTES or len(text.splitlines()) > 65536:
         return None
     try:
         data = text.encode("utf-8")
@@ -372,7 +425,7 @@ def verify_visible_cases(
         return TicketResult(False)
     try:
         files = _load(ticket_id)
-        cases = _strict_json(files["cases.json"])
+        cases = _cases(files["cases.json"])
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / f"{ticket_id}.py").write_bytes(data)
@@ -400,7 +453,7 @@ def verify_ticket_patch(
         return rejected
     try:
         files = _load(ticket_id)
-        cases = _strict_json(files["cases.json"])
+        cases = _cases(files["cases.json"])
         with TemporaryDirectory() as tmp:
             repo = _checkout(ticket_id, Path(tmp) / "repo", files)
             _require_working_baseline(ticket_id, files, cases)
@@ -427,7 +480,10 @@ def verify_ticket_patch(
                 # A small binary delta can expand to a huge blob. The patch is at fault.
                 return rejected
             (repo / name).write_bytes(source)
-            frozen = {p: _read_regular(p) for p in repo.iterdir() if p.is_file()}
+            frozen = {
+                repo / item: _read_regular(repo / item)
+                for item in (name, "ticket.json", "public.py", "regression.py")
+            }
             for suite in ("regression", "public", "hidden"):
                 for case in cases[suite]:
                     if not _matches(repo, ticket_id, case):

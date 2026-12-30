@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,9 +50,16 @@ class Result:
 
 
 def _read(path: Path, digest: str | None = None) -> bytes:
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("not a regular file")
-    with path.open("rb") as handle:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("not a regular file")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         data = handle.read(_LIMIT + 1)
     if len(data) > _LIMIT or (digest and hashlib.sha256(data).hexdigest() != digest):
         raise ValueError("size or digest mismatch")
@@ -123,8 +131,9 @@ def materialize_task(task_id: str, dest_dir: Path, *, allow_held_out: bool = Fal
     if dest_dir.is_symlink() or any(p.is_symlink() for p in dest_dir.parents):
         raise ValueError("symlink destination")
     dest_dir.mkdir(parents=True, exist_ok=True)
-    if any(dest_dir.iterdir()):
-        raise ValueError("expected empty destination")
+    with os.scandir(dest_dir) as entries:
+        if next(entries, None) is not None:
+            raise ValueError("expected empty destination")
     for name, data in workspace.items():
         with (dest_dir / name).open("xb") as handle:
             handle.write(data)
@@ -229,6 +238,8 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
 
 
 def _score(output: str, reps: int, changed: bool, seed: int = CALIBRATION_SEED) -> Result:
+    if type(reps) is not int or not 1 <= reps <= 20 or len(output) > _LIMIT:
+        raise ValueError("invalid timing report")
     if output in ("public", "hidden", "workload"):
         return Result(
             public_passed=output != "public",
@@ -237,8 +248,11 @@ def _score(output: str, reps: int, changed: bool, seed: int = CALIBRATION_SEED) 
             seed=seed,
             conclusive=True,
         )
-    times = tuple(int(x) for x in output.splitlines())
-    if len(times) != 4 * reps or min(times) <= 0:
+    lines = output.splitlines()
+    if len(lines) != 4 * reps or any(not re.fullmatch(r"[0-9]{1,19}", x) for x in lines):
+        raise ValueError("invalid timing")
+    times = tuple(int(x) for x in lines)
+    if min(times) <= 0 or max(times) >= 2**63:
         raise ValueError("invalid timing")
     rows = tuple(times[i : i + 4] for i in range(0, len(times), 4))
     ratios = sorted((a + d) / (b + c) for a, b, c, d in rows)

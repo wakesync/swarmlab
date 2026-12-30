@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import runpy
 import shutil
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from swarmlab.adapters import algo_opt_pack as algo
+from swarmlab.adapters import cpu_perf_regression as cpu
+from swarmlab.adapters import oss_ticket_pack as oss
+from swarmlab.adapters import real_corpora as corpora
+from swarmlab.adapters import rust_perf_pack as rust
 from swarmlab.adapters.algo_opt_pack import (
     MAX_CANDIDATE_BYTES,
     PACK,
@@ -454,13 +461,9 @@ def test_noop_expected_id_and_stdout_isolation(tmp_path: Path) -> None:
 )
 def test_invalid_worker_report_fails_closed(tmp_path: Path, raw: str) -> None:
     root = materialize_task("inversion_rank", tmp_path)
-    fake_proc = MagicMock()
-    fake_proc.pid = -1
-    fake_proc.returncode = 0
-    fake_proc.poll.return_value = 0
-    fake_proc.communicate.return_value = (raw, "")
-    with patch("subprocess.Popen", return_value=fake_proc):
+    with patch("swarmlab.adapters.algo_opt_pack._run_bench", return_value=raw) as bench:
         result = verify_candidate(root, "pass", reps=1)
+        bench.assert_called_once()
         assert result.verdict == "fail" and not result.improved and result.error
 
 
@@ -790,6 +793,7 @@ def test_timeout_kills_process_tree_without_orphans(
         assert not res.improved
         assert res.error
         assert elapsed < 5.0
+        assert not any(bench_tmp.iterdir()), "the killed worker left temporary files"
 
         # Allow brief kernel reap settle, then assert zero orphan bench.py / --leg processes remain.
         deadline = time.monotonic() + 1.0
@@ -814,3 +818,104 @@ def test_timeout_kills_process_tree_without_orphans(
         for child in bench_tmp.rglob("*"):
             if child.is_dir():
                 child.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "read", [algo._read_regular, cpu._read_regular, oss._read_regular, rust._read]
+)
+def test_pack_readers_refuse_linked_and_special_files(read: Any, tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(b"\xff" * 64)
+    assert read(path) == b"\xff" * 64
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    symlink = tmp_path / "symlink"
+    symlink.symlink_to(path)
+    for bad in (fifo, symlink, tmp_path, tmp_path / "missing"):
+        with pytest.raises((OSError, ValueError)):
+            read(bad)
+    os.link(path, tmp_path / "hardlink")
+    with pytest.raises(ValueError, match="regular file"):
+        read(path)
+
+
+@pytest.mark.parametrize("pack", [algo, cpu, oss])
+def test_pack_json_size_and_structure_are_bounded(pack: Any) -> None:
+    def nested(depth: int) -> str:
+        return "[" * depth + "]" * depth
+
+    assert pack._strict_json(nested(64)) is not None
+    assert len(pack._strict_json(json.dumps([0] * 65_535))) == 65_535
+    for bad in (nested(66), nested(200_000), json.dumps([0] * 65_536)):
+        with pytest.raises(ValueError, match="structure limit"):
+            pack._strict_json(bad)
+    with pytest.raises(ValueError, match="oversize"):
+        pack._strict_json(" " * (1 << 20) + "1")
+    for bad in ('{"a":1,"a":2}', "[NaN]", "[1e999]"):
+        with pytest.raises(ValueError):
+            pack._strict_json(bad)
+
+
+@pytest.mark.parametrize("pack", [cpu, oss])
+def test_pack_child_limits_are_checked_before_the_spawn(pack: Any) -> None:
+    with patch("subprocess.Popen") as popen:
+        for data, timeout, limit in (
+            (b"", True, 1),
+            (b"", 0, 1),
+            (b"", float("nan"), 1),
+            (b"", 601, 1),
+            (b"", 1, 0),
+            (b"", 1, True),
+            (b"", 1, (1 << 20) + 1),
+            (bytes((8 << 20) + 1), 1, 1),
+        ):
+            with pytest.raises(ValueError):
+                pack._run_bounded(["unused"], data, timeout, limit)
+        popen.assert_not_called()
+
+
+@pytest.mark.parametrize("line", ["0", "-1", "+1", "1_0", "9" * 20, str(1 << 63), "\u0661"])
+def test_rust_timings_are_strict_and_bounded(line: str) -> None:
+    good = ["200", "100", "100", "200"]
+    assert rust._score("\n".join(good), 1, True).speedup == 2.0
+    with pytest.raises(ValueError):
+        rust._score("\n".join([*good[:3], line]), 1, True)
+
+
+def test_corpus_arguments_and_lines_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields: dict[str, Any] = {
+        "problem_id": "p",
+        "repo": "https://example.invalid/repo.git",
+        "base_sha": "a" * 40,
+        "verify_command": ["sh", "-c", "x" * 60_000],
+        "allowed_paths": ["src/"],
+    }
+    assert corpora.load_git_repo_task(**fields).verifier.command[2] == "x" * 60_000
+    changes: list[dict[str, Any]] = [
+        {"verify_command": "x" * 65_537},
+        {"verify_command": "'unclosed"},
+        {"verify_command": ["x" * 65_537]},
+        {"verify_command": ["a\0b"]},
+        {"allowed_paths": "src"},
+        {"allowed_paths": ["src/"] * 1025},
+        {"tags": [""]},
+        {"timeout_seconds": 86_401},
+    ]
+    for change in changes:
+        with pytest.raises(corpora.RealCorpusError):
+            corpora.load_git_repo_task(**{**fields, **change})
+    for limit in (0, True, 4097):
+        with pytest.raises(corpora.RealCorpusError, match="clause limit"):
+            corpora.extract_ensures_clauses("", limit=limit)
+
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text("\n\n\n{}\n")
+    assert list(corpora._iter_json_rows(rows)) == [{}]
+    monkeypatch.setattr(corpora, "_MAX_JSONL_ROWS", 3)
+    with pytest.raises(corpora.RealCorpusError, match="3 lines"):
+        list(corpora._iter_json_rows(rows))
+    os.link(rows, tmp_path / "hardlink")
+    with pytest.raises(corpora.RealCorpusError, match="linked"):
+        next(corpora._iter_json_rows(rows))

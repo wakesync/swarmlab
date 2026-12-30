@@ -22,6 +22,8 @@ Split = Literal["train", "held_out"]
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SUBMISSION_BYTES = 1024 * 1024
 _MAX_REPORT_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 65_536
 _TASK_FILES = frozenset({".task", "test_public.py", "target.py"})
 
 
@@ -62,12 +64,16 @@ _FAILURES = (
 )
 
 
+# The Witness guest mounts this file alone and imports it as a top-level module, so it cannot
+# share helpers with the other packs.
 def _read_regular(path: Path, limit: int = _MAX_FILE_BYTES) -> bytes:
-    """Read one regular file without following a final symlink, up to ``limit`` bytes."""
+    """Read one single-link regular file, not a final symlink, up to ``limit`` bytes."""
+    if type(limit) is not int or not 0 <= limit <= _MAX_FILE_BYTES:
+        raise ValueError("invalid file limit")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file")
         if info.st_size > limit:
             raise ValueError("oversize file")
@@ -101,12 +107,35 @@ def _finite_float(text: str) -> float:
 
 
 def _strict_json(raw: str | bytes) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_unique_pairs,
-        parse_constant=_reject_constant,
-        parse_float=_finite_float,
-    )
+    """Parse JSON with byte, node and depth limits, unique keys and finite numbers."""
+    data = raw.encode() if isinstance(raw, str) else raw
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("oversize JSON")
+    remaining = _MAX_JSON_NODES
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON structure limit")
+        if isinstance(item, dict):
+            for value in cast(dict[str, object], item).values():
+                visit(value, depth + 1)
+        elif isinstance(item, list):
+            for child in cast(list[object], item):
+                visit(child, depth + 1)
+
+    try:
+        parsed = json.loads(
+            data.decode(),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON structure limit") from exc
+    visit(parsed, 0)
+    return parsed
 
 
 def _manifest() -> dict[str, Any]:
@@ -143,13 +172,17 @@ def load_task(task_id: str) -> Task:
 def materialize_task(task_id: str, dest_dir: Path, *, allow_held_out: bool = False) -> Path:
     if load_task(task_id).never_train and allow_held_out is not True:
         raise ValueError("held out")
+    if dest_dir.is_symlink():
+        raise ValueError("symlink destination")
     dest_dir.mkdir(parents=True, exist_ok=True)
     with os.scandir(dest_dir) as entries:
         if next(entries, None) is not None:
             raise ValueError("expected empty destination")
     for name in ("target.py", "test_public.py"):
-        (dest_dir / name).write_bytes(_read_regular(PACK / task_id / name))
-    (dest_dir / ".task").write_text(task_id)
+        with (dest_dir / name).open("xb") as handle:
+            handle.write(_read_regular(PACK / task_id / name))
+    with (dest_dir / ".task").open("x") as handle:
+        handle.write(task_id)
     return dest_dir
 
 
@@ -218,6 +251,13 @@ def _run_bounded(
     the group id cannot have been reused. The selector exists before the child does, so its
     failure cannot leave a child outside the deadline and the cleanup.
     """
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 600:
+        raise ValueError("invalid timeout")
+    if type(limit) is not int or not 1 <= limit <= _MAX_REPORT_BYTES:
+        raise ValueError("invalid output limit")
+    # A patched source is at most the submission plus the pinned base.
+    if len(data) > _MAX_SUBMISSION_BYTES + _MAX_FILE_BYTES:
+        raise ValueError("oversize input")
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
@@ -233,6 +273,9 @@ def _run_bounded(
             start_new_session=True,
         ) as proc,
     ):
+        pid = proc.pid
+        if type(pid) is not int or pid <= 1:
+            raise ValueError("invalid child process group")
         try:
             assert proc.stdin and proc.stdout
             os.set_blocking(proc.stdin.fileno(), False)
@@ -264,13 +307,13 @@ def _run_bounded(
                     out += chunk
                     if len(out) > limit:
                         raise _OutputLimit("child output exceeds its limit")
-            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, timeout_s)
                 time.sleep(0.001)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, command)
     return bytes(out)
@@ -313,7 +356,7 @@ def _bench(root: Path, source: str, reps: int) -> Result:
             or any(
                 type(row) is not list
                 or len(row) != 4
-                or any(type(x) is not int or x <= 0 for x in row)
+                or any(type(x) is not int or not 0 < x < 2**63 for x in row)
                 or min(row[0], row[3]) < 100_000
                 for row in rows
             )
@@ -336,6 +379,8 @@ def _has_only_task_files(task_dir: Path) -> bool:
     with os.scandir(task_dir) as entries:
         for entry in entries:
             if entry.name not in _TASK_FILES or not entry.is_file(follow_symlinks=False):
+                return False
+            if entry.stat(follow_symlinks=False).st_nlink != 1:
                 return False
             seen.add(entry.name)
     return len(seen) == len(_TASK_FILES)
@@ -365,6 +410,9 @@ def verify_candidate(
             raise _Rejected("oversize submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
+        if len(candidate_code_or_patch.splitlines()) > 65536 or task_dir.is_symlink():
+            raise _Rejected("invalid workspace or source")
+        task_dir = task_dir.resolve()
         if not _has_only_task_files(task_dir):
             raise _Rejected("unexpected files")
         task = load_task(_read_regular(task_dir / ".task").decode())

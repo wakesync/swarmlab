@@ -28,6 +28,7 @@ import warnings
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, cast
 
@@ -121,22 +122,39 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _check_positive_int(value: object, what: str) -> None:
-    if type(value) is not int or value < 1:
-        raise RealCorpusError(f"{what} must be an integer >= 1")
+    maximum = 86400 if what == "timeout_seconds" else _MAX_JSONL_ROWS
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise RealCorpusError(f"{what} must be an integer from 1 to {maximum}")
 
 
 def _check_finite_number(value: object, what: str) -> None:
-    try:
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-            return
-    except OverflowError:  # an integer beyond the float range
-        pass
+    if type(value) is int and abs(value) <= 10**308:
+        return
+    if type(value) is float and math.isfinite(value):
+        return
     raise RealCorpusError(f"{what} must be a finite number")
 
 
 # ---------------------------------------------------------------------------
 # Generic git repo tasks
 # ---------------------------------------------------------------------------
+
+
+def _bounded[T](values: Sequence[T]) -> tuple[T, ...]:
+    if isinstance(values, (str, bytes)) or len(values) > 1024:
+        raise RealCorpusError("invalid sequence size")
+    size = len(values)
+    result = tuple(islice(values, size + 1))
+    if len(result) != size:
+        raise RealCorpusError("inconsistent sequence size")
+    return result
+
+
+def _strings(values: Sequence[str]) -> tuple[str, ...]:
+    result = _bounded(values)
+    if any(type(s) is not str or not s or len(s) > 65536 or "\0" in s for s in result):
+        raise RealCorpusError("invalid sequence entry")
+    return result
 
 
 def load_git_repo_task(
@@ -180,17 +198,20 @@ def load_git_repo_task(
         sha = _git(Path(repo_text), "rev-parse", "--verify", (base_sha or "HEAD") + "^{commit}")
     if not _SHA_RE.fullmatch(sha):
         raise RealCorpusError("base_sha must resolve to a full 40 or 64 hex commit id")
-    command = (
-        tuple(shlex.split(verify_command))
-        if isinstance(verify_command, str)
-        else tuple(verify_command)
-    )
+    if isinstance(verify_command, str):
+        if len(verify_command) > 65536:
+            raise RealCorpusError("oversize verify_command")
+        try:
+            verify_command = shlex.split(verify_command)
+        except ValueError as exc:
+            raise RealCorpusError("invalid verify_command") from exc
+    command = _strings(verify_command)
     if not command or not all(arg for arg in command):
         raise RealCorpusError("verify_command must be a non-empty command")
-    allowed = tuple(_check_rel_pattern(p, "allowed_paths") for p in allowed_paths)
+    allowed = tuple(_check_rel_pattern(p, "allowed_paths") for p in _strings(allowed_paths))
     if not allowed:
         raise RealCorpusError("allowed_paths must list at least one editable path")
-    frozen = tuple(_check_rel_pattern(p, "frozen_paths") for p in frozen_paths)
+    frozen = tuple(_check_rel_pattern(p, "frozen_paths") for p in _strings(frozen_paths))
     try:
         resolved_direction = MetricDirection(direction)
     except ValueError:
@@ -218,7 +239,7 @@ def load_git_repo_task(
                 parse_mode=parse_mode,
             ),
             baseline_metric=baseline_metric,
-            tags=tuple(sorted({"git-repo-task", *tags})),
+            tags=tuple(sorted({"git-repo-task", *_strings(tags)})),
         )
     except ValueError as exc:
         raise RealCorpusError(f"invalid task definition: {exc}") from None
@@ -236,6 +257,12 @@ _ENSURES_RE = re.compile(
 
 def extract_ensures_clauses(source: str, *, limit: int = 64) -> tuple[str, ...]:
     """Normalized ``ensures`` clauses from Dafny ``source`` (comments stripped)."""
+    if type(limit) is not int or not 1 <= limit <= 4096:
+        raise RealCorpusError("invalid clause limit")
+    if len(source) > _MAX_SOURCE_BYTES or len(source.encode()) > _MAX_SOURCE_BYTES:
+        raise RealCorpusError("oversize source")
+    if len(source.splitlines()) > 65536:
+        raise RealCorpusError("too many source lines")
     code = strip_dafny_comments(source)
     clauses: list[str] = []
     for match in _ENSURES_RE.finditer(code):
@@ -373,12 +400,15 @@ def _open_dir_nofollow(parent_fd: int, name: str) -> int:
 def _read_regular_at(dir_fd: int, name: str, limit: int) -> bytes:
     """Read a regular, non-symlink file under ``dir_fd`` with a streaming byte cap."""
     try:
+        before = os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise RealCorpusError("dataset file is not a regular file or is linked")
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError as exc:
         raise RealCorpusError(f"dataset file {name!r} is not a readable regular file") from exc
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not os.path.samestat(before, st):
             raise RealCorpusError(f"dataset file {name!r} is not a regular file")
         if st.st_size > limit:
             raise RealCorpusError(f"dataset file {name!r} exceeds {limit} bytes")
@@ -453,13 +483,16 @@ def _try_subdir(parent_fd: int, *parts: str) -> int | None:
 def _iter_json_rows(path: Path) -> Generator[dict[str, object]]:
     """Stream JSON array or JSONL rows with byte, line, row and nesting bounds."""
     try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise RealCorpusError("dataset path is not a regular file or is linked")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise RealCorpusError(f"dataset file is not a readable regular file: {path.name}") from exc
     try:
         # fdopen() on a directory raises without closing the descriptor.
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not os.path.samestat(before, st):
             raise RealCorpusError(f"dataset path is not a regular file: {path.name}")
         if st.st_size > _MAX_DATASET_BYTES:
             raise RealCorpusError(f"dataset file exceeds {_MAX_DATASET_BYTES} bytes: {path.name}")
@@ -542,7 +575,11 @@ def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Generator[dict[str
         else:
             line = bytes(buffer[:newline])
             del buffer[: newline + 1]
+        if eof and not line:
+            return
         line_no += 1
+        if line_no > _MAX_JSONL_ROWS:
+            raise RealCorpusError(f"{name} exceeds {_MAX_JSONL_ROWS} lines")
         if len(line) > _MAX_JSONL_LINE_BYTES:
             raise RealCorpusError(f"{name} line {line_no} exceeds the line size limit")
         if line.strip():
@@ -630,10 +667,16 @@ def load_dafnybench_jsonl(
     skipped = 0
     entries: list[DafnyBenchEntry] = []
     seen: set[str] = set()
-    command = tuple(verifier_command) if verifier_command is not None else None
+    command = _strings(verifier_command) if verifier_command is not None else None
+    if command == ():
+        raise RealCorpusError("empty verifier command")
+    total = 0
 
     def add(raw_id: str, file_name: str, hints: str, truth: str | None) -> bool:
-        nonlocal skipped
+        nonlocal skipped, total
+        total += len(hints.encode()) + len((truth or "").encode())
+        if total > _MAX_DATASET_BYTES:
+            raise RealCorpusError("dataset exceeds byte limit")
         entry = _make_entry(
             raw_id=raw_id,
             file_name=file_name,
@@ -700,8 +743,8 @@ def build_dafnybench_anti_vacuity(
     return AntiVacuityConfig(
         forbid_dafny_cheats=True,
         required_ensures=entry.required_ensures,
-        hostile_commands=tuple(tuple(c) for c in hostile_commands),
-        expected_targets=tuple(expected_targets),
+        hostile_commands=tuple(_strings(c) for c in _bounded(hostile_commands)),
+        expected_targets=_strings(expected_targets),
     )
 
 
@@ -741,14 +784,15 @@ def materialize_dafnybench_repo(entry: DafnyBenchEntry, dest_dir: Path) -> Dafny
     target = repo.joinpath(*rel.parts)
     if not target.resolve().is_relative_to(repo):
         raise RealCorpusError("entry path escapes the destination repository")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir()
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(entry.hints_removed)
     project = repo / DAFNYBENCH_PROJECT_FILE
-    project.parent.mkdir(parents=True, exist_ok=True)
+    project.parent.mkdir()
     include = os.path.relpath(target, project.parent).replace(os.sep, "/")
-    project.write_text(f"includes = [{json.dumps(include)}]\n", encoding="utf-8")
+    with project.open("x", encoding="utf-8") as handle:
+        handle.write(f"includes = [{json.dumps(include)}]\n")
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "--", rel.as_posix(), DAFNYBENCH_PROJECT_FILE)
     _git(
