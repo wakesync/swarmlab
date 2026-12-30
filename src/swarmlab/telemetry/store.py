@@ -265,13 +265,29 @@ class TelemetryStore:
                     event.event_sha256,
                 ),
             )
+            if standalone:
+                self._conn.execute("COMMIT")
         except BaseException:
             if standalone:
-                self._conn.execute("ROLLBACK")
+                self._undo()
             raise
-        if standalone:
-            self._conn.execute("COMMIT")
         return event
+
+    def _undo(self) -> None:
+        """End a failed standalone append, or give up the connection.
+
+        Otherwise every later append would join the open transaction and vanish with it. After
+        some errors SQLite has already rolled back by itself.
+        """
+        try:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            # Closing discards the transaction. From here on every call raises.
+            failed, self._conn = self._conn, sqlite3.connect(":memory:")
+            self._conn.close()
+            with suppress(sqlite3.Error):
+                failed.close()
 
     @staticmethod
     def _decode(

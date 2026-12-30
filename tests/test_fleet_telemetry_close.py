@@ -9,11 +9,13 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +24,8 @@ import pytest
 
 from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.fleet_runner import _TelemetryWriter
+from swarmlab.contracts.hashing import CanonicalizationError
+from swarmlab.telemetry.schema import SourceRuntime
 from swarmlab.telemetry.store import TelemetryStore
 from test_fleet_deferral import Trace
 
@@ -524,3 +528,103 @@ def test_the_process_exits_while_the_writer_is_still_blocked(tmp_path: Path) -> 
     )
     assert done.returncode == 0, done.stderr
     assert "2 of 2 events not stored" in done.stderr
+
+
+def fail_the_second_commit(path: Path) -> None:
+    """Real SQLite: a deferred foreign key fails at COMMIT and leaves the transaction open."""
+    with TelemetryStore(path), closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE owed (run_id TEXT REFERENCES runs(run_id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        db.execute(
+            "CREATE TRIGGER fail AFTER INSERT ON events WHEN json_extract(NEW.event_json,"
+            " '$.payload.turn') = 1 BEGIN INSERT INTO owed VALUES ('no such run'); END"
+        )
+
+
+def test_a_failed_commit_loses_only_its_own_event(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fail_the_second_commit(tmp_path / "e.db")
+    writer = _TelemetryWriter(tmp_path / "e.db", "run")
+    emit(writer, 0, 1, 2, 3)
+    bounded(writer.close)
+    assert stored(tmp_path / "e.db") == [0, 2, 3]
+    (message,) = losses(caplog)
+    assert "1 of 4 events not stored" in message
+
+
+class CommitFault:
+    """A connection whose second COMMIT reports an error. ``how`` is what really happened."""
+
+    def __init__(self, real: sqlite3.Connection, how: str) -> None:
+        self.real, self.how, self.commits = real, how, 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        self.commits += sql == "COMMIT"
+        if sql == "COMMIT" and self.commits == 2:
+            if self.how in ("rolled back", "landed"):
+                self.real.execute("ROLLBACK" if self.how == "rolled back" else "COMMIT")
+            raise sqlite3.OperationalError("disk I/O error")
+        if sql == "ROLLBACK" and self.how.startswith("stuck"):
+            raise sqlite3.OperationalError("no rollback")
+        return self.real.execute(sql, *args)
+
+    def close(self) -> None:
+        self.real.close()
+        if self.how == "stuck, close fails":
+            raise sqlite3.OperationalError("no close")
+
+
+@pytest.mark.parametrize(
+    ("how", "expected"),
+    [
+        ("open", [0, 2]),
+        ("rolled back", [0, 2]),
+        ("landed", [0, 1, 2]),  # Not appended a second time.
+        ("stuck", [0]),
+        ("stuck, close fails", [0]),
+    ],
+)
+def test_store_after_a_failed_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, expected: list[int]
+) -> None:
+    def append(turn: int) -> None:
+        store.append("run", kind="llm.turn", tick=0, ts_ms=0, payload={"turn": turn})
+
+    with TelemetryStore(tmp_path / "e.db") as store:
+        fault = CommitFault(store._conn, how)
+        monkeypatch.setattr(store, "_conn", fault)
+        append(0)
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            append(1)
+        if how.startswith("stuck"):
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                append(2)
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                store.count_events("run")  # Must not show rows that were never committed.
+        else:
+            append(2)
+    assert stored(tmp_path / "e.db") == expected
+
+
+def test_a_failed_append_leaves_the_transaction_of_an_import_alone(tmp_path: Path) -> None:
+    fields: dict[str, Any] = {"kind": "llm.turn", "tick": 0, "ts_ms": 0}
+    with TelemetryStore(tmp_path / "e.db") as store:
+        with store.atomic_import("run", SourceRuntime.SYNTHETIC, None):
+            store.append("run", payload={"turn": 0}, **fields)
+            with pytest.raises(CanonicalizationError):
+                store.append("run", payload={"turn": object()}, **fields)
+            assert store._conn.in_transaction
+            store.append("run", payload={"turn": 1}, **fields)
+        with (
+            pytest.raises(OSError, match="stop"),
+            store.atomic_import("other", SourceRuntime.SYNTHETIC, None),
+        ):
+            store.append("other", payload={"turn": 0}, **fields)
+            raise OSError("stop")
+        assert store.run_ids() == ("run",)
+    assert stored(tmp_path / "e.db") == [0, 1]
