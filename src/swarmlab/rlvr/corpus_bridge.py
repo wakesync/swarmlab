@@ -512,7 +512,7 @@ class _ParsedTrace:
     lineage_attempt_ids: tuple[str, ...] = ()
     has_lineage: bool = False
     key_check: KeyCheck = "unsigned"
-    medians: dict[DirectionKind, float] = field(default_factory=dict[DirectionKind, float])
+    fits: frozenset[DirectionKind] = frozenset(("minimize", "maximize"))
 
 
 def assign_dataset_split(
@@ -608,62 +608,6 @@ def _is_substantive_patch_diff(patch_diff: str) -> bool:
     return False
 
 
-def _infer_direction_and_ratio(
-    *,
-    metric: float | None,
-    baseline_metric: float | None,
-    delta_pct: float | None,
-    explicit_direction: DirectionKind | None,
-) -> tuple[DirectionKind | None, float | None, bool]:
-    """Return ``(direction, improvement_ratio, is_consistent)`` without silent minimize defaults."""
-    if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
-        min_ratio = (baseline_metric - metric) / abs(baseline_metric)
-        max_ratio = (metric - baseline_metric) / abs(baseline_metric)
-        if not (math.isfinite(min_ratio) and math.isfinite(max_ratio)):
-            return explicit_direction, None, False
-        if delta_pct is not None:
-            from_delta = delta_pct / 100.0
-            tol = 1e-4 * max(1.0, abs(min_ratio), abs(max_ratio))
-            min_match = abs(from_delta - min_ratio) <= tol
-            max_match = abs(from_delta - max_ratio) <= tol
-            if explicit_direction == MetricDirection.MINIMIZE.value:
-                if not min_match:
-                    return explicit_direction, None, False
-                return MetricDirection.MINIMIZE.value, min_ratio, True
-            if explicit_direction == MetricDirection.MAXIMIZE.value:
-                if not max_match:
-                    return explicit_direction, None, False
-                return MetricDirection.MAXIMIZE.value, max_ratio, True
-            if min_match and not max_match:
-                return MetricDirection.MINIMIZE.value, min_ratio, True
-            if max_match and not min_match:
-                return MetricDirection.MAXIMIZE.value, max_ratio, True
-            if min_match and max_match:
-                return None, 0.0, True
-            return None, None, False
-        if explicit_direction == MetricDirection.MAXIMIZE.value:
-            return MetricDirection.MAXIMIZE.value, max_ratio, True
-        if explicit_direction == MetricDirection.MINIMIZE.value:
-            return MetricDirection.MINIMIZE.value, min_ratio, True
-        return None, None, True
-
-    if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
-        if explicit_direction == MetricDirection.MAXIMIZE.value:
-            raw = metric - baseline_metric
-            return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
-        if explicit_direction == MetricDirection.MINIMIZE.value:
-            raw = baseline_metric - metric
-            return MetricDirection.MINIMIZE.value, raw if math.isfinite(raw) else None, True
-        # Zero baseline without authoritative direction is ambiguous: fail closed.
-        return None, None, True
-
-    if delta_pct is not None:
-        ratio = delta_pct / 100.0
-        return explicit_direction, ratio if math.isfinite(ratio) else None, math.isfinite(ratio)
-
-    return explicit_direction, None, True
-
-
 _PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
 
 
@@ -726,8 +670,7 @@ def _parse_and_validate_record(
         raise ValueError("invalid receipt_id")
 
     # Enforce canonical record_id == compute_record_id(attempt_id, receipt_id).
-    expected_record_id = compute_record_id(raw_attempt_id, raw_receipt_id)
-    if raw_record_id != expected_record_id:
+    if raw_record_id != compute_record_id(raw_attempt_id, raw_receipt_id):
         raise ValueError("canonical record_id mismatch")
 
     # Defensively redact/sanitize all exported identifiers.
@@ -900,25 +843,9 @@ def _parse_and_validate_record(
     _merge_metadata(witness_meta, top, keys)
     witness_meta["security_acceptance"] = security_acceptance
 
-    raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
-    explicit_direction: DirectionKind | None = None
-    if raw_direction is not None:
-        if not isinstance(raw_direction, str) or raw_direction not in _VALID_DIRECTIONS:
-            raise ValueError("invalid direction")
-        explicit_direction = cast(DirectionKind, raw_direction)
-
-    inferred_direction, improvement_ratio, consistent = _infer_direction_and_ratio(
-        metric=metric,
-        baseline_metric=baseline_metric,
-        delta_pct=delta_pct,
-        explicit_direction=explicit_direction,
-    )
-    if not consistent:
-        raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
     # Check the raw row: redaction may have changed the copies above.
-    evidence_level, key_check, medians = trace_evidence(obj, trusted_keys)
-    if not _is_witnessed(metric, medians, inferred_direction):
-        raise ValueError("witness_receipts contradict the metric")
+    evidence = trace_evidence(obj, trusted_keys)
+    evidence_level, key_check = evidence.level, evidence.key_check
     if patch_diff != raw_patch:  # The proof is for text that this corpus does not hold.
         evidence_level, key_check = min(evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
 
@@ -939,8 +866,8 @@ def _parse_and_validate_record(
         metric=metric,
         baseline_metric=baseline_metric,
         delta_pct=delta_pct,
-        improvement_ratio=improvement_ratio,
-        direction=inferred_direction,
+        improvement_ratio=evidence.improvement_ratio,
+        direction=evidence.direction,
         reward=reward,
         patch_diff=patch_diff,
         tool_trace=tuple(tool_trace_list),
@@ -950,17 +877,8 @@ def _parse_and_validate_record(
         lineage_attempt_ids=lineage_attempt_ids,
         has_lineage=has_lineage,
         key_check=key_check,
-        medians=medians,
+        fits=evidence.fits,
     )
-
-
-def _is_witnessed(
-    metric: float | None,
-    medians: Mapping[DirectionKind, float],
-    direction: DirectionKind | None,
-) -> bool:
-    """Whether ``metric`` is the worse middle replicate, as far as that is known."""
-    return direction is None or medians.get(direction, metric) == metric
 
 
 def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
@@ -993,7 +911,7 @@ def _apply_resolved_direction(
 
     Return None if the receipts prove another metric for this direction.
     """
-    if not _is_witnessed(trace.metric, trace.medians, direction):
+    if direction not in trace.fits:
         return None
     if trace.improvement_ratio is not None:
         return replace(trace, direction=direction)
@@ -2140,7 +2058,7 @@ def build_corpus(
             verified_positives_by_problem.setdefault(pid, []).append(resolved_trace)
             rejected_pool_by_problem.setdefault(pid, []).append(resolved_trace)
 
-        witnessed = [t for t in neg_cands if _is_witnessed(t.metric, t.medians, direction)]
+        witnessed = [t for t in neg_cands if direction in t.fits]
         rejected_gate += len(neg_cands) - len(witnessed)
         if witnessed:
             rejected_pool_by_problem.setdefault(pid, []).extend(witnessed)

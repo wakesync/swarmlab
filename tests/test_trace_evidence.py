@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from swarmlab.contracts import (
     ProblemSpec,
     VerificationReceipt,
 )
+from swarmlab.core.relay import witnessed_median
 from swarmlab.rlvr import corpus_bridge, decontamination, trace_harvester
 from swarmlab.rlvr.corpus_bridge import BridgeConfig, build_corpus
 from swarmlab.rlvr.trace_harvester import (
@@ -539,6 +542,14 @@ def test_replicates_are_bounded_and_receipts_checked_once(
             seen.append("dump")
         return dump(value, *args, **options)
 
+    expanded: list[int] = []
+    fit = trace_harvester._receipts_fit
+
+    def receipts_fit(samples: Any, *args: Any) -> bool:
+        expanded.append(len(samples))
+        return fit(samples, *args)
+
+    monkeypatch.setattr(trace_harvester, "_receipts_fit", receipts_fit)
     monkeypatch.setattr(trace_harvester, "_support", support)
     monkeypatch.setattr(trace_harvester, "_redact_obj", redact)
     for count in (5, 6):
@@ -550,16 +561,146 @@ def test_replicates_are_bounded_and_receipts_checked_once(
         assert len(seen) == (2 if count == 5 else 0), seen
     for edit, count, kept in ((unsigned, 5, 1), (unsigned, 6, 0), (proof, 5, 0)):
         seen.clear()
+        expanded.clear()
         run = ledger(tmp_path / f"{edit.__name__}{count}", LIMITED, edit)
         (path,) = (run / "ledger" / "attempts").glob("*.json")
         leg = {"attempt_id": path.stem, "replicates": count, "stop_reason": "submitted"}
         _write_json(run / "status.json", {"summary": {"legs": [leg]}})
         traces, report = harvest(run)
         assert (len(traces), report.rejected_unverified) == (kept, 1 - kept)
-        assert kept or not seen  # Refused before any signature is checked.
+        assert len(seen) == 2 * kept, seen  # Refused before any signature is checked.
+        assert expanded == [5] * kept  # And before one receipt is copied for each replicate.
+    seen.clear()
+    traces, report = harvest(ledger(tmp_path / "many", LIMITED, *[unsigned] * 6))
+    assert not traces and report.rejected_unverified == 1 and not seen
+
+
+def test_mixed_batch_metric_must_be_possible(tmp_path: Path) -> None:
+    # One named run at 0.80 and three replays of the only older receipt, at 0.81.
+    run = ledger(tmp_path / "run", LIMITED, proof, unsigned, relay=(0, 1, 1, 1))
+    (trace,), _ = harvest(run)
+    assert (trace.metric, trace.replicates) == (0.81, 4)
+    out = tmp_path / "out.jsonl"
+    for metric, count in ((0.81, 1), (0.80, 0)):
+        row = with_chat(trace, metric=metric, delta_pct=100 * (1 - metric))
+        summary, _, sft = corpus(tmp_path / str(metric), row)
+        assert (len(sft), summary["skipped_invalid"]) == (count, 1 - count)
+        out.write_text(json.dumps(row) + "\n")
+        if count:
+            harvest_to_jsonl([run], out, HarvestConfig(), append_dedup=True)
+        else:
+            with pytest.raises(ValueError, match="metric"):
+                harvest_to_jsonl([run], out, HarvestConfig(), append_dedup=True)
+
+
+@pytest.mark.parametrize("minimize", [True, False])
+def test_possible_metrics_match_every_split_of_the_replicates(minimize: bool) -> None:
+    values = (1.0, 2.0, 3.0, 4.0)
+    for size in range(1, 5):
+        for flags in itertools.product((False, True), repeat=size):
+            single = [v for v, named in zip(values, flags, strict=False) if named]
+            free = [v for v, named in zip(values, flags, strict=False) if not named]
+            for extra in range(5 if free else 1):
+                possible = {
+                    witnessed_median([*single, *free, *more], minimize=minimize)
+                    for more in itertools.combinations_with_replacement(free, extra)
+                }
+                for metric in (*values, 2.5):
+                    found = trace_harvester._can_be_median(
+                        metric, single, free, size + extra, minimize=minimize
+                    )
+                    assert found is (metric in possible), (metric, single, free, extra)
 
 
 # Appending under another policy ----------------------------------------------
+
+
+@pytest.mark.parametrize("direction", MetricDirection)
+def test_append_checks_the_metric_with_its_direction(
+    tmp_path: Path, direction: MetricDirection
+) -> None:
+    minimize = direction is MetricDirection.MINIMIZE
+    baseline = 1.0 if minimize else 0.5
+    other = "maximize" if minimize else "minimize"
+    out, report = tmp_path / "out.jsonl", tmp_path / "report.json"
+    config = HarvestConfig(trusted_keys=KEY)
+    known, wrong = (replace(config, direction=d) for d in (direction.value, other))
+
+    def build(name: str, level: EvidenceLevel, count: int) -> tuple[Path, Row]:
+        edits = [proof] * count
+        run = ledger(tmp_path / name, level, *edits, direction=direction, baseline=baseline)
+        return run, json.loads(harvest(run, trusted_keys=KEY)[0][0].to_json())
+
+    def append(run: Path, row: Row, options: HarvestConfig, error: str | None) -> None:
+        out.write_text(json.dumps(row) + "\n")
+        report.write_text("before")
+        before = out.read_bytes()
+        if error is None:
+            found = harvest_to_jsonl([run], out, options, append_dedup=True, report_json=report)
+            assert found.to_dict()["witness_key_check"] == "pinned"
+        else:
+            with pytest.raises(ValueError, match=error) as caught:
+                harvest_to_jsonl([run], out, options, append_dedup=True, report_json=report)
+            assert "--witness-pubkey" not in str(caught.value)
+            assert report.read_text() == "before"
+        assert out.read_bytes() == before
+
+    run, row = build("even", EvidenceLevel.VERIFIED_ORACLE, 4)
+    values = sorted(r["metric_value"] for r in row["witness_receipts"])
+    worse, better = (values[2], values[1]) if minimize else (values[1], values[2])
+    assert row["metric"] == worse
+    for metric in (worse, better):
+        error = None if metric == worse else "metric"
+        shown = {**row, "metric": metric, "delta_pct": 100 * abs(metric - baseline) / baseline}
+        silent = {**shown, "delta_pct": None}
+        append(run, shown, config, error)
+        append(run, shown, known, error)
+        append(run, silent, known, error)
+        append(run, {**silent, "direction": direction.value}, config, error)
+        # Nothing says which middle value is right, so a high level cannot stay.
+        append(run, silent, config, "--direction")
+        # The value has to be right for the row and for the current direction.
+        append(run, shown, wrong, "metric")
+    # An odd quorum has one middle value, and LIMITED claims nothing about the choice.
+    run, row = build("odd", EvidenceLevel.VERIFIED_ORACLE, 3)
+    append(run, {**row, "delta_pct": None}, config, None)
+    run, row = build("limited", LIMITED, 4)
+    append(run, {**row, "delta_pct": None}, config, None)
+    append(run, {**row, "evidence_level": 4}, config, "evidence_level")
+
+
+@pytest.mark.parametrize("pins", [(), KEY])
+@pytest.mark.parametrize("edit", [proof, unsigned])
+def test_only_a_row_without_both_fields_is_old(
+    tmp_path: Path, edit: Edit, pins: tuple[str, ...]
+) -> None:
+    level = EvidenceLevel.VERIFIED_ORACLE if edit is proof else LIMITED
+    run, out = ledger(tmp_path / "run", level, edit, edit, edit), tmp_path / "out.jsonl"
+    config = HarvestConfig(trusted_keys=pins)
+    # Unsigned rows cannot be harvested with pins, so take the row from a harvest without.
+    row = json.loads(harvest(run, trusted_keys=pins if edit is proof else ())[0][0].to_json())
+    receipts, mark = "witness_receipts", "witness_key_check"
+    first = {**row[receipts][0], "metric_value": 0.1}
+    cases: dict[str, tuple[Row, bool]] = {
+        "whole": (row, not pins or edit is proof),
+        "no mark": ({k: v for k, v in row.items() if k != mark}, False),
+        "no receipts": ({k: v for k, v in row.items() if k != receipts}, False),
+        "neither": ({k: v for k, v in row.items() if k not in (mark, receipts)}, not pins),
+        "broken": (
+            {**{k: v for k, v in row.items() if k != mark}, receipts: [first, *row[receipts][1:]]},
+            False,
+        ),
+    }
+    for name, (stored, kept) in cases.items():
+        out.write_text(json.dumps(stored) + "\n")
+        before = out.read_bytes()
+        if kept:
+            found = harvest_to_jsonl([run], out, config, append_dedup=True).to_dict()
+            assert found[mark] == stored.get(mark, "unsigned"), name
+        else:
+            with pytest.raises(ValueError, match="existing record"):
+                harvest_to_jsonl([run], out, config, append_dedup=True)
+        assert out.read_bytes() == before, name
 
 
 def test_append_refuses_another_key_policy(tmp_path: Path) -> None:
@@ -586,14 +727,16 @@ def test_append_refuses_another_key_policy(tmp_path: Path) -> None:
     # A marked row that no longer matches its receipts is not carried along either.
     harvest_to_jsonl([signed], out, none)
     (row,) = _read_jsonl(out)
-    changes: list[Row] = [
-        {"witness_receipts": []},
-        {"metric": 0.5},
-        {"witness_key_check": "pinned"},
+    changes: list[tuple[Row, str]] = [
+        ({"witness_receipts": []}, "same --witness-pubkey"),
+        ({"metric": 0.5}, "metric"),
+        ({"witness_key_check": "pinned"}, "same --witness-pubkey"),
+        ({"record_id": "a" * 64}, "contradict the record"),
+        ({"split": "rlvr_negative"}, "split"),
     ]
-    for change in changes:
+    for change, message in changes:
         out.write_text(json.dumps({**row, **change}) + "\n")
-        with pytest.raises(ValueError, match="same --witness-pubkey"):
+        with pytest.raises(ValueError, match=message):
             harvest_to_jsonl([signed], out, none, append_dedup=True)
     # Rows from before the check have no mark. They stay as they are, unless keys are pinned.
     del row["witness_receipts"], row["witness_key_check"]

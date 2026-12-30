@@ -356,27 +356,140 @@ def _support(
     return None
 
 
+def _infer_direction_and_ratio(
+    *,
+    metric: float | None,
+    baseline_metric: float | None,
+    delta_pct: float | None,
+    explicit_direction: DirectionKind | None,
+) -> tuple[DirectionKind | None, float | None, bool]:
+    """Return ``(direction, improvement_ratio, is_consistent)`` without silent minimize defaults."""
+    if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
+        min_ratio = (baseline_metric - metric) / abs(baseline_metric)
+        max_ratio = (metric - baseline_metric) / abs(baseline_metric)
+        if not (math.isfinite(min_ratio) and math.isfinite(max_ratio)):
+            return explicit_direction, None, False
+        if delta_pct is not None:
+            from_delta = delta_pct / 100.0
+            tol = 1e-4 * max(1.0, abs(min_ratio), abs(max_ratio))
+            min_match = abs(from_delta - min_ratio) <= tol
+            max_match = abs(from_delta - max_ratio) <= tol
+            if explicit_direction == MetricDirection.MINIMIZE.value:
+                if not min_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if explicit_direction == MetricDirection.MAXIMIZE.value:
+                if not max_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and not max_match:
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if max_match and not min_match:
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and max_match:
+                return None, 0.0, True
+            return None, None, False
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            return MetricDirection.MAXIMIZE.value, max_ratio, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            return MetricDirection.MINIMIZE.value, min_ratio, True
+        return None, None, True
+
+    if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            raw = metric - baseline_metric
+            return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            raw = baseline_metric - metric
+            return MetricDirection.MINIMIZE.value, raw if math.isfinite(raw) else None, True
+        # Zero baseline without authoritative direction is ambiguous: fail closed.
+        return None, None, True
+
+    if delta_pct is not None:
+        ratio = delta_pct / 100.0
+        return explicit_direction, ratio if math.isfinite(ratio) else None, math.isfinite(ratio)
+
+    return explicit_direction, None, True
+
+
 class TraceEvidence(NamedTuple):
     level: int
     key_check: KeyCheck
-    # The metric that the replicates prove, by direction. Empty if they cannot settle it.
-    medians: dict[DirectionKind, float]
+    # The directions for which the metric can be the worse middle replicate.
+    fits: frozenset[DirectionKind]
+    # What the row itself says about its direction and improvement.
+    direction: DirectionKind | None
+    improvement_ratio: float | None
 
 
-def trace_evidence(row: Mapping[str, object], trusted_keys: tuple[str, ...] = ()) -> TraceEvidence:
-    """Check the receipts in a harvested row: its proven level, key check and metric.
+def _can_be_median(
+    metric: float, single: list[float], free: list[float], replicates: int, *, minimize: bool
+) -> bool:
+    """Whether ``metric`` can be the worse middle one of ``replicates`` values.
 
-    The row is not signed, so its own ``evidence_level`` is only an upper limit and its
-    ``witness_key_check`` is ignored. Without receipts, or if they are for another patch
-    text, the level is at most ``LIMITED``. Receipts that contradict the row or carry a
-    broken signature raise ``ValueError``. The verifier command is not in the row, so here
-    the receipts only have to agree on it. A caller that knows the direction must also
-    compare the metric with ``medians``, because an even quorum has two middle values.
+    Each value counts once. The other replicates repeat values in ``free``, in any split.
     """
+    values = [*single, *free]
+    if metric not in values:
+        return False
+    extra = replicates - len(values)
+    middle = replicates // 2 if minimize else (replicates - 1) // 2
+    below = middle - sum(value < metric for value in values)
+    above = replicates - 1 - middle - sum(value > metric for value in values)
+    if below < 0 or above < 0:
+        return False
+    if extra == 0 or metric in free:
+        return True
+    # All extra replicates must go to the sides that have a value to repeat.
+    lower, higher = min(free) < metric, max(free) > metric
+    return (lower and higher) or extra <= (below if lower else above)
+
+
+def trace_evidence(
+    row: Mapping[str, object],
+    trusted_keys: tuple[str, ...] = (),
+    direction: DirectionKind | None = None,
+) -> TraceEvidence:
+    """Check whether a stored row matches its own receipts. The one rule for all readers.
+
+    The row is not signed, so its own ``evidence_level`` is only an upper limit, and the
+    value of its ``witness_key_check`` is left to the caller. Without receipts, or if they
+    are for another patch text, the level is at most ``LIMITED``. Receipts that contradict
+    the row or carry a broken signature raise ``ValueError``. The verifier command is not
+    in the row, so here the receipts only have to agree on it. Without receipts nothing
+    shows whose row it is, and an append keeps rows with a lost or masked ``attempt_id``.
+    The bridge refuses those itself.
+
+    The metric must fit the direction that the row shows and ``direction``, if known. An
+    even quorum has two middle values, so a caller that learns the direction later must
+    look it up in ``fits``.
+    """
+    attempt_id, receipt_id = _as_str(row.get("attempt_id")), _as_str(row.get("receipt_id"))
+    if ("witness_receipts" in row) != ("witness_key_check" in row):
+        raise ValueError("witness_receipts and witness_key_check belong together")
     label = _as_int(row.get("evidence_level"))
     if label is None or not 0 <= label <= 4:
         raise ValueError("invalid evidence_level")
-    capped = TraceEvidence(min(label, int(EvidenceLevel.LIMITED)), "unsigned", {})
+    numbers: list[float | None] = []
+    for key in ("metric", "baseline_metric", "delta_pct"):
+        numbers.append(_as_finite_float(row.get(key)))
+        if numbers[-1] is None and row.get(key) is not None:
+            raise ValueError(f"{key} must be finite or null")
+    metric, baseline, delta_pct = numbers
+    meta = _as_dict(row.get("witness_meta")) or {}
+    stated = row.get("direction", meta.get("direction"))
+    if stated is not None and stated not in ("minimize", "maximize"):
+        raise ValueError("invalid direction")
+    shown, ratio, consistent = _infer_direction_and_ratio(
+        metric=metric,
+        baseline_metric=baseline,
+        delta_pct=delta_pct,
+        explicit_direction=stated,
+    )
+    if not consistent:
+        raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
+    fits: frozenset[DirectionKind] = frozenset(("minimize", "maximize"))
+    capped = TraceEvidence(min(label, int(EvidenceLevel.LIMITED)), "unsigned", fits, shown, ratio)
     raw = row.get("witness_receipts")
     if raw is None or raw == []:
         return capped
@@ -388,37 +501,45 @@ def trace_evidence(row: Mapping[str, object], trusted_keys: tuple[str, ...] = ()
         intact = all(receipt_id_matches_content(r) for r in receipts)
     except (ValueError, OverflowError):
         raise ValueError("invalid witness_receipts") from None
-    accepted = (_as_dict(row.get("witness_meta")) or {}).get("security_acceptance")
     replicates = _as_int(row.get("replicates")) or 0
+    # A receipt that names its run is one replay. Only an older one can stand for several.
+    single = [r.metric_value for r in receipts if r.run_id or r.request_nonce]
+    free = [r.metric_value for r in receipts if not (r.run_id or r.request_nonce)]
     if (
         not intact
-        or row.get("receipt_id") not in {r.receipt_id for r in receipts}
+        or row.get("record_id") != compute_record_id(attempt_id or "", receipt_id)
+        or receipt_id not in {r.receipt_id for r in receipts}
         or any(
             (r.problem_id, r.attempt_id, r.verdict.value, r.replayed_from_base_sha)
             != tuple(row.get(key) for key in ("problem_id", "attempt_id", "verdict", "base_sha"))
             for r in receipts
         )
-        or (accepted is True and not all(r.security_acceptance for r in receipts))
+        or (
+            meta.get("security_acceptance") is True
+            and not all(r.security_acceptance for r in receipts)
+        )
         or len({r.environment_digest for r in receipts}) != 1
         or len({r.command_sha256 for r in receipts} - {None}) > 1
         or not len(receipts) <= replicates <= MAX_CONFIG_REPLICATES
-        # A receipt that names its run is one replay. Only an older one can stand for several.
-        or (replicates != len(receipts) and all(r.run_id or r.request_nonce for r in receipts))
+        or (replicates != len(receipts) and not free)
         or _repeats(r.receipt_id for r in receipts)
         or _repeats(r.run_id for r in receipts)
         or _repeats(r.request_nonce for r in receipts)
     ):
         raise ValueError("witness_receipts contradict the record")
-    values = [r.metric_value for r in receipts]
-    medians: dict[DirectionKind, float] = {}
-    if row.get("verdict") == Verdict.PASS.value and replicates == len(receipts):
-        measured = [value for value in values if value is not None]
-        medians = {
-            "minimize": witnessed_median(measured, minimize=True),
-            "maximize": witnessed_median(measured, minimize=False),
-        }
-    if row.get("metric") not in (medians.values() if medians else values):
-        raise ValueError("witness_receipts contradict the metric")
+    if row.get("verdict") == Verdict.PASS.value and metric is not None:
+        once = [value for value in single if value is not None]
+        often = [value for value in free if value is not None]
+        fits = frozenset(
+            kind
+            for kind in fits
+            if _can_be_median(metric, once, often, replicates, minimize=kind == "minimize")
+        )
+    elif metric not in (*single, *free):
+        fits = frozenset()
+    for known in (shown, direction):
+        if not fits or (known is not None and known not in fits):
+            raise ValueError(f"witness_receipts contradict the metric ({known or 'any direction'})")
     found = [_support(r, trusted_keys) for r in receipts]
     proofs = [proof for proof in found if proof is not None]
     if len(proofs) != len(found):
@@ -426,9 +547,11 @@ def trace_evidence(row: Mapping[str, object], trusted_keys: tuple[str, ...] = ()
     patch = row.get("patch_diff")
     digest = sha256_text(patch) if isinstance(patch, str) else None
     if any(r.patch_sha256 not in (None, digest) for r in receipts):
-        return capped._replace(medians=medians)
+        return capped._replace(fits=fits)
     level = min(label, *(level for level, _ in proofs))
-    return TraceEvidence(level, weakest_key_check(check for _, check in proofs), medians)
+    return capped._replace(
+        level=level, key_check=weakest_key_check(check for _, check in proofs), fits=fits
+    )
 
 
 def _repeats(values: Iterable[str | None]) -> bool:
@@ -3526,7 +3649,7 @@ def _resolve_relay_batch_for_attempt(
     ``attempt`` references a missing, corrupt, or mismatched receipt, returns
     ``(None, True)``.
     """
-    touching_batches: list[list[str]] = []
+    touching_batches: list[Sequence[str]] = []
     for batch in problem_batches:
         touches = False
         for rid in batch:
@@ -3538,7 +3661,9 @@ def _resolve_relay_batch_for_attempt(
                 touches = True
                 break
         if touches:
-            touching_batches.append(list(batch))
+            if len(batch) > MAX_CONFIG_REPLICATES:
+                return None, True
+            touching_batches.append(batch)
 
     if not touching_batches:
         return None, False
@@ -3894,7 +4019,6 @@ def _harvest_single_run(
                 # A receipt that names its run is one replay, so refuse it before it is copied.
                 and sole.proof["run_id"] is None
                 and sole.proof["request_nonce"] is None
-                and (sole.support(config.trusted_keys) or (0,))[0] >= config.min_evidence_level
                 and sole.metric_value is not None
                 and not is_ambiguous_attempt
             ):
@@ -3915,10 +4039,10 @@ def _harvest_single_run(
             ):
                 counters.rejected_unverified[attempt_id] += 1
                 continue
+            if len(attempt_receipts) > MAX_CONFIG_REPLICATES:
+                counters.rejected_unverified[attempt_id] += 1
+                continue
             samples = list(attempt_receipts)
-        if len(samples) > MAX_CONFIG_REPLICATES:
-            counters.rejected_unverified[attempt_id] += 1
-            continue
 
         # Check screen_rejected status and detect contradictory combinations FIRST.
         status_says_screen_rejected = "screen_rejected" in observed_statuses
@@ -4554,28 +4678,41 @@ def _atomic_write_text(target: Path, payload: str) -> None:
     write_file_atomic(target, payload.encode("utf-8"), mode=0o644, refuse_ancestor_symlinks=True)
 
 
-def _retained_key_check(
-    row: Mapping[str, object], trusted_keys: tuple[str, ...], *, positive: bool
-) -> KeyCheck:
-    """Check an old row under the current keys. Refuse it if the file would contradict itself.
+def _check_retained_row(row: Mapping[str, object], cfg: HarvestConfig) -> KeyCheck | None:
+    """Check a row that an append keeps. Return the key check of a positive row, else None.
 
-    Old rows are never rewritten, so their marks must hold for the whole new file. A row
-    from before the check has no mark and stays as it is, unless keys are pinned now.
+    Rows are never rewritten, so ``trace_evidence`` must confirm what the row says under the
+    current keys and direction. Otherwise the append is refused. A row with neither receipts
+    nor a key check is from before both. It stays as it is, unless it is positive and keys
+    are pinned.
     """
-    try:
-        found = trace_evidence(row, trusted_keys)
-        marked = (row.get("evidence_level"), row.get("witness_key_check"))
-        fits = "witness_key_check" not in row or marked == (found.level, found.key_check)
-    except ValueError:
-        fits = "witness_key_check" not in row
-        found = TraceEvidence(0, "unsigned", {})
-    if not fits or (positive and trusted_keys and found.key_check != "pinned"):
+    positive = row.get("split") in ("sft_positive", "rlvr_positive")
+    record = f"existing record {row.get('record_id')}"
+    key_check: KeyCheck = "unsigned"
+    if "witness_receipts" in row or "witness_key_check" in row:
+        try:
+            found = trace_evidence(row, cfg.trusted_keys, cfg.direction)
+        except ValueError as exc:
+            raise ValueError(f"{record} does not match its receipts: {exc}") from exc
+        if positive != (row.get("verdict") == Verdict.PASS.value):
+            raise ValueError(f"{record} has a split that contradicts its verdict")
+        if (
+            found.level > EvidenceLevel.LIMITED
+            and found.direction is cfg.direction is None
+            and len(found.fits) == 1
+        ):
+            raise ValueError(f"{record} has a metric that fits one direction only; set --direction")
+        key_check = found.key_check
+        if row.get("witness_key_check") == key_check and row.get("evidence_level") != found.level:
+            raise ValueError(f"{record} has an evidence_level that its receipts do not prove")
+    if row.get("witness_key_check", "unsigned") != key_check or (
+        positive and cfg.trusted_keys and key_check != "pinned"
+    ):
         raise ValueError(
-            f"existing record {row.get('record_id')} does not fit the current Witness key check "
-            f"({found.key_check}); append with the same --witness-pubkey values as before, or "
-            "harvest all runs into a new file"
+            f"{record} does not fit the current Witness key check ({key_check}); append with the "
+            "same --witness-pubkey values as before, or harvest all runs into a new file"
         )
-    return found.key_check
+    return key_check if positive else None
 
 
 def harvest_to_jsonl(
@@ -4654,9 +4791,8 @@ def harvest_to_jsonl(
         # Record known losses even on legacy rows, but never backfill false.
         prior = cast(dict[str, object], loads_strict_json(line, object_pairs_hook=_unique_fields))
         aid = (_as_str(prior.get("attempt_id")) or "").strip()
-        positive = prior.get("split") in ("sft_positive", "rlvr_positive")
-        key_check = _retained_key_check(prior, cfg.trusted_keys, positive=positive)
-        if positive:
+        key_check = _check_retained_row(prior, cfg)
+        if key_check is not None:
             counters.key_checks[key_check] += 1
         evidence = quarantine.evidence[("record", rid)]
         updates = {
@@ -4768,7 +4904,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--append-dedup",
         action="store_true",
         help="Load existing record_ids from --out and preserve existing records while appending new "
-        "ones. Refused if an existing record does not fit the current --witness-pubkey values.",
+        "ones. Refused if an existing record does not match its own receipts under the current "
+        "--witness-pubkey and --direction values.",
     )
     parser.add_argument(
         "--extra-secret",
