@@ -25,7 +25,8 @@ Attempts:
 - Without any ledger or receipts, a pass is self-reported and can be at most E2 LIMITED.
 - The coordinator removes a signature when it overrules the Witness, for example for a vacuous
   oracle. Such a failure is shown without naming its receipt. An unsigned pass from an accepted
-  sandbox is refused.
+  sandbox is refused, and so is any receipt with half a signature or a leftover hostile proof.
+- Without trusted Witness keys any valid signature counts, and the page says so.
 - No artifact says whether a run repeats a task or transfers to a new one, or what the target is.
   The caller must say both.
 - Runs of one arm and kind join into one curve, so they must not overlap in time. A run without
@@ -73,7 +74,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.invariants import max_evidence_level
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.models import receipt_evidence_supported, verify_receipt_signature
 from swarmlab.telemetry.loss_curve_inbox import (
     MAX_POINTS,
     MAX_POINTS_PER_SERIES,
@@ -102,6 +103,7 @@ from swarmlab.telemetry.loss_curve_ingestor import (
     build_series,
     parse_receipt_log,
     parse_receipts,
+    unpinned_note,
 )
 from swarmlab.telemetry.loss_curve_ingestor import (
     _read as _read_file,  # pyright: ignore[reportPrivateUsage]
@@ -551,16 +553,24 @@ class _Proofs:
         )
         if receipt.evidence_level > ceiling:
             raise BridgeError(f"{role}: a receipt claims more than its sandbox allows")
-        passed, signed = receipt.verdict is Verdict.PASS, receipt.signature_hex is not None
-        if signed or (passed and (receipt.security_acceptance or self.pubkeys)):
+        passed = receipt.verdict is Verdict.PASS
+        # Half a signature is not an unsigned receipt. It fails verification.
+        signed = receipt.signature_hex is not None or receipt.signer_pubkey_hex is not None
+        if signed:
             valid = verify_receipt_signature(
                 receipt,
                 trusted_pubkeys=self.pubkeys or None,
                 expected_patch_sha256=patch,
                 expected_command_sha256=command,
             )
-            if not signed or not valid:
-                raise BridgeError(f"{role}: no valid Witness signature")
+        elif passed:
+            needed = receipt.security_acceptance or bool(self.pubkeys)
+            valid = not needed and receipt_evidence_supported(receipt)
+        else:
+            # The ceiling holds a failure at E0. It must not carry parts of a hostile proof.
+            valid = receipt_evidence_supported(receipt)
+        if not valid:
+            raise BridgeError(f"{role}: no valid Witness signature")
         exit_code = problem is not None and problem.verifier.parse_mode == "exit_code"
         if signed and passed and exit_code and receipt.metric_value != 1:
             raise BridgeError(f"{role}: a nonzero exit was signed, so this is not a pass")
@@ -1094,6 +1104,7 @@ def _notes(rows: _Rows, dropped: Mapping[str, int]) -> Iterator[str]:
         yield f"Runs whose receipts could not be matched to a patch: {rows.bare}."
     if rows.proofs.unsigned_failures:
         yield f"Failures without a Witness signature: {rows.proofs.unsigned_failures}."
+    yield from unpinned_note(rows.proofs.named, rows.proofs.pubkeys)
 
 
 def collect(

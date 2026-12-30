@@ -20,7 +20,7 @@ Evidence:
 - Without ``--receipts``, two rows still cannot name the same receipt.
 - Receipt ids must match their content. Every signature present must be valid, whatever the
   verdict. Evidence above E2 and an accepted sandbox need one. Without ``--witness-pubkey`` that
-  shows the receipt is intact, not who signed it. With it, every pass must be signed, and every
+  shows the receipt is intact, not who signed it, and the page says so. With it, every pass must be signed, and every
   signature must come from a trusted key. Unsigned failures are allowed: they claim no score.
 - The signature covers the patch digest, not the attempt id. Attempts are not an input here, so
   the link between the two is not checked.
@@ -59,7 +59,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
     receipt_id_matches_content,
 )
-from swarmlab.contracts.models import verify_receipt_signature
+from swarmlab.contracts.invariants import receipt_supported_by
 from swarmlab.telemetry.limits import read_artifact
 from swarmlab.telemetry.loss_curve_inbox import (
     MAX_ARMS,
@@ -284,12 +284,18 @@ def _index_receipts(
             or receipt.evidence_level > EvidenceLevel.LIMITED
             or (bool(pubkeys) and receipt.verdict is Verdict.PASS)
         )
-        if (needed or receipt.signature_hex is not None) and not verify_receipt_signature(
-            receipt, trusted_pubkeys=tuple(pubkeys) or None
-        ):
+        signed = receipt.signature_hex is not None
+        if (needed and not signed) or not receipt_supported_by(receipt, tuple(pubkeys) or None):
             raise IngestError(f"{where}: no valid Witness signature")
         index[receipt.receipt_id] = receipt
     return index
+
+
+def unpinned_note(receipts: Iterable[VerificationReceipt], pubkeys: Sequence[str]) -> Iterator[str]:
+    """A note for the page if evidence above E2 rests on signatures by keys nobody named."""
+    count = sum(receipt.evidence_level > EvidenceLevel.LIMITED for receipt in receipts)
+    if count and not pubkeys:
+        yield f"Witness keys are not pinned: {count} receipts above E2 are signed by unchecked keys."
 
 
 def _check_claims(row: Episode, receipt: VerificationReceipt, where: str) -> None:
@@ -317,6 +323,7 @@ class _Series:
     tokens: int = 0
     problem_id: str | None = None
     last_time: datetime | None = None
+    pubkeys: tuple[str, ...] = ()
 
     def add(self, row: Episode, receipt: VerificationReceipt | None, where: str) -> None:
         if len(self.points) >= MAX_POINTS_PER_SERIES:
@@ -338,7 +345,12 @@ class _Series:
         try:
             if receipt is not None:
                 point = FrontierPoint.from_receipt(
-                    receipt, usd=usd, wall_s=wall_s, tokens=tokens, note=row.note
+                    receipt,
+                    usd=usd,
+                    wall_s=wall_s,
+                    tokens=tokens,
+                    note=row.note,
+                    trusted_pubkeys=self.pubkeys or None,
                 )
             else:
                 point = FrontierPoint(
@@ -426,7 +438,7 @@ def build_series(
         if len(arms) > MAX_ARMS:
             raise IngestError(f"{where}: more than {MAX_ARMS} pairs of arm and model version")
         key = (row.run_kind, row.arm_id, row.model_version)
-        group = groups.setdefault(key, _Series(row))
+        group = groups.setdefault(key, _Series(row, pubkeys=tuple(witness_pubkeys)))
         problem = receipt.problem_id if receipt is not None else row.problem_id
         if problem is not None:
             if problem_kinds.setdefault(problem, row.run_kind) is not row.run_kind:
@@ -527,7 +539,11 @@ def ingest(
         raise IngestError("as-of: earlier than the latest time in the inputs")
     try:
         return LossCurveDashboard(
-            title=title, source=source, as_of=as_of, series=series, inbox=decisions
+            title=title,
+            source=" ".join([source, *unpinned_note(proofs, witness_pubkeys)]),
+            as_of=as_of,
+            series=series,
+            inbox=decisions,
         )
     except ValidationError as error:
         raise IngestError(f"dashboard: {_reason(error, LossCurveDashboard)}") from None

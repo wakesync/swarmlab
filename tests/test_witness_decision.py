@@ -930,3 +930,36 @@ def test_replay_script_reports_savings_and_lost_wins(tmp_path: Path) -> None:
     # A bar this strict drops a real win, and the script has to say so.
     assert strict["lost"]["promotions"] == [small.attempt.attempt_id]
     assert loose["lost"]["promotions"] == []
+
+
+UNSIGNED = dict.fromkeys(
+    ("signature_hex", "signer_pubkey_hex", "hostile_set_sha256", "hostile_attestations")
+)
+
+
+@pytest.mark.parametrize(
+    ("floor", "change", "promotions"),
+    [
+        ("verified_oracle", {}, 1),
+        ("verified_oracle", UNSIGNED, 0),
+        ("replicated", UNSIGNED, 0),
+        ("verified_oracle", {"signature_hex": "0" * 128}, 0),
+        ("limited", {}, 1),
+        # The floor does not excuse a label above it, or a broken signature.
+        ("limited", UNSIGNED, 0),
+        ("limited", {"signature_hex": "0" * 128}, 0),
+        ("limited", {"signature_hex": None}, 0),
+        ("limited", {**UNSIGNED, "evidence_level": 2}, 1),
+    ],
+)
+def test_replay_needs_proof_for_an_oracle_label(
+    tmp_path: Path, floor: str, change: dict[str, object], promotions: int
+) -> None:
+    run = ReplayRun(tmp_path)
+    run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    for edit in run.edits.values():
+        edit.update({"evidence_level": 4, **change})
+    ((raw,),) = run.sql(run.LEDGER, "SELECT body FROM niches")
+    body = json.dumps({**json.loads(raw), "evidence_floor": floor}).encode()
+    run.sql(run.LEDGER, "UPDATE niches SET body=?", body)
+    assert run.report()["promotions"] == promotions

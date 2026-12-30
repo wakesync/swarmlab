@@ -21,7 +21,12 @@ Checked invariants:
    :func:`max_evidence_level` allows: non-PASS verdicts are always
    ``UNTESTED``, and only a security-accepted Firecracker PASS may claim
    ``VERIFIED_ORACLE``. The Witness imports the same function, so the writer and
-   the auditor cannot drift apart.
+   the auditor cannot drift apart. Within that ceiling, a claim above ``LIMITED`` needs the
+   signed hostile proof that ``receipt_evidence_supported`` checks, and a receipt that
+   carries any signature or hostile field must verify in full. A patch or command digest
+   on a receipt must be that of its own attempt and problem, because the signature does not
+   cover ``attempt_id``. Whose key signed is only checked if the caller passes
+   ``trusted_pubkeys``. Every PASS must then be signed by one of them.
 4. **Lineage.** ``parent_attempt_id`` links are acyclic per problem.
 5. **Frontier consistency.** The frontier is replayed deterministically from
    the records that passed checks 1 to 3 (``REPLAY_MUTANT`` self-test). The
@@ -38,7 +43,8 @@ subprocesses and no network.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+import shlex
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel
@@ -53,6 +59,7 @@ from swarmlab.contracts.hashing import (
     compute_attempt_id,
     compute_receipt_id,
     compute_trajectory_id,
+    sha256_text,
 )
 from swarmlab.contracts.ledger import (
     ATTEMPTS_DIR,
@@ -72,14 +79,20 @@ from swarmlab.contracts.models import (
     SandboxKind,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 
 __all__ = [
     "InvariantReport",
     "InvariantViolation",
+    "TrustedPubkeys",
     "check_ledger_invariants",
     "max_evidence_level",
+    "receipt_binding_matches",
+    "receipt_supported_by",
 ]
+
+type TrustedPubkeys = Collection[str] | Mapping[str, str]
 
 _CREDIT_TOLERANCE = 1e-9
 
@@ -101,6 +114,33 @@ def max_evidence_level(
     if security_acceptance and sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER:
         return EvidenceLevel.VERIFIED_ORACLE
     return EvidenceLevel.LIMITED
+
+
+def receipt_binding_matches(
+    receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt
+) -> bool:
+    """Whether the patch and command digests on ``receipt``, if any, are those of its attempt.
+
+    The Witness signs both digests but not ``attempt_id``, so without this check a valid signed
+    receipt could be moved to another attempt. A signature is only valid with both present.
+    """
+    return receipt.patch_sha256 in (
+        None,
+        sha256_text(attempt.patch_diff),
+    ) and receipt.command_sha256 in (None, sha256_text(shlex.join(problem.verifier.command)))
+
+
+def receipt_supported_by(
+    receipt: VerificationReceipt, trusted_pubkeys: TrustedPubkeys | None
+) -> bool:
+    """``receipt_evidence_supported``, except that pinned keys still admit unsigned failures.
+
+    The coordinator decides some failures itself, and the Witness has no signature for them.
+    They claim no evidence. A partial signature or a stray hostile field is never admitted.
+    """
+    unsigned = receipt.signature_hex is None and receipt.signer_pubkey_hex is None
+    keys = None if unsigned and receipt.verdict is not Verdict.PASS else trusted_pubkeys
+    return receipt_evidence_supported(receipt, trusted_pubkeys=keys)
 
 
 @dataclass(frozen=True)
@@ -271,6 +311,7 @@ def check_ledger_invariants(
     problem_id: str | None = None,
     *,
     expected_frontiers: Mapping[str, FrontierSnapshot] | None = None,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> InvariantReport:
     """Audit ``store`` and return every invariant violation found.
 
@@ -278,6 +319,7 @@ def check_ledger_invariants(
     to one problem; content-address integrity is always checked globally.
     ``expected_frontiers`` maps problem ids to snapshots that must equal the
     deterministic replay (use it to audit a published or cached frontier).
+    ``trusted_pubkeys`` pins the Witness keys. Without it a valid signature by any key counts.
     """
     audit = _Audit()
     forensic = LedgerStore(store.root, verify_content_ids=False)
@@ -349,6 +391,12 @@ def check_ledger_invariants(
                 audit.add("RECEIPT_BASE_MISMATCH", "receipt", rid, "replayed from a different base")
             if attempt.attempt_id in bad_attempts:
                 bad_receipts.add(rid)
+            problem = problems_by_id.get(receipt.problem_id)
+            if problem is not None and not receipt_binding_matches(receipt, problem, attempt):
+                bad_receipts.add(rid)
+                audit.add(
+                    "RECEIPT_BINDING_MISMATCH", "receipt", rid, "is for another patch or command"
+                )
         if receipt.problem_id not in problems_by_id:
             bad_receipts.add(rid)
             audit.add("RECEIPT_UNKNOWN_PROBLEM", "receipt", rid, "problem is not stored")
@@ -364,6 +412,14 @@ def check_ledger_invariants(
                 f"{receipt.verdict.value} on {receipt.sandbox_kind.value} "
                 f"(security_acceptance={receipt.security_acceptance}) claims "
                 f"{receipt.evidence_level.name}, ceiling {ceiling.name}",
+            )
+        if not receipt_supported_by(receipt, trusted_pubkeys):
+            bad_receipts.add(rid)
+            audit.add(
+                "EVIDENCE_UNSUPPORTED",
+                "receipt",
+                rid,
+                f"{receipt.evidence_level.name} claim has no valid, trusted Witness signature and proof",
             )
 
     for trajectory in trajectories:
