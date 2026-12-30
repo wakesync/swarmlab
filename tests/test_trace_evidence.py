@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from swarmlab.adapters import DAFNY_METRIC_KEY
 from swarmlab.cluster import ed25519
 from swarmlab.contracts import (
     Attempt,
@@ -1163,3 +1165,52 @@ def test_append_refuses_a_blank_base(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="invalid base_sha"):
         harvest_to_jsonl([empty], out, HarvestConfig(), append_dedup=True)
     assert corpus(tmp_path / "corpus", row)[0]["skipped_invalid"] == 1
+
+
+# Metric names that look like credentials --------------------------------------
+
+
+def measuring(name: str) -> Edit:
+    """A signed receipt that reports its measurement as ``name``."""
+    return lambda r, p, a: proof(
+        r.model_copy(update={"metrics": {"other_s": 1.5, name: r.metric_value}}), p, a
+    )
+
+
+@pytest.mark.parametrize("name", [DAFNY_METRIC_KEY, "tokens_per_second", "wall_s"])
+def test_a_metric_name_is_not_a_credential_field(tmp_path: Path, name: str) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, *[measuring(name)] * 3)
+    for keys, check in (((), "unpinned"), (KEY, "pinned")):
+        for floor in (2, 4):
+            options: Row = {"trusted_keys": keys, "min_evidence_level": floor}
+            (trace,), _ = harvest(run, **options)
+            assert (trace.evidence_level, trace.witness_key_check) == (4, check)
+            kept = [cast(Row, r["metrics"])[name] for r in trace.witness_receipts]
+            assert kept == [r["metric_value"] for r in trace.witness_receipts]
+            out = tmp_path / f"{check}{floor}.jsonl"
+            harvest_to_jsonl([run], out, HarvestConfig(**options))
+            before = out.read_bytes()
+            report = harvest_to_jsonl([run], out, HarvestConfig(**options), append_dedup=True)
+            assert out.read_bytes() == before and report.to_dict()["witness_key_check"] == check
+            _, _, (sft,) = corpus(tmp_path / f"{check}{floor}", with_chat(trace), **options)
+            found = sft["metadata"]
+            assert (found["evidence_level"], found["witness_key_check"]) == (4, check)
+
+
+@pytest.mark.parametrize("name", [DAFNY_METRIC_KEY, "tokens_per_second", "customer-acme"])
+def test_a_secret_in_a_metric_name_stops_the_receipts(tmp_path: Path, name: str) -> None:
+    run = ledger(tmp_path, EvidenceLevel.VERIFIED_ORACLE, *[measuring(name)] * 3)
+    assert harvest(run, trusted_keys=KEY)[0][0].evidence_level == 4
+    for secret in (name, name[2:-2]):
+        (trace,), _ = harvest(run, extra_secrets=(secret,))
+        assert (trace.evidence_level, trace.witness_receipts) == (2, ())
+        assert secret not in trace.to_json()
+        for options in ({"trusted_keys": KEY}, {"min_evidence_level": 4}):
+            assert not harvest(run, extra_secrets=(secret,), **options)[0]
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, True, "0.8", None])
+def test_only_a_finite_number_is_a_metric(value: object) -> None:
+    fields = {"wall_s": 0.8, "verified_pass": 1}
+    assert trace_harvester._plain_metrics(fields, ())
+    assert not trace_harvester._plain_metrics({**fields, "verified_pass": value}, ())

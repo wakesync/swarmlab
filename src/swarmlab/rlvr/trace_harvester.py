@@ -3955,6 +3955,18 @@ def _receipts_fit(
     )
 
 
+def _plain_metrics(metrics: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:
+    """Whether no name holds a secret and each value is a finite number.
+
+    A metric name is free text, not a field name: ``verified_pass`` is no password. So the
+    rule for credential fields does not apply, and the number cannot be a secret.
+    """
+    return all(
+        redact_secrets(name, extra_secrets) == name and is_finite_number(value)
+        for name, value in metrics.items()
+    )
+
+
 def _portable_receipts(
     samples: Sequence[_ParsedReceipt], extra_secrets: Sequence[str]
 ) -> tuple[dict[str, object], ...]:
@@ -3964,7 +3976,11 @@ def _portable_receipts(
         if sample.receipt is None:
             return ()
         data = sample.receipt.model_copy(update={"host_telemetry": None}).model_dump(mode="json")
-        if _redact_obj(data, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != data:
+        rest = {key: value for key, value in data.items() if key != "metrics"}
+        if (
+            not _plain_metrics(data["metrics"], extra_secrets)
+            or _redact_obj(rest, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != rest
+        ):
             return ()
         out.append(data)
     return tuple(out)
