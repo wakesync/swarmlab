@@ -29,7 +29,7 @@ import math
 import sqlite3
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -41,6 +41,7 @@ from swarmlab.cluster.fleet_runner import niche_reference
 from swarmlab.contracts import Attempt, EvidenceLevel, ProblemSpec, Verdict, VerificationReceipt
 from swarmlab.contracts.invariants import TrustedPubkeys, receipt_binding_matches
 from swarmlab.contracts.models import receipt_evidence_supported
+from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 from swarmlab.core import relay
 from swarmlab.core.map_elites import NicheArchive, NicheEntry, describe_unified_diff
 from swarmlab.harness.live_agent import (
@@ -117,18 +118,28 @@ def _events(path: Path) -> tuple[dict[str, tuple[Span, Json]], dict[str, float]]
     """Measured screens and verdict times by attempt."""
     screens: dict[str, tuple[Span, Json]] = {}
     verdicts: dict[str, float] = {}
+    checks: defaultdict[str, StreamCheck] = defaultdict(StreamCheck)
     with _open(path) as db:
-        for (raw,) in db.execute(
-            "SELECT event_json FROM events WHERE kind IN ('metric.sample', 'oracle.verdict')"
+        # One query, so that the check sees the same snapshot as the replay.
+        for run_id, seq, kind, raw in db.execute(
+            "SELECT run_id, seq, kind, event_json FROM events ORDER BY run_id, seq"
         ):
             event: Json = json.loads(raw)
             payload: Json = event["payload"]
+            checks[run_id].add(seq, kind, payload)
+            if kind not in ("metric.sample", "oracle.verdict"):
+                continue
             seconds = event["ts_ms"] / 1000 if "ts_ms" in event else None
             if payload.get("event") == "witness.screen" and payload.get("metric") is not None:
                 when = UNKNOWN if seconds is None else (seconds, seconds)
                 screens[payload["attempt_id"]] = (when, payload)
             elif payload.get("event") == "oracle.verdict" and seconds is not None:
                 verdicts[payload["attempt_id"]] = seconds
+    for check in checks.values() or [StreamCheck()]:
+        if fault := check.fault():
+            raise ValueError(f"{path}: {fault}")
+    if not all(check.tracked for check in checks.values()):
+        print(f"warning: {path}: {UNTRACKED}", file=sys.stderr)
     return screens, verdicts
 
 

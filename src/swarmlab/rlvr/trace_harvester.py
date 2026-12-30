@@ -74,6 +74,7 @@ from typing import Final, Literal, cast
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
 from swarmlab.contracts.ledger_import import file_view
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
+from swarmlab.contracts.telemetry_stream import StreamCheck
 from swarmlab.core.relay import witnessed_median
 from swarmlab.harness.reasoning import safe_reasoning
 from swarmlab.rlvr._bounded import (
@@ -1164,6 +1165,7 @@ class HarvestReport:
     """
 
     runs_scanned: int = 0
+    runs_without_gap_tracking: int = 0
     records_written: int = 0
     sft_positive: int = 0
     rlvr_positive: int = 0
@@ -1183,6 +1185,7 @@ class HarvestReport:
         return {
             "schema_version": self.schema_version,
             "runs_scanned": self.runs_scanned,
+            "runs_without_gap_tracking": self.runs_without_gap_tracking,
             "quarantined": self.quarantined,
             "quarantined_descendants": self.quarantined_descendants,
             "unknown_parents": self.unknown_parents,
@@ -1206,6 +1209,7 @@ class _MutableCounters:
     sft_positive: int = 0
     rlvr_positive: int = 0
     rlvr_negative: int = 0
+    runs_without_gap_tracking: int = 0
     duplicates_skipped: Counter[str] = field(default_factory=Counter[str])
     rejected_vacuous: Counter[str] = field(default_factory=Counter[str])
     rejected_unverified: Counter[str] = field(default_factory=Counter[str])
@@ -1230,6 +1234,7 @@ class _MutableCounters:
 
         return HarvestReport(
             runs_scanned=self.runs_scanned,
+            runs_without_gap_tracking=self.runs_without_gap_tracking,
             quarantined=self.quarantined,
             quarantined_descendants=self.quarantined_descendants,
             unknown_parents=self.unknown_parents,
@@ -1339,6 +1344,7 @@ class _TelemetryIndex:
     def __init__(self) -> None:
         self.run_id: str | None = None
         self.has_multiple_runs: bool = False
+        self.tracked: bool = False
         self.attempt_to_rollout: dict[str, str] = {}
         self.rollout_to_attempt: dict[str, str] = {}
         self.ambiguous_rollouts: set[str] = set()
@@ -2381,6 +2387,7 @@ def _load_telemetry(
     attempt_run_ids: dict[str, set[str]] = {}
     model_candidates: dict[str, set[str]] = {}
     seen_event_run_ids: set[str] = set()
+    checks: dict[str | None, StreamCheck] = {}
     total_event_bytes = 0
 
     try:
@@ -2591,6 +2598,10 @@ def _load_telemetry(
 
                         row_run_id = _as_nonempty_str(row_run_raw)
                         ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
+                        # The column first: the store numbers events by it. None is one stream.
+                        checks.setdefault(row_run_id or ev_run_id, StreamCheck()).add(
+                            seq, kind_raw, payload
+                        )
                         if (
                             row_run_id is not None
                             and ev_run_id is not None
@@ -2699,6 +2710,17 @@ def _load_telemetry(
         raise ValueError(f"{db_path.name}: telemetry value exceeds maximum byte limit") from exc
     except sqlite3.DatabaseError as exc:
         raise ValueError("unreadable telemetry database") from exc
+
+    streams = [
+        check
+        for stream_id, check in checks.items()
+        if stream_id is None or expected_run_id in (None, stream_id)
+    ]
+    for check in streams:
+        # A lost event may have named a model that must not be trained on.
+        if check.gap or (check.lifecycle and check.fault()):
+            raise ValueError(f"{db_path.name}: {check.fault()}")
+    index.tracked = bool(streams) and all(check.tracked for check in streams)
 
     if index.run_id is None and not index.has_multiple_runs:
         if len(seen_event_run_ids) == 1:
@@ -3430,6 +3452,7 @@ def _harvest_single_run(
     counters.quarantine.run = f"run:{counters.runs_scanned}"
     status = _load_status_metadata(run_dir, counters)
     telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
+    counters.runs_without_gap_tracking += not telemetry.tracked
     journals = _load_journals(run_dir, counters)
 
     ledger_root = run_dir / "ledger"

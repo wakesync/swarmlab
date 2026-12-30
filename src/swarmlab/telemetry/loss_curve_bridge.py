@@ -44,6 +44,10 @@ Decisions are derived from budget stops, overruns, vacuous oracles, plateaus and
 below E4. An item depends only on the events that triggered it. It stays the same item while the run
 goes on, so a decision receipt copied earlier still applies.
 
+The page counts two kinds of runs that may lack events. A run without a finish still goes on or was
+cut off, so its curve is partial. A run that may hide lost events was not shown to be recorded with
+gap tracking (``contracts/telemetry_stream.py``). A run that crashed and was restarted is refused.
+
 Any problem refuses the whole page. Errors never repeat file content.
 """
 
@@ -75,6 +79,8 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.models import receipt_evidence_supported, verify_receipt_signature
+from swarmlab.contracts.secret_guard import detect_credential
+from swarmlab.contracts.telemetry_stream import check_stream
 from swarmlab.telemetry.loss_curve_inbox import (
     MAX_POINTS,
     MAX_POINTS_PER_SERIES,
@@ -126,8 +132,10 @@ from swarmlab.telemetry.phase1_packager import (
     strict_object,
 )
 from swarmlab.telemetry.schema import EventKind, SourceRuntime, SwarmEvent
+from swarmlab.telemetry.scrubber import find_leaks
 
 MAX_RUNS = 16
+MAX_SOURCE = 600  # The limit of ``LossCurveDashboard.source``.
 PLATEAU_ATTEMPTS = 10
 UNVERIFIED_PASSES = 3
 OVERRUN_RATIO = 1.01  # The last calls before a stop may pass the cap by a little.
@@ -330,13 +338,14 @@ class _Trace:
     rollouts: dict[str, _Rollout] = field(default_factory=dict[str, _Rollout])
     segments: list[_Segment] = field(default_factory=list[_Segment])
     finished: SwarmEvent | None = None
+    tracked: bool = False
 
     def add(self, event: SwarmEvent) -> None:
         data, name, role = cast(Payload, event.payload), event.payload.get("event"), self.role
+        self.finished = None  # Only a finish in the last row ends the run.
         if event.kind is EventKind.RUN_LIFECYCLE:
             if data.get("phase") == "started":
                 self.segments.append(_Segment(event, _amount(data, "max_budget_usd", role)))
-                self.finished = None
             elif data.get("phase") == "finished":
                 self.finished = event
             return
@@ -493,6 +502,10 @@ def _with_events(run: _Run, events: Events) -> _Run:
     for event in events.rows:
         _time(event.ts_ms, run.trace.role)  # Refuses times that arithmetic cannot hold.
         run.trace.add(event)
+    stream = check_stream((e.seq, e.kind.value, e.payload) for e in events.rows)
+    if stream.restarted:
+        raise BridgeError(f"{run.trace.role}: {stream.fault()}")
+    run.trace.tracked = stream.tracked
     run.last_ms = max(event.ts_ms for event in events.rows)
     return run
 
@@ -626,6 +639,8 @@ class _Rows:
     flying: int = 0
     flying_usd: float = 0.0
     ledger_only: int = 0
+    unfinished: int = 0
+    untracked: int = 0
     bare: int = 0
 
     def metric(self, run: _Run, problem_id: str) -> MetricSpec:
@@ -693,6 +708,8 @@ class _Rows:
             if not times:
                 raise BridgeError(f"{run.role}: no attempts")
             return times[0], times[-1]
+        self.unfinished += run.trace.finished is None
+        self.untracked += not run.trace.tracked
         self._from_trace(run, run.trace)
         if len(self.rows) == before:
             raise BridgeError(f"{run.role}: no finished attempts yet")
@@ -1107,6 +1124,20 @@ def _notes(rows: _Rows, dropped: Mapping[str, int]) -> Iterator[str]:
     yield from unpinned_note(rows.proofs.named, rows.proofs.pubkeys)
 
 
+def _with_warnings(rows: _Rows, source: str, notes: Sequence[str]) -> str:
+    """Add what the telemetry cannot show. The operator's own words give way, visibly."""
+    if rows.unfinished:
+        notes = [*notes, f"Partial runs: {rows.unfinished}."]
+    if rows.untracked:
+        notes = [*notes, f"May hide lost events: {rows.untracked} runs."]
+    room = MAX_SOURCE - len(" ".join(["", *notes]))
+    if len(source) > room:
+        if find_leaks(source) or detect_credential(source) is not None:
+            raise BridgeError("source: holds a credential or an identifier not for publication")
+        source = f"{source[: max(0, room - 3)].rpartition(' ')[0].rstrip()}..."
+    return " ".join([source, *notes])
+
+
 def collect(
     runs: Sequence[RunInput],
     goals: Mapping[EpisodeKind, Goal],
@@ -1170,13 +1201,18 @@ def collect(
         raise BridgeError("as-of: needs a timezone")
     if as_of < latest:
         raise BridgeError("as-of: earlier than the latest time in the inputs")
+    notes = list(_notes(rows, dropped))
     try:
-        return LossCurveDashboard(
+        board = LossCurveDashboard(
             title=title,
-            source=" ".join([source, *_notes(rows, dropped)]),
+            source=" ".join([source, *notes]),
             as_of=as_of,
             series=series,
             inbox=decisions,
+        )
+        # Only now, so that an invalid source is refused and not shortened into a valid one.
+        return LossCurveDashboard.model_validate(
+            {**dict(board), "source": _with_warnings(rows, source, notes)}
         )
     except ValidationError as error:
         raise BridgeError(f"dashboard: {_reason(error, LossCurveDashboard)}") from None

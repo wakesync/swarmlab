@@ -575,6 +575,7 @@ def test_replay_binding(tmp_path: Path, kind: str, field: str) -> None:
     run = ReplayRun(tmp_path)
     scores = [2.0, 2.01, 2.02]
     run.add(scores, [1, 2, 3], verdict_at=4)
+    run.event("run.lifecycle", 0, phase="finished")
     script = run_path("scripts/replay_witness_rules.py")
     assert script["load"](tmp_path).batches[0].values == scores
     # Change only the stored submission or envelope, never the signed receipts.

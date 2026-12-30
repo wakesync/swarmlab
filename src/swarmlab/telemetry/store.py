@@ -2,7 +2,8 @@
 
 ``TelemetryStore`` is the coordinator-side firehose sink. It allocates a strict
 monotonic per-run ``seq`` (1, 2, 3, ...) inside an ``IMMEDIATE`` transaction so
-concurrent writers on the same database never observe gaps or duplicates.
+concurrent writers on the same database never collide or repeat a number. A gap is
+deliberate: the writer lost events there (see ``contracts/telemetry_stream.py``).
 Every stored row keeps its canonical event JSON and ``event_sha256``; reads
 re-validate the digest, so on-disk tampering surfaces as an error.
 """
@@ -16,7 +17,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Generator, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -103,7 +104,8 @@ class TelemetryStore:
             resolved_parent.mkdir(parents=True, exist_ok=True)
             connect_path = str(resolved_target)
         # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
-        self._conn = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
+        self._db = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
+        self._broken = False  # Set for good if a failed append could not be undone.
         try:
             # Simultaneous first opens can return SQLITE_BUSY during the WAL switch
             # without invoking SQLite's normal busy handler.
@@ -129,6 +131,13 @@ class TelemetryStore:
             raise
 
     @property
+    def _conn(self) -> sqlite3.Connection:
+        """The only way to the connection, so that nothing uses it once it is broken."""
+        if self._broken:
+            raise TelemetryStoreError("store is unusable: a failed append could not be undone")
+        return self._db
+
+    @property
     def path(self) -> Path:
         """Filesystem path of the SQLite database."""
         return self._path
@@ -141,8 +150,9 @@ class TelemetryStore:
         return None if row is None else row[0]
 
     def close(self) -> None:
-        """Close the underlying connection."""
-        self._conn.close()
+        """Close the underlying connection. On a broken store an ordinary error is not raised."""
+        with suppress(Exception) if self._broken else nullcontext():
+            self._db.close()
 
     def __enter__(self) -> Self:
         return self
@@ -208,8 +218,18 @@ class TelemetryStore:
         agent_id: str | None = None,
         cohort: str | None = None,
         model_id: str | None = None,
+        lost: int = 0,
+        opening: bool = False,
     ) -> SwarmEvent:
-        """Allocate the next ``seq`` for ``run_id``, hash, persist, and return the event."""
+        """Allocate the next ``seq`` for ``run_id``, hash, persist, and return the event.
+
+        ``lost`` leaves that many numbers unused: the gap is the lasting mark of lost events.
+        ``opening`` is for the first event of a writer. It leaves one more number unused if the
+        run's last event is not a finish, because an earlier writer may have lost events or may
+        still be writing. The width of a gap is no exact count.
+        """
+        if type(lost) is not int or not 0 <= lost <= MAX_INT64:
+            raise TelemetryStoreError("lost must be an int between 0 and MAX_INT64")
         if (
             type(tick) is bool
             or type(ts_ms) is bool
@@ -218,13 +238,15 @@ class TelemetryStore:
         ):
             raise TelemetryStoreError("integer field out of bounds")
         standalone = not self._conn.in_transaction
-        if standalone:
-            self._conn.execute("BEGIN IMMEDIATE")
         try:
+            if standalone:
+                self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
-            seq = 1 if row is None else int(row[0])
+            seq = (1 if row is None else int(row[0])) + lost
+            if opening and self._unfinished(run_id):
+                seq += 1
             if seq < 1 or seq >= MAX_INT64:
                 raise TelemetryStoreError("sequence limit exceeded")
             event = build_event(
@@ -244,7 +266,7 @@ class TelemetryStore:
             if len(event_json.encode("utf-8")) > MAX_EVENT_JSON_BYTES:
                 raise TelemetryStoreError("event payload exceeds byte limit")
             if row is None:
-                self._conn.execute("INSERT INTO runs (run_id, next_seq) VALUES (?, 2)", (run_id,))
+                self._conn.execute("INSERT INTO runs VALUES (?, ?)", (run_id, seq + 1))
                 self._conn.execute(
                     "INSERT INTO run_provenance VALUES (?, ?, NULL)",
                     (run_id, SourceRuntime.SWARMLAB_FIRECRACKER.value),
@@ -265,13 +287,45 @@ class TelemetryStore:
                     event.event_sha256,
                 ),
             )
+            if standalone:
+                self._conn.execute("COMMIT")
         except BaseException:
             if standalone:
-                self._conn.execute("ROLLBACK")
+                self._undo()
             raise
-        if standalone:
-            self._conn.execute("COMMIT")
         return event
+
+    def _unfinished(self, run_id: str) -> bool:
+        """Whether the run has events and the last one is not the finish of a runner."""
+        row = self._conn.execute(
+            "SELECT event_json, event_sha256 FROM events WHERE run_id = ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        last = self._decode(row[0], row[1], expected_run_id=run_id)
+        return last.kind is not EventKind.RUN_LIFECYCLE or last.payload.get("phase") != "finished"
+
+    def _undo(self) -> None:
+        """End a failed standalone append, or give up the store.
+
+        Otherwise every later append would join the open transaction and vanish with it. After
+        some errors SQLite has already rolled back by itself.
+
+        The caller then raises the cause. An ordinary error in here never replaces it. A new
+        KeyboardInterrupt or SystemExit does, with the cause as its context, and leaves the store
+        unusable.
+        """
+        self._broken = True  # Before anything that can fail, and lifted only after success.
+        try:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+        except Exception:
+            with suppress(Exception):
+                self._db.close()  # Discards the transaction.
+        else:
+            self._broken = False
 
     @staticmethod
     def _decode(

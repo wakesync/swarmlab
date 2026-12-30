@@ -234,7 +234,8 @@ GOALS = {EpisodeKind.REPEAT: m.Goal(0.0), EpisodeKind.TRANSFER: m.Goal(0.0)}
 def collect(*runs: Run | m.RunInput, **options: Any) -> LossCurveDashboard:
     given = [r if isinstance(r, m.RunInput) else m.RunInput(r.path) for r in runs]
     goals = options.pop("goals", GOALS)
-    return m.collect(given, goals, title="Live", source="Test runs.", **options)
+    options = {"source": "Test runs."} | options
+    return m.collect(given, goals, title="Live", **options)
 
 
 def refused(match: str, *runs: Run | m.RunInput, **options: Any) -> None:
@@ -1052,3 +1053,105 @@ def test_reads_what_the_fleet_runner_writes(tmp_path: Path, workers: list[FakeWo
     assert usd is not None and abs(usd - 0.06) < 1e-9
     assert series.total_cost(TOKENS) == 660
     assert not board.inbox.items
+
+
+# Lost telemetry ------------------------------------------------------------
+
+LIFE = "run.lifecycle"
+TRACKED: dict[str, Any] = {"phase": "started", "max_budget_usd": 50.0, "gap_tracking": 1}
+HIDES = "May hide lost events: 1 runs."
+
+
+@pytest.fixture
+def tracked(run: Run) -> Run:
+    """A run whose runner leaves gaps. The other fixtures write a start from before that."""
+    run.db.unlink()
+    run.emit(LIFE, TRACKED)
+    return run
+
+
+def test_page_says_what_the_recording_cannot_show(tracked: Run, tmp_path: Path) -> None:
+    tracked.episode(6.0)
+    assert "Partial runs: 1." in collect(tracked).source
+    tracked.finish()
+
+    def page(*runs: Run) -> str:
+        return collect(*runs, witness_pubkeys=(KEY,)).source
+
+    assert page(tracked) == "Test runs."
+    old = Run(tmp_path, "old", arm="other", at=500)
+    old.episode(5.0)
+    old.finish()
+    assert page(tracked, old) == f"Test runs. {HIDES}"
+    tracked.emit(LIFE, {**TRACKED, "gap_tracking": True}, None)
+    tracked.finish()
+    assert page(tracked) == f"Test runs. {HIDES}"
+
+
+def test_a_finish_counts_only_as_the_last_row(tracked: Run) -> None:
+    tracked.episode(6.0)
+    tracked.finish("cluster budget exhausted")
+    assert items(collect(tracked), "budget-stop")
+    tracked.emit("metric.sample", {"event": "noise"})
+    board = collect(tracked)
+    assert "Partial runs: 1." in board.source and not items(board, "budget-stop")
+    assert len(board.series[0].points) == 1
+
+
+def test_crash_and_restart_is_refused_and_a_clean_restart_is_not(tracked: Run) -> None:
+    tracked.episode(6.0)
+    tracked.finish()
+    tracked.emit(LIFE, TRACKED)
+    tracked.episode(5.0)
+    assert len(collect(tracked).series[0].points) == 2
+    tracked.emit(LIFE, TRACKED)
+    tracked.episode(4.0)
+    tracked.finish()
+    refused("telemetry_incomplete: restarted without a finish", tracked)
+
+
+@pytest.mark.parametrize("length", [400, 491, 492, 521, 522, 600])
+def test_new_warnings_never_refuse_a_page_that_was_valid(run: Run, length: int) -> None:
+    run.episode(6.0)
+    run.finish()
+    source = ("word " * 120)[: length - 1] + "x"
+    # The fixture's keys are not pinned, which already takes some of the room.
+    before = "Witness keys are not pinned: 1 receipts above E2 are signed by unchecked keys."
+    if len(f"{source} {before}") > 600:
+        refused("at most 600 characters", run, source=source)
+        pinned = collect(run, source=source, witness_pubkeys=(KEY,)).source
+        assert len(pinned) <= 600 and pinned.endswith(f"... {HIDES}" if length == 600 else HIDES)
+        return
+    text = collect(run, source=source).source
+    assert len(text) <= 600 and text.endswith(f"{before} {HIDES}")
+    fits = len(f"{source} {before} {HIDES}") <= 600
+    assert text.startswith(f"{source} Witness" if fits else source[:400])
+    assert ("... Witness" in text) is not fits
+
+
+def test_the_warnings_fit_beside_every_other_note() -> None:
+    proofs = m._Proofs(())
+    proofs.unsigned_failures = 2048
+    rows = m._Rows({}, proofs, flying=2048, flying_usd=1e15, ledger_only=16, bare=16)
+    notes = list(m._notes(rows, {"usd": 16, "tokens": 16, "wall_s": 16}))
+    notes.append(
+        "Witness keys are not pinned: 2048 receipts above E2 are signed by unchecked keys."
+    )
+    rows.unfinished = rows.untracked = 16
+    room = 600 - len(" ".join(["", *notes]))
+    assert room > 1
+    text = m._with_warnings(rows, ("ab " * 200)[: room - 1] + "x", notes)
+    assert len(text) <= 600 and all(note in text for note in notes)
+    assert "Partial runs: 16." in text and "May hide lost events: 16 runs." in text
+
+
+def test_shortening_hides_neither_a_leak_nor_an_invalid_source(run: Run) -> None:
+    run.episode(6.0)
+    run.finish()
+    secret = "_".join(["ghp", "a1B2" * 9])
+    for source, reason in (
+        (f"{'word ' * 111}{secret}", "credential"),
+        (f"{'word ' * 113}bad\u200bword", "control or invisible"),
+        (f"{'word ' * 113}word ", "trailing space"),
+    ):
+        refused(reason, run, source=source, witness_pubkeys=(KEY,))

@@ -646,6 +646,12 @@ def test_saved_replicates_are_countable_metric_samples() -> None:
     assert (out["name"], out["value"], out["reason"]) == ("witness_saved", 1.0, "quorum_lost")
 
 
+EVENTS_TABLE = (
+    "CREATE TABLE events (run_id TEXT, seq INTEGER PRIMARY KEY, kind TEXT, event_json TEXT)"
+)
+ADD_EVENT = "INSERT INTO events (run_id, kind, event_json) VALUES ('run', ?, ?)"
+
+
 class ReplayRun:
     """A small recorded run whose receipt, screen and verdict times are chosen by the test."""
 
@@ -663,7 +669,7 @@ class ReplayRun:
                 baseline_metric=1.0,
             )
         )
-        self.sql("telemetry.sqlite", "CREATE TABLE events (kind TEXT, event_json TEXT)")
+        self.sql("telemetry.sqlite", EVENTS_TABLE)
         # Applied by ``report``: the ledger rejects edited receipts while still publishing.
         self.edits: dict[str, dict[str, object]] = {}
 
@@ -676,7 +682,7 @@ class ReplayRun:
 
     def event(self, kind: str, at: float, **payload: object) -> None:
         body = json.dumps({"ts_ms": at * 1000, "payload": payload})
-        self.sql("telemetry.sqlite", "INSERT INTO events VALUES (?, ?)", kind, body)
+        self.sql("telemetry.sqlite", ADD_EVENT, kind, body)
 
     def add(
         self,
@@ -723,6 +729,7 @@ class ReplayRun:
             ((raw,),) = self.sql(self.LEDGER, "SELECT body FROM records WHERE id=?", receipt_id)
             body = json.dumps({**json.loads(raw), **edit}).encode()
             self.sql(self.LEDGER, "UPDATE records SET body=? WHERE id=?", body, receipt_id)
+        self.event("run.lifecycle", 0, phase="finished")
         script = runpy.run_path("scripts/replay_witness_rules.py")
         return script["report"](script["load"](self.root), list(allowances))
 
@@ -846,6 +853,7 @@ def test_replay_reads_one_snapshot_during_a_publication(
 ) -> None:
     run = ReplayRun(tmp_path)
     run.add([2.0, 2.01, 2.02], [1, 2, 3], verdict_at=4)
+    run.event("run.lifecycle", 0, phase="finished")
     script = runpy.run_path("scripts/replay_witness_rules.py")
     # ``run.report`` edits the receipts, and then the rival could not publish.
     before = script["report"](script["load"](tmp_path), [])
@@ -894,7 +902,7 @@ def test_replay_script_reports_savings_and_lost_wins(tmp_path: Path) -> None:
     small = _make_outcome(runner, "a.rs", scores=[2.03, 2.03, 2.03, 2.03], score=2.03)
     screens = ((win, 2.0, 1.0), (lost, 3.0, 2.0), (small, 2.001, 2.0))
     with sqlite3.connect(tmp_path / "telemetry.sqlite") as db:
-        db.execute("CREATE TABLE events (kind TEXT, event_json TEXT)")
+        db.execute(EVENTS_TABLE)
         for outcome, metric, reference in screens:
             assert outcome.attempt is not None and outcome.receipt is not None
             attempt_id = outcome.attempt.attempt_id
@@ -915,9 +923,10 @@ def test_replay_script_reports_savings_and_lost_wins(tmp_path: Path) -> None:
                 ("oracle.verdict", max(ends), verdict),
             ):
                 db.execute(
-                    "INSERT INTO events VALUES (?, ?)",
+                    ADD_EVENT,
                     (kind, json.dumps({"ts_ms": ts_ms, "payload": payload})),
                 )
+        db.execute(ADD_EVENT, ("run.lifecycle", '{"payload": {"phase": "finished"}}'))
     db.close()
     script = runpy.run_path("scripts/replay_witness_rules.py")
     hill = script["load"](tmp_path)
@@ -963,3 +972,40 @@ def test_replay_needs_proof_for_an_oracle_label(
     body = json.dumps({**json.loads(raw), "evidence_floor": floor}).encode()
     run.sql(run.LEDGER, "UPDATE niches SET body=?", body)
     assert run.report()["promotions"] == promotions
+
+
+@pytest.mark.parametrize(
+    ("streams", "fault"),
+    [
+        ({"a": [(1, "started"), (2, "finished")], "b": [(1, "started"), (2, "finished")]}, ""),
+        # Together these have as many rows as their highest number.
+        ({"a": [(1, "started"), (3, "finished")], "b": [(1, "finished")]}, "events are missing"),
+        ({"a": [(1, "finished")], "b": [(2, "finished")]}, "events are missing"),
+        ({"a": [(1, "started"), (2, "finished")], "b": [(1, "started")]}, "no finish"),
+        ({"a": [(1, "started"), (2, "started"), (3, "finished")]}, "restarted"),
+        ({"a": [(1, "finished"), (2, None)]}, "no finish"),
+        ({}, "no finish"),
+    ],
+)
+def test_replay_wants_every_run_to_be_whole(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    streams: dict[str, list[tuple[int, str | None]]],
+    fault: str,
+) -> None:
+    path = tmp_path / "telemetry.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, kind TEXT, event_json TEXT)")
+        for run, stream in streams.items():
+            for seq, phase in stream:
+                kind = "run.lifecycle" if phase else "vm.lifecycle"
+                body = json.dumps({"payload": {"phase": phase}})
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?)", (run, seq, kind, body))
+    db.close()
+    read = runpy.run_path("scripts/replay_witness_rules.py")["_events"]
+    if fault:
+        with pytest.raises(ValueError, match=f"telemetry_incomplete: .*{fault}"):
+            read(path)
+    else:
+        assert read(path) == ({}, {})
+        assert "gap tracking" in capsys.readouterr().err
