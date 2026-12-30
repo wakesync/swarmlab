@@ -94,7 +94,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, cast
 
-from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.contracts import MetricDirection, Verdict
 from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.harness.live_agent import openai_tool_schemas
 from swarmlab.harness.reasoning import request_messages, safe_reasoning
@@ -125,7 +125,6 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_NOISE_FLOOR_RATIO,
     KEY_CHECK_NOTES,
     KEY_CHECKS,
-    METADATA_KEYS,
     PROVENANCE_KEYS,
     DirectionKind,
     KeyCheck,
@@ -136,6 +135,7 @@ from swarmlab.rlvr.trace_harvester import (
     is_gym_quarantined,
     key_check_summary,
     merge_metadata,
+    redact_trace_row,
     require_witness_keys,
     trace_evidence,
     weakest_key_check,
@@ -644,8 +644,7 @@ def _parse_and_validate_record(
     has_lineage = (
         root_attempt_id is not None or parent_attempt_id is not None or bool(lineage_attempt_ids)
     )
-    raw_patch = cast(str, obj["patch_diff"])
-    patch_diff = _defensive_redact(raw_patch, extra_secrets)
+    witness_meta, patch_diff, evidence = redact_trace_row(obj, evidence, extra_secrets)
 
     tool_trace_list: list[dict[str, object]] = []
     for entry in cast(list[dict[str, object]], obj["tool_trace"]):
@@ -664,21 +663,6 @@ def _parse_and_validate_record(
             cleaned_dict["reasoning_content"] = reasoning
         tool_trace_list.append(cleaned_dict)
 
-    raw_witness_meta = cast(dict[str, object], obj["witness_meta"])
-    security_acceptance = cast(bool, raw_witness_meta["security_acceptance"])
-    cleaned_meta_obj = _defensive_redact_obj(raw_witness_meta, extra_secrets)
-    witness_meta = _as_dict(cleaned_meta_obj)
-    if witness_meta is None:
-        raise ValueError("redacted witness_meta is not a JSON object")
-    # ``check_trace_row`` compared the raw values. Redaction can still change or drop one.
-    top = {k: _defensive_redact_obj(obj[k], extra_secrets) for k in METADATA_KEYS if k in obj}
-    merge_metadata(witness_meta, top, METADATA_KEYS)
-    witness_meta["security_acceptance"] = security_acceptance
-
-    evidence_level, key_check = evidence.level, evidence.key_check
-    if patch_diff != raw_patch:  # The proof is for text that this corpus does not hold.
-        evidence_level, key_check = min(evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
-
     return _ParsedTrace(
         record_id=record_id,
         run_id=run_id,
@@ -689,10 +673,10 @@ def _parse_and_validate_record(
         base_sha=opt_text("base_sha"),
         split=cast(SplitKind, obj["split"]),
         verdict=cast(str, obj["verdict"]),
-        evidence_level=evidence_level,
+        evidence_level=evidence.level,
         replicates=cast(int, obj["replicates"]),
         promoted=cast(bool, obj["promoted"]),
-        security_acceptance=security_acceptance,
+        security_acceptance=cast(bool, witness_meta["security_acceptance"]),
         metric=opt_float("metric"),
         baseline_metric=opt_float("baseline_metric"),
         delta_pct=opt_float("delta_pct"),
@@ -706,7 +690,7 @@ def _parse_and_validate_record(
         root_attempt_id=root_attempt_id,
         lineage_attempt_ids=lineage_attempt_ids,
         has_lineage=has_lineage,
-        key_check=key_check,
+        key_check=evidence.key_check,
         fits=evidence.fits,
     )
 

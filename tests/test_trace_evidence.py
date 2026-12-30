@@ -846,6 +846,7 @@ def test_append_counts_no_positive_row_that_the_bridge_refuses(
     Covers each top-level and witness_meta field of a fresh positive row and ``OPTIONAL``.
     Not covered: fields inside receipts and tool steps, changes to several fields at once,
     negative rows, duplicates and strict mode. "used" means that no gate refused the row.
+    Redaction, by default and with configured secrets, has its own comparison below.
     """
 
     def no_sync(_fd: int) -> None:
@@ -907,6 +908,73 @@ def test_append_counts_no_positive_row_that_the_bridge_refuses(
         assert not stricter  # Rows from before both fields always stay.
 
 
+@pytest.mark.parametrize("kind", ["pinned", "unpinned", "unsigned", "empty", "old"])
+def test_append_and_bridge_agree_after_redaction(tmp_path: Path, kind: str) -> None:
+    """Compare both readers of a stored row under the same redaction.
+
+    Covers default redaction of the model names, and each top-level and witness_meta text as
+    a configured secret, on its own and once from a file. Not covered: secrets that match
+    field names or fixed words of the output, for which the bridge stops as a whole, and
+    several secrets at once.
+    """
+    row, keys = _kinds(tmp_path)[kind]
+    signed = kind in ("pinned", "unpinned")
+    meta = {**row["witness_meta"], "provider_model": "valid-model", "served_model": ""}
+    row = {**row, "witness_meta": meta, "model_id": "some-model"}
+    empty, out, secrets = tmp_path / "empty", tmp_path / "out.jsonl", tmp_path / "secrets"
+    empty.mkdir()
+
+    def compare(changed: Row, **redaction: Any) -> tuple[int | None, str]:
+        out.write_text(json.dumps(changed) + "\n")
+        before = out.read_bytes()
+        config = HarvestConfig(trusted_keys=keys, **redaction)
+        try:
+            report = harvest_to_jsonl([empty], out, config, append_dedup=True)
+            count = sum(report.witness_key_checks.values())
+        except ValueError:
+            count = None
+            assert out.read_bytes() == before
+        else:  # The text stays. Only a known loss may be marked, as without redaction.
+            (kept,) = _read_jsonl(out)
+            assert {**kept, "provenance_incomplete": None} == {
+                **changed,
+                "provenance_incomplete": None,
+            }
+        policy: Row = {"min_evidence_level": 0, "min_replicates": 1, "trusted_keys": keys}
+        try:
+            summary, _, _ = corpus(tmp_path / "corpus", changed, **policy, **redaction)
+        except ValueError as exc:
+            assert "unsafe serialized" in str(exc)
+            return count, "stopped"
+        if summary["records_valid"] != 1:
+            return count, "invalid"
+        return count, "limit" if summary["rejected_gate"] or summary["rejected_vacuous"] else "used"
+
+    refused = 0 if kind == "old" else None
+    assert compare(row) == (1, "used")  # A normal provider beside a blank served name.
+    for changed in (
+        {**row, "provider_model": "other-model"},
+        {**row, "witness_meta": {**meta, "provider_model": "model@example.invalid"}},
+    ):
+        assert compare(changed) == (refused, "invalid")
+    named = {**meta, "provider_model": "model@example.invalid", "served_model": "valid-model"}
+    assert compare({**row, "witness_meta": named}) == (1, "used")
+    # Redaction makes two different names equal. The raw contradiction still counts.
+    hidden = {**row, "witness_meta": named, "provider_model": "other@example.invalid"}
+    assert compare(hidden) == (refused, "invalid")
+    secrets.write_text("valid-model\n")
+    assert compare(row, extra_secrets_files=(secrets,)) == (refused, "invalid")
+    # The bridge can use the changed patch, but no longer as proven.
+    count, result = compare(row, extra_secrets=("+new",))
+    assert count == (None if signed else 1) and result == ("limit" if keys else "used")
+    for text in {v for part in (row, meta) for v in part.values() if isinstance(v, str)}:
+        if text:
+            count, result = compare(row, extra_secrets=(text,))
+            assert not (count and result == "invalid"), text
+            assert not (count and keys and result == "limit"), text
+            assert count or text in ("valid-model", row["patch_diff"]), text
+
+
 @pytest.mark.parametrize("direction", MetricDirection)
 def test_append_compares_the_direction_with_the_problem(
     tmp_path: Path, direction: MetricDirection
@@ -961,6 +1029,29 @@ def test_a_pinned_row_that_lost_its_steps_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="lost its tool_trace"):
         harvest_to_jsonl([empty], out, HarvestConfig(trusted_keys=keys), append_dedup=True)
     assert out.read_bytes() == before
+
+
+def test_null_receipts_are_not_an_empty_list(tmp_path: Path) -> None:
+    row, _ = _kinds(tmp_path)["empty"]
+    assert (row["evidence_level"], row["witness_key_check"]) == (2, "unsigned")
+    empty, out = tmp_path / "empty", tmp_path / "out.jsonl"
+    empty.mkdir()
+    cases: list[tuple[Row, bool]] = [
+        ({"witness_receipts": []}, True),
+        ({"witness_receipts": None}, False),
+    ]
+    for change, valid in cases:
+        changed = {**row, **change}
+        out.write_text(json.dumps(changed) + "\n")
+        before = out.read_bytes()
+        if valid:
+            report = harvest_to_jsonl([empty], out, HarvestConfig(), append_dedup=True)
+            assert report.witness_key_checks["unsigned"] == 1
+        else:
+            with pytest.raises(ValueError):
+                harvest_to_jsonl([empty], out, HarvestConfig(), append_dedup=True)
+        assert out.read_bytes() == before
+        assert corpus(tmp_path / "corpus", changed)[0]["records_valid"] == valid
 
 
 @pytest.mark.parametrize("pins", [(), KEY])

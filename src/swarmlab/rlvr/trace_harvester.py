@@ -691,6 +691,36 @@ def trace_evidence(
     )
 
 
+class RedactedRow(NamedTuple):
+    witness_meta: dict[str, object]
+    patch_diff: str
+    evidence: TraceEvidence
+
+
+def redact_trace_row(
+    row: Mapping[str, object], evidence: TraceEvidence, extra_secrets: Sequence[str]
+) -> RedactedRow:
+    """What is left of a checked row after redaction. The one rule for all readers.
+
+    ``check_trace_row`` compared the raw values, but redaction can change or drop one of them.
+    Raise ``ValueError`` if the metadata is then invalid. If the patch changes, the receipts
+    are for a text that the reader does not have, so they prove nothing about it.
+    """
+
+    def redact(value: object) -> object:
+        return _redact_obj(value, extra_secrets, max_str_chars=sys.maxsize)
+
+    raw_meta = cast(dict[str, object], row["witness_meta"])
+    meta = cast(dict[str, object], redact(raw_meta))
+    merge_metadata(meta, {k: redact(row[k]) for k in METADATA_KEYS if k in row}, METADATA_KEYS)
+    meta["security_acceptance"] = raw_meta["security_acceptance"]
+    patch = redact_secrets(cast(str, row["patch_diff"]), extra_secrets)
+    if patch != row["patch_diff"]:
+        level = min(evidence.level, int(EvidenceLevel.LIMITED))
+        evidence = evidence._replace(level=level, key_check="unsigned")
+    return RedactedRow(meta, patch, evidence)
+
+
 def _repeats(values: Iterable[str | None]) -> bool:
     known = [value for value in values if value is not None]
     return len(set(known)) != len(known)
@@ -4858,7 +4888,7 @@ def _check_retained_row(
     """Check a row that an append keeps. Return its key check if it counts as positive.
 
     Rows are never rewritten. A row must be valid and confirm what it says under the current
-    keys and direction, as in the bridge. Otherwise the append is refused. The direction is
+    keys, direction and redaction, as in the bridge. Otherwise the append is refused. The direction is
     that of the config, else the one that the input states for the problem. Three kinds stay
     without counting if the bridge cannot use them: a row from before ``witness_receipts``
     and ``witness_key_check``, with neither, a row without receipts whose ``attempt_id`` was
@@ -4889,6 +4919,8 @@ def _check_retained_row(
         found = trace_evidence(row, cfg.trusted_keys, direction)
         if found.direction is not None and known - {found.direction}:
             raise ValueError(f"its direction {found.direction} contradicts that of the problem")
+        if redact_trace_row(row, found, cfg.extra_secrets).evidence != found:
+            raise ValueError("the current redaction changes its patch, so its proof is lost")
     except ValueError as exc:
         if not old:
             raise ValueError(f"{record} cannot be kept: {exc}") from exc
@@ -4991,6 +5023,8 @@ def harvest_to_jsonl(
         seen_ids.update(out_ids)
 
     cfg = config or HarvestConfig()
+    # Read secret files once, so that new and kept rows are redacted alike.
+    cfg = replace(cfg, extra_secrets=_resolve_effective_extras(cfg), extra_secrets_files=())
     traces = _collect_runs(run_dirs, cfg, seen_ids, counters)
     retained: list[str] = []
     for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True):
