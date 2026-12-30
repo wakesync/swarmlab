@@ -575,9 +575,15 @@ class CommitFault:
         return self.real.execute(sql, *args)
 
     def close(self) -> None:
+        if self.how == "stuck, never closes":
+            raise sqlite3.OperationalError("no close")
         self.real.close()
         if self.how == "stuck, close fails":
             raise sqlite3.OperationalError("no close")
+
+
+def no_connection(*args: Any, **kwargs: Any) -> Any:
+    raise sqlite3.OperationalError("cannot open a connection")
 
 
 @pytest.mark.parametrize(
@@ -588,6 +594,7 @@ class CommitFault:
         ("landed", [0, 1, 2]),  # Not appended a second time.
         ("stuck", [0]),
         ("stuck, close fails", [0]),
+        ("stuck, never closes", [0]),
     ],
 )
 def test_store_after_a_failed_commit(
@@ -597,18 +604,31 @@ def test_store_after_a_failed_commit(
         store.append("run", kind="llm.turn", tick=0, ts_ms=0, payload={"turn": turn})
 
     with TelemetryStore(tmp_path / "e.db") as store:
-        fault = CommitFault(store._conn, how)
-        monkeypatch.setattr(store, "_conn", fault)
+        real = store._conn
+        monkeypatch.setattr(store, "_db", CommitFault(real, how))
         append(0)
-        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        with monkeypatch.context() as patch, pytest.raises(sqlite3.OperationalError) as caught:
+            patch.setattr(sqlite3, "connect", no_connection)  # Cleaning up must not need one.
             append(1)
+        assert str(caught.value) == "disk I/O error"  # The cause, not what cleaning up hit.
         if how.startswith("stuck"):
-            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-                append(2)
-            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-                store.count_events("run")  # Must not show rows that were never committed.
+            uses: tuple[Callable[[], object], ...] = (
+                lambda: append(2),
+                lambda: append(3),
+                lambda: store.count_events("run"),  # Must not show rows that never landed.
+                lambda: store.latest_seq("run"),
+                lambda: list(store.iter_events("run")),
+                store.run_ids,
+                lambda: store.provenance("run"),
+                lambda: store.pragma("journal_mode"),
+                lambda: store.atomic_import("other", SourceRuntime.SYNTHETIC, None).__enter__(),
+            )
+            for use in uses:
+                with pytest.raises(TelemetryStoreError, match="store is unusable"):
+                    use()
         else:
             append(2)
+    real.close()
     assert stored(tmp_path / "e.db") == expected
 
 
@@ -722,7 +742,7 @@ def test_the_predecessor_is_read_in_the_transaction_of_the_first_append(
 
     def late_init(store: TelemetryStore, path: Path) -> None:
         init(store, path)
-        monkeypatch.setattr(store, "_conn", Late(store._conn))
+        monkeypatch.setattr(store, "_db", Late(store._conn))
 
     first = _TelemetryWriter(tmp_path / "e.db", "run")
     with monkeypatch.context() as patch:

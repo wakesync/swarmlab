@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Generator, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -104,7 +104,8 @@ class TelemetryStore:
             resolved_parent.mkdir(parents=True, exist_ok=True)
             connect_path = str(resolved_target)
         # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
-        self._conn = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
+        self._db = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
+        self._broken = False  # Set for good if a failed append could not be undone.
         try:
             # Simultaneous first opens can return SQLITE_BUSY during the WAL switch
             # without invoking SQLite's normal busy handler.
@@ -130,6 +131,13 @@ class TelemetryStore:
             raise
 
     @property
+    def _conn(self) -> sqlite3.Connection:
+        """The only way to the connection, so that nothing uses it once it is broken."""
+        if self._broken:
+            raise TelemetryStoreError("store is unusable: a failed append could not be undone")
+        return self._db
+
+    @property
     def path(self) -> Path:
         """Filesystem path of the SQLite database."""
         return self._path
@@ -143,7 +151,8 @@ class TelemetryStore:
 
     def close(self) -> None:
         """Close the underlying connection."""
-        self._conn.close()
+        with suppress(sqlite3.Error) if self._broken else nullcontext():
+            self._db.close()
 
     def __enter__(self) -> Self:
         return self
@@ -299,20 +308,20 @@ class TelemetryStore:
         return last.kind is not EventKind.RUN_LIFECYCLE or last.payload.get("phase") != "finished"
 
     def _undo(self) -> None:
-        """End a failed standalone append, or give up the connection.
+        """End a failed standalone append, or give up the store. The caller raises the cause.
 
         Otherwise every later append would join the open transaction and vanish with it. After
         some errors SQLite has already rolled back by itself.
         """
+        self._broken = True  # Before anything that can fail, and lifted only after success.
         try:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            # Closing discards the transaction. From here on every call raises.
-            failed, self._conn = self._conn, sqlite3.connect(":memory:")
-            self._conn.close()
-            with suppress(sqlite3.Error):
-                failed.close()
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+        except Exception:
+            with suppress(Exception):
+                self._db.close()  # Discards the transaction.
+        else:
+            self._broken = False
 
     @staticmethod
     def _decode(
