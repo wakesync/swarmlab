@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Generator, Iterator, Mapping
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -26,6 +26,7 @@ from pydantic import ValidationError
 
 from swarmlab.contracts.harness_policy import loads_strict_json
 from swarmlab.contracts.hashing import canonical_json
+from swarmlab.contracts.sqlite_cleanup import TransactionGuard
 from swarmlab.telemetry.limits import validation_message
 from swarmlab.telemetry.schema import (
     RUN_ID_PATTERN,
@@ -105,7 +106,7 @@ class TelemetryStore:
             connect_path = str(resolved_target)
         # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._db = sqlite3.connect(connect_path, isolation_level=None, timeout=30.0)
-        self._broken = False  # Set for good if a failed append could not be undone.
+        self._transactions = TransactionGuard()
         try:
             # Simultaneous first opens can return SQLITE_BUSY during the WAL switch
             # without invoking SQLite's normal busy handler.
@@ -133,8 +134,8 @@ class TelemetryStore:
     @property
     def _conn(self) -> sqlite3.Connection:
         """The only way to the connection, so that nothing uses it once it is broken."""
-        if self._broken:
-            raise TelemetryStoreError("store is unusable: a failed append could not be undone")
+        if self._transactions.broken:
+            raise TelemetryStoreError("store is unusable after failed rollback")
         return self._db
 
     @property
@@ -151,8 +152,7 @@ class TelemetryStore:
 
     def close(self) -> None:
         """Close the underlying connection. On a broken store an ordinary error is not raised."""
-        with suppress(Exception) if self._broken else nullcontext():
-            self._db.close()
+        self._transactions.close(self._db)
 
     def __enter__(self) -> Self:
         return self
@@ -190,8 +190,10 @@ class TelemetryStore:
             raise TelemetryStoreError("invalid run_id")
         if type(runtime) is not SourceRuntime:
             raise TelemetryStoreError("invalid source runtime")
-        self._conn.execute("BEGIN IMMEDIATE")
+        db = self._conn
+        self._transactions.check_idle(db)
         try:
+            db.execute("BEGIN IMMEDIATE")
             check_attestation(runtime, note)
             if self._conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
                 raise TelemetryStoreError("run already imported or has events")
@@ -200,9 +202,9 @@ class TelemetryStore:
                 "INSERT INTO run_provenance VALUES (?, ?, ?)", (run_id, runtime.value, note)
             )
             yield
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
+            db.execute("COMMIT")
+        except BaseException as cause:
+            self._transactions.undo(db, cause)
             raise
 
     def append(
@@ -237,10 +239,13 @@ class TelemetryStore:
             or (type(ts_ms) is int and ts_ms > MAX_INT64)
         ):
             raise TelemetryStoreError("integer field out of bounds")
-        standalone = not self._conn.in_transaction
+        db = self._conn
+        standalone = not db.in_transaction
+        # Keep BEGIN through COMMIT in this frame. An interrupted context manager
+        # handoff could leave the next append joining a doomed transaction.
         try:
             if standalone:
-                self._conn.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -288,10 +293,10 @@ class TelemetryStore:
                 ),
             )
             if standalone:
-                self._conn.execute("COMMIT")
-        except BaseException:
+                db.execute("COMMIT")
+        except BaseException as cause:
             if standalone:
-                self._undo()
+                self._transactions.undo(db, cause)
             raise
         return event
 
@@ -310,26 +315,6 @@ class TelemetryStore:
             or last.payload.get("phase") != "finished"
             or last.payload.get("replaced") is True
         )
-
-    def _undo(self) -> None:
-        """End a failed standalone append, or give up the store.
-
-        Otherwise every later append would join the open transaction and vanish with it. After
-        some errors SQLite has already rolled back by itself.
-
-        The caller then raises the cause. An ordinary error in here never replaces it. A new
-        KeyboardInterrupt or SystemExit does, with the cause as its context, and leaves the store
-        unusable.
-        """
-        self._broken = True  # Before anything that can fail, and lifted only after success.
-        try:
-            if self._db.in_transaction:
-                self._db.execute("ROLLBACK")
-        except Exception:
-            with suppress(Exception):
-                self._db.close()  # Discards the transaction.
-        else:
-            self._broken = False
 
     @staticmethod
     def _decode(

@@ -605,6 +605,9 @@ def _main() -> int:
     if expected_ppid <= 0:
         _write_stderr("internal subreaper shim invalid parent pid\n")
         return 127
+    if signal.getsignal(signal.SIGCHLD) is not signal.SIG_DFL:
+        _write_stderr("subreaper shim: SIGCHLD must be SIG_DFL for reliable child exit status\n")
+        return 126
     target_cmd = sys.argv[3:]
     self_pid = os.getpid()
     self_pgid = os.getpgid(0)
@@ -1009,6 +1012,15 @@ def _count_nul_entries_chunk(chunk: bytes, *, in_entry: bool, count: int) -> tup
     return count, in_entry
 
 
+def _require_child_exit_status() -> None:
+    # SIG_IGN or a handler can reap children early; Popen maps ECHILD to success.
+    # Never change the caller's process-wide signal disposition.
+    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) is not signal.SIG_DFL:
+        raise SwarmCIRunnerError(
+            "ignored_sigchld", "SIGCHLD must be SIG_DFL for reliable child exit status"
+        )
+
+
 def _run_git(
     args: Sequence[str],
     *,
@@ -1023,6 +1035,7 @@ def _run_git(
     so peak memory never exceeds ``max_bytes + 1`` per stream and oversized output
     or excessive NUL-delimited entries terminate and reap the git child immediately.
     """
+    _require_child_exit_status()
     clean_timeout = _require_finite_float(
         timeout_s,
         "git_timeout_s",
@@ -2087,6 +2100,7 @@ def run_command_bounded(
     run_context: RunContext | None = None,
 ) -> BoundedCommandOutcome:
     """Run ``command`` in its own process group with hard timeout and bounded output capture."""
+    _require_child_exit_status()
     clean_cmd = _validate_command_tokens(command, "command")
     clean_timeout = _require_finite_float(
         timeout_s,

@@ -469,9 +469,9 @@ def test_board_failure_stops_before_its_number_is_claimable(
     at_stop: list[int] = []
     stop = runner.stop
 
-    def traced_stop(reason: str = "stopped", *, cancel_replays: bool = False) -> None:
+    def traced_stop(reason: str = "stopped", **kwargs: Any) -> None:
         at_stop.append(runner.summary.episodes_started)
-        stop(reason, cancel_replays=cancel_replays)
+        stop(reason, **kwargs)
 
     def board_open(*args: Any) -> Any:
         raise RuntimeError("board")
@@ -650,7 +650,7 @@ def test_failed_board_close_keeps_the_first_error(
         runner.run()
     assert board_rows(tmp_path) == (["failed"], [1])
     lease = episode_id(runner, 0)
-    assert f"Board lease {lease} was not closed: RuntimeError('close')" in caplog.messages
+    assert f"Board lease {lease} was not closed: RuntimeError" in caplog.messages
 
 
 def test_control_finished_episodes_release_their_board_leases(tmp_path: Path) -> None:
@@ -2281,7 +2281,7 @@ def test_refused_board_close_is_logged_with_its_lease(
             runner.run()
         assert caught.value is error
     lease = episode_id(runner, 0)
-    assert caplog.messages.count(f"Board lease {lease} was not closed: {error!r}") == 1
+    assert caplog.messages.count(f"Board lease {lease} was not closed: {type(error).__name__}") == 1
     assert board_rows(tmp_path) == (["active"], [0])
     check_released(runner)
 
@@ -2511,13 +2511,19 @@ def test_error_at_the_end_of_the_scout_phase_still_starts_the_fan_out(
     trace.check_no_leaks(runner)
 
 
-@pytest.mark.parametrize("slots", [2, 3])
-def test_daemon_goes_on_with_one_slot_less_after_the_scouts(tmp_path: Path, slots: int) -> None:
+@pytest.mark.parametrize(
+    ("slots", "late_return"), [(2, False), (3, False), (2, True)], ids=["2", "3", "late-return"]
+)
+def test_daemon_goes_on_with_one_slot_less_after_the_scouts(
+    tmp_path: Path, slots: int, late_return: bool
+) -> None:
     died: list[str] = []
 
     def admission(index: int, slot: str, attempt: int) -> str | None:
         if index == 1 and not died:
             died.append(slot)
+            if late_return:
+                assert runner._stop.wait(WAIT_S)
             raise KeyboardInterrupt("dead")
         if index >= 5 and died:
             runner.stop("signal")
@@ -2529,5 +2535,7 @@ def test_daemon_goes_on_with_one_slot_less_after_the_scouts(tmp_path: Path, slot
         run_unaided(runner)
     assert runner.summary.stop_reason == "signal"
     assert runner.summary.slot_failures == [f"{died[0]}: KeyboardInterrupt"]
-    assert episode_id(runner, 1) in {leg for leg, _ in trace.finished}
+    # A returned number is retried only until it starts or the run stops.
+    finished = sum(leg == episode_id(runner, 1) for leg, _ in trace.finished)
+    assert finished + runner._returned.count(1) == 1
     trace.check_no_leaks(runner)

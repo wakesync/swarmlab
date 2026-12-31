@@ -6,6 +6,7 @@ edge validation, and local dashboard:
 - ``swarmlab.mission.v1`` (:class:`MissionDocument`)
 - ``swarmlab.pulse.v1`` (:class:`PulseDocument`)
 - ``swarmlab.exhibit.v1`` (:class:`ExhibitDocument`)
+- ``swarmlab.exhibit-vocabulary.v1`` (:class:`PublicVocabulary`)
 
 It is pure: no subprocesses, no network I/O, and no filesystem writes.
 """
@@ -45,8 +46,10 @@ __all__ = [
     "MAX_MISSION_BYTES",
     "MAX_MISSION_CURVE_POINTS",
     "MAX_PULSE_BYTES",
+    "MAX_VOCABULARY_BYTES",
     "MISSION_SCHEMA_V1",
     "PULSE_SCHEMA_V1",
+    "VOCABULARY_SCHEMA_V1",
     "CountProgress",
     "CurvePoint",
     "CurveSeries",
@@ -61,6 +64,7 @@ __all__ = [
     "OpenItem",
     "PackCard",
     "PublicLeakError",
+    "PublicVocabulary",
     "PulseDocument",
     "PulseGateway",
     "PulseNodes",
@@ -74,12 +78,14 @@ __all__ = [
     "SpineEdge",
     "SpineNode",
     "VerticalCard",
+    "VocabularyEntry",
     "WorkStatus",
     "assert_public_safe",
     "canonical_mission_bytes",
     "mission_sha256",
     "parse_exhibit_document",
     "parse_mission_document",
+    "parse_public_vocabulary",
     "parse_pulse_document",
     "scan_public_payload",
 ]
@@ -87,10 +93,14 @@ __all__ = [
 MISSION_SCHEMA_V1: Final[Literal["swarmlab.mission.v1"]] = "swarmlab.mission.v1"
 PULSE_SCHEMA_V1: Final[Literal["swarmlab.pulse.v1"]] = "swarmlab.pulse.v1"
 EXHIBIT_SCHEMA_V1: Final[Literal["swarmlab.exhibit.v1"]] = "swarmlab.exhibit.v1"
+VOCABULARY_SCHEMA_V1: Final[Literal["swarmlab.exhibit-vocabulary.v1"]] = (
+    "swarmlab.exhibit-vocabulary.v1"
+)
 
 MAX_MISSION_BYTES: Final[int] = 512 * 1024
 MAX_PULSE_BYTES: Final[int] = 16 * 1024
 MAX_EXHIBIT_BYTES: Final[int] = 64 * 1024
+MAX_VOCABULARY_BYTES: Final[int] = 64 * 1024
 MAX_MISSION_CURVE_POINTS: Final[int] = 2_048
 
 _MAX_SCAN_DEPTH: Final[int] = 32
@@ -107,7 +117,7 @@ type Direction = Literal["minimize", "maximize"]
 
 type Sha256Hex = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 type Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
-type NodeAlias = Annotated[str, Field(pattern=r"^node-\d{2}$")]
+type NodeAlias = Annotated[str, Field(pattern=r"^node-(?:0[1-9]|[1-9][0-9])$")]
 type NonEmptyText = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
 
 _ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -559,6 +569,39 @@ class ExhibitDocument(_StrictRecord):
         return self
 
 
+class VocabularyEntry(_StrictRecord):
+    """Reviewed public label for one hashed name in a ``summary_only`` DVR bundle.
+
+    ``field`` is part of the hash, so a problem and a metric with the same name have
+    different ids. No other hashed field (nodes, agents, models) may be given a label.
+    """
+
+    field: Literal["problem_id", "name"]
+    id: Annotated[str, Field(pattern=r"^id-[0-9a-f]{24}$")]
+    # One line of printable ASCII: no control, bidi or look-alike characters.
+    label: Annotated[str, Field(pattern=r"^[!-~](?:[ -~]{0,78}[!-~])?$")]
+
+
+class PublicVocabulary(_StrictRecord):
+    """``swarmlab.exhibit-vocabulary.v1`` labels for the hashed names of one DVR bundle."""
+
+    schema_id: Literal["swarmlab.exhibit-vocabulary.v1"] = Field(
+        default=VOCABULARY_SCHEMA_V1, alias="schema"
+    )
+    entries: TupleOf[VocabularyEntry] = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _check_unique(self) -> Self:
+        if len({(e.field, e.id) for e in self.entries}) != len(self.entries):
+            raise ValueError("duplicate vocabulary id")
+        if len({(e.field, e.label) for e in self.entries}) != len(self.entries):
+            raise ValueError("two vocabulary ids share one label")
+        raw = canonical_mission_bytes(self)
+        if len(raw) > MAX_VOCABULARY_BYTES:
+            raise ValueError(f"public vocabulary exceeds {MAX_VOCABULARY_BYTES} bytes")
+        return self
+
+
 class PulseNodes(_StrictRecord):
     """Aggregated node reachability for ``swarmlab.pulse.v1``."""
 
@@ -857,6 +900,8 @@ _CONTRACT_MODELS: Final[tuple[type[_StrictRecord], ...]] = (
     ExhibitStage,
     ExhibitSignatureCheck,
     ExhibitDocument,
+    VocabularyEntry,
+    PublicVocabulary,
     PulseNodes,
     PulseSandboxes,
     PulseStorage,
@@ -883,7 +928,11 @@ _ALLOWED_FIELD_NAMES: Final[frozenset[str]] = frozenset(
 
 
 def canonical_mission_bytes(
-    doc: MissionDocument | PulseDocument | ExhibitDocument | Mapping[str, object],
+    doc: MissionDocument
+    | PulseDocument
+    | ExhibitDocument
+    | PublicVocabulary
+    | Mapping[str, object],
 ) -> bytes:
     """Serialize a mission contract document to deterministic canonical UTF-8 JSON bytes."""
     if isinstance(doc, BaseModel):
@@ -894,7 +943,11 @@ def canonical_mission_bytes(
 
 
 def mission_sha256(
-    doc: MissionDocument | PulseDocument | ExhibitDocument | Mapping[str, object],
+    doc: MissionDocument
+    | PulseDocument
+    | ExhibitDocument
+    | PublicVocabulary
+    | Mapping[str, object],
 ) -> str:
     """Return lowercase hex SHA-256 digest of :func:`canonical_mission_bytes`."""
     return hashlib.sha256(canonical_mission_bytes(doc)).hexdigest()
@@ -1387,6 +1440,21 @@ def parse_pulse_document(
     if check_public_safe:
         assert_public_safe(data)
     doc = PulseDocument.model_validate(data)
+    if check_public_safe:
+        assert_public_safe(doc)
+    return doc
+
+
+def parse_public_vocabulary(
+    raw: str | bytes,
+    *,
+    check_public_safe: bool = True,
+) -> PublicVocabulary:
+    """Parse, validate, and optionally leak-check a ``swarmlab.exhibit-vocabulary.v1`` payload."""
+    data = _loads_strict_bounded(raw, MAX_VOCABULARY_BYTES, VOCABULARY_SCHEMA_V1)
+    if check_public_safe:
+        assert_public_safe(data)
+    doc = PublicVocabulary.model_validate(data)
     if check_public_safe:
         assert_public_safe(doc)
     return doc

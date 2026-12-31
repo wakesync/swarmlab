@@ -239,8 +239,13 @@ def passes(m: Row, h: Row, n: int, seconds: int) -> bool:
     )
 
 
-def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
-    if live != (executor is not None):
+def ladder(
+    *,
+    live: bool = False,
+    executor: Executor | None = None,
+    offline_barrier: Callable[[int], bool] | None = None,
+) -> Request:
+    if live != (executor is not None) or (live and offline_barrier is not None):
         raise ValueError("live requires an explicit driver")
     driver = executor if executor is not None else simulate
     stages: list[Request] = []
@@ -293,6 +298,8 @@ def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
                 ok = all(
                     passes(m, h, n, seconds) for m, h, n in zip(metrics, hosts, counts, strict=True)
                 )
+                if offline_barrier is not None:
+                    ok = ok and not stage["quarantined"] and offline_barrier(target)
             finally:
                 gate = "cleanup"
                 if any(any(r.values()) for r in collect(gate)):
