@@ -11,6 +11,7 @@ import signal
 import subprocess
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -164,6 +165,7 @@ def runtime(root: Path) -> wd.HibernationRuntimeConfig:
         2,
         logical_limit=2,
         sampler=lambda now: replace(GOOD, timestamp_ms=now),
+        guest_capability_check=lambda _pool, _manifest: True,
     )
 
 
@@ -324,6 +326,291 @@ def test_store_key_fails_closed(tmp_path: Path, fault: str) -> None:
         os.link(path, tmp_path / "copy")
     with pytest.raises(ValueError, match="store key"):
         wd._checkpoint_store_key(root, store_empty=False)
+
+
+@pytest.fixture
+def private_mount(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    free = [9000 << 20]
+    monkeypatch.setattr(wd, "is_memory_backed_fs", Mock(return_value=True))
+
+    def usage(_: Path) -> tuple[int, int]:
+        return 10000 << 20, free[0]
+
+    monkeypatch.setattr(wd, "_statvfs_bytes", usage)
+    return free
+
+
+def fake_boot(daemon: wd.ClusterWorkerDaemon, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    ctl = daemon.hibernation
+    assert ctl
+    vm = Mock(
+        snapshot_memory=True,
+        thin_work=False,
+        pinned_cpu=None,
+        has_gateway=False,
+        teardown_clean=True,
+        resident_mem_mib=Mock(return_value=128),
+        work_disk_allocated_mib=Mock(return_value=32),
+    )
+    boot = Mock(return_value=vm)
+    monkeypatch.setattr(daemon.pool, "create", boot)
+    monkeypatch.setattr(daemon.pool, "pending_artifact_stage_mib", lambda: 0)
+    monkeypatch.setattr(ctl.adapter, "teardown", Mock(return_value=True))
+    return boot
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_duplicate_starts_preserve_sleep_and_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = replace(runtime(tmp_path), base_config=replace(CONFIG, sweep_interval_s=60))
+    daemon = worker(cfg, max_sessions=1)
+    other = worker(cfg)
+    try:
+        daemon.start()
+        ctl = daemon.hibernation
+        assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
+        fake_boot(daemon, monkeypatch)
+        monkeypatch.setattr(ctl.adapter, "idle_barrier", Mock(return_value=True))
+        monkeypatch.setattr(ctl.adapter, "pause", Mock())
+        monkeypatch.setattr(ctl.adapter, "seal", Mock(return_value=image(1)))
+        sid = str(daemon._create(wd._Create(mem_mib=128, work_mib=32))["session_id"])
+        rec = ctl.state.get_attempt(sid)
+        assert rec
+        ctl.think(
+            sid,
+            tenant=daemon._tenant,
+            phase=core.ThinkPhase.START,
+            turn_seq=1,
+            lease_epoch=rec.lease_epoch,
+            request_id="sleep",
+            expected_wait_ms=60000,
+        )
+        now = wd.monotonic_ms() + 2000
+        monkeypatch.setattr(ctl, "_now", lambda: now)
+        ctl.sweep()
+        assert ctl.wait_idle()
+        sleeping = ctl.state.get_attempt(sid)
+        assert sleeping and sleeping.state == core.HibernationState.HIBERNATED_RAM
+        keys = set(ctl.engine.store.entries)
+        assert keys
+        with pytest.raises(RuntimeError, match="already started"):
+            daemon.start()
+        with ThreadPoolExecutor(4) as executor:
+            jobs = [executor.submit(start) for start in (daemon.start, ctl.start) * 2]
+            for job in jobs:
+                with pytest.raises(RuntimeError, match="already started"):
+                    job.result(timeout=5)
+        with pytest.raises(RuntimeError, match="locked"):
+            other.pool.acquire_namespace_lock()
+        assert daemon.hibernation is ctl and ctl.state.get_attempt(sid) == sleeping
+        assert set(ctl.engine.store.entries) == keys
+        assert all((cfg.checkpoint_root / "hot" / key).exists() for key in keys)
+    finally:
+        daemon.close()
+        other.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_rollback_close_once_even_if_cleanup_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = runtime(tmp_path)
+    daemon = worker(cfg)
+    other = worker(cfg)
+    calls: list[bool] = []
+
+    def discard(_: object) -> None:
+        with pytest.raises(RuntimeError, match="locked"):
+            other.pool.acquire_namespace_lock()
+        calls.append(True)
+        if len(calls) == 2:
+            raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(wd.HibernationController, "_discard_private_generations", discard)
+    monkeypatch.setattr(daemon.thread, "start", Mock(side_effect=RuntimeError("start failed")))
+    try:
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            daemon.start()
+        other.pool.acquire_namespace_lock()
+        daemon.close()
+        daemon.close()
+        assert daemon.wait_closed(5) and daemon.hibernation
+        daemon.hibernation.close()
+        assert len(calls) == 2
+    finally:
+        other.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+@pytest.mark.parametrize("evidence", [False, None, 1, "true"])
+def test_required_guest_evidence(tmp_path: Path, evidence: object) -> None:
+    cfg = replace(runtime(tmp_path), guest_capability_check=Mock(return_value=evidence))
+    daemon = worker(cfg)
+    try:
+        with pytest.raises(ValueError, match="capability unverified"):
+            daemon.start()
+        assert not daemon.thread.is_alive() and not daemon.hibernation
+    finally:
+        daemon.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_missing_guest_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    daemon = worker(replace(runtime(tmp_path), guest_capability_check=None))
+    vm = Mock(teardown_clean=True)
+    monkeypatch.setattr(daemon.pool, "create", Mock(return_value=vm))
+    monkeypatch.setattr(FirecrackerHibernationAdapter, "idle_barrier", Mock(return_value=False))
+    try:
+        with pytest.raises(ValueError, match="capability unverified"):
+            daemon.start()
+        vm.close.assert_called_once()
+        assert not daemon.thread.is_alive()
+    finally:
+        daemon.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(("mem", "disk"), [(256, 512), (257, 512), (256, 513)])
+def test_image_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: bool, mem: int, disk: int
+) -> None:
+    limits = wd._default_checkpoint_limits(
+        sleep_slots=1, max_mem_mib=256, checkpoint_capacity_mib=None
+    )
+    cfg = replace(
+        runtime(tmp_path), sleep_slots=1, checkpoint_required=required, store_limits=limits
+    )
+    daemon = worker(cfg, max_mem_mib=512)
+    try:
+        daemon.start()
+        boot = fake_boot(daemon, monkeypatch)
+        request = wd._Create(mem_mib=mem, work_mib=disk)
+        fits = mem <= 256 and disk <= 512
+        if required and not fits:
+            with pytest.raises(wd._HTTPError, match="checkpoint size"):
+                daemon._create(request)
+            boot.assert_not_called()
+        else:
+            sid = str(daemon._create(request)["session_id"])
+            assert daemon.hibernation
+            rec = daemon.hibernation.state.get_attempt(sid)
+            assert rec and rec.capabilities.quiesceable is fits
+    finally:
+        daemon.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_full_image_and_retained_generation(tmp_path: Path) -> None:
+    limits = wd._default_checkpoint_limits(
+        sleep_slots=1, max_mem_mib=512, checkpoint_capacity_mib=None
+    )
+    charge = wd._projected_capture_bytes(512, 512)
+    assert charge > 1032 << 20
+    assert 2 * charge <= min(limits.attempt, limits.capacity * 7 // 10)
+    daemon = worker(replace(runtime(tmp_path), checkpoint_capacity_mib=200))
+    try:
+        with pytest.raises(ValueError, match="infeasible"):
+            daemon.start()
+        assert not daemon.thread.is_alive()
+    finally:
+        daemon.close()
+
+
+def test_projected_watermarks(rig: Rig, private_mount: list[int]) -> None:
+    d = rig.daemon
+    d._checkpoint_root = d.pool.ramdisk
+    private_mount[0] = 3100 << 20
+    with pytest.raises(wd.HibernationRejected):
+        d.reserve_capture("over", (100 << 20) + 1)
+    d.reserve_capture("exact", 100 << 20)
+    try:
+        private_mount[0] = 2900 << 20
+        assert health(rig)["admissible_new"] == 0 and not d.capture_hard_frozen()
+        assert rig.try_create().status == 429
+        private_mount[0] = 2600 << 20
+        assert d.capture_hard_frozen() and health(rig)["pressure_mode"] == "hard_freeze"
+    finally:
+        d.release_capture("exact")
+    assert not d.capture_hard_frozen() and not d.pending_capture_bytes()
+
+
+def test_dual_capture_reservation(
+    rig: Rig, private_mount: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rejected = threading.Event()
+    reserve = rig.daemon.reserve_capture
+
+    def contend(sid: str, size: int) -> None:
+        try:
+            reserve(sid, size)
+        except wd.HibernationRejected:
+            rejected.set()
+            raise
+
+    monkeypatch.setattr(rig.daemon, "reserve_capture", contend)
+    a, b = rig.create(), rig.create()
+    rig.idle(a)
+    rig.idle(b)
+    rig.ctl.note_backlog()
+    rig.ctl.note_backlog()
+    rig.daemon._checkpoint_root = rig.daemon.pool.ramdisk
+    private_mount[0] = 3200 << 20
+    rig.fake.gate = threading.Event()
+    rig.ctl.sweep()
+    try:
+        assert rig.fake.entered.wait(5) and rejected.wait(5)
+        assert rig.daemon.pending_capture_bytes() == wd._projected_capture_bytes(128, 32)
+        assert rig.adapter.calls.count("pause") == 1
+    finally:
+        rig.fake.gate.set()
+    assert rig.ctl.wait_idle() and not rig.daemon.pending_capture_bytes()
+    assert rig.fake.captures == 1
+
+
+def test_abort_after_seal(
+    rig: Rig, private_mount: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = rig.create()
+    rig.create()
+    rig.idle(sid)
+    rig.daemon._checkpoint_root = rig.daemon.pool.ramdisk
+
+    def seal(_: object, epoch: int) -> wd.Image:
+        private_mount[0] = 2600 << 20
+        return image(epoch)
+
+    monkeypatch.setattr(rig.adapter, "seal", seal)
+    rig.sweep()
+    assert not rig.fake.captures and "resume" in rig.adapter.calls
+    assert not rig.daemon.pending_capture_bytes()
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_ledger_unavailable_retains_stats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    daemon = worker(runtime(tmp_path))
+    try:
+        daemon.start()
+        ctl = daemon.hibernation
+        assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
+        ctl.engine.capture("t", "s", image(1), teardown=lambda: True)
+        before = ctl.health({})
+        assert before["checkpoint_bytes_used"] and daemon._checkpoint_disk_usage_mib() > 0
+        with monkeypatch.context() as patch:
+            patch.setattr(ctl.engine.store, "transaction", Mock(side_effect=RuntimeError))
+            after = ctl.health({})
+            assert after["checkpoint_stats_stale"]
+            assert after["checkpoint_bytes_used"] == before["checkpoint_bytes_used"]
+    finally:
+        daemon.close()
+
+
+def test_stale_reason(rig: Rig) -> None:
+    rig.clock.now += CONFIG.pressure.max_psi_age_ms + 1
+    h = health(rig)
+    assert h["pressure_mode"] == "hard_freeze"
+    assert "stale_psi_telemetry" in h["pressure"]["hard_freeze_reasons"]
 
 
 def _quint_bin() -> str:

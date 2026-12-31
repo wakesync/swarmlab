@@ -43,6 +43,7 @@ from swarmlab.core.hibernation import (
     EventSink,
     HibernationState,
     HostPressureSample,
+    PressureMode,
     PressurePolicyConfig,
     SessionCapabilities,
     SnapshotTier,
@@ -88,7 +89,7 @@ from swarmlab.sandbox.checkpoint import (
     LocalCheckpointEngine,
     RestoredCheckpoint,
 )
-from swarmlab.sandbox.snapshot_tiers import Entry, IntegrityError, PinInUseError, Tier
+from swarmlab.sandbox.snapshot_tiers import IntegrityError, PinInUseError, Tier
 
 from .host_pressure import sample_memory_io_psi
 
@@ -167,6 +168,9 @@ class GuestAdapter[V](Protocol):
 class ResidentHost[V](Protocol):
     """Worker-side physical reservations. Never called under the controller lock."""
 
+    def reserve_capture(self, sid: str, capture_bytes: int) -> None: ...
+    def release_capture(self, sid: str) -> None: ...
+    def capture_hard_frozen(self) -> bool: ...
     def reserve(self, sid: str, template: V) -> None:
         """Reserve a slot and memory for a thaw, or raise ``HibernationRejected``."""
         ...
@@ -248,6 +252,7 @@ class _Session[V]:
     # Current jail, and the last one whose shape a thaw copies.
     vm: V | None = None
     template: V | None = None
+    capture_bytes: int = 0
     owner: threading.Lock = field(default_factory=threading.Lock)
     host: HostHold = "none"
     op_active: bool = False
@@ -271,6 +276,15 @@ class _Session[V]:
     hint_times: deque[int] = field(default_factory=deque[int])
 
 
+@dataclass(frozen=True)
+class _CheckpointStats:
+    entries: int = 0
+    fenced_entries: int = 0
+    bytes_used: int = 0
+    bytes_capacity: int = 0
+    stale: bool = False
+
+
 def _handle_token(handle: GenerationHandle) -> str:
     return f"{handle.id}:{handle.manifest}"
 
@@ -292,6 +306,7 @@ def make_host_sampler(
     *,
     proc_root: Path = Path("/proc"),
     measured_io_bw_mibs: float | None = None,
+    pending_capture_bytes: Callable[[], int] | None = None,
 ) -> PressureSampler:
     """Build the production sampler. Unreadable inputs report as missing telemetry."""
     last_oom: list[int | None] = [None]
@@ -308,6 +323,13 @@ def make_host_sampler(
             return missing_sample(now_ms)
         count, previous = int(oom[1]), last_oom[0]
         last_oom[0] = count
+        total_bytes = fs.f_blocks * fs.f_frsize
+        avail_bytes = fs.f_bavail * fs.f_frsize
+        used_bytes = max(0, total_bytes - avail_bytes)
+        pending_bytes = max(0, pending_capture_bytes()) if pending_capture_bytes is not None else 0
+        projected_used_pct = (
+            100.0 * (used_bytes + pending_bytes) / total_bytes if total_bytes > 0 else 100.0
+        )
         return HostPressureSample(
             timestamp_ms=now_ms,
             mem_available_pct=min(100.0, 100.0 * int(avail[1]) / int(total[1])),
@@ -317,6 +339,7 @@ def make_host_sampler(
             ramdisk_free_pct=min(100.0, 100.0 * fs.f_bavail / fs.f_blocks),
             oom_event=previous is not None and count > previous,
             measured_io_bw_mibs=measured_io_bw_mibs,
+            ramdisk_projected_used_pct=projected_used_pct,
         )
 
     return sample
@@ -399,7 +422,17 @@ class HibernationController[V]:
         self._dispatched_seq = 0
         self.dropped_events = 0
         self._jobs = 0
+        self._started = False
+        self._private_store_owned = False
+        self._close_lock = threading.Lock()
+        self._close_done = False
         self._closed = False
+        self._stats_lock = threading.Lock()
+        self._storage_stats = _CheckpointStats(
+            bytes_capacity=(
+                engine.store.limits.capacity if isinstance(engine, LocalCheckpointEngine) else 0
+            )
+        )
         self._kick = threading.Event()
         self._thread: threading.Thread | None = None
         self._executor = ThreadPoolExecutor(config.io_workers, thread_name_prefix="hibernation-io")
@@ -550,9 +583,17 @@ class HibernationController[V]:
         self._kick.set()
 
     def register(
-        self, sid: str, *, tenant: str, capabilities: SessionCapabilities, resident_bytes: int
+        self,
+        sid: str,
+        *,
+        tenant: str,
+        capabilities: SessionCapabilities,
+        resident_bytes: int,
+        capture_bytes: int | None = None,
     ) -> None:
         """Reserve a physical token before staging a new session."""
+        if capture_bytes is not None and (type(capture_bytes) is not int or capture_bytes < 0):
+            raise ValueError("capture_bytes must be a non-negative integer")
         with self._lock:
             now = self._now()
             if sid in self._sessions:
@@ -584,7 +625,11 @@ class HibernationController[V]:
                 raise self._retry(429, staged.reason)
             self._apply(admitted)
             self._apply(staged)
-            self._sessions[sid] = _Session(sid, tenant)
+            self._sessions[sid] = _Session(
+                sid,
+                tenant,
+                capture_bytes=resident_bytes if capture_bytes is None else capture_bytes,
+            )
             if self._backlog:
                 self._backlog.popleft()
         self.flush_events()
@@ -889,6 +934,8 @@ class HibernationController[V]:
                 else:
                     with self._garbage_lock:
                         self._garbage.append(lambda h=handle: engine.reap(h))
+        if stale:
+            self._refresh_storage_stats()
 
     def _dispose(self, s: _Session[V]) -> None:
         """Drop every checkpoint of a terminal session with no surviving jail."""
@@ -1060,6 +1107,10 @@ class HibernationController[V]:
             and not (s.op_active or s.op_waiting or s.deleting)
         )
 
+    def checkpoint_bytes_used(self) -> int:
+        stats = self._refresh_storage_stats()
+        return stats.bytes_capacity if stats.stale else stats.bytes_used
+
     def _hibernate(self, s: _Session[V]) -> bool:
         engine = self.engine
         with self._lock:
@@ -1067,92 +1118,122 @@ class HibernationController[V]:
             vm = s.vm
             if engine is None or vm is None or not self._should_capture(s, started):
                 return False
-            begun = begin_hibernation(
-                self._state,
-                s.sid,
-                expected_epoch=self._rec(s).state_epoch,
-                target_tier=SnapshotTier.RAM_TMPFS,
-                estimated_sleep_bytes=self._rec(s).resident_bytes,
-                now_ms=started,
-            )
-            if not begun.accepted:
-                return False
-            self._apply(begun)
-            rec = self._rec(s)
-            generation = rec.pending_capture_generation
-            parent = s.backing[0] if s.backing is not None and rec.dirty_baseline_valid else None
-
-        # Until the pause is published by CAS, a wake simply cancels this capture.
-        try:
-            quiet = self.adapter.idle_barrier(vm) is True
-        except Exception:
-            quiet = False
-        with self._lock:
-            now = self._now()
-            if not quiet or s.deleting:
-                failed = fail_hibernation_precommit(
-                    self._state,
-                    s.sid,
-                    expected_epoch=rec.state_epoch,
-                    safe_resume=True,
-                    cgroup_empty=False,
-                    reason="idle_barrier_failed",
-                    now_ms=now,
-                )
-                if failed.accepted:
-                    self._apply(failed)
-                return False
-            paused = mark_hibernation_paused(
-                self._state, s.sid, expected_epoch=rec.state_epoch, now_ms=now
-            )
-            if not paused.accepted:
-                return False
-            self._apply(paused)
-
-        torn_down: list[bool] = []
-
-        def teardown() -> bool:
-            torn_down.append(self._teardown(vm))
-            return torn_down[-1]
+            capture_bytes = max(s.capture_bytes, self._rec(s).resident_bytes)
 
         try:
-            self.adapter.pause(vm)
-            image = self.adapter.seal(vm, generation)
-            handle = engine.capture(s.tenant, s.sid, image, teardown=teardown, parent=parent)
-        except Exception as exc:
-            logger.warning("checkpoint capture failed: %s", type(exc).__name__)
-            if isinstance(exc, FencedCapture):
-                s.fenced = exc.handle
-            self._fail_capture(s, vm, torn_down)
+            self.host.reserve_capture(s.sid, capture_bytes)
+        except (HibernationRejected, OSError):
             return False
-
-        empty = torn_down == [True]
-        s.handle = handle
-        if empty:
-            self._drop_host(s)
-            self._unmap(s)
-        with self._lock:
-            now = self._now()
-            self._require(
-                commit_hibernation(
+        try:
+            with self._lock:
+                started = self._now()
+                if self._closed or s.vm is not vm or not self._should_capture(s, started):
+                    return False
+                begun = begin_hibernation(
                     self._state,
                     s.sid,
                     expected_epoch=self._rec(s).state_epoch,
-                    mem_epoch=image.epoch,
-                    disk_epoch=image.disk_epoch,
-                    cgroup_empty=empty,
-                    actual_sleep_bytes=len(image.memory) + len(image.vmstate) + len(image.work),
-                    now_ms=now,
-                    generation_handle=_handle_token(handle),
+                    target_tier=SnapshotTier.RAM_TMPFS,
+                    estimated_sleep_bytes=capture_bytes,
+                    now_ms=started,
                 )
-            )
-            s.capture_ms = max(0, now - started)
-            rec = self._rec(s)
-            if rec.wake_pending and s.wake_seq is None:
-                s.wake_seq = next(self._wake_ids)
-        if rec.state in HIBERNATED_STATES:
-            self._reap_stale(s)
-        return True
+                if not begun.accepted:
+                    return False
+                self._apply(begun)
+                rec = self._rec(s)
+                generation = rec.pending_capture_generation
+                # The private runtime budgets one retained generation, not a delta chain.
+                parent = None
+                if not self._recover_private_store and s.backing and rec.dirty_baseline_valid:
+                    parent = s.backing[0]
+
+            # Until the pause is published by CAS, a wake simply cancels this capture.
+            try:
+                quiet = self.adapter.idle_barrier(vm) is True
+            except Exception:
+                quiet = False
+            self.sample_pressure()
+            host_hard_frozen = self.host.capture_hard_frozen() is True
+            with self._lock:
+                now = self._now()
+                p_dec = pressure_decision(
+                    self._state.pressure, now_ms=now, config=self.config.pressure
+                )
+                hard_frozen = host_hard_frozen or p_dec.mode == PressureMode.HARD_FREEZE
+                if not quiet or s.deleting or hard_frozen or self._closed:
+                    failed = fail_hibernation_precommit(
+                        self._state,
+                        s.sid,
+                        expected_epoch=rec.state_epoch,
+                        safe_resume=True,
+                        cgroup_empty=False,
+                        reason=(
+                            "ramdisk_hard_freeze_watermark"
+                            if hard_frozen
+                            else "idle_barrier_failed"
+                        ),
+                        now_ms=now,
+                    )
+                    if failed.accepted:
+                        self._apply(failed)
+                    return False
+                paused = mark_hibernation_paused(
+                    self._state, s.sid, expected_epoch=rec.state_epoch, now_ms=now
+                )
+                if not paused.accepted:
+                    return False
+                self._apply(paused)
+
+            torn_down: list[bool] = []
+
+            def teardown() -> bool:
+                torn_down.append(self._teardown(vm))
+                return torn_down[-1]
+
+            try:
+                self.adapter.pause(vm)
+                image = self.adapter.seal(vm, generation)
+                if self.host.capture_hard_frozen() is True:
+                    raise RuntimeError("mount hard freeze before publication")
+                handle = engine.capture(s.tenant, s.sid, image, teardown=teardown, parent=parent)
+            except Exception as exc:
+                logger.warning("checkpoint capture failed: %s", type(exc).__name__)
+                if isinstance(exc, FencedCapture):
+                    s.fenced = exc.handle
+                self._refresh_storage_stats()
+                self._fail_capture(s, vm, torn_down)
+                return False
+
+            self._refresh_storage_stats()
+            empty = torn_down == [True]
+            s.handle = handle
+            if empty:
+                self._drop_host(s)
+                self._unmap(s)
+            with self._lock:
+                now = self._now()
+                self._require(
+                    commit_hibernation(
+                        self._state,
+                        s.sid,
+                        expected_epoch=self._rec(s).state_epoch,
+                        mem_epoch=image.epoch,
+                        disk_epoch=image.disk_epoch,
+                        cgroup_empty=empty,
+                        actual_sleep_bytes=len(image.memory) + len(image.vmstate) + len(image.work),
+                        now_ms=now,
+                        generation_handle=_handle_token(handle),
+                    )
+                )
+                s.capture_ms = max(0, now - started)
+                rec = self._rec(s)
+                if rec.wake_pending and s.wake_seq is None:
+                    s.wake_seq = next(self._wake_ids)
+            if rec.state in HIBERNATED_STATES:
+                self._reap_stale(s)
+            return True
+        finally:
+            self.host.release_capture(s.sid)
 
     def _fail_capture(self, s: _Session[V], vm: V, torn_down: list[bool]) -> None:
         """Resume the original only if its jail was never torn down and resume succeeds."""
@@ -1354,6 +1435,7 @@ class HibernationController[V]:
             except Exception as exc:
                 logger.warning("checkpoint demotion failed: %s", type(exc).__name__)
                 failure = "demote_failed"
+            self._refresh_storage_stats()
         with self._lock:
             rec, now = self._rec(s), self._now()
             if failure:
@@ -1426,6 +1508,7 @@ class HibernationController[V]:
                     engine.discard_fenced(handle, cgroup_empty=True)
                 else:
                     engine.reap(handle)
+        self._refresh_storage_stats()
 
     def request_sweep(self) -> None:
         # Do not block the UID/pin reaper behind sampling or storage IO.
@@ -1519,11 +1602,24 @@ class HibernationController[V]:
 
     def start(self) -> None:
         """Start sweeping. Call after the worker has fenced its predecessor's jails."""
+        if not self._close_lock.acquire(blocking=False):
+            raise RuntimeError("hibernation controller already started or closed")
+        try:
+            with self._lock:
+                if self._started or self._closed or self._sessions:
+                    raise RuntimeError("hibernation controller already started or closed")
+                self._started = True
+            self._start_sweeper()
+        finally:
+            self._close_lock.release()
+
+    def _start_sweeper(self) -> None:
         if self.engine is not None:
             if not self._recover_private_store:
                 self.engine.reconcile()
             else:
                 self._discard_private_generations()
+                self._private_store_owned = True
         self.sample_pressure()
         self._thread = threading.Thread(target=self._loop, name="hibernation-sweep", daemon=True)
         self._thread.start()
@@ -1547,56 +1643,61 @@ class HibernationController[V]:
         self._kick.set()
 
     def close(self) -> None:
-        """Reap every session. Call once no request handler is running."""
+        """Reap every session. Call once no request handler is running. Idempotent."""
         self.stop_admission()
-        if self._thread is not None:
-            self._thread.join()
-        self._executor.shutdown(wait=True)
-        for s in list(self._sessions.values()):
-            with s.owner:
+        with self._close_lock:
+            if self._close_done:
+                return
+            self._close_done = True
+            if self._thread is not None and self._thread.ident is not None:
+                self._thread.join()
+            self._executor.shutdown(wait=True)
+            for s in list(self._sessions.values()):
+                with s.owner:
+                    try:
+                        s.deleting = True
+                        self._destroy(s)
+                        self._settle(s)
+                    except Exception:
+                        logger.exception("hibernation shutdown cleanup failed")
+            self._drain_garbage()
+            self.flush_events()
+            if self._recover_private_store and self._private_store_owned:
                 try:
-                    s.deleting = True
-                    self._destroy(s)
-                    self._settle(s)
-                except Exception:
-                    logger.exception("hibernation shutdown cleanup failed")
-        self._drain_garbage()
-        self.flush_events()
-        if self._recover_private_store:
-            if self._logical() or self._garbage:
-                raise RuntimeError("unresolved hibernation teardown")
-            self._discard_private_generations()
+                    if self._logical() or self._garbage:
+                        raise RuntimeError("unresolved hibernation teardown")
+                    self._discard_private_generations()
+                finally:
+                    self._private_store_owned = False
 
     # -- health ------------------------------------------------------------------------
 
-    def _checkpoint_storage_stats(self) -> dict[str, int]:
+    def _refresh_storage_stats(self) -> _CheckpointStats:
         engine = self.engine
         if not isinstance(engine, LocalCheckpointEngine):
-            return {
-                "checkpoint_entries": 0,
-                "checkpoint_fenced_entries": 0,
-                "checkpoint_bytes_used": 0,
-                "checkpoint_bytes_capacity": 0,
-            }
+            return _CheckpointStats()
         store = engine.store
-        entries: tuple[Entry, ...] = ()
-        for _ in range(2):
+        with self._stats_lock:
+            if self._closed:
+                return replace(self._storage_stats, stale=True)
             try:
-                entries = tuple(store.entries.values())
-                break
-            except RuntimeError:
-                continue
-        live = [e for e in entries if not e.staging and not e.deleting]
-        return {
-            "checkpoint_entries": len(live),
-            "checkpoint_fenced_entries": sum(1 for e in live if e.fenced),
-            "checkpoint_bytes_used": sum(e.charge for e in entries),
-            "checkpoint_bytes_capacity": store.limits.capacity,
-        }
+                with store.transaction():
+                    entries = store.entries.values()
+                    live = [e for e in entries if not e.staging and not e.deleting]
+                    snapshot = _CheckpointStats(
+                        entries=len(live),
+                        fenced_entries=sum(1 for e in live if e.fenced),
+                        bytes_used=sum(e.charge * (1 + int(e.moving)) for e in entries),
+                        bytes_capacity=store.limits.capacity,
+                    )
+            except Exception:
+                return replace(self._storage_stats, stale=True)
+            self._storage_stats = snapshot
+            return snapshot
 
     def health(self, tier_free_bytes: dict[str, int]) -> dict[str, object]:
         """Versioned ``hibernation_v1`` wire object. Unsafe debt counts as active."""
-        storage_stats = self._checkpoint_storage_stats()
+        storage_stats = self._refresh_storage_stats()
         with self._lock:
             now = self._now()
             state = self._state
@@ -1640,12 +1741,22 @@ class HibernationController[V]:
                 "pressure_mode": decision.mode.value,
                 "pressure": {
                     "mode": decision.mode.value,
-                    "hard_freeze_reasons": list(state.pressure.hard_freeze_reasons),
+                    "hard_freeze_reasons": list(decision.hard_freeze_reasons),
+                    "reasons": list(decision.reasons),
                     "ramdisk_free_pct": round(state.pressure.last_ramdisk_free_pct, 2),
+                    "ramdisk_projected_used_pct": (
+                        None
+                        if state.pressure.last_ramdisk_projected_used_pct is None
+                        else round(state.pressure.last_ramdisk_projected_used_pct, 2)
+                    ),
                     "oom_latched": bool(state.pressure.oom_latched),
                     "active_writers": state.pressure.active_writers,
                     "sample_age_ms": sample_age_ms,
                 },
-                **storage_stats,
+                "checkpoint_entries": storage_stats.entries,
+                "checkpoint_fenced_entries": storage_stats.fenced_entries,
+                "checkpoint_bytes_used": storage_stats.bytes_used,
+                "checkpoint_bytes_capacity": storage_stats.bytes_capacity,
+                "checkpoint_stats_stale": storage_stats.stale,
                 "tier_free_bytes": dict(tier_free_bytes),
             }
