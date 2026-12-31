@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/live_gate.py, src/swarmlab/cluster/live_gate.py, src/swarmlab/cluster/fleet_runner.py
-// last_checked_digest: c1b4003d7b58dc2c027fa27aa7c8a46e31a62c28752435aaee1257c47d2b629f
+// last_checked_digest: 6be205190100695842bd0864e22ea2e068ff9ef4d7738e8b38600dafeb510f2d
 // Independent invocation windows. Git, scanner and verifier facts are inputs.
 // Eligibility is not a reservation and a clear target check is not a receipt.
 // Model up to two delivered bytes, not kernel sends. fleet_runner_lifecycle
