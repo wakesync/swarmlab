@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Generator, Iterator, Mapping
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -190,7 +190,10 @@ class TelemetryStore:
             raise TelemetryStoreError("invalid run_id")
         if type(runtime) is not SourceRuntime:
             raise TelemetryStoreError("invalid source runtime")
-        with self._transactions.transaction(self._conn):
+        db = self._conn
+        self._transactions.check_idle(db)
+        try:
+            db.execute("BEGIN IMMEDIATE")
             check_attestation(runtime, note)
             if self._conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
                 raise TelemetryStoreError("run already imported or has events")
@@ -199,6 +202,10 @@ class TelemetryStore:
                 "INSERT INTO run_provenance VALUES (?, ?, ?)", (run_id, runtime.value, note)
             )
             yield
+            db.execute("COMMIT")
+        except BaseException as cause:
+            self._transactions.undo(db, cause)
+            raise
 
     def append(
         self,
@@ -233,7 +240,12 @@ class TelemetryStore:
         ):
             raise TelemetryStoreError("integer field out of bounds")
         db = self._conn
-        with nullcontext() if db.in_transaction else self._transactions.transaction(db):
+        standalone = not db.in_transaction
+        # Keep BEGIN through COMMIT in this frame. An interrupted context manager
+        # handoff could leave the next append joining a doomed transaction.
+        try:
+            if standalone:
+                db.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -280,6 +292,12 @@ class TelemetryStore:
                     event.event_sha256,
                 ),
             )
+            if standalone:
+                db.execute("COMMIT")
+        except BaseException as cause:
+            if standalone:
+                self._transactions.undo(db, cause)
+            raise
         return event
 
     def _unfinished(self, run_id: str) -> bool:

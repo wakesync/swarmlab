@@ -337,14 +337,21 @@ class BoardStore:
 
     @contextlib.contextmanager
     def _transaction(self, *, write: bool = True, opening: bool = False) -> Generator[None]:
-        with self._lock, self._transactions.transaction(self._conn, write=write):
-            if opening:
-                self._conn.execute(RUNNER_EPOCHS)
-                if self._epoch is None:
-                    self._epoch = runner_row(self._conn, self.run_id)[0]
-            if write:
-                require_runner(self._conn, self.run_id, self._epoch)
-            yield
+        with self._lock:
+            self._transactions.check_idle(self._conn)
+            try:
+                self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                if opening:
+                    self._conn.execute(RUNNER_EPOCHS)
+                    if self._epoch is None:
+                        self._epoch = runner_row(self._conn, self.run_id)[0]
+                if write:
+                    require_runner(self._conn, self.run_id, self._epoch)
+                yield
+                self._conn.execute("COMMIT")
+            except BaseException as cause:
+                self._transactions.undo(self._conn, cause)
+                raise
 
     _write_tx = _transaction
 

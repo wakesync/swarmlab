@@ -1048,10 +1048,17 @@ class CoordinatorStateStore:
 
     @contextlib.contextmanager
     def _write_tx(self, *, check: bool = True) -> Generator[None]:
-        with self._lock, self._transactions.transaction(self._conn):
-            if check:
-                require_runner(self._conn, self._run_id, self._epoch)
-            yield
+        with self._lock:
+            self._transactions.check_idle(self._conn)
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if check:
+                    require_runner(self._conn, self._run_id, self._epoch)
+                yield
+                self._conn.execute("COMMIT")
+            except BaseException as cause:
+                self._transactions.undo(self._conn, cause)
+                raise
 
     def _init_schema(self) -> None:
         with self._write_tx(check=False):
