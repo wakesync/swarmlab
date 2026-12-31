@@ -864,6 +864,60 @@ def test_infra_recovery_and_legacy_state(tmp_path: Path) -> None:
     ).is_paused
 
 
+def test_errors_are_stalls_only_without_an_error_pause(tmp_path: Path) -> None:
+    def error(sup: PortfolioSupervisor, **kwargs: Any) -> None:
+        tail = "error: too many consecutive errors"
+        sup.record_episode_outcome("a", improved=False, errored=True, stderr_tail=tail, **kwargs)
+
+    sup = PortfolioSupervisor(registry(), noop)
+    sup.register_hill(
+        HillSpec("a", "p", "cpu", stall_pause_threshold=3, infra_error_pause_threshold=0)
+    )
+    for _ in range(9):
+        error(sup, backpressure=True)
+    assert sup.get_hill("a").consecutive_stalls == 0
+    for _ in range(2):
+        error(sup)
+    sup.record_episode_outcome("a", improved=True)
+    assert sup.get_hill("a").consecutive_stalls == 0
+    for _ in range(3):
+        assert not sup.get_hill("a").is_paused
+        error(sup)
+    hill = sup.get_hill("a")
+    assert hill.pause_reason == "stall_limit" and not hill.circuit_open
+    assert (hill.consecutive_infra_errors, hill.infra_error_count) == (3, 5)
+    assert hill.recent_stderr_tails == ("error: too many consecutive errors",) * 5
+    restored = PortfolioSupervisor(registry(), noop)
+    restored.load_state(sup.save_state(tmp_path / "portfolio-state.json"))
+    assert restored.get_hill("a") == hill
+    assert not restored.tick(2, headroom=ROOM).dispatched
+    restored.resume_hill("a")
+    assert restored.tick(3, headroom=ROOM).dispatched
+
+    sup.register_hill(
+        HillSpec("b", "p", "cpu", stall_pause_threshold=1, infra_error_pause_threshold=2)
+    )
+    sup.record_episode_outcome("b", improved=False, errored=True)
+    hill = sup.get_hill("b")
+    assert hill.consecutive_stalls == 0 and not hill.is_paused
+
+
+def test_failed_launches_pause_without_an_error_pause() -> None:
+    calls: list[str] = []
+
+    def refuse(hill: str, worker: str, url: str) -> None:
+        calls.append(hill)
+        raise RuntimeError("launch failed")
+
+    sup = PortfolioSupervisor(registry(), refuse)
+    sup.register_hill(
+        HillSpec("a", "p", "cpu", stall_pause_threshold=3, infra_error_pause_threshold=0)
+    )
+    for now in range(2, 12):
+        sup.tick(now, headroom=ROOM)
+    assert len(calls) == 3 and sup.get_hill("a").pause_reason == "stall_limit"
+
+
 def test_stall_reallocation() -> None:
     supervisor = PortfolioSupervisor(registry(), noop)
     supervisor.register_hill(HillSpec("a", "p", "cpu", stall_pause_threshold=2))

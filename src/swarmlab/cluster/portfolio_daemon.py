@@ -949,10 +949,16 @@ class PortfolioSupervisor:
             return self._release_worker_locked(worker_id)
 
     def _record_infra_error_locked(self, hill_id: str, tail: str) -> None:
+        """Count a failed episode or launch. With ``infra_error_pause_threshold=0`` errors
+        have no pause of their own, so they count as stalls: no hill restarts forever."""
         hill = self._hills.get(hill_id)
         if hill is not None:
+            as_stall = hill.infra_error_pause_threshold == 0
             self._hills[hill_id] = _replace(
                 hill,
+                consecutive_stalls=_increment(hill.consecutive_stalls)
+                if as_stall
+                else hill.consecutive_stalls,
                 consecutive_infra_errors=_increment(hill.consecutive_infra_errors),
                 infra_error_count=_increment(hill.infra_error_count),
                 recent_stderr_tails=(*hill.recent_stderr_tails, tail),

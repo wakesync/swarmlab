@@ -13,9 +13,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
+from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.fleet_runner import (
     FleetConfig,
     FleetRunner,
@@ -50,7 +52,8 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.telemetry.store import TelemetryStore
 from test_live_agent_and_rlvr import FakeWorker
-from test_portfolio_cli import _noop_poller
+from test_portfolio_cli import _noop_poller, assert_pauses
+from test_run1_staging import _fleet_args
 from test_two_stage_witness import (
     ScriptedChatClient,
     StubWorker,
@@ -252,7 +255,9 @@ class HostileGate(PatchGuardGate):
         "bad-dir",
     ],
 )
-def test_fleet(tmp_path: Path, mode: str) -> None:
+def test_fleet(
+    tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     problem = _make_problem()
     work = StubWorker("work", "d1", problem.base_sha, _sample_patch())
     witness = StubWorker("verify", "d2", problem.base_sha)
@@ -350,15 +355,23 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
             assert parse_episode_infra_error(0, wire) == "witness_admission_error"
             return
     if mode.endswith("timeout"):
+        monkeypatch.setattr(fleet_runner, "config_from_args", Mock(return_value=cfg))
+        monkeypatch.setattr(fleet_runner, "FleetRunner", Mock(return_value=runner))
         with WitnessAdmissionGate(root).acquire("verify", group="other"):
-            summary = runner.run()
+            code = fleet_runner.main(_fleet_args(tmp_path))
+        summary = runner.summary
+        out, err = capsys.readouterr()
         assert summary.errors == summary.witness_admission_timeouts == 1
         assert not summary.submitted and not summary.rejected and not witness.verify_cmds
         assert not LedgerStore(cfg.ledger_root).list_receipts()
         assert not runner._relay[problem.problem_id].stalls
-        wire = json.dumps(summary.to_dict()).encode()
-        assert parse_episode_infra_error(0, wire) == "witness_admission_timeout"
-        _assert_no_stall(wire.decode())
+        # The model turns are paid, so a full queue must not restart the hill forever.
+        reason = "Witness queue timeout after paid work"
+        assert (code, summary.stop_reason, err) == (1, reason, f"error: {reason}\n")
+        assert summary.to_dict()["witness_admission"] == json.loads(out)["witness_admission"]
+        assert_pauses(out, err, code)
+        summary.paid_work = False
+        _assert_no_stall(json.dumps(summary.to_dict()))
         return
     summary = runner.run()
     if mode in ("probe", "late"):

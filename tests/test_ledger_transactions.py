@@ -735,7 +735,9 @@ def _run_main(
     make: Callable[[], fleet.FleetRunner],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[int, dict[str, Any], str | None, str | None]:
+    """Exit code, summary, and what the portfolio reads with this code and with code 0."""
+
     def no_config(_args: Any) -> None:
         return None
 
@@ -745,10 +747,14 @@ def _run_main(
     monkeypatch.setattr(fleet, "config_from_args", no_config)
     monkeypatch.setattr(fleet, "FleetRunner", made)
     capsys.readouterr()
-    assert fleet.main(_signal_cli()) == 0
+    code = fleet.main(_signal_cli())
     raw = capsys.readouterr().out.encode()
-    assert not portfolio_cli.parse_episode_improved(0, raw) or json.loads(raw)["promoted"]
-    return json.loads(raw), portfolio_cli.parse_episode_infra_error(0, raw)
+    summary = json.loads(raw)
+    for returncode in (0, code):
+        improved = portfolio_cli.parse_episode_improved(returncode, raw)
+        assert not improved or summary["promoted"]
+    seen, wire = (portfolio_cli.parse_episode_infra_error(c, raw) for c in (code, 0))
+    return code, summary, seen, wire
 
 
 def _hold_for(root: Path, seconds: float) -> threading.Thread:
@@ -766,7 +772,7 @@ def _hold_for(root: Path, seconds: float) -> threading.Thread:
 
 
 @pytest.mark.parametrize("when", ["startup", "seed", "escalation", "publication"])
-def test_lock_timeout_at_each_stage_is_typed_backpressure(
+def test_lock_timeout_is_backpressure_only_before_paid_work(
     tmp_path: Path,
     problem: ProblemSpec,
     workers: list[FakeWorker],
@@ -791,9 +797,15 @@ def test_lock_timeout_at_each_stage_is_typed_backpressure(
         runner = make()
         make = lambda: runner  # noqa: E731
         monkeypatch.setattr(live, "_replay_ledger", busy)
-    summary, reason = _run_main(make, monkeypatch, capsys)
-    assert isinstance(reason, portfolio_cli._Backpressure)
-    assert summary["infra_error_reason"] == "snapshot_lock_timeout"
+    code, summary, seen, wire = _run_main(make, monkeypatch, capsys)
+    if when == "startup":
+        assert code == 0 and seen == wire == "snapshot_lock_timeout"
+        assert isinstance(seen, portfolio_cli._Backpressure)
+    else:  # The agent had started, so a restart would pay again.
+        assert (code, seen) == (1, "subprocess exited with rc=1")
+        assert wire == "snapshot_lock_timeout_in_paid_run"
+        assert not isinstance(wire, portfolio_cli._Backpressure)
+        assert summary["stop_reason"] == "database lock timeout after paid work"
     assert len(LedgerStore(root).list_receipts()) == before
 
 

@@ -43,12 +43,29 @@ from the committed decision. Losing them never changes the result.
 | --- | --- |
 | Busy database | Bounded, cancellable retry: 15 s for reads, 60 s at startup, 300 s for a publication |
 | Disk full or I/O error | Rolled back, evidence kept in memory and retried within the 300 s budget |
-| Busy budget exhausted | `infra_error_reason: snapshot_lock_timeout`. Backpressure: no stall, no candidate failure, no breaker strike |
-| Other budget exhausted | `infra_error_reason: ledger_unavailable`. Counts toward the infrastructure breaker, not as a stall |
+| Busy budget exhausted | `infra_error_reason: snapshot_lock_timeout`. Never a candidate failure. Before the first agent dispatch of the process it is backpressure: no stall, no breaker strike. After it, see [Timeouts after dispatch](#timeouts-after-dispatch) |
+| Other budget exhausted | `infra_error_reason: ledger_unavailable`. Counts toward the infrastructure breaker, not as a stall unless the breaker is off |
 
 RLVR `/env/score` returns HTTP 503 with the same reason when the budget is exhausted,
 and can be retried until the environment is closed. After a stop or close request, a
 blocked publication is given 5 more seconds and is then abandoned as unconfirmed.
+
+### Timeouts after dispatch
+
+A restart after the first agent dispatch can pay for the same work again. So a database
+lock timeout or a full Witness queue is then an infrastructure error for the portfolio:
+
+- A fleet run that ends on such a timeout exits 1.
+- If the run exits 0, for example because it recovered or reached its cap, a reported
+  reason gets the suffix `_in_paid_run` and still counts as an error. This includes a
+  timeout from before the first dispatch of the same run. A run with a submission or
+  promotion reports no reason.
+- The suffix `_with_failure` means that nothing was dispatched, but something other than a
+  lock timeout broke as well. It also counts as an error.
+
+Errors count toward `infra_error_pause_threshold` (default 5). With the value 0 this
+breaker is off, and each error counts as a stall toward `stall_pause_threshold` instead. A
+paused hill stays paused until someone resumes it.
 
 The portfolio status shows `backpressure_count`, `backpressure_streak` and
 `backpressure_reason` per hill. A busy status write is skipped with a warning.

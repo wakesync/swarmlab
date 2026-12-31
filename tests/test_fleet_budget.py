@@ -867,8 +867,8 @@ def test_exhausted_does_not_serialize_writers(
         assert not check.result(timeout=2)
 
 
-# Independent end-of-run oracle. A worker failure propagates after cleanup;
-# it is not a returned CLI code. Jail failures use the CLI's stderr-only path.
+# Independent end-of-run oracle. A worker failure propagates after cleanup, unless
+# a budget reason outranks it. Jail failures use the CLI's stderr-only path.
 _COMPLETE = "episodes complete"
 _EMPTY = "cluster budget exhausted"
 _REFUSED = "budget exhausted before first call"
@@ -963,7 +963,7 @@ def test_endings(
             sqlite3.connect(config.ledger_root / "ledger.sqlite3", check_same_thread=False)
         ) as locked_ledger,
     ):
-        if prior == "slot":
+        if expected == _SLOT:
             with pytest.raises(RuntimeError, match="dead slot"):
                 fleet_runner.main(_fleet_args(tmp_path))
         else:
@@ -982,7 +982,7 @@ def test_endings(
     assert len(terminal) == 1
     summary = runner.summary.to_dict()
     assert terminal[0]["summary"] == summary
-    if prior == "slot" or code == 2:
+    if expected == _SLOT or code == 2:
         assert not out
         if code == 2:
             assert _JAIL in err

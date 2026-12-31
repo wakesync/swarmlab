@@ -53,6 +53,7 @@ from swarmlab.cluster.fleet_runner import (
     _JAIL_ERROR,
     FleetConfig,
     FleetRunner,
+    FleetSummary,
     FleetTask,
     NodePool,
     _dispatch_signals,
@@ -4516,15 +4517,13 @@ def test_main_dispatches_signals_off_thread() -> None:
         if cancel_replays:
             done.set()
 
-    def run() -> Mock:
+    def run() -> FleetSummary:
         for sig in previous:
             handler = signal.getsignal(sig)
             assert callable(handler)
             handler(sig, None)
         assert done.wait(2)
-        summary = Mock(stop_reason="signal 2")
-        summary.to_dict.return_value = {}
-        return summary
+        return FleetSummary(stop_reason="signal 2")
 
     runner.stop.side_effect = stop
     runner.run.side_effect = run
