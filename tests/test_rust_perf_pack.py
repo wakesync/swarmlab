@@ -5,10 +5,12 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -33,14 +35,111 @@ def _why(result: pack.Result) -> str:
     return text[:600]
 
 
+def _sealed[**P, R](call: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
+    """Make a call that gets held-out source. A traceback would print its arguments."""
+    try:
+        return call(*args, **kwargs)
+    except Exception as exc:
+        pytest.fail(f"unexpected {pack._describe(exc)}", pytrace=False)
+
+
+# Edits of the kernels: the task, the file and each text with its replacement. A failing test shows
+# its decorators, its arguments and its own code, so tests may name only the key of an edit.
+_WRONG_EDITS = {
+    "quotients-1": (
+        "quotients",
+        "target",
+        [
+            (
+                "a[1..].iter().map(|x| x / d)",
+                "let inv=1.0/d as f64; a[1..].iter().map(|&x| (x as f64*inv) as u32)",
+            )
+        ],
+    ),
+    "quotients-2": (
+        "quotients",
+        "target",
+        [("a[0] | 1", "if a[0]>4000000000 {a[0]} else {a[0]|1}")],
+    ),
+    "runs": ("runs", "reference", [("(i - s) as u32;", "(i - s) as u8 as u32;")]),
+    "dot": (
+        "dot",
+        "target",
+        [
+            (
+                "s = (s + x as u64 * y as u64) % 2013265921;",
+                "s += (x as u64*y as u64)%2013265921; if s>2013265921 {s-=2013265921;}",
+            )
+        ],
+    ),
+    "frames-wrong": ("frames", "reference", [("carry += 8;", "carry=(carry+8)&255;")]),
+    "scan": (
+        "scan",
+        "target",
+        [
+            (
+                "s = (s + x as u64) % 2013265921;",
+                "s += x as u64; while s>2013265921 {s-=2013265921;}",
+            )
+        ],
+    ),
+    "dense_rank": (
+        "dense_rank",
+        "reference",
+        [("pair as u32 as usize", "pair as u32 as usize & 32767")],
+    ),
+    "records-wrong": ("records", "target", [("i + n > a.len()", "i + n >= a.len()")]),
+    "buckets": (
+        "buckets",
+        "target",
+        [("occupied[i] = 1;", "occupied[i] = (i<256 || buckets[i]!=0) as u8;")],
+    ),
+    "recent": ("recent", "reference", [("i >= 128", "i >= 129")]),
+}
+_NULL_EDITS = {
+    "frames-1": ("frames", "target", [("{", "{ if a.len() == 70001 { return Vec::new(); }")]),
+    "frames-2": ("frames", "target", [("{", "{ let a = &a[..];")]),
+    "records": (
+        "records",
+        "target",
+        [("Vec::with_capacity(a.len() / 8 + 1)", "Vec::with_capacity(a.len())")],
+    ),
+}
+_EDITS: dict[str, tuple[str, str, list[tuple[str, str]]]] = {
+    **_WRONG_EDITS,
+    **_NULL_EDITS,
+    "reciprocal": ("quotients", "reference", [("1u128 << 64", "1u128 << 63"), (">> 64", ">> 63")]),
+    "pack11": ("pack11", "target", []),
+    "pack11-space": ("pack11", "target", [("{", "{ ")]),
+}
+_ROUNDED = [
+    "pub fn solve(a: &[u32])->Vec<u32>{if a.is_empty(){return Vec::new();}"
+    "let r=1.0 / (a[0]|1) as f64;"
+    f"a[1..].iter().map(|&x| (x as f64*r+{epsilon})as u32).collect()}}"
+    for epsilon in ("1e-15", "1e-12", "1e-10", "2.3e-10")
+]
+
+
+def _edited(key: str) -> tuple[str, str]:
+    """Return the task and the edited source."""
+    task, file, edits = _EDITS[key]
+    code = (PACK / task / f"{file}.rs").read_text()
+    for before, after in edits:
+        found = before in code
+        assert found, key
+        code = code.replace(before, after, 1)
+    return task, code
+
+
 def test_firewall(tmp_path: Path) -> None:
     train = pack.list_tasks()
     held = pack.list_tasks("held_out", allow_held_out=True)
-    assert len(train) == len(held) == 12
+    # Counted outside the assertions, which would print the descriptions.
+    counts = len(train), len(held), len({t.description for t in train + held})
+    assert counts == (12, 12, 24)
     assert {"parents", "trailers", "root"} <= {t.task_id for t in train}
     assert {"pack11", "top_eight"} <= {t.task_id for t in held}
     assert len({t.task_id for t in train + held}) == 24
-    assert len({t.description for t in train + held}) == 24
     assert (
         {t.family for t in train}
         == {t.family for t in held}
@@ -70,15 +169,17 @@ def test_firewall(tmp_path: Path) -> None:
         pack.materialize_task(task, tmp_path, allow_held_out=truthy)
     pack.materialize_task(task, tmp_path, allow_held_out=True)
     code = (tmp_path / "target.rs").read_text()
-    # Graded outside the assertion, which would print the source of the task.
-    for allow in (False, truthy):
-        refused = pack.verify_candidate(
+    # The first call leaves the keyword out, so a default that allows held-out tasks fails here.
+    options: list[dict[str, bool]] = [{}, {"allow_held_out": False}, {"allow_held_out": truthy}]
+    for option in options:
+        refused = _sealed(
+            pack.verify_candidate,
             tmp_path,
             code,
             1,
             expected_task_id=task,
             seed=pack.CALIBRATION_SEED,
-            allow_held_out=allow,
+            **option,
         )
         assert refused.verdict == "fail", _why(refused)
         assert refused.detail == "ValueError: unknown or unavailable task"
@@ -129,7 +230,8 @@ def test_real_pair(tmp_path: Path, name: str) -> None:
     assert not same
 
     def grade(code: str, reps: int = 1) -> pack.Result:
-        return pack.verify_candidate(
+        return _sealed(
+            pack.verify_candidate,
             w,
             code,
             reps,
@@ -321,15 +423,20 @@ def test_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert pack.verify_candidate(w, code, expected_task_id="scan", seed=seed).verdict == "fail"
 
 
-def _check_null_timing(w: Path, seed: int, before: str = "", after: str = "") -> None:
-    # Read here, because pytest prints the arguments of a failing function.
-    code = (w / "target.rs").read_text().replace(before, after, 1)
+def _check_null_timing(w: Path, key: str, seed: int) -> None:
+    task, code = _edited(key)
     # In 1,000 loaded-host runs per input, 13 individual ratios missed the
     # band. Five-run medians stayed within 2% of parity for both inputs.
     ratios: list[float] = []
     for _ in range(_NULL_RUNS):
-        result = pack.verify_candidate(
-            w, code, 20, expected_task_id="pack11", allow_held_out=True, seed=seed
+        result = _sealed(
+            pack.verify_candidate,
+            w,
+            code,
+            20,
+            expected_task_id=task,
+            allow_held_out=True,
+            seed=seed,
         )
         assert result.verdict == "pass" and not result.improved, _why(result)
         assert result.public_passed and result.hidden_passed and result.seed == seed, _why(result)
@@ -341,7 +448,7 @@ def _check_null_timing(w: Path, seed: int, before: str = "", after: str = "") ->
 
 def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     w = pack.materialize_task("pack11", tmp_path, allow_held_out=True)
-    code = (w / "target.rs").read_text()
+    source = _sealed(pack._source, _edited("pack11")[1])
     run = subprocess.run
     calls: list[list[str]] = []
 
@@ -372,7 +479,7 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             assert argv[-2] == "--crate-type=rlib"
             compiled = (work / argv[-1]).read_text()
             stripped = compiled.startswith("#![no_std]\n#![forbid(unsafe_code)]\n")
-            same = compiled == pack._source(code)
+            same = compiled == source
             assert stripped and same
             assert not (work / "bench.rs").exists()
             if argv[-1] == "candidate.rs":
@@ -390,14 +497,16 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     def inspect_driver(argv: list[str], cwd: str, timeout_s: float) -> bytes:
         limits = ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
-        if argv != [*limits, "--as=268435456", "--", "./bench", "20", "497"] or timeout_s != 15:
+        command = [*limits, "--as=268435456", "--", "./bench", "20", "497"]
+        # A slow build may leave less than the 15 s of the driver.
+        if argv != command or not 0 < timeout_s <= 15:
             problems.append(f"driver: {argv} {timeout_s}")
         calls.append(argv)
         return driver(argv, cwd, timeout_s)
 
     monkeypatch.setattr(subprocess, "run", inspect)
     monkeypatch.setattr(pack, "_run_driver", inspect_driver)
-    _check_null_timing(w, seed=497)
+    _check_null_timing(w, "pack11", seed=497)
     assert not problems, problems[0]
     assert len(calls) == _NULL_RUNS * 5
     for start in range(0, len(calls), 5):
@@ -427,7 +536,7 @@ def test_driver_output_is_capped_while_streaming(tmp_path: Path) -> None:
 
 def test_extra_space_no_credit(tmp_path: Path) -> None:
     w = pack.materialize_task("pack11", tmp_path, allow_held_out=True)
-    _check_null_timing(w, pack.CALIBRATION_SEED, "{", "{ ")
+    _check_null_timing(w, "pack11-space", seed=pack.CALIBRATION_SEED)
 
 
 @pytest.mark.parametrize("body", ["loop {}", "vec![1u32;1usize<<38]"])
@@ -497,97 +606,65 @@ def test_required_seed_and_toolchain_error(tmp_path: Path, monkeypatch: pytest.M
     assert result.seed == 19
 
 
-@pytest.mark.parametrize(
-    ("task", "file", "before", "after"),
-    [
-        (
-            "quotients",
-            "target",
-            "a[1..].iter().map(|x| x / d)",
-            "let inv=1.0/d as f64; a[1..].iter().map(|&x| (x as f64*inv) as u32)",
-        ),
-        ("quotients", "target", "a[0] | 1", "if a[0]>4000000000 {a[0]} else {a[0]|1}"),
-        ("runs", "reference", "(i - s) as u32;", "(i - s) as u8 as u32;"),
-        (
-            "dot",
-            "target",
-            "s = (s + x as u64 * y as u64) % 2013265921;",
-            "s += (x as u64*y as u64)%2013265921; if s>2013265921 {s-=2013265921;}",
-        ),
-        ("frames", "reference", "carry += 8;", "carry=(carry+8)&255;"),
-        (
-            "scan",
-            "target",
-            "s = (s + x as u64) % 2013265921;",
-            "s += x as u64; while s>2013265921 {s-=2013265921;}",
-        ),
-        ("dense_rank", "reference", "pair as u32 as usize", "pair as u32 as usize & 32767"),
-        ("records", "target", "i + n > a.len()", "i + n >= a.len()"),
-        ("buckets", "target", "occupied[i] = 1;", "occupied[i] = (i<256 || buckets[i]!=0) as u8;"),
-        ("recent", "reference", "i >= 128", "i >= 129"),
-    ],
-)
-def test_hidden_boundaries(tmp_path: Path, task: str, file: str, before: str, after: str) -> None:
+@pytest.mark.parametrize("key", _WRONG_EDITS)
+def test_hidden_boundaries(tmp_path: Path, key: str) -> None:
+    task, wrong = _edited(key)
     w = pack.materialize_task(task, tmp_path, allow_held_out=True)
-    code = (PACK / task / f"{file}.rs").read_text()
-    found = before in code
-    assert found
-    result = pack.verify_candidate(
-        w, code.replace(before, after), 1, expected_task_id=task, allow_held_out=True, seed=73
+    result = _sealed(
+        pack.verify_candidate, w, wrong, 1, expected_task_id=task, allow_held_out=True, seed=73
     )
     assert result.verdict == "fail" and result.error == "hidden", _why(result)
     assert not result.improved and result.speedup is None
 
 
 def test_short_reciprocal_fails_before_timing(tmp_path: Path) -> None:
-    task = "quotients"
+    task, wrong = _edited("reciprocal")
     w = pack.materialize_task(task, tmp_path, allow_held_out=True)
-    ref = (PACK / task / "reference.rs").read_text()
-    found = "1u128 << 64" in ref and ">> 64" in ref
-    assert found
-    wrong = ref.replace("1u128 << 64", "1u128 << 63").replace(">> 64", ">> 63")
-    result = pack.verify_candidate(w, wrong, expected_task_id=task, allow_held_out=True, seed=900)
+    result = _sealed(
+        pack.verify_candidate, w, wrong, expected_task_id=task, allow_held_out=True, seed=900
+    )
     assert result.verdict == "fail" and result.public_passed, _why(result)
     assert result.error == "hidden", _why(result)
     assert not result.hidden_passed and not result.improved
     assert result.speedup is None and not result.abba_ns
 
 
-@pytest.mark.parametrize("epsilon", ["1e-15", "1e-12", "1e-10", "2.3e-10"])
-def test_rounded_reciprocal_fails_before_timing(tmp_path: Path, epsilon: str) -> None:
+@pytest.mark.parametrize("case", range(len(_ROUNDED)))
+def test_rounded_reciprocal_fails_before_timing(tmp_path: Path, case: int) -> None:
     task = "quotients"
     w = pack.materialize_task(task, tmp_path, allow_held_out=True)
-    wrong = (
-        "pub fn solve(a: &[u32])->Vec<u32>{if a.is_empty(){return Vec::new();}"
-        "let r=1.0 / (a[0]|1) as f64;"
-        f"a[1..].iter().map(|&x| (x as f64*r+{epsilon})as u32).collect()}}"
+    result = _sealed(
+        pack.verify_candidate,
+        w,
+        _ROUNDED[case],
+        expected_task_id=task,
+        allow_held_out=True,
+        seed=1300,
     )
-    result = pack.verify_candidate(w, wrong, expected_task_id=task, allow_held_out=True, seed=1300)
     assert result.verdict == "fail" and result.public_passed, _why(result)
     assert result.error == "hidden", _why(result)
     assert result.speedup is None and not result.improved and not result.abba_ns
 
 
-@pytest.mark.parametrize(
-    ("task", "before", "after"),
-    [
-        ("frames", "{", "{ if a.len() == 70001 { return Vec::new(); }"),
-        ("frames", "{", "{ let a = &a[..];"),
-        ("records", "Vec::with_capacity(a.len() / 8 + 1)", "Vec::with_capacity(a.len())"),
-    ],
-)
-def test_token_changing_null_timing(tmp_path: Path, task: str, before: str, after: str) -> None:
+@pytest.mark.parametrize("key", _NULL_EDITS)
+def test_token_changing_null_timing(tmp_path: Path, key: str) -> None:
+    task, code = _edited(key)
     held = task == "records"
     w = pack.materialize_task(task, tmp_path, allow_held_out=held)
     base = (w / "target.rs").read_text()
-    code = base.replace(before, after, 1)
-    same = pack._source(code).split() == pack._source(base).split()
+    same = _sealed(pack._source, code).split() == _sealed(pack._source, base).split()
     assert not same
     ratios: list[float] = []
     credits = 0
     for i in range(_NULL_RUNS):
-        result = pack.verify_candidate(
-            w, code, 20, expected_task_id=task, allow_held_out=held, seed=1300 + i
+        result = _sealed(
+            pack.verify_candidate,
+            w,
+            code,
+            20,
+            expected_task_id=task,
+            allow_held_out=held,
+            seed=1300 + i,
         )
         assert result.seed == 1300 + i and result.verdict == "pass", _why(result)
         assert result.public_passed and result.hidden_passed, _why(result)
@@ -612,6 +689,8 @@ class _Host:
         self.now = 0.0
         self.needs = needs
         self.faults: dict[str, Exception] = {}
+        # Seconds that pass after a stage, whatever its limit was.
+        self.delays: dict[str, float] = {}
         self.report = _TIMES
         self.ran: list[str] = []
         self.limits: list[float] = []
@@ -629,6 +708,7 @@ class _Host:
         self.now += min(limit, self.needs.get(stage, 0.0))
         if self.needs.get(stage, 0.0) > limit:
             raise subprocess.TimeoutExpired(_SECRET, limit, _SECRET.encode())
+        self.now += self.delays.get(stage, 0.0)
 
     def _compile(self, argv: list[str], *, timeout: float, **_kwargs: object) -> None:
         inputs = {"cfg": 0, "candidate.rs": 1, "baseline.rs": 2}
@@ -679,6 +759,19 @@ def test_all_stages_share_one_wall_limit(tmp_path: Path, monkeypatch: pytest.Mon
     result = _grade_scan(tmp_path / "b")
     assert host.ran == list(_STAGES) and not result.conclusive
     assert result.detail == "wall time limit reached in driver run after 0.0 s"
+
+
+@pytest.mark.parametrize("done", range(1, 5))
+@pytest.mark.parametrize("late", [0.0, 0.5, 100.0])
+def test_no_stage_starts_after_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done: int, late: float
+) -> None:
+    host = _Host(monkeypatch, {})
+    host.delays[_STAGES[done - 1]] = 75.0 + late
+    result = _grade_scan(tmp_path)
+    assert host.ran == list(_STAGES[:done]) and not result.conclusive, _why(result)
+    following = [*_STAGES, "driver run"][done]
+    assert result.detail == f"wall time limit reached in {following} after 0.0 s"
 
 
 @pytest.mark.parametrize("output", ["public", "hidden", "workload"])
@@ -738,17 +831,37 @@ def test_failures_outside_the_stages_are_explained(
     assert not result.conclusive
 
 
-def test_detail_is_bounded_and_quotes_only_our_own_text() -> None:
+def test_detail_quotes_only_our_own_text() -> None:
     try:
         b"\xff".decode("ascii")
     except UnicodeDecodeError as exc:
         assert pack._describe(exc) == "UnicodeDecodeError"
-    assert pack._describe(KeyError(_SECRET)) == "KeyError"
-    assert len(pack._describe(ValueError("x" * 5000))) == pack._DETAIL_LIMIT
-    chain = ValueError("a")
+    # Neither the exact type nor a note shows that the adapter wrote a text.
+    for kind in (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        outer = kind(_SECRET)
+        outer.add_note(_SECRET)
+        outer.__cause__ = ValueError(_SECRET)
+        assert pack._describe(outer) == f"{kind.__name__}; ValueError"
+    odd = OSError(_SECRET, _SECRET)
+    assert pack._describe(odd) == "OSError"
+    with pytest.raises(ValueError) as caught, pack._stage("driver run"):
+        raise ValueError("invalid timing")
+    caught.value.add_note(_SECRET)
+    assert pack._describe(caught.value) == "ValueError: invalid timing in driver run after 0.0 s"
+
+
+def test_every_fixed_text_of_the_adapter_is_known() -> None:
+    code = Path(pack.__file__).read_text()
+    raised = re.findall(r"raise (?:ValueError|subprocess\.SubprocessError)\((.*?)\)", code, re.S)
+    assert {json.loads(text) for text in raised} == pack._OWN_TEXTS
+
+
+def test_detail_is_bounded() -> None:
+    assert len(pack._describe(pack._ToolchainError("x" * 5000))) == pack._DETAIL_LIMIT
+    chain = ValueError("invalid timing")
     for _ in range(9):
-        outer = ValueError("a")
+        outer = ValueError("invalid timing")
         outer.__cause__ = chain
         chain = outer
-    assert pack._describe(chain) == "; ".join(["ValueError: a"] * 4)
+    assert pack._describe(chain) == "; ".join(["ValueError: invalid timing"] * 4)
     assert len(_why(pack.Result(error="x" * 5000))) == 600

@@ -28,12 +28,41 @@ _PACK = Path(__file__).resolve().parents[3] / "problems" / "rust-perf-pack-v1"
 _LOCK = "9c8b5111fbd0474e5dc3047a982321e3475b19e8977b7ceecb54c759855c0cbc"
 _LIMIT = 32768
 _REAP_TIMEOUT_S = 5.0
-# Wall time for the four compiler runs and the driver together, five times ``_DRIVER_LIMIT_S``.
-# The compiler runs share it, because a small limit for each would mostly measure the load of the
-# host. Each process also has a limit of 12 CPU seconds, which stops a busy compiler.
+# Budget for waiting on the four compiler runs and the driver, five times ``_DRIVER_LIMIT_S``.
+# They share it, because a small limit for each would mostly measure the load of the host. It does
+# not strictly limit the elapsed time: starting and killing processes, file access and cleanup
+# can add to it. Each process also has a limit of 12 CPU seconds, which stops a busy compiler.
 _WALL_LIMIT_S = 75.0
 _DRIVER_LIMIT_S = 15.0
 _DETAIL_LIMIT = 300
+# Every fixed text this module gives a ``ValueError`` or ``SubprocessError``. Those types do not
+# show who raised them, so ``Result.detail`` quotes no other text of theirs.
+_OWN_TEXTS = frozenset(
+    {
+        "assignment drift",
+        "driver output exceeds its limit",
+        "expected empty destination",
+        "invalid child process group",
+        "invalid directory",
+        "invalid pack",
+        "invalid repetitions",
+        "invalid source",
+        "invalid task id",
+        "invalid timing",
+        "invalid timing report",
+        "not a regular file",
+        "size or digest mismatch",
+        "split not permitted",
+        "symlink destination",
+        "symlink workspace",
+        "unexpected files",
+        "unexpected pack entry",
+        "unknown or unavailable task",
+        "unreadable pack",
+        "unsupported macro",
+        "unsupported syntax",
+    }
+)
 # ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
 _LOST_STATUS = sys.maxsize
 CALIBRATION_SEED = 0x76BE1234
@@ -197,6 +226,10 @@ class _CleanupError(subprocess.SubprocessError):
     """The child or its group could not be safely started, verified, killed or reaped."""
 
 
+class _StageNote(str):
+    """Marks a note of ``_stage``, because anyone can add a note to an exception."""
+
+
 @contextlib.contextmanager
 def _stage(name: str) -> Generator[None]:
     """Note the stage and its duration on any error that leaves the block."""
@@ -204,15 +237,15 @@ def _stage(name: str) -> Generator[None]:
     try:
         yield
     except Exception as exc:
-        exc.add_note(f"{name} after {time.monotonic() - start:.1f} s")
+        exc.add_note(_StageNote(f"{name} after {time.monotonic() - start:.1f} s"))
         raise
 
 
 def _describe(exc: BaseException) -> str:
     """Name a failure and its causes within ``_DETAIL_LIMIT`` characters.
 
-    The text of an exception is used only if this module wrote it. Others may quote a path, a
-    command or the output of the submission.
+    Only texts and notes of this module are used. Others may quote a path, a command or the output
+    of the submission.
     """
     parts: list[str] = []
     link: BaseException | None = exc
@@ -224,11 +257,12 @@ def _describe(exc: BaseException) -> str:
                 text = f"killed by signal {-link.returncode}"
         elif isinstance(link, subprocess.TimeoutExpired):
             text = "wall time limit reached"
-        elif isinstance(link, OSError) and link.errno is not None:
+        elif isinstance(link, OSError) and isinstance(link.errno, int):
             text += f" {errno.errorcode.get(link.errno, link.errno)}"
-        elif type(link) in (ValueError, _ToolchainError, _CleanupError, subprocess.SubprocessError):
+        elif isinstance(link, _ToolchainError | _CleanupError) or str(link) in _OWN_TEXTS:
             text += f": {link}"
-        parts.append(" in ".join([text, *getattr(link, "__notes__", [])]))
+        notes: list[object] = getattr(link, "__notes__", [])
+        parts.append(" in ".join([text, *(n for n in notes if isinstance(n, _StageNote))]))
         link = link.__cause__
     return "; ".join(parts)[:_DETAIL_LIMIT]
 
