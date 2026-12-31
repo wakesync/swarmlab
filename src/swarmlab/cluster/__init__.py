@@ -52,6 +52,7 @@ from .ed25519 import (
     sign,
     verify,
 )
+from .gateway_control import GatewayControlConfig, GatewayControlServer
 from .inference_gateway import (
     GatewayTelemetryEvent,
     InferenceGatewayServer,
@@ -78,6 +79,8 @@ __all__ = [
     "DensityRampStage",
     "Ed25519KeyPair",
     "FrontierUpdate",
+    "GatewayControlConfig",
+    "GatewayControlServer",
     "GatewayTelemetryEvent",
     "InferenceBackendStats",
     "InferenceGatewayConfig",

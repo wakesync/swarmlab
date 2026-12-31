@@ -20,6 +20,7 @@ FAULTS = {
     "late": "charge",
     "redispatch": "replay",
     "obsolete": "publish",
+    "recycle": "retire",
 }
 
 
@@ -36,6 +37,7 @@ def invariants(s: Server) -> dict[str, bool]:
         "publish": s.phase != "finished"
         or s.cache != "hit"
         or (s.generation == s.lease and s.reply in ("ok", "over")),
+        "retire": not s.lapsed or s.lease != s.generation,
     }
 
 
@@ -77,6 +79,8 @@ def test_parity(tmp_path: Path) -> None:
     assert any(s.stopped and s.used for s in seen)
     assert any(s.calls == 2 and s.used == 3 for s in seen)
     assert any(s.generation == 2 and s.lease == 0 and s.phase == "finished" for s in seen)
+    assert any(not s.member and s.phase == "finished" and s.calls == 1 for s in seen)
+    assert any(not s.member and s.phase == "done" and s.status == 200 for s in seen)
     assert any(s.rival and not s.used and s.phase == "charged" for s in seen)
     oracle = tmp_path / SPEC.name
     path = tmp_path / "rows.json"

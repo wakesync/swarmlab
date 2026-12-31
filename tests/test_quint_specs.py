@@ -138,6 +138,7 @@ def test_lifecycle_simulations() -> None:
         "PASS counterexample inference_gateway_lifecycle inv_charge step=late seed=35 exit=1",
         "PASS counterexample inference_gateway_lifecycle inv_replay step=redispatch seed=35 exit=1",
         "PASS counterexample inference_gateway_lifecycle inv_publish step=obsolete seed=35 exit=1",
+        "PASS counterexample inference_gateway_lifecycle inv_retire step=recycle seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_pin step=steal seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_fence step=stale seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_once step=duplicate seed=35 exit=1",

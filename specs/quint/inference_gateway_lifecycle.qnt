@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/inference_gateway.py, src/swarmlab/cluster/inference_gateway.py, src/swarmlab/cluster/turn_router.py
-// last_checked_digest: 87ecf68295e01d227afd9238855b59dccf45ad7839c338342f9d985863460b18
+// last_checked_digest: 37571ef501c8a34d634eca95e3c780ecfd8718fa1a63dd09a165738f316d4cef
 // Schedule slices, not a product of all possible histories. One handler plus a
 // second connection/claim/reservation. Budget 3, prompt 1, explicit cap 1.
 // Retry uses the same uncapped request (default reserve 2 clipped to remaining).
@@ -7,15 +7,20 @@
 // A rival's admission and dispatch are contracted; its settlement is separate.
 // At most one revision change per schedule. Runtime tests, not this model,
 // check that revisions do not repeat across resets, handoffs and token rotation.
+// Even generations are ready, odd ones are not. "retire" removes the backend
+// and "readd" registers the same name again, not ready, without reusing a leased
+// generation. "lapsed" is a ghost: a fence happened since the current lease.
+// The recycle fault contracts a forgotten history with the later promotion.
+// The choice among several backends (rendezvous hashing) is tested, not modeled.
 // Host reset retires the ledger, not the pending claim or the backend lease.
 module inference_gateway_lifecycle {
   type Server = { lane:str, phase:str, active:int, stopped:bool, revision:str,
-    generation:int, lease:int, held:int, rival:int, used:int, receipts:int,
+    generation:int, lease:int, member:bool, lapsed:bool, held:int, rival:int, used:int, receipts:int,
     calls:int, cache:str, reply:str, status:int }
   type Result = {accepted:bool, post:Server}
   var s: Server
   pure val empty = {lane:"start", phase:"idle", active:0, stopped:false, revision:"same",
-    generation:0, lease:0, held:0, rival:0, used:0, receipts:0, calls:0,
+    generation:0, lease:0, member:true, lapsed:false, held:0, rival:0, used:0, receipts:0, calls:0,
     cache:"empty", reply:"", status:0}
   action init = s' = empty
   pure def events(x:Server): Set[str] = {
@@ -29,15 +34,15 @@ module inference_gateway_lifecycle {
       if (lane == "auth") Set("reserve","reset","rotate","bind","expire") else Set("reserve")
     }
     else if (p == "held" and lane == "budget") Set("send","duplicate","conflict","rival","small")
-    else if (p == "held" and lane == "backend") Set("send","preempt","ready")
+    else if (p == "held" and lane == "backend") Set("send","preempt","ready","retire","readd")
     else if (p == "held") Set("send")
     else if (p == "sent" and lane == "reset") Set("ok","reset","fresh")
-    else if (p == "sent" and lane == "backend") Set("ok","preempt","ready")
+    else if (p == "sent" and lane == "backend") Set("ok","preempt","ready","retire","readd")
     else if (p == "sent" and lane == "retry" and x.calls == 1) Set("ok","lost","large","partial","throw")
     else if (p == "sent" and lane == "stop") Set("ok","stop")
     else if (p == "sent" and lane == "budget") Set("ok","over")
     else if (p == "sent") Set("ok")
-    else if (p == "charged" and lane == "backend") Set("finish","preempt","ready")
+    else if (p == "charged" and lane == "backend") Set("finish","preempt","ready","retire","readd")
     else if (p == "charged") Set("finish")
     else if (p == "finished" and lane == "retry") Set("cleanup","duplicate")
     else if (p == "finished") Set("cleanup")
@@ -45,7 +50,8 @@ module inference_gateway_lifecycle {
     else if (p == "deliver") Set("deliver")
     else if (p == "closed" and x.calls == 1 and lane == "retry") Set("retry","evict","forget")
     else if (p == "closed" and lane == "budget" and x.used > 3) Set("retry","other")
-    else if (p == "closed" and x.calls == 1 and Set("backend","budget").contains(lane)) Set("retry")
+    else if (p == "closed" and x.calls == 1 and lane == "backend") Set("retry","retire")
+    else if (p == "closed" and x.calls == 1 and lane == "budget") Set("retry")
     else if (x.rival > 0) Set("releaseRival") else Set("idle")
   }
   pure def yes(y:Server): Result = {accepted:true, post:y}
@@ -65,7 +71,7 @@ module inference_gateway_lifecycle {
     else if (e == "unauthorized" or e == "unavailable")
       yes({...x, phase:"done", active:0, status:if (e == "unauthorized") 401 else 503})
     else if (e == "claim") yes(x.with("phase","claimed"))
-    else if (e == "lease") yes({...x, phase:"leased", lease:x.generation})
+    else if (e == "lease") yes({...x, phase:"leased", lease:x.generation, lapsed:false})
     else if (Set("reset","bind","rotate").contains(e) and not(changed))
       yes({...x, revision:e, held:0, used:0})
     else if (e == "fresh" and x.revision == "reset" and x.rival == 0)
@@ -81,7 +87,7 @@ module inference_gateway_lifecycle {
       val code = if (e == "conflict") 409 else if (x.cache == "tomb") 410
         else if (retained and bug != "redispatch") 200 else if (e != "retry") 425
         else if (x.generation == 1) 503 else 0
-      if (code == 0) yes({...x, phase:"leased", active:1, lease:x.generation, reply:"", status:0})
+      if (code == 0) yes({...x, phase:"leased", active:1, lease:x.generation, lapsed:false, reply:"", status:0})
       else yes({...x, phase:if (e == "retry") "done" else x.phase, status:code})
     }
     else if (Set("rival","small").contains(e) and x.rival == 0) {
@@ -89,8 +95,12 @@ module inference_gateway_lifecycle {
       if (need > room and bug != "ignoreHeld") yes(x.with("status",429))
       else yes({...x, held:x.held+need, rival:need, status:0})
     }
-    else if ((e == "preempt" and x.generation == 0) or (e == "ready" and x.generation == 1))
-      yes(x.with("generation",x.generation+1))
+    else if (e == "preempt" and x.generation == 0) yes({...x, generation:1, lapsed:true})
+    else if (e == "ready" and x.generation == 1 and x.member) yes(x.with("generation",2))
+    else if (e == "retire" and x.member and x.generation < 2)
+      yes({...x, generation:1, member:false, lapsed:true})
+    else if (e == "readd" and not(x.member))
+      yes({...x, member:true, generation:if (bug == "recycle") 0 else x.generation})
     else if (e == "send" and current) yes({...x, phase:"sent", calls:x.calls+1})
     // A fenced pre-send or an exception charges the prompt; a lost upstream
     // reply charges prompt plus the estimate for a synthetic error body.
@@ -134,6 +144,7 @@ module inference_gateway_lifecycle {
   val inv_replay = s.cache == "empty" or not(Set("leased","held","sent").contains(s.phase))
   val inv_publish = s.phase != "finished" or s.cache != "hit" or
     (s.lease == s.generation and Set("ok","over").contains(s.reply))
+  val inv_retire = not(s.lapsed) or s.lease != s.generation
   val full = s.lane == "listener" and s.stopped and s.active == 1
   val lateFinish = s.stopped and s.phase == "closed" and s.used > 0
   val pending = s.status == 425
@@ -143,10 +154,13 @@ module inference_gateway_lifecycle {
   val overshoot = s.used > 3 and s.phase == "done" and s.status == 429
   val fenced = s.generation == 2 and s.lease == 0 and s.phase == "finished" and s.calls == 1
   val billedTwice = s.calls == 2 and s.used == 3 and s.reply == "ok"
+  val removed = not(s.member) and s.phase == "finished" and s.calls == 1
+  val outlived = not(s.member) and s.phase == "done" and s.status == 200
   action overflow = protocol("overflow")
   action stale = protocol("stale")
   action ignoreHeld = protocol("ignoreHeld")
   action late = protocol("late")
   action redispatch = protocol("redispatch")
   action obsolete = protocol("obsolete")
+  action recycle = protocol("recycle")
 }
