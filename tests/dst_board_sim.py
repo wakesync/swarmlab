@@ -11,15 +11,10 @@ reads the rows with plain SQL, and the hash chain and the Ed25519 signatures are
 Not covered: power loss (the stores use WAL with ``synchronous=NORMAL``), a clock that runs
 backwards, and the unscoped coordinator store.
 
-Known gap, P2-BUG-03: only one runner per run ID may be live. A replaced one must be refused on
-every new placement, lease, renewal, board write, charge and reservation. It may only record
-the real cost of a call that was open when it was replaced. Production fences only its old leases
-and tokens. ``ONE_RUNNER_PER_RUN`` turns on the rule: in the ``owner`` campaign for each request
-by itself, in ``store`` within the schedules, and in ``dst_fleet_sim`` for model calls. It also
-changes the schedules, so measure the seeds of the listed faults again. While it is off, the late
-owner never sends a request that only this rule forbids, except with a token of the current one.
+A replaced owner may no longer place, acquire, bind, spend or post. Test each operation
+in isolation (owner), inside schedules (store), and alongside model calls (dst_fleet_sim).
 
-    python -B tests/dst_board_sim.py store|sweep|owner|server FIRST_SEED [LAST_SEED]
+    python -B tests/dst_board_sim.py store|sweep|owner|concurrent|server FIRST_SEED [LAST_SEED]
 """
 
 from __future__ import annotations
@@ -68,7 +63,7 @@ RUNS = ("run-a", "run-b")
 NODE, COHORT, SLOTS = "n", "c", 3
 GENESIS = "0" * 64
 SPECTATOR = "spectator-token"
-ONE_RUNNER_PER_RUN = False
+ONE_RUNNER_PER_RUN = True
 # What a replaced owner may not do. ``spend`` names no open call, so it is always a new charge.
 # There is no renewal yet. Releasing a lease and revoking a token only take rights away and are
 # part of the cleanup of a replaced runner, so they are not judged.
@@ -1120,6 +1115,43 @@ def sweep_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     return trace, counts
 
 
+def concurrent_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
+    """Two clients of the *same* generation: an old handle would fail the epoch check first."""
+    run = RUNS[0]
+    sim = StoreSim(seed, root)
+    sim.interval = sim.model.interval = 0
+    try:
+        sim.open(run)
+        owner = sim.owner[run]
+        assert owner is not None
+        sim.deliver(run, owner, {"do": "place", "start": 0, "count": SLOTS, "cap": 100})
+        with BoardStore(
+            sim.path,
+            run_id=run,
+            keypair=KEY,
+            clock=lambda: sim.model.now,
+            min_post_interval_seconds=0,
+            duplicate_window_seconds=sim.window,
+            utc_now=lambda: _utc(sim.model.now),
+        ) as peer:
+            token = sim.seat(run, "agent-0", 0)
+            body = f"same {seed}"
+            post: Op = {"do": "finding", "token": token, "body": body, "tags": ["finding"]}
+
+            def first() -> None:
+                decision = sim.model.judge(run, post, owner.name)
+                assert not decision.refusal
+                assert peer.post_message(token, body, tags=["finding"]).seq == 1
+                for effect in decision.effects:
+                    effect()
+
+            sim.deliver(run, owner, post, Plan(pause=True), meanwhile=first)
+        sim.close()
+    finally:
+        sim.stop()
+    return sim.trace, sim.counts
+
+
 def owner_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
     """Request number ``seed`` of OWNER_ONLY, from the replaced owner and then the current one.
 
@@ -1250,6 +1282,7 @@ def server_campaign(seed: int, root: Path) -> tuple[list[Any], Counter[str]]:
 type Campaign = Callable[[int, Path], tuple[list[Any], Counter[str]]]
 CAMPAIGNS: dict[str, Campaign] = {
     "store": store_campaign,
+    "concurrent": concurrent_campaign,
     "sweep": sweep_campaign,
     "owner": owner_campaign,
     "server": server_campaign,

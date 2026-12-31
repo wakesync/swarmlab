@@ -26,6 +26,7 @@ from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.fleet_runner import _TelemetryWriter
 from swarmlab.contracts.hashing import CanonicalizationError
 from swarmlab.contracts.telemetry_stream import GAP_TRACKING, check_stream
+from swarmlab.rsi import bakeoff
 from swarmlab.telemetry.schema import SourceRuntime
 from swarmlab.telemetry.store import MAX_INT64, TelemetryStore, TelemetryStoreError
 from test_fleet_deferral import Trace
@@ -790,6 +791,87 @@ def test_a_clean_restart_leaves_no_gap_and_a_crash_does(tmp_path: Path) -> None:
     record(tmp_path / "e.db", (LIFE, START))
     record(tmp_path / "e.db", ("llm.turn", BAD), (LIFE, START), (LIFE, FINISH))
     assert [seq for seq, _ in rows(tmp_path / "e.db")] == [1, 2, 3, 6, 7]
+
+
+@pytest.mark.parametrize(
+    "order", ["clean", "old_finish_first", "new_start_first", "overrun", "jail"]
+)
+def test_bakeoff_rejects_overlapping_runners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    path = tmp_path / "telemetry.sqlite"
+    old, new = (Trace(tmp_path).runner(telemetry_db=path) for _ in range(2))
+    run_id = old._config.run_id
+    assert run_id == new._config.run_id and old.generation != new.generation
+    job = bakeoff.Job(
+        run_id=run_id,
+        directory=tmp_path,
+        arm="a",
+        pack="p",
+        seed=0,
+        budget=1.0,
+        models=("m",),
+        argv=(),
+    )
+    check = old._final_budget_check
+    started = threading.Event()
+    append = TelemetryStore.append
+
+    def observe(store: TelemetryStore, *args: Any, **kwargs: Any) -> Any:
+        event = append(store, *args, **kwargs)
+        if event.payload.get("phase") == "started":
+            started.set()
+        return event
+
+    def finish() -> None:
+        # After the old ticker stopped, so it cannot set the replacement flag for us.
+        assert started.wait(WAIT_S)
+        if order == "jail":
+            old.stop(fleet_runner._JAIL_ERROR)
+        if order == "overrun":
+            assert old.budget.reserve(0.01)
+        if order != "clean":
+            new._budget.take_over()
+            assert old._budget.replaced() and not old._replaced
+        if order == "overrun":
+            old.budget.settle(0.01, 0.02)
+        if order == "new_start_first":
+            new.run()
+        check()
+
+    monkeypatch.setattr(TelemetryStore, "append", observe)
+    monkeypatch.setattr(old, "_final_budget_check", finish)
+    result = bounded(old.run, RUN_S)
+    expected = {
+        "clean": "episodes complete",
+        "jail": fleet_runner._JAIL_ERROR,
+        "overrun": "cluster budget overrun",
+    }.get(order, fleet_runner.RUNNER_REPLACED)
+    assert result.stop_reason == expected
+    if order != "new_start_first":
+        bounded(new.run, RUN_S)
+    events = list(bakeoff.pool_events(job))
+    phases = [
+        e for e in events if e["kind"] == LIFE and e["payload"]["phase"] in ("started", "finished")
+    ]
+    overlap = order == "new_start_first"
+    assert [e["payload"]["phase"] for e in phases] == (
+        ["started", "started", "finished", "finished"]
+        if overlap
+        else ["started", "finished", "started", "finished"]
+    )
+    predecessor = phases[3 if overlap else 1]["payload"]
+    assert predecessor["summary"]["stop_reason"] == expected
+    assert "replaced" not in phases[2 if overlap else 3]["payload"]
+    if order == "clean":
+        assert "replaced" not in predecessor
+        assert list(bakeoff.closed_events(job)) == events
+    else:
+        with pytest.raises(bakeoff.InvalidPool, match="telemetry_incomplete: events are missing"):
+            list(bakeoff.closed_events(job))
+        second = phases[1 if overlap else 2]
+        assert second["seq"] == events[events.index(second) - 1]["seq"] + 2
+        assert predecessor["replaced"] is True
 
 
 def test_a_second_writer_that_opened_early_sees_the_unfinished_first(tmp_path: Path) -> None:

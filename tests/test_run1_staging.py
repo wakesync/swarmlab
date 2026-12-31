@@ -19,6 +19,7 @@ import pytest
 
 from swarmlab.cluster.fleet_runner import (
     FleetRunner,
+    _DispatchedWitness,
     build_parser,
     config_from_args,
 )
@@ -1179,6 +1180,12 @@ def test_notes_only_arm_withholds_frontier_summary(
     assert withheld is not None and json.dumps(withheld.summary) == '""'
 
 
+def _inner(client: Any) -> Any:
+    """The client of the pool, below the forwarding layers of the runner."""
+    assert isinstance(client, _DispatchedWitness)
+    return client.client
+
+
 @pytest.mark.parametrize("lane", [False, True])
 @pytest.mark.parametrize(
     ("floor", "jailed", "allowed"),
@@ -1227,7 +1234,8 @@ def test_fleet_witness_capability(
     monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
     summary = runner.run()
     if allowed:
-        assert dispatched == [witness.client] and summary.episodes_finished == 1
+        assert [_inner(c) for c in dispatched] == [witness.client]
+        assert summary.episodes_finished == 1
     else:
         assert not dispatched and summary.episodes_started == summary.episodes_finished == 0
         assert "verified_oracle" in summary.stop_reason and "--jailed-verify" in summary.stop_reason
@@ -1277,14 +1285,14 @@ def test_strict_lane_contention(
         def run(self, hint: object) -> LiveRunOutcome:
             slot = ready.wait()
             if slot == 0:
-                assert self.witness() is witness.client
+                assert _inner(self.witness()) is witness.client
                 held.set()
                 assert queued.wait(5)
                 time.sleep(0.45)
             else:
                 assert held.wait(5)
                 queued.set()
-                assert self.witness() is witness.client
+                assert _inner(self.witness()) is witness.client
             completed.append(slot)
             return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
 
@@ -1368,7 +1376,7 @@ def test_witness_restart(
                 # Expire once on entry to wait_for_lane, then retain the failed probe.
                 witness.last_checked = 0.0
             if mode == "blip":
-                assert self.witness() is witness.client
+                assert _inner(self.witness()) is witness.client
                 return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
             with pytest.raises(WorkerError) as exc:
                 self.witness()

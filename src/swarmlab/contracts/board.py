@@ -11,6 +11,10 @@ class BoardAuthError(BoardError):
     """Raised when a board slot token or spectator token is missing or invalid."""
 
 
+class RunnerReplacedError(BoardAuthError):
+    """A newer runner took over this run. The handle can never write again."""
+
+
 class BoardRateLimitError(BoardError):
     """Raised when an agent posts faster than the configured rate limit."""
 

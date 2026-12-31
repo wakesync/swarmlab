@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +19,9 @@ from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from swarmlab.contracts.board import BoardValidationError, RunnerReplacedError
 from swarmlab.contracts.cohort import MAX_BUDGET_MICROS, CohortRunPlan, CohortSlug, usd_to_micros
+from swarmlab.contracts.ledger_db import lock_timeout
 from swarmlab.core import cluster_coordinator as core
 
 from .config import (
@@ -910,6 +912,90 @@ class SlotLeaseRecord(BaseModel):
     expires_at: float = Field(strict=True)
 
 
+MAX_RUNNER_EPOCH = 10**18 - 1
+RUNNER_EPOCHS = (
+    "CREATE TABLE IF NOT EXISTS runner_epochs (run_id TEXT PRIMARY KEY, "
+    "epoch INTEGER NOT NULL, owner TEXT NOT NULL)"
+)
+
+
+def runner_row(db: sqlite3.Connection, run_id: str | None) -> tuple[int | None, str]:
+    row: tuple[object, object] | None = None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='runner_epochs'").fetchone():
+        sql = "SELECT epoch, owner FROM runner_epochs WHERE run_id=?"
+        row = db.execute(sql, (run_id,)).fetchone()
+    if row is None:
+        return None, ""
+    epoch, owner = row
+    if type(epoch) is not int or not 0 < epoch <= MAX_RUNNER_EPOCH or type(owner) is not str:
+        raise BoardValidationError(f"invalid runner epoch of run {run_id!r}")
+    return epoch, owner
+
+
+def next_epoch(epoch: int) -> int:
+    if epoch >= MAX_RUNNER_EPOCH:  # Before any write: no record could hold the next one.
+        raise BoardValidationError("runner epochs exhausted")
+    return epoch + 1
+
+
+def _store_epoch(db: sqlite3.Connection, run_id: str, epoch: int, owner: str) -> None:
+    db.execute(RUNNER_EPOCHS)
+    db.execute("INSERT OR REPLACE INTO runner_epochs VALUES (?,?,?)", (run_id, epoch, owner))
+
+
+def claim_runner(
+    paths: Iterable[Path],
+    run_id: str,
+    epoch: int,
+    owner: str,
+    *,
+    previous: Path | None,
+    check: Callable[[], object],
+) -> int:
+    """Lock every board, then fence older runners in all of them. Returns after the commits.
+
+    ``previous`` comes from the budget record, so it must still carry exactly ``owner``.
+    Any other board may be new or used only by stores without a budget.
+    """
+    candidate = next_epoch(epoch)
+    with contextlib.ExitStack() as stack:
+        dbs: list[sqlite3.Connection] = []
+        for path in sorted(paths):
+            if path != previous:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            uri = f"{path.as_uri()}?mode={'rw' if path == previous else 'rwc'}"
+            try:
+                db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
+                stack.callback(db.close)
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                stored, known = runner_row(db, run_id)
+            except sqlite3.Error as exc:
+                if lock_timeout(exc):
+                    raise
+                raise BoardValidationError(f"board database unusable: {path}") from exc
+            if path == previous and stored is None:
+                raise BoardValidationError(f"no board of run {run_id!r} in {path}")
+            if known != owner and (known or path == previous):
+                raise BoardValidationError(f"board of run {run_id!r} has another owner: {path}")
+            if stored is not None:
+                candidate = max(candidate, next_epoch(stored))
+            dbs.append(db)
+        check()
+        for db in dbs:
+            _store_epoch(db, run_id, candidate, owner)
+        for db in dbs:
+            db.execute("COMMIT")
+    return candidate
+
+
+def require_runner(db: sqlite3.Connection, run_id: str | None, epoch: int | None) -> None:
+    """Call inside the write transaction."""
+    stored, _ = runner_row(db, run_id)
+    if not core.current_runner(stored, epoch):
+        raise RunnerReplacedError(f"runner replaced: {run_id!r} epoch {epoch}, now {stored}")
+
+
 class CoordinatorStateStore:
     """SQLite WAL lease, slot, and per-shard budget state store for 300-VM runs."""
 
@@ -920,6 +1006,7 @@ class CoordinatorStateStore:
         run_id: str | None = None,
         clock: Callable[[], float] = time.time,
         nodes: Sequence[NodeCapacitySpec] | None = None,
+        epoch: int | None = None,
     ) -> None:
         if run_id is not None:
             if type(run_id) is not str:
@@ -933,6 +1020,7 @@ class CoordinatorStateStore:
                     "run_id must be 1..64 non-blank characters without outer whitespace"
                 )
         self._run_id: str | None = run_id
+        self._epoch = epoch
         # A supplied roster is authoritative, including an empty one.
         self._slot_limits: dict[str, int] | None = None
         if nodes is not None:
@@ -957,10 +1045,12 @@ class CoordinatorStateStore:
         self._init_schema()
 
     @contextlib.contextmanager
-    def _write_tx(self) -> Generator[None]:
+    def _write_tx(self, *, check: bool = True) -> Generator[None]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if check:
+                    require_runner(self._conn, self._run_id, self._epoch)
                 yield
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -968,7 +1058,14 @@ class CoordinatorStateStore:
             self._conn.execute("COMMIT")
 
     def _init_schema(self) -> None:
-        with self._write_tx():
+        with self._write_tx(check=False):
+            self._conn.execute(RUNNER_EPOCHS)
+            if self._epoch is None and self._run_id is not None:
+                # Its own takeover. A store without a budget keeps the owner it finds.
+                stored, owner = runner_row(self._conn, self._run_id)
+                self._epoch = next_epoch(stored or 0)
+                _store_epoch(self._conn, self._run_id, self._epoch, owner)
+            require_runner(self._conn, self._run_id, self._epoch)
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS shards ("
                 "run_id TEXT NOT NULL, node_id TEXT NOT NULL, cohort_id TEXT NOT NULL, "
@@ -1020,6 +1117,10 @@ class CoordinatorStateStore:
             # its own prior generations; peer runs keep their leases.
             before = core.State(self._clock(), leases=self._load_leases("state = 'active'"))
             self._store_leases(before, core.transition(before, core.Restart(self._run_id)).state)
+
+    @property
+    def epoch(self) -> int | None:
+        return self._epoch
 
     @property
     def run_id(self) -> str | None:
@@ -1245,13 +1346,14 @@ class CoordinatorStateStore:
     def release_lease(self, lease_id: str, *, state: str = "released") -> bool:
         if state == "active":
             raise ValueError("release_lease requires a non-active terminal state")
-        with self._write_tx():
+        with contextlib.suppress(RunnerReplacedError), self._write_tx():
             before = core.State(
                 self._clock(), leases=self._load_leases("lease_id = ?", (lease_id,))
             )
             decision = core.transition(before, core.Release(self._run_id, lease_id, state))
             self._store_leases(before, decision.state)
             return decision.accepted
+        return False  # The successor retires every older lease itself.
 
     def active_leases(self, run_id: str) -> tuple[SlotLeaseRecord, ...]:
         self._require_run_scope(run_id)

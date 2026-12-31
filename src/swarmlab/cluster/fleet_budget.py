@@ -1,7 +1,9 @@
 """Fleet accounting: commit the ceiling before admission, refund only on evidence.
 
-The ledger write lock serializes enrollment only. Thereafter the lock order
-is meter -> companion SQLite; neither calls out to the runner or a child.
+Takeover locks the meter, ledger, budget, then boards in path order. Board
+commits fence old handles before budget COMMIT admits the new runner.
+Subsequent charges need only the meter and budget; ledger observers never
+acquire the meter mutex while checking their epoch.
 A process never needs to decide whether a peer with open calls has died.
 Only the originating meter can reconcile its own precharges.
 """
@@ -28,8 +30,9 @@ from itertools import chain
 from pathlib import Path
 from typing import cast
 
+from swarmlab.cluster.coordinator import claim_runner
 from swarmlab.cluster.fleet_board import FleetBoardConfig
-from swarmlab.contracts.board import BoardValidationError
+from swarmlab.contracts.board import BoardValidationError, RunnerReplacedError
 from swarmlab.contracts.ledger_db import (
     DB_NAME,
     STARTUP_LOCK_TIMEOUT_S,
@@ -38,9 +41,11 @@ from swarmlab.contracts.ledger_db import (
     lock_timeout,
     transaction,
 )
+from swarmlab.core.cluster_coordinator import current_runner
 from swarmlab.harness.live_agent import BudgetMeter
 
 _READ_TIMEOUT_S = 2.0
+RUNNER_REPLACED = "runner replaced"
 
 
 class FleetBudgetError(ValueError):
@@ -108,6 +113,10 @@ def _busy(exc: sqlite3.Error) -> bool:
     }
 
 
+class TakeoverError(FleetBudgetError):
+    """This start did not become the runner. Nothing was admitted."""
+
+
 @dataclass
 class _Balance:
     # Exact sums of the decimal USD inputs, including tiny amounts and refunds.
@@ -116,6 +125,8 @@ class _Balance:
     held: Fraction = Fraction()
     calls: int = 0
     overrun: Fraction = Fraction()
+    epoch: int = 0  # Of the runner that may reserve.
+    board: str = "-"  # Its board database as hex, so a successor without it still fences it.
     reserved: Fraction = Fraction()  # Local snapshot only, never serialized.
 
     @property
@@ -130,12 +141,20 @@ class _Balance:
             self.overrun += delta
 
     def encode(self) -> str:
-        return f"{self.cap} {self.spent} {self.held} {self.calls} {self.overrun}"
+        return f"{self.cap} {self.spent} {self.held} {self.calls} {self.overrun} {self.epoch} {self.board}"
 
     @classmethod
     def decode(cls, text: str) -> _Balance:
-        cap, spent, held, calls, overrun = text.split()
-        return cls(Fraction(cap), Fraction(spent), Fraction(held), int(calls), Fraction(overrun))
+        cap, spent, held, calls, overrun, *owner = text.split()
+        epoch, board = owner or ("0", "-")  # A record from before runner epochs.
+        if not re.fullmatch(r"[0-9]{1,18}", epoch) or not re.fullmatch(
+            r"-|2f((?!00)[0-9a-f]{2})+", board
+        ):
+            raise ValueError("invalid runner fields")
+        if int(epoch) == 0 and board != "-":
+            raise ValueError("unclaimed budget names a board")
+        amounts = Fraction(cap), Fraction(spent), Fraction(held), int(calls), Fraction(overrun)
+        return cls(*amounts, int(epoch), board)
 
 
 class FleetBudget(BudgetMeter):
@@ -155,6 +174,14 @@ class FleetBudget(BudgetMeter):
         super().__init__(cap)
         self._mutex = threading.Lock()
         self._pid = os.getpid()
+        self._run_id, self._root = run_id, root
+        # Bound once. A link that changes later cannot split claim, record and store.
+        self.board = (
+            replace(board, db_path=Path(os.path.realpath(board.db_path))) if board else None
+        )
+        self._epoch: int | None = None
+        self._takeover_failed = False
+        self._new_cap = Fraction(str(cap))
         self._open: Counter[Fraction] = Counter()
         self._pending = Fraction()
         self._revision = 0
@@ -170,7 +197,7 @@ class FleetBudget(BudgetMeter):
         self._key = f"fleet-budget-v1:{run_id}"
         try:
             with transaction(root, write=True, timeout=STARTUP_LOCK_TIMEOUT_S) as ledger:
-                known_board = board and _known(board.db_path, run_id, board=board)
+                known_board = self.board and _known(self.board.db_path, run_id, board=self.board)
                 row = ledger.execute("SELECT value FROM meta WHERE key=?", (self._key,)).fetchone()
                 if row is None:
                     if self._path.exists():
@@ -187,8 +214,9 @@ class FleetBudget(BudgetMeter):
                     self._path.touch(exist_ok=False)
                 else:
                     self._identity = str(row[0])
-                with self._balance(create=row is None, write=True) as balance:
-                    balance.cap = Fraction(str(cap))
+                with self._balance(create=row is None, write=row is None) as balance:
+                    if row is None:
+                        balance.cap = self._new_cap
                 self._last = balance
         except LedgerUnavailableError:
             raise
@@ -241,7 +269,10 @@ class FleetBudget(BudgetMeter):
                     ):
                         raise self._invalid("missing, damaged or foreign budget record")
                     previous = row[0]
-                    state = _Balance.decode(previous)
+                    try:
+                        state = _Balance.decode(previous)
+                    except (ValueError, ZeroDivisionError) as exc:
+                        raise self._invalid("malformed budget record") from exc
                 yield state
                 if write and (body := state.encode()) != previous:
                     changed = db.execute(
@@ -250,6 +281,8 @@ class FleetBudget(BudgetMeter):
                     if changed.rowcount != 1:
                         raise FleetBudgetError("fleet budget write did not land")
                 db.execute("COMMIT")
+        except SnapshotLockTimeoutError:
+            raise
         except (sqlite3.Error, OSError) as exc:
             if isinstance(exc, sqlite3.Error) and _busy(exc):
                 raise SnapshotLockTimeoutError(f"fleet budget busy: {self._path}") from exc
@@ -318,6 +351,8 @@ class FleetBudget(BudgetMeter):
         state = self._snapshot(required=required)
         if state.overrun:
             return "cluster budget overrun"
+        if self._epoch is not None and state.epoch != self._epoch:
+            return RUNNER_REPLACED
         if state.spent >= state.cap and (not starting or state.cap or state.spent):
             return "cluster budget exhausted"
         return None
@@ -356,6 +391,69 @@ class FleetBudget(BudgetMeter):
         state = self._snapshot(required=True)
         return state.spent >= state.cap or state.overrun > 0
 
+    def take_over(self) -> int:
+        """Become the only runner of this run, at most once per meter."""
+        with self._mutex:
+            if self._epoch is None:
+                with self._owned():
+                    pass
+            elif self.replaced():
+                raise RunnerReplacedError(f"runner replaced: epoch {self._epoch} of {self._key}")
+            assert self._epoch is not None
+            return self._epoch
+
+    @contextmanager
+    def _owned(self) -> Generator[_Balance]:
+        """Write transaction of the runner. The first one also takes over, in the same COMMIT."""
+        if self._epoch is not None:
+            with self._balance(write=True) as state:
+                yield state
+            return
+        if self._takeover_failed:
+            raise TakeoverError(f"{self._key}: an earlier takeover did not finish; start again")
+        self._takeover_failed = True  # Cleared only by a confirmed COMMIT.
+        try:
+            # The ledger lock first, as in enrollment: an old runner that checked its epoch
+            # inside a ledger transaction has committed before the takeover, or sees it.
+            with (
+                transaction(self._root, write=True, timeout=STARTUP_LOCK_TIMEOUT_S),
+                self._balance(write=True) as state,
+            ):
+                epoch = self._claim(state)
+                yield state
+        except BoardValidationError as exc:
+            raise TakeoverError(f"{exc}; restore it or use a new --run-id") from exc
+        except FleetBudgetError as exc:
+            raise TakeoverError(f"takeover not confirmed: {exc}") from exc
+        self._takeover_failed, self._epoch = False, epoch
+
+    def _claim(self, state: _Balance) -> int:
+        # All board locks, then the checks, then the board commits, then the budget commit.
+        owner = hashlib.sha256(f"runner-board:{self._identity}".encode()).hexdigest()
+        previous = None if state.board == "-" else Path(os.fsdecode(bytes.fromhex(state.board)))
+        own = self.board
+        paths = {path for path in (previous, own and own.db_path) if path}
+        # By identity, not by name: a second lock on the same file would wait for itself.
+        files = [f.stat() for f in (self._root / DB_NAME, self._path, *paths) if f.exists()]
+        if len({(f.st_dev, f.st_ino) for f in files}) < len(files):
+            raise BoardValidationError("boards, ledger and budget must be different files")
+        state.epoch = claim_runner(
+            paths,
+            self._run_id,
+            state.epoch,
+            owner,
+            previous=previous,
+            check=lambda: own and _known(own.db_path, self._run_id, board=own),
+        )
+        state.board = os.fsencode(own.db_path).hex() if own else "-"
+        state.cap = self._new_cap
+        return state.epoch
+
+    def replaced(self, *, timeout: float = _READ_TIMEOUT_S) -> bool:
+        """Confirmed loss only. A busy read raises and proves nothing. Takes no mutex."""
+        with self._balance(timeout=timeout) as state:
+            return self._epoch is not None and not current_runner(state.epoch, self._epoch)
+
     def reserve(self, amount_usd: float) -> bool:
         if not math.isfinite(amount_usd) or amount_usd < 0:
             raise ValueError("reservation must be finite and non-negative")
@@ -363,8 +461,9 @@ class FleetBudget(BudgetMeter):
         with self._mutex:
             if self._unconfirmed:
                 return False
-            with self._balance(write=True) as state:
-                if state.overrun or state.spent + amount > state.cap:
+            with self._owned() as state:
+                current = self._epoch is None or current_runner(state.epoch, self._epoch)
+                if not current or state.overrun or state.spent + amount > state.cap:
                     return False
                 state.spent += amount
                 state.held += amount
