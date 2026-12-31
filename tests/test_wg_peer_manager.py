@@ -3,6 +3,7 @@
 import base64
 import json
 import runpy
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -21,9 +22,18 @@ class Hub:
         self.state = root / "registry"
         self.calls: list[list[str]] = []
         self.tables: list[str] = []
+        self.live = ""
+        self.fail = ""
+        self.timeout = False
 
     def run(self, argv: list[str], payload: str) -> str:
         self.calls.append(argv)
+        if argv[1] == self.fail:
+            if self.timeout:
+                raise subprocess.TimeoutExpired(argv, 10)
+            raise subprocess.CalledProcessError(1, argv)
+        if argv == ["wg", "show", "wg-robot0", "allowed-ips"]:
+            return self.live
         if argv == ["wg", "genkey"]:
             return encoded(99)
         if argv == ["wg", "pubkey"]:
@@ -70,7 +80,7 @@ def test_duplicates(hub: Hub) -> None:
     assert hub.add(1) == 1
     assert hub.invoke("allocate", "other", "--public-key", encoded(1)) == 1
     assert hub.add(2, "--peer-ip", "10.77.0.200/32") == 1
-    assert len(hub.calls) == 2
+    assert len(hub.calls) == 3
 
 
 @pytest.mark.parametrize(
@@ -117,12 +127,13 @@ def test_rules_and_lifecycle(hub: Hub) -> None:
     for line in table.splitlines():
         if line.endswith(" accept"):
             assert clients in line
-            assert "ct direction reply ct state established,related" in line or (
+            assert "ct state established,related" in line or (
                 f"ip saddr {clients} tcp dport 8000 ct direction original" in line
             )
     for n in range(200, 204):
         ip = f"10.77.0.{n}/32"
-        assert table.count(f"ip saddr {ip} drop") == table.count(f"ip daddr {ip} drop") == 3
+        assert table.count(f"ip daddr {ip} ip saddr {clients} ct state established,related") == 2
+        assert table.count(f"ip saddr {ip} ip daddr {clients} ct direction reply") == 2
         assert table.count(f"ip daddr {ip} ip saddr {clients} tcp dport 8000") == 2
     assert sum(call[-1] == "remove" for call in hub.calls) == 2
     before = hub.calls.copy()
@@ -149,4 +160,78 @@ def test_receipts(hub: Hub, tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     captured = capsys.readouterr()
     assert "pod.example" not in captured.out + captured.err
     assert encoded(99) not in captured.out + captured.err + hub.state.read_text() + str(hub.calls)
-    assert hub.calls[2][0] == "nft" and hub.calls[3][:2] == ["wg", "set"]
+    assert hub.calls[-2][0] == "nft" and hub.calls[-1][:2] == ["wg", "set"]
+    assert json.loads(first)["nftables"] == hub.tables[0]
+
+
+def test_static_drops(hub: Hub) -> None:
+    assert hub.add(1) == hub.invoke("remove", "1") == 0
+    for table in hub.tables:
+        chains = table.split("chain gpu_")[1:]
+        assert len(chains) == 3
+        for chain in chains:
+            for field in ("saddr", "daddr"):
+                drop = f"ip {field} 10.77.0.200-10.77.0.220 drop"
+                assert chain.index(drop) > chain.rfind(" accept\n")
+
+
+@pytest.mark.parametrize("route", ["10.77.0.220/32", "10.77.0.208/28", "bad"])
+def test_missing_registry(hub: Hub, route: str) -> None:
+    hub.live = f"{encoded(2)}\t::1/128 {route}"
+    assert hub.add(1) == hub.invoke("remove", "x") == 1
+    assert not hub.state.exists()
+    assert [call[1] for call in hub.calls] == ["show", "show"]
+
+
+@pytest.mark.parametrize("state", ACTIVE)
+def test_restore(hub: Hub, state: str) -> None:
+    args = ("reconcile-state", "1", "--lifecycle-state", state)
+    assert hub.invoke(*args) == 1
+    assert hub.invoke("reconcile-state", "x", "--lifecycle-state", "LOST") == 0
+    assert hub.add(1) == 0
+    for hub.live in ("", f"{encoded(1)}\t10.77.0.200/32"):
+        assert hub.invoke(*args) == 0
+        assert [call[1] for call in hub.calls[-3:]] == ["show", "-f", "set"]
+        assert hub.calls[-1][3:] == ["peer", encoded(1), "allowed-ips", "10.77.0.200/32"]
+        assert hub.tables[-1] == hub.tables[0]
+
+
+def test_live_conflicts(hub: Hub, tmp_path: Path) -> None:
+    assert hub.add(1) == 0
+    hub.live = f"{encoded(98)}\t10.77.0.1/32"
+    out = tmp_path / "key"
+    assert hub.invoke("allocate", "x", "--private-key-out", str(out)) == 1
+    assert not out.exists()
+    for hub.live in (f"{encoded(2)}\t(none)", f"{encoded(3)}\t10.77.0.201/32"):
+        assert hub.add(2) == 1
+    for hub.live in (f"{encoded(1)}\t10.77.0.1/32", f"{encoded(3)}\t10.77.0.200/32"):
+        assert hub.invoke("reconcile-state", "1", "--lifecycle-state", "READY") == 1
+        assert hub.invoke("remove", "1") == 1
+    assert len(hub.tables) == 1
+    assert sum(call[1] == "set" for call in hub.calls) == 1
+
+
+@pytest.mark.parametrize("action", ["allocate", "remove", "reconcile-state"])
+@pytest.mark.parametrize("failure", ["show", "-f", "set"])
+@pytest.mark.parametrize("timeout", [True, False])
+def test_failure(hub: Hub, tmp_path: Path, action: str, failure: str, timeout: bool) -> None:
+    out = tmp_path / "key"
+    extra: tuple[str, ...] = ()
+    if action == "allocate":
+        extra = ("--private-key-out", str(out))
+    else:
+        assert hub.add(1) == 0
+        if action == "reconcile-state":
+            extra = ("--lifecycle-state", "READY")
+    hub.fail, hub.timeout = failure, timeout
+    assert hub.invoke(action, "1", *extra) == 1
+    assert hub.calls[-1][1] == failure
+    assert not out.exists()
+    if action == "allocate" and failure != "set":
+        assert not hub.state.exists()
+    else:
+        assert hub.peers()[0]["lifecycle_state"] == "WARMING"
+    hub.fail = ""
+    if action == "allocate" and failure == "set":
+        assert hub.invoke("remove", "1") == 0
+    assert hub.invoke(action, "1", *extra) == 0
