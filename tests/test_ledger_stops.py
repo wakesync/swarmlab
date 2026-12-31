@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -262,6 +262,124 @@ def test_invalid_stop_position(tmp_path: Path, seq: object, storage: str, after:
         with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
             ledger_db.load_stops(db, after)
         assert str(caught.value) == "invalid quorum stop record"
+
+
+@pytest.mark.parametrize("after", [0, -9])
+@pytest.mark.parametrize("seq", [0, -5])
+def test_invalid_stop_body_at_a_nonpositive_position(tmp_path: Path, seq: int, after: int) -> None:
+    stop(tmp_path)
+    execute(tmp_path, "INSERT INTO stops VALUES (?, 'private')", seq)
+    with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
+        found = db.execute("SELECT seq, typeof(body) FROM stops ORDER BY seq").fetchall()
+        assert found == [(seq, "text"), (1, "blob")]
+        with pytest.raises(ledger_db.LedgerDatabaseError, match=r"^invalid quorum stop record$"):
+            ledger_db.load_stops(db, after)
+
+
+READS = {"meta": "SELECT value FROM meta", "check": "SELECT total(", "fetch": "SELECT seq, body"}
+
+
+def break_reads(db: sqlite3.Connection, path: Path, statement: str) -> list[str]:
+    """Make every file read of SQLite fail from the start of ``statement`` on."""
+    seen: list[str] = []
+
+    def trace(sql: str) -> None:
+        seen.append(sql)
+        if not sql.startswith(statement):
+            return
+        # SQLite gets a real I/O error: its descriptor of the database is not readable now.
+        unreadable = os.open(os.devnull, os.O_WRONLY)
+        for fd in map(int, os.listdir("/dev/fd")):
+            with suppress(OSError):
+                if os.path.samestat(os.fstat(fd), path.stat()):
+                    os.dup2(unreadable, fd)
+        os.close(unreadable)
+
+    db.set_trace_callback(trace)
+    return seen
+
+
+@pytest.mark.parametrize("begin", [None, "BEGIN", "BEGIN IMMEDIATE"])
+@pytest.mark.parametrize("read", READS)
+def test_an_io_error_is_not_replaced(tmp_path: Path, read: str, begin: str | None) -> None:
+    stop(tmp_path)
+    path = tmp_path / DB_NAME
+    execute(tmp_path, "UPDATE stops SET body=zeroblob(20000)")  # The fetch needs more pages.
+    with closing(ledger_db.connect(path)) as db:
+        if begin:
+            db.execute(begin)
+        seen = break_reads(db, path, READS[read])
+        with pytest.raises(sqlite3.OperationalError, match=r"^disk I/O error$") as caught:
+            ledger_db.load_stops(db)
+        assert any(sql.startswith(READS[read]) for sql in seen)
+        assert caught.value.__context__ is None
+        assert not db.in_transaction  # SQLite itself ends the caller's transaction here.
+
+
+def test_an_io_error_reaches_the_ledger_error(tmp_path: Path) -> None:
+    stop(tmp_path)
+    with (
+        pytest.raises(
+            ledger_db.LedgerUnavailableError, match=r"^ledger database unavailable: disk I/O error$"
+        ),
+        ledger_db.transaction(tmp_path) as db,
+    ):
+        break_reads(db, tmp_path / DB_NAME, READS["check"])
+        ledger_db.load_stops(db)
+
+
+@pytest.mark.parametrize("outer", [False, True])
+def test_a_damaged_page_leaves_only_the_callers_transaction(tmp_path: Path, outer: bool) -> None:
+    stop(tmp_path)
+    ((page, size),) = rows(
+        tmp_path,
+        "SELECT rootpage, page_size FROM sqlite_master, pragma_page_size WHERE name='stops'",
+    )
+    with (tmp_path / DB_NAME).open("r+b") as file:
+        file.seek((page - 1) * size)
+        file.write(b"\xff" * size)
+    with closing(ledger_db.connect(tmp_path / DB_NAME)) as db:
+        if outer:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO meta VALUES ('mine', '1')")
+        with pytest.raises(sqlite3.DatabaseError, match="malformed") as caught:
+            ledger_db.load_stops(db)
+        assert caught.value.__context__ is None
+        assert db.in_transaction is outer
+        if outer:
+            with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
+                db.execute("RELEASE read_stops")
+        # The caller still decides. SQLite itself refuses a COMMIT after it saw the damage.
+        assert db.execute("SELECT count(*) FROM meta WHERE key='mine'").fetchone() == (outer,)
+
+
+def test_a_refusal_keeps_the_callers_transaction(tmp_path: Path) -> None:
+    stop(tmp_path)
+    execute(tmp_path, "UPDATE stops SET body='private'")
+    with closing(ledger_db.connect(tmp_path / DB_NAME)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO meta VALUES ('mine', '1')")
+        with pytest.raises(ledger_db.LedgerDatabaseError, match=r"^invalid quorum stop record$"):
+            ledger_db.load_stops(db)
+        assert db.in_transaction
+        with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
+            db.execute("RELEASE read_stops")
+        db.execute("COMMIT")
+    assert rows(tmp_path, "SELECT value FROM meta WHERE key='mine'") == [("1",)]
+
+
+def test_a_failed_release_leaves_no_transaction(tmp_path: Path) -> None:
+    stop(tmp_path)
+
+    def refuse_release(action: int, operation: str | None, *_: str | None) -> int:
+        denied = action == sqlite3.SQLITE_SAVEPOINT and operation == "RELEASE"
+        return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+
+    with closing(ledger_db.connect(tmp_path / DB_NAME)) as db:
+        db.set_authorizer(refuse_release)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            ledger_db.load_stops(db)
+        assert not db.in_transaction
 
 
 def test_stop_scan_bounds(tmp_path: Path) -> None:

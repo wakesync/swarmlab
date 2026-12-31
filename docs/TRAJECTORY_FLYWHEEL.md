@@ -125,15 +125,19 @@ Elsewhere, not compared with the secrets are `reward`, `improvement_ratio`, `bes
 
 ### Short secrets and failed builds
 
-Secrets match anywhere in a number, however short they are: `1` or `0.8` removes every row with a score such as `0.81`, and a short secret such as `12` withholds nearly every receipt. A short secret can also match fixed text in the output or the manifest. In that case the bridge stops with `unsafe serialized training artifact` before writing a new file. **By that point it has already removed the previous manifest and training files.** Build in a separate directory to keep the earlier output. Configure long, specific values.
+Secrets match anywhere in a number, however short they are: `1` or `0.8` removes every row with a score such as `0.81`, and a short secret such as `12` withholds nearly every receipt. A short secret can also match fixed text in the output or the manifest. In that case the bridge stops with `unsafe serialized training artifact` before writing a new file.
+
+**The bridge removes the previous manifest and training files right after its first path checks.** Every build that fails later has already removed them, whatever the reason: for example a missing input file, an invalid row with `--strict`, or the stop above. Build in a separate directory to keep the earlier output. Configure long, specific values.
 
 ### Ledger errors and exit codes
 
 Harvester and bridge raise their errors without the original cause. Configured secrets are masked in the text, but an escaped or otherwise changed form of one is not recognised. For a damaged ledger database the error therefore gives a fixed reason, in some cases with the path, and never the stored value. With several runs, the message identifies the run by its position in the input list, starting at 1.
 
+The harvester CLI ends with these exit codes. They do not apply to the bridge, which reads no ledger:
+
 - **Exit 0:** A record body containing invalid JSON or an empty object is skipped and counted in `skipped_corrupt`. Other rows can still be written.
-- **Exit 1 with a traceback:** A body is not stored as bytes, the record kind is unknown, a batch is damaged, or the database is busy or unavailable.
-- **Exit 2 (usage error):** An unsafe record ID, a file that is not a valid ledger database, or a bad stop position.
+- **Exit 1 with a traceback:** A record or niche archive is not stored as bytes, the record kind is unknown, a batch is damaged, or the database is busy or unavailable.
+- **Exit 2 (usage error):** An unsafe record ID, a file that is not a valid ledger database, or a bad stop record.
 
 The frames of a traceback still hold the original values: turn off tools that record local variables, such as some debuggers and error reporters, for runs with secrets.
 

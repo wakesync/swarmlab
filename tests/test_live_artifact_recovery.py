@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
 import multiprocessing as mp
 import os
@@ -405,7 +407,84 @@ def test_conflicting_transcript(
     before = _files(tmp_path)
     result = publish(transcript={"a": "different"}) if damage == "different-input" else publish()
     _warned(result, caplog)
+    assert f"conflicting transcript: transcripts/{path.name}\n" in caplog.text
     assert result.trajectory == first.trajectory and _files(tmp_path) == before
+    _decision(tmp_path)
+
+
+class _BrokenFile(io.FileIO):
+    def read(self, size: int | None = -1, /) -> bytes:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+@pytest.mark.parametrize(
+    ("step", "code"),
+    [
+        ("open", errno.EMFILE),
+        ("open", errno.EACCES),
+        ("open", errno.EIO),
+        ("open", errno.ENOENT),
+        ("read", errno.EIO),
+    ],
+)
+def test_unreadable_transcript_is_no_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    step: str,
+    code: int,
+) -> None:
+    publish = _publisher(tmp_path)
+    _clock(monkeypatch, 2020)
+    first = publish()
+    path = first.transcript_path
+    assert path
+    before = _files(tmp_path)
+    real_open, real_fdopen = os.open, os.fdopen
+    failed: list[str] = []
+    opened: list[int] = []
+
+    def open_file(name: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(name) != path:
+            return real_open(name, flags, *args, **kwargs)
+        if step == "open":
+            failed.append(step)
+            if code == errno.ENOENT:
+                path.unlink()  # An operator removed it after the link was refused.
+            else:
+                raise OSError(code, os.strerror(code), str(name))
+        opened.append(real_open(name, flags, *args, **kwargs))
+        return opened[-1]
+
+    def fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if fd not in opened:
+            return real_fdopen(fd, mode, *args, **kwargs)
+        failed.append("read")
+        return _BrokenFile(fd, mode, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", open_file)
+        patch.setattr(os, "fdopen", fdopen)
+        _warned(publish(), caplog)
+    assert failed == [step] and len(opened) == (step == "read")
+    assert os.strerror(code) in caplog.text and path.name in caplog.text
+    assert "conflicting transcript" not in caplog.text
+    if code != errno.ENOENT:
+        last = caplog.text.rstrip().splitlines()[-1]
+        assert last.startswith(
+            f"OSError: cannot check existing transcript transcripts/{path.name}: "
+        )
+        assert os.strerror(code) in last
+        assert _files(tmp_path) == before
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert not list(tmp_path.glob("*/.tmp-*"))
+    caplog.clear()
+    assert publish() == first and not caplog.records
+    assert {p: data for p, (_, data) in _files(tmp_path).items()} == {
+        p: data for p, (_, data) in before.items()
+    }
     _decision(tmp_path)
 
 
@@ -444,6 +523,8 @@ def test_nonregular(
 
         monkeypatch.setattr(os, "open", track)
         _warned(publish(), caplog)
+        if kind == "transcripts":
+            assert f"conflicting transcript: transcripts/{path.name}\n" in caplog.text
         if target == "directory" and kind == "transcripts":
             assert opened
             for fd in opened:
