@@ -302,14 +302,32 @@ def test_lost_cgroup_retains_pins(rig: Rig) -> None:
     assert cg
     (cg / "cgroup.events").unlink()
     cg.rmdir()
+    reclaim = Mock(return_value=True)
+    rig.monkeypatch.setattr(h, "reclaim_vm", reclaim)
     assert not rig.adapter.teardown(rig.vm)
+    reclaim.assert_not_called()
+    cg.mkdir()
+    (cg / "cgroup.events").write_text("populated 0")
+    assert not rig.adapter.teardown(rig.vm)
+    assert reclaim.call_args.kwargs["require_observed_empty"] is True
     rig.release.assert_not_called()
 
 
 def test_no_second_wake(rig: Rig) -> None:
-    rig.restore()
+    target = rig.restore()
+    rig.target = rig.make("vm-9012")
     with pytest.raises(RuntimeError):
         rig.adapter.new_jail(rig.vm)
+    rig.fail = "/vm"
+    assert rig.adapter.resume_ready(target) == GuestReadiness(False, False, False)
+    cg = target.cgroup_dir
+    assert cg
+    cg.mkdir()
+    (cg / "cgroup.events").write_text("populated 0")
+    source, rig.vm = rig.vm, target
+    assert rig.adapter.teardown(target)
+    with pytest.raises(RuntimeError):
+        rig.adapter.new_jail(source)
 
 
 def test_ioctl_required(rig: Rig) -> None:
@@ -618,12 +636,46 @@ def test_lost_launched_cgroup_close(rig: Rig) -> None:
     assert not rig.vm.teardown_clean and not rig.adapter.teardown(rig.vm)
 
 
-@pytest.mark.parametrize("fault", ["timeout", "unclean", "pre_spawn"])
+def real_pool(rig: Rig) -> fc.FirecrackerSnapshotPool:
+    root = rig.root / "pool"
+    root.mkdir(mode=0o700)
+    pool = fc.FirecrackerSnapshotPool(
+        ramdisk=root, cgroup_root=root / "cg", jailer_uid_base=os.geteuid() + 10000, uid_pool_size=2
+    )
+    art = fc.PinnedArtifactGeneration(
+        root,
+        {k: rig.path for k in ("firecracker", "jailer", "kernel", "rootfs")},
+        {},
+        frozenset(),
+        "build",
+    )
+    mp = rig.monkeypatch
+    mp.setattr(pool, "acquire_namespace_lock", Mock())
+    mp.setattr(pool, "_unpin_artifacts", Mock())
+    mp.setattr(pool, "_pin_artifacts", Mock(return_value=art))
+    mp.setattr(pool.artifact_cache, "add_pin", Mock())
+    mp.setattr(fc, "validate_socket_path", Mock())
+    return pool
+
+
+@pytest.mark.parametrize(
+    "fault", ["timeout", "unclean", "pre_spawn", "early_exit", "pool_first", "adapter_first"]
+)
 def test_controller_recovery(rig: Rig, fault: str) -> None:
     from swarmlab.cluster.hibernation import HibernationConfig, HibernationController
     from swarmlab.core.hibernation import SessionCapabilities, ThinkPhase
     from test_s5_runtime_wiring import GOOD, Clock, FakeEngine
 
+    pool = real_pool(rig)
+    if fault in ("pool_first", "adapter_first"):
+        rig.vm = pool.allocate_private_restore(rig.vm)
+        rig.vm.jail_dir.mkdir(parents=True)
+        cg = rig.vm.cgroup_dir
+        assert cg
+        cg.mkdir(parents=True)
+        (cg / "cgroup.events").write_text("populated 1")
+        (cg / "cgroup.procs").write_text("")
+        rig.monkeypatch.setattr(h, "reclaim_vm", fc.reclaim_vm)
     host, clock = Mock(), Clock()
     ctl = HibernationController[VM](
         HibernationConfig(wake_wait_s=1),
@@ -640,7 +692,7 @@ def test_controller_recovery(rig: Rig, fault: str) -> None:
             "sid", tenant="tenant", capabilities=SessionCapabilities(), resident_bytes=1 << 20
         )
         ctl.activate("sid", rig.vm)
-        if fault == "pre_spawn":
+        if fault in ("pre_spawn", "early_exit"):
             rec = ctl.state.get_attempt("sid")
             assert rec
             clock.now += 10
@@ -656,16 +708,29 @@ def test_controller_recovery(rig: Rig, fault: str) -> None:
             clock.now += 5000
             ctl.sweep()
             assert ctl.wait_idle() and rig.vm.closed
+            if fault == "early_exit":
+                rig.target = pool.allocate_private_restore(rig.vm)
             first = rig.target
 
             def fail() -> None:
                 rig.target = rig.make("vm-9012")
+                if fault == "early_exit":
+                    VM.launch(first)
                 raise OSError("Popen")
 
+            rig.monkeypatch.setattr(first, "jailer_argv", Mock(return_value=["/bin/false"]))
             rig.monkeypatch.setattr(first, "launch", fail)
             vm = ctl.begin_op("sid")
             assert first.closed and vm is rig.target and vm is not first
             host.cancel.assert_called_once_with("sid")
+            if fault == "early_exit":
+                assert first.pre_cgroup_exit and first.teardown_clean
+                assert (
+                    not first.jail_dir.exists()
+                    and first._record_path
+                    and not first._record_path.exists()
+                )
+                assert not pool._used_uids and not pool.quarantined_uids
             assert vm.cgroup_dir
             vm.cgroup_dir.mkdir(parents=True)
             (vm.cgroup_dir / "cgroup.events").write_text("populated 1")
@@ -676,6 +741,37 @@ def test_controller_recovery(rig: Rig, fault: str) -> None:
         v = ctl.begin_op("sid")
         rig.monkeypatch.setattr(v, "_proc", Mock())
         rig.monkeypatch.setattr(v, "_try_shutdown", Mock(return_value=False))
+        if fault in ("pool_first", "adapter_first"):
+            cg = v.cgroup_dir
+            assert cg
+
+            def fenced() -> bool:
+                assert v.guest_fenced
+                return False
+
+            rig.monkeypatch.setattr(v, "_kill_vmm", fenced)
+            v.close()
+            assert v.jailer_uid in pool.quarantined_uids
+            ctl.end_op("sid", lost=True)
+            host.release.assert_not_called()
+            (cg / "cgroup.events").write_text("populated 0")
+            remove = os.rmdir
+
+            def rmdir(path: Any, *args: Any, **kwargs: Any) -> None:
+                if path == cg:
+                    (cg / "cgroup.events").unlink()
+                    (cg / "cgroup.procs").unlink()
+                remove(path, *args, **kwargs)
+
+            rig.monkeypatch.setattr(os, "rmdir", rmdir)
+            if fault == "pool_first":
+                assert pool.reclaim_quarantined_uids() == 1 and v.cgroup_reclaimed
+            ctl.sweep()
+            assert ctl.wait_idle() and v.teardown_clean and not v.jail_dir.exists()
+            assert not pool.quarantined_uids and not pool._used_uids
+            ctl.sweep()
+            host.release.assert_called_once_with("sid")
+            return
         rig.monkeypatch.setattr(v, "_exchange", Mock(side_effect=fc.GuestTimeoutError("timeout")))
 
         def kill() -> bool:
@@ -752,3 +848,101 @@ def test_real_reclaim_requires_observed_empty_and_removal(rig: Rig) -> None:
         assert rig.adapter.teardown(rig.vm)
     assert not cg.exists()
     rig.release.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("bad_owner", [False, True])
+def test_run_directory_permissions(rig: Rig, bad_owner: bool) -> None:
+    if not bad_owner:
+        rig.vm.run_dir.chmod(0o777)
+    with pytest.raises(RuntimeError), h._directory(rig.vm.run_dir, os.geteuid() + int(bad_owner)):
+        pytest.fail("unsafe directory accepted")
+
+
+def test_missing_after_observed_launch(rig: Rig) -> None:
+    pool = real_pool(rig)
+    vm = pool.allocate_private_restore(rig.vm)
+    cg = vm.cgroup_dir
+    assert cg
+    cg.mkdir(parents=True)
+    rig.monkeypatch.setattr(vm, "jailer_argv", Mock(return_value=["/bin/false"]))
+    with pytest.raises(RuntimeError, match="API unavailable"):
+        vm.launch()
+    cg.rmdir()
+    vm.close()
+    assert not vm.pre_cgroup_exit and not rig.adapter.teardown(vm)
+    assert pool.reclaim_quarantined_uids() == 0 and vm.jailer_uid in pool.quarantined_uids
+
+
+@pytest.mark.parametrize("failed_boot", [False, True])
+@pytest.mark.parametrize("unlink", [False, True])
+def test_pool_cleanup_retry(rig: Rig, failed_boot: bool, unlink: bool) -> None:
+    pool = real_pool(rig)
+    mp = rig.monkeypatch
+    sessions: list[VM] = []
+    unpin = Mock()
+    mp.setattr(pool, "_unpin_artifacts", unpin)
+
+    def launch(vm: VM) -> None:
+        sessions.append(vm)
+        vm.jail_dir.mkdir(parents=True)
+        vm._persist_record()
+        if failed_boot:
+            raise RuntimeError("original boot failure")
+
+    mp.setattr(VM, "launch", launch)
+    mp.setattr(VM, "prepare_work_disk", Mock())
+    mp.setattr(VM, "boot", Mock())
+    mp.setattr(VM, "ready", Mock())
+    mp.setattr(VM, "exec", Mock(return_value=Mock(exit_code=0)))
+    with mp.context() as fault:
+        if unlink:
+            original = Path.unlink
+
+            def fail_record(path: Path, *, missing_ok: bool = False) -> None:
+                if path == sessions[0]._record_path:
+                    raise OSError("record")
+                original(path, missing_ok=missing_ok)
+
+            fault.setattr(Path, "unlink", fail_record)
+        else:
+            fault.setattr(fc.shutil, "rmtree", Mock(side_effect=OSError("jail")))
+        if failed_boot:
+            with pytest.raises(RuntimeError, match="original boot failure"):
+                pool.create(use_snapshot=False)
+        else:
+            pool.create(use_snapshot=False).close()
+    vm = sessions[0]
+    assert vm.closed and not vm.teardown_clean
+    assert not pool._used_uids and not pool._live_vms and not pool.quarantined_uids
+    assert unpin.call_count == 2
+    if not failed_boot:
+        vm.close()
+        assert vm.teardown_clean
+    pool.reclaim_quarantined_uids()
+    assert (
+        vm.teardown_clean
+        and not vm.jail_dir.exists()
+        and vm._record_path
+        and not vm._record_path.exists()
+    )
+    assert unpin.call_count == 2 and not pool._cleanup_pending
+
+
+def test_adapter_filesystem_retry(rig: Rig) -> None:
+    with rig.monkeypatch.context() as mp:
+        mp.setattr(fc.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+        assert not rig.adapter.teardown(rig.vm)
+        assert rig.vm.cgroup_reclaimed and not rig.vm.teardown_clean
+    assert rig.adapter.teardown(rig.vm) and not rig.vm.jail_dir.exists()
+    rig.release.assert_called_once_with(True)
+
+
+def test_disappeared_during_reclaim(rig: Rig) -> None:
+    cg = rig.vm.cgroup_dir
+    assert cg
+    (cg / "cgroup.events").write_text("populated 0")
+    (cg / "cgroup.procs").write_text("")
+    rig.monkeypatch.setattr(os, "rmdir", Mock(side_effect=FileNotFoundError))
+    assert not fc.reclaim_vm(
+        rig.vm.cgroup_root, rig.vm.parent_cgroup, rig.vm.vm_id, require_observed_empty=True
+    )

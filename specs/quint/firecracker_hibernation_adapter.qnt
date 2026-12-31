@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/sandbox/hibernation_adapter.py, src/swarmlab/sandbox/firecracker.py, tests/test_hibernation_adapter.py, tests/adapter.itf.json
-// last_checked_digest: 7f3da2a44592f7365cc49353d30efc82f96f521a60ef19710dbcadbf5e40143a
+// last_checked_digest: 0282b2fab89231fdd5c78e699cbe460c3ecc26f28b57a1412a31811eabdc0a3a
 // One source. Each successful control edge means a validated, nonce-bound reply.
 // Generate the successful ITF projection with --step=wake --max-steps=14 --max-samples=1.
 module firecracker_hibernation_adapter {

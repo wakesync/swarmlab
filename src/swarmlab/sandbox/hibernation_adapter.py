@@ -482,6 +482,7 @@ class FirecrackerHibernationAdapter[R]:
                 if not (
                     s.cgroup_reclaimed
                     or vm.cgroup_reclaimed
+                    or vm.pre_cgroup_exit
                     or (vm.closed and vm.teardown_clean)
                     or (s.never_spawned and not cg.exists())
                 ):

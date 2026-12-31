@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -3896,6 +3896,22 @@ def test_witness_pool_admission(root: Path, monkeypatch: pytest.MonkeyPatch) -> 
         d.close()
 
 
+def _drain_fake_cgroup(cg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Leave removal to the reaper: disappearance alone cannot release a pin.
+    (cg / "cgroup.events").write_text("populated 0\n")
+    (cg / "cgroup.procs").write_text("")
+    remove = os.rmdir
+
+    def rmdir(path: Path, **kwargs: Any) -> None:
+        if path == cg:
+            (cg / "cgroup.events").unlink()
+            (cg / "cgroup.procs").unlink()
+        remove(path, **kwargs)
+
+    monkeypatch.setattr(os, "rmdir", rmdir)
+    monkeypatch.setattr(firecracker, "_kill_cgroup", Mock(return_value=True))
+
+
 @pytest.mark.parametrize("partial", [True, False])
 def test_dirty_pin_sweep(root: Path, monkeypatch: pytest.MonkeyPatch, partial: bool) -> None:
     p = pool(root, monkeypatch)
@@ -3915,8 +3931,8 @@ def test_dirty_pin_sweep(root: Path, monkeypatch: pytest.MonkeyPatch, partial: b
         exclusive_verify=True,
         verify_slots=1,
     )
-    cg = root / "dirty"
-    cg.mkdir()
+    cg = p.cgroup_root / p.parent_cgroup / "vm-dirty"
+    cg.mkdir(parents=True)
     uid, _ = p._alloc_uid_gid()
 
     class Dirty:
@@ -3951,7 +3967,7 @@ def test_dirty_pin_sweep(root: Path, monkeypatch: pytest.MonkeyPatch, partial: b
         assert uid in p.quarantined_uids
         with pytest.raises(worker_daemon._HTTPError):
             d._acquire(verify=True)
-        cg.rmdir()
+        _drain_fake_cgroup(cg, monkeypatch)
         d._reap_once()
         assert d._health()["quarantined_verify_pins"] == []
         assert d._health()["available_verify_slots"] == 1
@@ -4028,7 +4044,7 @@ def test_restart_orphan_pins(
         assert d._health()["quarantined_verify_pins"] == expected
         assert d._health()["available_verify_slots"] == 2 - len(expected)
         (cg / "cpuset.cpus").unlink(missing_ok=True)
-        cg.rmdir()
+        _drain_fake_cgroup(cg, monkeypatch)
         d._reap_once()
         assert d._health()["quarantined_verify_pins"] == []
         assert d._health()["available_verify_slots"] == 2
