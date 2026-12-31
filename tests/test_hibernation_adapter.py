@@ -623,6 +623,12 @@ def test_real_allocator(rig: Rig, fault: str) -> None:
     if fault != "none":
         with pytest.raises(RuntimeError):
             pool.allocate_private_restore(rig.vm)
+        assert pool.reclaim_quarantined_uids() == 0 and not pool._cleanup_pending
+        assert not pool._used_uids and not pool.quarantined_uids
+        if fault == "jail":
+            assert (root / "run" / rig.path.name / name).is_dir()
+        elif fault == "cg":
+            assert (pool.cgroup_root / pool.parent_cgroup / name).is_dir()
     else:
         vm = pool.allocate_private_restore(rig.vm)
         assert vm.jailer_uid == base + 1 and vm.chroot_base.is_dir() and vm.snapshot_memory
@@ -926,6 +932,119 @@ def test_pool_cleanup_retry(rig: Rig, failed_boot: bool, unlink: bool) -> None:
         and not vm._record_path.exists()
     )
     assert unpin.call_count == 2 and not pool._cleanup_pending
+
+
+def pinned_vm(rig: Rig, pool: fc.FirecrackerSnapshotPool, *, killed: bool) -> VM:
+    """A pool VM on CPU 1 whose cgroup drains during the kill, whatever the kill reports."""
+    mp = rig.monkeypatch
+    pool.jailer = rig.path
+
+    def launch(vm: VM) -> None:
+        cg = vm.cgroup_dir
+        assert cg
+        vm.jail_dir.mkdir(parents=True)
+        cg.mkdir(parents=True)
+        (cg / "cgroup.events").write_text("populated 1\n")
+        (cg / "cgroup.procs").write_text("")
+
+    def kill(vm: VM) -> bool:
+        assert vm.cgroup_dir
+        (vm.cgroup_dir / "cgroup.events").write_text("populated 0\n")
+        return killed
+
+    remove = os.rmdir
+
+    def rmdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).parent == pool.cgroup_root / pool.parent_cgroup:
+            for child in Path(path).iterdir():
+                child.unlink()
+        remove(path, *args, **kwargs)
+
+    mp.setattr(os, "rmdir", rmdir)
+    mp.setattr(VM, "launch", launch)
+    mp.setattr(VM, "_kill_vmm", kill)
+    mp.setattr(VM, "_try_shutdown", Mock(return_value=False))
+    for name in ("prepare_work_disk", "boot", "ready"):
+        mp.setattr(VM, name, Mock())
+    mp.setattr(VM, "exec", Mock(return_value=Mock(exit_code=0)))
+    return pool.create(use_snapshot=False, vcpus=1, pinned_cpu=1)
+
+
+PIN = frozenset({1})
+
+
+@pytest.mark.parametrize("recover", ["sweep", "close"])
+def test_late_drain_keeps_cgroup(rig: Rig, recover: str) -> None:
+    pool = real_pool(rig)
+    vm = pinned_vm(rig, pool, killed=False)
+    cg = vm.cgroup_dir
+    assert cg
+    vm.close()
+    assert cg.is_dir() and not vm.teardown_clean and vm.jailer_uid in pool.quarantined_uids
+    assert not pool.take_swept_pins(PIN)
+    if recover == "sweep":
+        reclaim = Mock(wraps=fc.reclaim_vm)
+        rig.monkeypatch.setattr(fc, "reclaim_vm", reclaim)
+        assert pool.reclaim_quarantined_uids() == 1
+        assert reclaim.call_args.kwargs["timeout"] == 0.0
+    else:
+        assert fc.reclaim_vm(
+            pool.cgroup_root, pool.parent_cgroup, vm.vm_id, require_observed_empty=True
+        )
+        vm.cgroup_reclaimed = True
+        vm.close()
+    assert vm.teardown_clean and not cg.exists() and not vm.jail_dir.exists()
+    assert not pool.quarantined_uids and not pool._used_uids and not pool._dirty_pins
+    assert pool.take_swept_pins(PIN) == PIN
+    assert pool.reclaim_quarantined_uids() == 0 and not pool.take_swept_pins(PIN)
+
+
+@pytest.mark.parametrize("other", ["none", "dirty", "reused"])
+def test_cleanup_retry_releases_pin(rig: Rig, other: str) -> None:
+    pool = real_pool(rig)
+    vm = pinned_vm(rig, pool, killed=True)
+    with rig.monkeypatch.context() as mp:
+        mp.setattr(fc.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+        vm.close()
+        assert pool.reclaim_quarantined_uids() == 0
+    assert vm.closed and not vm.teardown_clean and not pool.quarantined_uids
+    assert pool._pending_cleanup_pins == {vm: 1} and not pool.take_swept_pins(PIN)
+    if other == "dirty":
+        pool._dirty_pins[7] = PIN
+    elif other == "reused":
+        # Late cleanup of the old VM says nothing about the CPU's new owner.
+        pinned_vm(rig, pool, killed=True)
+    pool.reclaim_quarantined_uids()
+    assert vm.teardown_clean and not vm.jail_dir.exists()
+    assert not pool._cleanup_pending and not pool._pending_cleanup_pins
+    assert pool.take_swept_pins(PIN) == (PIN if other == "none" else frozenset())
+    pool.reclaim_quarantined_uids()
+    assert not pool.take_swept_pins(PIN)
+
+
+def test_pending_cleanup_blocks_dirty_sweep(rig: Rig) -> None:
+    pool = real_pool(rig)
+    vm = pinned_vm(rig, pool, killed=False)
+    vm.close()
+    holder = rig.make("vm-9012")
+    pool._pending_cleanup_pins[holder] = 1
+    assert pool.reclaim_quarantined_uids() == 1 and not pool.take_swept_pins(PIN)
+
+
+@pytest.mark.parametrize("path", ["release", "recover"])
+def test_cleanup_callback_at_most_once(rig: Rig, path: str) -> None:
+    callback = Mock(side_effect=RuntimeError("callback"))
+    rig.vm._on_close = callback if path == "release" else None
+    rig.vm.recover_uid = callback
+    rig.reclaim()
+    rig.vm.cgroup_reclaimed = True
+    with rig.monkeypatch.context() as mp:
+        mp.setattr(fc.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+        with pytest.raises(RuntimeError, match="callback"):
+            rig.vm.finish_cleanup()
+    rig.vm.finish_cleanup()
+    assert rig.vm.teardown_clean
+    callback.assert_called_once()
 
 
 def test_adapter_filesystem_retry(rig: Rig) -> None:

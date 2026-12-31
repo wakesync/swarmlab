@@ -229,10 +229,13 @@ def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None
     assert vm.stage_work_disk_thin(p, b) == vm.run_dir / "work.ext4"
     node.assert_called_once()
     target = vm.run_dir / "work.ext4"
+    remove = Mock(return_value=False)
     if dirty:
-        monkeypatch.setattr(
-            "swarmlab.sandbox.firecracker._remove_empty_cgroup", Mock(return_value=False)
-        )
+        assert vm.cgroup_dir
+        vm.cgroup_dir.mkdir(parents=True, exist_ok=True)
+        (vm.cgroup_dir / "cgroup.events").write_text("populated 0\n")
+        (vm.cgroup_dir / "cgroup.procs").write_text("")
+        monkeypatch.setattr("swarmlab.sandbox.firecracker._remove_empty_cgroup", remove)
         k.busy = True
         target.touch()
         real_lstat = Path.lstat
@@ -245,7 +248,7 @@ def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None
         monkeypatch.setattr(Path, "lstat", fake_lstat)
         k.history.clear()
     vm.close()
-    assert vm.teardown_clean != dirty
+    assert vm.teardown_clean != dirty and remove.called == dirty
     assert k.ids == {b, 2} and p.state.get(b).refs == 1
     if not dirty:
         assert p.sweep() == (2,)
