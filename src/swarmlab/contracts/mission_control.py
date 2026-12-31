@@ -161,26 +161,45 @@ def _percent_decode_once(text: str) -> str:
     return _PERCENT_BYTE_RE.sub(_replace, text)
 
 
-def _percent_decode_bounded(text: str) -> tuple[str, bool]:
-    """Iteratively percent-decode ``text`` up to a small bounded fixed point.
+def _decode_text_views(text: str) -> tuple[list[str], bool]:
+    """Alternately percent-decode and escape-decode up to ``_MAX_PERCENT_DECODE_PASSES`` passes.
 
-    Returns ``(decoded, too_deep)``. If percent-encoding continues to change
-    after ``_MAX_PERCENT_DECODE_PASSES`` passes, ``too_deep`` is True so
-    callers fail closed.
+    Returns ``(unique_views, too_deep)``. If either encoding continues to change
+    after the bounded pass budget, ``too_deep`` is True so callers fail closed.
     """
-    if "%" not in text:
-        return text, False
+    views: list[str] = [text]
+    if "%" not in text and "\\" not in text:
+        return views, False
+
     view = text
+    too_deep = False
     for _ in range(_MAX_PERCENT_DECODE_PASSES):
-        if "%" not in view:
-            return view, False
-        decoded = _percent_decode_once(view)
-        if decoded == view:
-            return view, False
-        view = decoded
-    if "%" in view and _percent_decode_once(view) != view:
-        return view, True
-    return view, False
+        step = view
+        if "%" in step:
+            pct = _percent_decode_once(step)
+            if pct != step:
+                step = pct
+                if step not in views:
+                    views.append(step)
+        if "\\" in step:
+            esc, esc_too_deep = normalize_for_detection(step)
+            too_deep = too_deep or esc_too_deep
+            if esc != step:
+                step = esc
+                if step not in views:
+                    views.append(step)
+        if step == view:
+            return views, too_deep
+        view = step
+
+    probe = _percent_decode_once(view) if "%" in view else view
+    if probe != view:
+        return views, True
+    if "\\" in probe:
+        esc_probe, esc_too_deep = normalize_for_detection(probe)
+        if esc_too_deep or esc_probe != probe:
+            return views, True
+    return views, too_deep
 
 
 def _reject_non_finite(value: int | float) -> int | float:
@@ -783,13 +802,13 @@ class MissionDocument(_StrictRecord):
                     raise ValueError(
                         f"curves[{c_idx}].points[{pt_idx}]: y value does not match referenced fact value"
                     )
-                if fact.unit is not None and fact.unit != curve.unit:
+                if fact.unit is None or fact.unit != curve.unit:
                     raise ValueError(
-                        f"curves[{c_idx}].points[{pt_idx}]: fact unit does not match curve unit"
+                        f"curves[{c_idx}].points[{pt_idx}]: fact unit must be non-null and match curve unit"
                     )
-                if fact.direction is not None and fact.direction != curve.direction:
+                if fact.direction is None or fact.direction != curve.direction:
                     raise ValueError(
-                        f"curves[{c_idx}].points[{pt_idx}]: fact direction does not match curve direction"
+                        f"curves[{c_idx}].points[{pt_idx}]: fact direction must be non-null and match curve direction"
                     )
 
         if self.spotlight is not None:
@@ -909,7 +928,7 @@ class PublicLeakError(ValueError):
 # Pattern definitions assembled via concatenation where needed so static public-hygiene
 # checks never mistake regex literals for live secrets or local paths.
 _IPV4_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z]|\.[0-9A-Za-z])"
+    r"(?:(?<![0-9.])|(?<=\.\.\.))(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])"
 )
 _IPV6_BRACKET_RE: Final[re.Pattern[str]] = re.compile(
     r"\[([0-9A-Fa-f:.]{2,64}(?:%[A-Za-z0-9._-]{1,32})?)\]"
@@ -924,13 +943,16 @@ _PRIVATE_HOST_RE: Final[re.Pattern[str]] = re.compile(
     r"|\bnyx[-_]node\b"
     r"|\bagent[-_]node(?:-\d+)?\b"
     r"|(?<![a-z0-9-])[a-z0-9-]{1,63}\.ts\.net\b"
-    r"|(?<![0-9.])10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9A-Za-z]|\.[0-9A-Za-z])"
+    r"|(?:(?<![0-9.])|(?<=\.\.\.))10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9]|\.[0-9])"
 )
+_LOCAL_PATH_ROOTS: Final[str] = r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
 _HOME_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i:file://(?:localhost)?)/"
-    + r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
+    r"(?i:file://[^/\s?#]{0,256})/"
+    + _LOCAL_PATH_ROOTS
+    + r"|(?<![A-Za-z0-9_./-])-(?:I|L|F|B|R|o|isystem|iquote|idirafter|include|imacros)/"
+    + _LOCAL_PATH_ROOTS
     + r"|(?<![A-Za-z0-9_.])/"
-    + r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
+    + _LOCAL_PATH_ROOTS
     + r"|(?<![A-Za-z0-9_./~])~/(?:[A-Za-z0-9._-]+)"
     + r"|(?i:(?<![A-Za-z0-9])[A-Z]:[\\/]Users[\\/][A-Za-z0-9._-]+)"
 )
@@ -1034,6 +1056,8 @@ def _has_ipv4(text: str) -> bool:
 def _is_valid_ipv6_candidate(candidate: str) -> bool:
     if not candidate or len(candidate) > 96:
         return False
+    if candidate.endswith(":") and not candidate.endswith("::"):
+        candidate = candidate[:-1]
     addr, has_zone, zone = candidate.partition("%")
     if has_zone and not _IPV6_ZONE_RE.fullmatch(zone):
         return False
@@ -1064,7 +1088,9 @@ def _has_ipv6(text: str) -> bool:
     for raw_tok in _IPV6_TOKEN_SPLIT_RE.split(text):
         if raw_tok.count(":") < 2:
             continue
-        clean = raw_tok.strip(".")
+        clean = raw_tok.strip("._-")
+        if clean.endswith(":") and not clean.endswith("::"):
+            clean = clean[:-1].strip("._-")
         if clean.count(":") < 2:
             continue
         if _is_valid_ipv6_candidate(clean):
@@ -1083,7 +1109,7 @@ def _has_ipv6(text: str) -> bool:
                 boundaries.append(idx)
             idx = clean.rfind(":", 0, idx)
         for b_idx in boundaries:
-            if _is_valid_ipv6_candidate(clean[b_idx + 1 :]):
+            if _is_valid_ipv6_candidate(clean[b_idx + 1 :].strip("._-")):
                 return True
     return False
 
@@ -1107,24 +1133,10 @@ def _scan_text(
 ) -> None:
     if not text:
         return
-    normalized, esc_too_deep = normalize_for_detection(text)
-    pct_text, pct_too_deep = _percent_decode_bounded(text)
-    pct_norm, pct_norm_too_deep = _percent_decode_bounded(normalized)
-    too_deep = esc_too_deep or pct_too_deep or pct_norm_too_deep
-
-    candidates = [text, normalized, pct_text, pct_norm]
-    if "\\" in pct_text:
-        norm_pct, norm_pct_too_deep = normalize_for_detection(pct_text)
-        too_deep = too_deep or norm_pct_too_deep
-        candidates.append(norm_pct)
+    seen_views, too_deep = _decode_text_views(text)
 
     if too_deep:
         out.add(LeakFinding("nested_encoding", field_path))
-
-    seen_views: list[str] = []
-    for candidate in candidates:
-        if candidate not in seen_views:
-            seen_views.append(candidate)
 
     for view in seen_views:
         if "\u2014" in view:
