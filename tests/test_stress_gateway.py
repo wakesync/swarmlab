@@ -48,6 +48,7 @@ class _StressGatewayModule(Protocol):
     MAX_LIVE_CALLS_PER_PROVIDER: int
     MAX_LIVE_INPUT_TOKENS: int
     MAX_LIVE_OUTPUT_TOKENS: int
+    LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS: int
     LiveInterlockError: type[_LiveInterlockError]
     ModelPrice: Callable[..., Any]
     ProviderQuota: Callable[..., Any]
@@ -125,6 +126,8 @@ class _StressGatewayModule(Protocol):
     def redact_headers(
         self, headers: Mapping[str, str], *, extra_secrets: Sequence[str] = ()
     ) -> dict[str, str]: ...
+
+    def build_parser(self) -> Any: ...
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
 
@@ -709,6 +712,7 @@ def test_end_to_end_offline_load_ladder_brackets_429_knee_and_lower_bound(
             logical_slots=8,
             max_workers=12,
             pace_requests=True,
+            honor_retry_after=False,  # Open-loop mock saturation at a fixed offered rate.
         )
         result = SG.run_gateway_load_ladder(
             gw,
@@ -912,7 +916,7 @@ def test_live_budget_guard_atomic_reservation_cooldown_halt_and_secret_refusal()
             model="gpt-test",
             seat_id="seat-0",
             prompt_text="clean prompt 2",
-            input_tokens=10,
+            input_tokens=32,
             max_output_tokens=10,
         )
     assert exc_info.value.code == "seat_inflight_limit"
@@ -1192,6 +1196,89 @@ def test_r2_complete_redaction_api_suffixes_pem_body_hosts_ips_and_dict_keys() -
             SG.assert_receipt_clean(json.dumps(leak_obj, allow_nan=False))
 
 
+def test_r3_punctuation_boundary_redaction_ipv4_ipv6_and_hostnames() -> None:
+    sample_digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90" * 2
+    payload: dict[str, object] = {
+        "mode": "mock",
+        "timestamp_utc": "2026-12-31T02:40:23.123456+00:00",
+        "notes": [
+            "reached peer at 136.243.47.243.",
+            "tls failed at 136.243.47.243:8443.",
+            "endpoints: 198.51.100.7, 203.0.113.9; (192.0.2.5) [198.51.100.8] 203.0.113.10: ok",
+            "connected to api.internal.corp.",
+            "host db.internal.corp: timeout; (edge.internal.corp) [proxy.internal.corp], ok",
+            "worker robot-swarm-1.",
+            "worker robot-swarm-6.internal.corp.",
+            "worker robot-swarm-2:22.",
+            "ipv6 sentence-final 2001:db8::42.",
+            "ipv6 trailing colon 2001:db8::43: timeout",
+            "ipv6 full trailing colon 2001:db8:0:0:0:0:0:1: failed",
+            "ipv6 bracketed sentence-final [2a01:4f8:c2c:1d5a::1].",
+            "ipv6 bracketed trailing colon [2a01:4f8:c2c:1d5a::2]: failed",
+            "ipv6 bracketed port period [2a01:4f8:c2c:1d5a::3]:8443.",
+            "safe versions: 1.2.3.4.5 and 3.12.1 and 0.25",
+            f"safe digest: {sample_digest}",
+            "safe loopback: 127.0.0.1. localhost. ::1.",
+        ],
+    }
+    receipt = SG.build_receipt(payload)
+    serialized = json.dumps(receipt, sort_keys=True, allow_nan=False)
+
+    for forbidden in (
+        "136.243.47.243",
+        "198.51.100.7",
+        "203.0.113.9",
+        "192.0.2.5",
+        "198.51.100.8",
+        "203.0.113.10",
+        "api.internal.corp",
+        "db.internal.corp",
+        "edge.internal.corp",
+        "proxy.internal.corp",
+        "robot-swarm-1",
+        "robot-swarm-6",
+        "robot-swarm-2",
+        "2001:db8::42",
+        "2001:db8::43",
+        "2001:db8:0:0:0:0:0:1",
+        "2a01:4f8:c2c:1d5a::1",
+        "2a01:4f8:c2c:1d5a::2",
+        "2a01:4f8:c2c:1d5a::3",
+    ):
+        assert forbidden not in serialized, f"leaked {forbidden!r} in receipt"
+
+    # Valid version numbers, SHA-256 digests, schema version, timestamps, and loopback survive.
+    for preserved in (
+        "1.2.3.4.5",
+        "3.12.1",
+        "0.25",
+        sample_digest,
+        "127.0.0.1.",
+        "localhost.",
+        "::1.",
+        "2026-12-31T02:40:23.123456+00:00",
+        "swarmlab.stress_gateway.receipt.v1",
+    ):
+        assert preserved in serialized, f"unexpectedly scrubbed {preserved!r}"
+    assert SG.verify_receipt_digest(receipt) is True
+
+    # assert_receipt_clean MUST fail closed on every punctuation-boundary leak variant.
+    for raw_leak in (
+        {"msg": "at 136.243.47.243."},
+        {"msg": "at 136.243.47.243:8443."},
+        {"msg": "host api.internal.corp."},
+        {"msg": "worker robot-swarm-1."},
+        {"msg": "worker robot-swarm-1.internal.corp."},
+        {"msg": "peer 2001:db8::42."},
+        {"msg": "peer 2001:db8::42: timeout"},
+        {"msg": "peer 2001:db8:0:0:0:0:0:1: failed"},
+        {"msg": "peer [2a01:4f8:c2c:1d5a::1]."},
+        {"msg": "peer [2a01:4f8:c2c:1d5a::1]: timeout"},
+    ):
+        with pytest.raises(ValueError, match="receipt redaction check failed"):
+            SG.assert_receipt_clean(json.dumps(raw_leak, allow_nan=False))
+
+
 def test_r2_real_window_duration_offered_rate_duplicate_index_and_threshold_50() -> None:
     # 1. Duplicate window_index cannot count as 2 qualifying windows.
     dup_windows = [
@@ -1364,17 +1451,76 @@ def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settleme
     )
     guard = SG.LiveBudgetGuard(policy, clock=clock)
 
-    # 1. Conservative prompt_text estimate blocks understating input_tokens.
+    # 1. Conservative prompt_text upper bound (1 token/UTF-8 byte + framing) blocks under-reserving.
     with pytest.raises(SG.LiveInterlockError) as exc_info:
         guard.reserve_call(
             provider="openai",
             model="gpt-test",
             seat_id="seat-0",
-            prompt_text="a" * 400,  # >= 100 estimated tokens
+            prompt_text="a" * 400,
             input_tokens=1,
             max_output_tokens=16,
         )
     assert exc_info.value.code == "input_tokens_understated"
+
+    # Dense punctuation/symbol prompt: 220 UTF-8 bytes (bytes/4=55 would pass input_tokens=60,
+    # but conservative 1 token/byte + framing MUST reject input_tokens=60 fail-closed!).
+    dense_prompt = "!@#$%^&*()[]{}<>?/\\|~`" * 10
+    assert len(dense_prompt.encode("utf-8")) == 220
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text=dense_prompt,
+            input_tokens=60,
+            max_output_tokens=16,
+        )
+    assert exc_info.value.code == "input_tokens_understated"
+
+    # Multibyte UTF-8 / CJK prompt (80 chars = 240 UTF-8 bytes) rejects 100 declared tokens.
+    cjk_prompt = "中" * 80
+    assert len(cjk_prompt.encode("utf-8")) == 240
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text=cjk_prompt,
+            input_tokens=100,
+            max_output_tokens=16,
+        )
+    assert exc_info.value.code == "input_tokens_understated"
+
+    # Dense prompt whose conservative byte upper bound exceeds max_input_tokens is rejected.
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text="!" * SG.MAX_LIVE_INPUT_TOKENS,
+            input_tokens=SG.MAX_LIVE_INPUT_TOKENS,
+            max_output_tokens=16,
+        )
+    assert exc_info.value.code == "input_tokens_exceeded"
+
+    # Dense prompt at its conservative upper bound charges full conservative tokens & USD.
+    guard_dense = SG.LiveBudgetGuard(policy, clock=clock)
+    dense_bound = len(dense_prompt.encode("utf-8")) + SG.LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS
+    r_dense = guard_dense.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text=dense_prompt,
+        input_tokens=dense_bound,
+        max_output_tokens=16,
+    )
+    assert r_dense.reserved_input_tokens == dense_bound
+    assert r_dense.reserved_usd == policy.pricing[("openai", "gpt-test")].cost_usd(dense_bound, 16)
+    assert guard_dense.snapshot()["reserved_tokens"] == dense_bound + 16
+    guard_dense.settle_call(
+        r_dense, status_code=200, prompt_tokens=dense_bound, completion_tokens=16
+    )
 
     # 2. Rolling 60s TPM cap enforced (1500 TPM cap).
     r1 = guard.reserve_call(
@@ -1473,9 +1619,9 @@ def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settleme
         )
     assert missing_quota.halted
 
-    # 6. Settlement binds strictly to stored reservation (ignores forged seat/model/price).
-    guard_settle = SG.LiveBudgetGuard(policy, clock=clock)
-    real_res = guard_settle.reserve_call(
+    # 6. Settlement binds strictly to guard_id and every stored reservation field (rejects forged/foreign).
+    guard_tampered = SG.LiveBudgetGuard(policy, clock=clock)
+    real_res = guard_tampered.reserve_call(
         provider="openai",
         model="gpt-test",
         seat_id="seat-0",
@@ -1483,7 +1629,7 @@ def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settleme
         input_tokens=500,
         max_output_tokens=100,
     )
-    forged = SG.LiveReservation(
+    tampered = SG.LiveReservation(
         reservation_id=real_res.reservation_id,
         provider="openai",
         model="gpt-unapproved",
@@ -1491,11 +1637,82 @@ def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settleme
         reserved_usd=Decimal("0.00"),
         reserved_input_tokens=9999,
         reserved_output_tokens=9999,
+        guard_id=real_res.guard_id,
     )
-    guard_settle.settle_call(forged, status_code=200, prompt_tokens=500, completion_tokens=100)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_tampered.settle_call(
+            tampered, status_code=200, prompt_tokens=500, completion_tokens=100
+        )
+    assert exc_info.value.code == "reservation_mismatch"
+    assert guard_tampered.halted is True
+    # Active reservation and seat were NOT released or settled by the tampered call.
+    tampered_snap = guard_tampered.snapshot()
+    assert Decimal(str(tampered_snap["reserved_usd"])) == real_res.reserved_usd
+    assert tampered_snap["reserved_tokens"] == 600
+    assert Decimal(str(tampered_snap["spent_usd"])) == Decimal("0")
+
+    # Foreign-guard reservation with colliding reservation_id=1 MUST be rejected fail-closed.
+    guard_other = SG.LiveBudgetGuard(policy, clock=clock)
+    guard_target = SG.LiveBudgetGuard(policy, clock=clock)
+    res_other = guard_other.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=500,
+        max_output_tokens=100,
+    )
+    res_target = guard_target.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=500,
+        max_output_tokens=100,
+    )
+    assert res_other.reservation_id == res_target.reservation_id == 1
+    assert res_other.guard_id != res_target.guard_id
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_target.settle_call(
+            res_other, status_code=200, prompt_tokens=500, completion_tokens=100
+        )
+    assert exc_info.value.code == "foreign_reservation"
+    assert guard_target.halted is True
+    target_snap = guard_target.snapshot()
+    assert Decimal(str(target_snap["reserved_usd"])) == res_target.reserved_usd
+    assert target_snap["reserved_tokens"] == 600
+    assert Decimal(str(target_snap["spent_usd"])) == Decimal("0")
+
+    # Unknown reservation_id with matching guard_id is also rejected fail-closed.
+    guard_unknown = SG.LiveBudgetGuard(policy, clock=clock)
+    ghost = SG.LiveReservation(
+        reservation_id=999,
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        reserved_usd=Decimal("0.01"),
+        reserved_input_tokens=50,
+        reserved_output_tokens=10,
+        guard_id=guard_unknown.guard_id,
+    )
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_unknown.settle_call(ghost, status_code=200, prompt_tokens=50, completion_tokens=10)
+    assert exc_info.value.code == "unknown_reservation"
+    assert guard_unknown.halted is True
+
+    # Legitimate reservation settles cleanly, frees seat-0, and negative usage halts guard.
+    guard_settle = SG.LiveBudgetGuard(policy, clock=clock)
+    valid_res = guard_settle.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=500,
+        max_output_tokens=100,
+    )
+    guard_settle.settle_call(valid_res, status_code=200, prompt_tokens=500, completion_tokens=100)
     expected_usd = policy.pricing[("openai", "gpt-test")].cost_usd(500, 100)
     assert Decimal(str(guard_settle.snapshot()["spent_usd"])) == expected_usd
-    # Original seat-0 was properly freed despite forged seat-1.
     r_next = guard_settle.reserve_call(
         provider="openai",
         model="gpt-test",
@@ -1689,7 +1906,20 @@ def test_r2_loopback_enforcement_accurate_overhead_and_retry_after_honoring() ->
         assert win.client_e2e_p95_ms >= 100.0
         assert win.client_e2e_p95_ms - win.gateway_overhead_p95_ms >= 110.0
 
-    # 3. Capped Retry-After MUST NOT claim retry_after_honored; full sleep honors & persists across windows.
+    # 3. Retry-After is ON by default, CLI-wired, and NEVER dispatches before cooldown expires.
+    assert SG.LadderConfig().honor_retry_after is True
+    default_cli = SG.build_parser().parse_args([])
+    assert default_cli.honor_retry_after is True
+    assert default_cli.max_retry_after_sleep_s is None
+    override_cli = SG.build_parser().parse_args(
+        ["--no-honor-retry-after", "--max-retry-after-sleep-s", "0.5"]
+    )
+    assert override_cli.honor_retry_after is False
+    assert override_cli.max_retry_after_sleep_s == 0.5
+    assert SG.main(["--dry-run", "--max-retry-after-sleep-s", "-0.1"]) != 0
+    assert SG.main(["--dry-run", "--max-retry-after-sleep-s", "nan"]) != 0
+
+    # Capped Retry-After (< requested cooldown) MUST NOT dispatch early AND MUST NOT claim honored.
     ra_cfg = MockPoolUpstreamConfig(
         provider="openai",
         seat_count=1,
@@ -1705,16 +1935,20 @@ def test_r2_loopback_enforcement_accurate_overhead_and_retry_after_honoring() ->
                 windows_per_level=1,
                 calls_per_window=2,
                 window_duration_seconds=0.01,
-                logical_slots=1,
+                logical_slots=2,  # A new slot cannot bypass a shared provider cooldown.
                 max_workers=1,
                 pace_requests=False,
-                honor_retry_after=True,
                 max_retry_after_sleep_s=0.05,
             ),
             upstream=upstream,
         )
         assert capped.windows[0].retry_after_honored_count == 0
+        assert capped.windows[0].upstream_429_count == 1
+        # Cooled-down 2nd call was skipped rather than dispatched before the 0.25s deadline.
+        assert upstream.request_count == 1
+        assert len(upstream.records()) == 1
 
+    # Default honor_retry_after=True (not passed explicitly) waits full cooldown before dispatching!
     ra_cfg2 = MockPoolUpstreamConfig(
         provider="openai",
         seat_count=1,
@@ -1734,13 +1968,42 @@ def test_r2_loopback_enforcement_accurate_overhead_and_retry_after_honoring() ->
                 logical_slots=1,
                 max_workers=1,
                 pace_requests=False,
-                honor_retry_after=True,
-                max_retry_after_sleep_s=None,
             ),
             upstream=upstream,
         )
         assert persisted.windows[0].upstream_429_count == 1
         assert persisted.windows[1].retry_after_honored_count == 1
+        recs = upstream.records()
+        assert len(recs) == 2
+        assert recs[1].timestamp_monotonic - recs[0].timestamp_monotonic >= 0.12
+
+    # Same-window subsequent request on cooled-down seat also never dispatches before cooldown expires.
+    ra_cfg3 = MockPoolUpstreamConfig(
+        provider="openai",
+        seat_count=1,
+        fault_schedule={
+            1: UpstreamFault(status_code=429, reason="scripted_429", retry_after_s=0.12)
+        },
+    )
+    with MockPoolUpstreamServer(ra_cfg3) as upstream, _make_gateway(upstream.url) as gw:
+        same_win = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=1,
+                calls_per_window=2,
+                window_duration_seconds=0.01,
+                logical_slots=1,
+                max_workers=1,
+                pace_requests=False,
+            ),
+            upstream=upstream,
+        )
+        assert same_win.windows[0].upstream_429_count == 1
+        assert same_win.windows[0].retry_after_honored_count == 1
+        recs3 = upstream.records()
+        assert len(recs3) == 2
+        assert recs3[1].timestamp_monotonic - recs3[0].timestamp_monotonic >= 0.12
 
 
 def test_r2_stop_file_before_oracle_strict_cli_nan_and_p3_cleanups(tmp_path: Path) -> None:

@@ -35,7 +35,7 @@ import urllib.parse
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -64,6 +64,7 @@ MAX_LIVE_BUDGET_USD = Decimal("5.00")
 MAX_LIVE_CALLS_PER_PROVIDER = 300
 MAX_LIVE_INPUT_TOKENS = 1024
 MAX_LIVE_OUTPUT_TOKENS = 128
+LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS = 4
 MAX_LIVE_INFLIGHT_PER_SEAT = 1
 MAX_LIVE_RETRIES = 0
 MAX_LIVE_QUOTA_FRACTION = 0.10
@@ -122,7 +123,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "robot_swarm_host",
-        re.compile(r"(?i)\brobot-swarm-\d+(?:\.[A-Za-z0-9-]+)*\b"),
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9-])robot-swarm-\d+(?:\.[A-Za-z0-9-]+)*(?::\d{1,5}(?![0-9]))?"
+            r"(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+        ),
     ),
     (
         "bare_hostname",
@@ -130,17 +134,19 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?<![A-Za-z0-9_.-])"
             r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
             r"[a-z]{2,63}"
-            r"(?::\d{1,5})?(?![A-Za-z0-9_.-])"
+            r"(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
         ),
     ),
 )
 
-_IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?![0-9.])")
+_IPV4_CANDIDATE_RE = re.compile(
+    r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5}(?![0-9]))?(?![0-9]|\.[0-9])"
+)
 _IPV6_CANDIDATE_RE = re.compile(
     r"(?<![A-Fa-f0-9:])"
-    r"(?:\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5})?|"
-    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,7}(?:\.\d{1,3}){0,3}))"
-    r"(?![A-Fa-f0-9:])"
+    r"(?:\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5}(?![0-9]))?|"
+    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,7}(?:\.\d{1,3}){0,3})"
+    r"(?![A-Fa-f0-9]|:[A-Fa-f0-9:]|\.[0-9]))"
 )
 
 _SENSITIVE_FIELD_NAMES = frozenset(
@@ -286,16 +292,31 @@ def _is_non_loopback_ipv6(candidate: str) -> bool:
     return not addr.is_loopback
 
 
+def _extract_non_loopback_ipv6(match: re.Match[str]) -> tuple[bool, str]:
+    """Return ``(is_non_loopback_ipv6, preserved_trailing_punctuation)``."""
+    bracketed = match.group(1)
+    if bracketed is not None:
+        return (_is_non_loopback_ipv6(bracketed), "")
+    raw = match.group(2) or ""
+    if not raw:
+        return (False, "")
+    if _is_non_loopback_ipv6(raw):
+        return (True, "")
+    if raw.endswith(":") and _is_non_loopback_ipv6(raw[:-1]):
+        return (True, ":")
+    return (False, "")
+
+
 def _redact_ip_literals(text: str) -> str:
+    def _sub_v6(match: re.Match[str]) -> str:
+        matched, trailing = _extract_non_loopback_ipv6(match)
+        return f"[REDACTED:IP]{trailing}" if matched else match.group(0)
+
     def _sub_v4(match: re.Match[str]) -> str:
         return "[REDACTED:IP]" if _is_non_loopback_ipv4(match.group(1)) else match.group(0)
 
-    def _sub_v6(match: re.Match[str]) -> str:
-        raw = match.group(1) or match.group(2) or ""
-        return "[REDACTED:IP]" if raw and _is_non_loopback_ipv6(raw) else match.group(0)
-
-    out = _IPV4_CANDIDATE_RE.sub(_sub_v4, text)
-    return _IPV6_CANDIDATE_RE.sub(_sub_v6, out)
+    out = _IPV6_CANDIDATE_RE.sub(_sub_v6, text)
+    return _IPV4_CANDIDATE_RE.sub(_sub_v4, out)
 
 
 def _has_non_loopback_ip(text: str) -> bool:
@@ -303,8 +324,8 @@ def _has_non_loopback_ip(text: str) -> bool:
         if _is_non_loopback_ipv4(match.group(1)):
             return True
     for match in _IPV6_CANDIDATE_RE.finditer(text):
-        raw = match.group(1) or match.group(2) or ""
-        if raw and _is_non_loopback_ipv6(raw):
+        matched, _ = _extract_non_loopback_ipv6(match)
+        if matched:
             return True
     return False
 
@@ -757,7 +778,7 @@ def validate_live_policy(policy: LiveInterlockPolicy) -> dict[str, dict[str, int
 
 @dataclass(frozen=True)
 class LiveReservation:
-    """Atomic pre-dispatch budget and token reservation handle."""
+    """Atomic pre-dispatch budget and token reservation handle bound to its guard."""
 
     reservation_id: int
     provider: str
@@ -766,6 +787,7 @@ class LiveReservation:
     reserved_usd: Decimal
     reserved_input_tokens: int
     reserved_output_tokens: int
+    guard_id: str = ""
 
 
 @dataclass
@@ -794,12 +816,14 @@ class LiveBudgetGuard:
     ) -> None:
         self._effective_caps = validate_live_policy(policy)
         self.policy = policy
+        self._guard_id = secrets.token_hex(16)
         self._allowed_targets = frozenset(policy.target_models)
         self._clock = clock
         self._extra_secrets = tuple(extra_secrets)
         self._lock = threading.Lock()
         self._next_id = 1
         self._active: dict[int, _StoredReservation] = {}
+        self._settled: dict[int, LiveReservation] = {}
         self._inflight_seats: set[tuple[str, str]] = set()
         self._known_seats: dict[str, set[str]] = {}
         self._cooldown_until: dict[tuple[str, str], float] = {}
@@ -812,6 +836,10 @@ class LiveBudgetGuard:
         self._reserved_tokens = 0
         self._halted = False
         self._halt_reason: str | None = None
+
+    @property
+    def guard_id(self) -> str:
+        return self._guard_id
 
     @property
     def halted(self) -> bool:
@@ -860,19 +888,23 @@ class LiveBudgetGuard:
                 "input_tokens_exceeded",
                 f"input_tokens={input_tokens} exceeds cap {self.policy.max_input_tokens}",
             )
-        estimated_input_tokens = max(1, (len(prompt_text.encode("utf-8")) + 3) // 4)
-        if estimated_input_tokens > self.policy.max_input_tokens:
+        prompt_bytes = len(prompt_text.encode("utf-8"))
+        conservative_input_tokens = (
+            prompt_bytes + LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS if prompt_bytes > 0 else 1
+        )
+        if conservative_input_tokens > self.policy.max_input_tokens:
             raise LiveInterlockError(
                 "input_tokens_exceeded",
-                f"conservative prompt estimate {estimated_input_tokens} exceeds cap "
+                f"conservative prompt upper bound {conservative_input_tokens} exceeds cap "
                 f"{self.policy.max_input_tokens}",
             )
-        if input_tokens < estimated_input_tokens:
+        if input_tokens < conservative_input_tokens:
             raise LiveInterlockError(
                 "input_tokens_understated",
-                f"declared input_tokens={input_tokens} is below conservative prompt estimate "
-                f"{estimated_input_tokens}",
+                f"declared input_tokens={input_tokens} is below conservative prompt upper bound "
+                f"{conservative_input_tokens}",
             )
+        reserved_input_tokens = max(input_tokens, conservative_input_tokens)
         if (
             type(max_output_tokens) is not int
             or max_output_tokens < 1
@@ -930,8 +962,8 @@ class LiveBudgetGuard:
                     f"seat {provider}/{clean_seat} already has an in-flight live request",
                 )
 
-            worst_case_usd = price.cost_usd(input_tokens, max_output_tokens)
-            worst_case_tokens = input_tokens + max_output_tokens
+            worst_case_usd = price.cost_usd(reserved_input_tokens, max_output_tokens)
+            worst_case_tokens = reserved_input_tokens + max_output_tokens
 
             window = self._prune_window_locked(provider, now)
             if len(window) + 1 > caps["effective_rpm_cap"]:
@@ -972,8 +1004,9 @@ class LiveBudgetGuard:
                 model=model,
                 seat_id=clean_seat,
                 reserved_usd=worst_case_usd,
-                reserved_input_tokens=input_tokens,
+                reserved_input_tokens=reserved_input_tokens,
                 reserved_output_tokens=max_output_tokens,
+                guard_id=self._guard_id,
             )
             entry = _RollingWindowEntry(
                 timestamp=now,
@@ -983,7 +1016,7 @@ class LiveBudgetGuard:
             window.append(entry)
             known_seats.add(clean_seat)
             self._active[res_id] = _StoredReservation(
-                reservation=reservation,
+                reservation=replace(reservation),
                 price=price,
                 window_entry=entry,
             )
@@ -1003,13 +1036,56 @@ class LiveBudgetGuard:
         retry_after_s: float | None = None,
         telemetry_present: bool = True,
     ) -> None:
-        """Settle an active reservation strictly against stored reservation state."""
+        """Settle an active reservation strictly against stored guard-bound state."""
         with self._lock:
             now = self._clock()
-            stored = self._active.pop(reservation.reservation_id, None)
+            if type(reservation) is not LiveReservation:
+                self._halted = True
+                self._halt_reason = "invalid_reservation"
+                raise LiveInterlockError(
+                    "invalid_reservation", "reservation must be a LiveReservation instance"
+                )
+            if reservation.guard_id != self._guard_id:
+                self._halted = True
+                self._halt_reason = "foreign_reservation"
+                raise LiveInterlockError(
+                    "foreign_reservation",
+                    "reservation does not belong to this LiveBudgetGuard instance",
+                )
+            if (
+                type(reservation.reservation_id) is not int
+                or type(reservation.reserved_input_tokens) is not int
+                or type(reservation.reserved_output_tokens) is not int
+                or type(reservation.reserved_usd) is not Decimal
+            ):
+                self._halted = True
+                self._halt_reason = "reservation_mismatch"
+                raise LiveInterlockError(
+                    "reservation_mismatch",
+                    "reservation field types do not match stored reservation",
+                )
+            stored = self._active.get(reservation.reservation_id)
             if stored is None:
-                return
+                prev = self._settled.get(reservation.reservation_id)
+                if prev is not None and prev == reservation:
+                    return
+                self._halted = True
+                code = "reservation_mismatch" if prev is not None else "unknown_reservation"
+                self._halt_reason = code
+                raise LiveInterlockError(
+                    code,
+                    f"reservation_id={reservation.reservation_id} is not an active reservation",
+                )
             active = stored.reservation
+            if reservation != active:
+                self._halted = True
+                self._halt_reason = "reservation_mismatch"
+                raise LiveInterlockError(
+                    "reservation_mismatch",
+                    "reservation fields do not match stored active reservation",
+                )
+            self._active.pop(reservation.reservation_id)
+            self._settled[reservation.reservation_id] = active
             price = stored.price
             scope = (active.provider, active.seat_id)
             self._inflight_seats.discard(scope)
@@ -2060,7 +2136,7 @@ class LadderConfig:
     run_id: str = "stress-ladder-run"
     seed: int = 2312
     pace_requests: bool = True
-    honor_retry_after: bool = False
+    honor_retry_after: bool = True
     max_retry_after_sleep_s: float | None = None
     lease_deadline_seconds: float | None = None
     request_timeout_seconds: float = 15.0
@@ -2211,13 +2287,28 @@ def _sleep_interruptible(duration_s: float, should_abort: Callable[[], bool]) ->
         time.sleep(min(remaining, 0.05))
 
 
+class _ProviderCooldown:
+    """Seats are assigned upstream, so all slots share the provider's latest deadline."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._until = 0.0
+
+    def extend(self, seconds: float) -> None:
+        with self._lock:
+            self._until = max(self._until, time.monotonic() + seconds)
+
+    def remaining(self) -> float:
+        with self._lock:
+            return self._until - time.monotonic()
+
+
 def _run_ladder_window(
     gateway: InferenceGatewayServer,
     *,
     pool: GatewaySlotPool,
     slot_cells: Sequence[_SlotLeaseCell],
-    slot_cooldown_until: dict[int, float],
-    cooldown_lock: threading.Lock,
+    cooldown: _ProviderCooldown,
     abort_event: threading.Event,
     ladder_config: LadderConfig,
     level_idx: int,
@@ -2277,19 +2368,17 @@ def _run_ladder_window(
         slot_i = call_idx % len(slot_cells)
         cell = slot_cells[slot_i]
 
+        honored_wait = False
         if ladder_config.honor_retry_after:
-            with cooldown_lock:
-                until = slot_cooldown_until.get(slot_i, 0.0)
-            wait_ra = until - time.monotonic()
-            if wait_ra > 0.0:
+            while (wait_ra := cooldown.remaining()) > 0.0:
                 cap = ladder_config.max_retry_after_sleep_s
-                target_sleep = wait_ra if cap is None else min(wait_ra, cap)
-                slept_full = _sleep_interruptible(target_sleep, _should_abort)
+                if cap is not None and wait_ra > cap:
+                    # Cooldown exceeds sleep cap: skip rather than dispatching before expiry.
+                    return
+                slept_full = _sleep_interruptible(wait_ra, _should_abort)
                 if not slept_full or _should_abort():
                     return
-                if target_sleep >= wait_ra and time.monotonic() >= until:
-                    with win_lock:
-                        retry_after_honored += 1
+                honored_wait = True
 
         if _should_abort():
             return
@@ -2313,6 +2402,9 @@ def _run_ladder_window(
             if _should_abort():
                 return
             with pool.attempt(lease):
+                # Another slot may have received a throttle during lease checkout.
+                if ladder_config.honor_retry_after and cooldown.remaining() > 0.0:
+                    return
                 q_wait = max(0.0, time.monotonic() - scheduled_at)
                 res = send_gateway_turn(
                     gateway.url,
@@ -2321,11 +2413,15 @@ def _run_ladder_window(
                     payload=payload,
                     timeout_s=ladder_config.request_timeout_seconds,
                 )
+                if res.retry_after_s is not None and res.retry_after_s > 0.0:
+                    cooldown.extend(res.retry_after_s)
         finally:
             cell.checkin()
 
         seat_hdr = res.headers.get("X-Mock-Seat") or res.headers.get("x-mock-seat")
         with win_lock:
+            if honored_wait:
+                retry_after_honored += 1
             queue_waits_s.append(q_wait)
             client_e2e_ms.append(res.latency_ms)
             if res.upstream_latency_ms is not None:
@@ -2344,12 +2440,6 @@ def _run_ladder_window(
                     local_429 += 1
                 else:
                     upstream_429 += 1
-                    if res.retry_after_s is not None and res.retry_after_s > 0.0:
-                        new_until = time.monotonic() + res.retry_after_s
-                        with cooldown_lock:
-                            slot_cooldown_until[slot_i] = max(
-                                slot_cooldown_until.get(slot_i, 0.0), new_until
-                            )
             elif res.status_code == 504:
                 if not seat_hdr and res.error_label in _LOCAL_504_LABELS:
                     local_504 += 1
@@ -2489,8 +2579,7 @@ def run_gateway_load_ladder(
     total_completion = 0
     cross_slot_mismatches = 0
     abort_event = threading.Event()
-    slot_cooldown_until: dict[int, float] = {}
-    cooldown_lock = threading.Lock()
+    cooldown = _ProviderCooldown()
 
     slot_cells = [
         _SlotLeaseCell(f"slot-{slot_idx:03d}", pool, renew_after_s)
@@ -2516,8 +2605,7 @@ def run_gateway_load_ladder(
                         gateway,
                         pool=pool,
                         slot_cells=slot_cells,
-                        slot_cooldown_until=slot_cooldown_until,
-                        cooldown_lock=cooldown_lock,
+                        cooldown=cooldown,
                         abort_event=abort_event,
                         ladder_config=ladder_config,
                         level_idx=level_idx,
@@ -2593,6 +2681,16 @@ def _parse_positive_float(raw: str) -> float:
         raise argparse.ArgumentTypeError(f"invalid float: {raw!r}") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise argparse.ArgumentTypeError(f"value must be finite and > 0: {raw!r}")
+    return val
+
+
+def _parse_non_negative_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be finite and >= 0: {raw!r}")
     return val
 
 
@@ -2717,6 +2815,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional mock upstream per-window pool request limit.",
     )
     parser.add_argument(
+        "--honor-retry-after",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce upstream Retry-After cooldowns before next dispatch (default: enabled).",
+    )
+    parser.add_argument(
+        "--max-retry-after-sleep-s",
+        type=_parse_non_negative_float,
+        default=None,
+        help=(
+            "Optional sleep cap in seconds for Retry-After waits; cooled-down calls exceeding "
+            "this cap are skipped rather than dispatched early."
+        ),
+    )
+    parser.add_argument(
         "--seed",
         type=_parse_positive_int,
         default=2312,
@@ -2784,6 +2897,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "window_seconds": args.window_seconds,
             "slots": args.slots,
             "seat_count": args.seat_count,
+            "honor_retry_after": args.honor_retry_after,
+            "max_retry_after_sleep_s": args.max_retry_after_sleep_s,
             "live_enabled": False,
         }
         receipt = (
@@ -2857,6 +2972,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 window_duration_seconds=args.window_seconds,
                 logical_slots=args.slots,
                 seed=args.seed,
+                honor_retry_after=args.honor_retry_after,
+                max_retry_after_sleep_s=args.max_retry_after_sleep_s,
                 stop_file=args.stop_file,
             )
             # Never lower the SPEC-1000 50-call qualification threshold to match --calls-per-window.
