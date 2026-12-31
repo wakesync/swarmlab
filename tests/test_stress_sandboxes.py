@@ -155,6 +155,45 @@ def test_mount(host: dict[str, float]) -> None:
     assert not stress.passes(row, host, 50, 600)
 
 
+def test_write_failure(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with (
+        patch("os.replace", side_effect=OSError("disk full")),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        stress.main(["--output", str(tmp_path / "receipt")])
+    captured = capsys.readouterr()
+    assert exit_info.value.code == 2 and "disk full" in captured.err
+    receipt = json.loads(captured.out)
+    assert receipt["passed"] and len(receipt["stages"]) == 3
+    digest = receipt.pop("sha256")
+    canonical = json.dumps(receipt, sort_keys=True, allow_nan=False)
+    assert hashlib.sha256(canonical.encode()).hexdigest() == digest
+    assert not list(tmp_path.iterdir())
+
+
+def test_invalid_output_skips_driver(tmp_path: Path) -> None:
+    output = tmp_path / "missing" / "receipt"
+    with patch.object(stress, "invoke") as driver, pytest.raises(SystemExit) as exit_info:
+        stress.main(["--live", "--executor", sys.executable, "--output", str(output)])
+    assert exit_info.value.code == 2
+    driver.assert_not_called()
+
+
+def test_invoke_failures(tmp_path: Path) -> None:
+    driver = tmp_path / "driver"
+    driver.write_text("#!/bin/sh\ncat >/dev/null\nexit 7\n")
+    driver.chmod(0o700)
+    req = {"phase": "inventory"}
+    with pytest.raises(ValueError, match="driver failed"):
+        stress.invoke(str(driver), req)
+    driver.write_text("#!/bin/sh\ncat >/dev/null\necho 12345\n")
+    with patch.object(stress, "LIMIT", 4), pytest.raises(ValueError, match="output too large"):
+        stress.invoke(str(driver), req)
+    driver.write_text("#!/bin/sh\nexec sleep 10\n")
+    with patch("select.select", return_value=([], [], [])), pytest.raises(TimeoutError):
+        stress.invoke(str(driver), req)
+
+
 def test_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     output = tmp_path / "receipt"
     args = ["--live", "--executor", sys.executable, "--output", str(output)]

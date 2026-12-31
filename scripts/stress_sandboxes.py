@@ -3,7 +3,8 @@
 Driver reads one JSON request on stdin, returns six numeric objects in node order
 on stdout with zero-based node_index (see simulate). available_mib is inventory
 MemAvailable and must cover workload plus all reserves. peak_memory_mib is
-workload-only, excluding reserves. peak_tmpfs_mib is whole-mount usage including
+workload-only, excluding reserves. peak_tmpfs_mib is reservation-inclusive
+whole-mount peak usage including
 inventory tmpfs_used_mib, 16 GiB shared reserve and workload tmpfs.
 Inventory uses MiB rounded conservatively;
 uid/gid conflicts count IDs in the requested inclusive pool. Run must enforce
@@ -24,8 +25,8 @@ import signal
 import stat
 import subprocess
 import time
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -310,8 +311,9 @@ def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
     return receipt
 
 
-def persist(path: Path, data: bytes) -> None:
-    if len(data) > LIMIT or not path.name or path.name == "..":
+@contextmanager
+def output_directory(path: Path) -> Generator[int]:
+    if not path.name or path.name == "..":
         raise ValueError("invalid receipt output")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     directory = os.open(path.anchor or ".", flags)
@@ -326,18 +328,29 @@ def persist(path: Path, data: bytes) -> None:
             info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError("unsafe output target")
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def persist(path: Path, data: bytes) -> None:
+    if len(data) > LIMIT:
+        raise ValueError("invalid receipt output")
+    with output_directory(path) as directory:
         temp = secrets.token_hex(16)
         create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         fd = os.open(temp, create, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
+                stream.flush()
+                os.fsync(fd)
             os.replace(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
             os.unlink(temp, dir_fd=directory)
             raise
-    finally:
-        os.close(directory)
+        with suppress(OSError):
+            os.fsync(directory)
 
 
 def invoke(path: str, req: Request) -> list[Row]:
@@ -392,17 +405,24 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("expected executable file path")
 
+    if args.output:
+        try:
+            with output_directory(args.output):
+                pass
+        except (ValueError, OSError) as exc:
+            parser.error(f"invalid receipt output: {exc}")
+
     def driver(req: Request) -> list[Row]:
         return invoke(args.executor, req)
 
     receipt = ladder(live=args.live, executor=driver if args.live else None)
     text = json.dumps(receipt, sort_keys=True, allow_nan=False)
+    print(text, flush=True)
     if args.output:
         try:
             persist(args.output, (text + "\n").encode())
-        except (ValueError, OSError):
-            parser.error("cannot safely write receipt")
-    print(text)
+        except (ValueError, OSError) as exc:
+            parser.error(f"cannot safely write receipt: {exc}")
     return int(not receipt["passed"])
 
 
