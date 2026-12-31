@@ -59,6 +59,11 @@ def finish(current: bool, candidate: bool, complete: bool, fits: bool) -> str:
     return "publish" if fits else "completion_exceeds_cache_limit"
 
 
+def retire(generation: int, ready: bool) -> int:
+    """Lowest generation a later registration may use. Only ready generations were leased."""
+    return generation + int(ready)
+
+
 @dataclass(frozen=True)
 class Server:
     lane: str = "start"
@@ -68,6 +73,8 @@ class Server:
     revision: str = "same"
     generation: int = 0
     lease: int = 0
+    member: bool = True
+    lapsed: bool = False
     held: int = 0
     rival: int = 0
     used: int = 0
@@ -111,18 +118,20 @@ class Lifecycle:
             if s.lane == "budget":
                 return ("send", "duplicate", "conflict", "rival", "small")
             if s.lane == "backend":
-                return ("send", "preempt", "ready")
+                return ("send", "preempt", "ready", "retire", "readd")
             return ("send",)
         if s.phase == "sent":
             return {
                 "reset": ("ok", "reset", "fresh"),
-                "backend": ("ok", "preempt", "ready"),
+                "backend": ("ok", "preempt", "ready", "retire", "readd"),
                 "retry": ("ok", "lost", "large", "partial", "throw") if s.calls == 1 else ("ok",),
                 "stop": ("ok", "stop"),
                 "budget": ("ok", "over"),
             }.get(s.lane, ("ok",))
         if s.phase == "charged":
-            return ("finish", "preempt", "ready") if s.lane == "backend" else ("finish",)
+            if s.lane == "backend":
+                return ("finish", "preempt", "ready", "retire", "readd")
+            return ("finish",)
         if s.phase == "finished":
             return ("cleanup", "duplicate") if s.lane == "retry" else ("cleanup",)
         if s.phase == "deliver":
@@ -130,6 +139,8 @@ class Lifecycle:
         if s.phase == "closed" and s.lane in ("retry", "backend", "budget") and s.calls == 1:
             if s.lane == "budget" and s.used > 3:
                 return ("retry", "other")
+            if s.lane == "backend":
+                return ("retry", "retire")
             return ("retry", "evict", "forget") if s.lane == "retry" else ("retry",)
         return ("releaseRival",) if s.rival else ("idle",)
 
@@ -153,7 +164,7 @@ class Lifecycle:
         if e == "unavailable":
             return replace(s, phase="done", active=0, status=503)
         if e == "lease":
-            return replace(s, phase="leased", lease=s.generation)
+            return replace(s, phase="leased", lease=s.generation, lapsed=False)
         if e in ("reset", "rotate", "bind") and s.revision == "same":
             return replace(s, revision=e, held=0, used=0)
         if e == "fresh" and s.revision == "reset" and not s.rival:
@@ -176,13 +187,28 @@ class Lifecycle:
             if not code and s.generation == 1:
                 return replace(s, phase="done", status=503)
             if not code:
-                return replace(s, phase="leased", active=1, lease=s.generation, reply="", status=0)
+                return replace(
+                    s,
+                    phase="leased",
+                    active=1,
+                    lease=s.generation,
+                    lapsed=False,
+                    reply="",
+                    status=0,
+                )
             return replace(s, status=code, phase="done" if e == "retry" else s.phase)
         if e in ("rival", "small") and not s.rival:
             amount, error = reserve(3 - s.used - s.held, 1, 1, 1 if e == "rival" else None, 2)
             return replace(s, held=s.held + amount, rival=amount, status=429 if error else 0)
-        if (e == "preempt" and s.generation == 0) or (e == "ready" and s.generation == 1):
-            return replace(s, generation=s.generation + 1)
+        if e == "preempt" and s.generation == 0:
+            return replace(s, generation=1, lapsed=True)
+        if e == "ready" and s.generation == 1 and s.member:
+            return replace(s, generation=2)
+        if e == "retire" and s.member and s.generation < 2:
+            floor = retire(s.generation, s.generation == 0)
+            return replace(s, generation=floor, member=False, lapsed=True)
+        if e == "readd" and not s.member:
+            return replace(s, member=True)
         if e == "send" and s.lease == s.generation:
             return replace(s, phase="sent", calls=s.calls + 1)
         if e in ("send", "ok", "lost", "over", "large", "partial", "throw"):

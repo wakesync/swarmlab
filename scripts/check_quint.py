@@ -142,7 +142,15 @@ FIXED = {
         ),
     ),
     IG: (
-        ("inv_permit", "inv_auth", "inv_budget", "inv_charge", "inv_replay", "inv_publish"),
+        (
+            "inv_permit",
+            "inv_auth",
+            "inv_budget",
+            "inv_charge",
+            "inv_replay",
+            "inv_publish",
+            "inv_retire",
+        ),
         (
             "full",
             "lateFinish",
@@ -153,6 +161,8 @@ FIXED = {
             "overshoot",
             "fenced",
             "billedTwice",
+            "removed",
+            "outlived",
         ),
     ),
     GW: (
@@ -628,7 +638,7 @@ CONTROLS = (
     *(
         (IG, op, 35, inv)
         for op, inv in zip(
-            ("overflow", "stale", "ignoreHeld", "late", "redispatch", "obsolete"),
+            ("overflow", "stale", "ignoreHeld", "late", "redispatch", "obsolete", "recycle"),
             FIXED[IG][0],
             strict=True,
         )

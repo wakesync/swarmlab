@@ -37,6 +37,7 @@ from .board import (
     BoardValidationError,
 )
 from .config import InferenceBackendStats, InferenceGatewayConfig
+from .gateway_control import GatewayControlConfig, GatewayControlServer
 from .turn_router import CacheKey, Lease, Reply, RoutingError, TurnRouter
 
 _SLOT_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -220,6 +221,40 @@ def derive_session_key(slot_id: str) -> str:
     """Derive a deterministic per-worker session key for seat and KV-cache affinity."""
     digest = hashlib.sha256(f"swarmlab-worker-session:{slot_id}".encode()).hexdigest()[:16]
     return f"slot-{slot_id}-{digest}"
+
+
+def derive_prefix_hash(body: bytes) -> str | None:
+    """Hash the chat messages up to the first user message, at most two.
+
+    Appending turns keeps the hash once the body has a user message or two messages.
+    Editing a hashed message changes it. Returns None, which leaves routing to the
+    session key, unless each of the first two entries is an object with a role.
+    """
+    try:
+        parsed: object = json.loads(body)
+        if not isinstance(parsed, dict):
+            return None
+        messages = cast(dict[str, object], parsed).get("messages")
+        if not isinstance(messages, list) or not messages:
+            return None
+        prefix = cast(list[object], messages)[:2]
+        roles: list[str] = []
+        for message in prefix:
+            if not isinstance(message, dict):
+                return None
+            role = cast(dict[str, object], message).get("role")
+            if not isinstance(role, str) or not role:
+                return None
+            roles.append(role)
+        canonical = json.dumps(
+            prefix[:1] if roles[0] == "user" else prefix,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (ValueError, RecursionError):
+        return None
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -558,10 +593,13 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         # Reserve the namespace before BaseHTTPRequestHandler dispatches *any* verb.
         path = urllib.parse.urlsplit(self.path).path
         decoded = urllib.parse.unquote(path)
-        if not any(
-            candidate == "/v1/board" or candidate.startswith("/v1/board/")
-            for candidate in (decoded, posixpath.normpath(decoded))
-        ):
+        candidates = (decoded, posixpath.normpath(decoded))
+        if any(c == "/control" or c.startswith("/control/") for c in candidates):
+            # The control plane is a separate host-only listener. Never proxy its paths.
+            self._send_json(404, {"error": "not_found"})
+            self.close_connection = True
+            return False
+        if not any(c == "/v1/board" or c.startswith("/v1/board/") for c in candidates):
             return True
         routes = {"/v1/board/post": "POST", "/v1/board/read": "GET", "/v1/board/pubkey": "GET"}
         method = routes.get(path)
@@ -858,7 +896,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
             with gateway.router.claim(key, fingerprint) as hit:
                 reply = hit
                 if reply is None:
-                    lease = gateway.router.lease()
+                    lease = gateway.router.lease(session_key, prefix_hash=derive_prefix_hash(body))
                     reply = self._forward(
                         gateway,
                         method,
@@ -1014,6 +1052,9 @@ class InferenceGatewayServer:
     Set ``max_connections`` above the peak number of simultaneous clients. Health
     checks count, and idle connections hold a slot. Excess connections are closed
     before dispatch, which clients can interpret as an ambiguous loss.
+
+    ``control_config`` adds a separate host-only listener that changes the backend
+    pool at runtime. Without it the pool changes only through host method calls.
     """
 
     def __init__(
@@ -1026,6 +1067,7 @@ class InferenceGatewayServer:
         max_connections: int = 256,
         board_store: BoardStore | None = None,
         allowlisted_backend_origins: frozenset[str] = frozenset(),
+        control_config: GatewayControlConfig | None = None,
     ) -> None:
         if type(max_connections) is not int or max_connections < 1:
             raise ValueError("max_connections must be a positive integer")
@@ -1036,7 +1078,25 @@ class InferenceGatewayServer:
             config.upstream_base_url, allowlisted_backend_origins, config.max_tracked_slots
         )
         self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
-        self._upstream_key_urlencoded = urllib.parse.quote(self._upstream_key, safe="")
+        secrets = [(self._upstream_key, "[REDACTED:UPSTREAM_KEY]")]
+        self._control_token: str | None = None
+        self.control_server: GatewayControlServer | None = None
+        if control_config is not None:
+            self._control_token = control_config.control_token
+            if hmac.compare_digest(self._control_token.encode(), self._upstream_key.encode()):
+                raise ValueError("control_token must differ from the upstream key")
+            secrets.append((self._control_token, "[REDACTED:CONTROL_TOKEN]"))
+            self.control_server = GatewayControlServer(self.router, control_config)
+        # Longest first, so that one secret inside another cannot leave a remainder.
+        self._secrets = sorted(
+            (
+                (form, placeholder)
+                for secret, placeholder in secrets
+                for form in (secret, urllib.parse.quote(secret, safe=""))
+            ),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
         self._telemetry_sink = telemetry_sink
         self._backend_name = backend_name
         self._opener = urllib.request.build_opener(
@@ -1084,6 +1144,9 @@ class InferenceGatewayServer:
     def drain_backend(self, backend_id: str) -> None:
         self.router.transition(backend_id, False)
 
+    def retire_backend(self, backend_id: str) -> bool:
+        return self.router.retire_backend(backend_id)
+
     def __repr__(self) -> str:
         return (
             f"InferenceGatewayServer(bind={self.config.bind_host}:{self.server_port}, "
@@ -1111,6 +1174,10 @@ class InferenceGatewayServer:
             if not secret_token or secret_token != token:
                 raise ValueError("slot token cannot be empty or have outer whitespace")
         secret_bytes = secret_token.encode("utf-8")
+        if self._control_token is not None and hmac.compare_digest(
+            self._control_token.encode(), secret_bytes
+        ):
+            raise ValueError("slot token must differ from the control token")
         with self._lock:
             for other_slot, other_token in self._slot_tokens.items():
                 if other_slot != slot_id and hmac.compare_digest(
@@ -1181,6 +1248,16 @@ class InferenceGatewayServer:
     def start(self) -> None:
         if self._httpd is not None:
             return
+        if self.control_server is not None:
+            self.control_server.start()
+        try:
+            self._start_listener()
+        except BaseException:
+            if self.control_server is not None:
+                self.control_server.stop()
+            raise
+
+    def _start_listener(self) -> None:
         httpd = _GatewayThreadingHTTPServer(
             (self.config.bind_host, self.config.bind_port),
             _InferenceGatewayHandler,
@@ -1200,7 +1277,9 @@ class InferenceGatewayServer:
         self._thread = thread
 
     def stop(self) -> None:
-        """Close the listener. Accepted handlers may finish and charge after return."""
+        """Close the listeners. Accepted guest handlers may finish and charge after return."""
+        if self.control_server is not None:
+            self.control_server.stop()
         httpd = self._httpd
         thread = self._thread
         self._httpd = None
@@ -1219,23 +1298,16 @@ class InferenceGatewayServer:
         self.stop()
 
     def scrub_secret(self, text: str) -> str:
-        """Remove any literal or URL-encoded copy of the real upstream secret key."""
-        cleaned = text.replace(self._upstream_key, "[REDACTED:UPSTREAM_KEY]")
-        if self._upstream_key_urlencoded != self._upstream_key:
-            cleaned = cleaned.replace(self._upstream_key_urlencoded, "[REDACTED:UPSTREAM_KEY]")
-        return cleaned
+        """Remove any literal or URL-encoded copy of the upstream key or control token."""
+        for secret, placeholder in self._secrets:
+            text = text.replace(secret, placeholder)
+        return text
 
     def scrub_bytes(self, data: bytes) -> bytes:
-        """Scrub the real upstream secret key from a byte payload."""
-        if not data:
-            return data
-        raw_key = self._upstream_key.encode("utf-8")
-        encoded_key = self._upstream_key_urlencoded.encode("utf-8")
-        placeholder = b"[REDACTED:UPSTREAM_KEY]"
-        out = data.replace(raw_key, placeholder)
-        if encoded_key != raw_key:
-            out = out.replace(encoded_key, placeholder)
-        return out
+        """Scrub the upstream key and the control token from a byte payload."""
+        for secret, placeholder in self._secrets:
+            data = data.replace(secret.encode(), placeholder.encode())
+        return data
 
     def is_path_allowed(self, raw_path: str) -> bool:
         """Allow only normalized paths under configured allowed_path_prefixes."""
@@ -1399,7 +1471,7 @@ class InferenceGatewayServer:
     ) -> tuple[int, dict[str, str], bytes, str | None]:
         """Forward a sanitized guest request to the real upstream inference endpoint."""
         clean_path = path if path.startswith("/") else f"/{path}"
-        lease = lease or self.router.lease()
+        lease = lease or self.router.lease(session_key, prefix_hash=derive_prefix_hash(body))
         self.router.check_lease(lease)
         target_url = f"{lease.origin}{clean_path}"
 
