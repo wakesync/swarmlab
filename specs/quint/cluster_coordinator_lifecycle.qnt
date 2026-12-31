@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/cluster_coordinator.py, src/swarmlab/cluster/coordinator.py, src/swarmlab/cluster/board.py, src/swarmlab/cluster/fleet_board.py, src/swarmlab/cluster/fleet_budget.py
-// last_checked_digest: ea582712356ea713a945cb309f215602b17ffb2cae1c2deb385cdd8b47300e57
+// last_checked_digest: 80f7b2b586628c34db4e2b24a2cab5937993542104f405f04d2507cf32e5b471
 // One physical slot, runs a and b, run-scoped owners and one unscoped owner ("*").
 // Up to three lease generations, three slot tokens, three posts and ticks 0..5.
 // A lease covers [since, until). Every refusal keeps the state and records its reason.

@@ -34,6 +34,7 @@ from swarmlab.contracts.board import (
 )
 from swarmlab.contracts.cohort import BoardScope, CohortRole
 from swarmlab.contracts.models import Verdict
+from swarmlab.contracts.sqlite_cleanup import TransactionGuard
 from swarmlab.core import cluster_coordinator as core
 
 from .coordinator import RUNNER_EPOCHS, require_runner, runner_row
@@ -318,6 +319,7 @@ class BoardStore:
         if str(db_path) != ":memory:":
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._transactions = TransactionGuard()
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -336,8 +338,9 @@ class BoardStore:
     @contextlib.contextmanager
     def _transaction(self, *, write: bool = True, opening: bool = False) -> Generator[None]:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            self._transactions.check_idle(self._conn)
             try:
+                self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 if opening:
                     self._conn.execute(RUNNER_EPOCHS)
                     if self._epoch is None:
@@ -345,10 +348,10 @@ class BoardStore:
                 if write:
                     require_runner(self._conn, self.run_id, self._epoch)
                 yield
-            except BaseException:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
+            except BaseException as cause:
+                self._transactions.undo(self._conn, cause)
                 raise
-            self._conn.execute("COMMIT")
 
     _write_tx = _transaction
 
@@ -512,7 +515,7 @@ class BoardStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._transactions.close(self._conn)
 
     def __enter__(self) -> BoardStore:
         return self
