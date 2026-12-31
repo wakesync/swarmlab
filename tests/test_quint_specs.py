@@ -19,6 +19,7 @@ TICKET = "jobticket_lifecycle"
 HIBERNATION = "vm_hibernation_lifecycle"
 RECOVERY = "durable_recovery"
 HANDOFF = "firecracker_thin_handoff"
+ADAPTER = "firecracker_hibernation_adapter"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
@@ -44,6 +45,7 @@ LIFECYCLES = (
     "witness_attempt",
     "sandbox_execution",
     RECOVERY,
+    ADAPTER,
     HANDOFF,
     ADAPTER_SUBREAPER,
     COORD,
@@ -240,6 +242,11 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RECOVERY} inv_terminal_final step=rewriteStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_pause_bound step=endlessStep seed=35 exit=1",
         f"PASS counterexample {RECOVERY} inv_tier step=pureStep seed=35 exit=1",
+        f"PASS counterexample {ADAPTER} inv_isolated step=badTraffic seed=35 exit=1",
+        f"PASS counterexample {ADAPTER} inv_verified step=badProof seed=35 exit=1",
+        f"PASS counterexample {ADAPTER} inv_reclaimed step=badRelease seed=35 exit=1",
+        f"PASS counterexample {ADAPTER} inv_unique step=badWake seed=35 exit=1",
+        f"PASS counterexample {ADAPTER} inv_safeRollback step=badRollback seed=35 exit=1",
         f"PASS counterexample {HANDOFF} inv_one_live_guest step=buggyShareStep seed=35 exit=1",
         f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyForceStep seed=35 exit=1",
         f"PASS counterexample {HANDOFF} inv_open_device_stays_mapped step=buggyDeleteStep seed=35 exit=1",

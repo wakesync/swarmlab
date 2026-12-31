@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -13,6 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from swarmlab.cluster.hibernation import GuestAdapter, GuestReadiness
+from swarmlab.sandbox import firecracker as fc
 from swarmlab.sandbox import hibernation_adapter as h
 from swarmlab.sandbox.firecracker import FirecrackerInteractiveSession as VM
 
@@ -23,6 +26,7 @@ class Rig:
         self.monkeypatch = monkeypatch
         self.policy = h.Admission(True, True, False, False, False)
         self.fail = ""
+        self.clock = time.time_ns() // 1000000 - 60000
         self.calls: list[str] = []
         self.release = Mock()
         self.ioctl = Mock()
@@ -38,6 +42,7 @@ class Rig:
         self.vm = self.make("vm-1234")
         self.vm.run_dir.mkdir(parents=True)
         self.vm.run_dir.chmod(0o755)
+        self.vm.jail_dir.chmod(0o700)
         self.vm.jail_dir.parent.chmod(0o755)
         (self.vm.run_dir / "work.ext4").write_bytes(bytes(1 << 20))
         self.target = self.make("vm-5678")
@@ -58,6 +63,7 @@ class Rig:
             1,
             None,
             work_mib=1,
+            snapshot_memory=True,
             jailer=self.path,
             jailer_uid=os.geteuid() + 1,
             jailer_gid=os.getegid() + 1,
@@ -105,14 +111,18 @@ class Rig:
     def exchange(self, req: dict[str, Any], timeout: float, *, control: bool) -> bytes:
         action = req["action"]
         self.calls.append(action)
-        assert control == (action not in ("bridge_probe", "rollback"))
+        assert control == (action != "bridge_probe")
         if action == self.fail:
             raise TimeoutError(req)
         reply: dict[str, Any] = {"nonce": req["nonce"], "ok": True}
         if action in ("hold_barrier", "idle_barrier"):
             reply.update(drained=True, synced=self.fail != "sync", bridge_closed=True)
+        elif action == "set_clock":
+            if self.fail != "clock":
+                self.clock = req["unix_ms"]
+            reply.update(privileged=True)
         elif action == "barrier_clock":
-            reply.update(unix_ms=0 if self.fail == "clock" else time.time_ns() // 1000000)
+            reply.update(unix_ms=self.clock)
         elif action == "reseed_crng":
             assert len(bytes.fromhex(req["seed_hex"])) >= 32
             reply = h.privileged_guest_reseed(req)
@@ -121,7 +131,9 @@ class Rig:
             if self.fail == "nonce":
                 reply["nonce"] = "wrong"
         elif action == "bridge_probe":
-            reply.update(fresh_bridge=True, guest_uid=1000)
+            reply.update(
+                fresh_bridge=self.fail != "old", guest_uid=0 if self.fail == "root" else 1000
+            )
         elif action == "rebind":
             reply.update(old_closed=self.fail != "stale", fresh_bridge=True)
         else:
@@ -144,7 +156,9 @@ class Rig:
 
 @pytest.fixture
 def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
-    return Rig(tmp_path, monkeypatch)
+    root = tmp_path / "base"
+    root.mkdir(mode=0o700)
+    return Rig(root, monkeypatch)
 
 
 def test_full(rig: Rig) -> None:
@@ -155,6 +169,7 @@ def test_full(rig: Rig) -> None:
     assert rig.calls == [
         "idle_barrier",
         "hold_barrier",
+        "set_clock",
         "barrier_clock",
         "reseed_crng",
         "rebind",
@@ -188,7 +203,19 @@ def test_refuse(rig: Rig, flag: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["clock", "nonce", "write", "stale", "bridge_probe", "reseed_crng", "short"]
+    "fault",
+    [
+        "set_clock",
+        "old",
+        "root",
+        "clock",
+        "nonce",
+        "write",
+        "stale",
+        "bridge_probe",
+        "reseed_crng",
+        "short",
+    ],
 )
 def test_readiness(rig: Rig, fault: str, caplog: pytest.LogCaptureFixture) -> None:
     vm = rig.restore()
@@ -264,7 +291,7 @@ def test_pending_and_intervening_command(rig: Rig) -> None:
     with ThreadPoolExecutor(1) as pool, vm.guest_lock:
         assert not pool.submit(rig.adapter.idle_barrier, vm).result(timeout=2)
     assert rig.adapter.idle_barrier(vm)
-    vm._rpc({"action": "rollback", "nonce": "n"}, 1)
+    vm._rpc({"action": "bridge_probe", "nonce": "n"}, 1)
     with pytest.raises(RuntimeError):
         rig.adapter.pause(vm)
     rig.api.assert_not_called()
@@ -291,6 +318,392 @@ def test_ioctl_required(rig: Rig) -> None:
     assert rig.adapter.resume_ready(vm) == GuestReadiness(False, False, False)
     assert rig.calls[-1] == "reseed_crng"
     rig.ioctl.assert_called_once()
+
+
+def test_itf_restore(rig: Rig) -> None:
+    trace = json.loads(Path(__file__).with_name("adapter.itf.json").read_text())
+    states = [row["s"] for row in trace["states"]]
+    assert [row["phase"] for row in states] == [
+        "active",
+        "hold",
+        "paused",
+        "sealed",
+        "empty",
+        "removed",
+        "asleep",
+        "new",
+        "loaded",
+        "set_clock",
+        "readback",
+        "reseed",
+        "rebind",
+        "probe",
+        "ready",
+    ]
+    a, v = rig.adapter, rig.vm
+    assert a.idle_barrier(v)
+    a.pause(v)
+    assert v.guest_fenced == states[2]["fenced"]
+    image = a.seal(v, 1)
+    assert a.teardown(v) == states[6]["released"]
+    vm = a.new_jail(v)
+    a.load_paused(vm, image)
+    assert vm.guest_fenced == states[8]["fenced"]
+    assert a.resume_ready(vm) == GuestReadiness(True, True, True)
+    aliases = {"barrier_clock": "readback", "reseed_crng": "reseed", "bridge_probe": "probe"}
+    assert [aliases.get(x, x) for x in rig.calls[2:]] == [row["phase"] for row in states[9:14]]
+    assert not vm.guest_fenced and states[-1]["ready"]
+
+
+def test_definite_rejection(rig: Rig) -> None:
+    v, a = rig.vm, rig.adapter
+    assert a.idle_barrier(v)
+    v.guest_sequence += 1
+    with pytest.raises(RuntimeError):
+        a.pause(v)
+    a.resume(v)
+    assert a.idle_barrier(v)
+    a.pause(v)
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client.getresponse.return_value.__enter__.return_value.status = 400
+    rig.monkeypatch.setattr(fc, "_UnixHTTP", Mock(return_value=client))
+    rig.api.side_effect = VM.api.__get__(v, VM)
+    with pytest.raises(fc.FirecrackerAPIError):
+        a.seal(v, 1)
+    rig.api.side_effect = rig.request
+    a.resume(v)
+    assert rig.calls[-2:] == ["rebind", "bridge_probe"] and not v.guest_fenced
+
+
+@pytest.mark.parametrize(
+    "attr,value",
+    [
+        ("snapshot_memory", False),
+        ("jailed", False),
+        ("pinned_cpu", 0),
+        ("stage_mib", 1),
+        ("_bridge", Mock()),
+    ],
+)
+def test_layout_guard(rig: Rig, attr: str, value: object) -> None:
+    setattr(rig.vm, attr, value)
+    assert not rig.adapter.idle_barrier(rig.vm)
+
+
+@pytest.mark.parametrize("attr", ["jail_dir", "jailer_uid", "cgroup_dir", "jailed"])
+def test_collision_close(rig: Rig, attr: str) -> None:
+    rig.capture()
+    assert rig.adapter.teardown(rig.vm)
+    setattr(rig.target, attr, False if attr == "jailed" else getattr(rig.vm, attr))
+    with pytest.raises(RuntimeError):
+        rig.adapter.new_jail(rig.vm)
+    assert rig.target.closed
+
+
+def test_fences(rig: Rig) -> None:
+    v = rig.vm
+    v.guest_fenced = True
+    with pytest.raises(fc.GuestTransportError):
+        v._rpc({}, 1)
+    with pytest.raises(fc.GuestTransportError):
+        v.bridge(1234, 5678)
+
+
+@pytest.mark.parametrize(
+    "action,control",
+    [("exec", True), ("set_clock", False), ("bridge_probe", True), ("rollback", False)],
+)
+def test_action_allowlist(rig: Rig, action: str, control: bool) -> None:
+    with pytest.raises(ValueError):
+        rig.vm.vsock_exchange({"action": action}, 1, control=control)
+
+
+@pytest.mark.parametrize("control", [True, False])
+def test_real_ports(rig: Rig, control: bool) -> None:
+    v = rig.vm
+    rig.monkeypatch.chdir(v.run_dir)
+    v.run_dir = Path(".")
+    with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(1) as pool:
+        server.bind("vsock.sock")
+        server.listen()
+        server.settimeout(2)
+
+        def respond() -> bytes:
+            conn, _ = server.accept()
+            with conn, conn.makefile("rb") as f:
+                header = f.readline()
+                conn.sendall(b"OK 3\n")
+                f.readline()
+                conn.sendall(b"{}\n")
+                return header
+
+        result = pool.submit(respond)
+        VM._exchange(v, {}, 2, control=control)
+        assert result.result() == (b"CONNECT 5001\n" if control else b"CONNECT 5000\n")
+
+
+@pytest.mark.parametrize(
+    "kind", ["owner", "mode", "symlink", "ancestor", "jail", "artifact_mode", "artifact_owner"]
+)
+def test_filesystem_guards(rig: Rig, kind: str) -> None:
+    v = rig.vm
+    if kind.startswith("artifact"):
+        if kind == "artifact_mode":
+            rig.path.chmod(0o777)
+        else:
+            rig.monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 3)
+        assert not rig.adapter.idle_barrier(v)
+    elif kind in ("ancestor", "jail"):
+        path = rig.root.parent if kind == "ancestor" else v.jail_dir
+        mode = path.stat().st_mode
+        try:
+            path.chmod(0o777)
+            with pytest.raises(RuntimeError):
+                rig.capture()
+        finally:
+            path.chmod(mode)
+    else:
+        d = rig.root / "bad"
+        if kind == "symlink":
+            d.symlink_to(rig.root)
+        else:
+            d.mkdir(mode=0o700)
+        if kind == "mode":
+            d.chmod(0o755)
+        with pytest.raises(RuntimeError):
+            h._check_dir(d, os.geteuid() + int(kind == "owner"))
+
+
+@pytest.mark.parametrize("fs", ["tmpfs", "ramfs", "ext4"])
+def test_mountinfo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fs: str) -> None:
+    monkeypatch.setattr(Path, "read_text", Mock(return_value=f"1 2 3 / / rw - {fs} dev rw"))
+    assert fc.is_memory_backed_fs(tmp_path, tmpfs_only=True) == (fs == "tmpfs")
+
+
+@pytest.mark.parametrize("name", ["mem", "vmstate", "work.ext4", "hardlink"])
+def test_seal_inode_size(rig: Rig, name: str) -> None:
+    def create(method: str, path: str, body: dict[str, Any]) -> None:
+        rig.request(method, path, body)
+        if path == "/snapshot/create":
+            root = (rig.vm.run_dir / body["snapshot_path"]).parent
+            if name == "hardlink":
+                os.link(root / "vmstate", rig.root / "link")
+            else:
+                os.truncate(
+                    (rig.vm.run_dir if name == "work.ext4" else root) / name,
+                    (300 << 20) if name == "vmstate" else 1,
+                )
+
+    rig.api.side_effect = create
+    with pytest.raises(RuntimeError):
+        rig.capture()
+
+
+@pytest.mark.parametrize("fault", ["size", "owner", "changed", "oversize"])
+def test_descriptor_read_bounds(rig: Rig, fault: str) -> None:
+    folder = os.open(rig.root, os.O_DIRECTORY)
+    f = Mock()
+    f.__enter__ = Mock(return_value=f)
+    f.__exit__ = Mock(return_value=False)
+    f.read.return_value = b"abc" if fault != "changed" else b"abcd"
+    f.fileno.return_value = folder
+    rig.monkeypatch.setattr(os, "fdopen", Mock(return_value=f))
+    rig.monkeypatch.setattr(os, "open", Mock(return_value=folder))
+    rig.monkeypatch.setattr(
+        os,
+        "fstat",
+        Mock(
+            return_value=Mock(
+                st_mode=0o100600,
+                st_uid=os.geteuid() + int(fault == "owner"),
+                st_nlink=1,
+                st_size=(300 << 20) if fault == "oversize" else 3,
+            )
+        ),
+    )
+    try:
+        with pytest.raises(RuntimeError):
+            h._read(folder, "mem", os.geteuid(), exact_size=4 if fault == "size" else 3)
+        if fault == "changed":
+            f.read.assert_called_once_with(4)
+        else:
+            f.read.assert_not_called()
+    finally:
+        os.close(folder)
+
+
+def test_load_limit(rig: Rig) -> None:
+    image = rig.capture()
+    assert rig.adapter.teardown(rig.vm)
+    with pytest.raises(RuntimeError):
+        rig.adapter.load_paused(
+            rig.adapter.new_jail(rig.vm), replace(image, vmstate=bytes((8 << 20) + 1))
+        )
+
+
+def test_retry_close(rig: Rig) -> None:
+    close = rig.vm.close
+    rig.monkeypatch.setattr(rig.vm, "close", Mock(side_effect=OSError))
+    assert not rig.adapter.teardown(rig.vm)
+    rig.monkeypatch.setattr(rig.vm, "close", close)
+    assert rig.adapter.teardown(rig.vm)
+
+
+def test_concurrent_close(rig: Rig) -> None:
+    entered, done = threading.Event(), threading.Event()
+
+    def blocked(*args: Any, **kwargs: Any) -> bytes:
+        entered.set()
+        done.wait(5)
+        raise fc.GuestTransportError("blocked")
+
+    rig.monkeypatch.setattr(rig.vm, "_exchange", blocked)
+    kill = Mock(return_value=False)
+    rig.monkeypatch.setattr(rig.vm, "_kill_vmm", kill)
+    with ThreadPoolExecutor(2) as pool:
+        pool.submit(rig.vm.exec, "sleep")
+        assert entered.wait(1)
+        try:
+            pool.submit(rig.vm.close).result(timeout=1)
+        finally:
+            done.set()
+    kill.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "generation", "jail", "cg", "thin_work", "pinned_cpu", "stage_mib", "jailed"]
+)
+def test_real_allocator(rig: Rig, fault: str) -> None:
+    root = rig.root / "pool"
+    root.mkdir(mode=0o700)
+    base = os.geteuid() + 10000
+    pool = fc.FirecrackerSnapshotPool(
+        ramdisk=root, cgroup_root=root / "cg", jailer_uid_base=base, uid_pool_size=2
+    )
+    rig.vm.jailer_uid = base
+    mp = rig.monkeypatch
+    mp.setattr(pool, "acquire_namespace_lock", Mock())
+    mp.setattr(pool, "_unpin_artifacts", Mock())
+    art = fc.PinnedArtifactGeneration(
+        root,
+        {k: rig.path for k in ("firecracker", "jailer", "kernel", "rootfs")},
+        {},
+        frozenset(),
+        "old" if fault == "generation" else "build",
+    )
+    mp.setattr(pool, "_pin_artifacts", Mock(return_value=art))
+    mp.setattr(fc.uuid, "uuid4", Mock(return_value=Mock(hex="a" * 32)))
+    name = "vm-" + "a" * 16
+    if fault == "jail":
+        (root / "run" / rig.path.name / name).mkdir(parents=True)
+    elif fault == "cg":
+        (pool.cgroup_root / pool.parent_cgroup / name).mkdir(parents=True)
+    elif fault in ("thin_work", "pinned_cpu", "stage_mib", "jailed"):
+        setattr(rig.vm, fault, {"pinned_cpu": 0, "jailed": False}.get(fault, True))
+    if fault != "none":
+        with pytest.raises(RuntimeError):
+            pool.allocate_private_restore(rig.vm)
+    else:
+        vm = pool.allocate_private_restore(rig.vm)
+        assert vm.jailer_uid == base + 1 and vm.chroot_base.is_dir() and vm.snapshot_memory
+        vm.close()
+
+
+def test_lost_launched_cgroup_close(rig: Rig) -> None:
+    rig.monkeypatch.setattr(rig.vm, "_proc", Mock())
+    rig.reclaim()
+    rig.vm.close()
+    assert not rig.vm.teardown_clean and not rig.adapter.teardown(rig.vm)
+
+
+@pytest.mark.parametrize("fault", ["timeout", "unclean", "pre_spawn"])
+def test_controller_recovery(rig: Rig, fault: str) -> None:
+    from swarmlab.cluster.hibernation import HibernationConfig, HibernationController
+    from swarmlab.core.hibernation import SessionCapabilities, ThinkPhase
+    from test_s5_runtime_wiring import GOOD, Clock, FakeEngine
+
+    host, clock = Mock(), Clock()
+    ctl = HibernationController[VM](
+        HibernationConfig(wake_wait_s=1),
+        active_capacity=1,
+        adapter=rig.adapter,
+        host=host,
+        sampler=lambda now: replace(GOOD, timestamp_ms=now),
+        engine=FakeEngine(),
+        now_ms=clock,
+    )
+    try:
+        ctl.sample_pressure()
+        ctl.register(
+            "sid", tenant="tenant", capabilities=SessionCapabilities(), resident_bytes=1 << 20
+        )
+        ctl.activate("sid", rig.vm)
+        if fault == "pre_spawn":
+            rec = ctl.state.get_attempt("sid")
+            assert rec
+            clock.now += 10
+            assert ctl.think(
+                "sid",
+                tenant="tenant",
+                phase=ThinkPhase.START,
+                turn_seq=1,
+                lease_epoch=rec.lease_epoch,
+                request_id="start",
+                expected_wait_ms=60000,
+            )["accepted"]
+            clock.now += 5000
+            ctl.sweep()
+            assert ctl.wait_idle() and rig.vm.closed
+            first = rig.target
+
+            def fail() -> None:
+                rig.target = rig.make("vm-9012")
+                raise OSError("Popen")
+
+            rig.monkeypatch.setattr(first, "launch", fail)
+            vm = ctl.begin_op("sid")
+            assert first.closed and vm is rig.target and vm is not first
+            host.cancel.assert_called_once_with("sid")
+            assert vm.cgroup_dir
+            vm.cgroup_dir.mkdir(parents=True)
+            (vm.cgroup_dir / "cgroup.events").write_text("populated 1")
+            rig.vm = vm
+            ctl.end_op("sid", lost=True)
+            assert vm.teardown_clean
+            return
+        v = ctl.begin_op("sid")
+        rig.monkeypatch.setattr(v, "_proc", Mock())
+        rig.monkeypatch.setattr(v, "_try_shutdown", Mock(return_value=False))
+        rig.monkeypatch.setattr(v, "_exchange", Mock(side_effect=fc.GuestTimeoutError("timeout")))
+
+        def kill() -> bool:
+            if fault == "unclean":
+                return False
+            assert v.cgroup_dir
+            (v.cgroup_dir / "cgroup.events").write_text("populated 0\n")
+            return True
+
+        rig.monkeypatch.setattr(v, "_kill_vmm", kill)
+        rig.monkeypatch.setattr(
+            fc,
+            "_remove_empty_cgroup",
+            Mock(side_effect=rig.reclaim) if fault == "timeout" else Mock(return_value=False),
+        )
+        with pytest.raises(fc.GuestTimeoutError):
+            v.exec("sleep")
+        assert v.closed and v.teardown_clean == (fault == "timeout")
+        rig.empty = False
+        ctl.end_op("sid", lost=True)
+        if fault == "unclean":
+            host.release.assert_not_called()
+        rig.empty = True
+        ctl.sweep()
+        assert ctl.wait_idle() and v.teardown_clean
+        host.release.assert_called_once_with("sid")
+    finally:
+        ctl.close()
 
 
 def test_work_symlink_rejected(rig: Rig) -> None:
