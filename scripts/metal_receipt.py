@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -1622,6 +1623,12 @@ def _run_git(
     timeout_s: float,
     extra_git_args: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[bytes]:
+    # subprocess needs exclusive reaping and a stable SIGCHLD disposition.
+    # Auto-reaping can make a lost conflict exit status look like success.
+    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) is not signal.SIG_DFL:
+        raise MergeTrainError(
+            "ignored_sigchld", "SIGCHLD must be SIG_DFL for reliable git exit status"
+        )
     try:
         proc = subprocess.run(
             ["git", *_SAFE_GIT_GLOBAL_ARGS, *extra_git_args, *args],
