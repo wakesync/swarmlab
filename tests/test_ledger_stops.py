@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ import pytest
 
 import ledger_compat_probe as probe
 from swarmlab import cli
-from swarmlab.contracts import LedgerIntegrityError
+from swarmlab.contracts import LedgerIntegrityError, ledger_db, ledger_import
 from swarmlab.contracts.ledger_db import DB_NAME, audit_key
 from swarmlab.contracts.ledger_import import export_ledger, file_view
 from swarmlab.harness.live_agent import LostQuorum, NicheReference, guarded_frontier
@@ -211,3 +212,166 @@ def test_batch_and_stop_commit_together(tmp_path: Path, monkeypatch: pytest.Monk
     with pytest.raises(RuntimeError):
         stop(tmp_path)
     assert probe.read(tmp_path)["batches"] == [5] and schema(tmp_path) == "1"
+
+
+@pytest.mark.parametrize(
+    ("body", "storage"),
+    [
+        ("private", "text"),
+        (None, "null"),
+        (3, "integer"),
+        (2**40, "integer"),
+        (2**63 - 1, "integer"),
+        (1.5, "real"),
+    ],
+)
+def test_invalid_stop_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: object, storage: str
+) -> None:
+    def forbidden(value: object) -> bytes:
+        pytest.fail("invalid stop reached bytes()")
+
+    stop(tmp_path)
+    with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
+        # The normal BLOB affinity permits integers and text, but not NULL with NOT NULL.
+        if body is None:
+            db.execute("DROP TABLE stops")
+            db.execute("CREATE TABLE stops (seq INTEGER PRIMARY KEY, body BLOB)")
+        db.execute("INSERT OR REPLACE INTO stops VALUES (1, ?)", (body,))
+        assert db.execute("SELECT typeof(body), body FROM stops").fetchall() == [(storage, body)]
+        # Trap even an attempted allocation, including on the unpatched reader.
+        monkeypatch.setattr(ledger_db, "bytes", forbidden, raising=False)
+        with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
+            ledger_db.load_stops(db)
+        assert str(caught.value) == "invalid quorum stop record"
+
+
+@pytest.mark.parametrize("after", [0, 5])
+@pytest.mark.parametrize(
+    ("seq", "storage"),
+    [("private", "text"), ("2", "text"), (b"2", "blob"), (None, "null"), (1.5, "real")],
+)
+def test_invalid_stop_position(tmp_path: Path, seq: object, storage: str, after: int) -> None:
+    stop(tmp_path)
+    with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
+        # INTEGER PRIMARY KEY would coerce or refuse these positions on insert.
+        db.execute("DROP TABLE stops")
+        db.execute("CREATE TABLE stops (seq, body)")
+        db.execute("INSERT INTO stops VALUES (?, x'00')", (seq,))
+        assert db.execute("SELECT typeof(seq), seq FROM stops").fetchall() == [(storage, seq)]
+        with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
+            ledger_db.load_stops(db, after)
+        assert str(caught.value) == "invalid quorum stop record"
+
+
+def test_stop_scan_bounds(tmp_path: Path) -> None:
+    probe.publish(tmp_path, "2", LOST)
+    with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
+        assert schema(tmp_path) == "1"
+        assert ledger_db.load_stops(db) == ledger_db.load_stops(db, 1) == {}
+        stops = {-2: b"negative", 0: b"zero", 1: b"first", 3: b"last"}
+        for seq, body in stops.items():
+            ledger_db.save_stop(db, seq, body)
+        assert ledger_db.load_stops(db) == ledger_db.load_stops(db, -1) == stops
+        assert ledger_db.load_stops(db, 1) == {3: b"last"}
+
+
+def test_stop_limits_are_shared() -> None:
+    assert ledger_db.MAX_RECORD_BYTES == ledger_import.MAX_RECORD_BYTES == 64 * 1024**2
+    assert ledger_db.MAX_LEDGER_BYTES == ledger_import.MAX_LEDGER_BYTES == 4 * 1024**3
+
+
+def test_stop_write_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ledger_import.ensure_ledger(tmp_path)
+    monkeypatch.setattr(ledger_db, "MAX_RECORD_BYTES", 8, raising=False)
+    monkeypatch.setattr(ledger_db, "MAX_LEDGER_BYTES", 12, raising=False)
+    with closing(ledger_db.connect(tmp_path / DB_NAME)) as db:
+        with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
+            ledger_db.save_stop(db, 1, b"private!!")
+        assert str(caught.value) == "invalid quorum stop record"
+        assert schema(tmp_path) == "1"
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='stops'").fetchall()
+        ledger_db.save_stop(db, 1, b"a" * 4)
+        ledger_db.save_stop(db, 2, b"b" * 8)
+        with pytest.raises(ledger_db.LedgerDatabaseError):
+            ledger_db.save_stop(db, 3, b"c")
+        assert ledger_db.load_stops(db) == {1: b"a" * 4, 2: b"b" * 8}
+
+
+@pytest.mark.parametrize("total", [False, True])
+def test_stop_read_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: bool) -> None:
+    stop(tmp_path)
+    monkeypatch.setattr(ledger_db, "MAX_RECORD_BYTES", 8, raising=False)
+    monkeypatch.setattr(ledger_db, "MAX_LEDGER_BYTES", 12 if total else 100, raising=False)
+    with closing(ledger_db.connect(tmp_path / DB_NAME)) as db:
+        db.execute("UPDATE stops SET body=zeroblob(4)")
+        db.execute("INSERT INTO stops VALUES (2, zeroblob(8))")
+        assert ledger_db.load_stops(db) == {1: bytes(4), 2: bytes(8)}
+        assert not db.in_transaction
+        if total:
+            db.execute("INSERT INTO stops VALUES (3, x'63')")
+            assert ledger_db.load_stops(db, 1) == {2: bytes(8), 3: b"c"}
+        else:
+            db.execute("INSERT INTO stops VALUES (3, zeroblob(9))")
+        assert db.execute("SELECT length(body) FROM stops ORDER BY seq").fetchall() == [
+            (4,),
+            (8,),
+            (1 if total else 9,),
+        ]
+
+        def no_blobs(_cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+            assert db.in_transaction
+            assert not any(isinstance(value, bytes) for value in row), (
+                "body fetched before validation"
+            )
+            return row
+
+        db.row_factory = no_blobs
+        with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
+            ledger_db.load_stops(db)
+        assert str(caught.value) == "invalid quorum stop record"
+        assert not db.in_transaction
+
+
+def test_oversized_stop_rolls_back_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.harness import live_agent
+
+    calls = 0
+
+    def checked_save(db: sqlite3.Connection, seq: int, body: bytes) -> None:
+        nonlocal calls
+        calls += 1
+        assert db.in_transaction and len(body) > 1
+        assert db.execute("SELECT seq FROM batches").fetchall() == [(seq,)]
+        assert db.execute("SELECT 1 FROM records WHERE kind='receipts'").fetchall()
+        ledger_db.save_stop(db, seq, body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_db, "MAX_RECORD_BYTES", 1, raising=False)
+        patch.setattr(live_agent, "save_stop", checked_save)
+        with pytest.raises(ledger_db.LedgerDatabaseError) as caught:
+            stop(tmp_path)
+        assert str(caught.value) == "invalid quorum stop record"
+    assert calls == 1 and ledger_db.lock_timeout(caught.value) is None
+    assert schema(tmp_path) == "1"
+    assert not rows(tmp_path, "SELECT 1 FROM sqlite_master WHERE name='stops'")
+    assert not rows(tmp_path, "SELECT 1 FROM batches")
+    assert not rows(tmp_path, "SELECT 1 FROM records")
+    stop(tmp_path)
+    assert probe.read(tmp_path)["seen"] == ["2"]
+
+
+def test_bad_stop_rejects_replay_and_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, out = tmp_path / "ledger", tmp_path / "out"
+    stop(root)
+    execute(root, "UPDATE stops SET body = 'private'")
+    with pytest.raises(ledger_db.LedgerDatabaseError, match=r"^invalid quorum stop record$"):
+        probe.read(root)
+    args = ["export-ledger", "--ledger", str(root), "--out", str(out), "--drop-stops"]
+    assert cli.main(args) == 1
+    assert capsys.readouterr().err == "error: invalid quorum stop record\n"
+    assert not out.exists()

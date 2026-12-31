@@ -17,12 +17,17 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Final
 
 DB_NAME = "ledger.sqlite3"
+# Import, export and stop replay all hold their selected records in memory.
+MAX_RECORD_BYTES: Final[int] = 64 * 1024 * 1024
+MAX_LEDGER_BYTES: Final[int] = 4 * 1024 * 1024 * 1024
 SCHEMA_VERSION = "1"
 # Version 1 plus the ``stops`` table. Older code would hand a stopped patch another
 # draw, and it refuses this version. A ledger moves here with its first stop.
 STOP_SCHEMA_VERSION = "2"
+_INVALID_STOP = "invalid quorum stop record"
 _AUDIT_KEY = "secret:audit"
 SNAPSHOT_LOCK_TIMEOUT_REASON = "snapshot_lock_timeout"
 LEDGER_UNAVAILABLE_REASON = "ledger_unavailable"
@@ -205,27 +210,50 @@ def append_batch(
     return cursor.lastrowid
 
 
+def _check_stops(db: sqlite3.Connection, after: int, extra: int = 0) -> None:
+    # Count malformed rows as over budget. CASE is lazy: length() only sees
+    # blobs, for which SQLite needs just the size, not the payload. total()
+    # cannot overflow like sum() and is exact up to our 4 GiB budget.
+    total = db.execute(
+        "SELECT total(CASE WHEN typeof(seq) != 'integer' OR typeof(body) != 'blob' THEN :bad "
+        "WHEN length(body) <= :limit THEN length(body) ELSE :bad END) FROM stops "
+        "WHERE :after <= 0 OR typeof(seq) != 'integer' OR seq > :after",
+        {"bad": MAX_LEDGER_BYTES + 1, "limit": MAX_RECORD_BYTES, "after": after},
+    ).fetchone()[0]
+    if total + extra > MAX_LEDGER_BYTES:
+        raise LedgerDatabaseError(_INVALID_STOP)
+
+
 def save_stop(db: sqlite3.Connection, seq: int, body: bytes) -> None:
     """Mark batch ``seq`` as deliberately stopped, in the transaction that appends it."""
+    if len(body) > MAX_RECORD_BYTES:
+        raise LedgerDatabaseError(_INVALID_STOP)
     if _meta(db, "schema") == SCHEMA_VERSION:
         db.execute("CREATE TABLE stops (seq INTEGER PRIMARY KEY, body BLOB NOT NULL)")
         db.execute("UPDATE meta SET value=? WHERE key='schema'", (STOP_SCHEMA_VERSION,))
+    else:
+        # Do not publish a stop that would make the next full replay unreadable.
+        _check_stops(db, 0, len(body))
     db.execute("INSERT INTO stops VALUES (?, ?)", (seq, body))
 
 
 def load_stops(db: sqlite3.Connection, after: int = 0) -> dict[int, bytes]:
-    """Stop records by batch position.
+    """Stop records by batch position, at most 64 MiB each and 4 GiB in total.
 
     A full scan (``after <= 0``) omits the lower bound so stops moved to
     nonpositive sequence numbers are never silently skipped.
     """
-    if _meta(db, "schema") == SCHEMA_VERSION:
-        return {}
-    if after > 0:
-        rows = db.execute("SELECT seq, body FROM stops WHERE seq>?", (after,)).fetchall()
-    else:
-        rows = db.execute("SELECT seq, body FROM stops").fetchall()
-    return {int(seq): bytes(body) for seq, body in rows}
+    # Pin the same snapshot for validation and fetch even in autocommit mode.
+    db.execute("SAVEPOINT read_stops")
+    try:
+        if _meta(db, "schema") == SCHEMA_VERSION:
+            return {}
+        _check_stops(db, max(0, after))
+        if after > 0:
+            return dict(db.execute("SELECT seq, body FROM stops WHERE seq > ?", (after,)))
+        return dict(db.execute("SELECT seq, body FROM stops"))
+    finally:
+        db.execute("RELEASE read_stops")
 
 
 def audit_key(root: Path, *, check: Callable[[], None] | None = None) -> bytes:

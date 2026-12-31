@@ -2603,7 +2603,11 @@ PLACES: dict[str, tuple[Callable[[object], list[DbRow]], type[Exception], str]] 
     "problem id": (lambda v: [(BATCH, (v, '["x"]'))], UnsafeRecordIdError, "record id "),
     "receipts": (lambda v: [(BATCH, ("p", v))], LedgerIntegrityError, "corrupt batch of problem"),
     "niche": (lambda v: [(NICHE, (v,))], LedgerIntegrityError, "a record or niche archive is not"),
-    "stop": (lambda v: [*STOPS, (STOP, (v,))], ValueError, "a stored number is not an integer"),
+    "stop": (
+        lambda v: [*STOPS, (STOP, (v,))],
+        ledger_db.LedgerDatabaseError,
+        "invalid quorum stop record",
+    ),
     "undecodable": (
         lambda v: [
             (
