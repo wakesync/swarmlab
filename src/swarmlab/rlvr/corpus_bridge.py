@@ -80,12 +80,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import heapq
 import json
 import math
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -100,6 +102,7 @@ from swarmlab.harness.live_agent import openai_tool_schemas
 from swarmlab.harness.reasoning import request_messages, safe_reasoning
 from swarmlab.harness.scrub import scrub_pii
 from swarmlab.rlvr._bounded import (
+    _temp_path,  # pyright: ignore[reportPrivateUsage]
     open_bounded_regular_stream,
     parse_finite_json_float,
     write_file_atomic,
@@ -323,9 +326,15 @@ def _refuse_symlinks(path: Path, label: str) -> None:
 
 
 def _refuse_symlink_loop(path: Path, label: str) -> None:
-    with contextlib.suppress(RuntimeError):
-        path.resolve(strict=False)
+    try:
+        # Python 3.12 raises here. Since 3.13 the loop stays in the result, so ask the kernel.
+        os.stat(path.resolve(strict=False))
         return
+    except RuntimeError:
+        pass
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            return  # For example a missing file, which is reported when it is opened.
     raise ValueError(f"symlink loop in the {label}")
 
 
@@ -343,9 +352,16 @@ def _open_input_stream_nofollow(path: Path, name: str, *, max_bytes: int) -> Bin
     raise ValueError(f"unable to open input file {name}: {reason}")
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> str:
+def _atomic_write_bytes(target: Path, data: bytes, *, mode: int | None = None) -> str:
+    """Publish ``data``. ``mode`` restores the permissions of an output that was removed."""
     with contextlib.suppress(ValueError):  # Only for an unusable path, which its text names.
-        return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
+        return write_file_atomic(
+            target,
+            data,
+            mode=0o644 if mode is None else mode,
+            exact_mode=mode is not None,
+            refuse_ancestor_symlinks=True,
+        )
     raise ValueError(f"unusable output path for {target.name}")
 
 
@@ -1619,6 +1635,10 @@ def build_corpus(
     killed during deletion can leave stale rows without a manifest. Readers
     must require a complete manifest and verify the file digests before use,
     including before invoking ``distill.py``, which reads SFT files directly.
+
+    A rebuilt output keeps the permissions of the file it replaces. One with the default
+    0644 is created under the umask again, which can only narrow it. A failed build
+    leaves no file to take them from, so the next one creates outputs under the umask.
     """
     cfg = config or BridgeConfig()
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
@@ -1632,6 +1652,8 @@ def _build_corpus(
     input_paths: list[Path], target_dir: Path, cfg: BridgeConfig, effective_extras: list[str]
 ) -> BridgeReport:
     # The secrets files are not read yet, so these errors number the inputs and show no path.
+    target_dir = _temp_path(target_dir, directory=True)
+    input_paths = [_temp_path(path) for path in input_paths]
     _refuse_symlinks(target_dir, "output directory")
     if target_dir.exists() and not target_dir.is_dir():
         raise ValueError("output directory path exists and is not a directory")
@@ -1658,8 +1680,15 @@ def _build_corpus(
 
     # Invalidate manifest first, then all directly trainable files.
     failure: OSError | None = None
+    kept: dict[str, dict[str, int]] = {}  # Permissions other than the default, by file name.
     for stale in reversed(output_targets):
         try:
+            with contextlib.suppress(FileNotFoundError):
+                info = stale.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    raise ValueError(f"refusing symlink output file: {stale.name}")
+                if stat.S_ISREG(info.st_mode) and info.st_mode & 0o777 != 0o644:
+                    kept[stale.name] = {"mode": info.st_mode & 0o777}
             stale.unlink(missing_ok=True)
         except OSError as exc:
             if failure is None:
@@ -2345,9 +2374,11 @@ def _build_corpus(
         raise ValueError("unsafe serialized training artifact")
 
     for filename, (payload, _) in artifacts.items():
-        _atomic_write_bytes(target_dir / filename, payload)
+        _atomic_write_bytes(target_dir / filename, payload, **kept.get(filename, {}))
     manifest_path = target_dir / "manifest.json"
-    manifest_sha = _atomic_write_bytes(manifest_path, manifest_bytes)
+    manifest_sha = _atomic_write_bytes(
+        manifest_path, manifest_bytes, **kept.get(manifest_path.name, {})
+    )
 
     return BridgeReport(
         records_read=records_read,
