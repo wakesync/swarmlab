@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import time
 from typing import Any
 
 import pytest
@@ -12,6 +13,8 @@ from pydantic import ValidationError
 
 from swarmlab.contracts.mission_control import (
     EXHIBIT_SCHEMA_V1,
+    MAX_EXHIBIT_BYTES,
+    MAX_MISSION_BYTES,
     MISSION_SCHEMA_V1,
     PULSE_SCHEMA_V1,
     CountProgress,
@@ -358,6 +361,7 @@ def test_fact_provenance_valid_for_all_four_labels() -> None:
         label="CALIBRATION",
         digest=DIGEST_B,
         date="2026-12-18",
+        scope="Five nodes",
         caveat="Light commands, no model calls",
     )
     target = Fact(
@@ -419,13 +423,25 @@ def test_fact_provenance_valid_for_all_four_labels() -> None:
         ),
         (
             {
+                "id": "c4",
+                "value": 300,
+                "label": "CALIBRATION",
+                "digest": DIGEST_B,
+                "date": "2026-12-18",
+                "scope": "Five nodes",
+            },
+            "CALIBRATION fact requires caveat",
+        ),
+        (
+            {
                 "id": "c3",
+                "caveat": "Light commands",
                 "value": 300,
                 "label": "CALIBRATION",
                 "digest": DIGEST_B,
                 "date": "2026-12-18",
             },
-            "CALIBRATION fact requires caveat",
+            "CALIBRATION fact requires scope",
         ),
         (
             {"id": "t1", "value": 1000, "label": "TARGET"},
@@ -517,19 +533,19 @@ def test_mission_document_rejects_live_fact() -> None:
 def test_mission_document_rejects_dangling_refs_and_digest_mismatch() -> None:
     raw = _sample_mission().model_dump(mode="json", by_alias=True)
     raw["verticals"][0]["fact_ids"].append("missing-fact-id")
-    with pytest.raises(ValidationError, match="unknown id: missing-fact-id"):
+    with pytest.raises(ValidationError, match="references unknown id"):
         MissionDocument.model_validate(raw)
 
     raw_mismatch = _sample_mission().model_dump(mode="json", by_alias=True)
     raw_mismatch["facts"][0]["digest"] = "f" * 64
-    with pytest.raises(ValidationError, match="digest does not match source"):
+    with pytest.raises(ValidationError, match="digest does not match referenced source"):
         MissionDocument.model_validate(raw_mismatch)
 
 
 def test_mission_document_rejects_verified_pack_without_receipt_fact() -> None:
     raw = _sample_mission().model_dump(mode="json", by_alias=True)
     raw["packs"][0]["fact_ids"] = ["fact-density-300"]
-    with pytest.raises(ValidationError, match="must reference at least one RECEIPT fact"):
+    with pytest.raises(ValidationError, match="must reference at least one non-null RECEIPT fact"):
         MissionDocument.model_validate(raw)
 
 
@@ -614,6 +630,22 @@ def _canary_catalog() -> list[tuple[str, str, str]]:
         ("ipv4_private_10_77", "ipv4_address", "10." + "77." + "0.42"),
         ("ipv6_global", "ipv6_address", "2a01:4f8:c2c:1d5a" + "::1"),
         ("ipv6_loopback", "ipv6_address", "::" + "1"),
+        ("ipv4_period", "ipv4_address", "at 136." + "243.47.243."),
+        ("private_period", "private_hostname", "at 10." + "77.0.42."),
+        ("prefix_period", "private_hostname", "at 10." + "77.0."),
+        ("ipv6_period", "ipv6_address", "2a01:4f8:c2c:1d5a" + "::1."),
+        ("ipv6_prefix", "ipv6_address", "host:2a01:4f8:c2c:1d5a" + "::1"),
+        ("ipv6_full", "ipv6_address", "host:2001:db8:1:2:3:4:5:6"),
+        ("cwd", "home_path", "cwd:/" + "home/alice/x"),
+        ("file", "home_path", "file:///" + "home/alice/x"),
+        ("remote", "home_path", "node-03:/" + "root/secrets/x"),
+        ("opt", "home_path", "/" + "opt/app"),
+        ("etc", "home_path", "/" + "etc/config"),
+        ("var", "home_path", "/" + "var/log"),
+        ("tilde", "home_path", "~/app"),
+        ("double", "home_path", "%252Fhome%252Falice"),
+        ("depth", "nested_encoding", "%252525252Fhome"),
+        ("jwt", "api_token", "-eyJ" * 8 + "abc.payload.signature"),
         ("host_robot_swarm", "private_hostname", "robot-" + "swarm-3"),
         ("host_shad0wbot", "private_hostname", "shad0w" + "bot"),
         ("host_nyx_node", "private_hostname", "nyx-" + "node"),
@@ -656,7 +688,7 @@ def test_leak_gate_blocks_every_canary_without_echoing_secret(
     rules = {f.rule for f in err.findings}
     paths = {f.field_path for f in err.findings}
     assert expected_rule in rules, (case_id, err.findings)
-    assert "$.notes" in paths
+    assert "$.<key>" in paths
     # Fail-closed privacy invariant: exception message NEVER echoes the secret!
     msg = str(err)
     assert canary not in msg, f"{case_id} leaked canary into error message"
@@ -778,3 +810,128 @@ def test_leak_gate_catches_percent_encoded_secrets() -> None:
         assert_public_safe({"ref": encoded_path})
     assert any(f.rule == "home_path" for f in exc_info.value.findings)
     assert "shad0w" not in str(exc_info.value)
+
+
+def test_public_code_paths_and_https_are_clean() -> None:
+    assert_public_safe("Foo::new std::fs https://example.org/home/alice/x")
+
+
+@pytest.mark.parametrize("section", ["gateway", "run"])
+def test_pulse_sections_are_closed(section: str) -> None:
+    raw = _sample_pulse().model_dump(mode="json")
+    raw[section] = {"api_key": "hunter2hunter2"}
+    with pytest.raises(PublicLeakError, match="credential_field_name") as leak:
+        parse_pulse_document(json.dumps(raw))
+    assert "hunter2hunter2" not in str(leak.value)
+    with pytest.raises(ValidationError, match="unexpected field"):
+        PulseDocument.model_validate(raw)
+    raw[section] = {"unreviewed": 1}
+    with pytest.raises(ValidationError, match="unexpected field"):
+        parse_pulse_document(json.dumps(raw))
+
+
+def test_no_echo_from_parsers_keys_ids_or_validation_errors() -> None:
+    secret = "sk" + "-ant-secret1234567890"
+    address = "136." + "243.47.243"
+    for parser in (parse_mission_document, parse_pulse_document, parse_exhibit_document):
+        for key in (secret, "server_ip"):
+            with pytest.raises(PublicLeakError) as leak:
+                parser(json.dumps({key: address}))
+            report = str(leak.value) + repr(leak.value.findings)
+            assert key not in report and address not in report
+    with pytest.raises(ValueError, match="duplicate JSON object key") as duplicate:
+        parse_mission_document(f'{{"{secret}":1,"{secret}":2}}')
+    assert secret not in str(duplicate.value)
+    raw = _sample_mission().model_dump(mode="json")
+    raw["verticals"][0]["fact_ids"] = [secret]
+    with pytest.raises(ValidationError, match="unknown id") as ref:
+        MissionDocument.model_validate(raw)
+    assert secret not in str(ref.value)
+    for bad in ({secret: address}, {"publisher_seq": address}, {"server_ip": address}):
+        with pytest.raises(ValidationError) as error:
+            MissionDocument.model_validate(bad)
+        assert secret not in str(error.value) and address not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("value", None),
+        ("value", "1.89486483"),
+        ("value", 2),
+        ("unit", "ms"),
+        ("direction", "maximize"),
+    ],
+)
+def test_curve_requires_matching_measurement(field: str, value: object) -> None:
+    raw = _sample_mission().model_dump(mode="json")
+    raw["packs"] = []
+    raw["facts"][0][field] = value
+    if value is None:
+        raw["facts"][0]["null_reason"] = "missing"
+    with pytest.raises(ValidationError, match="curves"):
+        MissionDocument.model_validate(raw)
+
+
+def test_null_receipt_is_not_verification() -> None:
+    raw = _sample_mission().model_dump(mode="json")
+    raw["curves"] = []
+    raw["facts"][0].update(value=None, null_reason="missing")
+    with pytest.raises(ValidationError, match="non-null RECEIPT"):
+        MissionDocument.model_validate(raw)
+
+
+def test_bounded_urls_and_copy_lists() -> None:
+    raw = _sample_mission().model_dump(mode="json")
+    raw["sources"][0]["public_url"] = "https://example.org/" + "a" * 2048
+    with pytest.raises(ValidationError, match="public_url"):
+        SourceRecord.model_validate(raw["sources"][0])
+    for field in ("limits", "shows", "does_not_show"):
+        section = "rungs" if field == "limits" else "exhibits"
+        for items in (["x"] * 33, ["x" * 2049]):
+            data = copy.deepcopy(_sample_mission().model_dump(mode="json"))
+            data[section][0][field] = items
+            with pytest.raises(ValidationError, match=field):
+                MissionDocument.model_validate(data)
+
+
+def test_exhibit_size_includes_expanded_defaults() -> None:
+    raw = _sample_mission().exhibits[0].model_dump(mode="json", exclude_none=True)
+    raw["stages"] = [{"kind": "patch", "title": "x" * 980}] * 64
+    encoded = canonical_mission_bytes(raw)
+    assert len(encoded) < MAX_EXHIBIT_BYTES
+    with pytest.raises(ValidationError, match="exhibit document exceeds"):
+        ExhibitDocument.model_validate(raw)
+    with pytest.raises(ValidationError, match="exhibit document exceeds"):
+        parse_exhibit_document(encoded)
+
+
+def test_aggregate_curve_limit_and_scanner_capacity() -> None:
+    raw = _sample_mission().model_dump(mode="json")
+    curve = raw["curves"][0]
+    raw["curves"] = [dict(curve, id=f"c{i}", points=curve["points"] * 512) for i in range(4)]
+    raw["facts"].extend(dict(raw["facts"][3], id=f"t{i}") for i in range(508))
+    assert_public_safe(MissionDocument.model_validate(raw))
+    raw["curves"].append(curve)
+    with pytest.raises(ValidationError, match="2048 aggregate"):
+        MissionDocument.model_validate(raw)
+    findings = scan_public_payload([None] * 150_000)
+    assert len(findings) == 1 and findings[0].rule == "max_nodes_exceeded"
+
+
+def test_large_valid_mission_scan_time() -> None:
+    raw = _sample_mission().model_dump(mode="json")
+    stage = {"kind": "patch", "title": "-eyJ" * 512}
+    raw["exhibits"] = [dict(raw["exhibits"][0], id=f"e{i}", stages=[stage] * 29) for i in range(8)]
+    doc = MissionDocument.model_validate(raw)
+    assert 490 * 1024 < len(canonical_mission_bytes(doc)) <= MAX_MISSION_BYTES
+    start = time.process_time()
+    assert scan_public_payload(doc) == ()
+    assert time.process_time() - start < 0.5
+
+
+def test_repeated_prefix_scan_time() -> None:
+    text = "-eyJ" * (MAX_MISSION_BYTES // 4 - 10)
+    start = time.process_time()
+    assert scan_public_payload({"summary": text}) == ()
+    assert time.process_time() - start < 0.5

@@ -33,12 +33,17 @@ from pydantic import (
 )
 
 from swarmlab.contracts.hashing import canonical_json_bytes
-from swarmlab.contracts.secret_guard import detect_credential, normalize_for_detection
+from swarmlab.contracts.secret_guard import (
+    classify_credential_key,
+    detect_credential,
+    normalize_for_detection,
+)
 
 __all__ = [
     "EXHIBIT_SCHEMA_V1",
     "MAX_EXHIBIT_BYTES",
     "MAX_MISSION_BYTES",
+    "MAX_MISSION_CURVE_POINTS",
     "MAX_PULSE_BYTES",
     "MISSION_SCHEMA_V1",
     "PULSE_SCHEMA_V1",
@@ -57,7 +62,9 @@ __all__ = [
     "PackCard",
     "PublicLeakError",
     "PulseDocument",
+    "PulseGateway",
     "PulseNodes",
+    "PulseRun",
     "PulseSandboxes",
     "PulseStorage",
     "PulseWitness",
@@ -84,9 +91,13 @@ EXHIBIT_SCHEMA_V1: Final[Literal["swarmlab.exhibit.v1"]] = "swarmlab.exhibit.v1"
 MAX_MISSION_BYTES: Final[int] = 512 * 1024
 MAX_PULSE_BYTES: Final[int] = 16 * 1024
 MAX_EXHIBIT_BYTES: Final[int] = 64 * 1024
+MAX_MISSION_CURVE_POINTS: Final[int] = 2_048
 
 _MAX_SCAN_DEPTH: Final[int] = 32
-_MAX_SCAN_NODES: Final[int] = 16_384
+# Even with all 2,048 points, 2,048 stages, 2,048 open items and all
+# reference lists populated, the bounded v1 models contain fewer than 80k nodes.
+_MAX_SCAN_NODES: Final[int] = 131_072
+_MAX_PERCENT_DECODE_PASSES: Final[int] = 4
 
 type EvidenceLabel = Literal["RECEIPT", "LIVE", "CALIBRATION", "TARGET"]
 type WorkStatus = Literal["FORMALIZED", "VERIFIED", "LIVE_RUNNING", "NEXT"]
@@ -150,6 +161,28 @@ def _percent_decode_once(text: str) -> str:
     return _PERCENT_BYTE_RE.sub(_replace, text)
 
 
+def _percent_decode_bounded(text: str) -> tuple[str, bool]:
+    """Iteratively percent-decode ``text`` up to a small bounded fixed point.
+
+    Returns ``(decoded, too_deep)``. If percent-encoding continues to change
+    after ``_MAX_PERCENT_DECODE_PASSES`` passes, ``too_deep`` is True so
+    callers fail closed.
+    """
+    if "%" not in text:
+        return text, False
+    view = text
+    for _ in range(_MAX_PERCENT_DECODE_PASSES):
+        if "%" not in view:
+            return view, False
+        decoded = _percent_decode_once(view)
+        if decoded == view:
+            return view, False
+        view = decoded
+    if "%" in view and _percent_decode_once(view) != view:
+        return view, True
+    return view, False
+
+
 def _reject_non_finite(value: int | float) -> int | float:
     if isinstance(value, bool):
         raise ValueError("boolean values are not valid numeric measurements")
@@ -166,7 +199,22 @@ class _StrictRecord(BaseModel):
         allow_inf_nan=False,
         populate_by_name=True,
         serialize_by_alias=True,
+        hide_input_in_errors=True,
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unknown_fields(cls, data: object) -> object:
+        # hide_input_in_errors hides values, but extra-field locations can still echo keys.
+        if isinstance(data, Mapping):
+            fields = cls.model_fields
+            for key in cast(Mapping[object, object], data):
+                if not isinstance(key, str) or (
+                    key not in fields and not any(f.alias == key for f in fields.values())
+                ):
+                    raise ValueError("unexpected field <key>")
+            return cast(Mapping[object, object], data)
+        return data
 
 
 class SourceRecord(_StrictRecord):
@@ -176,7 +224,7 @@ class SourceRecord(_StrictRecord):
     kind: SourceKind
     as_of: str
     sha256: Sha256Hex
-    public_url: str | None = None
+    public_url: Annotated[str, Field(max_length=2048)] | None = None
 
     @field_validator("as_of")
     @classmethod
@@ -273,6 +321,8 @@ class Fact(_StrictRecord):
                 raise ValueError("CALIBRATION fact requires digest")
             if self.date is None:
                 raise ValueError("CALIBRATION fact requires date")
+            if self.scope is None:
+                raise ValueError("CALIBRATION fact requires scope")
             if self.caveat is None:
                 raise ValueError("CALIBRATION fact requires caveat")
             if self.sampled_at is not None:
@@ -341,7 +391,7 @@ class SpineNode(_StrictRecord):
     strongest_result: NonEmptyText | None = None
     main_limitation: NonEmptyText | None = None
     blocker: NonEmptyText | None = None
-    fact_ids: TupleOf[Identifier] = ()
+    fact_ids: TupleOf[Identifier] = Field(default=(), max_length=64)
 
 
 class SpineEdge(_StrictRecord):
@@ -351,7 +401,7 @@ class SpineEdge(_StrictRecord):
     to_node: Identifier = Field(alias="to")
     state: Literal["verified_flow", "planned", "open_gap"]
     label: NonEmptyText | None = None
-    fact_ids: TupleOf[Identifier] = ()
+    fact_ids: TupleOf[Identifier] = Field(default=(), max_length=64)
 
 
 class VerticalCard(_StrictRecord):
@@ -367,8 +417,8 @@ class VerticalCard(_StrictRecord):
     shipped_label: NonEmptyText = "Engineering items shipped"
     strongest_result: NonEmptyText
     main_limitation: NonEmptyText
-    open_items: TupleOf[OpenItem] = ()
-    fact_ids: TupleOf[Identifier] = ()
+    open_items: TupleOf[OpenItem] = Field(default=(), max_length=64)
+    fact_ids: TupleOf[Identifier] = Field(default=(), max_length=64)
 
 
 class PackCard(_StrictRecord):
@@ -384,7 +434,7 @@ class PackCard(_StrictRecord):
     caveat: NonEmptyText
     next_step: NonEmptyText
     source_pin: NonEmptyText | None = None
-    fact_ids: TupleOf[Identifier] = ()
+    fact_ids: TupleOf[Identifier] = Field(default=(), max_length=64)
 
 
 class ScaleRung(_StrictRecord):
@@ -398,8 +448,8 @@ class ScaleRung(_StrictRecord):
     question: NonEmptyText
     entry_gate: NonEmptyText
     exit_gate: NonEmptyText
-    limits: TupleOf[NonEmptyText] = ()
-    fact_ids: TupleOf[Identifier] = ()
+    limits: TupleOf[NonEmptyText] = Field(default=(), max_length=32)
+    fact_ids: TupleOf[Identifier] = Field(default=(), max_length=64)
 
 
 class CurvePoint(_StrictRecord):
@@ -472,8 +522,8 @@ class ExhibitDocument(_StrictRecord):
     recorded_at: str | None = None
     stages: TupleOf[ExhibitStage] = Field(min_length=1, max_length=64)
     signature_check: ExhibitSignatureCheck
-    shows: TupleOf[NonEmptyText] = ()
-    does_not_show: TupleOf[NonEmptyText] = ()
+    shows: TupleOf[NonEmptyText] = Field(default=(), max_length=32)
+    does_not_show: TupleOf[NonEmptyText] = Field(default=(), max_length=32)
 
     @field_validator("recorded_at")
     @classmethod
@@ -481,6 +531,13 @@ class ExhibitDocument(_StrictRecord):
         if value is None:
             return None
         return _validate_iso_date_or_timestamp(value)
+
+    @model_validator(mode="after")
+    def _check_size_cap(self) -> Self:
+        raw = canonical_mission_bytes(self)
+        if len(raw) > MAX_EXHIBIT_BYTES:
+            raise ValueError(f"exhibit document exceeds {MAX_EXHIBIT_BYTES} bytes")
+        return self
 
 
 class PulseNodes(_StrictRecord):
@@ -524,6 +581,43 @@ class PulseWitness(_StrictRecord):
     available_slots: NonNegativeInt | None = None
 
 
+class PulseGateway(_StrictRecord):
+    """Public-safe inference gateway load summary (no account or seat details)."""
+
+    status: Literal["ok", "warn", "degraded", "critical", "unknown"] = "unknown"
+    success_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    p95_wait_ms: int | float | None = Field(default=None, ge=0)
+    budget_errors: NonNegativeInt | None = None
+    in_flight: NonNegativeInt | None = None
+    queued: NonNegativeInt | None = None
+
+    @field_validator("success_rate", "p95_wait_ms")
+    @classmethod
+    def _check_finite(cls, value: int | float | None) -> int | float | None:
+        if value is None:
+            return None
+        return _reject_non_finite(value)
+
+
+class PulseRun(_StrictRecord):
+    """Public-safe active run summary for ``swarmlab.pulse.v1``."""
+
+    run_id: Identifier
+    problem_id: Identifier | None = None
+    status: Literal["running", "verifying", "paused", "completed", "failed", "idle"]
+    generation: NonNegativeInt | None = None
+    verified_attempts: NonNegativeInt | None = None
+    rejected_attempts: NonNegativeInt | None = None
+    started_at: str | None = None
+
+    @field_validator("started_at")
+    @classmethod
+    def _check_started_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_iso_utc_timestamp(value)
+
+
 class PulseDocument(_StrictRecord):
     """``swarmlab.pulse.v1`` live fleet heartbeat snapshot."""
 
@@ -534,8 +628,8 @@ class PulseDocument(_StrictRecord):
     sandboxes: PulseSandboxes
     storage: PulseStorage
     witness: PulseWitness
-    gateway: dict[str, int | float | str | bool | None] | None = None
-    run: dict[str, int | float | str | bool | None] | None = None
+    gateway: PulseGateway | None = None
+    run: PulseRun | None = None
 
     @field_validator("sampled_at")
     @classmethod
@@ -600,81 +694,102 @@ class MissionDocument(_StrictRecord):
         _index_unique("curves", self.curves)
 
         seen_open_items: set[str] = set()
-        for vertical in self.verticals:
-            for item in vertical.open_items:
+        for v_idx, vertical in enumerate(self.verticals):
+            for i_idx, item in enumerate(vertical.open_items):
                 if item.id in seen_open_items:
-                    raise ValueError(f"duplicate open item id: {item.id}")
+                    raise ValueError(
+                        f"verticals[{v_idx}].open_items[{i_idx}] has duplicate open item id"
+                    )
                 seen_open_items.add(item.id)
-            _require_known("vertical.fact_ids", vertical.fact_ids, facts_by_id)
+            _require_known(f"verticals[{v_idx}].fact_ids", vertical.fact_ids, facts_by_id)
 
-        for fact in self.facts:
+        for f_idx, fact in enumerate(self.facts):
             if fact.label == "LIVE":
-                raise ValueError(f"LIVE fact {fact.id!r} is not allowed in {MISSION_SCHEMA_V1}")
+                raise ValueError(f"facts[{f_idx}]: LIVE fact is not allowed in {MISSION_SCHEMA_V1}")
             if fact.label in ("RECEIPT", "CALIBRATION") and fact.source_id is None:
-                raise ValueError(f"{fact.label} fact {fact.id!r} must reference source_id")
+                raise ValueError(f"facts[{f_idx}]: {fact.label} fact must reference source_id")
             if fact.source_id is not None:
                 source = sources_by_id.get(fact.source_id)
                 if source is None:
-                    raise ValueError(
-                        f"fact {fact.id!r} references unknown source_id {fact.source_id!r}"
-                    )
+                    raise ValueError(f"facts[{f_idx}]: references unknown source_id")
                 if fact.digest is not None and fact.digest != source.sha256:
                     raise ValueError(
-                        f"fact {fact.id!r} digest does not match source {source.id!r} sha256"
+                        f"facts[{f_idx}]: digest does not match referenced source sha256"
                     )
 
-        for node in self.spine_nodes:
+        for n_idx, node in enumerate(self.spine_nodes):
             if node.vertical_id is not None and node.vertical_id not in verticals_by_id:
-                raise ValueError(
-                    f"spine node {node.id!r} references unknown vertical_id {node.vertical_id!r}"
-                )
-            _require_known(f"spine_node[{node.id}].fact_ids", node.fact_ids, facts_by_id)
+                raise ValueError(f"spine_nodes[{n_idx}]: references unknown vertical_id")
+            _require_known(f"spine_nodes[{n_idx}].fact_ids", node.fact_ids, facts_by_id)
 
-        for edge in self.edges:
+        for e_idx, edge in enumerate(self.edges):
             if edge.from_node not in nodes_by_id:
-                raise ValueError(f"edge references unknown source node {edge.from_node!r}")
+                raise ValueError(f"edges[{e_idx}]: references unknown source node")
             if edge.to_node not in nodes_by_id:
-                raise ValueError(f"edge references unknown target node {edge.to_node!r}")
-            _require_known(
-                f"edge[{edge.from_node}->{edge.to_node}].fact_ids",
-                edge.fact_ids,
-                facts_by_id,
-            )
+                raise ValueError(f"edges[{e_idx}]: references unknown target node")
+            _require_known(f"edges[{e_idx}].fact_ids", edge.fact_ids, facts_by_id)
 
-        for pack in self.packs:
-            _require_known(f"pack[{pack.id}].vertical_ids", pack.vertical_ids, verticals_by_id)
-            _require_known(f"pack[{pack.id}].fact_ids", pack.fact_ids, facts_by_id)
+        for p_idx, pack in enumerate(self.packs):
+            _require_known(f"packs[{p_idx}].vertical_ids", pack.vertical_ids, verticals_by_id)
+            _require_known(f"packs[{p_idx}].fact_ids", pack.fact_ids, facts_by_id)
             if pack.status == "VERIFIED" and not any(
-                facts_by_id[fid].label == "RECEIPT" for fid in pack.fact_ids
+                facts_by_id[fid].label == "RECEIPT" and facts_by_id[fid].value is not None
+                for fid in pack.fact_ids
             ):
                 raise ValueError(
-                    f"pack {pack.id!r} with status VERIFIED must reference at least one RECEIPT fact"
+                    f"packs[{p_idx}]: pack with status VERIFIED must reference at least one non-null RECEIPT fact"
                 )
 
         seen_orders: set[int] = set()
-        for rung in self.rungs:
+        for r_idx, rung in enumerate(self.rungs):
             if rung.order in seen_orders:
-                raise ValueError(f"duplicate rung order: {rung.order}")
+                raise ValueError(f"rungs[{r_idx}]: duplicate rung order")
             seen_orders.add(rung.order)
-            _require_known(f"rung[{rung.id}].fact_ids", rung.fact_ids, facts_by_id)
+            _require_known(f"rungs[{r_idx}].fact_ids", rung.fact_ids, facts_by_id)
 
-        for exhibit in self.exhibits:
-            for stage in exhibit.stages:
+        for ex_idx, exhibit in enumerate(self.exhibits):
+            for st_idx, stage in enumerate(exhibit.stages):
                 if stage.fact_id is not None and stage.fact_id not in facts_by_id:
                     raise ValueError(
-                        f"exhibit {exhibit.id!r} stage references unknown fact_id {stage.fact_id!r}"
+                        f"exhibits[{ex_idx}].stages[{st_idx}]: references unknown fact_id"
                     )
 
-        for curve in self.curves:
-            for point in curve.points:
+        total_curve_points = sum(len(curve.points) for curve in self.curves)
+        if total_curve_points > MAX_MISSION_CURVE_POINTS:
+            raise ValueError(
+                f"mission document exceeds {MAX_MISSION_CURVE_POINTS} aggregate curve points"
+            )
+
+        for c_idx, curve in enumerate(self.curves):
+            for pt_idx, point in enumerate(curve.points):
                 fact = facts_by_id.get(point.fact_id)
                 if fact is None:
                     raise ValueError(
-                        f"curve {curve.id!r} references unknown fact_id {point.fact_id!r}"
+                        f"curves[{c_idx}].points[{pt_idx}]: references unknown fact_id"
                     )
                 if fact.label == "TARGET":
                     raise ValueError(
-                        f"curve {curve.id!r} cannot use TARGET fact {point.fact_id!r} as an observed point"
+                        f"curves[{c_idx}].points[{pt_idx}]: cannot use TARGET fact as an observed point"
+                    )
+                if (
+                    fact.value is None
+                    or isinstance(fact.value, bool)
+                    or not isinstance(fact.value, (int, float))
+                ):
+                    raise ValueError(
+                        f"curves[{c_idx}].points[{pt_idx}]: observed point requires a fact with a non-null numeric value"
+                    )
+                if point.y != fact.value:
+                    raise ValueError(
+                        f"curves[{c_idx}].points[{pt_idx}]: y value does not match referenced fact value"
+                    )
+                if fact.unit is not None and fact.unit != curve.unit:
+                    raise ValueError(
+                        f"curves[{c_idx}].points[{pt_idx}]: fact unit does not match curve unit"
+                    )
+                if fact.direction is not None and fact.direction != curve.direction:
+                    raise ValueError(
+                        f"curves[{c_idx}].points[{pt_idx}]: fact direction does not match curve direction"
                     )
 
         if self.spotlight is not None:
@@ -693,18 +808,54 @@ class _HasId(Protocol):
 
 def _index_unique[T: _HasId](collection_name: str, items: Sequence[T]) -> dict[str, T]:
     indexed: dict[str, T] = {}
-    for item in items:
+    for idx, item in enumerate(items):
         item_id = item.id
         if item_id in indexed:
-            raise ValueError(f"duplicate id in {collection_name}: {item_id}")
+            raise ValueError(f"duplicate id in {collection_name} at index {idx}")
         indexed[item_id] = item
     return indexed
 
 
 def _require_known(field_name: str, ids: Sequence[str], registry: Mapping[str, object]) -> None:
-    for ref in ids:
+    for idx, ref in enumerate(ids):
         if ref not in registry:
-            raise ValueError(f"{field_name} references unknown id: {ref}")
+            raise ValueError(f"{field_name}[{idx}] references unknown id")
+
+
+_CONTRACT_MODELS: Final[tuple[type[_StrictRecord], ...]] = (
+    SourceRecord,
+    Fact,
+    FormalSummary,
+    CountProgress,
+    OpenItem,
+    SpineNode,
+    SpineEdge,
+    VerticalCard,
+    PackCard,
+    ScaleRung,
+    CurvePoint,
+    CurveSeries,
+    ExhibitStage,
+    ExhibitSignatureCheck,
+    ExhibitDocument,
+    PulseNodes,
+    PulseSandboxes,
+    PulseStorage,
+    PulseWitness,
+    PulseGateway,
+    PulseRun,
+    PulseDocument,
+    SoloVsSwarmSpotlight,
+    MissionDocument,
+)
+
+_ALLOWED_FIELD_NAMES: Final[frozenset[str]] = frozenset(
+    name
+    for model in _CONTRACT_MODELS
+    for field_name, field_info in model.model_fields.items()
+    for name in (field_name, field_info.alias)
+    if name is not None
+)
 
 
 # ---------------------------------------------------------------------------
@@ -758,26 +909,30 @@ class PublicLeakError(ValueError):
 # Pattern definitions assembled via concatenation where needed so static public-hygiene
 # checks never mistake regex literals for live secrets or local paths.
 _IPV4_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])"
+    r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z]|\.[0-9A-Za-z])"
 )
-_IPV6_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![0-9A-Fa-f:])(?:\[)?(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f.]{0,15}(?:%[A-Za-z0-9._-]+)?(?:\])?(?![0-9A-Fa-f:])"
+_IPV6_BRACKET_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[([0-9A-Fa-f:.]{2,64}(?:%[A-Za-z0-9._-]{1,32})?)\]"
 )
+_IPV6_TOKEN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[^\w:.%_-]+")
+_IPV6_ZONE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_IPV6_PORT_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r":\d{1,5}$")
 _PRIVATE_HOST_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)"
     r"\brobot[-_]swarm(?:-\d+)?\b"
     r"|\bshad0wbot\b"
     r"|\bnyx[-_]node\b"
     r"|\bagent[-_]node(?:-\d+)?\b"
-    r"|(?:[a-z0-9-]+\.)*tail[a-z0-9-]*\.ts\.net\b"
-    r"|[a-z0-9-]+\.ts\.net\b"
-    r"|(?<![0-9.])10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9.])"
+    r"|(?<![a-z0-9-])[a-z0-9-]{1,63}\.ts\.net\b"
+    r"|(?<![0-9.])10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9A-Za-z]|\.[0-9A-Za-z])"
 )
 _HOME_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w.:/])/"
-    + r"(?:home|Users)/[A-Za-z0-9._-]+"
-    + r"|(?i:(?<![A-Za-z0-9])[A-Z]:\\Users\\[A-Za-z0-9._-]+)"
-    + r"|(?<![\w.:/])/(?:srv/persist|root)/[A-Za-z0-9._/-]+"
+    r"(?i:file://(?:localhost)?)/"
+    + r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
+    + r"|(?<![A-Za-z0-9_.])/"
+    + r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
+    + r"|(?<![A-Za-z0-9_./~])~/(?:[A-Za-z0-9._-]+)"
+    + r"|(?i:(?<![A-Za-z0-9])[A-Z]:[\\/]Users[\\/][A-Za-z0-9._-]+)"
 )
 _SSH_KEY_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)\b"
@@ -786,8 +941,10 @@ _PRIVATE_KEY_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)-----" + r"(?:BEGIN|END)[ \t]+[A-Z0-9 -]{0,80}PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
 )
 _EMAIL_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9]|\.[A-Za-z0-9])"
+    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,256}(?:@|%40)(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9]|\.[A-Za-z0-9])"
 )
+# Cheap literal prefilter for the alternatives below (Bearer is case insensitive).
+_TOKEN_TRIGGERS: Final = ("sk", "rk", "g", "A", "B", "b", "xox", "hf", "npm", "pypi")
 _API_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9])"
     + r"sk"
@@ -814,7 +971,10 @@ _API_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     + r"za[0-9A-Za-z_-]{16,}"
     + r"|(?<![A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{16,}"
     + r"|(?<![A-Za-z0-9])pypi-[A-Za-z0-9_-]{16,}"
-    + r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+)
+_JWT_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]++")
+_JWT_BODY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\.[A-Za-z0-9_-]++\.[A-Za-z0-9_-]++|\.\.[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++){2})"
 )
 _SERVER_ID_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(?:server[_ -]?id|hetzner[_ -]?(?:server[_ -]?)?id|daemon[_ -]?id|instance[_ -]?id)\b(?:\s*[:=]\s*[A-Za-z0-9_-]+)?"
@@ -871,20 +1031,71 @@ def _has_ipv4(text: str) -> bool:
     return False
 
 
+def _is_valid_ipv6_candidate(candidate: str) -> bool:
+    if not candidate or len(candidate) > 96:
+        return False
+    addr, has_zone, zone = candidate.partition("%")
+    if has_zone and not _IPV6_ZONE_RE.fullmatch(zone):
+        return False
+    if addr.count(":") < 2:
+        return False
+    try:
+        ipaddress.IPv6Address(addr)
+        return True
+    except ValueError:
+        pass
+    # Catch unbracketed full 8-group IPv6 with trailing :port (e.g. ...:7334:443).
+    if addr.count(":") == 8 and _IPV6_PORT_SUFFIX_RE.search(addr):
+        stripped = addr.rsplit(":", 1)[0]
+        try:
+            ipaddress.IPv6Address(stripped)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
 def _has_ipv6(text: str) -> bool:
     if ":" not in text:
         return False
-    for match in _IPV6_CANDIDATE_RE.finditer(text):
-        raw = match.group(0).strip("[]")
-        addr, _, _zone = raw.partition("%")
-        if addr.count(":") < 2:
-            continue
-        try:
-            ipaddress.IPv6Address(addr)
+    for bmatch in _IPV6_BRACKET_RE.finditer(text):
+        if _is_valid_ipv6_candidate(bmatch.group(1)):
             return True
-        except ValueError:
+    for raw_tok in _IPV6_TOKEN_SPLIT_RE.split(text):
+        if raw_tok.count(":") < 2:
             continue
+        clean = raw_tok.strip(".")
+        if clean.count(":") < 2:
+            continue
+        if _is_valid_ipv6_candidate(clean):
+            return True
+        # Catch single-colon prefix forms like `host:2a01:4f8:c2c:1d5a::1`,
+        # `host:2001:0db8:...:7334`, and `host:::1` while never splitting
+        # identifier `::` paths like `Foo::new` or `std::fs`.
+        # Bound to the last 9 single-colon boundaries so scanning stays O(N).
+        n = len(clean)
+        boundaries: list[int] = []
+        idx = clean.rfind(":")
+        while idx > 0 and len(boundaries) < 9:
+            prev_is_colon = clean[idx - 1] == ":"
+            next_is_colon = idx + 1 < n and clean[idx + 1] == ":"
+            if not prev_is_colon and (not next_is_colon or clean[idx : idx + 3] == ":::"):
+                boundaries.append(idx)
+            idx = clean.rfind(":", 0, idx)
+        for b_idx in boundaries:
+            if _is_valid_ipv6_candidate(clean[b_idx + 1 :]):
+                return True
     return False
+
+
+def _has_jwt(text: str) -> bool:
+    # Consume each header run once, even when the body is absent. Every possible
+    # nested -eyJ prefix in that run would end at the same delimiter.
+    return (
+        "eyJ" in text
+        and "." in text
+        and any(_JWT_BODY_RE.match(text, m.end()) for m in _JWT_HEADER_RE.finditer(text))
+    )
 
 
 def _scan_text(
@@ -896,17 +1107,22 @@ def _scan_text(
 ) -> None:
     if not text:
         return
-    normalized, too_deep = normalize_for_detection(text)
+    normalized, esc_too_deep = normalize_for_detection(text)
+    pct_text, pct_too_deep = _percent_decode_bounded(text)
+    pct_norm, pct_norm_too_deep = _percent_decode_bounded(normalized)
+    too_deep = esc_too_deep or pct_too_deep or pct_norm_too_deep
+
+    candidates = [text, normalized, pct_text, pct_norm]
+    if "\\" in pct_text:
+        norm_pct, norm_pct_too_deep = normalize_for_detection(pct_text)
+        too_deep = too_deep or norm_pct_too_deep
+        candidates.append(norm_pct)
+
     if too_deep:
         out.add(LeakFinding("nested_encoding", field_path))
 
     seen_views: list[str] = []
-    for candidate in (
-        text,
-        normalized,
-        _percent_decode_once(text),
-        _percent_decode_once(normalized),
-    ):
+    for candidate in candidates:
         if candidate not in seen_views:
             seen_views.append(candidate)
 
@@ -917,19 +1133,21 @@ def _scan_text(
             out.add(LeakFinding("banned_copy_term", field_path))
         if _PRIVATE_HOST_RE.search(view):
             out.add(LeakFinding("private_hostname", field_path))
-        if _has_ipv4(view):
+        if "." in view and _has_ipv4(view):
             out.add(LeakFinding("ipv4_address", field_path))
         if _has_ipv6(view):
             out.add(LeakFinding("ipv6_address", field_path))
-        if _HOME_PATH_RE.search(view):
+        if ("/" in view or "\\" in view) and _HOME_PATH_RE.search(view):
             out.add(LeakFinding("home_path", field_path))
         if _SSH_KEY_RE.search(view):
             out.add(LeakFinding("ssh_key", field_path))
-        if _PRIVATE_KEY_RE.search(view):
+        if "-----" in view and _PRIVATE_KEY_RE.search(view):
             out.add(LeakFinding("private_key", field_path))
-        if _EMAIL_RE.search(view):
+        if ("@" in view or "%40" in view) and _EMAIL_RE.search(view):
             out.add(LeakFinding("email_address", field_path))
-        if _API_TOKEN_RE.search(view):
+        if _has_jwt(view) or (
+            any(prefix in view for prefix in _TOKEN_TRIGGERS) and _API_TOKEN_RE.search(view)
+        ):
             out.add(LeakFinding("api_token", field_path))
         if _SERVER_ID_RE.search(view):
             out.add(LeakFinding("server_id", field_path))
@@ -938,7 +1156,11 @@ def _scan_text(
         if _PRIVATE_REPO_RE.search(view):
             out.add(LeakFinding("private_repo_url", field_path))
 
-        cred_reason = detect_credential(view, tokens_only=tokens_only)
+        # The shared guard retries every -eyJ prefix. We already checked JWS/JWE
+        # above, so mask repeated triggers without changing token boundaries.
+        cred_view, _ = normalize_for_detection(view)
+        cred_view = cred_view.replace("eyJ", "exJ") if cred_view.count("eyJ") > 4 else view
+        cred_reason = detect_credential(cred_view, tokens_only=tokens_only)
         if cred_reason is not None:
             out.add(LeakFinding(f"credential_{cred_reason}", field_path))
 
@@ -960,7 +1182,7 @@ def scan_public_payload(payload: object) -> tuple[LeakFinding, ...]:
     """Recursively scan ``payload`` for secrets, private identifiers, and banned copy.
 
     Returns a deterministically sorted tuple of :class:`LeakFinding` ``(rule, field_path)``
-    entries. Never includes matched values in its output.
+    entries. Never includes matched values or untrusted key names in its output.
     """
     if isinstance(payload, BaseModel):
         root: object = payload.model_dump(mode="json", by_alias=True)
@@ -970,11 +1192,26 @@ def scan_public_payload(payload: object) -> tuple[LeakFinding, ...]:
     findings: set[LeakFinding] = set()
     leaves: list[tuple[str, str]] = []
     visited = 0
+    node_cap_exceeded = False
+    # Keep repeated labels and references cheap without caching any data across calls.
+    clean: set[tuple[str, bool]] = set()
+
+    def scan(text: str, path: str, *, joined: bool = False) -> None:
+        if (text, joined) in clean:
+            return
+        hits: set[LeakFinding] = set()
+        _scan_text(text, path, hits, tokens_only=joined)
+        findings.update(hits)
+        if not hits and len(clean) < 4096 and len(text) <= 6146:
+            clean.add((text, joined))
 
     def walk(value: object, path: str, depth: int) -> None:
-        nonlocal visited
+        nonlocal visited, node_cap_exceeded
+        if node_cap_exceeded:
+            return
         visited += 1
         if visited > _MAX_SCAN_NODES:
+            node_cap_exceeded = True
             findings.add(LeakFinding("max_nodes_exceeded", path))
             return
         if depth > _MAX_SCAN_DEPTH:
@@ -986,19 +1223,32 @@ def scan_public_payload(payload: object) -> tuple[LeakFinding, ...]:
                 findings.add(LeakFinding("non_finite_number", path))
             return
         if isinstance(value, str):
-            _scan_text(value, path, findings)
+            scan(value, path)
             leaves.append((path, value))
+            return
+        if isinstance(value, (bytes, bytearray)):
+            findings.add(LeakFinding("unsupported_payload_type", path))
             return
         if isinstance(value, Mapping):
             mapping = cast(Mapping[object, object], value)
             direct_strings: list[str] = []
             for raw_key, child in mapping.items():
+                if node_cap_exceeded:
+                    return
                 key = str(raw_key)
-                child_path = f"{path}.{key}"
                 key_lower = key.lower()
-                if key_lower in _FORBIDDEN_KEY_NAMES:
+                key_is_forbidden = key_lower in _FORBIDDEN_KEY_NAMES
+                key_is_cred = len(key) > 128 or classify_credential_key(key) != "none"
+                scan(key, f"{path}.<key>")
+                key_is_safe_path = (
+                    key in _ALLOWED_FIELD_NAMES and not key_is_forbidden and not key_is_cred
+                )
+                child_path = f"{path}.{key}" if key_is_safe_path else f"{path}.<key>"
+
+                if key_is_forbidden:
                     findings.add(LeakFinding("forbidden_field_name", child_path))
-                _scan_text(key, f"{path}.<key>", findings)
+                if key_is_cred:
+                    findings.add(LeakFinding("credential_field_name", child_path))
                 if (
                     ("channel" in key_lower or "discord" in key_lower or "guild" in key_lower)
                     and isinstance(child, (str, int))
@@ -1009,21 +1259,33 @@ def scan_public_payload(payload: object) -> tuple[LeakFinding, ...]:
                 if isinstance(child, str):
                     direct_strings.append(child)
                 walk(child, child_path, depth + 1)
-            if len(direct_strings) >= 2:
-                _scan_text("".join(direct_strings), f"{path}.*", findings, tokens_only=True)
-                _scan_text(" ".join(direct_strings), f"{path}.*", findings, tokens_only=True)
+            if not node_cap_exceeded and len(direct_strings) >= 2:
+                for sep in ("", " "):
+                    scan(sep.join(direct_strings), f"{path}.*", joined=True)
             return
         if isinstance(value, Sequence):
             seq = cast(Sequence[object], value)
+            if (
+                len(seq) == 2
+                and isinstance(seq[0], str)
+                and len(seq[0]) <= 128
+                and classify_credential_key(seq[0]) != "none"
+                and seq[1] is not None
+                and seq[1] != ""
+                and not isinstance(seq[1], bool)
+            ):
+                findings.add(LeakFinding("credential_field_name", path))
             direct_strings = []
             for idx, item in enumerate(seq):
+                if node_cap_exceeded:
+                    return
                 item_path = f"{path}[{idx}]"
                 if isinstance(item, str):
                     direct_strings.append(item)
                 walk(item, item_path, depth + 1)
-            if len(direct_strings) >= 2:
-                _scan_text("".join(direct_strings), f"{path}[*]", findings, tokens_only=True)
-                _scan_text(" ".join(direct_strings), f"{path}[*]", findings, tokens_only=True)
+            if not node_cap_exceeded and len(direct_strings) >= 2:
+                for sep in ("", " "):
+                    scan(sep.join(direct_strings), f"{path}[*]", joined=True)
             return
         # Unknown container or object type fails closed.
         findings.add(LeakFinding("unsupported_payload_type", path))
@@ -1031,18 +1293,19 @@ def scan_public_payload(payload: object) -> tuple[LeakFinding, ...]:
     walk(root, "$", 0)
 
     # Catch secrets split across adjacent or nested leaf strings (2-way and 3-way splits).
-    leaf_count = len(leaves)
-    for i in range(leaf_count - 1):
-        p0, s0 = leaves[i]
-        p1, s1 = leaves[i + 1]
-        pair_path = _common_path(p0, p1)
-        _scan_text(s0 + s1, pair_path, findings, tokens_only=True)
-        _scan_text(f"{s0} {s1}", pair_path, findings, tokens_only=True)
-        if i + 2 < leaf_count:
-            p2, s2 = leaves[i + 2]
-            triple_path = _common_path(pair_path, p2)
-            _scan_text(s0 + s1 + s2, triple_path, findings, tokens_only=True)
-            _scan_text(f"{s0} {s1} {s2}", triple_path, findings, tokens_only=True)
+    if not node_cap_exceeded:
+        leaf_count = len(leaves)
+        for i in range(leaf_count - 1):
+            p0, s0 = leaves[i]
+            p1, s1 = leaves[i + 1]
+            pair_path = _common_path(p0, p1)
+            scan(s0 + s1, pair_path, joined=True)
+            scan(f"{s0} {s1}", pair_path, joined=True)
+            if i + 2 < leaf_count:
+                p2, s2 = leaves[i + 2]
+                triple_path = _common_path(pair_path, p2)
+                scan(s0 + s1 + s2, triple_path, joined=True)
+                scan(f"{s0} {s1} {s2}", triple_path, joined=True)
 
     return tuple(sorted(findings, key=lambda f: (f.field_path, f.rule)))
 
@@ -1063,13 +1326,13 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
     out: dict[str, object] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate JSON object key: {key}")
+            raise ValueError("duplicate JSON object key")
         out[key] = value
     return out
 
 
-def _reject_non_finite_constant(token: str) -> object:
-    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+def _reject_non_finite_constant(_token: str) -> object:
+    raise ValueError("non-finite JSON constant not allowed")
 
 
 def _loads_strict_bounded(raw: str | bytes, max_bytes: int, label: str) -> object:
@@ -1094,6 +1357,8 @@ def parse_mission_document(
 ) -> MissionDocument:
     """Parse, validate, and optionally leak-check a ``swarmlab.mission.v1`` payload."""
     data = _loads_strict_bounded(raw, MAX_MISSION_BYTES, MISSION_SCHEMA_V1)
+    if check_public_safe:
+        assert_public_safe(data)
     doc = MissionDocument.model_validate(data)
     if check_public_safe:
         assert_public_safe(doc)
@@ -1107,6 +1372,8 @@ def parse_pulse_document(
 ) -> PulseDocument:
     """Parse, validate, and optionally leak-check a ``swarmlab.pulse.v1`` payload."""
     data = _loads_strict_bounded(raw, MAX_PULSE_BYTES, PULSE_SCHEMA_V1)
+    if check_public_safe:
+        assert_public_safe(data)
     doc = PulseDocument.model_validate(data)
     if check_public_safe:
         assert_public_safe(doc)
@@ -1120,6 +1387,8 @@ def parse_exhibit_document(
 ) -> ExhibitDocument:
     """Parse, validate, and optionally leak-check a ``swarmlab.exhibit.v1`` payload."""
     data = _loads_strict_bounded(raw, MAX_EXHIBIT_BYTES, EXHIBIT_SCHEMA_V1)
+    if check_public_safe:
+        assert_public_safe(data)
     doc = ExhibitDocument.model_validate(data)
     if check_public_safe:
         assert_public_safe(doc)
