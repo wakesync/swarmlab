@@ -200,7 +200,9 @@ def test_protected(rig: Any):
 
 def test_timeout(rig: Any):
     p, _, sup, post = rig
-    sup.lead = 599750
+    # Allow 1s to spawn, with a child that far outlives the kill.
+    sup.argv = ("/bin/sleep", "5")
+    sup.lead = 599000
     assert post(body(p)) == 200
     assert Issuer.state["sur1"]["exit"] == "timeout"
     assert Issuer.state["sur1"]["used"]["overrun_ms"] == 0
