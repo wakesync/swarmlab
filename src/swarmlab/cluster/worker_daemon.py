@@ -733,6 +733,7 @@ class HibernationDeps:
 
 
 _HIBERNATION_MANIFEST_MAX_BYTES = 65536
+_CHECKPOINT_KEY_BYTES = 32
 _HIBERNATION_MANIFEST_KEYS = frozenset(
     {
         "kernel",
@@ -909,11 +910,55 @@ def _default_checkpoint_limits(
     )
 
 
+def _validate_logical_limit(runtime: HibernationRuntimeConfig, max_sessions: int) -> int | None:
+    """Return the configured cap. It must cover every active slot and fit active plus sleep."""
+    if type(runtime.sleep_slots) is not int or runtime.sleep_slots < 1:
+        raise ValueError("sleep_slots must be an integer >= 1")
+    limit = runtime.logical_limit
+    if limit is None and runtime.base_config is not None:
+        limit = runtime.base_config.max_logical_sessions
+    upper = max_sessions + runtime.sleep_slots
+    if limit is not None and (type(limit) is not int or not max_sessions <= limit <= upper):
+        raise ValueError(f"logical_limit must be an integer within {max_sessions}..{upper}")
+    return limit
+
+
+def _checkpoint_store_key(root: Path, *, store_empty: bool) -> bytes:
+    """Load or create the random ledger key. Call only under the worker namespace lock.
+
+    The key sits beside the store, on the same tmpfs, so both survive a worker restart and
+    both vanish on reboot. It is independent of the worker token, which may rotate.
+    """
+    path = root.parent / f".{root.name}.key"
+    if not os.path.lexists(path):
+        if not store_empty:
+            raise ValueError("checkpoint store key is missing for an existing store")
+        _sandbox_bounds.publish(
+            path, os.urandom(_CHECKPOINT_KEY_BYTES), 0o600, durable=True, root=root.parent
+        )
+    try:
+        fd = _sandbox_bounds.open_file(path, root=root.parent)
+    except OSError as exc:
+        raise ValueError("checkpoint store key is unreadable") from exc
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != 0o600
+            or st.st_nlink != 1
+            or st.st_size != _CHECKPOINT_KEY_BYTES
+        ):
+            raise ValueError("checkpoint store key has an untrusted owner, mode or size")
+        return _sandbox_bounds.read_fd(fd, _CHECKPOINT_KEY_BYTES)
+    finally:
+        os.close(fd)
+
+
 def build_hibernation_runtime(
     runtime: HibernationRuntimeConfig,
     *,
     pool: FirecrackerSnapshotPool,
-    token: str,
     max_sessions: int,
     max_mem_mib: int,
     idle_seconds: float,
@@ -930,14 +975,7 @@ def build_hibernation_runtime(
         raise ValueError("checkpoint hibernation cannot be enabled on a thin-disk worker")
     if gpu_pool is not None:
         raise ValueError("checkpoint hibernation cannot be required on a GPU worker")
-    if type(runtime.sleep_slots) is not int or runtime.sleep_slots < 1:
-        raise ValueError("sleep_slots must be an integer >= 1")
-    upper_logical = max_sessions + runtime.sleep_slots
-    if runtime.logical_limit is not None and (
-        type(runtime.logical_limit) is not int or not 1 <= runtime.logical_limit <= upper_logical
-    ):
-        raise ValueError(f"logical_limit must be an integer within 1..{upper_logical}")
-    token_bytes = _validate_token(token)
+    logical_limit = _validate_logical_limit(runtime, max_sessions)
     validate_hibernation_manifest(runtime.manifest, pool=pool)
 
     root = runtime.checkpoint_root
@@ -968,8 +1006,8 @@ def build_hibernation_runtime(
         max_mem_mib=max_mem_mib,
         checkpoint_capacity_mib=runtime.checkpoint_capacity_mib,
     )
-    store_key = hashlib.sha256(b"swarmlab-checkpoint-store-key/v1\0" + token_bytes).digest()
     initialize = not any(_sandbox_bounds.entries(root))
+    store_key = _checkpoint_store_key(root, store_empty=initialize)
     store = SnapshotStore(
         root,
         limits,
@@ -1013,9 +1051,7 @@ def build_hibernation_runtime(
     config = replace(
         base,
         max_hibernated_session_slots=runtime.sleep_slots,
-        max_logical_sessions=runtime.logical_limit
-        if runtime.logical_limit is not None
-        else base.max_logical_sessions,
+        max_logical_sessions=logical_limit,
         idle_ttl_ms=max(1, int(idle_seconds * 1000)),
     )
     deps = HibernationDeps(
@@ -1557,6 +1593,7 @@ class ClusterWorkerDaemon:
                 raise ValueError(
                     "checkpoint runtime requires a dedicated CPU worker with orphan fencing, no thin disk or separate config"
                 )
+            _validate_logical_limit(hibernation_runtime, max_sessions)
             self._checkpoint_root = hibernation_runtime.checkpoint_root
         elif hibernation_config is not None:
             self._configure_hibernation(hibernation_config, hibernation_deps or HibernationDeps())
@@ -1613,7 +1650,6 @@ class ClusterWorkerDaemon:
         config, deps = build_hibernation_runtime(
             runtime,
             pool=self.pool,
-            token=self.token.decode(),
             max_sessions=self.max_sessions,
             max_mem_mib=self.max_mem_mib,
             idle_seconds=self.idle_seconds,
@@ -3893,7 +3929,8 @@ def main(argv: list[str] | None = None) -> int:
         "--logical-limit",
         type=int,
         default=None,
-        help="Hard cap on total logical sessions (active + hibernated + waking + quarantined).",
+        help="Hard cap on total logical sessions (active + hibernated + waking + quarantined). "
+        "Must be at least --max-sessions.",
     )
     parser.add_argument(
         "--checkpoint-required",
@@ -3986,8 +4023,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.sleep_slots is not None and args.sleep_slots != 0:
             parser.error("--sleep-slots > 0 requires --checkpoint-root")
         max_logical_upper = args.max_sessions
-    if args.logical_limit is not None and not 1 <= args.logical_limit <= max_logical_upper:
-        parser.error(f"--logical-limit must be within 1..{max_logical_upper}")
+    if (
+        args.logical_limit is not None
+        and not args.max_sessions <= args.logical_limit <= max_logical_upper
+    ):
+        parser.error(f"--logical-limit must be within {args.max_sessions}..{max_logical_upper}")
     enforcer = None
     if args.require_ticket and args.jailed_verify:
         parser.error("--jailed-verify cannot be combined with --require-ticket")

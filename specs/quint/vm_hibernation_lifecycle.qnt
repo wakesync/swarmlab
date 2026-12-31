@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/hibernation.py, src/swarmlab/cluster/hibernation.py, src/swarmlab/cluster/worker_daemon.py, tests/test_hibernation_runtime.py]
-// last_checked_digest: a189fbdcb4eed47404c7d9126b1ef3bbf09d9417df4353bd8b057524e15ecd2a
+// last_checked_digest: df0e124d4109d67f98161e4e57e6fb5bde17c3affd227ecd0a999116b9f7aa54
 // Two tenants, two attempts (a1 interactive tenant 1, a2 witness tenant 2),
 // one active physical token, two sleep tokens, shared immutable base dependency.
 module vm_hibernation_lifecycle {
@@ -932,7 +932,8 @@ module vm_hibernation_lifecycle {
     )
 
   val inv_bounded_tokens_and_debt =
-    logicalUsed <= LOGICAL_CAP
+    ACTIVE_CAP <= LOGICAL_CAP and LOGICAL_CAP <= ACTIVE_CAP + SLEEP_CAP
+    and logicalUsed <= LOGICAL_CAP
     and s.active_free >= 0 and s.active_free <= ACTIVE_CAP
     and s.sleep_free >= 0 and s.sleep_free <= SLEEP_CAP
     and s.active_free + activeHeldCount + s.unsafe_debt_count == ACTIVE_CAP

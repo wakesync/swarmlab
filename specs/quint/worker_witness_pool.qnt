@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/witness_pool.py, src/swarmlab/cluster/worker_daemon.py, src/swarmlab/cluster/fleet_runner.py]
-// last_checked_digest: db8eda8f62d78762530834f95f97dee68e8dbc1861a099ade39feb019390eb6e
+// last_checked_digest: 8db1442d6a914075d9eba0233e0eb47be97b280977cefb594fcd7fed2095f577
 // These slots belong to the daemon. Yielding and reacquiring a coordinator
 // lane before any verify request neither reserves a pin nor incurs release debt.
 // Which episode gets that lane next is decided before any request, so the arrival

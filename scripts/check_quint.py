@@ -707,6 +707,7 @@ CONTROLS = (
     (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch"),
     (TICKET, "doubleSettleStep", 35, "inv_single_settlement"),
+    (HIBERNATION, "buggyLogicalStep", 35, "inv_bounded_tokens_and_debt"),
     (HIBERNATION, "buggyDualOwnerStep", 35, "inv_unique_runnable_owner"),
     (HIBERNATION, "buggyStaleThawStep", 35, "inv_no_stale_thaw"),
     (HIBERNATION, "buggyReadmitAbaStep", 35, "inv_no_stale_thaw"),

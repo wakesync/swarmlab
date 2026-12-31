@@ -1103,7 +1103,10 @@ def make_controller(
     resolved_logical = (
         active_capacity + sleep_capacity if logical_capacity is None else logical_capacity
     )
-    if not _is_pos_int(resolved_logical) or resolved_logical > active_capacity + sleep_capacity:
+    if (
+        not _is_pos_int(resolved_logical)
+        or not active_capacity <= resolved_logical <= active_capacity + sleep_capacity
+    ):
         raise ValueError("invalid logical capacity bounds")
     _validate_dwell_config(dwell_config)
     _validate_pressure_config(pressure_config)
@@ -3937,7 +3940,10 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
     debt_count = sum(1 for r in recs if r.unsafe_debt)
     logical_cap = effective_logical_capacity(state)
     logical_held = logical_session_count(state)
-    if not _is_pos_int(logical_cap) or logical_cap > state.active_capacity + state.sleep_capacity:
+    if (
+        not _is_pos_int(logical_cap)
+        or not state.active_capacity <= logical_cap <= state.active_capacity + state.sleep_capacity
+    ):
         violations.append("inv_bounded_tokens_and_debt: logical_capacity out of bounds")
     if logical_held > logical_cap:
         violations.append("inv_bounded_tokens_and_debt: logical sessions exceed logical_capacity")

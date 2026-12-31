@@ -138,6 +138,7 @@ def test_stale_generation_never_launches(rig: Rig) -> None:
         ["--sleep-slots", "1"],
         ["--exclusive-verify"],
         ["--logical-limit", "5"],
+        ["--logical-limit", "3"],
     ],
 )
 def test_cli_no_implicit_checkpoint_fallback(flags: list[str]) -> None:
@@ -166,7 +167,9 @@ def runtime(root: Path) -> wd.HibernationRuntimeConfig:
     )
 
 
-def worker(cfg: wd.HibernationRuntimeConfig, **kwargs: Any) -> wd.ClusterWorkerDaemon:
+def worker(
+    cfg: wd.HibernationRuntimeConfig, *, token: str = TOKEN, **kwargs: Any
+) -> wd.ClusterWorkerDaemon:
     root = cfg.checkpoint_root.parent
     artifact = root / "build"
     pool = FirecrackerSnapshotPool(
@@ -181,7 +184,8 @@ def worker(cfg: wd.HibernationRuntimeConfig, **kwargs: Any) -> wd.ClusterWorkerD
     parent = pool.cgroup_root / pool.parent_cgroup
     parent.mkdir(parents=True, exist_ok=True)
     (parent / "cgroup.events").write_text("populated 0\n")
-    return wd.ClusterWorkerDaemon(port=0, token=TOKEN, pool=pool, hibernation_runtime=cfg, **kwargs)
+    kwargs.setdefault("max_sessions", 2)
+    return wd.ClusterWorkerDaemon(port=0, token=token, pool=pool, hibernation_runtime=cfg, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -249,7 +253,8 @@ def test_killed_worker_reaps_private_generations_after_fencing(
             os._exit(3)
     assert os.waitpid(pid, 0)[1] == signal.SIGKILL
     assert list((cfg.checkpoint_root / "hot").iterdir())
-    replacement = worker(cfg)
+    # A token rotated while store files persist must not lock out recovery.
+    replacement = worker(cfg, token="r" * 40)
     try:
         replacement.start()
         ctl = replacement.hibernation
@@ -264,6 +269,61 @@ def test_killed_worker_reaps_private_generations_after_fencing(
         replacement.close()
         assert replacement.wait_closed(5)
     assert not list((cfg.checkpoint_root / "hot").iterdir())
+
+
+def test_logical_cap_never_below_active(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="logical"):
+        core.make_controller(active_capacity=2, sleep_capacity=2, logical_capacity=1)
+    state = core.make_controller(active_capacity=2, sleep_capacity=2, logical_capacity=2)
+    assert not core.check_controller_invariants(state)
+    assert core.check_controller_invariants(replace(state, logical_capacity=1))
+    cfg = runtime(tmp_path)
+    with pytest.raises(ValueError, match="logical_limit"):
+        worker(cfg, max_sessions=3)
+    base = wd.HibernationConfig(max_logical_sessions=2)
+    with pytest.raises(ValueError, match="logical_limit"):
+        worker(replace(cfg, logical_limit=None, base_config=base), max_sessions=3)
+    with pytest.raises(ValueError, match="below active"):
+        wd.ClusterWorkerDaemon(
+            port=0,
+            token=TOKEN,
+            pool=FirecrackerSnapshotPool(ramdisk=tmp_path),
+            max_sessions=3,
+            hibernation_config=base,
+        )
+
+
+def test_store_key_is_random_private_and_outside_the_store(tmp_path: Path) -> None:
+    root = tmp_path / "checkpoints"
+    root.mkdir(0o700)
+    key = wd._checkpoint_store_key(root, store_empty=True)
+    path = tmp_path / ".checkpoints.key"
+    assert len(key) == 32 and path.read_bytes() == key and path.stat().st_mode & 0o777 == 0o600
+    assert not list(root.iterdir())
+    assert wd._checkpoint_store_key(root, store_empty=False) == key
+    path.unlink()
+    assert wd._checkpoint_store_key(root, store_empty=True) != key
+
+
+@pytest.mark.parametrize("fault", ["missing", "mode", "size", "symlink", "hardlink"])
+def test_store_key_fails_closed(tmp_path: Path, fault: str) -> None:
+    root = tmp_path / "checkpoints"
+    root.mkdir(0o700)
+    wd._checkpoint_store_key(root, store_empty=True)
+    path = tmp_path / ".checkpoints.key"
+    if fault == "missing":
+        path.unlink()
+    if fault == "mode":
+        path.chmod(0o644)
+    if fault == "size":
+        path.write_bytes(b"short")
+    if fault == "symlink":
+        path.rename(tmp_path / "real")
+        path.symlink_to(tmp_path / "real")
+    if fault == "hardlink":
+        os.link(path, tmp_path / "copy")
+    with pytest.raises(ValueError, match="store key"):
+        wd._checkpoint_store_key(root, store_empty=False)
 
 
 def _quint_bin() -> str:

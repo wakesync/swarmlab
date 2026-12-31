@@ -371,6 +371,8 @@ class HibernationController[V]:
         self.sleep_capacity = config.max_hibernated_session_slots if engine is not None else 0
         upper_logical = active_capacity + self.sleep_capacity
         if config.max_logical_sessions is not None:
+            if config.max_logical_sessions < active_capacity:
+                raise ValueError("max_logical_sessions is below active capacity")
             if config.max_logical_sessions > upper_logical:
                 raise ValueError("max_logical_sessions exceeds active plus hibernated capacity")
             self.max_logical = config.max_logical_sessions
