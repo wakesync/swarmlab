@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import traceback
 from copy import deepcopy
 from typing import Any, cast
 
@@ -15,9 +16,11 @@ from swarmlab.contracts.training_mission import (
     MAX_TRAINING_BYTES,
     ElasticInferMetricsDocument,
     PromotionChainDocument,
+    PromotionLink,
     TrainingCurveDocument,
     TrainingDocument,
     TrainingPoint,
+    TrainingSeries,
     canonical_training_bytes,
     link_sha256,
     parse_training_document,
@@ -66,6 +69,8 @@ def _series() -> Obj:
         ],
         promotion=dict(
             candidate_sha256=_C,
+            candidate_step=1,
+            baseline_score=0.5,
             decision="promote",
             receipt_id="receipt1",
             held_out_delta=0.25,
@@ -294,7 +299,8 @@ def test_missing_not_zero_and_duplicate_identity() -> None:
         ("step", 1.0),
         ("step", "1"),
         ("tokens", _MAX + 1),
-        ("train_loss", -1),
+        ("train_loss", -_MAX - 1),
+        ("train_loss", _MAX + 1),
         ("reward_mean", True),
         ("held_out_score", 1.1),
         ("held_out_score", -0.01),
@@ -318,8 +324,9 @@ def test_cumulative_order_across_gap(key: str) -> None:
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 10**400])
 def test_direct_nonfinite(value: float | int) -> None:
-    with pytest.raises(ValidationError):
-        TrainingPoint.model_validate(dict(step=0, reward_mean=value))
+    for field in ("train_loss", "reward_mean"):
+        with pytest.raises(ValidationError):
+            TrainingPoint.model_validate({"step": 0, field: value})
 
 
 @pytest.mark.parametrize(
@@ -386,6 +393,7 @@ def test_no_measurement_and_rejection() -> None:
         ("usd_per_mtok", -1),
         ("measured_at", "2026-02-29T00:00:00Z"),
         ("measured_at", _NOW[:-1]),
+        ("measured_at", _NOW[:-1] + ".001Z"),
         ("hardware_class", "node.internal"),
         ("hardware_class", "192.0.2.1"),
         ("host", "test"),
@@ -407,7 +415,9 @@ def test_inclusive_edges(edge: int) -> None:
         _series(),
         seed=_MAX,
         arm="a" * 128,
-        promotion=dict(_series()["promotion"], held_out_delta=1, interval=[1, 1]),
+        promotion=dict(
+            _series()["promotion"], baseline_score=0.0, held_out_delta=1, interval=[1, 1]
+        ),
     )
     series["points"][-1]["held_out_score"] = 1.0
     assert _parse(dict(_curve(), series=[series]))
@@ -460,7 +470,7 @@ def test_reordered_even_when_rehashed_or_overlong() -> None:
         (3, "evaluator_id", "judge1"),
         (3, "measured_at", _NOW),
         (3, "baseline_sha256", _A),
-        (3, "baseline_score", 0.3),
+        (3, "baseline_score", 0.75),
         (3, "candidate_sha256", _A),
         (4, "run_id", "eval1"),
         (4, "run_id", "eval2"),
@@ -525,3 +535,263 @@ def test_valid_evidence_change_rebinds_suffix(index: int) -> None:
     for i in range(5):
         assert (original["links"][i]["sha256"] == rebound["links"][i]["sha256"]) is (i < index)
     assert training_sha256(_parse(original)) != training_sha256(_parse(rebound))
+
+
+def _no_echo(error: ValueError, secret: str) -> None:
+    for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "kind", [_CANARY, [_CANARY], {"tag": _CANARY}, None], ids=["str", "list", "dict", "null"]
+)
+def test_kind_never_echoed(kind: object) -> None:
+    obj = _chain()
+    doc = PromotionChainDocument.model_validate(obj)
+    obj["links"][0]["evidence"]["kind"] = kind
+    with pytest.raises(ValidationError) as link_error:
+        PromotionLink.model_validate(obj["links"][0])
+    with pytest.raises(ValidationError) as chain_error:
+        PromotionChainDocument.model_validate(obj)
+    link = doc.links[0]
+    forged = link.model_copy(update={"evidence": link.evidence.model_copy(update={"kind": kind})})
+    changed = doc.model_copy(update={"links": (forged, *doc.links[1:])})
+    with pytest.raises(ValidationError) as publish_error:
+        canonical_training_bytes(changed)
+    for error in (link_error, chain_error, publish_error):
+        _no_echo(error.value, _CANARY)
+        assert "invalid evidence kind" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "tiny",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "a" * 128,
+        "a/" + "b" * 126,
+    ],
+)
+def test_base_model_names(name: str) -> None:
+    doc = _parse(
+        dict(_curve(), series=[dict(_series(), base_model=name, promotion={"decision": "pending"})])
+    )
+    assert isinstance(doc, TrainingCurveDocument)
+    assert doc.series[0].base_model == name
+    assert parse_training_document(canonical_training_bytes(doc)) == doc
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "..",
+        "../m",
+        "m/..",
+        "a..b",
+        "/m",
+        "m/",
+        "a/b/c",
+        "a://b",
+        "https://h/m",
+        " org/m",
+        "org/m ",
+        "org/ m",
+        "org/\tm",
+        "org/m\n",
+        "tiny\n",
+        "org:model",
+        "org/m@rev",
+        "a" * 129,
+        "a/" + "b" * 127,
+    ],
+)
+def test_invalid_base_model_names(name: str) -> None:
+    with pytest.raises(ValidationError):
+        TrainingSeries.model_validate(
+            dict(_series(), base_model=name, promotion={"decision": "pending"})
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [_CANARY + "/m", "org/" + _CANARY, "192.0.2.1/m", "nyx" + "-node/m"],
+    ids=["org", "model", "ip", "host"],
+)
+def test_base_model_gate(name: str) -> None:
+    obj = dict(
+        _curve(), series=[dict(_series(), base_model=name, promotion={"decision": "pending"})]
+    )
+    # These pass the name grammar; the public gate must still reject them.
+    TrainingSeries.model_validate(obj["series"][0])
+    with pytest.raises(PublicLeakError) as gate:
+        assert_public_safe(obj)
+    with pytest.raises(ValidationError) as direct:
+        TrainingCurveDocument.model_validate(obj)
+    with pytest.raises(ValueError) as wire:
+        _parse(obj)
+    for error in (gate.value, direct.value, wire.value):
+        _no_echo(error, name)
+        _no_echo(error, _CANARY)
+
+
+def test_base_model_split_canary() -> None:
+    obj = dict(_curve(), series=[dict(_series(), arm=_CANARY[:2], base_model=_CANARY[2:])])
+    with pytest.raises(PublicLeakError):
+        assert_public_safe(obj)
+    _bad(obj)
+
+
+@pytest.mark.parametrize("key", ["run_id", "arm", "receipt_id", "evaluator_id", "hardware_class"])
+def test_slash_only_for_base_model(key: str) -> None:
+    value = "org/model"
+    if key == "hardware_class":
+        _bad(dict(_rung(), hardware_class=value))
+    elif key == "evaluator_id":
+        items = _evidence()
+        items[2][key] = value
+        _bad(_chain(items))
+    else:
+        series = _series()
+        target = series["promotion"] if key == "receipt_id" else series
+        target[key] = value
+        _bad(dict(_curve(), series=[series]))
+
+
+def test_nested_forgery_not_publishable() -> None:
+    chain = PromotionChainDocument.model_validate(_chain())
+    gain = chain.links[2]
+    evidence = gain.evidence.model_copy(update={"held_out_score": 0.1})
+    forged = gain.model_copy(update={"evidence": evidence})
+    altered_chain = chain.model_copy(update={"links": (*chain.links[:2], forged, *chain.links[3:])})
+    curve = TrainingCurveDocument.model_validate(_curve())
+    series = curve.series[0]
+    promotion = series.promotion.model_copy(update={"interval": (-0.25, 0.5)})
+    altered_curve = curve.model_copy(
+        update={"series": (series.model_copy(update={"promotion": promotion}),)}
+    )
+    for doc in (altered_chain, altered_curve):
+        with pytest.raises(ValidationError):
+            canonical_training_bytes(doc)
+        with pytest.raises(ValidationError):
+            training_sha256(doc)
+
+
+def test_short_typed_canary_hidden() -> None:
+    secret = "canary57"
+    with pytest.raises(ValidationError) as error:
+        TrainingPoint.model_validate({"step": secret})
+    _no_echo(error.value, secret)
+
+
+def test_sparse_wire_expands_over_canonical_limit() -> None:
+    series = dict(
+        _series(), points=[{"step": 0}], promotion={"decision": "pending"}, run_id="r" * 80
+    )
+    obj = dict(_curve(), series=[dict(series, seed=i) for i in range(2048)])
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    assert len(raw) < MAX_TRAINING_BYTES
+    expanded = [TrainingSeries.model_validate(s).model_dump(mode="json") for s in obj["series"]]
+    assert (
+        len(json.dumps(dict(obj, series=expanded), separators=(",", ":")).encode())
+        > MAX_TRAINING_BYTES
+    )
+    with pytest.raises(ValueError, match=r"^invalid public training document$"):
+        parse_training_document(raw)
+
+
+def test_wire_gate_before_reordering() -> None:
+    # Adjacent pieces on the wire are reversed by the typed field order.
+    series = {"arm": _CANARY[:2], "run_id": _CANARY[2:]}
+    series.update({k: v for k, v in _series().items() if k not in series})
+    obj = dict(_curve(), series=[series])
+    assert_public_safe(TrainingCurveDocument.model_validate(obj))
+    with pytest.raises(PublicLeakError):
+        assert_public_safe(obj)
+    _bad(obj)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{",
+        b'{"key":0,"key":1}',
+        json.dumps(dict(_rung(), gpu_count=False)),
+        json.dumps(dict(_rung(), hardware_class=_CANARY)),
+    ],
+    ids=["json", "duplicate", "typed", "leak"],
+)
+def test_fixed_parser_error(raw: str | bytes) -> None:
+    with pytest.raises(ValueError) as exc:
+        parse_training_document(raw)
+    assert type(exc.value) is ValueError
+    assert str(exc.value) == "invalid public training document"
+    assert exc.value.__context__ is None
+
+
+def test_early_stopping_and_float_rounding() -> None:
+    series = _series()
+    series["points"][0]["held_out_score"] = 0.8
+    series["points"][1]["held_out_score"] = 0.2
+    series["promotion"].update(candidate_step=0, baseline_score=0.55)
+    assert isinstance(_parse(dict(_curve(), series=[series])), TrainingCurveDocument)
+
+
+@pytest.mark.parametrize("key", ["candidate_step", "baseline_score"])
+def test_missing_checkpoint_evidence(key: str) -> None:
+    obj = _curve()
+    del obj["series"][0]["promotion"][key]
+    _bad(obj)
+
+
+@pytest.mark.parametrize("decision", ["promote", "pending", "reject"])
+def test_checkpoint_consistency_when_supplied(decision: str) -> None:
+    obj = _curve()
+    series = obj["series"][0]
+    claim = series["promotion"]
+    claim.update(decision=decision, held_out_delta=0.25 + 0.9e-9)
+    assert _parse(obj)
+    for change in (
+        dict(candidate_step=99),
+        dict(candidate_step=True),
+        dict(candidate_step=-1),
+        dict(baseline_score=-0.1),
+        dict(baseline_score=1.1),
+        dict(held_out_delta=0.25 + 1.1e-9),
+        dict(held_out_delta=0.25 - 1.1e-9),
+    ):
+        old = claim.copy()
+        claim.update(change)
+        _bad(obj)
+        claim.update(old)
+    del series["points"][1]["held_out_score"]
+    _bad(obj)
+
+
+def test_tolerance_cannot_turn_no_gain_into_promotion() -> None:
+    obj = _curve()
+    obj["series"][0]["promotion"].update(
+        baseline_score=0.75, held_out_delta=1e-10, interval=[1e-10, 1e-9]
+    )
+    _bad(obj)
+
+
+@pytest.mark.parametrize("loss", [-_MAX, -1.0, 0.0, _MAX])
+def test_signed_loss(loss: float) -> None:
+    obj = _curve()
+    obj["series"][0]["points"][0]["train_loss"] = loss
+    doc = _parse(obj)
+    assert isinstance(doc, TrainingCurveDocument)
+    assert doc.series[0].points[0].train_loss == loss
+
+
+def test_rerun_remeasures_same_baseline_model() -> None:
+    items = _evidence()
+    items[3]["baseline_score"] = 0.501
+    assert isinstance(_parse(_chain(items)), PromotionChainDocument)
+    items[3]["held_out_score"] = 0.501
+    _bad(_chain(items))
+    items[3]["held_out_score"] = 0.75
+    items[3]["baseline_sha256"] = _B
+    _bad(_chain(items))

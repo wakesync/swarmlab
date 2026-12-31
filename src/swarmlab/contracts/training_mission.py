@@ -1,21 +1,25 @@
 """Public Slice 3 training, elastic inference and promotion evidence.
 
 Counters are nonnegative JSON-safe integers. Steps strictly increase; observed
-cumulative tokens, elapsed seconds and USD never decrease. Loss is nonnegative,
-reward signed, held-out scores fractions, deltas and interval endpoints signed
-fractions. A promotion requires a positive interval containing the measured gain
-over a nonnegative baseline at the last observed held-out score.
+cumulative tokens, elapsed seconds and USD never decrease. Loss and reward are signed
+and bounded by +/- (2**53 - 1). Held-out scores are in [0, 1]; deltas and
+interval endpoints in [-1, 1]. Promotion names the candidate step (not necessarily
+the last step) and claims a baseline score. The positive interval must contain
+the claimed delta, checked against that step's gain to absolute tolerance 1e-9.
+The same arithmetic applies whenever step, baseline and delta are supplied.
 Point metrics, rung measurements and non-promoting evidence may be absent
 when not collected yet; canonical output uses null, never synthetic zero.
 Rung rates are tokens/second and USD/million tokens, latency milliseconds,
 cold start seconds, cache hit percentage 0..100. Times are UTC to seconds.
 
-Artifact hashes identify exact dataset, fixed config and model bytes. Each link
-hash covers canonical {previous_sha256, evidence}, starting at null. A verified
+Dataset and config digests are recorded, not compared to external artifacts,
+evaluations or curves. Link hashes cover canonical typed {previous_sha256,
+evidence}, starting at null: a float sent as 0 hashes as 0.0. A verified
 prefix has intact hashes, ordered typed evidence and consistent references:
 two distinct runs, evaluators and receipts reproduce positive gain on the same
-baseline and candidate, then a distinct later swarm uses that model. Prefixes
-can record unfinished work. Document hashes cover every canonical field including
+baseline and candidate models, allowing a fresh baseline score on rerun. A
+distinct later swarm uses that candidate. Prefixes can record unfinished work.
+Document hashes cover every canonical field including
 schema, nulls and closure. This checks consistency, not artifact authenticity,
 actual execution, evaluator independence in reality or statistical validity.
 """
@@ -27,7 +31,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.mission_control import (
     MAX_MISSION_CURVE_POINTS,
@@ -39,13 +43,28 @@ from swarmlab.contracts.mission_control import (
 MAX_TRAINING_BYTES: Final = 1024 * 1024
 MAX_SERIES_POINTS: Final = 512
 _MAX_INTEGER: Final = 2**53 - 1
+DELTA_ABS_TOLERANCE: Final = 1e-9
 
 type Count = Annotated[int, Field(ge=0, le=_MAX_INTEGER)]
 type Metric = Annotated[float, Field(ge=0, le=_MAX_INTEGER)]
+type SignedMetric = Annotated[float, Field(ge=-_MAX_INTEGER, le=_MAX_INTEGER)]
 type Score = Annotated[float, Field(ge=0, le=1)]
 type Delta = Annotated[float, Field(ge=-1, le=1)]
 type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 type Label = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+
+
+def _model_id(value: str) -> str:
+    if ".." in value:
+        raise ValueError("invalid base model name")
+    return value
+
+
+type ModelId = Annotated[
+    str,
+    Field(pattern=r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$", max_length=128),
+    AfterValidator(_model_id),
+]
 
 
 def _array(value: object) -> object:
@@ -107,8 +126,8 @@ class _Document(_Record):
 class TrainingPoint(_Record):
     step: Count
     tokens: Count | None = None
-    train_loss: Metric | None = None
-    reward_mean: Annotated[float, Field(ge=-_MAX_INTEGER, le=_MAX_INTEGER)] | None = None
+    train_loss: SignedMetric | None = None
+    reward_mean: SignedMetric | None = None
     held_out_score: Score | None = None
     wall_s: Metric | None = None
     usd: Metric | None = None
@@ -117,6 +136,8 @@ class TrainingPoint(_Record):
 class Promotion(_Record):
     decision: Literal["pending", "reject", "promote"]
     candidate_sha256: Digest | None = None
+    candidate_step: Count | None = None
+    baseline_score: Score | None = None
     receipt_id: Label | None = None
     held_out_delta: Delta | None = None
     interval: Annotated[tuple[Delta, Delta], BeforeValidator(_array)] | None = None
@@ -130,6 +151,8 @@ class Promotion(_Record):
             raise ValueError("interval must contain held-out delta")
         if self.decision == "promote" and (
             not self.candidate_sha256
+            or self.candidate_step is None
+            or self.baseline_score is None
             or not self.receipt_id
             or self.interval is None
             or self.interval[0] <= 0
@@ -142,7 +165,7 @@ class TrainingSeries(_Record):
     run_id: Label
     arm: Label
     seed: Count
-    base_model: Label
+    base_model: ModelId
     dataset_sha256: Digest
     config_sha256: Digest
     points: Annotated[
@@ -169,14 +192,15 @@ class TrainingSeries(_Record):
                     if value < last.get(key, 0):
                         raise ValueError("cumulative measurement decreased")
                     last[key] = value
-        if self.promotion.decision == "promote":
-            score = next(
-                (p.held_out_score for p in reversed(self.points) if p.held_out_score is not None),
-                None,
-            )
-            delta = self.promotion.held_out_delta
-            if score is None or delta is None or score < delta:
-                raise ValueError("promotion requires a consistent held-out measurement")
+        step = self.promotion.candidate_step
+        baseline = self.promotion.baseline_score
+        delta = self.promotion.held_out_delta
+        if step is not None and baseline is not None and delta is not None:
+            score = next((p.held_out_score for p in self.points if p.step == step), None)
+            if score is None or abs((score - baseline) - delta) > DELTA_ABS_TOLERANCE:
+                raise ValueError("candidate step does not support claimed held-out delta")
+            if self.promotion.decision == "promote" and score <= baseline:
+                raise ValueError("promotion requires positive measured gain")
         return self
 
 
@@ -259,7 +283,26 @@ class SwarmUse(_Record):
     started_at: Timestamp
 
 
-type Evidence = Annotated[Traces | FixedConfig | Evaluation | SwarmUse, Field(discriminator="kind")]
+_LINK_ORDER: Final = ("traces", "config", "gain", "rerun", "swarm")
+
+
+def _known_kind(value: object) -> object:
+    # Pydantic's union_tag_invalid echoes the tag even with hide_input_in_errors.
+    if isinstance(value, Mapping):
+        value = cast(Mapping[object, object], value)
+        kind: object = value.get("kind")
+    else:
+        kind = getattr(value, "kind", None)
+    if not isinstance(kind, str) or kind not in _LINK_ORDER:
+        raise ValueError("invalid evidence kind")
+    return value
+
+
+type Evidence = Annotated[
+    Traces | FixedConfig | Evaluation | SwarmUse,
+    Field(discriminator="kind"),
+    BeforeValidator(_known_kind),
+]
 
 
 def link_sha256(previous_sha256: str | None, evidence: Evidence) -> str:
@@ -291,10 +334,9 @@ class PromotionChainDocument(_Document):
         previous = None
         gain: Evaluation | None = None
         rerun: Evaluation | None = None
-        order = ("traces", "config", "gain", "rerun", "swarm")
         for index, link in enumerate(self.links):
             item = link.evidence
-            if item.kind != order[index] or link.previous_sha256 != previous:
+            if item.kind != _LINK_ORDER[index] or link.previous_sha256 != previous:
                 raise ValueError("broken promotion prefix")
             previous = link.sha256
             if isinstance(item, Evaluation):
@@ -307,7 +349,6 @@ class PromotionChainDocument(_Document):
                     or item.measured_at <= gain.measured_at
                     or item.candidate_sha256 != gain.candidate_sha256
                     or item.baseline_sha256 != gain.baseline_sha256
-                    or item.baseline_score != gain.baseline_score
                 ):
                     raise ValueError("inconsistent or non-independent rerun")
                 else:
@@ -320,7 +361,7 @@ class PromotionChainDocument(_Document):
                 or item.model_sha256 != gain.candidate_sha256
             ):
                 raise ValueError("expected later swarm using candidate")
-        if self.loop_closed != (len(self.links) == len(order)):
+        if self.loop_closed != (len(self.links) == len(_LINK_ORDER)):
             raise ValueError("closure disagrees with verified links")
         return self
 
