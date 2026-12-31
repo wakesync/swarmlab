@@ -111,6 +111,7 @@ from .hibernation import (
     PressureSampler,
     make_host_sampler,
     monotonic_ms,
+    projected_used_pct,
 )
 from .host_pressure import HostPressureSnapshot, sample_host_pressure
 from .worker_ticket import TicketEnforcer
@@ -738,6 +739,8 @@ _CHECKPOINT_KEY_BYTES = 32
 _MIN_SESSION_MEM_MIB = 128
 _MIN_SESSION_WORK_MIB = 32
 _CHECKPOINT_SCRATCH_BYTES = 65536
+# Tries to commit a reservation against store usage that did not change since it was read.
+_ACCOUNTING_ATTEMPTS = 8
 _HIBERNATION_MANIFEST_KEYS = frozenset(
     {
         "kernel",
@@ -1041,7 +1044,7 @@ def build_hibernation_runtime(
     thin_config: tuple[ThinPoolConfig, int] | None = None,
     gpu_pool: GpuSlotPool | None = None,
     controller_ref: Callable[[], HibernationController[FirecrackerInteractiveSession] | None],
-    pending_capture_bytes: Callable[[], int] | None = None,
+    reserved_disk_bytes: Callable[[], int] | None = None,
 ) -> tuple[HibernationConfig, HibernationDeps]:
     """Build validated checkpoint engine, Firecracker guest adapter, and hibernation config."""
     if exclusive_verify or ticket_enforcer is not None:
@@ -1129,7 +1132,7 @@ def build_hibernation_runtime(
         GuestReadiness,
     )
     sampler = runtime.sampler or make_host_sampler(
-        pool.ramdisk, pending_capture_bytes=pending_capture_bytes
+        pool.ramdisk, reserved_disk_bytes=reserved_disk_bytes
     )
     if runtime.checkpoint_required:
         try:
@@ -1747,9 +1750,7 @@ class ClusterWorkerDaemon:
             adapter=deps.adapter or ResidentOnlyAdapter(),
             host=_SessionHost(self),
             sampler=deps.sampler
-            or make_host_sampler(
-                self.pool.ramdisk, pending_capture_bytes=self.pending_capture_bytes
-            ),
+            or make_host_sampler(self.pool.ramdisk, reserved_disk_bytes=self.reserved_disk_bytes),
             engine=deps.engine,
             now_ms=deps.now_ms,
             sink=deps.sink,
@@ -1772,7 +1773,7 @@ class ClusterWorkerDaemon:
             max_mem_mib=self.max_mem_mib,
             idle_seconds=self.idle_seconds,
             controller_ref=lambda: self.hibernation,
-            pending_capture_bytes=self.pending_capture_bytes,
+            reserved_disk_bytes=self.reserved_disk_bytes,
         )
         self._configure_hibernation(config, deps)
 
@@ -2048,25 +2049,41 @@ class ClusterWorkerDaemon:
         finally:
             self._release_session()
 
-    def pending_capture_bytes(self) -> int:
+    def reserved_disk_bytes(self) -> int:
+        """Disk promised to boots, thaws and captures that may not be written yet."""
         with self.lock:
-            return sum(self._captures.values())
+            return self._reserved_ramdisk_mib << 20
 
-    def _checkpoint_disk_usage_mib(self) -> int:
-        if self.hibernation is None:
-            return 0
-        return _ceil_mib(self.hibernation.checkpoint_bytes_used())
+    @contextlib.contextmanager
+    def _locked_accounting(self) -> Generator[int]:
+        """Hold daemon.lock and yield checkpoint store bytes that are current under it.
 
-    def _projected_mount_used_pct_locked(self, extra_bytes: int = 0) -> float | None:
+        The store read can block on its ledger lock, so it happens before daemon.lock.
+        """
+        controller = self.hibernation
+        if controller is None:
+            with self.lock:
+                yield 0
+            return
+        for _ in range(_ACCOUNTING_ATTEMPTS):
+            accounting = controller.checkpoint_accounting()
+            with self.lock:
+                if controller.accounting_is_current(accounting):
+                    yield accounting.bytes_used
+                    return
+        raise _HTTPError(429, "checkpoint store accounting is busy")
+
+    def _projected_mount_used_pct_locked(self, incoming_mib: int = 0) -> float | None:
+        """Project mount usage from all reservations plus ``incoming_mib`` not yet reserved.
+
+        ``_reserved_ramdisk_mib`` already includes captures, so they are not added again.
+        """
         mount = self._checkpoint_root
         if mount is None:
             return None
         total_bytes, avail_bytes = _statvfs_bytes(mount)
-        if total_bytes <= 0:
-            return 100.0
-        used_bytes = max(0, total_bytes - avail_bytes)
-        pending_bytes = sum(self._captures.values())
-        return 100.0 * (used_bytes + pending_bytes + max(0, extra_bytes)) / total_bytes
+        committed_mib = self._reserved_ramdisk_mib + max(0, incoming_mib)
+        return projected_used_pct(total_bytes, avail_bytes, committed_mib << 20)
 
     def capture_hard_frozen(self) -> bool:
         with self.lock:
@@ -2083,12 +2100,11 @@ class ClusterWorkerDaemon:
             raise ValueError("capture_bytes must be a non-negative integer")
         req_disk = _ceil_mib(capture_bytes)
         try:
-            with self.lock:
-                used = self.hibernation.checkpoint_bytes_used() if self.hibernation else 0
+            with self._locked_accounting() as used:
                 if sid in self._captures:
                     raise _HTTPError(409, "capture already reserved")
                 if self.hibernation is not None:
-                    projected = self._projected_mount_used_pct_locked(extra_bytes=capture_bytes)
+                    projected = self._projected_mount_used_pct_locked(incoming_mib=req_disk)
                     if (
                         projected is not None
                         and projected > self.hibernation.config.pressure.ramdisk_sleep_max_used_pct
@@ -2136,10 +2152,9 @@ class ClusterWorkerDaemon:
         snapshot_disk = (mem_mib + work_mib) if include_snapshot_cache else 0
         staging_disk = (2 * self.max_staging_mib) if has_repo else 0
         req_disk = work_mib + snapshot_disk + staging_disk + max(0, artifact_stage_mib)
-        with self.lock:
-            checkpoint_usage = self._checkpoint_disk_usage_mib()
+        with self._locked_accounting() as used:
             if check_admission_watermark and self.hibernation is not None:
-                projected = self._projected_mount_used_pct_locked()
+                projected = self._projected_mount_used_pct_locked(incoming_mib=req_disk)
                 if (
                     projected is not None
                     and projected
@@ -2151,7 +2166,7 @@ class ClusterWorkerDaemon:
                 self.pool.ramdisk
             ):
                 req_mem += staging_disk
-            self._charge_locked(req_mem, req_disk, checkpoint_usage)
+            self._charge_locked(req_mem, req_disk, _ceil_mib(used))
         return req_mem, req_disk
 
     def _charge_locked(self, req_mem: int, req_disk: int, checkpoint_usage: int) -> None:

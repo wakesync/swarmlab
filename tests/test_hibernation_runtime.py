@@ -14,11 +14,13 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from swarmlab.cluster import hibernation as hib
 from swarmlab.cluster import worker_daemon as wd
 from swarmlab.cluster.registry import parse_hibernation_v1
 from swarmlab.core import hibernation as core
@@ -533,7 +535,163 @@ def test_projected_watermarks(rig: Rig, private_mount: list[int]) -> None:
         assert d.capture_hard_frozen() and health(rig)["pressure_mode"] == "hard_freeze"
     finally:
         d.release_capture("exact")
-    assert not d.capture_hard_frozen() and not d.pending_capture_bytes()
+    assert not d.capture_hard_frozen() and not d.reserved_disk_bytes()
+
+
+def test_admission_counts_incoming_and_reserved_disk(rig: Rig, private_mount: list[int]) -> None:
+    d = rig.daemon
+    d._checkpoint_root = d.pool.ramdisk
+    private_mount[0] = 3200 << 20  # 68% used, so the 72% cap leaves less than 400 MiB.
+    for size in (600, 400):
+        with pytest.raises(wd._HTTPError, match="admission watermark"):
+            d._reserve_resources(0, size, include_snapshot_cache=False)
+    assert not d.reserved_disk_bytes()
+    held = d._reserve_resources(0, 399, include_snapshot_cache=False)
+    try:
+        assert health(rig)["admissible_new"] > 0
+        with pytest.raises(wd._HTTPError, match="admission watermark"):
+            d._reserve_resources(0, 1, include_snapshot_cache=False)
+    finally:
+        d._release_resources(*held)
+    d._release_resources(*d._reserve_resources(0, 1, include_snapshot_cache=False))
+
+
+def test_boot_reservation_counts_once_at_every_watermark(
+    rig: Rig, private_mount: list[int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = rig.daemon
+    d._checkpoint_root = d.pool.ramdisk
+    monkeypatch.setattr(hib, "sample_memory_io_psi", Mock(return_value=(0.0, 0.0, 0.0)))
+    (tmp_path / "meminfo").write_text("MemTotal: 1000 kB\nMemAvailable: 500 kB\n")
+    (tmp_path / "vmstat").write_text("oom_kill 1\n")
+    sampler = hib.make_host_sampler(
+        tmp_path, proc_root=tmp_path, reserved_disk_bytes=d.reserved_disk_bytes
+    )
+
+    def projected() -> float:
+        mount = SimpleNamespace(f_blocks=10000, f_bavail=private_mount[0] >> 20, f_frsize=1 << 20)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "statvfs", Mock(return_value=mount))
+            sampled = sampler(1).ramdisk_projected_used_pct
+        with d.lock:
+            direct = d._projected_mount_used_pct_locked()
+        assert direct is not None and sampled == direct
+        assert health(rig)["pressure"]["ramdisk_projected_used_pct"] == pytest.approx(direct)
+        return direct
+
+    boot = d._reserve_resources(0, 400, include_snapshot_cache=False)
+    try:
+        private_mount[0] = 3200 << 20
+        assert projected() == 72.0
+        with pytest.raises(wd.HibernationRejected, match="sleep watermark"):
+            d.reserve_capture("over", 100 << 20)
+        assert health(rig)["admissible_new"] == 0 and not d.capture_hard_frozen()
+        private_mount[0] = 2900 << 20
+        assert projected() == 75.0 and d.capture_hard_frozen()
+        assert health(rig)["pressure_mode"] == "hard_freeze"
+    finally:
+        d._release_resources(*boot)
+    private_mount[0] = 3200 << 20
+    boot = d._reserve_resources(0, 100, include_snapshot_cache=False)
+    try:
+        # Exactly 68 + 1 + 1. Counting the capture twice would report 71.
+        d.reserve_capture("exact", 100 << 20)
+        assert projected() == 70.0
+        d.release_capture("exact")
+        assert projected() == 69.0
+    finally:
+        d._release_resources(*boot)
+    assert projected() == 68.0
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_blocked_store_never_holds_daemon_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = worker(replace(runtime(tmp_path), base_config=replace(CONFIG, sweep_interval_s=60)))
+    try:
+        d.start()
+        ctl = d.hibernation
+        assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
+        held = d._reserve_resources(0, 1, include_snapshot_cache=False)
+        d.reserve_capture("old", 1 << 20)
+        d._acquire(verify=False)
+        waiting = threading.Semaphore(0)
+        read = ctl.checkpoint_accounting
+
+        def accounting() -> hib.CheckpointAccounting:
+            waiting.release()
+            return read()
+
+        monkeypatch.setattr(ctl, "checkpoint_accounting", accounting)
+        with ThreadPoolExecutor(3) as pool:
+            with ctl.engine.store.transaction():
+                capture = pool.submit(d.reserve_capture, "new", 1 << 20)
+                boot = pool.submit(d._reserve_resources, 0, 1, include_snapshot_cache=False)
+                assert waiting.acquire(timeout=5) and waiting.acquire(timeout=5)
+                pool.submit(d._release_resources, *held).result(timeout=5)
+                pool.submit(d.release_capture, "old").result(timeout=5)
+                pool.submit(d._release_session).result(timeout=5)
+                body = pool.submit(d._health).result(timeout=5)
+                view = body["hibernation_v1"]
+                assert isinstance(view, dict) and view["checkpoint_stats_stale"] is True
+                assert not d.reserved_disk_bytes() and not d._admitted_sessions
+                assert not capture.done() and not boot.done()
+            capture.result(timeout=5)
+            booted = boot.result(timeout=5)
+            assert d.reserved_disk_bytes() == 2 << 20
+            d._release_resources(*booted)
+        d.release_capture("new")
+        assert not d.reserved_disk_bytes() and not d._reserved_mem_mib
+    finally:
+        d.close()
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_changed_accounting_retries_then_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = worker(replace(runtime(tmp_path), base_config=replace(CONFIG, sweep_interval_s=60)))
+    try:
+        d.start()
+        ctl = d.hibernation
+        assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
+        engine, read, charge = ctl.engine, ctl.checkpoint_accounting, d._charge_locked
+        reads: list[int] = []
+        charged: list[int] = []
+        races = 1
+
+        def racing() -> hib.CheckpointAccounting:
+            seen = read()
+            reads.append(seen.bytes_used)
+            if len(reads) <= races:
+                engine.capture("t", f"s{len(reads)}", image(1), teardown=lambda: True)
+            return seen
+
+        def record(mem: int, disk: int, usage: int) -> None:
+            charged.append(usage)
+            charge(mem, disk, usage)
+
+        monkeypatch.setattr(ctl, "checkpoint_accounting", racing)
+        monkeypatch.setattr(d, "_charge_locked", record)
+        d.reserve_capture("once", 1 << 20)
+        d.release_capture("once")
+        # The reservation was charged against the capture that landed mid-flight.
+        assert len(reads) == 2 and reads[1] > reads[0] == 0
+        assert charged == [wd._ceil_mib(reads[1])]
+
+        races = 1000
+        reads.clear()
+        with pytest.raises(wd.HibernationRejected) as capture_error:
+            d.reserve_capture("never", 1 << 20)
+        assert capture_error.value.code == 429 and len(reads) == wd._ACCOUNTING_ATTEMPTS
+        reads.clear()
+        with pytest.raises(wd._HTTPError, match="accounting is busy"):
+            d._reserve_resources(0, 1, include_snapshot_cache=False)
+        assert len(reads) == wd._ACCOUNTING_ATTEMPTS and len(charged) == 1
+        assert not d._captures and not d.reserved_disk_bytes() and not d._reserved_mem_mib
+    finally:
+        d.close()
 
 
 def test_dual_capture_reservation(
@@ -561,11 +719,12 @@ def test_dual_capture_reservation(
     rig.ctl.sweep()
     try:
         assert rig.fake.entered.wait(5) and rejected.wait(5)
-        assert rig.daemon.pending_capture_bytes() == wd._projected_capture_bytes(128, 32)
+        one_capture = wd._ceil_mib(wd._projected_capture_bytes(128, 32)) << 20
+        assert rig.daemon.reserved_disk_bytes() == one_capture
         assert rig.adapter.calls.count("pause") == 1
     finally:
         rig.fake.gate.set()
-    assert rig.ctl.wait_idle() and not rig.daemon.pending_capture_bytes()
+    assert rig.ctl.wait_idle() and not rig.daemon.reserved_disk_bytes()
     assert rig.fake.captures == 1
 
 
@@ -584,7 +743,7 @@ def test_abort_after_seal(
     monkeypatch.setattr(rig.adapter, "seal", seal)
     rig.sweep()
     assert not rig.fake.captures and "resume" in rig.adapter.calls
-    assert not rig.daemon.pending_capture_bytes()
+    assert not rig.daemon.reserved_disk_bytes()
 
 
 @pytest.mark.usefixtures("private_mount")
@@ -596,12 +755,14 @@ def test_ledger_unavailable_retains_stats(tmp_path: Path, monkeypatch: pytest.Mo
         assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
         ctl.engine.capture("t", "s", image(1), teardown=lambda: True)
         before = ctl.health({})
-        assert before["checkpoint_bytes_used"] and daemon._checkpoint_disk_usage_mib() > 0
+        assert before["checkpoint_bytes_used"] and ctl.checkpoint_accounting().bytes_used > 0
         with monkeypatch.context() as patch:
             patch.setattr(ctl.engine.store, "transaction", Mock(side_effect=RuntimeError))
             after = ctl.health({})
             assert after["checkpoint_stats_stale"]
             assert after["checkpoint_bytes_used"] == before["checkpoint_bytes_used"]
+            capacity = ctl.engine.store.limits.capacity
+            assert ctl.checkpoint_accounting().bytes_used == capacity
     finally:
         daemon.close()
 

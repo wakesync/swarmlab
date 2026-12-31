@@ -283,6 +283,15 @@ class _CheckpointStats:
     bytes_used: int = 0
     bytes_capacity: int = 0
     stale: bool = False
+    revision: int = 0
+
+
+@dataclass(frozen=True)
+class CheckpointAccounting:
+    """Store usage as of one ledger revision. Unreadable stores count as full."""
+
+    bytes_used: int
+    revision: int
 
 
 def _handle_token(handle: GenerationHandle) -> str:
@@ -301,12 +310,20 @@ def missing_sample(now_ms: int) -> HostPressureSample:
     )
 
 
+def projected_used_pct(total_bytes: int, avail_bytes: int, committed_bytes: int) -> float:
+    """Mount usage once every outstanding disk commitment is written. Unknown size is full."""
+    if total_bytes <= 0:
+        return 100.0
+    used_bytes = max(0, total_bytes - avail_bytes)
+    return 100.0 * (used_bytes + max(0, committed_bytes)) / total_bytes
+
+
 def make_host_sampler(
     ramdisk: Path,
     *,
     proc_root: Path = Path("/proc"),
     measured_io_bw_mibs: float | None = None,
-    pending_capture_bytes: Callable[[], int] | None = None,
+    reserved_disk_bytes: Callable[[], int] | None = None,
 ) -> PressureSampler:
     """Build the production sampler. Unreadable inputs report as missing telemetry."""
     last_oom: list[int | None] = [None]
@@ -318,18 +335,13 @@ def make_host_sampler(
         avail = re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.MULTILINE)
         vmstat = (proc_root / "vmstat").read_text(encoding="utf-8")
         oom = re.search(r"^oom_kill (\d+)$", vmstat, re.MULTILINE)
+        # Read before usage: a reservation written in between counts twice, never zero times.
+        reserved = reserved_disk_bytes() if reserved_disk_bytes is not None else 0
         fs = os.statvfs(ramdisk)
         if psi is None or not total or not avail or not oom or not int(total[1]) or not fs.f_blocks:
             return missing_sample(now_ms)
         count, previous = int(oom[1]), last_oom[0]
         last_oom[0] = count
-        total_bytes = fs.f_blocks * fs.f_frsize
-        avail_bytes = fs.f_bavail * fs.f_frsize
-        used_bytes = max(0, total_bytes - avail_bytes)
-        pending_bytes = max(0, pending_capture_bytes()) if pending_capture_bytes is not None else 0
-        projected_used_pct = (
-            100.0 * (used_bytes + pending_bytes) / total_bytes if total_bytes > 0 else 100.0
-        )
         return HostPressureSample(
             timestamp_ms=now_ms,
             mem_available_pct=min(100.0, 100.0 * int(avail[1]) / int(total[1])),
@@ -339,7 +351,9 @@ def make_host_sampler(
             ramdisk_free_pct=min(100.0, 100.0 * fs.f_bavail / fs.f_blocks),
             oom_event=previous is not None and count > previous,
             measured_io_bw_mibs=measured_io_bw_mibs,
-            ramdisk_projected_used_pct=projected_used_pct,
+            ramdisk_projected_used_pct=projected_used_pct(
+                fs.f_blocks * fs.f_frsize, fs.f_bavail * fs.f_frsize, reserved
+            ),
         )
 
     return sample
@@ -1107,9 +1121,20 @@ class HibernationController[V]:
             and not (s.op_active or s.op_waiting or s.deleting)
         )
 
-    def checkpoint_bytes_used(self) -> int:
+    def checkpoint_accounting(self) -> CheckpointAccounting:
+        """Read store usage. May block on the ledger lock, so never call it under another lock."""
         stats = self._refresh_storage_stats()
-        return stats.bytes_capacity if stats.stale else stats.bytes_used
+        return CheckpointAccounting(
+            stats.bytes_capacity if stats.stale else stats.bytes_used, stats.revision
+        )
+
+    def accounting_is_current(self, accounting: CheckpointAccounting) -> bool:
+        """True if the ledger has not changed since. Never blocks."""
+        engine = self.engine
+        return (
+            not isinstance(engine, LocalCheckpointEngine)
+            or engine.store.revision == accounting.revision
+        )
 
     def _hibernate(self, s: _Session[V]) -> bool:
         engine = self.engine
@@ -1672,16 +1697,20 @@ class HibernationController[V]:
 
     # -- health ------------------------------------------------------------------------
 
-    def _refresh_storage_stats(self) -> _CheckpointStats:
+    def _refresh_storage_stats(self, *, wait: bool = True) -> _CheckpointStats:
+        """Read the ledger. ``wait=False`` returns the last stats as stale if it is busy."""
         engine = self.engine
         if not isinstance(engine, LocalCheckpointEngine):
             return _CheckpointStats()
         store = engine.store
-        with self._stats_lock:
+        if not self._stats_lock.acquire(blocking=wait):
+            return replace(self._storage_stats, stale=True)
+        try:
+            revision = store.revision
             if self._closed:
-                return replace(self._storage_stats, stale=True)
+                return replace(self._storage_stats, stale=True, revision=revision)
             try:
-                with store.transaction():
+                with store.transaction(wait=wait):
                     entries = store.entries.values()
                     live = [e for e in entries if not e.staging and not e.deleting]
                     snapshot = _CheckpointStats(
@@ -1689,15 +1718,18 @@ class HibernationController[V]:
                         fenced_entries=sum(1 for e in live if e.fenced),
                         bytes_used=sum(e.charge * (1 + int(e.moving)) for e in entries),
                         bytes_capacity=store.limits.capacity,
+                        revision=store.revision,
                     )
             except Exception:
-                return replace(self._storage_stats, stale=True)
+                return replace(self._storage_stats, stale=True, revision=revision)
             self._storage_stats = snapshot
             return snapshot
+        finally:
+            self._stats_lock.release()
 
     def health(self, tier_free_bytes: dict[str, int]) -> dict[str, object]:
         """Versioned ``hibernation_v1`` wire object. Unsafe debt counts as active."""
-        storage_stats = self._refresh_storage_stats()
+        storage_stats = self._refresh_storage_stats(wait=False)
         with self._lock:
             now = self._now()
             state = self._state
