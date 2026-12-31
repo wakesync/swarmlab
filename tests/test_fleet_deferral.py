@@ -650,7 +650,7 @@ def test_failed_board_close_keeps_the_first_error(
         runner.run()
     assert board_rows(tmp_path) == (["failed"], [1])
     lease = episode_id(runner, 0)
-    assert f"Board lease {lease} was not closed: RuntimeError('close')" in caplog.messages
+    assert f"Board lease {lease} was not closed: RuntimeError" in caplog.messages
 
 
 def test_control_finished_episodes_release_their_board_leases(tmp_path: Path) -> None:
@@ -2281,7 +2281,7 @@ def test_refused_board_close_is_logged_with_its_lease(
             runner.run()
         assert caught.value is error
     lease = episode_id(runner, 0)
-    assert caplog.messages.count(f"Board lease {lease} was not closed: {error!r}") == 1
+    assert caplog.messages.count(f"Board lease {lease} was not closed: {type(error).__name__}") == 1
     assert board_rows(tmp_path) == (["active"], [0])
     check_released(runner)
 

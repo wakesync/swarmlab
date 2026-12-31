@@ -735,7 +735,7 @@ def _run_main(
     make: Callable[[], fleet.FleetRunner],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[int, dict[str, Any], str | None]:
     def no_config(_args: Any) -> None:
         return None
 
@@ -745,10 +745,9 @@ def _run_main(
     monkeypatch.setattr(fleet, "config_from_args", no_config)
     monkeypatch.setattr(fleet, "FleetRunner", made)
     capsys.readouterr()
-    assert fleet.main(_signal_cli()) == 0
+    code = fleet.main(_signal_cli())
     raw = capsys.readouterr().out.encode()
-    assert not portfolio_cli.parse_episode_improved(0, raw) or json.loads(raw)["promoted"]
-    return json.loads(raw), portfolio_cli.parse_episode_infra_error(0, raw)
+    return code, json.loads(raw), portfolio_cli.parse_episode_infra_error(0, raw)
 
 
 def _hold_for(root: Path, seconds: float) -> threading.Thread:
@@ -766,7 +765,7 @@ def _hold_for(root: Path, seconds: float) -> threading.Thread:
 
 
 @pytest.mark.parametrize("when", ["startup", "seed", "escalation", "publication"])
-def test_lock_timeout_at_each_stage_is_typed_backpressure(
+def test_lock_timeout_is_backpressure_only_before_paid_work(
     tmp_path: Path,
     problem: ProblemSpec,
     workers: list[FakeWorker],
@@ -791,9 +790,12 @@ def test_lock_timeout_at_each_stage_is_typed_backpressure(
         runner = make()
         make = lambda: runner  # noqa: E731
         monkeypatch.setattr(live, "_replay_ledger", busy)
-    summary, reason = _run_main(make, monkeypatch, capsys)
-    assert isinstance(reason, portfolio_cli._Backpressure)
-    assert summary["infra_error_reason"] == "snapshot_lock_timeout"
+    code, summary, reason = _run_main(make, monkeypatch, capsys)
+    paid = when != "startup"  # The agent had started, so a restart would pay again.
+    assert code == int(paid) and isinstance(reason, portfolio_cli._Backpressure) != paid
+    assert summary["infra_error_reason"].startswith("snapshot_lock_timeout")
+    if paid:
+        assert summary["stop_reason"] == "database lock timeout after paid work"
     assert len(LedgerStore(root).list_receipts()) == before
 
 

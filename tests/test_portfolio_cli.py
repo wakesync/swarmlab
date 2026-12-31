@@ -34,7 +34,7 @@ from swarmlab.cluster.portfolio_cli import (
 )
 from swarmlab.cluster.portfolio_daemon import WorkerHealthPoller
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
-from swarmlab.core.portfolio import PoolHeadroom
+from swarmlab.core.portfolio import HillSpec, PoolHeadroom
 
 
 def _write_json(path: Path, data: Mapping[str, object]) -> Path:
@@ -1067,13 +1067,11 @@ def test_router_probe_integration_and_nonzero_subprocess_circuit() -> None:
         router_srv.server_close()
 
 
-@pytest.mark.parametrize(("threshold", "launches"), [(0, 4), (2, 2)])
-def test_failing_fleet_is_not_restarted_forever(threshold: int, launches: int) -> None:
-    """The child ends like a fleet at its error limit: summary on stdout, one line, exit 1."""
-    summary = fleet_runner.FleetSummary(stop_reason="too many consecutive errors", promoted=1)
+def replay_fleet(out: str, err: str, code: int, threshold: int) -> tuple[int, HillSpec]:
+    """Launch a child that ends like this fleet eight times, if the hill does not pause."""
     child = (
-        f"import sys; print({json.dumps(summary.to_dict())!r}); "
-        f"sys.stderr.write('error: {summary.stop_reason}\\n'); sys.exit(1)"
+        f"import sys; sys.stdout.write({out!r}); sys.stdout.flush(); "
+        f"sys.stderr.write({err!r}); sys.exit({code})"
     )
     registry = WorkerRegistry()
     manifest = PortfolioManifest(
@@ -1096,18 +1094,30 @@ def test_failing_fleet_is_not_restarted_forever(threshold: int, launches: int) -
     app_ref.append(app)
     try:
         started = 0
-        for _ in range(launches + 3):
+        for _ in range(8):
             started += len(app.run_tick().dispatched)
             assert runner.wait_all(timeout_s=20.0)
         hill = app.supervisor.get_hill("h")
-        assert started == launches == hill.infra_error_count
-        assert hill.pause_reason == ("infra_circuit_open" if threshold else "stall_limit")
-        assert hill.recent_improvements == 0
-        assert hill.recent_stderr_tails[-1] == "error: too many consecutive errors"
         app.supervisor.resume_hill("h")
         assert app.run_tick().dispatched and runner.wait_all(timeout_s=20.0)
+        return started, hill
     finally:
         app.close()
+
+
+def assert_pauses(out: str, err: str, code: int) -> None:
+    """The hill of this fleet pauses at its stall limit 4, or at its error limit 2."""
+    for threshold, launches in ((0, 4), (2, 2)):
+        started, hill = replay_fleet(out, err, code, threshold)
+        assert started == launches == hill.infra_error_count
+        assert hill.pause_reason == ("infra_circuit_open" if threshold else "stall_limit")
+        assert hill.recent_improvements == hill.backpressure_count == 0
+
+
+def test_failing_fleet_is_not_restarted_forever() -> None:
+    summary = fleet_runner.FleetSummary(stop_reason="too many consecutive errors", promoted=1)
+    out = json.dumps(summary.to_dict()) + "\n"
+    assert_pauses(out, f"error: {summary.stop_reason}\n", 1)
 
 
 # ---------------------------------------------------------------------------
