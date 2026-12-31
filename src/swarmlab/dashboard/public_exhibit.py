@@ -706,7 +706,9 @@ def load_public_exhibit(
 ) -> PublicExhibitBundle:
     """Verify a published bundle before playback and return the checked bytes.
 
-    One changed byte anywhere is refused. Play from ``files``, not from the directory.
+    The directory must hold exactly the files, manifest included, that are rebuilt from its verified
+    content. A receipt signs only its own statement, not the whole bundle. Play from ``files``, not
+    from the directory.
 
     A bundle with receipts needs ``keyring``, which must not come from the bundle or its source.
     Without one it is refused and never treated as unsigned. An unsigned bundle still loads when a
