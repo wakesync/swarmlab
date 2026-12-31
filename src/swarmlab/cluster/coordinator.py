@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from swarmlab.contracts.board import BoardValidationError, RunnerReplacedError
 from swarmlab.contracts.cohort import MAX_BUDGET_MICROS, CohortRunPlan, CohortSlug, usd_to_micros
 from swarmlab.contracts.ledger_db import lock_timeout
+from swarmlab.contracts.sqlite_cleanup import TransactionGuard
 from swarmlab.core import cluster_coordinator as core
 
 from .config import (
@@ -1037,6 +1038,7 @@ class CoordinatorStateStore:
         if str(db_path) != ":memory:":
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._transactions = TransactionGuard()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -1046,16 +1048,10 @@ class CoordinatorStateStore:
 
     @contextlib.contextmanager
     def _write_tx(self, *, check: bool = True) -> Generator[None]:
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if check:
-                    require_runner(self._conn, self._run_id, self._epoch)
-                yield
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transactions.transaction(self._conn):
+            if check:
+                require_runner(self._conn, self._run_id, self._epoch)
+            yield
 
     def _init_schema(self) -> None:
         with self._write_tx(check=False):
@@ -1134,7 +1130,7 @@ class CoordinatorStateStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._transactions.close(self._conn)
 
     def __enter__(self) -> CoordinatorStateStore:
         return self
