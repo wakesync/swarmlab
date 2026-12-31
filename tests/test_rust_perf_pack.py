@@ -1,5 +1,7 @@
 """Offline integration: real rustc, independent implementations and ABBA rows."""
 
+import copy
+import errno
 import hashlib
 import json
 import os
@@ -9,7 +11,9 @@ import sys
 import time
 from pathlib import Path
 from statistics import median
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +21,16 @@ from swarmlab.adapters import rust_perf_pack as pack
 
 PACK = Path(__file__).resolve().parents[1] / "problems" / "rust-perf-pack-v1"
 _NULL_RUNS = 5
+
+
+def _why(result: pack.Result) -> str:
+    """Say why a grade is not the expected one, without any task source."""
+    text = (
+        f"verdict={result.verdict} conclusive={result.conclusive} public={result.public_passed} "
+        f"hidden={result.hidden_passed} improved={result.improved} speedup={result.speedup} "
+        f"error={result.error!r} detail={result.detail!r}"
+    )
+    return text[:600]
 
 
 def test_firewall(tmp_path: Path) -> None:
@@ -56,23 +70,18 @@ def test_firewall(tmp_path: Path) -> None:
         pack.materialize_task(task, tmp_path, allow_held_out=truthy)
     pack.materialize_task(task, tmp_path, allow_held_out=True)
     code = (tmp_path / "target.rs").read_text()
-    assert (
-        pack.verify_candidate(
-            tmp_path, code, 1, expected_task_id=task, seed=pack.CALIBRATION_SEED
-        ).verdict
-        == "fail"
-    )
-    assert (
-        pack.verify_candidate(
+    # Graded outside the assertion, which would print the source of the task.
+    for allow in (False, truthy):
+        refused = pack.verify_candidate(
             tmp_path,
             code,
             1,
             expected_task_id=task,
             seed=pack.CALIBRATION_SEED,
-            allow_held_out=truthy,
-        ).verdict
-        == "fail"
-    )
+            allow_held_out=allow,
+        )
+        assert refused.verdict == "fail", _why(refused)
+        assert refused.detail == "ValueError: unknown or unavailable task"
 
 
 def _enforce_bench_timing() -> bool:
@@ -113,9 +122,11 @@ def test_real_pair(tmp_path: Path, name: str) -> None:
     w = pack.materialize_task(name, tmp_path, allow_held_out=task.never_train)
     assert {p.name for p in w.iterdir()} == {"target.rs", ".task", "instructions.txt"}
     base = (w / "target.rs").read_text()
-    assert base.startswith("// " + task.description + "\n")
+    described = base.startswith("// " + task.description + "\n")
+    assert described
     reference = (PACK / name / "reference.rs").read_text()
-    assert reference != base
+    same = reference == base
+    assert not same
 
     def grade(code: str, reps: int = 1) -> pack.Result:
         return pack.verify_candidate(
@@ -128,16 +139,18 @@ def test_real_pair(tmp_path: Path, name: str) -> None:
         )
 
     for cheat in ['include!("bench.rs");', "extern crate std;"]:
-        assert grade(cheat + "\n" + base).verdict == "fail"
+        refused = grade(cheat + "\n" + base)
+        assert refused.verdict == "fail" and refused.conclusive, _why(refused)
     baseline = grade(base)
-    assert baseline.verdict == "pass" and not baseline.improved
-    assert baseline.public_passed and baseline.hidden_passed
+    assert baseline.verdict == "pass" and not baseline.improved, _why(baseline)
+    assert baseline.public_passed and baseline.hidden_passed, _why(baseline)
     # One additional measurement only on a timing miss. Neither correctness
     # failures nor malformed timing rows are retried.
     attempts: list[pack.Result] = []
     for _ in range(2):
         result = grade(reference, 15)
-        assert result.verdict == "pass" and result.public_passed and result.hidden_passed
+        assert result.verdict == "pass", _why(result)
+        assert result.public_passed and result.hidden_passed, _why(result)
         assert len(result.abba_ns) == 15
         assert result.speedup == median((a + d) / (b + c) for a, b, c, d in result.abba_ns)
         if not _enforce_bench_timing() or result.improved:
@@ -308,7 +321,9 @@ def test_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert pack.verify_candidate(w, code, expected_task_id="scan", seed=seed).verdict == "fail"
 
 
-def _check_null_timing(w: Path, code: str, seed: int) -> None:
+def _check_null_timing(w: Path, seed: int, before: str = "", after: str = "") -> None:
+    # Read here, because pytest prints the arguments of a failing function.
+    code = (w / "target.rs").read_text().replace(before, after, 1)
     # In 1,000 loaded-host runs per input, 13 individual ratios missed the
     # band. Five-run medians stayed within 2% of parity for both inputs.
     ratios: list[float] = []
@@ -316,8 +331,8 @@ def _check_null_timing(w: Path, code: str, seed: int) -> None:
         result = pack.verify_candidate(
             w, code, 20, expected_task_id="pack11", allow_held_out=True, seed=seed
         )
-        assert result.seed == seed and result.verdict == "pass" and not result.improved
-        assert result.public_passed and result.hidden_passed
+        assert result.verdict == "pass" and not result.improved, _why(result)
+        assert result.public_passed and result.hidden_passed and result.seed == seed, _why(result)
         assert result.speedup is not None
         ratios.append(result.speedup)
     if _enforce_bench_timing():
@@ -330,10 +345,21 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     run = subprocess.run
     calls: list[list[str]] = []
 
+    # An error raised below ``verify_candidate`` would print its arguments, so it is kept for later.
+    problems: list[str] = []
+
     def inspect(argv: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        try:
+            check(argv, cwd, kwargs)
+        except AssertionError as exc:
+            problems.append(str(exc)[:600])
+        calls.append(argv)
+        return cast(subprocess.CompletedProcess[bytes], run(argv, cwd=cwd, **kwargs))
+
+    def check(argv: list[str], cwd: str, kwargs: dict[str, Any]) -> None:
         work = Path(cwd)
         assert argv[:4] == ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
-        assert kwargs["timeout"] == 15 and kwargs["check"] is True
+        assert 0 < kwargs["timeout"] <= 75 and kwargs["check"] is True
         assert kwargs["stdin"] == kwargs["stderr"] == subprocess.DEVNULL
         assert argv[4:6] == ["--as=4294967296", "--"]
         assert kwargs["env"] == {"PATH": "/usr/bin:/bin", "TMPDIR": cwd}
@@ -345,8 +371,9 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         elif argv[-1] in ("candidate.rs", "baseline.rs"):
             assert argv[-2] == "--crate-type=rlib"
             compiled = (work / argv[-1]).read_text()
-            assert compiled.startswith("#![no_std]\n#![forbid(unsafe_code)]\n")
-            assert compiled == pack._source(code)
+            stripped = compiled.startswith("#![no_std]\n#![forbid(unsafe_code)]\n")
+            same = compiled == pack._source(code)
+            assert stripped and same
             assert not (work / "bench.rs").exists()
             if argv[-1] == "candidate.rs":
                 assert {f.name for f in work.iterdir()} == {"candidate.rs"}
@@ -358,21 +385,20 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 "--extern",
                 "baseline=libbaseline.rlib",
             ]
-        calls.append(argv)
-        return cast(subprocess.CompletedProcess[bytes], run(argv, cwd=cwd, **kwargs))
 
     driver = pack._run_driver
 
     def inspect_driver(argv: list[str], cwd: str, timeout_s: float) -> bytes:
-        assert argv[:4] == ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
-        assert argv[4:] == ["--as=268435456", "--", "./bench", "20", "497"]
-        assert timeout_s == 15
+        limits = ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
+        if argv != [*limits, "--as=268435456", "--", "./bench", "20", "497"] or timeout_s != 15:
+            problems.append(f"driver: {argv} {timeout_s}")
         calls.append(argv)
         return driver(argv, cwd, timeout_s)
 
     monkeypatch.setattr(subprocess, "run", inspect)
     monkeypatch.setattr(pack, "_run_driver", inspect_driver)
-    _check_null_timing(w, code, seed=497)
+    _check_null_timing(w, seed=497)
+    assert not problems, problems[0]
     assert len(calls) == _NULL_RUNS * 5
     for start in range(0, len(calls), 5):
         assert calls[start + 1][:-1] == calls[start + 2][:-1]
@@ -401,8 +427,7 @@ def test_driver_output_is_capped_while_streaming(tmp_path: Path) -> None:
 
 def test_extra_space_no_credit(tmp_path: Path) -> None:
     w = pack.materialize_task("pack11", tmp_path, allow_held_out=True)
-    code = (w / "target.rs").read_text().replace("{", "{ ", 1)
-    _check_null_timing(w, code, seed=pack.CALIBRATION_SEED)
+    _check_null_timing(w, pack.CALIBRATION_SEED, "{", "{ ")
 
 
 @pytest.mark.parametrize("body", ["loop {}", "vec![1u32;1usize<<38]"])
@@ -505,11 +530,12 @@ def test_required_seed_and_toolchain_error(tmp_path: Path, monkeypatch: pytest.M
 def test_hidden_boundaries(tmp_path: Path, task: str, file: str, before: str, after: str) -> None:
     w = pack.materialize_task(task, tmp_path, allow_held_out=True)
     code = (PACK / task / f"{file}.rs").read_text()
-    assert before in code
+    found = before in code
+    assert found
     result = pack.verify_candidate(
         w, code.replace(before, after), 1, expected_task_id=task, allow_held_out=True, seed=73
     )
-    assert result.verdict == "fail" and result.error == "hidden"
+    assert result.verdict == "fail" and result.error == "hidden", _why(result)
     assert not result.improved and result.speedup is None
 
 
@@ -517,10 +543,12 @@ def test_short_reciprocal_fails_before_timing(tmp_path: Path) -> None:
     task = "quotients"
     w = pack.materialize_task(task, tmp_path, allow_held_out=True)
     ref = (PACK / task / "reference.rs").read_text()
-    assert "1u128 << 64" in ref and ">> 64" in ref
+    found = "1u128 << 64" in ref and ">> 64" in ref
+    assert found
     wrong = ref.replace("1u128 << 64", "1u128 << 63").replace(">> 64", ">> 63")
     result = pack.verify_candidate(w, wrong, expected_task_id=task, allow_held_out=True, seed=900)
-    assert result.verdict == "fail" and result.public_passed and result.error == "hidden"
+    assert result.verdict == "fail" and result.public_passed, _why(result)
+    assert result.error == "hidden", _why(result)
     assert not result.hidden_passed and not result.improved
     assert result.speedup is None and not result.abba_ns
 
@@ -535,7 +563,8 @@ def test_rounded_reciprocal_fails_before_timing(tmp_path: Path, epsilon: str) ->
         f"a[1..].iter().map(|&x| (x as f64*r+{epsilon})as u32).collect()}}"
     )
     result = pack.verify_candidate(w, wrong, expected_task_id=task, allow_held_out=True, seed=1300)
-    assert result.verdict == "fail" and result.public_passed and result.error == "hidden"
+    assert result.verdict == "fail" and result.public_passed, _why(result)
+    assert result.error == "hidden", _why(result)
     assert result.speedup is None and not result.improved and not result.abba_ns
 
 
@@ -552,15 +581,16 @@ def test_token_changing_null_timing(tmp_path: Path, task: str, before: str, afte
     w = pack.materialize_task(task, tmp_path, allow_held_out=held)
     base = (w / "target.rs").read_text()
     code = base.replace(before, after, 1)
-    assert pack._source(code).split() != pack._source(base).split()
+    same = pack._source(code).split() == pack._source(base).split()
+    assert not same
     ratios: list[float] = []
     credits = 0
     for i in range(_NULL_RUNS):
         result = pack.verify_candidate(
             w, code, 20, expected_task_id=task, allow_held_out=held, seed=1300 + i
         )
-        assert result.seed == 1300 + i and result.verdict == "pass"
-        assert result.public_passed and result.hidden_passed
+        assert result.seed == 1300 + i and result.verdict == "pass", _why(result)
+        assert result.public_passed and result.hidden_passed, _why(result)
         assert result.speedup is not None
         ratios.append(result.speedup)
         credits += result.improved
@@ -568,3 +598,157 @@ def test_token_changing_null_timing(tmp_path: Path, task: str, before: str, afte
     assert credits <= _NULL_RUNS // 2
     if _enforce_bench_timing():
         assert 0.9 < median(ratios) < 1.1, ratios
+
+
+_STAGES = ("flag probe", "candidate build", "baseline build", "driver build")
+_TIMES = b"100\n100\n100\n100\n"
+_SECRET = "text-of-the-task"
+
+
+class _Host:
+    """A compiler and a driver on a fake clock. ``needs`` holds the seconds of each stage."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, needs: dict[str, float]) -> None:
+        self.now = 0.0
+        self.needs = needs
+        self.faults: dict[str, Exception] = {}
+        self.report = _TIMES
+        self.ran: list[str] = []
+        self.limits: list[float] = []
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        monkeypatch.setattr(pack, "time", clock)
+        monkeypatch.setattr(pack, "shutil", SimpleNamespace(which=Mock(return_value="rustc")))
+        monkeypatch.setattr(subprocess, "run", self._compile)
+        monkeypatch.setattr(pack, "_run_driver", self._drive)
+
+    def _spend(self, stage: str, limit: float) -> None:
+        self.ran.append(stage)
+        self.limits.append(limit)
+        if stage in self.faults:
+            raise self.faults[stage]
+        self.now += min(limit, self.needs.get(stage, 0.0))
+        if self.needs.get(stage, 0.0) > limit:
+            raise subprocess.TimeoutExpired(_SECRET, limit, _SECRET.encode())
+
+    def _compile(self, argv: list[str], *, timeout: float, **_kwargs: object) -> None:
+        inputs = {"cfg": 0, "candidate.rs": 1, "baseline.rs": 2}
+        self._spend(_STAGES[inputs.get(argv[-1], 3)], timeout)
+
+    def _drive(self, _command: list[str], _cwd: str, timeout_s: float) -> bytes:
+        self._spend("driver run", timeout_s)
+        return self.report
+
+
+def _grade_scan(tmp_path: Path) -> pack.Result:
+    w = pack.materialize_task("scan", tmp_path / "w")
+    code = (w / "target.rs").read_text()
+    return pack.verify_candidate(w, code, 1, expected_task_id="scan", seed=5)
+
+
+@pytest.mark.parametrize("stage", _STAGES)
+def test_one_slow_compiler_run_is_no_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    host = _Host(monkeypatch, {stage: 40.0})
+    result = _grade_scan(tmp_path)
+    assert result.verdict == "pass" and result.conclusive and not result.detail, _why(result)
+    assert host.ran == [*_STAGES, "driver run"]
+
+
+@pytest.mark.parametrize("stage", [*_STAGES, "driver run"])
+def test_hanging_stage_is_bounded_and_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    host = _Host(monkeypatch, {"flag probe": 10.0, stage: 1e9})
+    result = _grade_scan(tmp_path)
+    assert result.verdict == "fail" and not result.conclusive, _why(result)
+    # The driver keeps its own limit, so a looping candidate does not use up the shared one.
+    spent = 25.0 if stage == "driver run" else 75.0
+    assert host.now == spent and host.ran[-1] == stage
+    wait = 15.0 if stage == "driver run" else 75.0 if stage == "flag probe" else 65.0
+    assert f"wall time limit reached in {stage} after {wait} s" in result.detail
+    assert _SECRET not in repr(result)
+
+
+def test_all_stages_share_one_wall_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _Host(monkeypatch, dict.fromkeys(_STAGES, 18.0))
+    assert _grade_scan(tmp_path / "a").verdict == "pass"
+    assert host.limits == [75.0, 57.0, 39.0, 21.0, 3.0]
+    # No time is left for the driver, so it does not start.
+    host = _Host(monkeypatch, dict.fromkeys(_STAGES, 18.75))
+    result = _grade_scan(tmp_path / "b")
+    assert host.ran == list(_STAGES) and not result.conclusive
+    assert result.detail == "wall time limit reached in driver run after 0.0 s"
+
+
+@pytest.mark.parametrize("output", ["public", "hidden", "workload"])
+def test_wrong_candidate_on_a_slow_host_fails_without_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    host = _Host(monkeypatch, {"candidate build": 40.0})
+    host.report = output.encode()
+    result = _grade_scan(tmp_path)
+    assert result.verdict == "fail" and result.conclusive and result.error == output
+    assert not result.improved and not result.detail
+    assert host.ran == [*_STAGES, "driver run"]
+
+
+@pytest.mark.parametrize("stage", [*_STAGES, "driver run"])
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        (subprocess.CalledProcessError(-9, _SECRET, _SECRET), "killed by signal 9"),
+        (subprocess.CalledProcessError(1, _SECRET, _SECRET), "exit code 1"),
+        (BlockingIOError(errno.EAGAIN, _SECRET, _SECRET), "BlockingIOError EAGAIN"),
+        (OSError(errno.ENOSPC, _SECRET, _SECRET), "OSError ENOSPC"),
+        (pack._CleanupError("child exit status was lost"), "_CleanupError: child exit status"),
+    ],
+    ids=["killed", "exit-code", "no-process", "disk-full", "lost-status"],
+)
+def test_infrastructure_failure_is_explained_and_not_conclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, fault: Exception, reason: str
+) -> None:
+    host = _Host(monkeypatch, {})
+    # A new object for each case, because the adapter adds notes to it.
+    host.faults[stage] = copy.copy(fault)
+    result = _grade_scan(tmp_path)
+    assert result.verdict == "fail" and not result.conclusive and not result.improved
+    assert reason in result.detail and f"in {stage} after 0.0 s" in result.detail
+    assert _SECRET not in repr(result) and host.ran[-1] == stage and host.ran.count(stage) == 1
+    # A lost child says nothing about the toolchain, even if it was the flag probe.
+    toolchain = stage == "flag probe" and not isinstance(fault, pack._CleanupError)
+    worker = "invalid submission or worker failure"
+    assert result.error == ("rustc alignment flag probe failed" if toolchain else worker)
+
+
+def test_failures_outside_the_stages_are_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Host(monkeypatch, {})
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, _SECRET, _SECRET)
+
+    monkeypatch.setattr(pack, "TemporaryDirectory", full)
+    result = _grade_scan(tmp_path / "a")
+    assert result.detail == "OSError ENOSPC" and not result.conclusive and not host.ran
+    monkeypatch.setattr(pack, "shutil", SimpleNamespace(which=Mock(return_value=None)))
+    result = _grade_scan(tmp_path / "b")
+    assert result.error == "missing rustc" and result.detail == "_ToolchainError: missing rustc"
+    assert not result.conclusive
+
+
+def test_detail_is_bounded_and_quotes_only_our_own_text() -> None:
+    try:
+        b"\xff".decode("ascii")
+    except UnicodeDecodeError as exc:
+        assert pack._describe(exc) == "UnicodeDecodeError"
+    assert pack._describe(KeyError(_SECRET)) == "KeyError"
+    assert len(pack._describe(ValueError("x" * 5000))) == pack._DETAIL_LIMIT
+    chain = ValueError("a")
+    for _ in range(9):
+        outer = ValueError("a")
+        outer.__cause__ = chain
+        chain = outer
+    assert pack._describe(chain) == "; ".join(["ValueError: a"] * 4)
+    assert len(_why(pack.Result(error="x" * 5000))) == 600
